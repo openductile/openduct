@@ -56,6 +56,8 @@ pub fn start_with(data: &std::path::Path, args: &[&str], env: &[(&str, &str)]) -
         .args(args)
         .arg("--data-dir")
         .arg(data)
+        // The tests keep runs' values, as OpenDuct does unless it is told otherwise; one that keeps none says so.
+        .env("OPENDUCT_KEEP_VALUES", "all")
         .envs(env.iter().copied())
         .stdout(Stdio::piped())
         // Its log, for when a test fails: a file beside its data (the store reads only its own folders).
@@ -130,7 +132,9 @@ impl Answer {
 /// One HTTP/1.1 request; `extra` are more header lines.
 pub fn http(addr: &str, method: &str, path: &str, extra: &[&str], body: Option<&str>) -> Answer {
     let mut stream = TcpStream::connect(addr).unwrap();
-    stream.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+    // A guard against a studio that never answers, not a measure of how fast it does: a debug build's first request
+    // reads every app, and on a busy two-core runner beside a cluster test that took over 30 seconds (2026-12-05).
+    stream.set_read_timeout(Some(Duration::from_secs(120))).unwrap();
     let mut request = format!("{method} {path} HTTP/1.1\r\nconnection: close\r\n");
     if !extra.iter().any(|h| h.to_ascii_lowercase().starts_with("host:")) {
         request.push_str(&format!("host: {addr}\r\n"));

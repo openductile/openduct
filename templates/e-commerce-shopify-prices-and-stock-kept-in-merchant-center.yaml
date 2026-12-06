@@ -1,0 +1,69 @@
+format: 2
+name: Keep your Google Merchant Center prices and stock in line with Shopify
+description: >-
+  Every two hours your Google Merchant Center products are checked against your Shopify store, and those whose price
+  or stock no longer match are corrected in Merchant Center: the price as Shopify sells it, and in stock or out of
+  stock as Shopify allows it to be ordered. Only what differs is sent, so a quiet store sends nothing, and Google
+  stops showing a price your shop no longer charges (Google turns down products whose price does not match the
+  page). Products are matched by the Shopify variant's SKU, which must be the product's offer id in Merchant Center.
+  Google takes these changes only for products sent through the Merchant API (an API data source), not for products
+  that come from a file, a website crawl or Shopify's own Google channel. The store's currency must be the products'.
+  Up to 200 changes a run. Nothing is sent to a model. Needs: a Shopify credential called shopify (read_products) and
+  a Google Merchant Center sign-in called merchant_center.
+category: E-commerce
+trigger:
+  schedule: { every: 2h }
+sample:
+  scheduled_at: "2026-12-04T10:00:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the Merchant Center account's id and the id of the API data source your products
+      # were sent through.
+      account_id: '{{ "123456789" }}'
+      data_source_id: '{{ "10432" }}'
+  - name: variants
+    shopify: { action: list_variants, credential: shopify }
+    retry: { attempts: 3, wait: 30s }
+  - name: products
+    google_merchant_center: { action: list_products, credential: merchant_center, account_id: "{{ steps.settings.account_id }}" }
+    retry: { attempts: 3, wait: 30s }
+  - name: changes
+    javascript:
+      code: |
+        // Each Merchant Center product of the data source against the Shopify variant with its offer id as SKU.
+        const source = "accounts/" + steps.settings.account_id + "/dataSources/" + steps.settings.data_source_id;
+        const shop = {};
+        for (const v of (steps.variants || [])) if (v.sku && v.product && v.product.status === "ACTIVE") shop[v.sku] = v;
+        const out = [];
+        for (const p of (steps.products || [])) {
+          if (p.data_source !== source) continue;
+          const v = shop[p.offer_id];
+          if (!v) continue;
+          const price = Math.round(Number(v.price) * 100) / 100;
+          const stock = v.availableForSale ? "in_stock" : "out_of_stock";
+          const priceOff = p.price == null || Math.abs(p.price - price) >= 0.005;
+          const stockOff = String(p.availability || "").toLowerCase() !== stock;
+          if (priceOff || stockOff)
+            out.push({ offer_id: p.offer_id, language: p.content_language, feed_label: p.feed_label, currency: p.currency,
+                       price: priceOff ? price : null, availability: stockOff ? stock : null });
+        }
+        return out.slice(0, 200);
+  - name: each_change
+    for_each:
+      items: "{{ steps.changes }}"
+      steps:
+        - name: corrected
+          google_merchant_center:
+            action: update_price_and_stock
+            credential: merchant_center
+            account_id: "{{ steps.settings.account_id }}"
+            data_source_id: "{{ steps.settings.data_source_id }}"
+            offer_id: "{{ item.offer_id }}"
+            language: "{{ item.language }}"
+            feed_label: "{{ item.feed_label }}"
+            price: "{{ item.price }}"
+            currency: "{{ item.currency }}"
+            availability: "{{ item.availability }}"
+          retry: { attempts: 3, wait: 30s }
+          on_error: continue

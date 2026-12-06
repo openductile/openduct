@@ -1,0 +1,89 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Uptime Kuma: written by hand from its own documentation, the wiki (github.com/louislam/uptime-kuma/wiki, read
+# 2026-12-04): Badge (GET /api/badge/:id/status, /uptime/:hours, /ping/:hours, /avg-response/:hours, /cert-exp,
+# /response - SVG, only for monitors on a published status page), Prometheus Integration and Prometheus API Keys
+# (GET /metrics, monitor_status and monitor_response_time, basic sign-in with the key as the password); and from its
+# source for what the wiki leaves to it: server/routers/api-router.js (the push address /api/push/:token?status=&msg=&ping=,
+# answered {ok, msg}; the badge's "N/A" when a monitor is not public) and server/notification-providers/webhook.js
+# (the webhook notification: POST {heartbeat, monitor, msg} as JSON, with Additional Headers).
+format: 2
+app: uptime_kuma
+name: Uptime Kuma
+category: engineering
+description: "Your own Uptime Kuma: each monitor's status and response time, its uptime over hours or days, a heartbeat pushed from a job, and a run each time a monitor goes down or comes back."
+docs: https://github.com/louislam/uptime-kuma/wiki
+base_url_field: address
+sign_in:
+  - id: uptime_kuma
+    label: "Your Uptime Kuma's address, and an API key"
+    fields:
+      - { name: address, label: "Your Uptime Kuma's address, such as https://status.example.com" }
+      - { name: api_key, label: "An API key, for reading every monitor's status (Settings → API Keys)", secret: true, optional: true }
+      - { name: webhook_token, label: "A token of your choice for the webhook notification (any long random text)", secret: true, optional: true }
+    basic: { username: "", password: "{{ credential.api_key }}" }
+# Uptime Kuma answers a refusal with {ok: false, msg}.
+error: >-
+  type(value) == map && has(value.ok) && value.ok == false ? (has(value.msg) ? value.msg : 'Uptime Kuma refused it')
+  : (status >= 400 && type(value) == string && size(value) < 300 ? value : null)
+actions:
+  list_monitors:
+    label: "Every monitor's status"
+    description: "Each monitor with its name, type, address, status now (1 up, 0 down, 2 pending, 3 maintenance) and last response time in milliseconds, read from Uptime Kuma's metrics with the API key."
+    method: GET
+    path: /metrics
+    # Prometheus text: one line per monitor for each measure, its labels in braces and its value after them.
+    result: >-
+      [regex.extractAll(value, '(?m)^monitor_response_time(\\{.*\\} [0-9.]+)$')].map(times,
+      regex.extractAll(value, '(?m)^monitor_status(\\{.*\\} [0-9.]+)$').map(s, {
+      'name': regex.extract(s, 'monitor_name="([^"]*)"'),
+      'type': regex.extract(s, 'monitor_type="([^"]*)"'),
+      'url': regex.extract(s, 'monitor_url="([^"]*)"'),
+      'hostname': regex.extract(s, 'monitor_hostname="([^"]*)"'),
+      'status': int(double(regex.extract(s, '\\} ([0-9.]+)$'))),
+      'response_time_ms': [times.filter(r, r.startsWith(regex.extract(s, '^(\\{.*\\}) ') + ' '))]
+        .map(l, size(l) > 0 ? double(regex.extract(l[0], '\\} ([0-9.]+)$')) : null)[0]}))[0]
+    output: { name: text, type: text, url: text, hostname: text, status: number, response_time_ms: number }
+  read_badge:
+    label: "A monitor's uptime, status or response time"
+    description: "One figure for one monitor, from its badge: uptime in percent over the last hours, the status, the ping or average response in milliseconds, or the days until its certificate ends. Only monitors on a published status page give one; the others say N/A."
+    method: GET
+    path: "/api/badge/{{ input.monitor_id }}/{{ Coalesce(input.badge, \"uptime\") }}{{ If(IsBlank(input.hours), \"\", \"/\" & input.hours) }}"
+    inputs:
+      - { name: monitor_id, label: "The monitor's id (the number in its address in Uptime Kuma)", kind: number, required: true }
+      - { name: badge, label: "Which: uptime, status, ping, avg-response, cert-exp or response (uptime when empty)" }
+      - { name: hours, label: "Over how many hours, for uptime, ping and avg-response (24 when empty; 168 is a week)", kind: number }
+    # The badge's title is "label: figure", such as "Uptime (168h): 99.82%".
+    result: >-
+      {'label': regex.extract(value, '<title>(.*): [^:<]*</title>'),
+      'text': regex.extract(value, '<title>.*: ([^:<]*)</title>'),
+      'number': regex.extract(value, '<title>.*: [^0-9:<-]*(-?[0-9]+(?:[.][0-9]+)?)[^:<]*</title>') == null ? null
+        : double(regex.extract(value, '<title>.*: [^0-9:<-]*(-?[0-9]+(?:[.][0-9]+)?)[^:<]*</title>'))}
+    output: { label: text, text: text, number: number }
+  push:
+    label: "Push a heartbeat"
+    description: "A heartbeat for a push monitor - up or down, with a message and a time in milliseconds - so Uptime Kuma knows a job ran (it alerts when one does not arrive in time)."
+    write: true
+    method: GET
+    path: "/api/push/{{ input.push_token }}"
+    inputs:
+      - { name: push_token, label: "The push monitor's token (the end of its push address)", required: true }
+      - { name: status, label: "up or down (up when empty)" }
+      - { name: msg, label: "A short message (OK when empty)" }
+      - { name: ping, label: "How long it took, in milliseconds", kind: number }
+    query: { status: "{{ input.status }}", msg: "{{ input.msg }}", ping: "{{ input.ping }}" }
+    output: { ok: boolean, msg: text }
+triggers:
+  monitor_changed:
+    label: "A monitor down or up again"
+    description: "Each time a monitor goes down or comes back up (and each reminder while it stays down), as Uptime Kuma's webhook notification sends it: the heartbeat (status 0 down, 1 up, the message, the time), the monitor (id, name, address) and the alert's text."
+    webhook:
+      signature: { header: x-openduct-token, algorithm: token }
+      secret: webhook_token
+      # A test sent from the notification's form has no heartbeat: it is answered and runs nothing.
+      only: "has(value.heartbeat) && value.heartbeat != null && has(value.monitor) && value.monitor != null"
+      setup: >-
+        In Uptime Kuma, Settings → Notifications → Setup Notification: type Webhook, the workflow's address as the
+        Post URL, request body "Preset - application/json", and under Additional Headers
+        {"X-OpenDuct-Token": "<the credential's webhook token>"}. Then turn the notification on for the monitors
+        (each monitor's Edit page, or "Apply on all existing monitors").

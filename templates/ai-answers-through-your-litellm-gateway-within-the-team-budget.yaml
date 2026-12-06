@@ -1,0 +1,90 @@
+format: 2
+name: Answer through your LiteLLM gateway, within the team's budget
+description: >-
+  Your internal tools ask for a summary, a rewrite or an answer by calling this workflow; the request goes through
+  your company's LiteLLM proxy with the team's own key, so every cent is counted against the team's budget and the
+  models are the ones the team may use. Before asking, the team's spend is checked: once the budget is spent the
+  caller gets a clear answer - "the Support team's AI budget for this period is spent (50.00 of 50.00 USD); it starts
+  again on 2026-12-31" - instead of a cryptic model error, and each answer says how much of the budget is left. Only
+  the text sent, with email addresses and phone numbers hidden, goes to the model. Needs: an AI credential called
+  team_model (your LiteLLM proxy's address and the team's virtual key), and a LiteLLM credential called litellm (a key
+  that may read the team's spend).
+category: AI
+trigger:
+  webhook: { token: "" }
+# What a test runs on: a request from an internal tool.
+sample:
+  ask: Summarise this customer email in three short bullet points for the ticket.
+  text: >-
+    Hello, this is Ana from Beispiel Bau. Our order 10442 arrived with two broken tiles. Could you send
+    replacements before Friday? You can reach me at ana@beispielbau.example or +4915100000000. Thanks, Ana
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the team's id in LiteLLM and the model name the proxy gives the team.
+      team_id: '{{ "de35b29e-6ca8-4f47-b804-2b79d07aa99a" }}'
+      model: '{{ "support-model" }}'
+  - name: budget
+    litellm: { action: team_info, credential: litellm, team_id: "{{ steps.settings.team_id }}" }
+    retry: { attempts: 3, wait: 30s }
+  - name: team
+    set:
+      name: '{{ Coalesce(steps.budget.team_alias, "your") }}'
+      spent: "{{ Coalesce(steps.budget.spend, 0) }}"
+      limit: "{{ steps.budget.max_budget }}"
+      over: "{{ And(Not(IsBlank(steps.budget.max_budget)), Coalesce(steps.budget.spend, 0) >= Coalesce(steps.budget.max_budget, 0)) }}"
+      again: '{{ If(IsBlank(steps.budget.budget_reset_at), "when an admin raises it", "on " & Left(steps.budget.budget_reset_at, 10)) }}'
+  - name: spent_already
+    if:
+      when: "{{ steps.team.over }}"
+      then:
+        - name: refused
+          respond:
+            status: 429
+            body:
+              error: >-
+                {{ "The " & steps.team.name & " team's AI budget for this period is spent (" & Text(steps.team.spent, "0.00") &
+                " of " & Text(steps.team.limit, "0.00") & " USD); it starts again " & steps.team.again & "." }}
+        - stop: {}
+  # Email addresses and phone numbers are hidden before the model reads the text.
+  - name: masked
+    set:
+      text: >-
+        {{ regex_replace(regex_replace(Coalesce(text, ""), "[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+[.][A-Za-z]{2,}", "[email]"),
+        "[+]?[0-9][0-9 ()/-]{8,}[0-9]", "[phone]") }}
+  - name: answer
+    ai:
+      credential: team_model
+      model: "{{ steps.settings.model }}"
+      system: Do what is asked with the text given. Keep [email] and [phone] as they are.
+      prompt: '{{ Coalesce(ask, "Summarise this text.") & Char(10) & Char(10) & steps.masked.text }}'
+      max_tokens: 800
+    retry: { attempts: 2, wait: 15s }
+    # The proxy refuses once the budget runs out between the check and the call: the caller is told so below.
+    on_error: continue
+  - name: not_answered
+    if:
+      when: "{{ Not(IsBlank(steps.answer.error)) }}"
+      then:
+        - name: why
+          if:
+            when: '{{ contains(Lower(steps.answer.error), "budget") }}'
+            then:
+              - name: spent_meanwhile
+                respond:
+                  status: 429
+                  body:
+                    error: '{{ "The " & steps.team.name & " team''s AI budget for this period is spent; it starts again " & steps.team.again & "." }}'
+            else:
+              - name: model_down
+                respond:
+                  status: 502
+                  body:
+                    error: '{{ "The model could not answer just now: " & steps.answer.error }}'
+        - stop: {}
+  - name: reply
+    respond:
+      status: 200
+      body:
+        answer: "{{ steps.answer.text }}"
+        budget_left_usd: "{{ If(IsBlank(steps.team.limit), Blank(), round(steps.team.limit - steps.team.spent, 2)) }}"

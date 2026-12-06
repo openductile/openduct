@@ -1,0 +1,138 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Vapi: written by hand from its API reference and its OpenAPI, https://docs.vapi.ai/api-reference (the file at
+# https://docs.vapi.ai/openapi/api-reference.json), and the server-url pages (setting-server-urls,
+# server-authentication, events, end-of-call-report), read 2026-12-04: the private API key as a bearer token on
+# https://api.vapi.ai; GET /call (assistantId, phoneNumberId, createdAtGe/Lt, limit) answered with a list of calls
+# {id, type, status, endedReason, startedAt, endedAt, cost, customer, analysis, artifact {transcript, recordingUrl}};
+# GET /call/{id}; POST /call {assistantId, phoneNumberId, customer {number, name}, name, assistantOverrides}; GET
+# /assistant, GET and PATCH /assistant/{id} (name, firstMessage, voicemailMessage, endCallMessage, server {url,
+# credentialId}); GET /phone-number; refusals as {message, error, statusCode}. Server messages are {message: {type,
+# call, customer, ...}}; with an HMAC credential each is signed in x-signature, hex HMAC-SHA256 of
+# "{x-timestamp}.{body}", the time in milliseconds. Labels and descriptions are our own words.
+format: 2
+app: vapi
+name: Vapi
+category: communication
+description: "Vapi's voice assistants answer and make phone calls: calls listed and read with their transcript and summary, an assistant set to call someone, assistants and numbers listed and changed, and a trigger for each call ended."
+docs: https://docs.vapi.ai/api-reference
+hosts: [api.vapi.ai]
+base_url: https://api.vapi.ai
+sign_in:
+  - id: vapi_api_key
+    label: A private API key
+    fields:
+      - { name: api_key, label: "Your private API key (Vapi dashboard → API Keys)", secret: true }
+      - { name: webhook_secret, label: "For the trigger: the secret of the HMAC credential your assistant's server address uses", secret: true }
+    headers: { Authorization: "Bearer {{ credential.api_key }}" }
+# Vapi refuses with {"message": "..." or ["...", ...], "error": "Bad Request", "statusCode": 400}.
+error: >-
+  status < 400 ? null
+  : (type(value) == map && has(value.message)
+      ? (type(value.message) == list ? value.message.map(m, string(m)).join('; ') : string(value.message))
+    : (type(value) == map && has(value.error) ? string(value.error) : null))
+actions:
+  list_calls:
+    label: List calls
+    description: "Calls, the newest first - of one assistant or number, between two times - each with its status, why it ended, the caller, its cost, summary and transcript (up to 100)."
+    method: GET
+    path: /call
+    inputs:
+      - { name: assistant_id, label: "Only this assistant's calls" }
+      - { name: phone_number_id, label: "Only this number's calls" }
+      - { name: since, label: "Made at or after (2026-12-04T00:00:00Z)" }
+      - { name: before, label: "Made before (2026-12-05T00:00:00Z)" }
+    query: { assistantId: "{{ input.assistant_id }}", phoneNumberId: "{{ input.phone_number_id }}", createdAtGe: "{{ input.since }}", createdAtLt: "{{ input.before }}", limit: "100" }
+    items: value
+    output: &call { id: text, type: text, status: text, endedReason: text, createdAt: text, startedAt: text, endedAt: text, cost: number, assistantId: text, phoneNumberId: text, customer: record, analysis: record, artifact: record, name: text }
+  get_call:
+    label: Get a call
+    description: "One call by its id: its status, the caller, why it ended, its summary, transcript and recording."
+    method: GET
+    path: "/call/{{ input.call_id }}"
+    inputs:
+      - { name: call_id, label: "The call's id", required: true }
+    output: *call
+  create_call:
+    label: Make a call
+    description: "An assistant calls a phone number from one of your Vapi numbers - now, or at a time - with values for its script (a name, an appointment); gives the call, to follow with Get a call. Each call is charged by Vapi."
+    write: true
+    method: POST
+    path: /call
+    inputs:
+      - { name: assistant_id, label: "The assistant that talks", required: true }
+      - { name: phone_number_id, label: "The Vapi number it calls from", required: true }
+      - { name: to, label: "The number to call, with its country code (+14155550123)", required: true }
+      - { name: to_name, label: "Who is called" }
+      - { name: name, label: "A name for the call" }
+      - { name: values, label: "Values for the placeholders in the assistant's script, such as an appointment time", kind: record }
+      - { name: at, label: "Call no earlier than (2026-12-05T09:00:00Z; now by default)" }
+    send:
+      assistantId: "{{ input.assistant_id }}"
+      phoneNumberId: "{{ input.phone_number_id }}"
+      customer: { number: "{{ input.to }}", name: "{{ input.to_name }}" }
+      name: "{{ input.name }}"
+      assistantOverrides: { variableValues: "{{ input.values }}" }
+      schedulePlan: { earliestAt: "{{ input.at }}" }
+    output: *call
+  list_assistants:
+    label: List assistants
+    description: "Your voice assistants, the newest first, each with its name, first words and server address."
+    method: GET
+    path: /assistant
+    query: { limit: "100" }
+    items: value
+    output: &assistant { id: text, name: text, firstMessage: text, voicemailMessage: text, endCallMessage: text, server: record, serverMessages: list, metadata: record, createdAt: text, updatedAt: text }
+  get_assistant:
+    label: Get an assistant
+    description: "One assistant by its id, with its first words, messages and server address."
+    method: GET
+    path: "/assistant/{{ input.assistant_id }}"
+    inputs:
+      - { name: assistant_id, label: "The assistant's id", required: true }
+    output: *assistant
+  update_assistant:
+    label: Change an assistant
+    description: "An assistant's name, first words, voicemail or goodbye message changed, or the address its calls' events go to (with the credential that signs them)."
+    write: true
+    method: PATCH
+    path: "/assistant/{{ input.assistant_id }}"
+    inputs:
+      - { name: assistant_id, label: "The assistant's id", required: true }
+      - { name: name, label: "Its name" }
+      - { name: first_message, label: "What it says first" }
+      - { name: voicemail_message, label: "What it leaves on a voicemail" }
+      - { name: end_call_message, label: "What it says before hanging up" }
+      - { name: server_url, label: "The address its calls' events go to" }
+      - { name: server_credential_id, label: "The custom credential that signs them (its id)" }
+    send:
+      name: "{{ input.name }}"
+      firstMessage: "{{ input.first_message }}"
+      voicemailMessage: "{{ input.voicemail_message }}"
+      endCallMessage: "{{ input.end_call_message }}"
+      server: { url: "{{ input.server_url }}", credentialId: "{{ input.server_credential_id }}" }
+    output: *assistant
+  list_phone_numbers:
+    label: List phone numbers
+    description: "Your Vapi phone numbers, each with its number, name, status and the assistant that answers it."
+    method: GET
+    path: /phone-number
+    query: { limit: "100" }
+    items: value
+    output: { id: text, number: text, name: text, provider: text, status: text, assistantId: text, server: record, createdAt: text }
+triggers:
+  call_ended:
+    label: A call ended
+    description: "Each call that ended, once Vapi has its report: why it ended, when, the caller, the cost, the transcript, the summary and the structured outputs you set up - signed with your HMAC credential."
+    webhook:
+      signature: { header: x-signature, encoding: hex, time_header: x-timestamp, time_unit: milliseconds, signed: "{time}.{body}", tolerance: 15m }
+      secret: webhook_secret
+      id: "has(value.message.call) && has(value.message.call.id) ? 'report/' + string(value.message.call.id) : 'report/' + string(value.message.timestamp)"
+      only: "has(value.message) && has(value.message.type) && value.message.type == 'end-of-call-report'"
+      event: value.message
+      setup: >-
+        In Vapi's dashboard, Integrations, Custom Credentials: add an HMAC credential (SHA256, hex, the signature
+        header x-signature, the timestamp header x-timestamp, the signed content {timestamp}.{body}) and copy its
+        secret into this credential. Then set the assistant's server address to the workflow's address, with that
+        credential (the assistant's Advanced settings, or Change an assistant with server_url and
+        server_credential_id), and keep end-of-call-report among its server messages.

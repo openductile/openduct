@@ -1,0 +1,114 @@
+format: 2
+name: Remind customers about overdue ERPNext invoices
+description: >-
+  Every weekday morning, the submitted sales invoices in ERPNext that are past their due date and not fully paid are
+  gathered by customer, and each customer gets one polite email from your Gmail listing what is open - invoice
+  number, due date, amount still owed. The tone steps up as invoices get older: a friendly first reminder, a firmer
+  second one at 14 days overdue, and a final notice at 30 days; each step is sent once per invoice, so nobody is
+  written to every morning. The email goes to the contact email on the invoice. Your accounts team gets a short list
+  of what was sent, and of overdue invoices that have no email to send to. Nothing is sent to a model. Needs: an
+  ERPNext credential called erpnext, and a Gmail sign-in called gmail (the mailbox the reminders come from).
+category: Finance
+trigger:
+  schedule: { every: weekday, at: "08:30", timezone: Europe/Berlin }
+# What a test runs on: the time the schedule was due.
+sample:
+  scheduled_at: "2026-12-04T07:30:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own.
+      company: '{{ "Harbour Foods" }}'
+      accounts_team: '{{ "accounts@harbourfoods.example" }}'
+      pay_to: '{{ "IBAN DE00 0000 0000 0000 0000 00, Harbour Foods GmbH" }}'
+  - name: today
+    set:
+      day: '{{ format_time(Now(), "%Y-%m-%d", "Europe/Berlin") }}'
+  - name: invoices
+    erpnext:
+      action: find_records
+      credential: erpnext
+      doctype: Sales Invoice
+      filters: '{{ [["docstatus", "=", 1], ["outstanding_amount", ">", 0], ["due_date", "<", steps.today.day]] }}'
+      fields: name, customer, customer_name, contact_email, due_date, outstanding_amount, currency
+      order_by: due_date asc
+    retry: { attempts: 3, wait: 30s }
+  # Each invoice's step - first, second (14 days) or final (30 days) - and the customers with a step not sent yet.
+  - name: plan
+    javascript:
+      state: true
+      code: |
+        const sent = (state && state.sent) || {};
+        const today = new Date(steps.today.day + "T00:00:00Z");
+        const rank = { first: 1, second: 2, final: 3 };
+        const by = {};
+        const noEmail = [];
+        for (const inv of steps.invoices || []) {
+          const days = Math.round((today - new Date(inv.due_date + "T00:00:00Z")) / 86400000);
+          const level = days >= 30 ? "final" : days >= 14 ? "second" : "first";
+          if (!inv.contact_email) { noEmail.push(inv.name + " (" + (inv.customer_name || inv.customer) + ")"); continue; }
+          const c = by[inv.customer] || (by[inv.customer] = { customer: inv.customer, name: inv.customer_name || inv.customer, email: inv.contact_email, level: "first", due: false, lines: [], invoices: [] });
+          if (rank[level] > rank[c.level]) c.level = level;
+          if ((rank[sent[inv.name]] || 0) < rank[level]) c.due = true;
+          c.lines.push(inv.name + " - due " + inv.due_date + " (" + days + " days ago) - " + Number(inv.outstanding_amount).toFixed(2) + " " + inv.currency + " open");
+          c.invoices.push({ name: inv.name, level });
+        }
+        return { customers: Object.values(by).filter((c) => c.due), no_email: noEmail };
+  - name: each
+    for_each:
+      items: "{{ steps.plan.customers }}"
+      steps:
+        - name: words
+          set:
+            subject: >-
+              {{ Switch(item.level, "final", "Final notice: overdue invoices from " & steps.settings.company,
+              "second", "Second reminder: invoices from " & steps.settings.company & " still open",
+              "A friendly reminder: invoices from " & steps.settings.company) }}
+            opening: >-
+              {{ Switch(item.level, "final",
+              "The invoices below are now more than 30 days overdue. Please pay them within seven days, or tell us today if something is wrong with them.",
+              "second",
+              "We wrote a little while ago about the invoices below, and they are still open, now more than two weeks past their due date. Could you arrange payment this week?",
+              "This is a friendly reminder that the invoices below have passed their due date. If you have already paid, thank you, and please ignore this email.") }}
+        - name: mail
+          gmail:
+            action: send_email
+            credential: gmail
+            to: "{{ item.email }}"
+            subject: "{{ steps.words.subject }}"
+            text: >-
+              {{ "Hello " & item.name & "," & Char(10) & Char(10) & steps.words.opening & Char(10) & Char(10) &
+              Concat(item.lines, Value, Char(10)) & Char(10) & Char(10) & "Payment details: " & steps.settings.pay_to & Char(10) & Char(10) &
+              "Questions? Just reply to this email." & Char(10) & Char(10) & "Kind regards," & Char(10) & steps.settings.company & " accounts" }}
+          retry: { attempts: 3, wait: 30s }
+          on_error: continue
+  # Only the steps whose email went are noted as sent: a failed one is tried again tomorrow.
+  - name: remember
+    javascript:
+      state: true
+      code: |
+        const sent = (state && state.sent) || {};
+        const open = new Set((steps.invoices || []).map((i) => i.name));
+        const done = [];
+        steps.plan.customers.forEach((c, i) => {
+          const r = (steps.each[i] || {}).mail || {};
+          if (r.error) return;
+          for (const inv of c.invoices) sent[inv.name] = inv.level;
+          done.push(c.name + " <" + c.email + ">: " + c.level + " (" + c.invoices.length + (c.invoices.length === 1 ? " invoice)" : " invoices)"));
+        });
+        for (const k of Object.keys(sent)) if (!open.has(k)) delete sent[k];
+        state.sent = sent;
+        return { done, failed: steps.plan.customers.length - done.length };
+  - where: "{{ Or(CountRows(steps.remember.done) > 0, CountRows(steps.plan.no_email) > 0) }}"
+  - name: team
+    gmail:
+      action: send_email
+      credential: gmail
+      to: "{{ steps.settings.accounts_team }}"
+      subject: '{{ "Overdue invoice reminders " & steps.today.day }}'
+      text: >-
+        {{ "Reminders sent:" & Char(10) & If(CountRows(steps.remember.done) = 0, "none", Concat(steps.remember.done, "- " & Value, Char(10))) &
+        If(steps.remember.failed > 0, Char(10) & Char(10) & steps.remember.failed & " could not be sent and will be tried again tomorrow.", "") &
+        If(CountRows(steps.plan.no_email) > 0, Char(10) & Char(10) & "Overdue, with no contact email on the invoice:" & Char(10) &
+        Concat(steps.plan.no_email, "- " & Value, Char(10)), "") }}
+    retry: { attempts: 3, wait: 30s }

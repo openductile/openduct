@@ -1,0 +1,86 @@
+format: 2
+name: Rebuild the website when content is published in Directus
+description: >-
+  When an article or page is published in Directus - or a published one is changed - your site's build hook is called
+  (Netlify, Vercel, Cloudflare Pages or any host that gives one), and Slack is told it is building. A few minutes
+  later the item's page is opened on the live site: once it shows the new title, the Slack message turns into "is
+  live" with the link; if it does not yet, the message says so, so someone looks at the host's build log. Drafts and
+  other collections start no build. Nothing is sent to a model. Needs: a Directus credential called directus, a Slack
+  credential called slack, your build hook's address in the settings (keep it private), and a Directus Flow (Event
+  Hook, Action, items.create and items.update on your collections) whose Webhook / Request URL operation posts {{
+  $trigger }} to this workflow's address with the header "Authorization: Bearer <this workflow's token>".
+category: Operations
+trigger:
+  webhook: { token: "" }
+# What a test runs on: the Directus Flow's $trigger for an article set to published.
+sample:
+  event: articles.items.update
+  payload: { status: published }
+  keys: ["12"]
+  collection: articles
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the collections that are pages on the site, each with its address before the slug.
+      pages: '{{ { articles: "https://www.example.com/blog/", pages: "https://www.example.com/" } }}'
+      # Your host's build hook (Netlify: Site configuration → Build hooks). Anyone with it can start a build.
+      build_hook: '{{ "https://api.netlify.com/build_hooks/000000000000000000000000" }}'
+      channel: '{{ "#website" }}'
+  - where: '{{ And(collection in keys(steps.settings.pages), Or(Coalesce(payload.status, "") = "published", IsBlank(payload.status))) }}'
+  - name: item
+    directus:
+      action: get_item
+      credential: directus
+      collection: "{{ collection }}"
+      id: "{{ Coalesce(key, First(Coalesce(keys, []))) }}"
+    retry: { attempts: 3, wait: 30s }
+  # Only an item that is published now: a draft or an archived one starts no build.
+  - where: '{{ steps.item.status = "published" }}'
+  - name: page
+    set:
+      title: '{{ Trim(Coalesce(steps.item.title, steps.item.name, "")) }}'
+      url: '{{ get(steps.settings.pages, collection) & Coalesce(steps.item.slug, Text(steps.item.id)) }}'
+  - name: tell
+    slack:
+      action: send
+      credential: slack
+      channel: "{{ steps.settings.channel }}"
+      text: '{{ "Publishing """ & steps.page.title & """ - the site is building." }}'
+    retry: { attempts: 3, wait: 30s }
+  - name: build
+    http:
+      method: POST
+      url: "{{ steps.settings.build_hook }}"
+      json: {}
+      fail_on_status: true
+      timeout: 30s
+      sample: {}
+    retry: { attempts: 3, wait: 30s }
+  # Change this to how long your site takes to build.
+  - name: building
+    wait: 5m
+  - name: check
+    http:
+      url: "{{ steps.page.url }}"
+      headers: { Accept: text/html }
+      response: text
+      fail_on_status: false
+      timeout: 30s
+      sample: |-
+        <html><head><title>Opening hours over the holidays - Beispiel Bakery</title></head>
+        <body><h1>Opening hours over the holidays</h1><p>Open 27 to 30 December, 7:00 to 13:00.</p></body></html>
+    retry: { attempts: 2, wait: 30s }
+  - name: live
+    set:
+      yes: '{{ And(Coalesce(steps.check.status, 200) < 400, contains(Coalesce(steps.check.body, Text(steps.check)), steps.page.title)) }}'
+  - name: told
+    slack:
+      action: update
+      credential: slack
+      channel: "{{ Coalesce(steps.tell.answer.channel, steps.settings.channel) }}"
+      ts: "{{ steps.tell.answer.ts }}"
+      text: >-
+        {{ If(steps.live.yes, """" & steps.page.title & """ is live: " & steps.page.url,
+        """" & steps.page.title & """ was published, but its page does not show it yet after 5 minutes: " &
+        steps.page.url & " - please look at the build on your host.") }}
+    retry: { attempts: 3, wait: 30s }

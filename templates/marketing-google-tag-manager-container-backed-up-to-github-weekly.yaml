@@ -1,0 +1,69 @@
+format: 2
+name: Back up your Google Tag Manager container every week
+description: >-
+  Every Sunday night the version of each Google Tag Manager container that is live on your site - every tag, trigger
+  and variable in it - is saved as a JSON file in a GitHub repository, but only when it changed since the last
+  backup. Each backup is a new file named after the container and the version (gtm/GTM-ABC1234/2026-12-06-v42.json),
+  laid out like Tag Manager's own export file: every published version is on record, GitHub shows what changed line by
+  line, and there is a copy to restore from if something is deleted by mistake. Nothing is sent to a model. Needs: a
+  Google Tag Manager sign-in called tag_manager (read-only) and a GitHub credential called github that may write to the
+  repository.
+category: Marketing
+trigger:
+  schedule: { every: week, on: [sunday], at: "23:00", timezone: Europe/London }
+sample:
+  scheduled_at: "2026-12-06T23:00:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: each container's account id and container id (numbers, in Tag Manager's address:
+      # .../accounts/6012345678/containers/187654321/...), and the repository the backups go to.
+      containers: '{{ [{ account: "6012345678", container: "187654321" }] }}'
+      owner: '{{ "shop-example" }}'
+      repo: '{{ "tag-manager-backups" }}'
+  # The fingerprint of each container's version backed up last time.
+  - name: last
+    state: { get: [fingerprints] }
+  - name: each_container
+    for_each:
+      items: "{{ steps.settings.containers }}"
+      steps:
+        - name: live
+          google_tag_manager: { action: get_live_version, credential: tag_manager, account_id: "{{ item.account }}", container_id: "{{ item.container }}" }
+          retry: { attempts: 3, wait: 30s }
+        - name: changed
+          if:
+            when: >-
+              {{ Coalesce(steps.last.fingerprints[item.account & "/" & item.container], "") <> Coalesce(steps.live.fingerprint, "") }}
+            then:
+              - name: file
+                javascript:
+                  code: |
+                    // The version as Tag Manager exports it, laid out so changes show line by line.
+                    const v = steps.live;
+                    const id = (v.container && v.container.publicId) || ("container-" + item.container);
+                    return { path: "gtm/" + id + "/" + new Date().toISOString().slice(0, 10) + "-v" + v.containerVersionId + ".json",
+                             text: JSON.stringify({ exportFormatVersion: 2, exportTime: new Date().toISOString(), containerVersion: v }, null, 2) + "\n",
+                             name: id + " version " + v.containerVersionId + (v.name ? " (" + v.name + ")" : "") };
+              - name: saved
+                github:
+                  action: save_file
+                  credential: github
+                  owner: "{{ steps.settings.owner }}"
+                  repo: "{{ steps.settings.repo }}"
+                  path: "{{ steps.file.path }}"
+                  text: "{{ steps.file.text }}"
+                  message: '{{ "Back up " & steps.file.name }}'
+                retry: { attempts: 3, wait: 30s }
+  - name: remember
+    javascript:
+      state: true
+      code: |
+        // Only the containers saved this time (or unchanged) move on; one that failed is tried again next week.
+        const prints = Object.assign({}, state.fingerprints || {});
+        (steps.each_container || []).forEach((c, i) => {
+          const it = steps.settings.containers[i];
+          if (c.live && c.live.fingerprint && (!c.saved || !c.saved.error)) prints[it.account + "/" + it.container] = c.live.fingerprint;
+        });
+        state.fingerprints = prints;
+        return { kept: Object.keys(prints).length };

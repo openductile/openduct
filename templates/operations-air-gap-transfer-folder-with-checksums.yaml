@@ -1,0 +1,52 @@
+format: 2
+name: Collect the day's approved files into a dated air-gap transfer folder with SHA-256 checksums
+description: >-
+  For sites that move files across an air gap by hand or by a one-way diode. Every night at 23:30 the files approved
+  during the day are copied into transfer/<date>/, with a SHA256SUMS list in the form sha256sum -c reads, so the other
+  side can prove each file arrived whole; the list's own checksum is kept in the run, to read out or write down. Each
+  approved file is then moved to sent/<date>/, so it is never sent twice. Nothing here reaches a network. Needs:
+  OpenDuct started with --files-root approved=<folder> and --files-root transfer=<folder>.
+category: Operations
+trigger:
+  schedule: { every: day, at: "23:30", timezone: Europe/Paris }
+# What a test runs on: an event as this trigger gives it.
+sample:
+  scheduled_at: "2026-12-03T22:30:00Z"
+steps:
+  - name: day
+    set:
+      # Change the time zone to your own: the day the files are filed under.
+      date: '{{ format_time(scheduled_at, "%Y-%m-%d", "Europe/Paris") }}'
+  - name: approved
+    storage: { action: list, root: approved, path: "", pattern: "*" }
+    retry: { attempts: 3, wait: 30s }
+  - name: files
+    for_each:
+      items: '{{ Filter(steps.approved.files, kind = "file") }}'
+      steps:
+        - name: read
+          storage: { action: read, root: approved, path: "{{ item.path }}" }
+          retry: { attempts: 3, wait: 30s }
+        - name: sum
+          file_details: { file: '{{ steps.read }}' }
+        - name: copy
+          storage: { action: write, root: transfer, path: '{{ steps.day.date & "/" & item.name }}', file: "{{ steps.read }}" }
+          retry: { attempts: 3, wait: 30s }
+        - name: done
+          storage: { action: move, root: approved, path: "{{ item.path }}", to: '{{ "sent/" & steps.day.date & "/" & item.name }}' }
+          retry: { attempts: 3, wait: 30s }
+  - where: "{{ CountRows(steps.files) > 0 }}"
+  - name: sums
+    set:
+      # One line a file, as sha256sum writes them: the checksum, two spaces, the name.
+      text: '{{ Concat(steps.files, sum.sha256 & "  " & sum.name, Char(10)) & Char(10) }}'
+  - name: list
+    convert: { format: text, text: "{{ steps.sums.text }}", name: SHA256SUMS }
+  - name: write_list
+    storage: { action: write, root: transfer, path: '{{ steps.day.date & "/SHA256SUMS" }}', file: "{{ steps.list }}" }
+    retry: { attempts: 3, wait: 30s }
+  - name: manifest
+    set:
+      # The list's own checksum: compared on the other side, it proves the list itself was not changed.
+      files: "{{ CountRows(steps.files) }}"
+      sha256: "{{ sha256(steps.sums.text) }}"

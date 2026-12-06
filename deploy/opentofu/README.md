@@ -23,10 +23,14 @@ tofu output studio
 - **Closed by default.** Kafka's port listens on the machine itself only; the studio's port (5480) and SSH are open
   only to the addresses given (`studio_cidrs`, `ssh_cidrs`). With none, reach the studio through an SSH tunnel, as
   `tofu output studio` says.
+- **The first account.** The studio listens for other machines, so its first account needs the setup token OpenDuct
+  wrote to its output at its start: on the machine, `sudo journalctl -u openduct | grep 'Setup token'`
+  ([the first account](../../docs/security.md#the-first-account)). Make that account before opening `studio_cidrs`
+  to anyone else.
 - **TLS.** The studio speaks plain HTTP on 5480. Before people or webhooks reach it from the internet, put a TLS
   proxy or the cloud's load balancer in front of it, give the name it is reached by (`studio_hosts`) and set
   `secure_cookies = true`.
-- **Upgrading.** On the machine, `sudo openduct-upgrade v0.1.3`: the release downloaded, its checksum checked,
+- **Upgrading.** On the machine, `sudo openduct-upgrade v0.2.0`: the release downloaded, its checksum checked,
   installed, and the service restarted; the one before stays as `/usr/local/bin/openduct.previous` for a rollback.
   Set `openduct_version` too, for the next machine made (Google's machines also run the start script at every
   boot). See [upgrading and rolling back](../../docs/deployment.md#upgrading-and-rolling-back).

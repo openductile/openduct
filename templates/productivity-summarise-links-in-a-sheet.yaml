@@ -1,3 +1,4 @@
+format: 2
 name: Summarise every link in a sheet
 description: >-
   For anyone collecting articles, competitors' pages or reading for later in a Google Sheet: put the links in column A
@@ -13,7 +14,7 @@ steps:
   - name: settings
     set:
       # Change this to your own spreadsheet.
-      spreadsheet: "'your-spreadsheet-id'"
+      spreadsheet: '{{ "your-spreadsheet-id" }}'
   - name: links
     google_sheets:
       credential: sheets
@@ -23,17 +24,18 @@ steps:
     retry: { attempts: 3, wait: 10s }
   - name: each_link
     for_each:
-      items: steps.links
+      items: '{{ steps.links }}'
       steps:
         - name: to_do
           if:
             # A link with no summary yet beside it.
-            when: size(item) > 0 && string(item[0]).trim() != '' && (size(item) < 3 || string(item[2]).trim() == '')
+            when: >-
+              {{ And(Len(item) > 0, TrimEnds(Text(item[0])) <> "", Or(Len(item) < 3, TrimEnds(Text(item[2])) = "")) }}
             then:
               - name: page
                 http:
                   method: GET
-                  url: "{{ string(item[0]).trim() }}"
+                  url: "{{ TrimEnds(Text(item[0])) }}"
                   headers: { Accept: "text/html" }
                   response: file
                   timeout: 20s
@@ -46,17 +48,17 @@ steps:
                 on_error: continue
               - name: readable
                 if:
-                  when: has(steps.page.body)
+                  when: '{{ Not(IsMissing(steps.page.body)) }}'
                   then:
                     - name: text
-                      extract_file: { file: steps.page.body, format: html }
+                      extract_file: { file: '{{ steps.page.body }}', format: html }
                     - name: gist
                       ai:
                         credential: model
                         system: >-
                           You sum up a web page for someone deciding whether to read it: two plain sentences, and its
                           topic in one or two words. Answer as JSON.
-                        prompt: "{{ steps.text.title }}\n\n{{ steps.text.text.substring(0, math.least(size(steps.text.text), 20000)) }}"
+                        prompt: "{{ steps.text.title }}\n\n{{ Mid(steps.text.text, 1, Min(Len(steps.text.text), 20000) - 0) }}"
                         schema:
                           type: object
                           properties:
@@ -70,7 +72,7 @@ steps:
                         action: set_rows
                         spreadsheet_id: "{{ steps.settings.spreadsheet }}"
                         # The row the link is on: the first link is on row 2.
-                        range: "Links!C{{ index + 2 }}:D{{ index + 2 }}"
+                        range: "Links!C{{ (index + 2) }}:D{{ (index + 2) }}"
                         rows: "[[has(steps.gist.json) ? steps.gist.json.summary : '', has(steps.gist.json) ? steps.gist.json.topic : '']]"
                       retry: { attempts: 3, wait: 10s }
                   else:
@@ -79,6 +81,6 @@ steps:
                         credential: sheets
                         action: set_rows
                         spreadsheet_id: "{{ steps.settings.spreadsheet }}"
-                        range: "Links!C{{ index + 2 }}:D{{ index + 2 }}"
+                        range: "Links!C{{ (index + 2) }}:D{{ (index + 2) }}"
                         rows: "[['(the page could not be read)', '']]"
                       retry: { attempts: 3, wait: 10s }

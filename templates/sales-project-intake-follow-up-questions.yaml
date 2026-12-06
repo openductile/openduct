@@ -1,3 +1,4 @@
+format: 2
 name: A project request form that asks its own follow-up questions
 description: >-
   A prospect describes their project on your form. A model reads it and finds what is missing to quote it - the
@@ -41,9 +42,15 @@ steps:
   - name: asked
     set:
       # Three questions, the model's first; a sound question of our own where it gave fewer.
-      q1: "steps.gaps.json.questions != null && size(steps.gaps.json.questions) > 0 ? steps.gaps.json.questions[0] : 'Is there anything else we should know?'"
-      q2: "steps.gaps.json.questions != null && size(steps.gaps.json.questions) > 1 ? steps.gaps.json.questions[1] : 'Who else will decide on this project?'"
-      q3: "steps.gaps.json.questions != null && size(steps.gaps.json.questions) > 2 ? steps.gaps.json.questions[2] : 'What budget do you have in mind?'"
+      q1: >-
+        {{ If(And(steps.gaps.json.questions <> Blank(), Len(steps.gaps.json.questions) > 0),
+        steps.gaps.json.questions[0], "Is there anything else we should know?") }}
+      q2: >-
+        {{ If(And(steps.gaps.json.questions <> Blank(), Len(steps.gaps.json.questions) > 1),
+        steps.gaps.json.questions[1], "Who else will decide on this project?") }}
+      q3: >-
+        {{ If(And(steps.gaps.json.questions <> Blank(), Len(steps.gaps.json.questions) > 2),
+        steps.gaps.json.questions[2], "What budget do you have in mind?") }}
   - name: ask_more
     email:
       credential: mail
@@ -69,12 +76,12 @@ steps:
       prompt: >-
         Request from {{ value.name }} ({{ value.company }}, {{ value.email }}): {{ value.project }}
         Wanted by: {{ value.when }}
-        {{ steps.more.timed_out ? 'They have not answered our follow-up questions yet.' : 'Q: ' + steps.asked.q1 + ' A: ' + steps.more.a1 + '\nQ: ' + steps.asked.q2 + ' A: ' + steps.more.a2 + '\nQ: ' + steps.asked.q3 + ' A: ' + steps.more.a3 }}
+        {{ If(steps.more.timed_out, "They have not answered our follow-up questions yet.", ((((((((((("Q: " & steps.asked.q1) & " A: ") & steps.more.a1) & Char(10) & "Q: ") & steps.asked.q2) & " A: ") & steps.more.a2) & Char(10) & "Q: ") & steps.asked.q3) & " A: ") & steps.more.a3)) }}
       max_tokens: 900
   - name: to_sales
     email:
       credential: mail
       to: sales@example.com
       reply_to: "{{ value.email }}"
-      subject: "New project: {{ value.company }} ({{ value.name }}){{ steps.more.timed_out ? ' - no answers yet' : '' }}"
+      subject: 'New project: {{ value.company }} ({{ value.name }}){{ If(steps.more.timed_out, " - no answers yet", "") }}'
       text: "{{ steps.brief.text }}"

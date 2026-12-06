@@ -43,8 +43,10 @@ app reaches only that. Gotify has two kinds of token, both sent as `X-Gotify-Key
 
 ## Tested
 
-Recorded exchanges made from the API description's schemas (`tests/`), with made-up values: both kinds of token, a
-list over two pages, the trigger's poll. Not run against a live Gotify server.
+Not run against a live account; tested against recorded exchanges.
+
+Recorded exchanges made from the API description's schemas (`tests/`), with made-up values: both kinds of token, a list
+over two pages, the trigger's poll.
 
 ```sh
 openduct app check apps/gotify --bar 80

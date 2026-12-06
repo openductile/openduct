@@ -1,0 +1,156 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Langfuse: written by hand from Langfuse's OpenAPI description, https://cloud.langfuse.com/generated/api/openapi.yml
+# (version 4, read 2026-12-04) - Basic Auth with the public and secret keys; the data regions cloud.langfuse.com (EU),
+# us., jp. and hipaa.cloud.langfuse.com; POST /api/public/otel/v1/traces (OTLP/HTTP JSON, x-langfuse-ingestion-version:
+# 4); GET /api/public/v2/observations (cursor in meta.cursor, limit up to 1,000, fields); POST /api/public/scores;
+# GET /api/public/v2/prompts/{name}; refusals with message - and the attribute mapping of
+# https://langfuse.com/integrations/native/opentelemetry.md (langfuse.observation.type, model.name, input, output,
+# usage_details, cost_details; langfuse.trace.name, langfuse.user.id, langfuse.session.id, langfuse.trace.metadata.*), and
+# prompt webhooks (https://langfuse.com/docs/prompt-management/features/webhooks-slack-integrations.md: x-langfuse-signature
+# t=<time>,v1=<HMAC-SHA256 hex of "<time>.<body>">).
+format: 2
+app: langfuse
+name: Langfuse
+category: ai
+description: "AI observability in Langfuse: an AI step or agent run recorded as a trace with its model, tokens, cost and time; observations found by name, user, session or time with their usage and cost; scores added; prompts read."
+docs: https://langfuse.com/docs/api-and-data-platform/features/public-api
+hosts: [cloud.langfuse.com, "*.cloud.langfuse.com"]
+base_url: 'https://{{ If(Or(IsBlank(credential.region), Lower(credential.region) = "eu"), "", Lower(credential.region) & ".") }}cloud.langfuse.com/api/public'
+sign_in:
+  - id: langfuse
+    label: A project's API keys
+    fields:
+      - { name: public_key, label: "Public key (Langfuse: the project's Settings → API Keys; pk-lf-...)" }
+      - { name: secret_key, label: "Secret key (sk-lf-...)", secret: true }
+      - { name: region, label: "Data region: eu (cloud.langfuse.com), us, jp or hipaa; eu when empty", optional: true }
+      - { name: webhook_secret, label: "The webhook's signing secret (only for the trigger; shown when the webhook is made)", secret: true, optional: true }
+    basic: { username: "{{ credential.public_key }}", password: "{{ credential.secret_key }}" }
+# Langfuse refuses with {message, code}.
+error: "status >= 400 && type(value) == map && has(value.message) ? string(value.message) : null"
+actions:
+  record_run:
+    label: Record an AI run as a trace
+    description: >-
+      One AI step or agent run recorded in Langfuse, at once: its name, model, what it was asked and answered, input
+      and output tokens, its cost in US dollars, when it started and ended, the user and session, and metadata; the
+      same trace id (32 hex characters, or any text, made into one) adds to the same trace.
+    write: true
+    method: POST
+    path: /otel/v1/traces
+    headers: { x-langfuse-ingestion-version: "4" }
+    inputs:
+      - { name: trace_id, label: "The trace's id: 32 hex characters, or any text such as a run's id (made into one)", required: true }
+      - { name: name, label: "Its name (such as the workflow's)", required: true }
+      - { name: started, label: "When it started (2026-12-04T09:30:12.250Z)", required: true }
+      - { name: ended, label: "When it ended", required: true }
+      - { name: type, label: "generation (one model call; the default) or agent (a run of several)" }
+      - { name: model, label: "The model (such as claude-sonnet-4-5)" }
+      - { name: input, label: "What it was asked" }
+      - { name: output, label: "What it answered" }
+      - { name: input_tokens, label: "Input tokens", kind: number }
+      - { name: output_tokens, label: "Output tokens", kind: number }
+      - { name: cost, label: "Its cost, in US dollars", kind: number }
+      - { name: user_id, label: "Who it was for (your user id)" }
+      - { name: session_id, label: "The conversation or session" }
+      - { name: failed, label: "It failed (marked as an error)", kind: boolean }
+      - { name: metadata, label: "Metadata to filter by (a record of texts)", kind: record }
+    send: >-
+      {{ With({ tid: If(regex_match(Lower(input.trace_id), "^[0-9a-f]{32}$"), Lower(input.trace_id), Left(sha256(input.trace_id), 32)),
+        nano: Text(Int(to_unix(parse_time(input.started)))) & format_time(parse_time(input.started), "%3f") & "000000",
+        nano_end: Text(Int(to_unix(parse_time(input.ended)))) & format_time(parse_time(input.ended), "%3f") & "000000",
+        texts: Filter(Table(
+          { k: "langfuse.observation.type", v: Lower(Coalesce(input.type, "generation")) },
+          { k: "langfuse.trace.name", v: input.name },
+          { k: "langfuse.observation.model.name", v: input.model },
+          { k: "langfuse.observation.input", v: input.input },
+          { k: "langfuse.observation.output", v: input.output },
+          { k: "langfuse.observation.usage_details", v: If(And(IsBlank(input.input_tokens), IsBlank(input.output_tokens)), Blank(),
+              to_json({ input: Coalesce(input.input_tokens, 0), output: Coalesce(input.output_tokens, 0), total: Coalesce(input.input_tokens, 0) + Coalesce(input.output_tokens, 0) })) },
+          { k: "langfuse.observation.cost_details", v: If(IsBlank(input.cost), Blank(), to_json({ total: input.cost })) },
+          { k: "langfuse.observation.level", v: If(Coalesce(input.failed, false), "ERROR", Blank()) },
+          { k: "langfuse.user.id", v: input.user_id },
+          { k: "langfuse.session.id", v: input.session_id }) As a, Not(IsBlank(a.v))) },
+        { resourceSpans: [ { resource: { attributes: [ { key: "service.name", value: { stringValue: "openduct" } } ] },
+          scopeSpans: [ { scope: { name: "openduct" },
+            spans: [ { traceId: tid, spanId: Left(sha256(tid & ":" & input.name & ":" & nano), 16), name: input.name, kind: 1,
+              startTimeUnixNano: nano, endTimeUnixNano: nano_end,
+              attributes: Flatten([ ForAll(texts As a, { key: a.k, value: { stringValue: Text(a.v) } }),
+                If(IsBlank(input.metadata), [], ForAll(keys(input.metadata) As m, { key: "langfuse.trace.metadata." & m, value: { stringValue: Text(get(input.metadata, m)) } })) ]),
+              status: { code: If(Coalesce(input.failed, false), 2, 1) } } ] } ] } ] }) }}
+    result: "{'recorded': status < 300, 'partial': type(value) == map && has(value.partialSuccess) ? value.partialSuccess : null}"
+    output: { recorded: boolean, partial: record }
+  find_observations:
+    label: Find observations
+    description: >-
+      Recorded AI calls, agent runs and their steps, newest first: by name, user, session, trace, type (GENERATION,
+      AGENT, SPAN, TOOL...) or start time; each with its model, tokens, cost, time taken and trace; up to 1,000.
+    method: GET
+    path: /v2/observations
+    inputs:
+      - { name: name, label: "Only this name's" }
+      - { name: user_id, label: "Only this user's" }
+      - { name: session_id, label: "Only this session's" }
+      - { name: trace_id, label: "Only this trace's" }
+      - { name: type, label: "Only this type: GENERATION, AGENT, SPAN, TOOL, EVENT..." }
+      - { name: from, label: "Started on or after (2026-12-01T00:00:00Z)" }
+      - { name: to, label: "Started before" }
+    query:
+      fields: "basic,time,model,usage,metadata"
+      limit: "100"
+      name: "{{ input.name }}"
+      userId: "{{ input.user_id }}"
+      sessionId: "{{ input.session_id }}"
+      traceId: "{{ input.trace_id }}"
+      type: "{{ input.type }}"
+      fromStartTime: "{{ input.from }}"
+      toStartTime: "{{ input.to }}"
+    items: value.data
+    next: "has(value.meta) && has(value.meta.cursor) && value.meta.cursor != null ? {'cursor': value.meta.cursor} : null"
+    max_pages: 10
+    output: { id: text, traceId: text, name: text, type: text, level: text, startTime: text, endTime: text, latency: number, model: text, usageDetails: record, costDetails: record, totalCost: number, userId: text, sessionId: text, traceName: text, metadata: record }
+  add_score:
+    label: Add a score
+    description: "A score on a trace or one of its observations - a number (0.8), a yes or no (1 or 0), or a category (good) - such as a person's thumbs up, with a comment."
+    write: true
+    method: POST
+    path: /scores
+    inputs:
+      - { name: trace_id, label: "The trace's id", required: true }
+      - { name: name, label: "The score's name (such as user_feedback)", required: true }
+      - { name: value, label: "Its value: a number, 1 or 0, or a category's text", required: true }
+      - { name: observation_id, label: "On this observation of the trace (its id)" }
+      - { name: comment, label: "A comment" }
+    send: >-
+      {{ [{ traceId: input.trace_id, observationId: input.observation_id, name: input.name,
+      value: If(IsNumeric(input.value), Value(input.value), Text(input.value)), comment: input.comment }] }}
+    result: "{'accepted': has(value.accepted) ? value.accepted : (status == 202 ? 1 : 0), 'rejected': has(value.rejected) ? value.rejected : 0, 'errors': has(value.errors) ? value.errors : []}"
+    output: { accepted: number, rejected: number, errors: list }
+  get_prompt:
+    label: Get a prompt
+    description: "A prompt kept in Langfuse, by its name: the production one, or a version or label; its text (or chat messages), version, labels and settings."
+    method: GET
+    path: "/v2/prompts/{{ url_encode(input.name) }}"
+    inputs:
+      - { name: name, label: "The prompt's name", required: true }
+      - { name: label, label: "Its label (production when empty)" }
+      - { name: version, label: "Or its version (a number)" }
+    query: { label: "{{ input.label }}", version: "{{ input.version }}" }
+    output: { name: text, type: text, prompt: text, version: number, labels: list, tags: list, config: record }
+triggers:
+  prompt_change:
+    label: A prompt version added, relabelled or deleted
+    description: >-
+      Each change to a prompt's versions that Langfuse's webhook sends - a new version (created), labels or tags moved
+      (updated; two events, one for the version gaining a label and one for the one losing it), or a version deleted -
+      signed with the webhook's secret. A run gets action and prompt: its name, version, labels, text and commit message.
+    inputs:
+      - { name: actions, label: "Which, separated by commas: created, updated, deleted", description: "all three when empty" }
+    webhook:
+      signature: { header: x-langfuse-signature, pairs: { signature: v1, time: t }, signed: "{time}.{body}" }
+      secret: webhook_secret
+      id: value.id
+      only: "has(value.type) && value.type == 'prompt-version' && (input.actions == null || value.action in input.actions.split(',').map(a, a.trim()))"
+      setup: >-
+        In Langfuse, the project's Prompts → Automations → Create automation: pick the prompt version actions, choose
+        Webhook, give this address, and put the signing secret it shows in the credential's webhook secret.

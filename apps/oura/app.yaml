@@ -1,0 +1,93 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Oura: written by hand from Oura's API v2 reference and its OpenAPI description (cloud.ouraring.com/v2/docs,
+# openapi-1.43.json, read 2026-12-04) and its Authentication page (cloud.ouraring.com/docs/authentication): OAuth 2.0
+# with a person signing in at Oura (authorize at cloud.ouraring.com/oauth/authorize, tokens at
+# api.ouraring.com/oauth/token, refresh tokens used once each), a User-Agent on every request,
+# GET /v2/usercollection/{daily_sleep, daily_readiness, daily_activity, sleep, workout, ...}?start_date&end_date with
+# {data, next_token}, and /heartrate by time. Personal access tokens ended in December 2025. Labels and descriptions
+# are our own words.
+format: 2
+app: oura
+name: Oura
+category: health
+description: "Your Oura ring's data: daily sleep, readiness and activity scores, each night's sleep (heart rate, HRV, stages), workouts, stress and SpO2, and heart rate through the day."
+docs: https://cloud.ouraring.com/v2/docs
+hosts: [api.ouraring.com]
+base_url: https://api.ouraring.com
+sign_in:
+  - id: oura
+    label: Sign in with Oura
+    oauth2:
+      authorize: https://cloud.ouraring.com/oauth/authorize
+      token: https://api.ouraring.com/oauth/token
+      scopes: [daily, heartrate, workout, tag, session, spo2]
+    headers:
+      Authorization: "Bearer {{ credential.access_token }}"
+      User-Agent: OpenDuct/1.0
+# A query Oura cannot read is answered 422 with FastAPI's {detail: [{loc, msg}]}; the others with no body.
+error: >-
+  status < 400 ? null
+  : (type(value) == map && has(value.detail)
+    ? (type(value.detail) == list ? value.detail.map(d, has(d.msg) ? d.msg : string(d)).join('; ') : string(value.detail))
+    : (status == 401 ? 'the sign-in has run out or was withdrawn: connect Oura again'
+      : (status == 403 ? 'Oura refused it: the person did not share this data, or their Oura membership has ended' : null)))
+actions:
+  list_data:
+    label: List daily scores, sleep or workouts
+    description: >-
+      One kind of the ring's data between two days: daily_sleep (the sleep score and its contributors),
+      daily_readiness (the readiness score, its contributors and the temperature deviation), daily_activity (score,
+      steps, calories), sleep (each sleep period: lowest and average heart rate, average HRV, durations, efficiency),
+      workout, daily_stress, daily_spo2, daily_resilience, session, tag, vO2_max, and more; every page.
+    method: GET
+    path: "/v2/usercollection/{{ input.kind }}"
+    inputs:
+      - { name: kind, label: "Which: daily_sleep, daily_readiness, daily_activity, sleep, workout, daily_stress, daily_spo2, daily_resilience, daily_cardiovascular_age, session, tag, enhanced_tag, vO2_max, sleep_time, rest_mode_period", required: true }
+      - { name: start_date, label: "From this day (YYYY-MM-DD)" }
+      - { name: end_date, label: "Up to this day (YYYY-MM-DD)" }
+    query:
+      start_date: "{{ input.start_date }}"
+      end_date: "{{ input.end_date }}"
+    items: value.data
+    next: "has(value.next_token) && value.next_token != null && value.next_token != '' ? {'next_token': value.next_token} : null"
+    max_pages: 20
+    output:
+      id: text
+      day: text
+      score: number
+      contributors: record
+      timestamp: text
+      temperature_deviation: number
+      type: text
+      bedtime_start: text
+      bedtime_end: text
+      total_sleep_duration: number
+      deep_sleep_duration: number
+      rem_sleep_duration: number
+      efficiency: number
+      lowest_heart_rate: number
+      average_heart_rate: number
+      average_hrv: number
+      steps: number
+      active_calories: number
+      activity: text
+      calories: number
+      distance: number
+      start_datetime: text
+      end_datetime: text
+  list_heart_rate:
+    label: Heart rate through the day
+    description: "Heart rate samples (beats a minute, with when and where from: awake, rest, sleep, workout) between two times; every page."
+    method: GET
+    path: /v2/usercollection/heartrate
+    inputs:
+      - { name: start_datetime, label: "From (such as 2026-12-04T00:00:00+01:00)", required: true }
+      - { name: end_datetime, label: "Up to (now when empty)" }
+    query:
+      start_datetime: "{{ input.start_datetime }}"
+      end_datetime: "{{ input.end_datetime }}"
+    items: value.data
+    next: "has(value.next_token) && value.next_token != null && value.next_token != '' ? {'next_token': value.next_token} : null"
+    max_pages: 20
+    output: { bpm: number, source: text, timestamp: text }

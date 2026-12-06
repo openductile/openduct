@@ -1,0 +1,64 @@
+format: 2
+name: Send each contact form answer to sales, support or billing
+description: >-
+  Each answer to your Typeform contact form goes where it belongs, by the topic the person chose and the words they
+  used: a pricing or demo question becomes a HubSpot deal for sales; an invoice, refund or payment question goes to
+  billing; anything else goes to support. Every person is added or updated as a HubSpot contact with their message as
+  a note, so the whole team sees the history, and each team is told in its own Slack channel. The rules are one
+  formula you can read and change. Nothing is sent to a model. Needs: a Typeform credential called typeform, a
+  HubSpot credential called hubspot, and a Slack credential called slack.
+category: Support
+trigger:
+  typeform: { when: new_answer, credential: typeform, form_id: AbCdEf12 }
+# What a test runs on: an answer as Typeform sends it (its form_response).
+sample:
+  form_id: AbCdEf12
+  token: a3a12ec67a1365927098a606107fac15
+  submitted_at: "2026-12-03T10:41:07Z"
+  answers:
+    - { type: text, text: Ann Berg, field: { id: f1, type: short_text, ref: name } }
+    - { type: email, email: ann.berg@harbourworks.example, field: { id: f2, type: email, ref: email } }
+    - { type: choice, choice: { label: Pricing }, field: { id: f3, type: multiple_choice, ref: topic } }
+    - { type: text, text: "We are 25 people - what would the Team plan cost per year, and can we pay by invoice?", field: { id: f4, type: long_text, ref: message } }
+steps:
+  - name: answer
+    set:
+      name: '{{ First(Filter(answers, field.ref = "name")).text }}'
+      email: '{{ Lower(Trim(First(Filter(answers, field.ref = "email")).email)) }}'
+      topic: '{{ Lower(Coalesce(First(Filter(answers, field.ref = "topic")).choice.label, "")) }}'
+      message: '{{ Coalesce(First(Filter(answers, field.ref = "message")).text, "") }}'
+  - name: route
+    set:
+      team: >-
+        {{ If(Or(steps.answer.topic = "pricing", steps.answer.topic = "demo", IsMatch(Lower(steps.answer.message), ".*(price|pricing|quote|demo|plan cost).*")), "sales",
+        If(Or(steps.answer.topic = "invoice", steps.answer.topic = "billing", IsMatch(Lower(steps.answer.message), ".*(invoice|refund|payment|charged|receipt).*")), "billing",
+        "support")) }}
+  - name: contact
+    hubspot:
+      action: upsert_contact
+      credential: hubspot
+      email: "{{ steps.answer.email }}"
+      firstname: '{{ First(Split(steps.answer.name, " ")) }}'
+      lastname: '{{ Trim(Mid(steps.answer.name, Len(First(Split(steps.answer.name, " "))) + 1, 200)) }}'
+    retry: { attempts: 3, wait: 30s }
+  - name: note
+    hubspot:
+      action: add_contact_note
+      credential: hubspot
+      contact_id: "{{ steps.contact.id }}"
+      body: '{{ "Contact form (" & Coalesce(steps.answer.topic, "no topic") & ", sent to " & steps.route.team & "): " & steps.answer.message }}'
+    retry: { attempts: 3, wait: 30s }
+  - name: sales
+    if:
+      when: '{{ steps.route.team = "sales" }}'
+      then:
+        - name: deal
+          hubspot: { action: create_deal, credential: hubspot, dealname: '{{ steps.answer.name & " - contact form" }}', contact_id: "{{ steps.contact.id }}" }
+          retry: { attempts: 3, wait: 30s }
+  - name: told
+    slack:
+      action: send
+      credential: slack
+      channel: '{{ "#" & steps.route.team }}'
+      text: '{{ "New from the contact form: *" & steps.answer.name & "* <" & steps.answer.email & ">" & Char(10) & "> " & steps.answer.message }}'
+    retry: { attempts: 3, wait: 10s }

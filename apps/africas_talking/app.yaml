@@ -1,0 +1,97 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Africa's Talking: written by hand from the vendor's own SDKs, as its documentation site (developers.africastalking.com)
+# could not be read by a program on 2026-12-04 - github.com/AfricasTalkingLtd/africastalking-python
+# (africastalking/Service.py, SMS.py, Application.py), africastalking-node.js and its other SDKs, with their
+# tests, read 2026-12-04: the apiKey header with Accept: application/json; https://api.africastalking.com/version1,
+# and https://api.sandbox.africastalking.com/version1 for the user name "sandbox"; POST /messaging as a form
+# {username, to (numbers separated by commas), message, from, bulkSMSMode: 1, enqueue: 1} answered
+# {SMSMessageData: {Message, Recipients: [{statusCode, number, status, cost, messageId}]}}; GET
+# /messaging?username=&lastReceivedId= answered {SMSMessageData: {Messages: [{id, linkId, text, to, from, date}]}};
+# GET /user?username= answered {UserData: {balance}}; refusals as plain text. Labels and descriptions are our own words.
+format: 2
+app: africas_talking
+name: Africa's Talking
+category: communication
+description: "Africa's Talking SMS across Kenya, Nigeria, Uganda, Tanzania, Rwanda, Malawi, Zambia and more: messages sent, the replies to your shortcode or number read, and the account's balance."
+docs: https://developers.africastalking.com/docs/sms/overview
+hosts: [api.africastalking.com, api.sandbox.africastalking.com]
+base_url: https://api.africastalking.com/version1
+sign_in:
+  - id: africas_talking_api_key
+    label: An app's user name and API key
+    fields:
+      - { name: username, label: "The app's user name (Africa's Talking → your app → Settings)" }
+      - { name: api_key, label: "The app's API key (Settings → API Key)", secret: true }
+    headers: { apiKey: "{{ credential.api_key }}", Accept: application/json }
+  - id: africas_talking_sandbox
+    label: The sandbox's API key (for testing; nothing is sent to phones)
+    base_url: https://api.sandbox.africastalking.com/version1
+    fields:
+      - { name: username, label: "The user name: sandbox" }
+      - { name: api_key, label: "The sandbox app's API key", secret: true }
+    headers: { apiKey: "{{ credential.api_key }}", Accept: application/json }
+# Africa's Talking refuses in plain text ("The supplied authentication is invalid"); a message no number took has each
+# recipient's status (InvalidPhoneNumber, InsufficientBalance ...).
+error: >-
+  status >= 400
+    ? (type(value) == string && size(value) > 0 && size(value) < 500 ? value : 'Africa\'s Talking refused the request (' + string(status) + ')')
+  : (type(value) == map && has(value.SMSMessageData) && has(value.SMSMessageData.Recipients)
+      && size(value.SMSMessageData.Recipients) > 0
+      && value.SMSMessageData.Recipients.all(r, int(r.statusCode) >= 400)
+      ? 'No number took the message: ' + value.SMSMessageData.Recipients.map(r, string(r.number) + ' ' + string(r.status)).join(', ')
+    : (type(value) == map && has(value.SMSMessageData) && has(value.SMSMessageData.Message)
+        && has(value.SMSMessageData.Recipients) && size(value.SMSMessageData.Recipients) == 0
+        ? string(value.SMSMessageData.Message) : null))
+actions:
+  send_sms:
+    label: Send an SMS
+    description: "A text message sent to one number or many, from your sender name or shortcode; gives each number's status, cost and message id (a number that did not take it says why)."
+    write: true
+    method: POST
+    path: /messaging
+    body: form
+    inputs:
+      - { name: to, label: "The numbers, with the country code (+254711000000), separated by commas", required: true }
+      - { name: message, label: "The message", required: true }
+      - { name: from, label: "Your sender name or shortcode (Africa's Talking's own by default)" }
+      - { name: queue, label: "Queue it - for sending to many numbers at once", kind: boolean }
+    send:
+      username: "{{ credential.username }}"
+      to: '{{ Substitute(input.to, " ", "") }}'
+      message: "{{ input.message }}"
+      from: "{{ input.from }}"
+      bulkSMSMode: "1"
+      enqueue: '{{ If(input.queue = true, "1", Blank()) }}'
+    items: value.SMSMessageData.Recipients
+    output: { number: text, status: text, statusCode: number, cost: text, messageId: text }
+  list_incoming:
+    label: List incoming messages
+    description: "Messages sent to your shortcode or number, oldest first, each with who sent it, its text and when; after a message's id, only those that came after it."
+    method: GET
+    path: /messaging
+    inputs:
+      - { name: after_id, label: "Only those after this message's id (all kept by default)", kind: number }
+    query: { username: "{{ credential.username }}", lastReceivedId: "{{ input.after_id }}" }
+    items: value.SMSMessageData.Messages
+    output: &incoming { id: number, from: text, to: text, text: text, date: text, linkId: text }
+  get_balance:
+    label: Get the balance
+    description: "What is left on the account, with its currency (KES 1785.50)."
+    method: GET
+    path: /user
+    query: { username: "{{ credential.username }}" }
+    result: value.UserData
+    output: { balance: text }
+triggers:
+  new_sms:
+    label: An incoming message
+    description: "Each message sent to your shortcode or number, asked for every few minutes."
+    poll:
+      method: GET
+      path: /messaging
+      query: { username: "{{ credential.username }}", lastReceivedId: "{{ input.cursor }}" }
+      items: value.SMSMessageData.Messages
+      id: string(item.id)
+      cursor: "size(items) > 0 ? string(items[size(items) - 1].id) : cursor"
+      every: 5m

@@ -1,0 +1,75 @@
+format: 2
+name: This week's episodes of your podcasts, three lines on each, every Friday by Gmail
+description: >-
+  Every Friday afternoon the new episodes of the podcasts on your list are looked up in their own feeds - every
+  podcast publishes one; its address is on the show's page or in your podcast app's "share" or "copy feed" - and a
+  model writes three lines on each from its show notes: what it covers, who is speaking, and whether it is worth the
+  hour for what you care about, with a verdict (listen, skim, skip). One email lists them, the most worth it first,
+  with each episode's link, so the weekend's listening is chosen in two minutes. Up to 25 episodes from
+  the last seven days; a feed that cannot be read that day is named at the end, and a week with nothing new sends
+  nothing. Only the episodes' titles and show notes go to the model. Needs: an AI credential called model and a Gmail
+  sign-in called gmail.
+category: AI
+trigger:
+  schedule: { every: week, on: [friday], at: "16:00", timezone: Europe/London }
+sample:
+  scheduled_at: "2026-12-04T16:00:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: your podcasts' feeds (with a name for each), what you care about, and where the
+      # email goes.
+      podcasts: >-
+        {{ [{name: "A small business podcast", url: "https://feeds.podcast.example/small-business.xml"},
+            {name: "A marketing show", url: "https://marketing-show.example/feed/podcast"},
+            {name: "A founders' interview show", url: "https://founders.example/rss"}] }}
+      interests: '{{ "growing a small service business: hiring, pricing, marketing on a small budget" }}'
+      to: '{{ "you@example.com" }}'
+  - name: each_podcast
+    for_each:
+      items: '{{ steps.settings.podcasts }}'
+      steps:
+        - name: feed
+          web: { action: feed, url: "{{ item.url }}", max_items: 10 }
+          on_error: continue
+          retry: { attempts: 2, wait: 30s }
+        - name: episodes_of
+          set:
+            name: '{{ item.name }}'
+            failed: '{{ Not(IsBlank(steps.feed.error)) }}'
+            episodes: >-
+              {{ ForAll(Filter(Coalesce(steps.feed.items, []) As i, And(Not(IsBlank(i.date)), diff_time(Now(), i.date, "days") < 7)) As e,
+              {show: item.name, title: Coalesce(e.title, "(no title)"), date: e.date, link: Coalesce(e.link, e.enclosure.url, ""),
+               notes: Left(regex_replace(Coalesce(e.content, e.summary, ""), "\s+", " "), 1200)}) }}
+  - name: week
+    set:
+      episodes: '{{ FirstN(Sort(Flatten(ForAll(steps.each_podcast As p, p.episodes_of.episodes)), parse_time(date), "desc"), 25) }}'
+      unread: '{{ Concat(Filter(ForAll(steps.each_podcast As p, p.episodes_of) As f, f.failed = true), name, ", ") }}'
+  - where: '{{ CountRows(steps.week.episodes) > 0 }}'
+  - name: listed
+    set:
+      text: >-
+        {{ Concat(steps.week.episodes, "# " & show & ": " & title & " (" & format_time(date, "%a %d %b") & ")" & Char(10) &
+        "Link: " & link & Char(10) & "Show notes: " & If(IsBlank(notes), "(none)", notes), Char(10) & Char(10)) }}
+  - name: verdicts
+    ai:
+      credential: model
+      system: >-
+        You help one busy listener choose podcast episodes. For each episode given, write exactly three short lines:
+        what it covers; who is speaking (only if the notes say); and whether it is worth an hour for someone
+        interested in the interests given, starting with LISTEN, SKIM or SKIP. Put the episodes in order, most worth
+        it first, each headed by its show and title, with its link under the three lines. Use only the show notes;
+        when they say little, say so. Plain text, nothing before or after.
+      prompt: '{{ "The listener is interested in: " & steps.settings.interests & Char(10) & Char(10) & steps.listed.text }}'
+      max_tokens: 2500
+    retry: { attempts: 2, wait: 30s }
+  - name: send
+    gmail:
+      action: send_email
+      credential: gmail
+      to: '{{ steps.settings.to }}'
+      subject: '{{ "This week''s podcast episodes (" & CountRows(steps.week.episodes) & ")" }}'
+      text: >-
+        {{ steps.verdicts.text & If(IsBlank(steps.week.unread), "", Char(10) & Char(10) & "Not read this week: " &
+        steps.week.unread) }}
+    retry: { attempts: 3, wait: 30s }

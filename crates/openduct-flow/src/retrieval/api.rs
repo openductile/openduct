@@ -83,7 +83,8 @@ pub(crate) async fn embed(
         fields.insert("input".to_owned(), Value::list(input));
         let request = crate::apps::request("embed", credential, &fields)?;
         let asked = Instant::now();
-        let answer = effects.http(request).await?;
+        // The texts embedded have their personal data and secrets masked, as every model's request.
+        let answer = crate::masking::send(effects, request).await?;
         if shown(&answer) {
             return Ok((Vectors::Shown(answer), millis(started)));
         }
@@ -148,9 +149,8 @@ pub(crate) async fn rerank(
     if model.trim().is_empty() {
         return Err("rerank.model: the rerank model to ask".to_owned());
     }
-    let answer = effects
-        .http(rerank_request(credential, model, query, documents, top_n)?)
-        .await?;
+    let request = rerank_request(credential, model, query, documents, top_n)?;
+    let answer = crate::masking::send(effects, request).await?;
     if shown(&answer) {
         return Ok(None);
     }

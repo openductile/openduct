@@ -62,5 +62,6 @@ Written by hand from Google's API Discovery documents, fetched on 2026-11-27:
 
 ## Tested
 
-Recorded exchanges built from Google's documented requests and answers (`tests/`), with made-up values. Not run
-against a live Google Analytics property.
+Not run against a live account; tested against recorded exchanges.
+
+Recorded exchanges built from Google's documented requests and answers (`tests/`), with made-up values.

@@ -1,0 +1,97 @@
+format: 2
+name: Keep a Facebook Custom Audience of your paying customers up to date
+description: >-
+  Every morning, the customers who paid a Stripe invoice since the last run are put into a Facebook Custom Audience,
+  and those whose subscription ended are taken out - so your Meta ads can leave out the people already paying (or
+  find more people like them). Each email (lower-cased) and phone (when written with its country code, +49 ...) is
+  turned into a SHA-256 hash inside this workflow, and only the hashes go to Meta - never the addresses themselves.
+  Someone whose subscription ended but who still pays for another is taken out until their next paid invoice puts
+  them back. Stripe keeps events for 30 days: a workflow switched off for longer misses what happened meanwhile.
+  Nothing is sent to a model. Needs: a Stripe credential called stripe (a restricted key that may read events and
+  customers) and a Facebook Custom Audiences credential called facebook_audiences (a system user's token with
+  ads_management; a customer-list audience made first, with Meta's Custom Audience terms accepted).
+category: Finance
+trigger:
+  schedule: { every: day, at: "05:30", timezone: UTC }
+sample:
+  scheduled_at: "2026-12-04T05:30:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the customer-list audience's id (List my audiences in the Facebook Custom
+      # Audiences app).
+      audience_id: '{{ "23851234567890123" }}'
+  # Where the last run stopped; the first run looks back one day.
+  - name: last
+    state: { get: [last_sync] }
+  - name: window
+    set:
+      since: '{{ Coalesce(steps.last.last_sync, Text(add_time(Now(), -1, "days"))) }}'
+      until: "{{ Text(Now()) }}"
+  - name: paid
+    stripe: { action: list_events, credential: stripe, type: invoice.paid, since: "{{ steps.window.since }}" }
+    retry: { attempts: 3, wait: 30s }
+  - name: ended
+    stripe: { action: list_events, credential: stripe, type: customer.subscription.deleted, since: "{{ steps.window.since }}" }
+    retry: { attempts: 3, wait: 30s }
+  - name: payers
+    set:
+      # One row a customer, from the invoice: the email lower-cased and trimmed, the phone as its digits with the
+      # country code - hashed here, so only the hashes leave.
+      people: >-
+        {{ Filter(ForAll(Coalesce(steps.paid, []) As e,
+             With({ m: Lower(Trim(Coalesce(e.data.object.customer_email, ""))), p: Trim(Coalesce(e.data.object.customer_phone, "")) },
+               { customer: e.data.object.customer,
+                 email_sha256: If(IsBlank(m), "", sha256(m)),
+                 phone_sha256: If(Left(p, 1) = "+", sha256(regex_replace(p, "[^0-9]", "")), "") })),
+           Or(email_sha256 <> "", phone_sha256 <> "")) }}
+  - name: added
+    if:
+      when: "{{ CountRows(steps.payers.people) > 0 }}"
+      then:
+        - name: add
+          facebook_custom_audiences:
+            action: add_people
+            credential: facebook_audiences
+            audience_id: "{{ steps.settings.audience_id }}"
+            people: "{{ steps.payers.people }}"
+          retry: { attempts: 3, wait: 30s }
+  - name: leavers
+    set:
+      # Customers whose subscription ended, unless they also paid in the same window.
+      ids: >-
+        {{ With({ paying: ForAll(steps.payers.people As q, q.customer) },
+           Filter(ForAll(Distinct(ForAll(Coalesce(steps.ended, []) As e, Coalesce(e.data.object.customer, ""))) As c, c),
+             And(Not(IsBlank(Value)), Not(Value in paying)))) }}
+  - name: each_leaver
+    for_each:
+      items: "{{ FirstN(steps.leavers.ids, 500) }}"
+      steps:
+        - name: customer
+          stripe: { action: get_customer, credential: stripe, customer_id: "{{ item }}" }
+          retry: { attempts: 3, wait: 30s }
+          on_error: continue
+        - name: hashes
+          set:
+            row: >-
+              {{ With({ m: Lower(Trim(Coalesce(steps.customer.email, ""))), p: Trim(Coalesce(steps.customer.phone, "")) },
+                 { email_sha256: If(IsBlank(m), "", sha256(m)),
+                   phone_sha256: If(Left(p, 1) = "+", sha256(regex_replace(p, "[^0-9]", "")), "") }) }}
+  - name: taken_out
+    set:
+      people: >-
+        {{ Filter(ForAll(steps.each_leaver As l, l.hashes.row), Or(email_sha256 <> "", phone_sha256 <> "")) }}
+  - name: removed
+    if:
+      when: "{{ CountRows(steps.taken_out.people) > 0 }}"
+      then:
+        - name: remove
+          facebook_custom_audiences:
+            action: remove_people
+            credential: facebook_audiences
+            audience_id: "{{ steps.settings.audience_id }}"
+            people: "{{ steps.taken_out.people }}"
+          retry: { attempts: 3, wait: 30s }
+  - name: remember
+    state:
+      set: { last_sync: "{{ steps.window.until }}" }

@@ -1,0 +1,76 @@
+format: 2
+name: A weekly summary of a repository's open issues, written by Gemini CLI and posted in Slack
+description: >-
+  Every Monday morning the open issues of a GitHub repository (pull requests left out) are handed to Gemini CLI on
+  your own machine, which groups them by theme - what keeps coming up, what is blocked, what looks like quick
+  wins - and says how old they are. The summary goes to a Slack channel with the counts worked out by the workflow
+  itself: how many are open, how many are older than 30 days, and how many came in last week. Only each issue's
+  number, title, labels, age, comment count and the start of its text go to Gemini - not who opened it - with email
+  addresses hidden. Needs: a GitHub credential called github, the gemini program allowed on this machine
+  (openduct start --allow-commands --command gemini=/usr/local/bin/gemini), a bearer credential called gemini
+  holding a Gemini API key as its token, and a Slack credential called slack.
+category: Engineering
+trigger:
+  schedule: { every: week, on: [monday], at: "08:00", timezone: Europe/Amsterdam }
+sample:
+  scheduled_at: "2026-12-07T07:00:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own.
+      owner: '{{ "harbour-works" }}'
+      repo: '{{ "booking-site" }}'
+      channel: '{{ "#engineering" }}'
+  - name: issues
+    github: { action: list_issues, credential: github, owner: "{{ steps.settings.owner }}", repo: "{{ steps.settings.repo }}", state: open }
+    retry: { attempts: 3, wait: 30s }
+  - name: open
+    set:
+      # GitHub lists pull requests as issues too: they are left out.
+      list: '{{ Filter(Coalesce(steps.issues, []) As i, IsBlank(i.pull_request)) }}'
+  - name: counts
+    set:
+      total: "{{ CountRows(steps.open.list) }}"
+      stale: '{{ CountRows(Filter(steps.open.list As i, diff_time(Now(), Coalesce(i.created_at, Now()), "days") > 30)) }}'
+      new: '{{ CountRows(Filter(steps.open.list As i, diff_time(Now(), Coalesce(i.created_at, Now()), "days") <= 7)) }}'
+      text: >-
+        {{ Concat(FirstN(steps.open.list, 300) As i,
+        "#" & i.number & " " & i.title &
+        " [labels: " & Concat(Coalesce(i.labels, []) As l, l.name, ", ") & "]" &
+        " (" & diff_time(Now(), Coalesce(i.created_at, Now()), "days") & " days old, " & Coalesce(i.comments, 0) & " comments)" &
+        Char(10) & "  " & regex_replace(Left(Substitute(Coalesce(i.body, ""), Char(10), " "), 300), "[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+[.][A-Za-z]{2,}", "[email]"),
+        Char(10)) }}
+  - where: "{{ steps.counts.total > 0 }}"
+  - name: summary
+    command:
+      program: gemini
+      args:
+        - "--prompt"
+        - >-
+          The input is the list of open issues of a software project, one a line with its labels, age and comments.
+          Group them into at most six themes; for each theme give one line on what it is about and the issue numbers.
+          Then say which look blocked or forgotten (old, no comments) and which look like quick wins. Plain text for
+          Slack, at most 25 lines, no headings with #, nothing the issues do not say.
+        - "--output-format"
+        - json
+      input: "{{ steps.counts.text }}"
+      secrets: { GEMINI_API_KEY: gemini.token }
+      timeout: 5m
+      # What a test run gives instead of running it.
+      sample:
+        exit_code: 0
+        stdout: >-
+          {"response": "Checkout (5): payment errors on mobile Safari #212 #230, coupon codes #198 #241 #244.\nBlocked or forgotten: #145 and #151, over 60 days with no comments.\nQuick wins: #239 (typo on the cart page), #247 (wrong footer link).", "stats": {}}
+        stderr: ""
+  - name: answer
+    set:
+      text: '{{ Coalesce(parse_json(steps.summary.stdout).response, steps.summary.stdout) }}'
+  - name: posted
+    slack:
+      action: send
+      credential: slack
+      channel: "{{ steps.settings.channel }}"
+      text: >-
+        {{ ":clipboard: *Open issues in " & steps.settings.owner & "/" & steps.settings.repo & "*: " & steps.counts.total & " open, " &
+        steps.counts.stale & " older than 30 days, " & steps.counts.new & " new in the last week." & Char(10) & Char(10) & steps.answer.text }}
+    retry: { attempts: 3, wait: 30s }

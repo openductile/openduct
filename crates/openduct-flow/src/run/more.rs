@@ -1,7 +1,7 @@
 // Copyright 2026 Ductile AI, Inc
 // SPDX-License-Identifier: Apache-2.0
 
-//! The work of the steps that shape a run's data: list tools, group, merge, date and time, and a webhook's answer.
+//! The work of the steps that shape a run's data: list tools, group, date and time, and a webhook's answer.
 //! Each is worked out from the run's names alone, reaching nothing outside.
 
 use std::cmp::Ordering;
@@ -13,12 +13,12 @@ use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
 use serde_json::json;
 
-use crate::model::{Aggregate, DateTimeOps, GroupOps, ListOps, MergeMode};
+use crate::model::{Aggregate, DateTimeOps, GroupOps, ListOps};
 
-/// The most items a list step keeps, or a merge makes.
+/// The most items a list step keeps.
 const MAX: usize = crate::run::MAX_ITEMS;
 
-fn list_of(value: Value, what: &str) -> Result<Vec<Value>, String> {
+pub(super) fn list_of(value: Value, what: &str) -> Result<Vec<Value>, String> {
     match value {
         Value::List(items) => Ok(items.as_ref().clone()),
         Value::Null => Ok(Vec::new()),
@@ -26,7 +26,7 @@ fn list_of(value: Value, what: &str) -> Result<Vec<Value>, String> {
     }
 }
 
-fn kind_of(v: &Value) -> &'static str {
+pub(super) fn kind_of(v: &Value) -> &'static str {
     match v {
         Value::Null => "nothing",
         Value::Bool(_) => "true or false",
@@ -175,75 +175,6 @@ pub(super) fn group(ops: &GroupOps, env: &Env<'_>) -> Result<Value, String> {
         out.push(Value::record(record));
     }
     Ok(Value::list(out))
-}
-
-pub(super) fn merge(
-    of: &[Compiled],
-    mode: MergeMode,
-    key: Option<&str>,
-    env: &Env<'_>,
-) -> Result<Value, String> {
-    let mut parts = Vec::with_capacity(of.len());
-    for (i, expr) in of.iter().enumerate() {
-        parts.push(expr.evaluate(env).map_err(|e| format!("of[{i}]: {e}"))?);
-    }
-    match mode {
-        MergeMode::Append => {
-            let mut out = Vec::new();
-            for part in parts {
-                match part {
-                    Value::List(items) => out.extend(items.iter().cloned()),
-                    Value::Null => {}
-                    // A record (a branch's result, say) is one more item.
-                    other => out.push(other),
-                }
-            }
-            out.truncate(MAX);
-            Ok(Value::list(out))
-        }
-        MergeMode::Fields => {
-            let mut out = Record::new();
-            for (i, part) in parts.into_iter().enumerate() {
-                match part {
-                    Value::Record(fields) => {
-                        for (k, v) in fields.iter() {
-                            out.insert(k.clone(), v.clone());
-                        }
-                    }
-                    Value::Null => {}
-                    other => return Err(format!("of[{i}]: a record to merge, not {}", kind_of(&other))),
-                }
-            }
-            Ok(Value::record(out))
-        }
-        MergeMode::Key => {
-            let key = key.unwrap_or("id");
-            let mut order: Vec<String> = Vec::new();
-            let mut joined: BTreeMap<String, Record> = BTreeMap::new();
-            for (i, part) in parts.into_iter().enumerate() {
-                for item in list_of(part, &format!("of[{i}]"))? {
-                    let Value::Record(fields) = item else {
-                        return Err(format!("of[{i}]: records to join, each with {key}"));
-                    };
-                    let id = fields.get(key).map_or_else(|| "null".to_owned(), Value::to_json);
-                    let into = joined.entry(id.clone()).or_insert_with(|| {
-                        order.push(id);
-                        Record::new()
-                    });
-                    for (k, v) in fields.iter() {
-                        into.insert(k.clone(), v.clone());
-                    }
-                }
-            }
-            let out: Vec<Value> = order
-                .into_iter()
-                .filter_map(|id| joined.remove(&id))
-                .take(MAX)
-                .map(Value::record)
-                .collect();
-            Ok(Value::list(out))
-        }
-    }
 }
 
 pub(super) fn datetime(ops: &DateTimeOps, env: &Env<'_>) -> Result<Value, String> {

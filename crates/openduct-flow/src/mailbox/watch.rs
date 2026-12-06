@@ -83,7 +83,7 @@ pub(crate) fn parse(s: &Map<String, Json>) -> Result<MailWatch, String> {
     let text = |name: &str| -> Result<Option<String>, String> {
         match s.get(name) {
             None | Some(Json::Null) => Ok(None),
-            Some(Json::String(t)) if t.contains("{{") => Err(format!(
+            Some(Json::String(t)) if crate::template::is_worked_out(t) => Err(format!(
                 "mailbox.{name}: a trigger's settings are values: there is no event yet to work them out of"
             )),
             Some(Json::String(t)) if t.len() > 1000 => {

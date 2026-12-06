@@ -1,3 +1,4 @@
+format: 2
 name: The key terms of each signed contract, with its notice deadline
 description: >-
   When your e-signature or document system posts a signed contract to this workflow's webhook ({"document_id",
@@ -16,18 +17,18 @@ sample:
   uploaded_by: dana.okoro@example.com
   pdf_base64: JVBERi0xLjQKMSAwIG9iago8PCAvVHlwZSAvQ2F0YWxvZyAvUGFnZXMgMiAwIFIgPj4KZW5kb2JqCjIgMCBvYmoKPDwgL1R5cGUgL1BhZ2VzIC9LaWRzIFszIDAgUl0gL0NvdW50IDEgPj4KZW5kb2JqCjMgMCBvYmoKPDwgL1R5cGUgL1BhZ2UgL1BhcmVudCAyIDAgUiAvTWVkaWFCb3ggWzAgMCA1OTUgODQyXSAvUmVzb3VyY2VzIDw8IC9Gb250IDw8IC9GMSA1IDAgUiA+PiA+PiAvQ29udGVudHMgNCAwIFIgPj4KZW5kb2JqCjQgMCBvYmoKPDwgL0xlbmd0aCA1MTcgPj4Kc3RyZWFtCkJUCi9GMSAxMSBUZgo1MCA3ODAgVGQKMTQgVEwKKE1BU1RFUiBTRVJWSUNFUyBBR1JFRU1FTlQpIFRqClQqIChCZXR3ZWVuIFF1aWxsZmllbGQgQW5hbHl0aWNzIEluYy4gXChQcm92aWRlclwpIGFuZCBIYXJib3IgJiBQaW5lIE91dGZpdHRlcnMgTExDIFwoQ3VzdG9tZXJcKS4pIFRqClQqIChFZmZlY3RpdmUgZGF0ZTogMjAyNi0wMS0xNS4gSW5pdGlhbCB0ZXJtOiAyNCBtb250aHMuKSBUagpUKiAoUmVuZXdzIGF1dG9tYXRpY2FsbHkgZm9yIDEyLW1vbnRoIHRlcm1zIHVubGVzcyBlaXRoZXIgcGFydHkgZ2l2ZXMgNjAgZGF5cyB3cml0dGVuIG5vdGljZS4pIFRqClQqIChGZWVzOiA0LDgwMCBVU0QgYSBtb250aCwgaW52b2ljZWQgbW9udGhseSwgbmV0IDMwLikgVGoKVCogKExpYWJpbGl0eSBpcyBjYXBwZWQgYXQgdGhlIGZlZXMgcGFpZCBpbiB0aGUgMTIgbW9udGhzIGJlZm9yZSB0aGUgY2xhaW0uKSBUagpUKiAoR292ZXJuZWQgYnkgdGhlIGxhd3Mgb2YgdGhlIFN0YXRlIG9mIERlbGF3YXJlLikgVGoKRVQKZW5kc3RyZWFtCmVuZG9iago1IDAgb2JqCjw8IC9UeXBlIC9Gb250IC9TdWJ0eXBlIC9UeXBlMSAvQmFzZUZvbnQgL0hlbHZldGljYSA+PgplbmRvYmoKeHJlZgowIDYKMDAwMDAwMDAwMCA2NTUzNSBmIAowMDAwMDAwMDA5IDAwMDAwIG4gCjAwMDAwMDAwNTggMDAwMDAgbiAKMDAwMDAwMDExNSAwMDAwMCBuIAowMDAwMDAwMjQxIDAwMDAwIG4gCjAwMDAwMDA4MDkgMDAwMDAgbiAKdHJhaWxlcgo8PCAvU2l6ZSA2IC9Sb290IDEgMCBSID4+CnN0YXJ0eHJlZgo4NzkKJSVFT0YK
 steps:
-  - where: value.pdf_base64 != null && value.pdf_base64 != ''
+  - where: '{{ And(value.pdf_base64 <> Blank(), value.pdf_base64 <> "") }}'
   - name: file
-    convert: { format: base64, base64: value.pdf_base64, name: "{{ value.name }}" }
+    convert: { format: base64, base64: '{{ value.pdf_base64 }}', name: "{{ value.name }}" }
   - name: pdf
-    extract_file: { file: steps.file, format: pdf }
+    extract_file: { file: '{{ steps.file }}', format: pdf }
   - name: terms
     ai:
       credential: model
       system: >-
         You read contracts for a legal team and pull out their key terms exactly as written. Days as YYYY-MM-DD. If
         the contract does not say something, leave it empty (0 for numbers); never guess.
-      prompt: "{{ steps.pdf.text.substring(0, math.least(size(steps.pdf.text), 150000)) }}"
+      prompt: "{{ Mid(steps.pdf.text, 1, Min(Len(steps.pdf.text), 150000) - 0) }}"
       schema:
         type: object
         properties:
@@ -69,7 +70,7 @@ steps:
       sheet: Contracts
       values:
         - "{{ value.document_id }}"
-        - "{{ has(steps.terms.json.parties) && steps.terms.json.parties != null ? steps.terms.json.parties.join('; ') : '' }}"
+        - '{{ If(And(Not(IsMissing(steps.terms.json.parties)), (steps.terms.json.parties <> Blank())), Concat(steps.terms.json.parties, Value, "; "), "") }}'
         - "{{ steps.terms.json.start }}"
         - "{{ steps.dates.ends }}"
         - "{{ steps.terms.json.auto_renews }}"
@@ -84,15 +85,15 @@ steps:
       action: send_email
       credential: mail
       to: legal@example.com
-      subject: "Signed: {{ value.name }}{{ steps.dates.notice_by != '' ? ' - notice by ' + steps.dates.notice_by : '' }}"
+      subject: 'Signed: {{ value.name }}{{ If((steps.dates.notice_by <> ""), (" - notice by " & steps.dates.notice_by), "") }}'
       text: |-
-        Parties: {{ has(steps.terms.json.parties) && steps.terms.json.parties != null ? steps.terms.json.parties.join('; ') : '' }}
+        Parties: {{ If(And(Not(IsMissing(steps.terms.json.parties)), (steps.terms.json.parties <> Blank())), Concat(steps.terms.json.parties, Value, "; "), "") }}
         From {{ steps.terms.json.start }} for {{ steps.terms.json.term_months }} months, ending {{ steps.dates.ends }}.
         Renews on its own: {{ steps.terms.json.auto_renews }}. Notice: {{ steps.terms.json.notice_days }} days - give it by {{ steps.dates.notice_by }}.
         Fees: {{ steps.terms.json.fees }}
         Liability cap: {{ steps.terms.json.liability_cap }}
         Law: {{ steps.terms.json.governing_law }}
-        To look at: {{ has(steps.terms.json.unusual) && steps.terms.json.unusual != null && size(steps.terms.json.unusual) > 0 ? steps.terms.json.unusual.join('; ') : 'nothing noted' }}
+        To look at: {{ If(And(And(Not(IsMissing(steps.terms.json.unusual)), (steps.terms.json.unusual <> Blank())), (Len(steps.terms.json.unusual) > 0)), Concat(steps.terms.json.unusual, Value, "; "), "nothing noted") }}
 
         Uploaded by {{ value.uploaded_by }} ({{ value.document_id }}).
     retry: { attempts: 3, wait: 10s }

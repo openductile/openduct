@@ -1,0 +1,47 @@
+format: 2
+name: Store each Stripe event exactly as received before anything acts on it
+description: >-
+  Every Stripe event (its signature checked by the trigger) is first written to PostgreSQL exactly as it came - its
+  id, type, when Stripe made it, the API version and the whole event as JSONB - and only then handed to the
+  stripe.events topic, where your billing, fulfilment and accounting workflows start. A delivery Stripe sends again
+  is stored once and not handed on twice, the events table answers "what did Stripe tell us, and when?" for an audit
+  or a dispute, and a handler you fix later can be run again on what is stored. Nothing is sent to a model. Needs: a
+  Stripe credential called stripe, and a PostgreSQL credential called billing_db with a stripe_events table (id
+  primary key, type, created_at, api_version, body jsonb, received_at).
+category: Finance
+trigger:
+  stripe: { when: event, credential: stripe, events: "*" }
+# What a test runs on: an event as Stripe sends it.
+sample:
+  id: evt_1QhX9k2eZvKYlo2C
+  object: event
+  type: invoice.paid
+  api_version: "2025-03-31.basil"
+  created: 1796461200
+  livemode: true
+  data: { object: { id: in_1QhX9j2eZvKYlo2C, object: invoice, amount_paid: 11900, currency: eur } }
+steps:
+  - name: stored
+    postgres:
+      credential: billing_db
+      sql: >-
+        INSERT INTO stripe_events (id, type, created_at, api_version, body, received_at)
+        VALUES (:id, :type, to_timestamp(:created::bigint), :version, :body::jsonb, now())
+        ON CONFLICT (id) DO NOTHING RETURNING id
+      params:
+        id: "{{ id }}"
+        type: "{{ type }}"
+        created: "{{ created }}"
+        version: '{{ Coalesce(api_version, "") }}'
+        body: "{{ to_json(value) }}"
+    retry: { attempts: 5, wait: 30s }
+  # A test run sends nothing to the database, so it has no row back; a real run hands on only what was new.
+  - name: new
+    set:
+      yes: '{{ Or(CountRows(Coalesce(steps.stored.rows, [])) > 0, steps.stored.test = "not run") }}'
+  - where: "{{ steps.new.yes }}"
+  - name: handed
+    topic:
+      name: stripe.events
+      key: '{{ Coalesce(data.object.customer, data.object.id, id) }}'
+      value: "{{ value }}"

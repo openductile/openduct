@@ -1,0 +1,103 @@
+format: 2
+name: File Zoho Mail invoices and receipts in the right folder by sender
+description: >-
+  Each email that comes into your Zoho Mail inbox with an attachment and a word like invoice, receipt or bill in its
+  subject has its attached files saved in Google Drive, in your Finance folder, under a folder for the sender and one
+  for the month - such as Finance / northwind-paper / 2026-12 - made the first time they are needed. Your bookkeeper
+  finds every supplier's paperwork in one place, by month, without opening the mailbox. Only documents are saved (PDF,
+  XML, spreadsheets and Word files, as set below), so logos in email signatures stay out. Nothing is sent to a model.
+  Needs: a Zoho Mail sign-in called zoho_mail (for your Zoho data centre) and a Google Drive credential called
+  google_drive.
+category: Finance
+trigger:
+  zoho_mail:
+    when: new_email
+    credential: zoho_mail
+    # Change these to your own: your mail account's id and the folder watched (from Zoho Mail's List my mail
+    # accounts and List folders).
+    account_id: "2560636000000008002"
+    folder_id: "2560636000000008014"
+    with_attachments: "true"
+# What a test runs on: an email as the trigger gives it.
+sample:
+  messageId: "1709876210189100007"
+  folderId: "2560636000000008014"
+  sender: Northwind Paper
+  fromAddress: billing@northwind-paper.example
+  subject: Invoice INV-20418
+  summary: Please find attached invoice INV-20418 for November.
+  receivedTime: "1796372530144"
+  hasAttachment: "1"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the mail account's id (as in the trigger), the Finance folder in Google Drive (its
+      # id, the end of its address), the words that mark a bill, and the kinds of file kept.
+      account_id: '{{ "2560636000000008002" }}'
+      finance_folder_id: '{{ "1Fin4nceF0lderIdFromItsAddress" }}'
+      words: '{{ "invoice|receipt|bill|statement|credit note|payment" }}'
+      kinds: '{{ "pdf|xml|csv|xls|xlsx|doc|docx" }}'
+  - where: '{{ Not(IsBlank(regex_extract(Lower(Coalesce(value.subject, "") & " " & Coalesce(value.summary, "")), steps.settings.words))) }}'
+  - name: route
+    set:
+      # billing@northwind-paper.example becomes northwind-paper; the month is the one the email came in.
+      sender: '{{ regex_replace(Lower(Coalesce(regex_extract(value.fromAddress, "@([^.>]+)", 1), "unknown-sender")), "[^a-z0-9]+", "-") }}'
+      month: '{{ format_time(from_unix(Int(Value(value.receivedTime) / 1000)), "%Y-%m") }}'
+  - name: sender_found
+    google_drive:
+      action: find_files
+      credential: google_drive
+      q: >-
+        {{ "name = '" & steps.route.sender & "' and mimeType = 'application/vnd.google-apps.folder' and '" &
+        steps.settings.finance_folder_id & "' in parents and trashed = false" }}
+    retry: { attempts: 3, wait: 30s }
+  - name: sender_new
+    if:
+      when: "{{ CountRows(Coalesce(steps.sender_found, [])) = 0 }}"
+      then:
+        - name: make_sender
+          google_drive: { action: make_folder, credential: google_drive, name: "{{ steps.route.sender }}", parent_id: "{{ steps.settings.finance_folder_id }}" }
+          retry: { attempts: 3, wait: 30s }
+  - name: sender_folder
+    set:
+      id: "{{ If(CountRows(Coalesce(steps.sender_found, [])) > 0, First(steps.sender_found).id, steps.make_sender.id) }}"
+  - name: month_found
+    google_drive:
+      action: find_files
+      credential: google_drive
+      q: >-
+        {{ "name = '" & steps.route.month & "' and mimeType = 'application/vnd.google-apps.folder' and '" &
+        steps.sender_folder.id & "' in parents and trashed = false" }}
+    retry: { attempts: 3, wait: 30s }
+  - name: month_new
+    if:
+      when: "{{ CountRows(Coalesce(steps.month_found, [])) = 0 }}"
+      then:
+        - name: make_month
+          google_drive: { action: make_folder, credential: google_drive, name: "{{ steps.route.month }}", parent_id: "{{ steps.sender_folder.id }}" }
+          retry: { attempts: 3, wait: 30s }
+  - name: month_folder
+    set:
+      id: "{{ If(CountRows(Coalesce(steps.month_found, [])) > 0, First(steps.month_found).id, steps.make_month.id) }}"
+  - name: attachments
+    zoho_mail: { action: list_attachments, credential: zoho_mail, account_id: "{{ steps.settings.account_id }}", folder_id: "{{ value.folderId }}", message_id: "{{ value.messageId }}" }
+    retry: { attempts: 3, wait: 30s }
+  - name: documents
+    set:
+      list: '{{ Filter(Coalesce(steps.attachments, []) As a, Not(IsBlank(regex_extract(Lower(a.attachmentName), "[.](" & steps.settings.kinds & ")$")))) }}'
+  - name: save
+    for_each:
+      items: "{{ steps.documents.list }}"
+      steps:
+        - name: file
+          zoho_mail:
+            action: download_attachment
+            credential: zoho_mail
+            account_id: "{{ steps.settings.account_id }}"
+            folder_id: "{{ value.folderId }}"
+            message_id: "{{ value.messageId }}"
+            attachment_id: "{{ item.attachmentId }}"
+          retry: { attempts: 3, wait: 30s }
+        - name: stored
+          google_drive: { action: upload_file, credential: google_drive, file: "{{ steps.file }}", name: "{{ item.attachmentName }}", folder_id: "{{ steps.month_folder.id }}" }
+          retry: { attempts: 3, wait: 30s }

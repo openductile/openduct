@@ -1,3 +1,4 @@
+format: 2
 name: Check your UK suppliers against Companies House
 description: >-
   For anyone taking on suppliers or partners in the UK: list them in a Suppliers sheet (the name in column A, the
@@ -14,7 +15,7 @@ steps:
   - name: settings
     set:
       # Change this to your own spreadsheet. Columns C to H are written.
-      spreadsheet: "'your-spreadsheet-id'"
+      spreadsheet: '{{ "your-spreadsheet-id" }}'
   - name: suppliers
     google_sheets:
       credential: sheets
@@ -24,15 +25,15 @@ steps:
     retry: { attempts: 3, wait: 10s }
   - name: each_supplier
     for_each:
-      items: steps.suppliers
+      items: '{{ steps.suppliers }}'
       steps:
         - name: given
           set:
-            name: "size(item) > 0 ? string(item[0]).trim() : ''"
-            number: "size(item) > 1 ? string(item[1]).trim() : ''"
+            name: '{{ If(Len(item) > 0, TrimEnds(Text(item[0])), "") }}'
+            number: '{{ If(Len(item) > 1, TrimEnds(Text(item[1])), "") }}'
         - name: to_do
           if:
-            when: steps.given.name != '' || steps.given.number != ''
+            when: '{{ Or(steps.given.name <> "", steps.given.number <> "") }}'
             then:
               - name: checker
                 agent:
@@ -41,7 +42,7 @@ steps:
                     You check a supplier in the UK Companies House register. With a company number, read its profile.
                     With only a name, search, pick the company that matches (say so if several could), then read its
                     profile. Report only what the register says; when nothing matches, say not found.
-                  input: "Supplier: {{ steps.given.name }}; company number: {{ steps.given.number == '' ? 'not known' : steps.given.number }}"
+                  input: 'Supplier: {{ steps.given.name }}; company number: {{ If((steps.given.number = ""), "not known", steps.given.number) }}'
                   tools:
                     - name: search_companies
                       description: Companies in the register whose names match some words, with their numbers, status and address.
@@ -64,7 +65,7 @@ steps:
                         required: [number]
                       http:
                         method: GET
-                        url: "https://api.company-information.service.gov.uk/company/{{ args.number.trim().upperAscii() }}"
+                        url: "https://api.company-information.service.gov.uk/company/{{ Upper(TrimEnds(args.number)) }}"
                         credential: companies_house
                   allow: [search_companies, company_profile]
                   output:
@@ -88,7 +89,7 @@ steps:
                   action: set_rows
                   spreadsheet_id: "{{ steps.settings.spreadsheet }}"
                   # The supplier's own row: the first one is on row 2.
-                  range: "Suppliers!C{{ index + 2 }}:H{{ index + 2 }}"
+                  range: "Suppliers!C{{ (index + 2) }}:H{{ (index + 2) }}"
                   rows: >-
                     [has(steps.checker.json) && steps.checker.json != null && steps.checker.json.found == true
                       ? [steps.checker.json.number, steps.checker.json.official_name, steps.checker.json.status,

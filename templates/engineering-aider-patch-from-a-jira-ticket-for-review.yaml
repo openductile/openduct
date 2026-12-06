@@ -1,0 +1,139 @@
+format: 2
+name: Let Aider draft a small code change from a Jira ticket, as a patch for review
+description: >-
+  When a Jira ticket for a small change - a wording fix, a new field, a renamed setting - is labelled for Aider, the
+  ticket's text and the files named in its Files field go to Aider, the open-source coding assistant, running on your
+  own server in a working copy of your repository kept for it. Aider edits only those files and commits nothing; the
+  resulting diff is posted on the ticket for a developer to review and apply (git apply), so no change reaches your
+  repository without a person. Paths outside the repository and more than five files are refused with a comment on the
+  ticket. The ticket's summary and description (email addresses and phone numbers hidden) and the named files go to
+  the model Aider uses. Needs: OpenDuct started with --allow-commands --command git=/usr/bin/git,aider=<where aider
+  is> and --files-root repos=<a folder>, a clone of your repository in it, an AI credential called coder_model (an
+  Anthropic key), a Jira credential called jira, and a Jira Automation rule (Field value changed: Labels, with the
+  condition Labels contains aider) whose Send web request action posts to this workflow's address with the header
+  "Authorization: Bearer <this workflow's token>" and the body {"issue": "{{issue.key}}", "summary":
+  "{{issue.summary.jsonEncode}}", "description": "{{issue.description.jsonEncode}}", "files":
+  "{{issue.customfield_10050}}"} (your Files field's id).
+category: Engineering
+trigger:
+  webhook: { token: "" }
+# What a test runs on: what the Jira Automation rule sends.
+sample:
+  issue: SHOP-412
+  summary: Checkout button says "Pay now" - should be "Place order"
+  description: >-
+    Ana from support (ana@shop.example) reports customers find "Pay now" confusing on the review page. Change the
+    button text to "Place order" in the checkout page and its test.
+  files: " web/checkout/ReviewPage.tsx, web/checkout/ReviewPage.test.tsx "
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the clone's folder under the repos root, its main branch, and Aider's model.
+      folder: '{{ "shop-web" }}'
+      base: '{{ "origin/main" }}'
+      model: '{{ "sonnet" }}'
+      max_files: "{{ 5 }}"
+  # The files named: inside the repository only, at most five.
+  - name: named
+    set:
+      files: >-
+        {{ Filter(ForAll(Split(Coalesce(files, ""), ",") As f, Trim(f)),
+        And(Len(Value) > 0, Not(contains(Value, "..")), Not(StartsWith(Value, "/")), Not(StartsWith(Value, "-")))) }}
+  - name: refused
+    if:
+      when: "{{ Or(CountRows(steps.named.files) = 0, CountRows(steps.named.files) > steps.settings.max_files) }}"
+      then:
+        - name: told
+          jira:
+            action: comment_on_issue
+            credential: jira
+            issue: "{{ issue }}"
+            text: >-
+              {{ "Aider did not run: name 1 to " & steps.settings.max_files & " files in the Files field, as paths inside the
+              repository separated by commas (such as web/checkout/ReviewPage.tsx)." }}
+          retry: { attempts: 3, wait: 30s }
+        - stop: {}
+  # Email addresses and phone numbers are hidden before the model reads the ticket.
+  - name: task
+    set:
+      text: >-
+        {{ regex_replace(regex_replace(Coalesce(summary, "") & Char(10) & Char(10) & Coalesce(description, ""),
+        "[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+[.][A-Za-z]{2,}", "[email]"), "[+]?[0-9][0-9 ()/-]{8,}[0-9]", "[phone]") }}
+  # A clean copy of the main branch for each ticket.
+  - name: fetched
+    command:
+      program: git
+      args: ["fetch", "origin"]
+      root: repos
+      folder: "{{ steps.settings.folder }}"
+      timeout: 2m
+      sample: { exit_code: 0, stdout: "", stderr: "" }
+    retry: { attempts: 2, wait: 30s }
+  - name: reset
+    command:
+      program: git
+      args: ["checkout", "--force", "-B", "aider-work", "{{ steps.settings.base }}"]
+      root: repos
+      folder: "{{ steps.settings.folder }}"
+      timeout: 1m
+      sample: { exit_code: 0, stdout: "", stderr: "Switched to and reset branch 'aider-work'" }
+  - name: cleaned
+    command:
+      program: git
+      args: ["clean", "-fd"]
+      root: repos
+      folder: "{{ steps.settings.folder }}"
+      timeout: 1m
+      sample: { exit_code: 0, stdout: "Removing .aider.chat.history.md\n", stderr: "" }
+  - name: aider
+    command:
+      program: aider
+      args: >-
+        {{ Flatten([["--model", steps.settings.model, "--yes-always", "--no-auto-commits", "--no-gitignore", "--no-pretty",
+        "--no-stream", "--no-check-update", "--analytics-disable", "--message", steps.task.text], steps.named.files]) }}
+      secrets: { ANTHROPIC_API_KEY: coder_model.api_key }
+      root: repos
+      folder: "{{ steps.settings.folder }}"
+      timeout: 10m
+      sample:
+        exit_code: 0
+        stdout: "Applied edit to web/checkout/ReviewPage.tsx\nApplied edit to web/checkout/ReviewPage.test.tsx\n"
+        stderr: ""
+  # A file Aider made new shows in the diff too.
+  - name: new_files
+    command:
+      program: git
+      args: '{{ Flatten([["add", "--intent-to-add", "--"], steps.named.files]) }}'
+      root: repos
+      folder: "{{ steps.settings.folder }}"
+      timeout: 1m
+      fail_on_exit: false
+      sample: { exit_code: 0, stdout: "", stderr: "" }
+  - name: diff
+    command:
+      program: git
+      args: ["diff", "--", "."]
+      root: repos
+      folder: "{{ steps.settings.folder }}"
+      timeout: 1m
+      sample:
+        exit_code: 0
+        stdout: |
+          diff --git a/web/checkout/ReviewPage.tsx b/web/checkout/ReviewPage.tsx
+          --- a/web/checkout/ReviewPage.tsx
+          +++ b/web/checkout/ReviewPage.tsx
+          @@ -41,7 +41,7 @@ export function ReviewPage({ order }: Props) {
+          -      <Button kind="primary" onClick={pay}>Pay now</Button>
+          +      <Button kind="primary" onClick={pay}>Place order</Button>
+        stderr: ""
+  - name: patch
+    jira:
+      action: comment_on_issue
+      credential: jira
+      issue: "{{ issue }}"
+      text: >-
+        {{ If(Len(Trim(Coalesce(steps.diff.stdout, ""))) = 0,
+        "Aider looked at " & Concat(steps.named.files, Value, ", ") & " and made no change. Its words: " & Right(Trim(Coalesce(steps.aider.stdout, "")), 1500),
+        "Aider's patch for review (" & Concat(steps.named.files, Value, ", ") & "; nothing is committed). To apply it: save it as a file and run git apply." &
+        Char(10) & Char(10) & Left(steps.diff.stdout, 28000) & If(Len(steps.diff.stdout) > 28000, Char(10) & "(cut: the patch is longer than a comment can hold)", "")) }}
+    retry: { attempts: 3, wait: 30s }

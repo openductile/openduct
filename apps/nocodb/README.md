@@ -49,9 +49,11 @@ others.
 
 ## Tested
 
-Recorded exchanges built from the v3 description (`tests/`): each action, the pages of records, a NocoDB of your own,
-a refusal in NocoDB's words, and the trigger's registering, a delivery of two records, one without the secret, and
-the removal. Not run against a live NocoDB.
+Not run against a live account; tested against recorded exchanges.
+
+Recorded exchanges built from the v3 description (`tests/`): each action, the pages of records, a NocoDB of your own, a
+refusal in NocoDB's words, and the trigger's registering, a delivery of two records, one without the secret, and the
+removal.
 
 ```sh
 openduct app check apps/nocodb --bar 80

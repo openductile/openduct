@@ -86,7 +86,8 @@ fn serve(stream: TcpStream, seen: &Mutex<Vec<String>>, answers: &Mutex<VecDeque<
     );
 }
 
-const TICKETS: &str = r#"
+const TICKETS: &str = r##"
+format: 2
 name: Weekday urgent ticket digest
 description: "Every weekday at 9:00 Berlin time, read the Zendesk tickets, have an AI agent pick the urgent open ones and summarise each, and e-mail the digest to the support lead."
 trigger:
@@ -110,7 +111,7 @@ steps:
       instructions: "You help a support lead. Pick out the urgent tickets and summarise each in two lines."
       input: |-
         The tickets:
-        {{ type(steps.tickets) == list ? steps.tickets.map(t, '#' + string(t.id) + ' | ' + string(t.subject) + ' | status: ' + string(t.status) + ' | priority: ' + string(t.priority) + ' | ' + string(t.description)).join('\n') : string(steps.tickets) }}
+        {{ If(IsTable(steps.tickets), Concat(ForAll(steps.tickets As t, ((((((((("#" & Text(t.id)) & " | ") & Text(t.subject)) & " | status: ") & Text(t.status)) & " | priority: ") & Text(t.priority)) & " | ") & Text(t.description))), Value, Char(10)), Text(steps.tickets)) }}
       max_turns: 3
   - name: send
     email:
@@ -118,7 +119,7 @@ steps:
       to: support-lead@example.com
       subject: Urgent support tickets
       text: "{{ steps.digest.text }}"
-"#;
+"##;
 
 const LEADS: &str = r#"
 name: Contact form lead intake

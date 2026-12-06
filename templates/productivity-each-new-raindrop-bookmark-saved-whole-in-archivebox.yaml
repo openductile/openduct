@@ -1,0 +1,52 @@
+format: 2
+name: Save a full copy of every link you bookmark in Raindrop.io, in your own ArchiveBox
+description: >-
+  Every link you bookmark in Raindrop.io - an article, a recipe, a supplier's price list, a how-to - is saved whole in
+  your own ArchiveBox within half an hour: the page as it is that day, kept on your server. Only the copy's address
+  goes back on the bookmark, as a line in its note and the tag archived, so when the page later changes or
+  disappears, the bookmark still leads to what you saved. Links that are not web pages (a mail link, a file on your
+  computer) are passed by. Nothing is sent to a model. Needs: a Raindrop.io credential called raindrop and an
+  ArchiveBox credential called archivebox (its address with /api/v1, and an API token).
+category: Productivity
+trigger:
+  raindrop: { when: new_bookmark, credential: raindrop, every: 30m }
+# What a test runs on: a bookmark as the trigger gives it.
+sample:
+  _id: 1002
+  link: https://blog.example.com/how-to-bleed-a-radiator
+  title: How to bleed a radiator
+  note: ""
+  tags: [diy]
+  created: "2026-12-04T08:55:00.000Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: your ArchiveBox's web address (as you open it in a browser) and the tags its copies get.
+      archive_address: '{{ "https://archive.example.com" }}'
+      archive_tags: '{{ "raindrop" }}'
+  - where: '{{ IsMatch(Coalesce(value.link, ""), "https?://.+") }}'
+  - name: saved
+    archivebox:
+      action: save_pages
+      credential: archivebox
+      urls: "{{ [value.link] }}"
+      tag: '{{ Concat(Distinct(Flatten([Split(steps.settings.archive_tags, ","), Coalesce(value.tags, [])])) As t, Trim(t), ",") }}'
+    retry: { attempts: 3, wait: 30s }
+  - where: '{{ CountRows(Coalesce(steps.saved.snapshot_ids, [])) > 0 }}'
+  - name: copy
+    archivebox: { action: get_snapshot, credential: archivebox, snapshot_id: "{{ First(steps.saved.snapshot_ids) }}" }
+    retry: { attempts: 3, wait: 30s }
+  # The claim check: only the copy's address travels back to the bookmark.
+  - name: reference
+    set:
+      address: >-
+        {{ If(EndsWith(steps.settings.archive_address, "/"), Left(steps.settings.archive_address, Len(steps.settings.archive_address) - 1),
+        steps.settings.archive_address) & "/" & regex_replace(steps.copy.archive_path, "^/+", "") }}
+  - name: noted
+    raindrop:
+      action: update_bookmark
+      credential: raindrop
+      bookmark_id: "{{ value._id }}"
+      note: '{{ If(IsBlank(value.note), "", value.note & Char(10)) & "Archived copy: " & steps.reference.address }}'
+      tags: '{{ Distinct(Flatten([Coalesce(value.tags, []), ["archived"]])) }}'
+    retry: { attempts: 3, wait: 30s }

@@ -1,0 +1,108 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Metricool: written by hand from Metricool's "Basic Guide for API Integration" and "Common questions and errors when
+# using the API" (https://help.metricool.com, read 2026-12-04) and its API description
+# (https://app.metricool.com/resources/apidocs/index.html, the swagger.json there, version 2.0.0, read 2026-12-04):
+# the token in the X-Mc-Auth header with userId and blogId on every request, GET /admin/simpleProfiles (the brands),
+# POST /v2/scheduler/posts (publicationDate {dateTime, timezone}, text, providers [{network}], media as public
+# addresses with saveExternalMediaFiles, autoPublish, draft, firstCommentText), GET /v2/scheduler/posts/{id} (each
+# network's status PENDING, PUBLISHING, PUBLISHED, ERROR, AWAITING_CONFIRMATION or DRAFT, publicUrl, detailedStatus),
+# and GET /v2/analytics/posts/{facebook, instagram, threads, twitter} (from, to, timezone) with each network's own post
+# fields. Labels and descriptions are our own words.
+format: 2
+app: metricool
+name: Metricool
+category: social
+description: "Social posts through Metricool: scheduled on a brand's networks at a time set, their publishing status, and the posts published with their likes, comments, shares and views."
+docs: https://help.metricool.com/basic-guide-for-api-integration-abetz
+hosts: [app.metricool.com]
+base_url: https://app.metricool.com/api
+sign_in:
+  - id: metricool
+    label: An API token, your user id and a brand
+    fields:
+      - { name: token, label: "API token (Account Settings - API; Advanced and Custom plans)", secret: true }
+      - { name: user_id, label: "Your user id (userId in the address of a brand open in Metricool)" }
+      - { name: blog_id, label: "The brand's id (blogId in the same address)" }
+    headers: { X-Mc-Auth: "{{ credential.token }}" }
+    query: { userId: "{{ credential.user_id }}", blogId: "{{ credential.blog_id }}" }
+default_action: create_post
+actions:
+  list_brands:
+    label: List my brands
+    description: "The brands of the Metricool account, each with its id (blogId), name, time zone and the accounts connected on each network."
+    method: GET
+    path: /admin/simpleProfiles
+    items: >-
+      value.map(b, {'id': b.id, 'label': has(b.label) ? b.label : '', 'timezone': has(b.timezone) ? b.timezone : '',
+        'facebook': has(b.facebook) ? b.facebook : '', 'instagram': has(b.instagram) ? b.instagram : '',
+        'threads': has(b.threads) ? b.threads : '', 'twitter': has(b.twitter) ? b.twitter : '',
+        'linkedin': has(b.linkedinCompany) ? b.linkedinCompany : '', 'tiktok': has(b.tiktok) ? b.tiktok : '',
+        'pinterest': has(b.pinterest) ? b.pinterest : '', 'youtube': has(b.youtube) ? b.youtube : '',
+        'bluesky': has(b.blueskyHandle) ? b.blueskyHandle : ''})
+    output: { id: number, label: text, timezone: text, facebook: text, instagram: text, threads: text, twitter: text, linkedin: text, tiktok: text, pinterest: text, youtube: text, bluesky: text }
+  create_post:
+    label: Schedule a post
+    description: >-
+      A post on one or more of the brand's networks at a local time in a time zone, with pictures or a video from
+      public addresses; published by itself (or as a draft to finish in Metricool).
+    write: true
+    method: POST
+    path: /v2/scheduler/posts
+    inputs:
+      - { name: text, label: What it says, required: true }
+      - { name: networks, label: "Networks: facebook, instagram, threads, twitter, linkedin, tiktok, pinterest, youtube, gmb or bluesky", kind: list, required: true }
+      - { name: at, label: "When, as a local time: 2026-12-10T10:00:00", required: true }
+      - { name: timezone, label: "Its time zone, such as Europe/Madrid", required: true }
+      - { name: media, label: "Pictures or a video: public addresses that do not run out", kind: list }
+      - { name: first_comment, label: "A first comment to add" }
+      - { name: draft, label: "true to save it as a draft instead" }
+    send:
+      publicationDate: { dateTime: "{{ Left(input.at, 19) }}", timezone: "{{ input.timezone }}" }
+      text: "{{ input.text }}"
+      providers: "{{ ForAll(input.networks As n, { network: Lower(Trim(n)) }) }}"
+      media: "{{ If(IsBlank(input.media), Blank(), input.media) }}"
+      saveExternalMediaFiles: "{{ If(IsBlank(input.media), Blank(), true) }}"
+      firstCommentText: "{{ input.first_comment }}"
+      autoPublish: '{{ Lower(Text(Coalesce(input.draft, ""))) <> "true" }}'
+      draft: '{{ Lower(Text(Coalesce(input.draft, ""))) = "true" }}'
+    result: value.data
+    output: &post { id: number, publicationDate: record, text: text, providers: list, media: list, draft: boolean, autoPublish: boolean }
+  get_post:
+    label: Get a scheduled post
+    description: "A scheduled post with each network's status (PENDING, PUBLISHING, PUBLISHED, ERROR), its public address once published and why one failed."
+    method: GET
+    path: "/v2/scheduler/posts/{{ input.post_id }}"
+    inputs:
+      - { name: post_id, label: "The scheduled post's id", required: true, kind: number }
+    result: value.data
+    output: *post
+  list_published_posts:
+    label: List published posts
+    description: >-
+      The posts published on one network (facebook, instagram, threads or twitter) between two times, each with its
+      text, link, when, and the same few numbers whatever the network: likes, comments, shares and views.
+    method: GET
+    path: '/v2/analytics/posts/{{ Lower(Trim(input.network)) }}'
+    query:
+      from: "{{ Left(input.from, 19) }}"
+      to: "{{ Left(input.to, 19) }}"
+      timezone: "{{ input.timezone }}"
+    inputs:
+      - { name: network, label: "facebook, instagram, threads or twitter", required: true }
+      - { name: from, label: "From (local time): 2026-11-01T00:00:00", required: true }
+      - { name: to, label: "To (local time): 2026-11-30T23:59:59", required: true }
+      - { name: timezone, label: "Their time zone, such as Europe/Madrid" }
+    # Each network names its numbers its own way: reactions (Facebook) and totalLikes (X) are likes, replies are
+    # comments, retweets and reposts are shares, and impressions or views are views.
+    items: >-
+      value.data.map(p, {
+        'id': has(p.postId) ? string(p.postId) : (has(p.tweetId) ? string(p.tweetId) : string(p.id)),
+        'text': has(p.text) && p.text != null ? p.text : (has(p.content) && p.content != null ? p.content : ''),
+        'link': has(p.permalink) ? p.permalink : (has(p.link) ? p.link : (has(p.url) ? p.url : '')),
+        'published': has(p.created) && p.created != null ? p.created.dateTime : (has(p.publishedAt) && p.publishedAt != null ? p.publishedAt.dateTime : (has(p.publishedDate) && p.publishedDate != null ? p.publishedDate.dateTime : '')),
+        'likes': has(p.reactions) && p.reactions != null ? p.reactions : (has(p.totalLikes) && p.totalLikes != null ? p.totalLikes : (has(p.likes) && p.likes != null ? p.likes : 0)),
+        'comments': has(p.comments) && p.comments != null ? p.comments : (has(p.totalReplies) && p.totalReplies != null ? p.totalReplies : (has(p.replies) && p.replies != null ? p.replies : 0)),
+        'shares': (has(p.shares) && p.shares != null ? p.shares : 0) + (has(p.reposts) && p.reposts != null ? p.reposts : 0) + (has(p.totalRetweets) && p.totalRetweets != null ? p.totalRetweets : 0),
+        'views': has(p.impressions) && p.impressions != null ? p.impressions : (has(p.totalImpressions) && p.totalImpressions != null ? p.totalImpressions : (has(p.views) && p.views != null ? p.views : 0))})
+    output: { id: text, text: text, link: text, published: text, likes: number, comments: number, shares: number, views: number }

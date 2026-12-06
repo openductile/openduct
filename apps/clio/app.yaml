@@ -1,0 +1,178 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Clio Manage: written by hand from Clio's API v4 reference (its OpenAPI description, read 2026-12-04) and its guides
+# on authorization, fields, paging, regions, contacts and matters (https://docs.developers.clio.com). Labels and
+# descriptions are our own words.
+format: 2
+app: clio
+name: Clio
+category: legal
+description: "Contacts, matters, tasks and time entries in Clio Manage, the practice management software for law firms."
+docs: https://docs.developers.clio.com/clio-manage/api-reference/
+# Clio's US region. Its EU, Canadian and Australian regions are separate services, with apps of their own.
+hosts: [app.clio.com]
+base_url: https://app.clio.com/api/v4
+sign_in:
+  - id: clio
+    label: Sign in with Clio
+    oauth2:
+      authorize: https://app.clio.com/oauth/authorize
+      token: https://app.clio.com/oauth/token
+      # Clio's permissions are chosen on the app in its developer portal, not asked for here.
+      scopes: []
+      # Who signed in: the user tasks are given to when no one else is named.
+      after_connect: { url: "https://app.clio.com/api/v4/users/who_am_i.json?fields=id,name", keep: { user_id: "string(value.data.id)" } }
+    headers: { Authorization: "Bearer {{ credential.access_token }}" }
+actions:
+  find_contacts:
+    label: Find contacts
+    description: "People and companies whose name, email address, phone number or address holds the words given; up to 1,000."
+    method: GET
+    path: /contacts.json
+    inputs:
+      - { name: query, label: "Words to look for (a name, an email address, a phone number)", required: true }
+      - { name: type, label: "Only people (Person) or only companies (Company)" }
+    query:
+      query: "{{ input.query }}"
+      type: "{{ input.type }}"
+      fields: id,name,first_name,last_name,type,primary_email_address,primary_phone_number,is_client,created_at
+      limit: "200"
+    items: value.data
+    next: "has(value.meta) && has(value.meta.paging) && has(value.meta.paging.next) ? value.meta.paging.next : null"
+    max_pages: 5
+    output: { id: number, name: text, first_name: text, last_name: text, type: text, primary_email_address: text, primary_phone_number: text, is_client: boolean, created_at: text }
+  create_contact:
+    label: Add a contact
+    description: "A person (by first and last name) or a company (by name), with an email address and a phone number when given."
+    write: true
+    method: POST
+    path: /contacts.json
+    inputs:
+      - { name: type, label: "Person (by default) or Company" }
+      - { name: first_name, label: "First name (a person)" }
+      - { name: last_name, label: "Last name (a person)" }
+      - { name: name, label: "Name (a company)" }
+      - { name: email, label: Email address }
+      - { name: phone, label: Phone number }
+    query: { fields: "id,name,first_name,last_name,type,primary_email_address,primary_phone_number" }
+    send:
+      data:
+        type: "{{ Coalesce(input.type, \"Person\") }}"
+        first_name: "{{ input.first_name }}"
+        last_name: "{{ input.last_name }}"
+        name: "{{ input.name }}"
+        email_addresses: "{{ If(IsBlank(input.email), Blank(), [{ name: \"Work\", address: input.email, default_email: true }]) }}"
+        phone_numbers: "{{ If(IsBlank(input.phone), Blank(), [{ name: \"Work\", number: input.phone, default_number: true }]) }}"
+    result: value.data
+    output: { id: number, name: text, first_name: text, last_name: text, type: text, primary_email_address: text, primary_phone_number: text }
+  find_matters:
+    label: Find matters
+    description: "Matters whose number or description holds the words given, or a client's matters, by status; up to 1,000."
+    method: GET
+    path: /matters.json
+    inputs:
+      - { name: query, label: "Words to look for (a matter's number, its description, the client's name)" }
+      - { name: client_id, label: "Only this client's matters (the contact's id)" }
+      - { name: status, label: "Only these statuses, with commas: open, pending, closed" }
+    query:
+      query: "{{ input.query }}"
+      client_id: "{{ input.client_id }}"
+      status: "{{ input.status }}"
+      fields: "id,display_number,description,status,open_date,client_reference,client{id,name},responsible_attorney{id,name}"
+      limit: "200"
+    items: value.data
+    next: "has(value.meta) && has(value.meta.paging) && has(value.meta.paging.next) ? value.meta.paging.next : null"
+    max_pages: 5
+    output: &matter { id: number, display_number: text, description: text, status: text, open_date: text, client_reference: text, client: record, responsible_attorney: record }
+  # Activity#index (GET /activities.json), from the same OpenAPI description, read 2026-12-04.
+  find_activities:
+    label: Find time and expense entries
+    description: >-
+      Time entries and expenses - unbilled, billed, draft or non-billable; of one kind; one lawyer's or one matter's;
+      dated between two days - each with its date, hours, rate, total, note, matter and who recorded it; up to 1,000.
+    method: GET
+    path: /activities.json
+    inputs:
+      - { name: status, label: "unbilled, billed, draft, billable, non_billable or written_off" }
+      - { name: type, label: "TimeEntry, ExpenseEntry, HardCostEntry, SoftCostEntry or FixedFee" }
+      - { name: user_id, label: "Only this user's (their id)" }
+      - { name: matter_id, label: "Only this matter's (its id)" }
+      - { name: start_date, label: "Dated on or after (such as 2026-11-01)" }
+      - { name: end_date, label: "Dated on or before" }
+    query:
+      status: "{{ input.status }}"
+      type: "{{ input.type }}"
+      user_id: "{{ input.user_id }}"
+      matter_id: "{{ input.matter_id }}"
+      start_date: "{{ input.start_date }}"
+      end_date: "{{ input.end_date }}"
+      fields: "id,type,date,quantity_in_hours,rounded_quantity_in_hours,price,total,note,flat_rate,non_billable,billed,on_bill,matter{id,display_number,description},user{id,name,email}"
+      order: date(asc)
+      limit: "200"
+    items: value.data
+    next: "has(value.meta) && has(value.meta.paging) && has(value.meta.paging.next) ? value.meta.paging.next : null"
+    max_pages: 5
+    output: { id: number, type: text, date: text, quantity_in_hours: number, rounded_quantity_in_hours: number, price: number, total: number, note: text, flat_rate: boolean, non_billable: boolean, billed: boolean, on_bill: boolean, matter: record, user: record }
+  create_matter:
+    label: Open a matter
+    description: "A matter for a client, with its description, number (when the firm numbers matters by hand), practice area, responsible attorney and the date it opened."
+    write: true
+    method: POST
+    path: /matters.json
+    inputs:
+      - { name: client_id, label: "The client (the contact's id)", required: true }
+      - { name: description, label: "What the matter is", required: true }
+      - { name: display_number, label: "Its number (only when the firm numbers matters by hand; Clio gives one otherwise)" }
+      - { name: status, label: "Status: open (by default), pending or closed" }
+      - { name: open_date, label: "Opened on (such as 2026-12-03)" }
+      - { name: practice_area_id, label: "The practice area's id" }
+      - { name: responsible_attorney_id, label: "The responsible attorney (a user's id)" }
+      - { name: client_reference, label: "A reference of your own (another system's id)" }
+    query: { fields: "id,display_number,description,status,open_date,client_reference,client{id,name},responsible_attorney{id,name}" }
+    send:
+      data:
+        client: { id: "{{ Value(input.client_id) }}" }
+        description: "{{ input.description }}"
+        display_number: "{{ input.display_number }}"
+        status: "{{ Coalesce(input.status, \"open\") }}"
+        open_date: "{{ input.open_date }}"
+        practice_area: { id: "{{ If(IsBlank(input.practice_area_id), Blank(), Value(input.practice_area_id)) }}" }
+        responsible_attorney: { id: "{{ If(IsBlank(input.responsible_attorney_id), Blank(), Value(input.responsible_attorney_id)) }}" }
+        client_reference: "{{ input.client_reference }}"
+    result: value.data
+    output: *matter
+  create_task:
+    label: Add a task
+    description: "A task for a user (the one signed in when no one is named), on a matter when given, with when it is due and its priority; the user is told."
+    write: true
+    method: POST
+    path: /tasks.json
+    inputs:
+      - { name: name, label: "What to do", required: true }
+      - { name: description, label: "More about it", required: true }
+      - { name: matter_id, label: "On this matter (its id)" }
+      - { name: assignee_id, label: "For this user (a user's id; the one signed in when empty)" }
+      - { name: due_at, label: "Due (such as 2026-12-07T17:00:00Z)" }
+      - { name: priority, label: "Priority: High, Normal or Low" }
+    query: { fields: "id,name,status,priority,due_at,completed_at,matter{id,display_number},assignee{id,name}" }
+    send:
+      data:
+        name: "{{ input.name }}"
+        description: "{{ input.description }}"
+        matter: { id: "{{ If(IsBlank(input.matter_id), Blank(), Value(input.matter_id)) }}" }
+        assignee: { id: "{{ Value(Coalesce(input.assignee_id, credential.user_id)) }}", type: User }
+        due_at: "{{ input.due_at }}"
+        priority: "{{ input.priority }}"
+        notify_assignee: true
+    result: value.data
+    output: &task { id: number, name: text, status: text, priority: text, due_at: text, completed_at: text, matter: record, assignee: record }
+  get_task:
+    label: Look up a task
+    description: "A task's status (pending, in progress, in review, complete), when it is due and when it was done."
+    method: GET
+    path: "/tasks/{{ input.task_id }}.json"
+    inputs:
+      - { name: task_id, label: "The task's id", required: true }
+    query: { fields: "id,name,status,priority,due_at,completed_at,matter{id,display_number},assignee{id,name}" }
+    result: value.data
+    output: *task

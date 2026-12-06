@@ -1,0 +1,43 @@
+format: 2
+name: Text the site owner when a generator's fuel runs low (Modbus)
+description: >-
+  For standby and off-grid generators whose controller gives its fuel level over Modbus: a pipeline reads the level
+  every 10 minutes into the generator-readings topic. When it falls under a quarter, the site owner gets one text
+  message with the level and the site - not one every ten minutes - and the next one only after it has been filled
+  above a quarter and falls again. Needs: a pipeline from the generator's controller into the generator-readings topic
+  (see the Modbus connector), and a Twilio credential called twilio with a number to send from.
+category: Operations
+trigger:
+  topic: { name: generator-readings }
+# What a test runs on: a reading as the pipeline writes it.
+sample:
+  site: Farm pump house
+  fuel_pct: 23.5
+  tank_litres: 400
+  at: "2026-12-03T05:10:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own.
+      to: '{{ "+15551234567" }}'
+      from: '{{ "+15557654321" }}'
+  - name: kept
+    state:
+      set:
+        # Under a quarter now, and whether this reading is the one that took it under.
+        low: "{{ fuel_pct < 25 }}"
+        fell: "{{ And(fuel_pct < 25, Not(Coalesce(state.low, false))) }}"
+  - name: fell
+    if:
+      when: "{{ steps.kept.fell }}"
+      then:
+        - name: text
+          twilio:
+            action: send_sms
+            credential: twilio
+            to: "{{ steps.settings.to }}"
+            from: "{{ steps.settings.from }}"
+            text: >-
+              {{ site & ": generator fuel at " & Round(fuel_pct, 0) & "% (about " & Round(tank_litres * fuel_pct / 100, 0) &
+              " L left). Time to order a fill." }}
+          retry: { attempts: 3, wait: 30s }

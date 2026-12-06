@@ -1,0 +1,95 @@
+format: 2
+name: A contract sent for signature with DocuSeal when a deal is won
+description: >-
+  When a deal moves to won in HubSpot, the contract goes out for signature at once: the deal's contact gets
+  DocuSeal's signing email for your contract template - the one for the deal's pipeline, or your usual one - with the
+  client's name, company, the price (the deal's amount and currency) and today's date already filled in, so they only
+  check and sign. Someone at your side can sign second, after the client. The deal gets a note in HubSpot saying who
+  the contract went to, and a deal is never sent two contracts. A deal with no contact email gets a note asking for
+  one instead. Nothing is sent to a model. Needs: a HubSpot credential called hubspot (may read deals and contacts
+  and write notes), a DocuSeal credential called docuseal (an API key), and a data table called contracts_sent
+  (deal_id, submission_id, email, at). The template's fields are named Client name, Company, Price and Start date.
+category: Sales
+trigger:
+  hubspot: { when: deal_won, credential: hubspot }
+# What a test runs on: a won deal as the trigger gives it.
+sample:
+  id: "18820"
+  properties:
+    dealname: Nordfrakt - Fleet plan
+    amount: "24000"
+    deal_currency_code: EUR
+    dealstage: closedwon
+    pipeline: default
+    closedate: "2026-12-02T15:00:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own.
+      # The DocuSeal template for each pipeline (List templates gives their ids), the usual one, the signer's role as
+      # the template names it, and who signs for you after the client (empty for nobody).
+      templates: '{{ [{ pipeline: "default", template_id: 31 }, { pipeline: "renewals", template_id: 32 }] }}'
+      usual_template_id: "{{ 31 }}"
+      client_role: '{{ "Client" }}'
+      our_signer: '{{ { role: "Provider", name: "Sam Patel", email: "sam@harbourworks.example" } }}'
+      business: '{{ "Harbour Works" }}'
+  - name: done_before
+    table: { name: contracts_sent, action: get, where: { deal_id: "{{ id }}" }, limit: 1 }
+  - where: "{{ CountRows(steps.done_before) = 0 }}"
+  - name: deal
+    hubspot: { action: get_deal, credential: hubspot, deal_id: "{{ id }}" }
+    retry: { attempts: 3, wait: 30s }
+  - name: people
+    if:
+      when: "{{ CountRows(Coalesce(steps.deal.associations.contacts.results, [])) > 0 }}"
+      then:
+        - name: contacts
+          hubspot: { action: get_contacts, credential: hubspot, ids: "{{ ForAll(steps.deal.associations.contacts.results As c, c.id) }}" }
+          retry: { attempts: 3, wait: 30s }
+  - name: client
+    set:
+      contact: "{{ First(Filter(Coalesce(steps.contacts, []) As c, Not(IsBlank(c.properties.email)))) }}"
+  # The contract, filled in: the template for the deal's pipeline, and the client's details.
+  - name: contract
+    set:
+      template_id: '{{ Coalesce(First(Filter(steps.settings.templates As t, t.pipeline = Coalesce(steps.deal.properties.pipeline, properties.pipeline))).template_id, steps.settings.usual_template_id) }}'
+      name: '{{ Trim(Coalesce(steps.client.contact.properties.firstname, "") & " " & Coalesce(steps.client.contact.properties.lastname, "")) }}'
+      company: '{{ Coalesce(steps.client.contact.properties.company, Trim(First(Split(properties.dealname, " - ")))) }}'
+      price: '{{ Text(Value(Coalesce(steps.deal.properties.amount, properties.amount, "0")), "#,##0.00") & " " & Coalesce(steps.deal.properties.deal_currency_code, properties.deal_currency_code, "") }}'
+  - name: send
+    if:
+      when: "{{ IsBlank(steps.client.contact) }}"
+      then:
+        - name: ask_for_email
+          hubspot:
+            action: add_note
+            credential: hubspot
+            deal_id: "{{ id }}"
+            body: "No contract was sent for this won deal: it has no contact with an email address. Add one, then send the contract from DocuSeal."
+          retry: { attempts: 3, wait: 30s }
+      else:
+        - name: submission
+          docuseal:
+            action: create_submission
+            credential: docuseal
+            template_id: "{{ steps.contract.template_id }}"
+            order: preserved
+            submitters: >-
+              {{ Flatten([[{ role: steps.settings.client_role, email: Lower(steps.client.contact.properties.email), name: steps.contract.name,
+                   values: { "Client name": steps.contract.name, Company: steps.contract.company, Price: steps.contract.price,
+                             "Start date": format_time(Now(), "%d %B %Y") },
+                   metadata: { deal_id: id } }],
+                 If(IsBlank(steps.settings.our_signer.email), [], [steps.settings.our_signer])]) }}
+          retry: { attempts: 3, wait: 30s }
+        - name: kept
+          table:
+            name: contracts_sent
+            action: insert
+            row: { deal_id: "{{ id }}", submission_id: "{{ steps.submission.submission_id }}", email: "{{ Lower(steps.client.contact.properties.email) }}", at: "{{ Text(Now()) }}" }
+        - name: noted
+          hubspot:
+            action: add_note
+            credential: hubspot
+            deal_id: "{{ id }}"
+            body: '{{ "Contract sent with DocuSeal to " & steps.contract.name & " (" & Lower(steps.client.contact.properties.email) & ") for " & steps.contract.price & ". DocuSeal submission " & steps.submission.submission_id & "." }}'
+          retry: { attempts: 3, wait: 30s }

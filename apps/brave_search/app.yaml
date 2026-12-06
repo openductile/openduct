@@ -1,0 +1,264 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Brave Search, written by hand from Brave's own reference of each endpoint (github.com/brave/brave-search-skills at
+# 62793e0c49ed, MIT licence) and its API reference (https://api-dashboard.search.brave.com/api-reference/web/search/get,
+# read 2026-11-28) for the layout of a refusal.
+format: 2
+app: brave_search
+name: Brave Search
+category: data
+description: Search the web through Brave's own index - web pages, news, images and videos, search suggestions and spelling, and page text made ready for an AI step.
+docs: "https://api-dashboard.search.brave.com/documentation"
+hosts: [api.search.brave.com]
+base_url: "https://api.search.brave.com/res/v1"
+sign_in:
+  - id: brave_search
+    label: "An API key"
+    fields:
+      - { name: api_key, label: "The API key (api-dashboard.search.brave.com, API Keys)", secret: true }
+    headers: { X-Subscription-Token: '{{ credential.api_key }}', Accept: application/json }
+# A refusal holds an error with its code (RATE_LIMITED, QUOTA_LIMITED ...) and, sometimes, a detail in words.
+error: >-
+  status >= 400 && type(value) == map && has(value.error) && type(value.error) == map
+  ? (has(value.error.detail) && value.error.detail != null ? value.error.detail : (has(value.error.code) ? value.error.code : null))
+  : null
+default_action: web_search
+actions:
+  web_search:
+    label: "Search the web"
+    description: "One page of web results for a search, up to 20: each with its title, address, a piece of its text, its age and language."
+    method: GET
+    path: /web/search
+    inputs: &web_inputs
+      - { name: q, label: "What to search for, up to 400 characters and 50 words (site:, intitle:, filetype: and quotes work)", required: true }
+      - { name: country, label: "The country to search from, as a two-letter code such as US (or ALL)" }
+      - { name: search_lang, label: "The language of the results, such as en" }
+      - { name: count, label: "How many, 1 to 20 (20 when empty)", kind: number }
+      - { name: offset, label: "Skip this many pages, 0 to 9", kind: number }
+      - { name: safesearch, label: "Adult content: off, moderate (when empty) or strict" }
+      - { name: freshness, label: "Only pages from the past day (pd), week (pw), month (pm), year (py), or between dates such as 2026-01-01to2026-01-31" }
+      - { name: extra_snippets, label: "Up to five more pieces of text for each result", kind: boolean }
+      - { name: result_filter, label: "Only these kinds, with commas: web, news, videos, discussions, faq, infobox, locations, query" }
+      - { name: goggles, label: "A Goggle that ranks the results your way: its address, or its rules" }
+      - { name: spellcheck, label: "Correct the spelling of the search first (yes when empty)", kind: boolean }
+      - { name: text_decorations, label: "Mark the matching words in the text (yes when empty)", kind: boolean }
+      - { name: units, label: "Units of measure: metric or imperial" }
+    query: &web_query
+      q: '{{ input.q }}'
+      country: '{{ input.country }}'
+      search_lang: '{{ input.search_lang }}'
+      count: '{{ input.count }}'
+      offset: '{{ input.offset }}'
+      safesearch: '{{ input.safesearch }}'
+      freshness: '{{ input.freshness }}'
+      extra_snippets: '{{ input.extra_snippets }}'
+      result_filter: '{{ input.result_filter }}'
+      goggles: '{{ input.goggles }}'
+      spellcheck: '{{ input.spellcheck }}'
+      text_decorations: '{{ input.text_decorations }}'
+      units: '{{ input.units }}'
+    # A search with no web results has no web part at all: it gives none.
+    items: "has(value.web) && has(value.web.results) ? value.web.results : []"
+    output:
+      title: text
+      url: text
+      description: text
+      age: text
+      page_age: text
+      language: text
+      meta_url: record
+      thumbnail: record
+      profile: record
+      extra_snippets: list
+      deep_results: record
+      content_type: text
+  web_search_in_full:
+    label: "Search the web, with every kind of result"
+    description: "The whole answer to a web search: the web results and, when Brave has them, news, videos, forum discussions, questions and answers, an information box, places, and the corrected search."
+    method: GET
+    path: /web/search
+    inputs: *web_inputs
+    query: *web_query
+    output: { type: text, query: record, web: record, news: record, videos: record, discussions: record, faq: record, infobox: record, locations: record, mixed: record, rich: record }
+  news_search:
+    label: "Search the news"
+    description: "News articles for a search, up to 50: each with its title, address, summary, age and the outlet it is from."
+    method: GET
+    path: /news/search
+    inputs:
+      - { name: q, label: "What to search for", required: true }
+      - { name: country, label: "News of this country, as a two-letter code such as US (or ALL)" }
+      - { name: search_lang, label: "The language of the articles, such as en" }
+      - { name: count, label: "How many, 1 to 50 (20 when empty)", kind: number }
+      - { name: offset, label: "Skip this many pages, 0 to 9", kind: number }
+      - { name: safesearch, label: "Adult content: off, moderate or strict (when empty)" }
+      - { name: freshness, label: "Only from the past day (pd), week (pw), month (pm), year (py), or between dates such as 2026-01-01to2026-01-31" }
+      - { name: extra_snippets, label: "Up to five more pieces of text for each article", kind: boolean }
+      - { name: goggles, label: "A Goggle that ranks the outlets your way: its address, or its rules" }
+    query:
+      q: '{{ input.q }}'
+      country: '{{ input.country }}'
+      search_lang: '{{ input.search_lang }}'
+      count: '{{ input.count }}'
+      offset: '{{ input.offset }}'
+      safesearch: '{{ input.safesearch }}'
+      freshness: '{{ input.freshness }}'
+      extra_snippets: '{{ input.extra_snippets }}'
+      goggles: '{{ input.goggles }}'
+    items: "has(value.results) ? value.results : []"
+    output:
+      type: text
+      title: text
+      url: text
+      description: text
+      age: text
+      page_age: text
+      page_fetched: text
+      meta_url: record
+      profile: record
+      thumbnail: record
+      extra_snippets: list
+  image_search:
+    label: "Search images"
+    description: "Images for a search, up to 200: each with its title, the page it is on, the image's own address and size, and a small copy."
+    method: GET
+    path: /images/search
+    inputs:
+      - { name: q, label: "What to look for", required: true }
+      - { name: country, label: "The country to search from, as a two-letter code such as US (or ALL)" }
+      - { name: search_lang, label: "The language, such as en" }
+      - { name: count, label: "How many, 1 to 200 (50 when empty)", kind: number }
+      - { name: safesearch, label: "Adult content: off or strict (when empty)" }
+    query:
+      q: '{{ input.q }}'
+      country: '{{ input.country }}'
+      search_lang: '{{ input.search_lang }}'
+      count: '{{ input.count }}'
+      safesearch: '{{ input.safesearch }}'
+    items: "has(value.results) ? value.results : []"
+    output:
+      type: text
+      title: text
+      url: text
+      source: text
+      page_fetched: text
+      thumbnail: record
+      properties: record
+      meta_url: record
+      confidence: text
+  video_search:
+    label: "Search videos"
+    description: "Videos for a search, up to 50: each with its title, address, description, age, length, views and who made it."
+    method: GET
+    path: /videos/search
+    inputs:
+      - { name: q, label: "What to look for", required: true }
+      - { name: country, label: "The country to search from, as a two-letter code such as US (or ALL)" }
+      - { name: search_lang, label: "The language, such as en" }
+      - { name: count, label: "How many, 1 to 50 (20 when empty)", kind: number }
+      - { name: offset, label: "Skip this many pages, 0 to 9", kind: number }
+      - { name: safesearch, label: "Adult content: off, moderate (when empty) or strict" }
+      - { name: freshness, label: "Only from the past day (pd), week (pw), month (pm), year (py), or between dates" }
+    query:
+      q: '{{ input.q }}'
+      country: '{{ input.country }}'
+      search_lang: '{{ input.search_lang }}'
+      count: '{{ input.count }}'
+      offset: '{{ input.offset }}'
+      safesearch: '{{ input.safesearch }}'
+      freshness: '{{ input.freshness }}'
+    items: "has(value.results) ? value.results : []"
+    output:
+      type: text
+      title: text
+      url: text
+      description: text
+      age: text
+      page_age: text
+      page_fetched: text
+      thumbnail: record
+      video: record
+      meta_url: record
+  suggest:
+    label: "Suggest searches"
+    description: "Searches that complete the words typed so far, up to 20 - with a title, description and picture for the ones that are a known person, place or thing, if asked."
+    method: GET
+    path: /suggest/search
+    inputs:
+      - { name: q, label: "The words typed so far", required: true }
+      - { name: lang, label: "The language, such as en or fr" }
+      - { name: country, label: "The country, as a two-letter code such as US" }
+      - { name: count, label: "How many, 1 to 20 (5 when empty)", kind: number }
+      - { name: rich, label: "Say more about known people, places and things (a paid Search plan)", kind: boolean }
+    query:
+      q: '{{ input.q }}'
+      lang: '{{ input.lang }}'
+      country: '{{ input.country }}'
+      count: '{{ input.count }}'
+      rich: '{{ input.rich }}'
+    items: "has(value.results) ? value.results : []"
+    output: { query: text, is_entity: boolean, title: text, description: text, img: text }
+  check_spelling:
+    label: "Check a search's spelling"
+    description: "The search as Brave would spell it, read as a whole and not word by word; none when it finds nothing to correct."
+    method: GET
+    path: /spellcheck/search
+    inputs:
+      - { name: q, label: "The search as it was typed", required: true }
+      - { name: lang, label: "The language, such as en or pt-br" }
+      - { name: country, label: "The country, as a two-letter code such as US" }
+    query: { q: '{{ input.q }}', lang: '{{ input.lang }}', country: '{{ input.country }}' }
+    result: "{'original': value.query.original, 'corrected': has(value.results) && size(value.results) > 0 ? value.results[0].query : null, 'results': has(value.results) ? value.results : []}"
+    output: { original: text, corrected: text, results: list }
+  get_context_for_ai:
+    label: "Get page text for an AI step"
+    description: "The text of the pages that best answer a search, already taken out of them and cut to a size, with each page's title and address: what an AI step needs to answer from fresh sources."
+    method: GET
+    path: /llm/context
+    timeout: 60
+    inputs:
+      - { name: q, label: "The question or search", required: true }
+      - { name: country, label: "The country to search from, as a two-letter code such as US (or ALL)" }
+      - { name: search_lang, label: "The language, such as en" }
+      - { name: count, label: "How many search results to read from, 1 to 50 (20 when empty)", kind: number }
+      - { name: freshness, label: "Only pages from the past day (pd), week (pw), month (pm), year (py), or between dates" }
+      - { name: maximum_number_of_urls, label: "At most this many pages, 1 to 50 (20 when empty)", kind: number }
+      - { name: maximum_number_of_tokens, label: "About this many tokens in all, 1024 to 32768 (8192 when empty)", kind: number }
+      - { name: maximum_number_of_snippets, label: "At most this many pieces of text in all, 1 to 256 (50 when empty)", kind: number }
+      - { name: maximum_number_of_tokens_per_url, label: "About this many tokens from one page, 512 to 8192 (4096 when empty)", kind: number }
+      - { name: maximum_number_of_snippets_per_url, label: "At most this many pieces from one page, 1 to 100 (50 when empty)", kind: number }
+      - { name: context_threshold_mode, label: "How closely text must match to be kept: strict, balanced, lenient or disabled" }
+      - { name: safesearch, label: "Adult content: off, moderate or strict" }
+      - { name: goggles, label: "A Goggle that picks the sources: its address, or its rules" }
+      - { name: enable_source_metadata, label: "Add each source's site name, icon, picture and description", kind: boolean }
+    query:
+      q: '{{ input.q }}'
+      country: '{{ input.country }}'
+      search_lang: '{{ input.search_lang }}'
+      count: '{{ input.count }}'
+      freshness: '{{ input.freshness }}'
+      maximum_number_of_urls: '{{ input.maximum_number_of_urls }}'
+      maximum_number_of_tokens: '{{ input.maximum_number_of_tokens }}'
+      maximum_number_of_snippets: '{{ input.maximum_number_of_snippets }}'
+      maximum_number_of_tokens_per_url: '{{ input.maximum_number_of_tokens_per_url }}'
+      maximum_number_of_snippets_per_url: '{{ input.maximum_number_of_snippets_per_url }}'
+      context_threshold_mode: '{{ input.context_threshold_mode }}'
+      safesearch: '{{ input.safesearch }}'
+      goggles: '{{ input.goggles }}'
+      enable_source_metadata: '{{ input.enable_source_metadata }}'
+    output: { grounding: record, sources: record }
+triggers:
+  new_news_article:
+    label: A new news article
+    description: >-
+      Each news article of the past day Brave finds for a search, asked for every hour (each look is one request of
+      the plan): for an alert when a name or subject is in the news.
+    inputs:
+      - { name: q, label: "What to watch for, such as a company's name", required: true }
+      - { name: country, label: "News of this country, as a two-letter code such as US (or ALL)" }
+      - { name: search_lang, label: "The language of the articles, such as en" }
+    poll:
+      action: news_search
+      input: { q: '{{ input.q }}', country: '{{ input.country }}', search_lang: '{{ input.search_lang }}', freshness: pd, count: 50 }
+      id: item.url
+      every: 1h

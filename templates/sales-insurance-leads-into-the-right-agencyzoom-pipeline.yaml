@@ -1,0 +1,119 @@
+format: 2
+name: Put each new insurance lead into the right AgencyZoom pipeline
+description: >-
+  When someone asks for a quote on your website, the lead goes into AgencyZoom in the pipeline for what they asked
+  about - auto, home (homeowners, renters, condo) or commercial for everything else - in that pipeline's first stage,
+  assigned to the producer who handles that line, with the lead source, their notes and a tag for the line. When a lead
+  with the same email is already in AgencyZoom, no second lead is made: the new request is added to it as a note. The
+  producer gets an email at once with the person's name, phone, ZIP code, line and notes, and the person gets a short
+  confirmation that the right producer will be in touch. Nothing is sent to a model. Needs: an AgencyZoom credential
+  called agencyzoom (the email and password of the user the leads are made as), a Gmail credential called gmail, and
+  your website's quote form posting to this workflow's address with its token, with the fields first_name, last_name,
+  email, phone, zip, line (auto, home or another) and notes.
+category: Sales
+trigger:
+  # Left empty here: each workflow made from the template is given a token of its own.
+  webhook: { token: "" }
+# What a test runs on: a quote request as the website's form sends it.
+sample:
+  first_name: Ana
+  last_name: Moreno
+  email: ana.moreno@mail.example
+  phone: "+4915100000000"
+  zip: "62701"
+  line: auto
+  notes: Two cars, current policy renews in March.
+steps:
+  - name: settings
+    set:
+      # Change these to your own: for each line, the AgencyZoom pipeline and stage ids and the producer's id and
+      # email (List pipelines, producers or lead sources shows them); the lead source's id; the country; who signs.
+      lines: >-
+        {{ { auto: { name: "Auto", pipeline_id: 21, stage_id: 211, producer_id: 3101, producer_email: "bo@agency.example" },
+             home: { name: "Home", pipeline_id: 22, stage_id: 221, producer_id: 3102, producer_email: "cy@agency.example" },
+             commercial: { name: "Commercial", pipeline_id: 23, stage_id: 231, producer_id: 3103, producer_email: "di@agency.example" } } }}
+      lead_source_id: "{{ 7 }}"
+      country: '{{ "USA" }}'
+      signed: '{{ "The team at Prairie Insurance" }}'
+  - where: '{{ And(Not(IsBlank(value.email)), Not(IsBlank(value.first_name))) }}'
+  - name: route
+    set:
+      line: >-
+        {{ Switch(Lower(Trim(Coalesce(value.line, ""))), "auto", "auto", "car", "auto", "motor", "auto",
+          "home", "home", "homeowners", "home", "renters", "home", "condo", "home", "commercial") }}
+  - name: chosen
+    set:
+      line: "{{ get(steps.settings.lines, steps.route.line) }}"
+      email: "{{ Lower(Trim(value.email)) }}"
+  - name: known
+    agencyzoom:
+      action: list_leads
+      credential: agencyzoom
+      email: "{{ steps.chosen.email }}"
+    retry: { attempts: 3, wait: 30s }
+  - name: same
+    set:
+      lead: '{{ With({ wanted: steps.chosen.email, all: Coalesce(steps.known, []) }, First(Filter(all As l, Lower(Coalesce(l.email, "")) = wanted))) }}'
+      note: >-
+        {{ "Quote request from the website: " & steps.chosen.line.name &
+        If(IsBlank(value.zip), "", ", ZIP " & value.zip) &
+        If(IsBlank(value.notes), "", ". " & value.notes) }}
+  - name: lead
+    if:
+      when: "{{ IsBlank(steps.same.lead) }}"
+      then:
+        - name: created
+          agencyzoom:
+            action: create_lead
+            credential: agencyzoom
+            first_name: "{{ value.first_name }}"
+            last_name: "{{ value.last_name }}"
+            email: "{{ steps.chosen.email }}"
+            phone: "{{ value.phone }}"
+            zip: "{{ value.zip }}"
+            country: "{{ steps.settings.country }}"
+            pipeline_id: "{{ steps.chosen.line.pipeline_id }}"
+            stage_id: "{{ steps.chosen.line.stage_id }}"
+            producer_id: "{{ steps.chosen.line.producer_id }}"
+            lead_source_id: "{{ steps.settings.lead_source_id }}"
+            notes: "{{ steps.same.note }}"
+            tags: '{{ "Website;" & steps.chosen.line.name }}'
+          retry: { attempts: 3, wait: 30s }
+      else:
+        - name: noted
+          agencyzoom:
+            action: add_note
+            credential: agencyzoom
+            lead_id: "{{ steps.same.lead.id }}"
+            note: "{{ steps.same.note }}"
+          retry: { attempts: 3, wait: 30s }
+  - name: tell_producer
+    gmail:
+      action: send_email
+      credential: gmail
+      to: "{{ steps.chosen.line.producer_email }}"
+      subject: >-
+        {{ If(IsBlank(steps.same.lead), "New ", "Returning ") & steps.chosen.line.name & " lead: " & value.first_name & " " & Coalesce(value.last_name, "") }}
+      text: >-
+        {{ value.first_name & " " & Coalesce(value.last_name, "") & " asked for a quote on the website: " & steps.chosen.line.name & "." & Char(10) & Char(10) &
+        "Phone: " & Coalesce(value.phone, "not given") & Char(10) &
+        "Email: " & steps.chosen.email & Char(10) &
+        "ZIP: " & Coalesce(value.zip, "not given") & Char(10) &
+        "Notes: " & Coalesce(value.notes, "none") & Char(10) & Char(10) &
+        If(IsBlank(steps.same.lead),
+          "The lead is in AgencyZoom (lead " & steps.created.id & "), in the " & steps.chosen.line.name & " pipeline, assigned to you.",
+          "They are already in AgencyZoom (lead " & steps.same.lead.id & ", " & Coalesce(steps.same.lead.workflowName, "a pipeline") & "): the request was added as a note.") }}
+    retry: { attempts: 3, wait: 30s }
+  - name: confirm
+    gmail:
+      action: send_email
+      credential: gmail
+      to: "{{ steps.chosen.email }}"
+      subject: Your quote request
+      text: >-
+        {{ "Hi " & value.first_name & "," & Char(10) & Char(10) &
+        "thank you for asking about " & Lower(steps.chosen.line.name) & " insurance. The producer who looks after " &
+        Lower(steps.chosen.line.name) & " cover has your request and will be in touch soon." & Char(10) & Char(10) &
+        steps.settings.signed }}
+    retry: { attempts: 3, wait: 30s }
+    on_error: continue

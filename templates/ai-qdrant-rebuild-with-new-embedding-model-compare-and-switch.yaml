@@ -1,0 +1,191 @@
+format: 2
+name: Rebuild a Qdrant collection with a new embedding model, compare, and switch searches once approved
+description: >-
+  Changing the model your documents are searched with means every passage must be made into a vector again, by the
+  new model, before searches can use it. Write the new model's name below: on the next nightly run every passage of
+  the collection your searches use (up to 50,000) is read and kept in a second collection, made with the new model,
+  and your test questions are asked of both - does each find the document you expect among its first five, and do
+  both find the same first one. The comparison is emailed to you with a link to approve the switch; it is sent only
+  when the new collection does at least as well. Approved, the alias your searches name is moved to the new
+  collection - change the embedding model your search steps use at the same time - and the old collection is kept,
+  so moving the alias back undoes it. Not approved within a week, nothing changes. The first time, the alias is made
+  for the collection you use now: point your search steps at the alias. Needs: a Qdrant credential called vectors,
+  the AI credential your searches use now called model, an AI credential called new_model for the new embedding
+  model, and an email credential called mail.
+category: AI
+trigger:
+  schedule: { every: day, at: "03:00", timezone: Europe/London }
+# What a test runs on: an event as this trigger gives it.
+sample:
+  scheduled_at: "2026-12-04T03:00:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the alias searches name (written in the step old_answers too), the collection your
+      # searches use now, the new embedding model's name as its service gives it, the questions to compare - each
+      # with a word of the document it should find (its name, address or source) - how often both must find the
+      # same first document (in percent), and who approves the switch. The new collection is handbook_a or
+      # handbook_b, whichever the alias does not name: change those names in the steps that name them.
+      alias: '{{ "handbook_live" }}'
+      first: '{{ "handbook" }}'
+      embedding: '{{ "text-embedding-3-large" }}'
+      checks: >-
+        {{ [ { question: "How long do refunds take?", expect: "returns" },
+             { question: "Can I change my delivery address after ordering?", expect: "delivery" },
+             { question: "Which countries do you ship to?", expect: "shipping" } ] }}
+      agree: "{{ 60 }}"
+      approver: '{{ "ops@harbourworks.example" }}'
+  # Nothing to do unless the model is new - and not while a rebuild for it waits for its answer (a week at most).
+  - name: plan
+    javascript:
+      state: true
+      code: |
+        const s = steps.settings, st = state || {};
+        const waiting = st.building && st.building.model === s.embedding && Date.now() - Date.parse(st.building.at) < 8 * 86400000;
+        return { todo: !!s.embedding && s.embedding !== st.built && s.embedding !== st.tried && !waiting, built: st.built || "", tried: st.tried || "" };
+  - where: "{{ steps.plan.todo }}"
+  - name: building
+    state:
+      set: { building: '{{ { model: steps.settings.embedding, at: Text(Now()) } }}' }
+  - name: aliases
+    qdrant: { action: list_aliases, credential: vectors }
+    retry: { attempts: 3, wait: 1m }
+  - name: now
+    javascript: |
+      const s = steps.settings;
+      const named = (steps.aliases || []).find((a) => a.alias_name === s.alias);
+      const current = named ? named.collection_name : s.first;
+      return { current, made: !!named, slot: current === "handbook_a" ? "b" : "a" };
+  # The first time, the alias is made for the collection searches use now: pointing them at it changes nothing yet.
+  - name: alias
+    if:
+      when: "{{ Not(steps.now.made) }}"
+      then:
+        - name: alias_made
+          qdrant: { action: move_alias, credential: vectors, alias: "{{ steps.settings.alias }}", collection: "{{ steps.now.current }}" }
+          retry: { attempts: 3, wait: 1m }
+  - name: old_points
+    qdrant: { action: read_points, credential: vectors, collection: "{{ steps.now.current }}" }
+    retry: { attempts: 3, wait: 1m }
+  # Each passage as it was kept - its id, document, place, text and details - to be made into a vector again.
+  - name: pieces
+    javascript: |
+      const list = (steps.old_points || []).map((p) => p.payload || {}).filter((p) => p.source && String(p.text || "").trim())
+        .map((p) => ({ id: p.piece_id, source: p.source, position: p.position, text: p.text, metadata: p.metadata || {} }));
+      return { list, count: list.length };
+  - name: built
+    if:
+      when: "{{ steps.pieces.count > 0 }}"
+      then:
+        - name: into
+          if:
+            when: '{{ steps.now.slot = "a" }}'
+            then:
+              - name: cleared_a
+                qdrant: { action: delete_collection, credential: vectors, collection: handbook_a }
+                on_error: continue
+              - name: added_a
+                vector_store: { action: add, store: qdrant, credential: vectors, collection: handbook_a, create: true, embed_with: new_model, embedding_model: "{{ steps.settings.embedding }}", pieces: "{{ steps.pieces.list }}" }
+                retry: { attempts: 2, wait: 5m }
+              - name: new_a
+                for_each:
+                  items: "{{ steps.settings.checks }}"
+                  steps:
+                    - name: found_a
+                      vector_store: { action: search, store: qdrant, credential: vectors, collection: handbook_a, embed_with: new_model, embedding_model: "{{ steps.settings.embedding }}", query: "{{ item.question }}", top_k: 5 }
+                      retry: { attempts: 2, wait: 30s }
+            else:
+              - name: cleared_b
+                qdrant: { action: delete_collection, credential: vectors, collection: handbook_b }
+                on_error: continue
+              - name: added_b
+                vector_store: { action: add, store: qdrant, credential: vectors, collection: handbook_b, create: true, embed_with: new_model, embedding_model: "{{ steps.settings.embedding }}", pieces: "{{ steps.pieces.list }}" }
+                retry: { attempts: 2, wait: 5m }
+              - name: new_b
+                for_each:
+                  items: "{{ steps.settings.checks }}"
+                  steps:
+                    - name: found_b
+                      vector_store: { action: search, store: qdrant, credential: vectors, collection: handbook_b, embed_with: new_model, embedding_model: "{{ steps.settings.embedding }}", query: "{{ item.question }}", top_k: 5 }
+                      retry: { attempts: 2, wait: 30s }
+        - name: old_answers
+          for_each:
+            items: "{{ steps.settings.checks }}"
+            steps:
+              - name: found_now
+                vector_store: { action: search, store: qdrant, credential: vectors, collection: handbook_live, embed_with: model, query: "{{ item.question }}", top_k: 5 }
+                retry: { attempts: 2, wait: 30s }
+        - name: size
+          qdrant: { action: get_collection, credential: vectors, collection: '{{ "handbook_" & steps.now.slot }}' }
+          on_error: continue
+  # The comparison, worked out here: the expected document among the first five, and the same first document.
+  - name: compare
+    javascript: |
+      const s = steps.settings;
+      const newer = steps.new_a || steps.new_b || [], older = steps.old_answers || [];
+      const hits = (r) => ((r && (r.found_a || r.found_b || r.found_now)) || {}).matches || [];
+      const names = (m) => [m.source, (m.metadata || {}).name, (m.metadata || {}).link, (m.metadata || {}).file].filter(Boolean).map((x) => String(x).toLowerCase());
+      const finds = (r, want) => !!want && hits(r).some((m) => names(m).some((n) => n.includes(String(want).toLowerCase())));
+      const first = (r) => (hits(r)[0] || {}).source || "";
+      const results = s.checks.map((c, i) => ({ question: c.question, expect: c.expect || "", old: finds(older[i], c.expect), new: finds(newer[i], c.expect),
+        same: !!first(older[i]) && first(older[i]) === first(newer[i]), old_first: first(older[i]), new_first: first(newer[i]) }));
+      const kept = ((steps.size || {}).points_count);
+      return { results, old_found: results.filter((r) => r.old).length, new_found: results.filter((r) => r.new).length, kept: kept == null ? null : kept, read: steps.pieces.count };
+  - name: verdict
+    set:
+      agree: "{{ If(CountRows(steps.compare.results) = 0, 0, Round(CountRows(Filter(steps.compare.results, same)) / CountRows(steps.compare.results) * 100, 0)) }}"
+      better: >-
+        {{ And(steps.pieces.count > 0, CountRows(steps.compare.results) > 0, steps.compare.new_found >= steps.compare.old_found,
+               Round(CountRows(Filter(steps.compare.results, same)) / Max(CountRows(steps.compare.results), 1) * 100, 0) >= steps.settings.agree) }}
+      table: >-
+        {{ Concat(steps.compare.results, "- " & question & Char(10) & "    expected " & expect & ": now " & If(old, "found", "not found") & ", new " & If(new, "found", "not found") &
+             If(same, "; the same first document", "; first: now " & old_first & ", new " & new_first), Char(10)) }}
+  - name: decision
+    if:
+      when: "{{ steps.verdict.better }}"
+      then:
+        - name: tell
+          email:
+            credential: mail
+            to: "{{ steps.settings.approver }}"
+            subject: '{{ "Switch searches to " & steps.settings.embedding & "?" }}'
+            text: >-
+              {{ "The passages of " & steps.now.current & " (" & steps.compare.read & ") are kept in handbook_" & steps.now.slot & ", made with " & steps.settings.embedding &
+                 If(IsBlank(steps.compare.kept), ".", " (it holds " & steps.compare.kept & ").") & Char(10) & Char(10) &
+                 "Your test questions: the expected document was found by " & steps.compare.old_found & " of " & CountRows(steps.compare.results) & " now and " &
+                 steps.compare.new_found & " with the new model; both found the same first document for " & steps.verdict.agree & "%." & Char(10) & steps.verdict.table & Char(10) & Char(10) &
+                 "To switch, approve here, and change the embedding model your search steps use to " & steps.settings.embedding & " at the same time: " & links.decide & Char(10) &
+                 "The alias " & steps.settings.alias & " will name handbook_" & steps.now.slot & "; " & steps.now.current & " is kept, so moving the alias back undoes it." }}
+          retry: { attempts: 3, wait: 1m }
+        - name: decide
+          approval: { title: '{{ "Move " & steps.settings.alias & " to handbook_" & steps.now.slot & ", made with " & steps.settings.embedding & "?" }}', comment: true, timeout: 7d, on_timeout: continue }
+        - name: switched
+          if:
+            when: "{{ steps.decide.approved }}"
+            then:
+              - name: moved
+                qdrant: { action: move_alias, credential: vectors, alias: "{{ steps.settings.alias }}", collection: '{{ "handbook_" & steps.now.slot }}' }
+                retry: { attempts: 3, wait: 1m }
+      else:
+        - name: kept
+          email:
+            credential: mail
+            to: "{{ steps.settings.approver }}"
+            subject: '{{ "Searches stay as they are: " & steps.settings.embedding & " did not do as well" }}'
+            text: >-
+              {{ If(steps.pieces.count = 0, steps.now.current & " has no passages to make again.",
+                    "With " & steps.settings.embedding & ", the expected document was found by " & steps.compare.new_found & " of " & CountRows(steps.compare.results) &
+                    " test questions (now " & steps.compare.old_found & "), and both found the same first document for " & steps.verdict.agree & "% (at least " & steps.settings.agree & "% asked)." &
+                    Char(10) & steps.verdict.table) & Char(10) & "Nothing was switched; handbook_" & steps.now.slot & " holds what was made, for a look." }}
+          retry: { attempts: 3, wait: 1m }
+  - name: remember
+    state:
+      set:
+        built: "{{ If(Coalesce(steps.decide.approved, false), steps.settings.embedding, steps.plan.built) }}"
+        tried: "{{ If(Coalesce(steps.decide.approved, false), steps.plan.tried, steps.settings.embedding) }}"
+        building: '{{ { model: "", at: "" } }}'
+  - name: result
+    set:
+      switched: "{{ Coalesce(steps.decide.approved, false) }}"
+      new_collection: '{{ "handbook_" & steps.now.slot }}'
+      agree: "{{ steps.verdict.agree }}"

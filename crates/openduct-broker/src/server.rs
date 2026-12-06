@@ -206,7 +206,7 @@ async fn run(listener: TcpListener, state: Arc<State>, mut stopped: watch::Recei
         }
     }
     tracing::info!("OpenDuct is stopping: letting requests in flight finish");
-    // BOUNDED (UAT restart drill, 2026-11-24): a request waiting on something that will not come - a write to a
+    // BOUNDED (a restart drill, 2026-11-24): a request waiting on something that will not come - a write to a
     // partition whose leader is going - held a stopping broker until its pod was killed sixty seconds later, and
     // nothing after this point ever ran. What has not finished in DRAIN is closed: its client asks again elsewhere.
     let drained =

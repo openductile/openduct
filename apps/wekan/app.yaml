@@ -1,0 +1,343 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Wekan, written by hand from Wekan's own REST API pages (github.com/wekan/wekan at a4705f06ba6f, docs/API/: REST-API,
+# User, Boards, Lists, Swimlanes, Cards, Checklists) and its API description (public/api/wekan.yml, v13.36) - MIT.
+# Read 2026-11-28. Wekan signs in with a user name and password that are traded for a token (POST /users/login):
+# each action asks for the token first, then makes its own request with it.
+app: wekan
+name: Wekan
+category: productivity
+description: Boards of your own Wekan, their lists, swimlanes, cards and checklists, read, added, changed and removed.
+docs: "https://github.com/wekan/wekan/blob/main/docs/API/REST-API.md"
+base_url_field: url
+sign_in:
+  - id: wekan
+    label: "A user name and password"
+    fields:
+      - { name: url, label: "The Wekan's address, such as https://boards.example.com" }
+      - { name: username, label: "The user name" }
+      - { name: password, label: "The password", secret: true }
+default_action: create_card
+actions:
+  get_me:
+    label: "Who am I"
+    description: "The user the credential signs in as, with its id."
+    method: POST
+    path: /users/login
+    send: &login { username: "{{ credential.username }}", password: "{{ credential.password }}" }
+    then:
+      - method: GET
+        path: /api/user
+        headers: &token { Authorization: "Bearer {{ input.previous.token }}" }
+    output: { _id: text, username: text, createdAt: text, emails: list, profile: record }
+  list_boards:
+    label: "List my boards"
+    description: "The boards of the user the credential signs in as."
+    method: POST
+    path: /users/login
+    send: *login
+    then:
+      - method: GET
+        path: "/api/users/{{ input.previous.id }}/boards"
+        headers: *token
+    output: { _id: text, title: text }
+  get_board:
+    label: "Look up a board"
+    description: "One board: its title, colour, members and labels."
+    method: POST
+    path: /users/login
+    inputs:
+      - &board_id { name: board_id, label: "The board's id (in its address, after /b/)", required: true }
+    send: *login
+    then:
+      - method: GET
+        path: "/api/boards/{{ input.board_id }}"
+        headers: *token
+    output: { _id: text, title: text, slug: text, description: text, permission: text, color: text, archived: boolean, members: list, labels: list, createdAt: text, modifiedAt: text }
+  list_lists:
+    label: "List a board's lists"
+    description: "The lists of a board that are not archived, with their ids."
+    method: POST
+    path: /users/login
+    inputs: [*board_id]
+    send: *login
+    then:
+      - method: GET
+        path: "/api/boards/{{ input.board_id }}/lists"
+        headers: *token
+    output: { _id: text, title: text }
+  get_list:
+    label: "Look up a list"
+    description: "One list of a board."
+    method: POST
+    path: /users/login
+    inputs:
+      - *board_id
+      - &list_id { name: list_id, label: "The list's id", required: true }
+    send: *login
+    then:
+      - method: GET
+        path: "/api/boards/{{ input.board_id }}/lists/{{ input.list_id }}"
+        headers: *token
+    output: { _id: text, title: text, boardId: text, swimlaneId: text, archived: boolean, sort: number, color: text, createdAt: text, updatedAt: text, modifiedAt: text }
+  create_list:
+    label: "Add a list"
+    description: "A new list on a board."
+    write: true
+    method: POST
+    path: /users/login
+    inputs:
+      - *board_id
+      - { name: title, label: "The list's title", required: true }
+    send: *login
+    then:
+      - method: POST
+        path: "/api/boards/{{ input.board_id }}/lists"
+        headers: *token
+        send: { title: "{{ input.title }}" }
+    output: &id_only { _id: text }
+  delete_list:
+    label: "Delete a list"
+    description: "A list removed from a board."
+    write: true
+    method: POST
+    path: /users/login
+    inputs: [*board_id, *list_id]
+    send: *login
+    then:
+      - method: DELETE
+        path: "/api/boards/{{ input.board_id }}/lists/{{ input.list_id }}"
+        headers: *token
+    output: *id_only
+  archive_list:
+    label: "Archive a list"
+    description: "A list moved to the board's archive, as the list's menu does."
+    write: true
+    method: POST
+    path: /users/login
+    inputs: [*board_id, *list_id]
+    send: *login
+    then:
+      - method: POST
+        path: "/api/boards/{{ input.board_id }}/lists/{{ input.list_id }}/archive"
+        headers: *token
+        result: "{'archived': true}"
+    output: { archived: boolean }
+  unarchive_list:
+    label: "Restore an archived list"
+    description: "An archived list put back on its board."
+    write: true
+    method: POST
+    path: /users/login
+    inputs: [*board_id, *list_id]
+    send: *login
+    then:
+      - method: POST
+        path: "/api/boards/{{ input.board_id }}/lists/{{ input.list_id }}/unarchive"
+        headers: *token
+        result: "{'archived': false}"
+    output: { archived: boolean }
+  list_swimlanes:
+    label: "List a board's swimlanes"
+    description: "The swimlanes of a board, with their ids."
+    method: POST
+    path: /users/login
+    inputs: [*board_id]
+    send: *login
+    then:
+      - method: GET
+        path: "/api/boards/{{ input.board_id }}/swimlanes"
+        headers: *token
+    output: { _id: text, title: text }
+  create_swimlane:
+    label: "Add a swimlane"
+    description: "A new swimlane on a board."
+    write: true
+    method: POST
+    path: /users/login
+    inputs:
+      - *board_id
+      - { name: title, label: "The swimlane's title", required: true }
+    send: *login
+    then:
+      - method: POST
+        path: "/api/boards/{{ input.board_id }}/swimlanes"
+        headers: *token
+        send: { title: "{{ input.title }}" }
+    output: *id_only
+  list_cards:
+    label: "List a list's cards"
+    description: "The cards of a list that are not archived, in their order, with their dates, labels, members and custom fields."
+    method: POST
+    path: /users/login
+    inputs: [*board_id, *list_id]
+    send: *login
+    then:
+      - method: GET
+        path: "/api/boards/{{ input.board_id }}/lists/{{ input.list_id }}/cards"
+        headers: *token
+    output: &card_row { _id: text, title: text, description: text, boardId: text, listId: text, swimlaneId: text, dueAt: text, assignees: list, members: list, labelIds: list, customFields: list, sort: number, modifiedAt: text, dateLastActivity: text }
+  list_swimlane_cards:
+    label: "List a swimlane's cards"
+    description: "The cards of a swimlane that are not archived, in their order."
+    method: POST
+    path: /users/login
+    inputs:
+      - *board_id
+      - { name: swimlane_id, label: "The swimlane's id", required: true }
+    send: *login
+    then:
+      - method: GET
+        path: "/api/boards/{{ input.board_id }}/swimlanes/{{ input.swimlane_id }}/cards"
+        headers: *token
+    output: *card_row
+  get_card:
+    label: "Look up a card"
+    description: "One card of a list, in full."
+    method: POST
+    path: /users/login
+    inputs:
+      - *board_id
+      - *list_id
+      - &card_id { name: card_id, label: "The card's id", required: true }
+    send: *login
+    then:
+      - method: GET
+        path: "/api/boards/{{ input.board_id }}/lists/{{ input.list_id }}/cards/{{ input.card_id }}"
+        headers: *token
+    output: { _id: text, title: text, description: text, boardId: text, listId: text, swimlaneId: text, userId: text, archived: boolean, members: list, assignees: list, labelIds: list, customFields: list, receivedAt: text, startAt: text, dueAt: text, endAt: text, spentTime: number, sort: number, createdAt: text, modifiedAt: text, dateLastActivity: text }
+  create_card:
+    label: "Add a card"
+    description: "A new card in a list and a swimlane of a board, written by the signed-in user unless another is given."
+    write: true
+    method: POST
+    path: /users/login
+    inputs:
+      - *board_id
+      - *list_id
+      - { name: swimlane_id, label: "The swimlane it goes in (its id, from List a board's swimlanes)", required: true }
+      - { name: title, label: "The card's title", required: true }
+      - { name: description, label: "Its description" }
+      - { name: author_id, label: "Who wrote it (a user's id; the signed-in user when empty)" }
+    send: *login
+    then:
+      - method: POST
+        path: "/api/boards/{{ input.board_id }}/lists/{{ input.list_id }}/cards"
+        headers: *token
+        send:
+          title: "{{ input.title }}"
+          description: "{{ input.description }}"
+          swimlaneId: "{{ input.swimlane_id }}"
+          authorId: "{{ has(input.author_id) && input.author_id != null && input.author_id != '' ? input.author_id : input.previous.id }}"
+    output: *id_only
+  update_card:
+    label: "Change or move a card"
+    description: "A card's title or description given anew, or the card moved to another list of the board."
+    write: true
+    method: POST
+    path: /users/login
+    inputs:
+      - *board_id
+      - { name: list_id, label: "The list the card is in now (its id)", required: true }
+      - *card_id
+      - { name: title, label: "Its new title" }
+      - { name: description, label: "Its new description" }
+      - { name: new_list_id, label: "The list to move it to (its id)" }
+    send: *login
+    then:
+      - method: PUT
+        path: "/api/boards/{{ input.board_id }}/lists/{{ input.list_id }}/cards/{{ input.card_id }}"
+        headers: *token
+        send: { title: "{{ input.title }}", description: "{{ input.description }}", listId: "{{ input.new_list_id }}" }
+    output: *id_only
+  delete_card:
+    label: "Delete a card"
+    description: "A card removed from its list."
+    write: true
+    method: POST
+    path: /users/login
+    inputs: [*board_id, *list_id, *card_id]
+    send: *login
+    then:
+      - method: DELETE
+        path: "/api/boards/{{ input.board_id }}/lists/{{ input.list_id }}/cards/{{ input.card_id }}"
+        headers: *token
+    output: *id_only
+  list_checklists:
+    label: "List a card's checklists"
+    description: "The checklists of a card, with their ids."
+    method: POST
+    path: /users/login
+    inputs: [*board_id, *card_id]
+    send: *login
+    then:
+      - method: GET
+        path: "/api/boards/{{ input.board_id }}/cards/{{ input.card_id }}/checklists"
+        headers: *token
+    output: { _id: text, title: text }
+  get_checklist:
+    label: "Look up a checklist"
+    description: "One checklist of a card with its items, each done or not."
+    method: POST
+    path: /users/login
+    inputs:
+      - *board_id
+      - *card_id
+      - &checklist_id { name: checklist_id, label: "The checklist's id", required: true }
+    send: *login
+    then:
+      - method: GET
+        path: "/api/boards/{{ input.board_id }}/cards/{{ input.card_id }}/checklists/{{ input.checklist_id }}"
+        headers: *token
+    output: { _id: text, title: text, cardId: text, sort: number, items: list }
+  create_checklist:
+    label: "Add a checklist"
+    description: "A new checklist on a card, with its items."
+    write: true
+    method: POST
+    path: /users/login
+    inputs:
+      - *board_id
+      - *card_id
+      - { name: title, label: "The checklist's title", required: true }
+      - { name: items, label: "Its items: a list of records, such as [{title: Pack}, {title: Ship}]", required: true, kind: list }
+    send: *login
+    then:
+      - method: POST
+        path: "/api/boards/{{ input.board_id }}/cards/{{ input.card_id }}/checklists"
+        headers: *token
+        send: { title: "{{ input.title }}", items: "{{ input.items }}" }
+    output: *id_only
+  delete_checklist:
+    label: "Delete a checklist"
+    description: "A checklist removed from a card."
+    write: true
+    method: POST
+    path: /users/login
+    inputs: [*board_id, *card_id, *checklist_id]
+    send: *login
+    then:
+      - method: DELETE
+        path: "/api/boards/{{ input.board_id }}/cards/{{ input.card_id }}/checklists/{{ input.checklist_id }}"
+        headers: *token
+    output: *id_only
+  update_checklist_item:
+    label: "Tick or rename a checklist item"
+    description: "An item of a checklist marked done or not done, or given another title."
+    write: true
+    method: POST
+    path: /users/login
+    inputs:
+      - *board_id
+      - *card_id
+      - *checklist_id
+      - { name: item_id, label: "The item's id (from Look up a checklist)", required: true }
+      - { name: is_finished, label: "Whether it is done", kind: boolean }
+      - { name: title, label: "Its new title" }
+    send: *login
+    then:
+      - method: PUT
+        path: "/api/boards/{{ input.board_id }}/cards/{{ input.card_id }}/checklists/{{ input.checklist_id }}/items/{{ input.item_id }}"
+        headers: *token
+        send: { isFinished: "{{ input.is_finished }}", title: "{{ input.title }}" }
+    output: *id_only

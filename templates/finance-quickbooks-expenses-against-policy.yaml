@@ -1,0 +1,76 @@
+format: 2
+name: Check yesterday's QuickBooks expenses against your spending policy
+description: >-
+  Every morning yesterday's expenses in QuickBooks Online (card, cash and cheque purchases) are checked against your
+  policy: a limit for each expense category, a note required above an amount, no spending at weekends unless the note
+  says why, and the same payee and amount twice within three days. The manager gets one email with each expense that
+  breaks a rule and which rule - the rest are counted as fine. The rules are plain and the same every day; nothing in
+  QuickBooks is changed, and receipts are not read. Needs: a QuickBooks credential called quickbooks and a Gmail
+  sign-in called gmail. Set the limits in the first step.
+category: Finance
+trigger:
+  schedule: { every: day, at: "07:30", timezone: Europe/London }
+# What a test runs on: an event as this trigger gives it.
+sample:
+  scheduled_at: "2026-12-03T07:30:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: each category's limit for one expense (by its account's name in QuickBooks).
+      manager: '{{ "finance.manager@example.com" }}'
+      limits: '{{ { "Meals and Entertainment": 75, "Travel": 600, "Office Supplies": 250, "Software": 300 } }}'
+      default_limit: "{{ 500 }}"
+      note_above: "{{ 100 }}"
+      yesterday: '{{ format_time(add_time(scheduled_at, -1, "days"), "%Y-%m-%d") }}'
+      since: '{{ format_time(add_time(scheduled_at, -4, "days"), "%Y-%m-%d") }}'
+  # The last four days: yesterday's are checked, the days before find repeats.
+  - name: expenses
+    quickbooks:
+      action: find
+      credential: quickbooks
+      query: '{{ "select * from Purchase where TxnDate >= ''" & steps.settings.since & "'' MAXRESULTS 1000" }}'
+    retry: { attempts: 3, wait: 1m }
+  - name: checked
+    javascript: |
+      const s = steps.settings;
+      const all = (steps.expenses.Purchase || []).map((p) => ({
+        id: p.Id,
+        date: p.TxnDate,
+        amount: Number(p.TotalAmt) || 0,
+        payee: (p.EntityRef || {}).name || "",
+        paid_by: p.PaymentType || "",
+        note: (p.PrivateNote || "").trim(),
+        categories: (p.Line || []).map((l) => (((l.AccountBasedExpenseLineDetail || {}).AccountRef) || {}).name).filter(Boolean),
+        lines: (p.Line || []).map((l) => ({ category: (((l.AccountBasedExpenseLineDetail || {}).AccountRef) || {}).name || "", amount: Number(l.Amount) || 0 })),
+      }));
+      const day = (d) => new Date(d + "T00:00:00Z").getUTCDay();
+      const out = [];
+      for (const e of all.filter((x) => x.date === s.yesterday)) {
+        const broken = [];
+        for (const l of e.lines) {
+          const limit = (s.limits || {})[l.category] ?? s.default_limit;
+          if (l.amount > limit) broken.push((l.category || "uncategorised") + ": " + l.amount.toFixed(2) + " is over its limit of " + Number(limit).toFixed(2));
+        }
+        if (e.amount > s.note_above && !e.note) broken.push("no note on an expense over " + Number(s.note_above).toFixed(2));
+        if ([0, 6].includes(day(e.date)) && !e.note) broken.push("spent at a weekend, with no note saying why");
+        const twin = all.find((x) => x.id !== e.id && x.payee === e.payee && x.amount === e.amount && Math.abs(new Date(x.date) - new Date(e.date)) <= 3 * 86400000);
+        if (twin) broken.push("the same payee and amount on " + twin.date + " (expense " + twin.id + "): paid twice?");
+        out.push({ ...e, broken });
+      }
+      return { checked: out.length, exceptions: out.filter((e) => e.broken.length) };
+  - where: "{{ steps.checked.checked > 0 }}"
+  - name: email
+    gmail:
+      action: send_email
+      credential: gmail
+      to: "{{ steps.settings.manager }}"
+      subject: >-
+        {{ "Expenses of " & steps.settings.yesterday & ": " & CountRows(steps.checked.exceptions) & " of " & steps.checked.checked & " outside the policy" }}
+      text: >-
+        {{ If(CountRows(steps.checked.exceptions) = 0,
+              "All " & steps.checked.checked & " expenses of " & steps.settings.yesterday & " are within the policy.",
+              "Expenses of " & steps.settings.yesterday & " outside the policy - the other " & steps.checked.checked - CountRows(steps.checked.exceptions) & " are within it:" & Char(10) & Char(10) &
+              Concat(steps.checked.exceptions,
+                payee & ", " & fixed(amount, 2) & " (" & paid_by & ", expense " & id & ")" & If(IsBlank(note), "", " - note: " & note) & Char(10) &
+                "  " & Concat(broken, Value, Char(10) & "  "), Char(10) & Char(10))) }}
+    retry: { attempts: 3, wait: 30s }

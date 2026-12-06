@@ -1,0 +1,91 @@
+format: 2
+name: Client files you receive sorted into each client's folder
+description: >-
+  For freelancers and small agencies who get briefs, contracts, photos and invoices from clients by email: each file
+  attached to an email in your inbox is saved in Google Drive under the client it came from, in a folder for the month
+  - Clients/Harbour Bakery/2026-12/brief.pdf - so a client's files are in one place without dragging them out of the
+  mail. The client is known by the sender's email domain, from the list you keep below; files from anyone else go to
+  Clients/Unsorted to be filed by hand. Logos and small pictures inside email signatures are left out, and folders
+  are made the first time they are needed. Nothing is sent to a model. Needs: a Gmail credential called gmail and a
+  Google Drive credential called drive.
+category: Productivity
+trigger:
+  gmail: { when: new_email, credential: gmail, q: "in:inbox has:attachment -from:me", every: 5m }
+# What a test runs on: an email as the trigger gives it, its attachment's bytes still at Gmail.
+sample:
+  id: 18c4b1c2d3e4f5a7
+  thread_id: 18c4b1c2d3e4f5a7
+  from: Bo Jensen <bo@harbourbakery.example>
+  to: studio@lima-design.example
+  subject: Brief for the spring menu cards
+  date: "Fri, 4 Dec 2026 08:40:00 +0000"
+  snippet: Here is the brief and the photos we talked about.
+  labels: [INBOX, UNREAD]
+  message:
+    internalDate: "1796372400000"
+    payload:
+      mimeType: multipart/mixed
+      parts:
+        - { mimeType: text/plain, body: { data: SGVyZSBpcyB0aGUgYnJpZWYu } }
+        - { mimeType: application/pdf, filename: spring-menu-brief.pdf, headers: [{ name: Content-Disposition, value: "attachment; filename=spring-menu-brief.pdf" }], body: { attachmentId: ANGjdJ_brief, size: 182044 } }
+        - { mimeType: image/png, filename: signature-logo.png, headers: [{ name: Content-Disposition, value: "inline; filename=signature-logo.png" }], body: { attachmentId: ANGjdJ_logo, size: 3120 } }
+steps:
+  - name: settings
+    set:
+      # Change these to your own: each client's email domain and the name of their folder, and the top folder.
+      client_by_domain: '{{ { "harbourbakery.example": "Harbour Bakery", "quayside.example": "Quayside Properties", "lima-weddings.example": "Ana Lima" } }}'
+      top: '{{ "Clients" }}'
+  # The attachments worth keeping: no inline pictures or small signature images, no calendar invitations.
+  - name: files
+    javascript: |
+      const found = [];
+      const walk = (p) => {
+        if (!p) return;
+        const h = Object.fromEntries((p.headers || []).map((x) => [String(x.name).toLowerCase(), String(x.value)]));
+        const b = p.body || {};
+        const inline = /^\s*inline/i.test(h["content-disposition"] || "") || !!h["content-id"];
+        const small_picture = /^image\//.test(p.mimeType || "") && (inline || Number(b.size) < 15000);
+        if (p.filename && b.attachmentId && !small_picture && !/\.ics$/i.test(p.filename) && p.mimeType !== "text/calendar") {
+          found.push({ name: String(p.filename).replace(/[\/\\]/g, "-").slice(0, 180), id: b.attachmentId });
+        }
+        (p.parts || []).forEach(walk);
+      };
+      walk((value.message || {}).payload);
+      return { list: found };
+  - where: "{{ CountRows(steps.files.list) > 0 }}"
+  - name: place
+    set:
+      folder: >-
+        {{ concat(steps.settings.top, "/", coalesce(get(steps.settings.client_by_domain, lower(regex_extract(from, "@([^>]+)", 1))), "Unsorted"),
+        "/", format_time(from_unix(Value(Coalesce(value.message.internalDate, "0")) / 1000), "%Y-%m")) }}
+  - name: saved
+    for_each:
+      items: "{{ steps.files.list }}"
+      steps:
+        - name: attachment
+          gmail: { action: get_attachment, credential: gmail, message_id: "{{ id }}", attachment_id: "{{ item.id }}" }
+          retry: { attempts: 3, wait: 30s }
+        - name: as_file
+          convert:
+            format: base64
+            base64: '{{ Substitute(Substitute(steps.attachment.data, "-", "+"), "_", "/") }}'
+            name: "{{ item.name }}"
+        # Folders on the way are made the first time; a second file of the same name gets the time in its name.
+        - name: stored
+          storage:
+            action: write
+            credential: drive
+            path: '{{ steps.place.folder & "/" & item.name }}'
+            file: "{{ steps.as_file }}"
+          on_error: continue
+        - name: again
+          if:
+            when: "{{ Not(IsBlank(steps.stored.error)) }}"
+            then:
+              - name: stored_again
+                storage:
+                  action: write
+                  credential: drive
+                  path: '{{ steps.place.folder & "/" & format_time(Now(), "%d-%H%M%S") & " " & item.name }}'
+                  file: "{{ steps.as_file }}"
+                retry: { attempts: 3, wait: 30s }

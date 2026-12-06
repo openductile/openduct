@@ -1,0 +1,179 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Shippo: written by hand from Shippo's API reference, its OpenAPI description
+# (https://docs.goshippo.com/spec/shippoapi/public-api.yaml) and its guides on authentication, labels (rate then buy,
+# and Instalabel), tracking, webhooks and webhook security (https://docs.goshippo.com, read 2026-12-04):
+# "Authorization: ShippoToken <key>", POST /shipments (rates), POST /transactions (a label), GET /transactions and
+# /transactions/{id}, POST /tracks and GET /tracks/{carrier}/{number}, and the {detail} refusal. Labels and
+# descriptions are our own words.
+format: 2
+app: shippo
+name: Shippo
+category: commerce
+description: "Shipping labels with Shippo: rates from every carrier on the account for a parcel, the label bought, and its tracking."
+docs: https://docs.goshippo.com/shippoapi/public-api
+hosts: [api.goshippo.com]
+base_url: https://api.goshippo.com
+sign_in:
+  - id: shippo
+    label: An API key
+    fields:
+      - { name: api_key, label: "The API key (Settings → API: shippo_live_... or shippo_test_...)", secret: true }
+    headers: { Authorization: "ShippoToken {{ credential.api_key }}" }
+# Shippo says what is wrong in detail; a label it could not buy comes back with the status ERROR and its messages.
+error: >-
+  status >= 400 ? (has(value.detail) ? string(value.detail) : null)
+  : (has(value.status) && value.status == 'ERROR' && has(value.messages) && size(value.messages) > 0
+    ? value.messages.map(m, has(m.text) ? m.text : string(m)).join('; ') : null)
+actions:
+  get_rates:
+    label: Get rates for a parcel
+    description: >-
+      A shipment from one address to another, with every rate the account's carriers give for it: the carrier, the
+      service, the price and how many days it takes. A rate's id buys its label.
+    write: true
+    method: POST
+    path: /shipments
+    inputs:
+      - { name: address_from, label: "From: name, street1, city, state, zip, country, phone, email", kind: record, required: true }
+      - { name: address_to, label: "To: name, street1, street2, city, state, zip, country, phone, email", kind: record, required: true }
+      - { name: parcels, label: "Parcels: each length, width, height, distance_unit (cm, in), weight, mass_unit (g, kg, oz, lb)", kind: list, required: true }
+      - { name: shipment_date, label: "When it is handed to the carrier (such as 2026-12-05T09:00:00Z; now when empty)" }
+      - { name: carrier_accounts, label: "Only these carrier accounts (their ids; every one when empty)", kind: list }
+      - { name: metadata, label: "A note of your own, up to 100 characters (such as the order number)" }
+    send:
+      address_from: "{{ input.address_from }}"
+      address_to: "{{ input.address_to }}"
+      parcels: "{{ input.parcels }}"
+      shipment_date: "{{ input.shipment_date }}"
+      carrier_accounts: "{{ input.carrier_accounts }}"
+      metadata: "{{ input.metadata }}"
+      async: false
+    # Rates the carriers could not give come back as messages, not as a refusal.
+    error: "status >= 400 ? (has(value.detail) ? string(value.detail) : null) : null"
+    output:
+      object_id: text
+      status: text
+      rates: list
+      messages: list
+      address_from: record
+      address_to: record
+      parcels: list
+      shipment_date: text
+      metadata: text
+      test: boolean
+  buy_label:
+    label: Buy a label
+    description: "The label for a rate (its id, from Get rates): its tracking number, the label's address and the carrier's tracking page."
+    write: true
+    method: POST
+    path: /transactions
+    inputs:
+      - { name: rate, label: "The rate's id", required: true }
+      - { name: label_file_type, label: "The label's format: PDF, PDF_4x6, PDF_A4, PDF_A6, PNG, ZPLII (the account's own when empty)" }
+      - { name: metadata, label: "A note of your own, up to 100 characters (such as the order number)" }
+    send:
+      rate: "{{ input.rate }}"
+      label_file_type: "{{ input.label_file_type }}"
+      metadata: "{{ input.metadata }}"
+      async: false
+    output: &label
+      object_id: text
+      status: text
+      tracking_number: text
+      tracking_status: text
+      tracking_url_provider: text
+      label_url: text
+      commercial_invoice_url: text
+      eta: text
+      rate: text
+      metadata: text
+      messages: list
+      object_created: text
+      test: boolean
+  buy_label_for_service:
+    label: Buy a label for a chosen service
+    description: "A label in one call, when the carrier account and service are already known (usps_priority, ups_ground, dhl_express_worldwide, ...)."
+    write: true
+    method: POST
+    path: /transactions
+    inputs:
+      - { name: address_from, label: "From: name, street1, city, state, zip, country, phone, email", kind: record, required: true }
+      - { name: address_to, label: "To: name, street1, street2, city, state, zip, country, phone, email", kind: record, required: true }
+      - { name: parcels, label: "Parcels: each length, width, height, distance_unit, weight, mass_unit", kind: list, required: true }
+      - { name: carrier_account, label: "The carrier account's id", required: true }
+      - { name: servicelevel_token, label: "The service (such as usps_priority)", required: true }
+      - { name: label_file_type, label: "The label's format: PDF, PDF_4x6, PDF_A4, PDF_A6, PNG, ZPLII" }
+      - { name: metadata, label: "A note of your own, up to 100 characters" }
+    send:
+      shipment:
+        address_from: "{{ input.address_from }}"
+        address_to: "{{ input.address_to }}"
+        parcels: "{{ input.parcels }}"
+      carrier_account: "{{ input.carrier_account }}"
+      servicelevel_token: "{{ input.servicelevel_token }}"
+      label_file_type: "{{ input.label_file_type }}"
+      metadata: "{{ input.metadata }}"
+      async: false
+    output: *label
+  get_label:
+    label: Get a label
+    description: "A label bought before: its status, tracking number and a fresh address for the label (each one runs out after a while)."
+    method: GET
+    path: "/transactions/{{ input.label_id }}"
+    inputs:
+      - { name: label_id, label: "The label's id (its object_id)", required: true }
+    output: *label
+  list_labels:
+    label: List labels
+    description: "Labels bought, newest first: by status, by where the parcel is (TRANSIT, DELIVERED, ...) and since a time; up to 1,000."
+    method: GET
+    path: /transactions
+    inputs:
+      - { name: object_status, label: "Only labels of this status: SUCCESS, ERROR, REFUNDED, ..." }
+      - { name: tracking_status, label: "Only parcels that are: PRE_TRANSIT, TRANSIT, DELIVERED, RETURNED, FAILURE" }
+      - { name: created_after, label: "Only labels bought after (such as 2026-12-01T00:00:00Z)" }
+    query:
+      object_status: "{{ input.object_status }}"
+      tracking_status: "{{ input.tracking_status }}"
+      object_created_gt: "{{ input.created_after }}"
+      results: "100"
+    items: value.results
+    next: "has(value.next) && value.next != null && value.next != '' ? value.next : null"
+    max_pages: 10
+    output: *label
+  get_tracking:
+    label: Track a parcel
+    description: "Where a parcel is: its status (PRE_TRANSIT, TRANSIT, DELIVERED, RETURNED, FAILURE), the latest scan, when it should arrive, and its history."
+    method: GET
+    path: "/tracks/{{ input.carrier }}/{{ input.tracking_number }}"
+    inputs:
+      - { name: carrier, label: "The carrier, as Shippo names it (usps, ups, fedex, dhl_express, ...)", required: true }
+      - { name: tracking_number, label: The tracking number, required: true }
+    output: &track
+      carrier: text
+      tracking_number: text
+      tracking_status: record
+      tracking_history: list
+      eta: text
+      original_eta: text
+      servicelevel: record
+      address_from: record
+      address_to: record
+      transaction: text
+      metadata: text
+  follow_parcel:
+    label: Follow a parcel's tracking
+    description: "Asks Shippo to send its tracking updates (track_updated) for a parcel to the account's webhooks; gives where it is now."
+    write: true
+    method: POST
+    path: /tracks
+    inputs:
+      - { name: carrier, label: "The carrier, as Shippo names it (usps, ups, fedex, dhl_express, ...)", required: true }
+      - { name: tracking_number, label: The tracking number, required: true }
+      - { name: metadata, label: "A note of your own, up to 100 characters, sent back with each update" }
+    send:
+      carrier: "{{ input.carrier }}"
+      tracking_number: "{{ input.tracking_number }}"
+      metadata: "{{ input.metadata }}"
+    output: *track

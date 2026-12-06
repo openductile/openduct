@@ -1,0 +1,145 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Open Notebook: written by hand from its own documentation and API description (lfnovo/open-notebook, release
+# v1.16.0, read 2026-12-04): docs/7-DEVELOPMENT/api-reference.md (the /api prefix, the Bearer password, async source
+# processing, errors as {detail}) and, as that page says the live OpenAPI schema each instance serves at /docs is the
+# reference, the code it is generated from: api/models.py (NotebookCreate, NotebookResponse, SourceCreate,
+# SourceResponse, SourceStatusResponse, SearchRequest, AskRequest, AskResponse, DefaultModelsResponse) and
+# api/routers/notebooks.py, sources.py, search.py and models.py; what a search gives back from
+# open_notebook/database/migrations/26.surrealql (fn::vector_search, fn::text_search). Labels are our own words.
+format: 2
+app: open_notebook
+name: Open Notebook
+category: ai
+description: "Your own Open Notebook: notebooks and their sources (links and text), searching them by words or meaning, and questions answered from them by its own models."
+docs: https://github.com/lfnovo/open-notebook/blob/main/docs/7-DEVELOPMENT/api-reference.md
+base_url_field: url
+sign_in:
+  - id: open_notebook
+    label: "Your Open Notebook's address"
+    fields:
+      - { name: url, label: "Its API's address, such as http://notebook.office.example:5055" }
+      - { name: password, label: "Its password (OPEN_NOTEBOOK_PASSWORD), when one is set", secret: true, optional: true }
+    headers: { Authorization: "Bearer {{ credential.password }}" }
+error: >-
+  status >= 400 && type(value) == map && 'detail' in value
+  ? (type(value.detail) == string ? value.detail : (type(value.detail) == list && size(value.detail) > 0 && type(value.detail[0]) == map && 'msg' in value.detail[0] ? string(value.detail[0].msg) : 'Open Notebook refused it'))
+  : null
+default_action: ask
+actions:
+  ask:
+    label: Ask your notebooks
+    description: >-
+      A question answered from your sources by Open Notebook's own models: one plans the searches, one answers from
+      each, one writes the final answer. All notebooks, or one. Its three models are ids from Get the default models
+      (its chat model fits all three).
+    write: true
+    method: POST
+    path: /api/search/ask/simple
+    timeout: 300
+    inputs:
+      - { name: question, label: The question, required: true }
+      - &notebook { name: notebook_id, label: "Only this notebook (its id, such as notebook:abc123)" }
+      - { name: strategy_model, label: "The model that plans the searches (its id, such as model:...)", required: true }
+      - { name: answer_model, label: "The model that answers from each search", required: true }
+      - { name: final_answer_model, label: "The model that writes the final answer", required: true }
+    send:
+      question: "{{ input.question }}"
+      notebook_id: "{{ input.notebook_id }}"
+      strategy_model: "{{ input.strategy_model }}"
+      answer_model: "{{ input.answer_model }}"
+      final_answer_model: "{{ input.final_answer_model }}"
+    output: { answer: text, question: text }
+  search:
+    label: Search your sources
+    description: >-
+      Sources and notes that match, best first: by meaning (vector, with each one's similarity and the passages that
+      matched) or by words (text, with each one's relevance). Each gives its id, its source's id and its title.
+    method: POST
+    path: /api/search
+    inputs:
+      - { name: query, label: "What to look for", required: true }
+      - { name: type, label: "vector (by meaning) or text (by words; text when empty)" }
+      - *notebook
+      - { name: limit, label: "At most this many (100 when empty)", kind: number }
+      - { name: minimum_score, label: "For vector: only those at least this similar, 0 to 1 (0.2 when empty)", kind: number }
+      - { name: search_notes, label: "Notes too (true when empty)", kind: boolean }
+    send:
+      query: "{{ input.query }}"
+      type: "{{ input.type }}"
+      notebook_id: "{{ input.notebook_id }}"
+      limit: "{{ input.limit }}"
+      minimum_score: "{{ input.minimum_score }}"
+      search_notes: "{{ input.search_notes }}"
+    items: "has(value.results) ? value.results : []"
+    output: { id: text, parent_id: text, title: text, similarity: number, relevance: number, matches: list }
+  list_notebooks:
+    label: List notebooks
+    description: The notebooks, most recently changed first, with how many sources and notes each holds.
+    method: GET
+    path: /api/notebooks
+    inputs:
+      - { name: archived, label: "Only archived ones (true) or only the others (false)", kind: boolean }
+    query: { archived: '{{ If(IsBlank(input.archived), Blank(), If(input.archived, "true", "false")) }}' }
+    items: value
+    output: { id: text, name: text, description: text, archived: boolean, created: text, updated: text, source_count: number, note_count: number }
+  create_notebook:
+    label: Make a notebook
+    write: true
+    method: POST
+    path: /api/notebooks
+    description: A new notebook, with its name and what it is for.
+    inputs:
+      - { name: name, label: Its name, required: true }
+      - { name: description, label: "What it is for" }
+    send: { name: "{{ input.name }}", description: "{{ input.description }}" }
+    output: { id: text, name: text, description: text, archived: boolean, created: text, updated: text, source_count: number, note_count: number }
+  add_source:
+    label: Add a source
+    description: >-
+      A web page (by its address) or a text added to one or more notebooks, and embedded for searching by meaning.
+      With background processing (true by default) it answers at once: Check a source says when it is done.
+    write: true
+    method: POST
+    path: /api/sources/json
+    timeout: 300
+    inputs:
+      - { name: url, label: "A web page's address (a link)" }
+      - { name: content, label: "Or the text itself" }
+      - { name: title, label: "Its title" }
+      - { name: notebooks, label: "The notebooks it goes in (their ids)", kind: list, required: true }
+      - { name: in_background, label: "Answer at once and process it in the background (true when empty)", kind: boolean }
+    send:
+      type: '{{ If(IsBlank(input.url), "text", "link") }}'
+      url: "{{ input.url }}"
+      content: "{{ input.content }}"
+      title: "{{ input.title }}"
+      notebooks: "{{ input.notebooks }}"
+      embed: true
+      async_processing: "{{ Coalesce(input.in_background, true) }}"
+    output: { id: text, title: text, topics: list, embedded: boolean, embedded_chunks: number, created: text, updated: text, command_id: text, status: text, notebooks: list }
+  get_source_status:
+    label: Check a source
+    description: "Whether a source added in the background is done (completed), still being processed, or failed, and why."
+    method: GET
+    path: "/api/sources/{{ input.source_id }}/status"
+    inputs:
+      - { name: source_id, label: "The source's id (such as source:abc123)", required: true }
+    output: { status: text, message: text, processing_info: record, command_id: text }
+  list_sources:
+    label: List sources
+    description: The sources, most recently changed first, of all notebooks or one, each with its title, topics and whether it is embedded.
+    method: GET
+    path: /api/sources
+    inputs: [*notebook]
+    query: { notebook_id: "{{ input.notebook_id }}", limit: "100" }
+    items: value
+    next: "size(value) < 100 ? null : {'offset': string((page == null ? 0 : int(page.offset)) + 100)}"
+    max_pages: 20
+    output: { id: text, title: text, topics: list, embedded: boolean, embedded_chunks: number, insights_count: number, created: text, updated: text, status: text }
+  get_default_models:
+    label: Get the default models
+    description: The ids of the models Open Notebook uses by default - for chat, transformations, embedding, speech and tools - which Ask your notebooks takes.
+    method: GET
+    path: /api/models/defaults
+    output: { default_chat_model: text, default_transformation_model: text, large_context_model: text, default_text_to_speech_model: text, default_speech_to_text_model: text, default_embedding_model: text, default_tools_model: text }

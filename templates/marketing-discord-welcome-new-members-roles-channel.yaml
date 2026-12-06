@@ -1,0 +1,48 @@
+format: 2
+name: Welcome each new Discord member and point them to the roles channel
+description: >-
+  Every five minutes your Discord server is checked for people who joined, and each gets a welcome in the channel you
+  choose: mentioned by name, pointed to the channel where they pick their roles, and to where they can say hello. If
+  you like, they are given a starting role too, such as Newcomer. Bots that join are passed over. Nothing is sent to
+  a model. Needs: a Discord credential called discord - a bot in the server that may view the system channel, read
+  its history and send messages (and Manage Roles, for a starting role) - and Discord's join messages on (Server
+  Settings, Engagement).
+category: Marketing
+trigger:
+  # The system channel's id: where Discord says someone joined (right-click the channel, Copy Channel ID, with
+  # Developer Mode on).
+  discord: { when: member_joined, credential: discord, channel_id: "1180000000000000001" }
+# What a test runs on: a member as this trigger gives them.
+sample:
+  user_id: "990000000000000004"
+  username: maple.sky
+  name: Maple
+  joined_at: "2026-12-03T10:05:00.000000+00:00"
+  channel_id: "1180000000000000001"
+  message_id: "1180000000000000104"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the channel the welcome goes to, the roles channel, the channel to say hello in
+      # (none when empty), and the server's id with a starting role's id (no role when empty).
+      welcome_channel: '{{ "1180000000000000001" }}'
+      roles_channel: '{{ "1180000000000000002" }}'
+      hello_channel: '{{ "1180000000000000003" }}'
+      server: '{{ "900000000000000001" }}'
+      starting_role: '{{ "" }}'
+  - name: welcomed
+    discord:
+      action: send_message
+      credential: discord
+      channel_id: "{{ steps.settings.welcome_channel }}"
+      text: >-
+        {{ "Welcome <@" & user_id & ">! Pick your roles in <#" & steps.settings.roles_channel & "> to see the channels for you" &
+           If(IsBlank(steps.settings.hello_channel), ".", ", then say hello in <#" & steps.settings.hello_channel & ">.") }}
+    retry: { attempts: 3, wait: 1m }
+  - name: role
+    if:
+      when: "{{ Not(IsBlank(steps.settings.starting_role)) }}"
+      then:
+        - name: given
+          discord: { action: add_role, credential: discord, guild_id: "{{ steps.settings.server }}", user_id: "{{ user_id }}", role_id: "{{ steps.settings.starting_role }}" }
+          retry: { attempts: 3, wait: 1m }

@@ -1,0 +1,72 @@
+format: 2
+name: Post next week's 7shifts schedule to the team every Sunday
+description: >-
+  Each Sunday at 4 in the afternoon, next week's published shifts in 7shifts are posted to a Slack channel, day by
+  day: who works, from when to when, and in which role - "Monday 7 December: Ana L. 7:00 AM-3:00 PM Server" - with the
+  shifts still open marked as such, and a line at the top counting the shifts, the hours scheduled and the open
+  shifts. The team sees the week where it already talks, and the manager sees at a glance where nobody is on yet.
+  Drafts are not posted. Nothing is sent to a model. Needs: a 7shifts credential called sevenshifts, and a Slack
+  credential called slack.
+category: HR
+trigger:
+  schedule: { every: week, on: [sunday], at: "16:00", timezone: America/Chicago }
+# What a test runs on: an event as this trigger gives it.
+sample:
+  scheduled_at: '2026-12-06T22:00:00Z'
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the Slack channel, the location (its 7shifts id; every location when empty), your
+      # time zone, and whether times are written 7:00 AM (true) or 07:00.
+      channel: '{{ "#schedule" }}'
+      location_id: "{{ 4569 }}"
+      zone: '{{ "America/Chicago" }}'
+      clock_12h: "{{ true }}"
+  - name: week
+    set:
+      # The coming Monday, whichever day the workflow runs.
+      monday: '{{ format_time(add_time(Now(), 8 - Value(format_time(Now(), "%u", steps.settings.zone)), "days"), "%Y-%m-%d", steps.settings.zone) }}'
+      next_monday: '{{ format_time(add_time(Now(), 15 - Value(format_time(Now(), "%u", steps.settings.zone)), "days"), "%Y-%m-%d", steps.settings.zone) }}'
+  - name: shifts
+    sevenshifts:
+      action: list_shifts
+      credential: sevenshifts
+      from: '{{ format_time(parse_time(steps.week.monday & " 00:00", "%Y-%m-%d %H:%M", steps.settings.zone), "%Y-%m-%dT%H:%M:%SZ", "UTC") }}'
+      to: '{{ format_time(parse_time(steps.week.next_monday & " 00:00", "%Y-%m-%d %H:%M", steps.settings.zone), "%Y-%m-%dT%H:%M:%SZ", "UTC") }}'
+      location_id: "{{ steps.settings.location_id }}"
+    retry: { attempts: 3, wait: 30s }
+  - name: users
+    sevenshifts: { action: list_users, credential: sevenshifts, location_id: "{{ steps.settings.location_id }}" }
+    retry: { attempts: 3, wait: 30s }
+  - name: roles
+    sevenshifts: { action: list_roles, credential: sevenshifts, location_id: "{{ steps.settings.location_id }}" }
+    retry: { attempts: 3, wait: 30s }
+  - name: rows
+    set:
+      list: >-
+        {{ ForAll(Sort(Filter(Coalesce(steps.shifts, []) As s, s.draft <> true) As s, s.start) As s,
+          { day: format_time(parse_time(s.start), "%A %-d %B", steps.settings.zone),
+            from: format_time(parse_time(s.start), If(steps.settings.clock_12h, "%-I:%M %p", "%H:%M"), steps.settings.zone),
+            until: format_time(parse_time(s.end), If(steps.settings.clock_12h, "%-I:%M %p", "%H:%M"), steps.settings.zone),
+            hours: diff_time(parse_time(s.end), parse_time(s.start), "minutes") / 60,
+            open: Or(s.open = true, IsBlank(s.user_id)),
+            who: First(ForAll(Filter(Coalesce(steps.users, []) As u, u.id = s.user_id) As u,
+              Coalesce(u.preferred_first_name, u.first_name) & If(IsBlank(u.last_name), "", " " & Left(u.last_name, 1) & "."))),
+            role: First(ForAll(Filter(Coalesce(steps.roles, []) As r, r.id = s.role_id) As r, r.name)) }) }}
+  - where: "{{ CountRows(steps.rows.list) > 0 }}"
+  - name: message
+    set:
+      text: >-
+        {{ "*Next week, from " & format_time(parse_time(steps.week.monday, "%Y-%m-%d", "UTC"), "%A %-d %B") & "*: " &
+          CountRows(steps.rows.list) & " shifts, " & Text(Sum(ForAll(steps.rows.list As r, r.hours)), "0.#") & " hours" &
+          If(CountRows(Filter(steps.rows.list As r, r.open)) = 0, "", ", " & CountRows(Filter(steps.rows.list As r, r.open)) & " still open") &
+          Char(10) & Char(10) &
+          Concat(ForAll(Distinct(ForAll(steps.rows.list As r, r.day)) As d, d) As d,
+            "*" & d & "*" & Char(10) &
+            Concat(Filter(steps.rows.list As x, x.day = d) As x,
+              If(x.open, "OPEN SHIFT", Coalesce(x.who, "Someone")) & " " & x.from & "-" & x.until & If(IsBlank(x.role), "", " " & x.role),
+              Char(10)),
+            Char(10) & Char(10)) }}
+  - name: posted
+    slack: { action: send, credential: slack, channel: "{{ steps.settings.channel }}", text: "{{ steps.message.text }}" }
+    retry: { attempts: 3, wait: 30s }

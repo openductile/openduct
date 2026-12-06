@@ -170,7 +170,7 @@ fn load(folder: &Path) -> Result<&'static AppDef, String> {
 
 fn summary(app: &AppDef) -> String {
     let sign_ins: Vec<&str> = app.sign_ins.iter().map(|s| s.id.as_str()).collect();
-    // G3 app triggers: what starts a workflow from it, when it has any.
+    // app triggers: what starts a workflow from it, when it has any.
     let triggers = match app.triggers.len() {
         0 => String::new(),
         1 => ", 1 trigger".to_owned(),
@@ -523,6 +523,8 @@ fn new(id: &str, dir: &Path) -> Result<(), String> {
 }
 
 const STARTER: &str = r#"# What {name} is to OpenDuct: how it signs in, and what it can do. See docs/apps.md.
+# What is between {{ and }} is a formula.
+format: 2
 app: {id}
 name: {name}
 category: other
@@ -536,7 +538,7 @@ sign_in:
     fields:
       - { name: api_key, label: The API key, secret: true }
     headers:
-      Authorization: "Bearer {{ credential.api_key }}"
+      Authorization: 'Bearer {{ credential.api_key }}'
 error: value.error.message
 actions:
   list_contacts:
@@ -555,8 +557,8 @@ actions:
       - { name: email, label: Email, required: true }
       - { name: name, label: Name }
     send:
-      email: "{{ input.email }}"
-      name: "{{ input.name }}"
+      email: '{{ input.email }}'
+      name: '{{ input.name }}'
     result: value
 "#;
 

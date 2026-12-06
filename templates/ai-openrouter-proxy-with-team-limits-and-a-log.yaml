@@ -1,0 +1,80 @@
+format: 2
+name: Send every team's model calls through one proxy with daily limits and a log
+description: >-
+  Your internal tools call this address instead of OpenRouter directly, saying which team they are. Each call is
+  counted against that team's daily limit (kept in Redis, reset at midnight UTC), refused with 429 and a plain reason
+  when the team is over it, and otherwise sent to the model the team may use - a request for another model is sent
+  to the team's own. Every call is logged in a data table: team, model, tokens in and out, and how long it took, so
+  the monthly bill can be split by team and a runaway script is stopped the same day. Only the one OpenRouter key
+  exists, in one credential. Needs: an OpenRouter credential called openrouter, and a Redis credential called cache.
+category: AI
+trigger:
+  webhook: { token: "" }
+# What a test runs on: a call as an internal tool sends it.
+sample:
+  team: support
+  model: anthropic/claude-sonnet-5.5
+  system: You answer customers of a furniture shop in two short sentences.
+  prompt: Can I return a lamp I bought five weeks ago?
+steps:
+  - name: settings
+    set:
+      # Change these to your own: each team's calls a day and the models it may use (the first is its default).
+      teams: >-
+        {{ { support: { per_day: 2000, models: ["anthropic/claude-sonnet-5.5", "openai/gpt-5-mini"] },
+        marketing: { per_day: 300, models: ["openai/gpt-5-mini"] }, engineering: { per_day: 5000,
+        models: ["anthropic/claude-opus-5.5", "anthropic/claude-sonnet-5.5"] } } }}
+  - name: call
+    set:
+      team: '{{ Lower(Trim(Coalesce(team, ""))) }}'
+      rules: '{{ get(steps.settings.teams, Lower(Trim(Coalesce(team, "")))) }}'
+      day_key: '{{ "llm-calls:" & Lower(Trim(Coalesce(team, ""))) & ":" & format_time(Now(), "%Y-%m-%d") }}'
+  - name: known
+    if:
+      when: "{{ IsBlank(steps.call.rules) }}"
+      then:
+        - respond: { status: 403, body: { error: '{{ "No such team: " & team }}' } }
+        - stop: {}
+  - name: counted
+    redis: { action: increment, credential: cache, key: "{{ steps.call.day_key }}", by: 1 }
+  - name: lasts
+    redis: { action: expire, credential: cache, key: "{{ steps.call.day_key }}", ttl: 2d }
+    on_error: continue
+  - name: over
+    if:
+      when: "{{ Coalesce(steps.counted.value, 0) > steps.call.rules.per_day }}"
+      then:
+        - respond: { status: 429, body: { error: '{{ "Team " & steps.call.team & " has used its " & steps.call.rules.per_day & " calls for today; it resets at midnight UTC." }}' } }
+        - stop: {}
+  - name: model
+    set:
+      chosen: >-
+        {{ If(CountRows(Filter(steps.call.rules.models, Value = Coalesce(model, ""))) > 0, model,
+        First(steps.call.rules.models)) }}
+      started: "{{ Now() }}"
+  - name: answer
+    ai:
+      credential: openrouter
+      model: "{{ steps.model.chosen }}"
+      system: '{{ Coalesce(system, "") }}'
+      prompt: "{{ prompt }}"
+    on_error: continue
+  - name: logged
+    table:
+      name: model_calls
+      action: insert
+      row:
+        team: "{{ steps.call.team }}"
+        model: "{{ steps.model.chosen }}"
+        tokens_in: "{{ Coalesce(steps.answer.usage.prompt_tokens, 0) }}"
+        tokens_out: "{{ Coalesce(steps.answer.usage.completion_tokens, 0) }}"
+        seconds: '{{ diff_time(Now(), steps.model.started, "seconds") }}'
+        ok: "{{ IsBlank(steps.answer.error) }}"
+        call_of_day: "{{ steps.counted.value }}"
+  - name: answered
+    if:
+      when: "{{ IsBlank(steps.answer.error) }}"
+      then:
+        - respond: { status: 200, body: { model: "{{ steps.model.chosen }}", text: "{{ steps.answer.text }}", calls_left_today: "{{ steps.call.rules.per_day - Coalesce(steps.counted.value, 0) }}" } }
+      else:
+        - respond: { status: 502, body: { model: "{{ steps.model.chosen }}", error: "{{ steps.answer.error }}" } }

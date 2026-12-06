@@ -1,0 +1,58 @@
+format: 2
+name: Bridge a Matrix room into Mattermost, every message in the order it was written
+description: >-
+  Every minute the new messages of a Matrix room are read, put back in the order they were written (by the time the
+  server gave each one - Matrix hands them over newest first, and a busy minute can bring them in any order), and
+  posted to a Mattermost channel one after another, each with who wrote it, so a conversation reads the same on both
+  sides. Your own bridge account's messages are left out, so nothing goes round in a loop. Both can run on your own
+  servers. Nothing is sent to a model. Needs: a Matrix credential called matrix (an account in the room), and a
+  Mattermost credential called mattermost.
+category: Productivity
+trigger:
+  schedule: { every: 1m }
+sample:
+  scheduled_at: "2026-12-04T09:15:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own.
+      room: '{{ "!abc123:example.org" }}'
+      channel: '{{ "your-mattermost-channel-id" }}'
+      bridge_account: '{{ "@bridge:example.org" }}'
+  - name: since
+    javascript:
+      state: true
+      code: |
+        // The newest message already posted, kept between runs.
+        return { ts: (state && state.ts) || 0, ids: (state && state.ids) || [] };
+  - name: newest
+    matrix: { action: get_messages, credential: matrix, room_id: "{{ steps.settings.room }}", limit: 100, messages_only: true }
+    retry: { attempts: 3, wait: 15s }
+  - name: in_order
+    set:
+      messages: >-
+        {{ Sort(Filter(Coalesce(steps.newest.chunk, []),
+        And(origin_server_ts >= steps.since.ts, Not(event_id in steps.since.ids), sender <> steps.settings.bridge_account,
+        Not(IsBlank(content.body)))), origin_server_ts, SortOrder.Ascending) }}
+  - name: posted
+    for_each:
+      items: "{{ steps.in_order.messages }}"
+      steps:
+        - mattermost:
+            action: post_message
+            credential: mattermost
+            channel_id: "{{ steps.settings.channel }}"
+            message: '{{ "**" & regex_replace(item.sender, "^@([^:]+):.*$", "$1") & "**: " & item.content.body }}'
+          retry: { attempts: 3, wait: 10s }
+  - name: remember
+    javascript:
+      state: true
+      code: |
+        const m = steps.in_order.messages || [];
+        if (m.length) {
+          const last = m[m.length - 1].origin_server_ts;
+          state.ts = last;
+          // Messages with the same time as the newest, so the next look does not post them again.
+          state.ids = m.filter((x) => x.origin_server_ts === last).map((x) => x.event_id);
+        }
+        return { posted: m.length };

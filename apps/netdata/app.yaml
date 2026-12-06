@@ -1,0 +1,78 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Netdata Agent: written by hand from its API reference, src/web/api/netdata-swagger.yaml in github.com/netdata/netdata
+# (read 2026-12-04; https://learn.netdata.cloud/docs/developer-and-contributor-corner/rest-api): GET /api/v1/allmetrics
+# (format=json, filter as simple patterns), GET /api/v1/data (chart, after, points, group, format=json), GET
+# /api/v1/alarms (the raised alerts, or all with all) and GET /api/v1/info - each public by default, subject to the
+# agent's own address rules ("allow dashboard from"); and, for the shape of allmetrics' JSON (each chart's name,
+# family, context, units, last_updated and dimensions with name and value), its source,
+# src/web/api/v1/api_v1_allmetrics.c. Labels and descriptions are our own words.
+format: 2
+app: netdata
+name: Netdata
+category: engineering
+description: "A server's Netdata Agent: the latest value of every metric or those picked by name (disk space, CPU, memory...), one chart over a period, the alerts raised now, and the server's details."
+docs: https://learn.netdata.cloud/docs/developer-and-contributor-corner/rest-api
+base_url_field: address
+sign_in:
+  - id: netdata
+    label: "The Netdata Agent's address"
+    fields:
+      - { name: address, label: "The agent's address, such as http://server1.home.example:19999" }
+# Netdata answers a refusal with a line of text.
+error: "status >= 400 && type(value) == string && size(value) > 0 && size(value) < 500 ? value : (status >= 400 && type(value) == map && has(value.message) ? string(value.message) : null)"
+actions:
+  latest_metrics:
+    label: "Latest values"
+    description: "The latest value of every metric, or of the charts a pattern picks (disk_space.* for each mounted disk, system.* for the system's): each chart's id, name, family (a disk's mount point), units, when it was updated and its dimensions with their values."
+    method: GET
+    path: /api/v1/allmetrics
+    query: { format: json, filter: "{{ input.charts }}" }
+    inputs:
+      - { name: charts, label: "Which charts, as Netdata's patterns separated by spaces: disk_space.* system.cpu (every one when empty)" }
+    # An object of charts made a list (in no set order); each chart's dimensions stay as Netdata gives them, by id:
+    # {used: {name, value}, avail: {name, value}}.
+    result: >-
+      value.map(k, {'id': k, 'name': value[k].name, 'family': value[k].family, 'context': value[k].context,
+      'units': value[k].units, 'last_updated': value[k].last_updated, 'dimensions': value[k].dimensions})
+    output: { id: text, name: text, family: text, context: text, units: text, last_updated: number, dimensions: record }
+  read_chart:
+    label: "A chart over a period"
+    description: "One chart's values over the last seconds asked, as a number of points each the average (or min, max, sum...) of its time: the dimensions' names and, for each point, its time and values."
+    method: GET
+    path: /api/v1/data
+    query:
+      chart: "{{ input.chart }}"
+      after: "{{ -1 * Coalesce(input.seconds, 600) }}"
+      points: "{{ Coalesce(input.points, 1) }}"
+      group: '{{ Coalesce(input.group, "average") }}'
+      format: json
+    inputs:
+      - { name: chart, label: "The chart's id, such as system.cpu or disk_space._", required: true }
+      - { name: seconds, label: "Over the last how many seconds (600 when empty; 86400 is a day)", kind: number }
+      - { name: points, label: "In how many points (1 when empty: one value for the whole period)", kind: number }
+      - { name: group, label: "How each point is made: average, min, max, sum or median (average when empty)" }
+    output: { labels: list, data: list }
+  list_alerts:
+    label: "Alerts raised"
+    description: "The alerts in warning or critical state now (in no set order) - or, with all, every alert set up - each with its name, chart, family, status, value, units and what it means."
+    method: GET
+    path: /api/v1/alarms
+    query: { all: '{{ If(Coalesce(input.all, false), "true", Blank()) }}' }
+    inputs:
+      - { name: all, label: "Every alert set up, not only those raised", kind: boolean }
+    # An object of alerts keyed by chart and name: made a list.
+    result: >-
+      has(value.alarms) && value.alarms != null ? value.alarms.map(k, {'key': k, 'name': value.alarms[k].name,
+      'chart': value.alarms[k].chart, 'family': value.alarms[k].family, 'status': value.alarms[k].status,
+      'value': has(value.alarms[k].value) ? value.alarms[k].value : null,
+      'value_string': has(value.alarms[k].value_string) ? value.alarms[k].value_string : null,
+      'units': value.alarms[k].units, 'info': has(value.alarms[k].info) ? value.alarms[k].info : null,
+      'last_status_change': value.alarms[k].last_status_change}) : []
+    output: { key: text, name: text, chart: text, family: text, status: text, value: number, value_string: text, units: text, info: text, last_status_change: number }
+  get_info:
+    label: "The server's details"
+    description: "The agent's version, the operating system, kernel, architecture, whether it runs in a container or virtual machine, its labels and how many alerts are normal, warning or critical."
+    method: GET
+    path: /api/v1/info
+    output: { version: text, uid: text, os_name: text, os_version: text, kernel_name: text, kernel_version: text, architecture: text, virtualization: text, container: text, labels: record, alarms: record }

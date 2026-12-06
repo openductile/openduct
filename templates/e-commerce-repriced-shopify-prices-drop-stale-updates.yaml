@@ -1,0 +1,54 @@
+format: 2
+name: Apply repricer price changes to Shopify, dropping any older than five minutes
+description: >-
+  A repricing tool or your ERP posts each new price for a SKU; the change is written to the Shopify variant with that
+  SKU - but only while it is fresh. One older than five minutes (it waited in a queue, or a retry came late) is
+  dropped, and so is one older than the last price already applied for that SKU, so a late message can never put
+  back a price you replaced. Redis keeps the time of the last applied change per SKU for a week. Each call is
+  answered with what happened (applied, too old, or overtaken). Nothing is sent to a model. Needs: a Redis
+  credential called cache, and a Shopify credential called shopify (read_products and write_products); give the
+  repricer this workflow's address and its token.
+category: E-commerce
+trigger:
+  webhook: { token: "" }
+# What a test runs on: one price change as the repricer sends it (sent long before the test, so it is dropped).
+sample:
+  sku: LAMP-OAK-01
+  price: 174.9
+  compare_at_price: 189.9
+  sent_at: "2026-12-03T09:00:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: how old a change may be, in minutes.
+      max_age: "{{ 5 }}"
+  - name: age
+    set:
+      sku: '{{ Upper(Trim(Coalesce(sku, ""))) }}'
+      minutes: '{{ diff_time(Now(), DateTimeValue(sent_at), "minutes") }}'
+      fresh: '{{ diff_time(Now(), DateTimeValue(sent_at), "minutes") <= steps.settings.max_age }}'
+  - name: too_old
+    if:
+      when: "{{ Not(steps.age.fresh) }}"
+      then:
+        - respond: { status: 200, body: { sku: "{{ steps.age.sku }}", result: too old, minutes: "{{ steps.age.minutes }}" } }
+        - stop: {}
+  - name: last
+    redis: { action: get, credential: cache, key: '{{ "price-sent-at:" & steps.age.sku }}' }
+  - name: overtaken
+    if:
+      when: '{{ And(steps.last.found, DateTimeValue(steps.last.value) >= DateTimeValue(sent_at)) }}'
+      then:
+        - respond: { status: 200, body: { sku: "{{ steps.age.sku }}", result: overtaken, last_applied_sent_at: "{{ steps.last.value }}" } }
+        - stop: {}
+  - name: applied
+    shopify:
+      action: set_price
+      credential: shopify
+      sku: "{{ steps.age.sku }}"
+      price: "{{ Round(Value(price), 2) }}"
+      compare_at_price: '{{ If(IsBlank(compare_at_price), "", Round(Value(compare_at_price), 2)) }}'
+    retry: { attempts: 3, wait: 10s }
+  - name: remember
+    redis: { action: set, credential: cache, key: '{{ "price-sent-at:" & steps.age.sku }}', value: "{{ sent_at }}", ttl: 7d }
+  - respond: { status: 200, body: { sku: "{{ steps.age.sku }}", result: applied, price: "{{ steps.applied.price }}" } }

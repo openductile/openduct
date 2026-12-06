@@ -1,3 +1,4 @@
+format: 2
 name: A research paper, explained in plain words by e-mail
 description: >-
   Give a form an arXiv id or a DOI and who the explanation is for: the paper's title, authors, abstract and citation
@@ -22,7 +23,9 @@ sample:
 steps:
   - name: id
     set:
-      key: "value.paper.trim().startsWith('10.') ? 'DOI:' + value.paper.trim() : 'arXiv:' + value.paper.trim().replace('arXiv:', '')"
+      key: >-
+        {{ If(StartsWith(TrimEnds(value.paper), "10."), "DOI:" & TrimEnds(value.paper), "arXiv:" &
+        Substitute(TrimEnds(value.paper), "arXiv:", "")) }}
   - name: paper
     http:
       url: "https://api.semanticscholar.org/graph/v1/paper/{{ steps.id.key }}"
@@ -44,7 +47,7 @@ steps:
     retry: { attempts: 3, wait: 15s }
   - name: found
     if:
-      when: steps.paper.status != 200
+      when: '{{ steps.paper.status <> 200 }}'
       then:
         - name: not_found
           gmail:
@@ -63,7 +66,7 @@ steps:
         what it does not show. Never claim more than the abstract says.
       prompt: >-
         {{ steps.paper.body.title }} ({{ steps.paper.body.year }}, {{ steps.paper.body.venue }}), by
-        {{ steps.paper.body.authors.map(a, a.name).join(', ') }}. Cited {{ steps.paper.body.citationCount }} times.
+        {{ Concat(ForAll(steps.paper.body.authors As a, a.name), Value, ", ") }}. Cited {{ steps.paper.body.citationCount }} times.
         Abstract: {{ steps.paper.body.abstract }}
       max_tokens: 600
   - name: send

@@ -1,0 +1,89 @@
+format: 2
+name: Give on-call engineers answers from runbooks in Confluence
+description: >-
+  A chat for whoever is on call: they ask "database host disk is full, what do I do?" and get the steps to follow
+  from your runbooks, with a link to each runbook used. The question's main words are searched across your runbook
+  space in Confluence, the three best pages are read in full, and a model answers from those pages alone - the steps
+  in order, with the exact commands as the runbook gives them - saying plainly when no runbook covers it, rather than
+  guessing. Only the question (email addresses and phone numbers hidden) and the runbooks' text go to the model. Put
+  the chat's page behind its password, or on your intranet. Needs: a Confluence credential called confluence (a user
+  who may read the runbook space), and an AI credential called model.
+category: Engineering
+trigger:
+  chat:
+    texts: { title: On-call runbooks, welcome: "What is happening? Describe the alert or the problem.", placeholder: "e.g. disk full on db-2" }
+    history: 4
+# What a test runs on: a message as the chat gives it.
+sample:
+  message: The disk on the main database host is at 96% and still growing, what do I do?
+  session: 7f3c9a1e-2b4d-4e6f-8a0b-1c2d3e4f5a6b
+  history: []
+  person: {}
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the runbook space's key, and how many runbooks an answer reads.
+      space: '{{ "OPS" }}'
+      pages: "{{ 3 }}"
+  - name: question
+    set:
+      text: >-
+        {{ Left(regex_replace(regex_replace(value.message, "[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+[.][A-Za-z]{2,}", "[email]"),
+        "[+]?[0-9][0-9 ()/-]{7,}[0-9]", "[phone]"), 1500) }}
+  # The question's main words, each searched for: the pages matching most of them come first.
+  - name: words
+    set:
+      list: >-
+        {{ FirstN(Distinct(Filter(Split(Trim(regex_replace(Lower(steps.question.text), "[^\p{L}\p{N}]+", " ")), " "),
+        And(Len(Value) > 2, Not(Value in ["the", "and", "what", "how", "for", "with", "this", "that", "does", "from", "have", "our", "still", "not", "can", "should", "when", "why", "who", "are", "was", "its"])))), 6) }}
+  - where: "{{ CountRows(steps.words.list) > 0 }}"
+  - name: found
+    confluence:
+      action: search
+      credential: confluence
+      cql: '{{ "space = """ & steps.settings.space & """ AND type = page AND (" & Concat(steps.words.list, "text ~ """ & Value & """", " OR ") & ")" }}'
+      limit: "{{ steps.settings.pages }}"
+    retry: { attempts: 3, wait: 10s }
+  - name: read
+    for_each:
+      items: "{{ FirstN(Coalesce(steps.found, []), steps.settings.pages) }}"
+      steps:
+        - name: page
+          confluence: { action: get_page, credential: confluence, page_id: "{{ item.id }}" }
+          retry: { attempts: 3, wait: 10s }
+  # Each page as plain text: headings, list items and paragraphs on lines of their own, commands kept as written.
+  - name: runbooks
+    javascript: |
+      const plain = (html) => String(html || "")
+        .replace(/<ac:plain-text-body><!\[CDATA\[([\s\S]*?)\]\]><\/ac:plain-text-body>/g, (m, code) => "\n" + code + "\n")
+        .replace(/<h([1-6])[^>]*>/g, "\n## ").replace(/<\/h[1-6]>/g, "\n")
+        .replace(/<li[^>]*>/g, "\n- ").replace(/<(br|\/p|\/div|\/tr|\/pre)[^>]*>/g, "\n")
+        .replace(/<[^>]+>/g, "").replace(/&nbsp;/g, " ").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"').replace(/&amp;/g, "&")
+        .replace(/\n{3,}/g, "\n\n").trim();
+      return (steps.read || []).map((r, i) => {
+        const p = r.page || {};
+        const links = p._links || {};
+        return { n: i + 1, title: p.title, url: (links.base || "") + (links.webui || ""), version: (p.version || {}).number,
+          text: plain(((p.body || {}).storage || {}).value).slice(0, 6000) };
+      }).filter((p) => p.text);
+  - name: answer
+    ai:
+      credential: model
+      system: >-
+        You help an on-call engineer from the team's runbooks, which are given numbered. Answer only from them: the
+        steps to follow, in order, with commands exactly as the runbook writes them, and the runbook's number in
+        brackets after each step, like [1]. If the runbooks do not cover the problem, say so in one sentence and suggest
+        escalating - never make up a step or a command. Be brief: the engineer is busy.
+      messages: "{{ value.history }}"
+      prompt: >-
+        {{ "Problem: " & steps.question.text & Char(10) & Char(10) &
+        If(CountRows(steps.runbooks) = 0, "No runbook was found for it.",
+        Concat(steps.runbooks, "Runbook " & n & ": " & title & Char(10) & text, Char(10) & Char(10))) }}
+      temperature: 0
+      max_tokens: 800
+    retry: { attempts: 2, wait: 10s }
+  - name: reply
+    set:
+      text: >-
+        {{ steps.answer.text & If(CountRows(steps.runbooks) = 0, "", Char(10) & Char(10) & "Runbooks:" & Char(10) &
+        Concat(steps.runbooks As page, "[" & page.n & "] " & page.title & ": " & page.url, Char(10))) }}

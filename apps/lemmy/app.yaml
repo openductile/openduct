@@ -1,0 +1,160 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Lemmy: written by hand from Lemmy's API client and its types for Lemmy 0.19 (https://github.com/LemmyNet/lemmy-js-client,
+# branch release/v0.19: src/http.ts, src/other_types.ts and src/types, read 2026-12-04; documented at
+# https://join-lemmy.org/api/): the API at <instance>/api/v3, POST /user/login {username_or_email, password} giving a
+# jwt sent as a Bearer token, GET /search (q, type_ Posts, sort New, listing_type All, community_name, limit, page),
+# GET /post/list, GET /post?id, GET /community?name, POST /post {name, community_id, url, body}, POST /comment
+# {content, post_id, parent_id}, the PostView (post, creator, community, counts), and refusals {error}. Labels and
+# descriptions are our own words.
+format: 2
+app: lemmy
+name: Lemmy
+category: social
+description: "Posts on a Lemmy instance and the communities it follows: searched for words, listed by community, read, and posts and comments written as you."
+docs: https://join-lemmy.org/api/
+base_url_field: address
+sign_in:
+  - id: lemmy
+    label: "An instance's address, and your user name and password there for writing"
+    fields:
+      - { name: address, label: "The instance's address, such as https://lemmy.example" }
+      - { name: username, label: "Your user name or email there (for posting and commenting)", optional: true }
+      - { name: password, label: "Your password there", secret: true, optional: true }
+error: "type(value) == map && has(value.error) ? string(value.error) + (has(value.message) && value.message != null && value.message != '' ? ': ' + string(value.message) : '') : null"
+default_action: search_posts
+actions:
+  search_posts:
+    label: Search posts
+    description: >-
+      Posts on the instance and the communities it follows that hold some words (or a community's only), newest first
+      or by score, each with its title, link, community, author, score and comments.
+    method: GET
+    path: /api/v3/search
+    query:
+      q: "{{ input.words }}"
+      type_: Posts
+      sort: '{{ Coalesce(input.sort, "New") }}'
+      listing_type: All
+      community_name: "{{ input.community }}"
+      post_title_only: '{{ If(Lower(Text(Coalesce(input.title_only, ""))) = "true", "true", Blank()) }}'
+      limit: '{{ If(IsBlank(input.limit), "20", Text(Min(50, Value(input.limit)))) }}'
+    inputs:
+      - { name: words, label: "Words to look for, such as your product's name", required: true }
+      - { name: community, label: "Only in this community, such as selfhosted or selfhosted@lemmy.example" }
+      - { name: sort, label: "New (the default), Hot, Active, TopDay, TopWeek, TopMonth or MostComments" }
+      - { name: title_only, label: "true to look in titles only" }
+      - { name: limit, label: "How many (20 when empty; up to 50)", kind: number }
+    items: &posts >-
+      value.posts.map(v, {'id': v.post.id, 'title': v.post.name, 'url': has(v.post.url) ? v.post.url : '',
+        'body': has(v.post.body) ? v.post.body : '', 'link': v.post.ap_id,
+        'community': v.community.name + '@' + v.community.actor_id.split('/')[2], 'community_title': v.community.title,
+        'author': v.creator.name + '@' + v.creator.actor_id.split('/')[2], 'published': v.post.published,
+        'score': v.counts.score, 'comments': v.counts.comments})
+    output: &post { id: number, title: text, url: text, body: text, link: text, community: text, community_title: text, author: text, published: text, score: number, comments: number }
+  list_posts:
+    label: List a community's posts
+    description: "A community's posts (or the whole instance's), newest first or by score, with the same details as a search."
+    method: GET
+    path: /api/v3/post/list
+    query:
+      community_name: "{{ input.community }}"
+      type_: '{{ If(IsBlank(input.community), "All", Blank()) }}'
+      sort: '{{ Coalesce(input.sort, "New") }}'
+      limit: '{{ If(IsBlank(input.limit), "20", Text(Min(50, Value(input.limit)))) }}'
+    inputs:
+      - { name: community, label: "The community, such as selfhosted@lemmy.example (everything the instance knows when empty)" }
+      - { name: sort, label: "New (the default), Hot, Active, TopDay, TopWeek or TopMonth" }
+      - { name: limit, label: "How many (20 when empty; up to 50)", kind: number }
+    items: *posts
+    output: *post
+  get_post:
+    label: Get a post
+    description: "One post by its id on this instance, with its title, link, text, community, author, score and comments."
+    method: GET
+    path: /api/v3/post
+    query: { id: "{{ input.post_id }}" }
+    inputs:
+      - { name: post_id, label: "The post's id on this instance", required: true, kind: number }
+    result: >-
+      {'id': value.post_view.post.id, 'title': value.post_view.post.name,
+       'url': has(value.post_view.post.url) ? value.post_view.post.url : '',
+       'body': has(value.post_view.post.body) ? value.post_view.post.body : '', 'link': value.post_view.post.ap_id,
+       'community': value.post_view.community.name + '@' + value.post_view.community.actor_id.split('/')[2],
+       'community_title': value.post_view.community.title,
+       'author': value.post_view.creator.name + '@' + value.post_view.creator.actor_id.split('/')[2],
+       'published': value.post_view.post.published, 'score': value.post_view.counts.score,
+       'comments': value.post_view.counts.comments}
+    output: *post
+  create_post:
+    label: Post in a community
+    description: "A post as you in a community, by its name: a title, and a link or text or both."
+    write: true
+    method: POST
+    path: /api/v3/user/login
+    send: &login { username_or_email: "{{ credential.username }}", password: "{{ credential.password }}" }
+    inputs:
+      - { name: community, label: "The community, such as selfhosted or selfhosted@lemmy.example", required: true }
+      - { name: title, label: "Title", required: true }
+      - { name: url, label: "A link" }
+      - { name: body, label: "Text (Markdown)" }
+    then:
+      - method: GET
+        path: /api/v3/community
+        headers: &token { Authorization: "Bearer {{ input.previous.jwt }}" }
+        query: { name: "{{ input.community }}" }
+      - method: POST
+        path: /api/v3/post
+        headers: { Authorization: "Bearer {{ input.answers[0].jwt }}" }
+        send:
+          name: "{{ input.title }}"
+          community_id: "{{ input.previous.community_view.community.id }}"
+          url: "{{ input.url }}"
+          body: "{{ input.body }}"
+        result: "{'id': value.post_view.post.id, 'link': value.post_view.post.ap_id, 'title': value.post_view.post.name}"
+    output: { id: number, link: text, title: text }
+  create_comment:
+    label: Comment on a post
+    description: "A comment as you on a post (by its id on this instance), or a reply to a comment on it."
+    write: true
+    method: POST
+    path: /api/v3/user/login
+    send: *login
+    inputs:
+      - { name: post_id, label: "The post's id on this instance", required: true, kind: number }
+      - { name: text, label: "What it says (Markdown)", required: true }
+      - { name: parent_id, label: "A reply to this comment (its id)", kind: number }
+    then:
+      - method: POST
+        path: /api/v3/comment
+        headers: *token
+        send:
+          content: "{{ input.text }}"
+          post_id: "{{ input.post_id }}"
+          parent_id: "{{ input.parent_id }}"
+        result: "{'id': value.comment_view.comment.id, 'link': value.comment_view.comment.ap_id, 'post_id': value.comment_view.comment.post_id}"
+    output: { id: number, link: text, post_id: number }
+triggers:
+  new_post:
+    label: A new post with some words
+    description: >-
+      Each new post on the instance or a community it follows that holds some words (your name, your product's),
+      asked every 10 minutes, with its title, link, community and author.
+    inputs:
+      - { name: words, label: "Words to look for", required: true }
+      - { name: community, label: "Only in this community" }
+    poll:
+      method: GET
+      path: /api/v3/search
+      query: { q: "{{ input.words }}", type_: Posts, sort: New, listing_type: All, community_name: "{{ input.community }}", limit: "50" }
+      items: value.posts
+      id: item.post.id
+      newest_first: true
+      event: >-
+        {'id': item.post.id, 'title': item.post.name, 'url': has(item.post.url) ? item.post.url : '',
+         'body': has(item.post.body) ? item.post.body : '', 'link': item.post.ap_id,
+         'community': item.community.name + '@' + item.community.actor_id.split('/')[2],
+         'community_title': item.community.title,
+         'author': item.creator.name + '@' + item.creator.actor_id.split('/')[2], 'published': item.post.published,
+         'score': item.counts.score, 'comments': item.counts.comments}
+      every: 10m

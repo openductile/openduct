@@ -1,0 +1,156 @@
+format: 2
+name: Answer questions about an insurance claim's files privately - Ollama and MinIO on your own servers
+description: >-
+  A chat for claims handlers, with a password. Ask about a claim by its number - "CLM-2026-0412: when was the
+  water damage first reported, and what did the adjuster estimate?" - and its folder in your MinIO bucket is read:
+  the PDFs, Word files and text files in it, page by page. The passages closest to the question are picked here,
+  and a model running in Ollama on your own server answers from them only, each point citing the file and page,
+  with links to the files that work for an hour. Nothing leaves your network. Before even that model reads them,
+  the names, addresses and dates of birth the files give in labelled fields (Policyholder:, Claimant:, Witness:,
+  Address:, Date of birth: ...) and every email address, phone number and IBAN are taken out; the names are put
+  back in the answer. A later question may leave out the number: the claim asked about last is used. Needs: an S3
+  credential called minio (MinIO's address as its endpoint, path style, and a key that may read the bucket), an AI
+  credential called local_model with Ollama's address (http://<server>:11434/v1), and OpenDuct started with
+  --allow-private-network.
+category: Finance
+trigger:
+  chat:
+    texts:
+      title: Claim files
+      welcome: Give the claim's number and your question.
+      placeholder: CLM-2026-0412 - when was it reported?
+    origins: []
+    # Set a password of your own: the chat answers from claim files.
+    password: change-this-password
+    history: 6
+    stream: answer
+    limits: { message: 800, per_session: 40, per_address: 120 }
+# What a test runs on: a message as this trigger gives it.
+sample:
+  message: "CLM-2026-0412: when was the water damage first reported, and what did the adjuster estimate?"
+  session: c4ca4238a0b923820dcc509a6f75849b
+  history: []
+  person: {}
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the bucket, the folder claims are in (one folder a claim, named by its number),
+      # what a claim number looks like, the Ollama model, and how many files a question reads at most.
+      bucket: '{{ "claims" }}'
+      folder: '{{ "open/" }}'
+      number: '{{ "[A-Z]{2,4}-\d{4}-\d{3,6}" }}'
+      model: '{{ "llama3.1:8b" }}'
+      files: "{{ 15 }}"
+  # The claim asked about: in the question, or else the last one named in this chat.
+  - name: claim
+    javascript: |
+      const re = new RegExp(steps.settings.number, "g");
+      const now = (String(value.message).toUpperCase().match(re) || [])[0];
+      const before = (value.history || []).map((m) => String(m.content || m.text || "")).reverse().map((t) => (t.toUpperCase().match(re) || [])[0]).find(Boolean);
+      return { number: now || before || "", question: String(value.message).replace(re, " ").replace(/^\W+/, "").trim() || String(value.message) };
+  - name: known
+    if:
+      when: "{{ IsBlank(steps.claim.number) }}"
+      then:
+        - name: which
+          respond:
+            body: { text: "Which claim? Give its number with your question, as: CLM-2026-0412 - when was it reported?" }
+        - stop: {}
+  - name: listed
+    storage: { action: list, credential: minio, bucket: "{{ steps.settings.bucket }}", path: "{{ steps.settings.folder & steps.claim.number }}", pattern: "*.pdf, *.docx, *.txt, *.md", recursive: true, limit: 100 }
+    retry: { attempts: 2, wait: 5s }
+  - name: files
+    set:
+      list: '{{ FirstN(Filter(Coalesce(steps.listed.files, []), kind = "file"), steps.settings.files) }}'
+  - name: read
+    for_each:
+      items: "{{ steps.files.list }}"
+      steps:
+        - name: file
+          storage: { action: read, credential: minio, bucket: "{{ steps.settings.bucket }}", path: "{{ item.path }}" }
+          on_error: continue
+        - name: content
+          extract_file: { file: '{{ steps.file }}', by_page: true }
+          on_error: continue
+  # Labelled names, addresses and dates of birth found in the files, then every page cut into passages and masked;
+  # the six closest to the question kept, each with its file and page.
+  - name: passages
+    javascript: |
+      const esc = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const docs = (steps.read || []).map((r, i) => {
+        const c = r.content || {};
+        if (!c || c.error) return null;
+        return { file: steps.files.list[i], pages: Array.isArray(c.page_texts) ? c.page_texts : [String(c.text || "")], paged: Array.isArray(c.page_texts) };
+      }).filter(Boolean);
+      const all = docs.flatMap((d) => d.pages).join("\n");
+      const people = [];
+      // A name stays on its own line, and is the words after the label that start with a capital.
+      const label = /^[ \t]*(policy ?holder|claimant|insured|name|witness|driver|contact|third party|adjuster|loss adjuster|handler|beneficiary|owner)[ \t]*(name)?[ \t]*[:\-][ \t]*([^\n]+)$/gim;
+      for (const m of all.matchAll(label)) {
+        const words = [];
+        for (const w of m[3].trim().split(/[ \t]+/)) { if (/^\p{Lu}[\p{L}'.-]*$/u.test(w) && words.length < 4) words.push(w); else break; }
+        const name = words.join(" ");
+        if (name.length < 3) continue;
+        if (!people.some((p) => p.name === name)) people.push({ tag: "[person " + (people.length + 1) + "]", name });
+      }
+      const names = people.flatMap((p) => [[p.name, p.tag], ...p.name.split(/\s+/).filter((x) => x.length > 2).map((x) => [x, p.tag])]).sort((a, b) => b[0].length - a[0].length);
+      const mask = (t) => {
+        let s = String(t || "")
+          .replace(/^(\s*(address|home address|postal address|date of birth|dob|born)\s*[:\-]\s*).+$/gim, (m, l, k) => l + (/birth|dob|born/i.test(k) ? "[date of birth]" : "[address]"));
+        for (const [n, tag] of names) s = s.replace(new RegExp("\\b" + esc(n) + "\\b", "g"), tag);
+        return s.replace(/[\w.+-]+@[\w-]+(\.[\w-]+)+/g, "[email]")
+          .replace(/\b[A-Z]{2}\d{2}(?:\s?[A-Z0-9]{4}){2,7}(?:\s?[A-Z0-9]{1,3})?\b/g, "[IBAN]")
+          .replace(/\+\d[\d\s().\/-]{7,}\d|\(\d{3}\)\s?\d{3}[\s.-]\d{4}|\b0\d{2,4}[\s\/-]\d{3,4}[\s-]?\d{0,5}\b|\b\d{3}[\s.-]\d{3}[\s.-]\d{4}\b/g, "[phone]");
+      };
+      const stop = new Set("a an and are as at be by can could do does for from has have how i if in is it its my of on or the to we what when where which who will with you your me am our any there this that did was were".split(" "));
+      const stem = (w) => (w.length > 4 ? w.replace(/(ings|ing|ions|ion|ments|ment|ed|es|e|s|ly)$/, "") : w).slice(0, 5);
+      const words = (t) => new Set(String(t).toLowerCase().split(/[^\p{L}\p{N}]+/u).filter((w) => w.length > 2 && !stop.has(w)).map(stem));
+      const q = words(steps.claim.question);
+      const out = [];
+      for (const d of docs) d.pages.forEach((page, k) => {
+        let cur = "";
+        const push = () => { if (cur.trim().length > 20) out.push({ file: d.file.name, path: d.file.path, page: d.paged ? k + 1 : null, text: mask(cur.trim()).slice(0, 1200) }); cur = ""; };
+        for (const line of String(page).split("\n")) { if (cur.length + line.length > 900 && cur) push(); cur += line + "\n"; }
+        push();
+      });
+      const list = out.map((x) => ({ ...x, score: [...words(x.text)].filter((w) => q.has(w)).length }))
+        .filter((x) => x.score > 0).sort((a, b) => b.score - a.score).slice(0, 6).map((x, i) => ({ n: i + 1, ...x }));
+      return { list, files: docs.length, names: Object.fromEntries(people.map((p) => [p.tag, p.name])), question: mask(steps.claim.question) };
+  - name: answer
+    ai:
+      credential: local_model
+      model: "{{ steps.settings.model }}"
+      system: >-
+        You help a claims handler, using only the passages from the claim's files given, numbered. Answer in short
+        points with the exact dates, amounts and facts the passages give; end each point with the passage numbers
+        it rests on in brackets, like [2]. People are written as [person n]: keep those as they are. If the
+        passages do not answer it, say only: The claim's files do not say. [none]
+      messages: "{{ value.history }}"
+      prompt: '{{ "Claim " & steps.claim.number & Char(10) & Char(10) & If(CountRows(steps.passages.list) = 0, "(No passage matched.)", Concat(steps.passages.list, "Passage " & n & " (" & file & If(IsBlank(page), "", ", page " & page) & "):" & Char(10) & text, Char(10) & Char(10))) & Char(10) & Char(10) & "Question: " & steps.passages.question }}'
+      temperature: 0
+      max_tokens: 600
+    retry: { attempts: 2, wait: 5s }
+  - name: used
+    javascript: |
+      const said = String((steps.answer || {}).text || "").trim();
+      const none = /\[none\]/i.test(said) || !steps.passages.list.length;
+      const nums = [...new Set([...said.matchAll(/\[(\d+)\]/g)].map((x) => Number(x[1])))];
+      const cited = none ? [] : steps.passages.list.filter((p) => nums.includes(p.n));
+      const back = (s) => String(s).replace(/\[person \d+\]/g, (t) => steps.passages.names[t] || t);
+      return { said: back(said), none, cited: cited.map((p) => ({ n: p.n, file: p.file, path: p.path, page: p.page })), paths: [...new Set(cited.map((p) => p.path))].slice(0, 3) };
+  - name: links
+    for_each:
+      items: "{{ steps.used.paths }}"
+      steps:
+        - name: link
+          storage: { action: presign, credential: minio, bucket: "{{ steps.settings.bucket }}", path: "{{ item }}", expires: 1h }
+          on_error: continue
+  - name: reply
+    javascript: |
+      const urls = Object.fromEntries(steps.used.paths.map((p, i) => [p, (((steps.links || [])[i] || {}).link || {}).url || ""]));
+      if (steps.used.none) return { text: "The files of " + steps.claim.number + " do not say (" + steps.passages.files + " files read)." };
+      const lines = steps.used.cited.map((c) => "[" + c.n + "] " + c.file + (c.page ? ", page " + c.page : "") + (urls[c.path] ? " - " + urls[c.path] : ""));
+      return { text: steps.claim.number + ":\n" + steps.used.said + (lines.length ? "\n\n" + lines.join("\n") : "") };
+  - name: respond
+    respond:
+      body: { text: "{{ steps.reply.text }}" }

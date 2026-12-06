@@ -36,7 +36,7 @@ describe("web", () => {
   it("offers the step and says what it and the feed trigger do", () => {
     expect(KINDS.some((k) => k.kind === "web")).toBe(true);
     expect(FAMILY.web).toBe("call");
-    expect(fresh("web", new Set())).toEqual({ name: "web_1", web: { action: "fetch", url: "{{ value.url }}" } });
+    expect(fresh("web", new Set())).toEqual({ name: "web_1", web: { action: "fetch", url: "{{ value.url }}" } , retry: { attempts: 3, wait: "5s" } });
     expect(summaryOf("web", { web: { url: "https://example.com/blog/post" } })).toBe("fetch example.com/blog/post");
     expect(summaryOf("web", { web: { action: "select", url: "https://shop.example/", fields: { price: ".price", title: "h1" } } })).toBe(
       "pick price, title from shop.example/",

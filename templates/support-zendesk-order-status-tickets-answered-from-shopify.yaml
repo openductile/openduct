@@ -1,0 +1,85 @@
+format: 2
+name: Answer Zendesk tickets asking where an order is, from the Shopify order and its tracking
+description: >-
+  Each new Zendesk ticket that asks where an order is - "where is my order #1042?", "my parcel has not arrived" -
+  is matched to the order in Shopify: the one whose number it gives, or else the customer's latest. The order is used
+  only when its email address is the requester's own, so no one learns about another customer's order by typing its
+  number. The answer is written here from the order - paid, packed, sent, delivered or cancelled, with the carrier,
+  tracking number and tracking link - and added to the ticket as a note for your agents to send, or sent to the
+  customer at once if you choose. Tickets about anything else are left alone. No model is used. Needs: a Zendesk
+  credential called zendesk, and a Shopify credential called shopify (read_orders).
+category: Support
+trigger:
+  zendesk: { when: new_ticket, credential: zendesk }
+# What a test runs on: a ticket as Zendesk gives it.
+sample:
+  id: 48231
+  subject: Where is my order?
+  description: |-
+    Hello, I ordered on 28 November (order #1042) and it has not arrived yet. Can you tell me where it is?
+    Thanks, Ann
+  status: new
+  requester_id: 3810022
+steps:
+  - name: settings
+    set:
+      # Change these to your own: send the answer to the customer at once (true), or leave it as a note for your
+      # agents to send (false); and how a reply ends.
+      send_now: "{{ false }}"
+      signature: '{{ "The Harbourworks team" }}'
+  # About an order's whereabouts? And which order: a number it gives (#1042, order 1042).
+  - name: asked
+    javascript: |
+      const text = ((value.subject || "") + "\n" + (value.description || "")).slice(0, 4000);
+      const about = /\b(where('?s| is)?\s+(my|our|the)\s+(order|parcel|package|delivery|shipment)|order status|track(ing)?( number| link)?|not (yet )?(arrived|received|delivered|come)|has(n'?t| not) (arrived|come|been (sent|shipped|delivered))|been (sent|shipped|dispatched)|when will (it|my order) (arrive|ship|be (sent|delivered))|delivery (date|status)|wo ist meine bestellung|où est ma commande|dónde está mi pedido)\b/i.test(text);
+      const m = text.match(/(?:#|\border\s*(?:number|no\.?|nr\.?)?\s*:?\s*#?)(\d{3,8})\b/i);
+      return { about, number: m ? m[1] : "" };
+  - where: "{{ steps.asked.about }}"
+  - name: requester
+    zendesk: { action: get_user, credential: zendesk, user_id: "{{ requester_id }}" }
+    retry: { attempts: 3, wait: 30s }
+  - name: orders
+    shopify:
+      action: find_orders
+      credential: shopify
+      search: '{{ If(IsBlank(steps.asked.number), "email:" & steps.requester.email, "name:" & steps.asked.number) }}'
+      limit: 5
+    retry: { attempts: 3, wait: 30s }
+  # The requester's own order only.
+  - name: order
+    javascript: |
+      const me = String(steps.requester.email || "").toLowerCase();
+      const all = Array.isArray(steps.orders) ? steps.orders : [];
+      const mine = all.filter((o) => me && String(o.email || "").toLowerCase() === me);
+      const o = steps.asked.number ? mine.find((x) => String(x.name || "").replace("#", "") === steps.asked.number) : mine[0];
+      const theirs = !!steps.asked.number && !o && all.some((x) => String(x.name || "").replace("#", "") === steps.asked.number);
+      return { found: !!o, theirs, order: o || null };
+  - name: answer
+    javascript: |
+      const r = steps.order, o = r.order;
+      const first = String(steps.requester.name || "").trim().split(/\s+/)[0];
+      const hello = first ? "Hello " + first + "," : "Hello,";
+      const end = "\n\nBest wishes,\n" + steps.settings.signature;
+      if (!r.found) {
+        const why = r.theirs ? "Order #" + steps.asked.number + " was found, but under another email address: nothing about it was given."
+          : steps.asked.number ? "No order #" + steps.asked.number + " was found for " + steps.requester.email + "." : "No order was found for " + steps.requester.email + ".";
+        return { public: false, text: "Not answered: " + why + " Ask the customer for the order number and the email address they ordered with." };
+      }
+      const months = "January February March April May June July August September October November December".split(" ");
+      const day = (t) => { const d = t ? new Date(t) : null; return d && !isNaN(d) ? d.getUTCDate() + " " + months[d.getUTCMonth()] : ""; };
+      const track = (o.fulfillments || []).flatMap((f) => f.trackingInfo || []).filter((t) => t.number || t.url);
+      const f = String(o.displayFulfillmentStatus || ""), pay = String(o.displayFinancialStatus || "");
+      let where;
+      if (o.cancelledAt) where = "was cancelled on " + day(o.cancelledAt) + (/REFUND/.test(pay) ? ", and the payment refunded" : "") + ".";
+      else if (f === "FULFILLED") where = "has been sent" + (track.length ? "" : " - it should be with you soon") + ".";
+      else if (f === "PARTIALLY_FULFILLED") where = "has been partly sent; the rest follows as soon as it is ready.";
+      else if (f === "ON_HOLD") where = "is on hold for the moment; we will be in touch about it.";
+      else if (/PENDING|AUTHORIZED/.test(pay)) where = "is waiting for its payment to complete; it is packed as soon as it does.";
+      else where = "has been received and is being packed; you will get the tracking details as soon as it is sent.";
+      const lines = track.map((t) => "- " + (t.company || "Carrier") + (t.number ? " " + t.number : "") + (t.url ? ": " + t.url : ""));
+      const text = hello + "\n\nThank you for getting in touch. Your order " + o.name + ", placed on " + day(o.createdAt) + ", " + where +
+        (lines.length ? "\n\nYou can follow it here:\n" + lines.join("\n") : "") + end;
+      return { public: steps.settings.send_now, text: steps.settings.send_now ? text : "Suggested reply, from Shopify order " + o.name + " (" + (f || "unfulfilled") + ", " + pay + "):\n\n" + text };
+  - name: added
+    zendesk: { action: answer_ticket, credential: zendesk, ticket_id: "{{ id }}", text: "{{ steps.answer.text }}", public: "{{ steps.answer.public }}" }
+    retry: { attempts: 3, wait: 30s }

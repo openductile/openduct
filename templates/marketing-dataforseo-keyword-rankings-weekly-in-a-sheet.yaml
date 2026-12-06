@@ -1,0 +1,81 @@
+format: 2
+name: Your keyword rankings each week, with what moved, from DataForSEO
+description: >-
+  Every Monday Google is searched for each of your keywords - from the place and in the language your customers
+  search in - and where your site comes is noted: its place in the results (101 when it is not in the first 100), the
+  page that ranks, and how many places it moved since last week. Each week is a new set of rows in your Rankings
+  sheet, so the trend is a chart away, and the keywords that fell five places or more are posted in Slack. One search
+  of 100 results per keyword per week is what DataForSEO bills. Nothing is sent to a model. Needs: a DataForSEO
+  credential called dataforseo, a Google Sheets sign-in called sheets with a sheet named Rankings, and a Slack
+  credential called slack.
+  Before you use it: Google's terms do not allow automated queries of its search results - check them, and
+  DataForSEO's, before relying on this.
+category: Marketing
+trigger:
+  schedule: { every: week, on: [monday], at: "06:00", timezone: Europe/London }
+sample:
+  scheduled_at: "2026-12-07T06:00:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own.
+      domain: '{{ "pots.example" }}'
+      keywords: '{{ ["wholesale plant pots", "terracotta pots bulk", "ceramic planters for cafes"] }}'
+      location: '{{ "United Kingdom" }}'
+      language: '{{ "en" }}'
+      spreadsheet: '{{ "your-spreadsheet-id" }}'
+  - name: last_week
+    javascript:
+      state: true
+      code: |
+        return { ranks: (state && state.ranks) || {} };
+  - name: checked
+    for_each:
+      items: "{{ steps.settings.keywords }}"
+      steps:
+        - name: results
+          dataforseo:
+            action: google_search
+            credential: dataforseo
+            keyword: "{{ item }}"
+            location_name: "{{ steps.settings.location }}"
+            language_code: "{{ steps.settings.language }}"
+            depth: 100
+          retry: { attempts: 3, wait: 1m }
+        - name: ours
+          set:
+            hit: '{{ First(Filter(Coalesce(steps.results, []), And(type = "organic", Or(domain = steps.settings.domain, EndsWith(domain, "." & steps.settings.domain))))) }}'
+        - name: rank
+          set:
+            keyword: "{{ item }}"
+            position: "{{ Coalesce(steps.ours.hit.rank_group, 101) }}"
+            url: '{{ If(IsBlank(steps.ours.hit.url), "", steps.ours.hit.url) }}'
+            # Places gained since last week (negative: lost); empty the first week.
+            change: "{{ If(IsBlank(get(steps.last_week.ranks, item)), Blank(), get(steps.last_week.ranks, item) - Coalesce(steps.ours.hit.rank_group, 101)) }}"
+  - name: rows
+    set:
+      list: >-
+        {{ ForAll(steps.checked As c, [format_time(Now(), "%Y-%m-%d"), c.rank.keyword, c.rank.position, If(IsBlank(c.rank.change), "", c.rank.change), c.rank.url]) }}
+      fell: "{{ Filter(ForAll(steps.checked As c, c.rank), Coalesce(change, 0) <= -5) }}"
+  - name: written
+    google_sheets: { action: add_rows, credential: sheets, spreadsheet_id: "{{ steps.settings.spreadsheet }}", sheet: Rankings, rows: "{{ steps.rows.list }}" }
+    retry: { attempts: 3, wait: 30s }
+  - name: told
+    if:
+      when: "{{ CountRows(steps.rows.fell) > 0 }}"
+      then:
+        - slack:
+            action: send
+            credential: slack
+            channel: "#marketing"
+            text: >-
+              {{ ":chart_with_downwards_trend: Fell five places or more this week:" & Char(10) &
+              Concat(ForAll(steps.rows.fell As f, "- " & f.keyword & ": now " & If(f.position = 101, "not in the first 100", Text(f.position)) & " (" & Text(f.change) & ")"), Value, Char(10)) }}
+          retry: { attempts: 3, wait: 15s }
+  - name: remember
+    javascript:
+      state: true
+      code: |
+        state.ranks = {};
+        for (const c of steps.checked) state.ranks[c.rank.keyword] = c.rank.position;
+        return { kept: Object.keys(state.ranks).length };

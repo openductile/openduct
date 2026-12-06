@@ -29,7 +29,8 @@ use serde_json::{Value as Json, json};
 type Pending<'a> = Pin<Box<dyn Future<Output = Result<Value, String>> + Send + 'a>>;
 
 /// Weekday digest of urgent tickets: Zendesk's tickets read, an agent picks the urgent ones, an e-mail sent.
-const TICKETS: &str = r#"
+const TICKETS: &str = r##"
+format: 2
 name: Weekday urgent ticket digest
 trigger:
   schedule:
@@ -52,7 +53,7 @@ steps:
       instructions: "You help a support lead. Pick out the urgent tickets and summarise each in two lines."
       input: |-
         The tickets:
-        {{ type(steps.tickets) == list ? steps.tickets.map(t, '#' + string(t.id) + ' | ' + string(t.subject) + ' | status: ' + string(t.status) + ' | priority: ' + string(t.priority) + ' | ' + string(t.description)).join('\n') : string(steps.tickets) }}
+        {{ If(IsTable(steps.tickets), Concat(ForAll(steps.tickets As t, ((((((((("#" & Text(t.id)) & " | ") & Text(t.subject)) & " | status: ") & Text(t.status)) & " | priority: ") & Text(t.priority)) & " | ") & Text(t.description))), Value, Char(10)), Text(steps.tickets)) }}
       max_turns: 3
   - name: send
     email:
@@ -60,10 +61,11 @@ steps:
       to: support-lead@example.com
       subject: Urgent support tickets
       text: "{{ steps.digest.text }}"
-"#;
+"##;
 
 /// The same digest as built a second time: the open tickets kept by a list step before the agent reads them.
 const TICKETS_LISTED: &str = r#"
+format: 2
 name: Weekday urgent ticket digest
 trigger:
   schedule:
@@ -85,7 +87,7 @@ steps:
       instructions: "Pick the urgent tickets. If none is urgent, answer with exactly: NONE"
       input: |-
         Open tickets (JSON):
-        {{ string(steps.open_tickets) }}
+        {{ Text(steps.open_tickets) }}
       max_turns: 3
   - where: "!steps.digest.text.contains('NONE')"
   - name: send
@@ -228,17 +230,11 @@ fn the_ticket_digest_s_test_run_goes_through_every_step_on_zendesk_s_example() {
 
 #[test]
 fn a_list_step_after_an_app_s_action_goes_through_its_example_s_items() {
-    // As it was built, the agent's input is string() of a list, which a real run refuses too: the test run, given
-    // a list as Zendesk gives one, now says so before the workflow is turned on.
+    // As it was built, the agent's input is string() of a list. The older expression refused that; the field is
+    // read as a formula now, where the text of a list is the list written out, and the run goes through.
     let built = Workflow::parse(TICKETS_LISTED).unwrap();
     let ran = block(run(&built, &event(json!({})), &test_run()));
-    assert_eq!(
-        ran.outcome,
-        Outcome::Failed {
-            at: "digest".to_owned(),
-            error: "input: found no matching overload for 'string' applied to '(list)'".to_owned(),
-        }
-    );
+    assert_eq!(ran.outcome, Outcome::Done, "{}", ran.to_json());
     let workflow =
         Workflow::parse(&TICKETS_LISTED.replace("string(steps.open_tickets)", "steps.open_tickets")).unwrap();
     let ran = block(run(&workflow, &event(json!({})), &test_run()));

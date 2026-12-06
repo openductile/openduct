@@ -1,3 +1,4 @@
+format: 2
 name: The week in your industry, by e-mail every Monday
 description: >-
   Every Monday at 8:00 Chicago time, ask NewsAPI for the last week's articles on your market (set the search to your
@@ -18,7 +19,7 @@ steps:
       query:
         # Your market, as NewsAPI searches: quotes for a phrase, OR between choices.
         q: '"specialty coffee" OR "coffee roasters" OR "cafe chains"'
-        from: "{{ string(timestamp(value.scheduled_at) - duration('168h')).substring(0, 10) }}"
+        from: '{{ Mid(Text(DateAdd(DateTimeValue(value.scheduled_at), -168, "hours")), 1, 10) }}'
         language: en
         sortBy: relevancy
         pageSize: "40"
@@ -37,7 +38,7 @@ steps:
             url: https://food.example.com/roaster-subscriptions
             publishedAt: "2026-11-25T08:30:00Z"
     retry: { attempts: 3, wait: 60s }
-  - where: size(steps.news.body.articles) > 0
+  - where: '{{ Len(steps.news.body.articles) > 0 }}'
   - name: digest
     ai:
       credential: model
@@ -48,13 +49,13 @@ steps:
         words, no greeting.
       prompt: >-
         This week's articles (source | title | what it says | link):
-        {{ steps.news.body.articles.map(a, a.source.name + ' | ' + a.title + ' | ' + (a.description != null ? a.description : '') + ' | ' + a.url).join('\n') }}
+        {{ Concat(ForAll(steps.news.body.articles As a, ((((((a.source.name & " | ") & a.title) & " | ") & If((a.description <> Blank()), a.description, "")) & " | ") & a.url)), Value, Char(10)) }}
       max_tokens: 900
   - name: send
     gmail:
       action: send_email
       credential: gmail
       to: marketing@example.com
-      subject: "The week in our market: {{ size(steps.news.body.articles) }} articles read"
+      subject: "The week in our market: {{ Len(steps.news.body.articles) }} articles read"
       text: "{{ steps.digest.text }}"
     retry: { attempts: 3, wait: 30s }

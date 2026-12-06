@@ -1,0 +1,38 @@
+format: 2
+name: Google reviews under four stars, posted to customer care in Slack
+description: >-
+  Your Google Business Profile is asked every hour for new reviews. A review of one, two or three stars is posted to
+  #customer-care in Slack with who wrote it, the stars and what they said, so someone answers the same day; four and
+  five stars pass quietly. Needs: google (google_business_profile), slack.
+category: Marketing
+trigger:
+  google_business_profile:
+    when: new_review
+    credential: google
+    # Your account's and location's ids (numbers): the app's README says where to find them.
+    account_id: "1001"
+    location_id: "2002"
+    every: 1h
+# What a test runs on: a review as this trigger gives it.
+sample:
+  name: accounts/1001/locations/2002/reviews/rv7
+  reviewId: rv7
+  reviewer: { displayName: Sofia W., isAnonymous: false }
+  starRating: TWO
+  comment: We waited forty minutes for a table we had booked.
+  createTime: '2026-11-27T19:42:00Z'
+  updateTime: '2026-11-27T19:42:00Z'
+steps:
+  # Google writes the stars as a word; a word it does not know counts as 0, and is posted.
+  - name: stars
+    set:
+      count: '{{ Switch(value.starRating, "ONE", 1, "TWO", 2, "THREE", 3, "FOUR", 4, "FIVE", 5, 0) }}'
+  - where: '{{ steps.stars.count < 4 }}'
+  - name: post
+    slack:
+      action: send
+      credential: slack
+      channel: "#customer-care"
+      text: >-
+        {{ steps.stars.count }}-star Google review from {{ value.reviewer.displayName }}: {{ If(And(Not(IsMissing(value.comment)), (value.comment <> Blank())), value.comment, "(no text)") }}
+    retry: { attempts: 3, wait: 10s }

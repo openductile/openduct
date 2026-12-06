@@ -1,0 +1,71 @@
+format: 2
+name: A card in Wekan for each new support email
+description: >-
+  Each new email to your support address becomes a card on your Wekan board - the subject as its title, who wrote
+  and the start of the message as its description, with a link to the email - in your "New" list, so the team
+  works support like the rest of its board. The sender gets a short reply from the same thread with the card's
+  reference, and the email is not carded twice. Automatic senders (no-reply, mailer daemons) get a card but no
+  reply. Nothing is sent to a model. Needs: a Gmail sign-in called gmail, and a Wekan credential called wekan.
+category: Support
+trigger:
+  gmail: { when: new_email, credential: gmail, q: "to:support@harbourworks.example in:inbox -from:me", every: 5m }
+# What a test runs on: an email as this trigger gives it.
+sample:
+  id: 18c4b1c2d3e4f5b7
+  thread_id: 18c4b1c2d3e4f5b7
+  from: Ann Berg <ann.berg@shop.example>
+  to: support@harbourworks.example
+  subject: The scanner app will not sign in
+  date: "Fri, 4 Dec 2026 08:12:00 +0000"
+  snippet: Since this morning the scanner app says my password is wrong, but it works on the website. Could you look?
+  labels: [INBOX, UNREAD]
+  message:
+    id: 18c4b1c2d3e4f5b7
+    payload:
+      headers: [{ name: Message-ID, value: "<CAF1example@mail.shop.example>" }]
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the board, its New list and its swimlane (their ids), and your team's name.
+      board: '{{ "abcExampleBoard1" }}'
+      new_list: '{{ "defExampleList1" }}'
+      swimlane: '{{ "ghiExampleLane1" }}'
+      team: '{{ "The Harbour Works support team" }}'
+  - name: carded_before
+    table: { name: support_cards, action: get, where: { email_id: "{{ id }}" }, limit: 1 }
+  - where: "{{ CountRows(steps.carded_before) = 0 }}"
+  - name: sender
+    set:
+      address: '{{ Lower(Coalesce(regex_extract(from, "<([^>]+)>", 1), from)) }}'
+      automatic: '{{ Not(IsBlank(regex_extract(Lower(from), "no-?reply|mailer-daemon|postmaster|notifications?@", 0))) }}'
+  - name: card
+    wekan:
+      action: create_card
+      credential: wekan
+      board_id: "{{ steps.settings.board }}"
+      list_id: "{{ steps.settings.new_list }}"
+      swimlane_id: "{{ steps.settings.swimlane }}"
+      title: '{{ Left(If(IsBlank(subject), "(no subject)", subject), 200) }}'
+      description: >-
+        {{ "From: " & from & Char(10) & "Received: " & date & Char(10) & Char(10) & snippet & " ..." & Char(10) & Char(10) &
+        "The whole email: https://mail.google.com/mail/u/0/#all/" & thread_id }}
+    retry: { attempts: 3, wait: 30s }
+  - name: reference
+    set:
+      text: '{{ "S-" & Upper(Right(steps.card._id, 6)) }}'
+  - table: { name: support_cards, action: insert, row: { email_id: "{{ id }}", card_id: "{{ steps.card._id }}", reference: "{{ steps.reference.text }}", at: "{{ Now() }}" } }
+  - name: acknowledged
+    if:
+      when: "{{ Not(steps.sender.automatic) }}"
+      then:
+        - gmail:
+            action: send_email
+            credential: gmail
+            to: "{{ steps.sender.address }}"
+            subject: '{{ "Re: " & subject }}'
+            thread_id: "{{ thread_id }}"
+            in_reply_to: '{{ Coalesce(First(Filter(Coalesce(message.payload.headers, []), Lower(name) = "message-id")).value, "") }}'
+            text: >-
+              {{ "Hello," & Char(10) & Char(10) & "Thank you - your message has reached us, and its reference is " & steps.reference.text &
+              ". We will answer you here as soon as we can." & Char(10) & Char(10) & steps.settings.team }}
+          retry: { attempts: 3, wait: 1m }

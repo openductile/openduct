@@ -1,0 +1,113 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# ComfyUI: written by hand from ComfyUI's server routes page (docs.comfy.org/development/comfyui-server/comms_routes,
+# read 2026-12-04) and the server it describes (comfyanonymous/ComfyUI server.py and execution.py, master, read the same
+# day, GPL-3.0): POST /prompt {prompt, client_id} answered {prompt_id, number, node_errors} or 400 {error: {type,
+# message, details}, node_errors}; GET /history/{prompt_id} - {} until done, then {<id>: {outputs: {<node>: {images:
+# [{filename, subfolder, type}]}}, status: {status_str, completed, messages}}}; GET /view?filename&subfolder&type (the
+# image); GET /queue {queue_running, queue_pending}; GET /system_stats; POST /interrupt. Labels and descriptions are our
+# own words.
+format: 2
+app: comfyui
+name: ComfyUI
+category: ai
+description: "Your own ComfyUI: a saved workflow run with your prompt and seed, its finished images found and downloaded, the queue and the machine's GPUs checked."
+docs: https://docs.comfy.org/development/comfyui-server/comms_routes
+base_url_field: url
+sign_in:
+  - id: comfyui
+    label: "ComfyUI's address"
+    fields:
+      - { name: url, label: "ComfyUI's address, such as http://comfy.example.lan:8188" }
+  - id: comfyui_basic
+    label: "ComfyUI's address behind a password"
+    fields:
+      - { name: url, label: "ComfyUI's address" }
+      - { name: username, label: "The user name the proxy in front of it asks for" }
+      - { name: password, label: "The password", secret: true }
+    basic: { username: "{{ credential.username }}", password: "{{ credential.password }}" }
+# A workflow ComfyUI will not queue: 400 {error: {type, message, details}, node_errors: {<node>: {errors: [...]}}}.
+error: >-
+  type(value) != map || !has(value.error) ? null
+  : (type(value.error) == map
+    ? value.error.message + (has(value.error.details) && value.error.details != '' ? ': ' + value.error.details : '')
+      + (has(value.node_errors) && size(value.node_errors) > 0
+        ? ' (' + value.node_errors.map(n, 'node ' + n + ': ' + (has(value.node_errors[n].errors) ? value.node_errors[n].errors.map(e, has(e.details) && e.details != '' ? e.message + ' - ' + e.details : e.message).join(', ') : '')).join('; ') + ')'
+        : '')
+    : string(value.error))
+actions:
+  queue_prompt:
+    label: Run a workflow
+    description: >-
+      Puts a workflow on ComfyUI's queue - the workflow as ComfyUI exports it for its API (Export (API) in its
+      menu), with your prompt and seed already in it - and gives its prompt id at once. Get a run's images says when it
+      is done.
+    method: POST
+    path: /prompt
+    inputs:
+      - { name: workflow, label: "The workflow in API format (its nodes by id)", kind: record, required: true }
+      - { name: client_id, label: "A name for whoever queued it (seen in ComfyUI's history)" }
+    send:
+      prompt: "{{ input.workflow }}"
+      client_id: '{{ Coalesce(input.client_id, "openduct") }}'
+    result: "{'prompt_id': value.prompt_id, 'number': value.number}"
+    output: { prompt_id: text, number: number }
+  get_images:
+    label: Get a run's images
+    description: >-
+      Whether a run is done, and the images its save nodes wrote (filename, subfolder, type) - each one downloaded with
+      Download an image. Not done yet gives done false and no images.
+    method: GET
+    path: "/history/{{ input.prompt_id }}"
+    inputs:
+      - { name: prompt_id, label: "The prompt id (from Run a workflow)", required: true }
+    # The answer is keyed by the prompt id; the images are those of the first node that saved any (type output).
+    result: >-
+      size(value) == 0 ? {'done': false, 'status': 'running', 'images': []}
+      : cel.bind(h, value[value.map(k, k)[0]], {
+      'done': has(h.status) && h.status != null && h.status.completed == true,
+      'status': has(h.status) && h.status != null ? h.status.status_str : 'running',
+      'images': cel.bind(ns, h.outputs.filter(n, has(h.outputs[n].images) && h.outputs[n].images.exists(i, i.type == 'output')),
+        size(ns) == 0 ? [] : h.outputs[ns[0]].images.filter(i, i.type == 'output'))})
+    output: { done: boolean, status: text, images: list }
+  download_image:
+    label: Download an image
+    description: "One image a run saved, as a file to store, attach or post."
+    method: GET
+    path: /view
+    response: file
+    inputs:
+      - { name: filename, label: "Its filename (from Get a run's images)", required: true }
+      - { name: subfolder, label: "Its subfolder (from Get a run's images)" }
+      - { name: type, label: "output (by default), input or temp" }
+    query:
+      filename: "{{ input.filename }}"
+      subfolder: "{{ input.subfolder }}"
+      type: '{{ Coalesce(input.type, "output") }}'
+    output: { file: text, name: text, type: text, size: number }
+  get_queue:
+    label: Check the queue
+    description: "How many runs ComfyUI is working on and how many wait, with their prompt ids."
+    method: GET
+    path: /queue
+    result: >-
+      {'running': size(value.queue_running), 'pending': size(value.queue_pending),
+      'running_ids': value.queue_running.map(q, q[1]), 'pending_ids': value.queue_pending.map(q, q[1])}
+    output: { running: number, pending: number, running_ids: list, pending_ids: list }
+  system_stats:
+    label: Check the machine
+    description: "ComfyUI's version, the operating system, free memory, and each GPU with its free video memory."
+    method: GET
+    path: /system_stats
+    result: >-
+      {'comfyui_version': has(value.system.comfyui_version) ? value.system.comfyui_version : null, 'os': value.system.os,
+      'ram_free_gb': double(value.system.ram_free) / 1073741824.0,
+      'devices': value.devices.map(d, {'name': d.name, 'type': d.type, 'vram_total_gb': double(d.vram_total) / 1073741824.0, 'vram_free_gb': double(d.vram_free) / 1073741824.0})}
+    output: { comfyui_version: text, os: text, ram_free_gb: number, devices: list }
+  interrupt:
+    label: Stop the current run
+    description: "Stops the run ComfyUI is working on now; the queue goes on with the next."
+    method: POST
+    path: /interrupt
+    result: "{'stopped': status < 300}"
+    output: { stopped: boolean }

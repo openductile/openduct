@@ -1,0 +1,597 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+#
+# Started with `openduct app from-openapi` from Mollie's own API description
+# (https://github.com/mollie/openapi/blob/3091be9d08794a80ccf7b9ebf00727a1757edad0/specs.yaml, no licence stated);
+# labels and descriptions are our own words; finished by hand.
+format: 2
+app: mollie
+name: Mollie
+category: payments
+description: Payments, refunds, payment links, customers and subscriptions in Mollie.
+docs: https://docs.mollie.com/reference/overview
+hosts: [api.mollie.com]
+base_url: https://api.mollie.com
+sign_in:
+  - id: mollie
+    label: An API key
+    fields:
+      - { name: api_key, label: "The API key: live_... (or test_... to try things out)", secret: true }
+    headers: { Authorization: 'Bearer {{ credential.api_key }}' }
+  - id: mollie_token
+    label: An organization access token (for the event trigger)
+    fields:
+      - { name: api_key, label: "The organization access token (access_...)", secret: true }
+      - { name: webhook_secret, label: "A webhook's secret, for one added in Mollie by hand", secret: true, optional: true }
+    headers: { Authorization: 'Bearer {{ credential.api_key }}' }
+# A refusal says what is wrong in detail (and, for a field, which one in field).
+error: value.detail
+actions:
+  create_payment:
+    label: "Create a payment"
+    description: "Makes a payment for the customer to pay; send them to the checkout address it gives."
+    write: true
+    method: POST
+    path: "/v2/payments"
+    inputs:
+      - { name: description, label: "What it is for, as the customer sees it", required: true }
+      - { name: redirect_url, label: "Where the customer is sent once they have paid" }
+      - { name: cancel_url, label: "Where the customer is sent when they give up" }
+      - { name: webhook_url, label: "An address of yours Mollie calls when its status changes" }
+      - { name: locale, label: "The checkout's language, such as en_US or nl_NL" }
+      - { name: method, label: "The way to pay, such as ideal, creditcard or paypal (the customer chooses when empty)" }
+      - { name: metadata, label: "Fields of your own (an order number, for one): a record" }
+      - { name: sequence_type, label: "oneoff (the default), first (it starts a mandate) or recurring (charged on a mandate)" }
+      - { name: mandate_id, label: "For a recurring one: the mandate to charge (mdt_...)" }
+      - { name: customer_id, label: "The customer it is for (cst_...)" }
+      - { name: amount, label: "How much, as text with the currency's decimals, such as 10.00", required: true }
+      - { name: currency, label: "The currency, such as EUR", required: true }
+    send:
+      description: '{{ input.description }}'
+      redirectUrl: '{{ input.redirect_url }}'
+      cancelUrl: '{{ input.cancel_url }}'
+      webhookUrl: '{{ input.webhook_url }}'
+      locale: '{{ input.locale }}'
+      method: '{{ input.method }}'
+      metadata: '{{ input.metadata }}'
+      sequenceType: '{{ input.sequence_type }}'
+      mandateId: '{{ input.mandate_id }}'
+      customerId: '{{ input.customer_id }}'
+      amount: '{{ If(Or(IsBlank(input.currency), IsBlank(input.amount)), Blank(), { currency: input.currency, value: Text(input.amount) }) }}'
+    output: &payment
+      resource: text
+      id: text
+      mode: text
+      description: text
+      amount: record
+      amountRefunded: record
+      amountRemaining: record
+      amountCaptured: record
+      amountChargedBack: record
+      redirectUrl: text
+      cancelUrl: text
+      webhookUrl: text
+      lines: list
+      billingAddress: record
+      shippingAddress: record
+      locale: text
+      countryCode: text
+      method: text
+      restrictPaymentMethodsToCountry: text
+      metadata: text
+      captureMode: text
+      captureDelay: text
+      captureBefore: text
+      applicationFee: record
+      routing: list
+      sequenceType: text
+      subscriptionId: text
+      mandateId: text
+      customerId: text
+      profileId: text
+      settlementId: text
+      orderId: text
+      status: text
+      statusReason: record
+      isCancelable: boolean
+      details: record
+      createdAt: text
+      authorizedAt: text
+      paidAt: text
+      canceledAt: text
+      expiresAt: text
+      expiredAt: text
+      failedAt: text
+      _links: record
+  list_payments:
+    label: "List payments"
+    description: "The payments of the account, the newest first."
+    method: GET
+    path: "/v2/payments"
+    inputs: [{ name: sort, label: "desc (the newest first, the default) or asc" }]
+    query:
+      sort: '{{ input.sort }}'
+      limit: "250"
+    items: value._embedded.payments
+    next: "has(value._links) && has(value._links.next) && value._links.next != null ? value._links.next.href : null"
+    output: *payment
+  get_payment:
+    label: "Look up a payment"
+    description: "One payment and its status, by its id."
+    method: GET
+    path: '/v2/payments/{{ input.payment_id }}'
+    inputs: [{ name: payment_id, label: "The payment's id (tr_...)", required: true }]
+    output: *payment
+  update_payment:
+    label: "Update a payment"
+    description: "Changes a payment's description, addresses or your own fields."
+    write: true
+    method: PATCH
+    path: '/v2/payments/{{ input.payment_id }}'
+    inputs:
+      - { name: payment_id, label: "The payment's id (tr_...)", required: true }
+      - { name: description, label: "What it is for, as the customer sees it" }
+      - { name: redirect_url, label: "Where the customer is sent once they have paid" }
+      - { name: cancel_url, label: "Where the customer is sent when they give up" }
+      - { name: webhook_url, label: "An address of yours Mollie calls when its status changes" }
+      - { name: metadata, label: "Fields of your own (an order number, for one): a record" }
+    send:
+      description: '{{ input.description }}'
+      redirectUrl: '{{ input.redirect_url }}'
+      cancelUrl: '{{ input.cancel_url }}'
+      webhookUrl: '{{ input.webhook_url }}'
+      metadata: '{{ input.metadata }}'
+    output: *payment
+  cancel_payment:
+    label: "Cancel a payment"
+    description: "Cancels a payment that can still be cancelled."
+    write: true
+    method: DELETE
+    path: '/v2/payments/{{ input.payment_id }}'
+    inputs: [{ name: payment_id, label: "The payment's id (tr_...)", required: true }]
+    output: *payment
+  create_refund:
+    label: "Refund a payment"
+    description: "Pays back all or part of a payment."
+    write: true
+    method: POST
+    path: '/v2/payments/{{ input.payment_id }}/refunds'
+    inputs:
+      - { name: payment_id, label: "The payment's id (tr_...)", required: true }
+      - { name: description, label: "What the refund is for, as the customer sees it" }
+      - { name: metadata, label: "Fields of your own (an order number, for one): a record" }
+      - { name: amount, label: "How much, as text with the currency's decimals, such as 10.00", required: true }
+      - { name: currency, label: "The currency, such as EUR", required: true }
+    send:
+      description: '{{ input.description }}'
+      metadata: '{{ input.metadata }}'
+      amount: '{{ If(Or(IsBlank(input.currency), IsBlank(input.amount)), Blank(), { currency: input.currency, value: Text(input.amount) }) }}'
+    output: &refund
+      resource: text
+      id: text
+      mode: text
+      description: text
+      amount: record
+      metadata: text
+      paymentId: text
+      settlementId: text
+      status: text
+      createdAt: text
+      externalReference: record
+      routingReversals: list
+      _links: record
+  list_payment_refunds:
+    label: "List a payment's refunds"
+    description: "The refunds of one payment."
+    method: GET
+    path: '/v2/payments/{{ input.payment_id }}/refunds'
+    inputs: [{ name: payment_id, label: "The payment's id (tr_...)", required: true }]
+    query:
+      limit: "250"
+    items: value._embedded.refunds
+    next: "has(value._links) && has(value._links.next) && value._links.next != null ? value._links.next.href : null"
+    output: *refund
+  list_refunds:
+    label: "List refunds"
+    description: "The refunds of the account, the newest first."
+    method: GET
+    path: "/v2/refunds"
+    inputs: [{ name: sort, label: "desc (the newest first, the default) or asc" }]
+    query:
+      sort: '{{ input.sort }}'
+      limit: "250"
+    items: value._embedded.refunds
+    next: "has(value._links) && has(value._links.next) && value._links.next != null ? value._links.next.href : null"
+    output: *refund
+  capture_payment:
+    label: "Capture a payment"
+    description: "Takes the money of a payment that was only authorized, all of it or part."
+    write: true
+    method: POST
+    path: '/v2/payments/{{ input.payment_id }}/captures'
+    inputs:
+      - { name: payment_id, label: "The payment's id (tr_...)", required: true }
+      - { name: description, label: "What the capture is for" }
+      - { name: metadata, label: "Fields of your own (an order number, for one): a record" }
+      - { name: amount, label: "How much, as text with the currency's decimals, such as 10.00 (all of it when empty)" }
+      - { name: currency, label: "The currency, such as EUR, with an amount" }
+    send:
+      description: '{{ input.description }}'
+      metadata: '{{ input.metadata }}'
+      amount: '{{ If(Or(IsBlank(input.currency), IsBlank(input.amount)), Blank(), { currency: input.currency, value: Text(input.amount) }) }}'
+    output:
+      resource: text
+      id: text
+      mode: text
+      description: text
+      amount: record
+      status: text
+      metadata: text
+      paymentId: text
+      shipmentId: text
+      settlementId: text
+      createdAt: text
+      _links: record
+  list_chargebacks:
+    label: "List chargebacks"
+    description: "The payments customers disputed with their bank, the newest first."
+    method: GET
+    path: "/v2/chargebacks"
+    inputs: [{ name: sort, label: "desc (the newest first, the default) or asc" }]
+    query:
+      sort: '{{ input.sort }}'
+      limit: "250"
+    items: value._embedded.chargebacks
+    next: "has(value._links) && has(value._links.next) && value._links.next != null ? value._links.next.href : null"
+    output:
+      resource: text
+      id: text
+      amount: record
+      reason: record
+      paymentId: text
+      settlementId: text
+      createdAt: text
+      reversedAt: text
+      _links: record
+  create_payment_link:
+    label: "Create a payment link"
+    description: "Makes a link to send a customer, where they pay an amount - or one of their own choosing when none is given."
+    write: true
+    method: POST
+    path: "/v2/payment-links"
+    inputs:
+      - { name: description, label: "What it is for, as the customer sees it", required: true }
+      - { name: redirect_url, label: "Where the customer is sent once they have paid" }
+      - { name: webhook_url, label: "An address of yours Mollie calls when its status changes" }
+      - { name: reusable, label: "true for a link that can be paid more than once", kind: boolean }
+      - { name: expires_at, label: "When it stops working (ISO 8601, such as 2027-01-01T12:00:00+00:00)" }
+      - { name: amount, label: "How much, as text with the currency's decimals, such as 10.00 (the customer chooses when empty)" }
+      - { name: currency, label: "The currency, such as EUR, with an amount" }
+    send:
+      description: '{{ input.description }}'
+      redirectUrl: '{{ input.redirect_url }}'
+      webhookUrl: '{{ input.webhook_url }}'
+      reusable: '{{ input.reusable }}'
+      expiresAt: '{{ input.expires_at }}'
+      amount: '{{ If(Or(IsBlank(input.currency), IsBlank(input.amount)), Blank(), { currency: input.currency, value: Text(input.amount) }) }}'
+    output: &payment_link
+      resource: text
+      id: text
+      mode: text
+      description: text
+      amount: record
+      minimumAmount: record
+      archived: boolean
+      redirectUrl: text
+      webhookUrl: text
+      lines: list
+      billingAddress: record
+      shippingAddress: record
+      profileId: text
+      reusable: boolean
+      createdAt: text
+      paidAt: text
+      expiresAt: text
+      allowedMethods: list
+      applicationFee: record
+      sequenceType: text
+      customerId: text
+      _links: record
+  get_payment_link:
+    label: "Look up a payment link"
+    description: "One payment link, by its id; it says when it was paid."
+    method: GET
+    path: '/v2/payment-links/{{ input.payment_link_id }}'
+    inputs: [{ name: payment_link_id, label: "The payment link's id (pl_...)", required: true }]
+    output: *payment_link
+  create_customer:
+    label: "Create a customer"
+    description: "Adds a customer, to pay again later or to subscribe."
+    write: true
+    method: POST
+    path: "/v2/customers"
+    inputs:
+      - { name: name, label: "Full name" }
+      - { name: email, label: "Email" }
+      - { name: locale, label: "Their language, such as en_US or nl_NL" }
+      - { name: metadata, label: "Fields of your own (an order number, for one): a record" }
+    send:
+      name: '{{ input.name }}'
+      email: '{{ input.email }}'
+      locale: '{{ input.locale }}'
+      metadata: '{{ input.metadata }}'
+    output: &customer
+      resource: text
+      id: text
+      mode: text
+      name: text
+      email: text
+      locale: text
+      metadata: text
+      createdAt: text
+      _links: record
+  list_customers:
+    label: "List customers"
+    description: "The customers of the account, the newest first."
+    method: GET
+    path: "/v2/customers"
+    inputs: [{ name: sort, label: "desc (the newest first, the default) or asc" }]
+    query:
+      sort: '{{ input.sort }}'
+      limit: "250"
+    items: value._embedded.customers
+    next: "has(value._links) && has(value._links.next) && value._links.next != null ? value._links.next.href : null"
+    output: *customer
+  get_customer:
+    label: "Look up a customer"
+    description: "One customer, by its id."
+    method: GET
+    path: '/v2/customers/{{ input.customer_id }}'
+    inputs: [{ name: customer_id, label: "The customer's id (cst_...)", required: true }]
+    output: *customer
+  update_customer:
+    label: "Update a customer"
+    description: "Changes a customer's name, email, language or your own fields."
+    write: true
+    method: PATCH
+    path: '/v2/customers/{{ input.customer_id }}'
+    inputs:
+      - { name: customer_id, label: "The customer's id (cst_...)", required: true }
+      - { name: name, label: "Full name" }
+      - { name: email, label: "Email" }
+      - { name: locale, label: "Their language, such as en_US or nl_NL" }
+      - { name: metadata, label: "Fields of your own (an order number, for one): a record" }
+    send:
+      name: '{{ input.name }}'
+      email: '{{ input.email }}'
+      locale: '{{ input.locale }}'
+      metadata: '{{ input.metadata }}'
+    output: *customer
+  list_mandates:
+    label: "List a customer's mandates"
+    description: "The permissions a customer gave to charge them again - a card, a direct debit."
+    method: GET
+    path: '/v2/customers/{{ input.customer_id }}/mandates'
+    inputs: [{ name: customer_id, label: "The customer's id (cst_...)", required: true }, { name: sort, label: "desc (the newest first, the default) or asc" }]
+    query:
+      sort: '{{ input.sort }}'
+      limit: "250"
+    items: value._embedded.mandates
+    next: "has(value._links) && has(value._links.next) && value._links.next != null ? value._links.next.href : null"
+    output:
+      resource: text
+      id: text
+      mode: text
+      method: text
+      details: record
+      signatureDate: text
+      mandateReference: text
+      scopes: list
+      status: text
+      customerId: text
+      createdAt: text
+      _links: record
+  create_subscription:
+    label: "Create a subscription"
+    description: "Charges a customer an amount every so often; the customer needs a valid mandate."
+    write: true
+    method: POST
+    path: '/v2/customers/{{ input.customer_id }}/subscriptions'
+    inputs:
+      - { name: customer_id, label: "The customer's id (cst_...)", required: true }
+      - { name: times, label: "How many charges in all (without end when empty)", kind: number }
+      - { name: interval, label: "How often, such as 1 month, 14 days or 1 year" }
+      - { name: start_date, label: "The first charge's date (YYYY-MM-DD; today when empty)" }
+      - { name: description, label: "What it is for; each charge's description starts with it" }
+      - { name: method, label: "The way to pay: creditcard, directdebit or paypal (any valid mandate when empty)" }
+      - { name: metadata, label: "Fields of your own (an order number, for one): a record" }
+      - { name: webhook_url, label: "An address of yours Mollie calls when its status changes" }
+      - { name: mandate_id, label: "The mandate to charge (mdt_...; any valid one when empty)" }
+      - { name: amount, label: "How much, as text with the currency's decimals, such as 10.00", required: true }
+      - { name: currency, label: "The currency, such as EUR", required: true }
+    send:
+      times: '{{ input.times }}'
+      interval: '{{ input.interval }}'
+      startDate: '{{ input.start_date }}'
+      description: '{{ input.description }}'
+      method: '{{ input.method }}'
+      metadata: '{{ input.metadata }}'
+      webhookUrl: '{{ input.webhook_url }}'
+      mandateId: '{{ input.mandate_id }}'
+      amount: '{{ If(Or(IsBlank(input.currency), IsBlank(input.amount)), Blank(), { currency: input.currency, value: Text(input.amount) }) }}'
+    output: &subscription
+      resource: text
+      id: text
+      mode: text
+      status: text
+      amount: record
+      times: number
+      timesRemaining: number
+      interval: text
+      startDate: text
+      nextPaymentDate: text
+      description: text
+      method: text
+      applicationFee: record
+      metadata: text
+      webhookUrl: text
+      customerId: text
+      mandateId: text
+      createdAt: text
+      canceledAt: text
+      _links: record
+  list_customer_subscriptions:
+    label: "List a customer's subscriptions"
+    description: "The subscriptions of one customer."
+    method: GET
+    path: '/v2/customers/{{ input.customer_id }}/subscriptions'
+    inputs: [{ name: customer_id, label: "The customer's id (cst_...)", required: true }, { name: sort, label: "desc (the newest first, the default) or asc" }]
+    query:
+      sort: '{{ input.sort }}'
+      limit: "250"
+    items: value._embedded.subscriptions
+    next: "has(value._links) && has(value._links.next) && value._links.next != null ? value._links.next.href : null"
+    output: *subscription
+  list_subscriptions:
+    label: "List subscriptions"
+    description: "The subscriptions of all customers, the newest first."
+    method: GET
+    path: "/v2/subscriptions"
+    query:
+      limit: "250"
+    items: value._embedded.subscriptions
+    next: "has(value._links) && has(value._links.next) && value._links.next != null ? value._links.next.href : null"
+    output: *subscription
+  get_subscription:
+    label: "Look up a subscription"
+    description: "One subscription of a customer, by its id."
+    method: GET
+    path: '/v2/customers/{{ input.customer_id }}/subscriptions/{{ input.subscription_id }}'
+    inputs:
+      - { name: customer_id, label: "The customer's id (cst_...)", required: true }
+      - { name: subscription_id, label: "The subscription's id (sub_...)", required: true }
+    output: *subscription
+  cancel_subscription:
+    label: "Cancel a subscription"
+    description: "Stops a subscription; no more charges are made."
+    write: true
+    method: DELETE
+    path: '/v2/customers/{{ input.customer_id }}/subscriptions/{{ input.subscription_id }}'
+    inputs:
+      - { name: customer_id, label: "The customer's id (cst_...)", required: true }
+      - { name: subscription_id, label: "The subscription's id (sub_...)", required: true }
+    output: *subscription
+  list_methods:
+    label: "List payment methods"
+    description: "The ways to pay that are turned on for the account."
+    method: GET
+    path: "/v2/methods"
+    inputs:
+      - { name: sequence_type, label: "Only those good for: oneoff, first or recurring" }
+      - { name: locale, label: "The language of their names, such as en_US" }
+      - { name: billing_country, label: "Only those offered in this country, as two letters such as NL" }
+    query:
+      sequenceType: '{{ input.sequence_type }}'
+      locale: '{{ input.locale }}'
+      billingCountry: '{{ input.billing_country }}'
+    items: value._embedded.methods
+    output:
+      resource: text
+      id: text
+      description: text
+      minimumAmount: record
+      maximumAmount: record
+      image: record
+      status: text
+      issuers: list
+      _links: record
+  list_balances:
+    label: "List balances"
+    description: "The money Mollie holds for the account, in each currency."
+    method: GET
+    path: "/v2/balances"
+    inputs: [{ name: currency, label: "Only the one in this currency, such as EUR" }]
+    query:
+      currency: '{{ input.currency }}'
+      limit: "250"
+    items: value._embedded.balances
+    next: "has(value._links) && has(value._links.next) && value._links.next != null ? value._links.next.href : null"
+    output:
+      resource: text
+      id: text
+      mode: text
+      createdAt: text
+      currency: text
+      description: text
+      status: text
+      transferFrequency: text
+      transferThreshold: record
+      transferReference: text
+      transferDestination: record
+      availableAmount: record
+      pendingAmount: record
+      _links: record
+  list_settlements:
+    label: "List settlements"
+    description: "The payouts to the account's bank, the newest first."
+    method: GET
+    path: "/v2/settlements"
+    query:
+      limit: "250"
+    items: value._embedded.settlements
+    next: "has(value._links) && has(value._links.next) && value._links.next != null ? value._links.next.href : null"
+    output:
+      resource: text
+      id: text
+      createdAt: text
+      reference: text
+      settledAt: text
+      status: text
+      amount: record
+      balanceId: text
+      invoiceId: text
+      periods: record
+      _links: record
+triggers:
+  new_payment:
+    label: A new payment
+    description: Each payment made in the account, the newest asked for every few minutes.
+    poll:
+      action: list_payments
+      newest_first: true
+      id: item.id
+      every: 5m
+  payment_paid:
+    label: A payment paid
+    description: >-
+      Each payment that has been paid, looked for among the newest 250 payments every few minutes; a payment paid
+      later than that many newer ones is not seen.
+    poll:
+      method: GET
+      path: /v2/payments
+      query: { limit: "250" }
+      items: "value._embedded.payments.filter(p, p.status == 'paid')"
+      id: item.id
+      every: 5m
+  event:
+    label: An event Mollie sends (a payment link paid, a sales invoice paid ...)
+    description: >-
+      Each event of the kinds chosen, as Mollie sends it, signed. Turning the workflow on adds a webhook to the
+      account, and turning it off deletes it; this needs an organization access token that may write webhooks.
+    inputs:
+      - { name: events, label: "Which events, with commas", required: true, description: "As Mollie names them, such as payment-link.paid - or * for all it sends this way" }
+    webhook:
+      signature: { header: x-mollie-signature, prefix: "sha256=" }
+      secret: webhook_secret
+      id: value.id
+      only: "input.events.split(',').map(e, e.trim()).exists(e, e == '*' || e == value.type)"
+      register:
+        - method: POST
+          path: /v2/webhooks
+          send:
+            name: 'OpenDuct workflow {{ input.workflow }}'
+            url: '{{ input.address }}'
+            eventTypes: '{{ If(IsBlank(input.events), Blank(), ForAll(Split(input.events, ",") As e, TrimEnds(e))) }}'
+      keep: { webhook_secret: value.webhookSecret, webhook_id: value.id }
+      unregister:
+        - { method: DELETE, path: '/v2/webhooks/{{ input.registered.webhook_id }}' }

@@ -1,0 +1,63 @@
+format: 2
+name: Log every Nextcloud file shared with a client in Google Sheets
+description: >-
+  Each time a file or folder is shared outside your team in Nextcloud - by a public link, by email to someone, or to
+  another server - a row goes into a Google Sheet: when, what was shared, with whom (or "anyone with the link"), the
+  link, whether they may change it, until when, and who shared it. Shares inside your team are not logged. One place
+  to see what has gone out to whom, and to find a link to end when a matter closes. Needs: a Nextcloud credential
+  called nextcloud (the user whose shares are logged - a shared account for client files, say - with an app
+  password), and a Google Sheets credential called sheets.
+category: Documents
+trigger:
+  nextcloud: { when: new_share, credential: nextcloud }
+# What a test runs on: a share as Nextcloud gives it.
+sample:
+  id: "318"
+  share_type: 4
+  share_with: client@northwind.example
+  share_with_displayname: client@northwind.example
+  path: /Clients/Northwind/Proposal 2026.pdf
+  item_type: file
+  permissions: 1
+  stime: 1796370000
+  expiration: "2026-12-31 00:00:00"
+  uid_owner: ann
+  displayname_owner: Ann Berg
+  note: Our proposal, as discussed
+  label: ""
+  url: ""
+steps:
+  - name: settings
+    set:
+      # Change these to your own: only shares of what is in this folder (all when empty), and the spreadsheet (its
+      # id is in its address) and sheet.
+      folder: '{{ "/Clients" }}'
+      spreadsheet: '{{ "1BxiMVs0XRA5nFMdKvBdBZjgmUUqptlbs74OgvE2upms" }}'
+      sheet: '{{ "Shared with clients" }}'
+  # Outside the team: a public link (3), an email (4) or another server (6) - and in the folder, when one is set.
+  - name: row
+    javascript: |
+      const kinds = { 3: "Public link", 4: "Email", 6: "Another server" };
+      const kind = kinds[Number(value.share_type)];
+      const folder = String(steps.settings.folder || "").replace(/\/+$/, "");
+      const path = String(value.path || "");
+      const inFolder = !folder || path === folder || path.startsWith(folder + "/");
+      if (!kind || !inFolder) return { log: false };
+      const p = Number(value.permissions) || 0;
+      const may = p & (2 | 4 | 8) ? "Change" : "View";
+      const withWhom = Number(value.share_type) === 3 ? "Anyone with the link" + (value.label ? " (" + value.label + ")" : "")
+        : String(value.share_with_displayname || value.share_with || "");
+      return { log: true, values: [
+        Number(value.stime) ? new Date(Number(value.stime) * 1000).toISOString().slice(0, 16).replace("T", " ") + " UTC" : "",
+        path, value.item_type === "folder" ? "Folder" : "File", kind, withWhom, String(value.url || ""), may,
+        String(value.expiration || "").slice(0, 10), String(value.displayname_owner || value.uid_owner || ""), String(value.note || "").slice(0, 500),
+      ] };
+  - where: "{{ steps.row.log }}"
+  - name: logged
+    google_sheets:
+      action: add_row
+      credential: sheets
+      spreadsheet_id: "{{ steps.settings.spreadsheet }}"
+      sheet: "{{ steps.settings.sheet }}"
+      values: "{{ steps.row.values }}"
+    retry: { attempts: 3, wait: 1m }

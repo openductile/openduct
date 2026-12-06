@@ -1,0 +1,123 @@
+format: 2
+name: Handle Shopify refund requests - checked against the order and policy, approved, then refunded
+description: >-
+  Customers ask for a refund on a form: their order number, the email they ordered with, and why. The order is
+  looked up in Shopify and checked against your policy by plain rules - the email matches, it is within your days,
+  not cancelled, not refunded already, and under the amount a person may approve here. Someone on your team gets a
+  Slack message with a form showing the order and each check: refund in full, refund part, or decline with a reply.
+  A refund goes back to the order's payment, and Shopify e-mails the customer; a declined request gets the person's
+  reply by e-mail. Nothing is refunded without a person. No model is used. Needs: a Shopify credential called shopify
+  (orders read and write), a Slack credential called slack, and a Gmail credential called gmail.
+category: E-commerce
+trigger:
+  form:
+    title: Ask for a refund
+    description: We will check your order and answer by e-mail, usually within a working day.
+    fields:
+      - { name: order_number, label: "Your order number (such as 1042)", type: text, max_length: 20, required: true }
+      - { name: email, label: "The email you ordered with", type: email, required: true }
+      - { name: reason, label: Why, type: dropdown, required: true, options: ["It arrived damaged", "It is not what I ordered", "It did not arrive", "I changed my mind", Other] }
+      - { name: details, label: "Anything we should know (optional)", type: long_text, max_length: 1500 }
+    thanks: Thank you - we have your request and will answer by e-mail.
+# What a test runs on: an answer as the form gives it.
+sample:
+  order_number: "#1042"
+  email: mia@example.com
+  reason: It arrived damaged
+  details: The lamp shade was cracked in the box.
+steps:
+  - name: settings
+    set:
+      # Change these to your own: how many days after the order a refund is allowed, the most a person may approve
+      # here, who decides, and the address replies come from.
+      days: "{{ 30 }}"
+      most: "{{ 200 }}"
+      channel: '{{ "#refunds" }}'
+      shop_name: '{{ "Lumen Lamps" }}'
+  - name: number
+    set: { digits: '{{ regex_replace(order_number, "[^0-9]", "") }}' }
+  - where: "{{ Len(steps.number.digits) > 0 }}"
+  - name: found
+    shopify: { action: find_orders, credential: shopify, search: '{{ "name:" & steps.number.digits }}', limit: 1 }
+    retry: { attempts: 3, wait: 30s }
+  - name: order
+    if:
+      when: "{{ CountRows(Coalesce(steps.found, [])) > 0 }}"
+      then:
+        - name: payments
+          shopify: { action: order_payments, credential: shopify, order_id: "{{ First(steps.found).id }}" }
+          retry: { attempts: 3, wait: 30s }
+  - name: checks
+    javascript: |
+      const o = steps.payments || null;
+      const s = steps.settings;
+      if (!o) return { known: false, eligible: false, lines: ["No order with this number."], left: 0, currency: "", payment: null };
+      const total = Number(o.totalPriceSet.shopMoney.amount), refunded = Number((o.totalRefundedSet || { shopMoney: { amount: 0 } }).shopMoney.amount);
+      const currency = o.totalPriceSet.shopMoney.currencyCode;
+      const age = Math.floor((Date.now() - Date.parse(o.createdAt)) / 86400000);
+      const pay = (o.transactions || []).find((t) => (t.kind === "SALE" || t.kind === "CAPTURE") && t.status === "SUCCESS");
+      const left = total - refunded;
+      const rules = [
+        [String(o.email || "").toLowerCase() === String(value.email || "").trim().toLowerCase(), "the email matches the order", "the email is not the order's"],
+        [age <= Number(s.days), "ordered " + age + " days ago (at most " + s.days + ")", "ordered " + age + " days ago - more than " + s.days],
+        [!o.cancelledAt, "not cancelled", "the order was cancelled"],
+        [refunded < total, refunded > 0 ? "partly refunded: " + refunded.toFixed(2) + " of " + total.toFixed(2) : "not refunded yet", "refunded in full already"],
+        [left <= Number(s.most), left.toFixed(2) + " " + currency + " left to refund (at most " + s.most + " here)", left.toFixed(2) + " " + currency + " left - more than " + s.most + ", the most approved here"],
+        [!!pay, pay ? "paid through " + pay.gateway : "", "no payment to refund to"],
+      ];
+      return {
+        known: true, eligible: rules.every((r) => r[0]),
+        lines: rules.map((r) => (r[0] ? "Yes: " + r[1] : "No: " + r[2])),
+        left: Math.max(0, Math.round(left * 100) / 100), currency,
+        payment: pay ? { id: pay.id, gateway: pay.gateway } : null,
+        order: { id: o.id, name: o.name, status: o.displayFinancialStatus + ", " + o.displayFulfillmentStatus },
+      };
+  - name: ask
+    slack:
+      action: send
+      credential: slack
+      channel: "{{ steps.settings.channel }}"
+      text: >-
+        {{ "Refund request for order " & Coalesce(steps.checks.order.name, order_number) & " (" & reason & "): " &
+           If(steps.checks.eligible, "every check passes", "some checks do not pass") & ". Decide here: " & links.decide }}
+    retry: { attempts: 3, wait: 15s }
+  - name: decide
+    form:
+      title: '{{ "Refund for order " & Coalesce(steps.checks.order.name, order_number) }}'
+      description: >-
+        {{ "Reason: " & reason & If(IsBlank(details), "", " - " & details) & Char(10) &
+           If(steps.checks.known, "Order: " & steps.checks.order.status & Char(10), "") & Concat(steps.checks.lines, Value, Char(10)) }}
+      fields:
+        - { name: choice, label: Your decision, type: dropdown, required: true, options: [Refund in full, Refund part, Decline], default: '{{ If(steps.checks.eligible, "Refund in full", "Decline") }}' }
+        - { name: amount, label: "For a part refund, how much", type: number, default: "{{ steps.checks.left }}" }
+        - { name: reply, label: "For a decline, the reply to the customer", type: long_text, max_length: 2000, default: "Thank you for writing to us. We looked at your request and cannot refund this order, because it is outside our refund policy. If anything is unclear, just reply to this email." }
+      timeout: 3d
+      on_timeout: continue
+  - name: outcome
+    if:
+      when: '{{ And(Not(steps.decide.timed_out), steps.decide.choice <> "Decline", steps.checks.known, Not(IsBlank(steps.checks.payment))) }}'
+      then:
+        - name: refund
+          shopify:
+            action: refund_order
+            credential: shopify
+            order_id: "{{ steps.checks.order.id }}"
+            amount: '{{ If(steps.decide.choice = "Refund part", Min(steps.decide.amount, steps.checks.left), steps.checks.left) }}'
+            payment: "{{ steps.checks.payment.id }}"
+            gateway: "{{ steps.checks.payment.gateway }}"
+            note: '{{ "Refund request: " & reason }}'
+            notify: true
+        - name: done
+          slack: { action: send, credential: slack, channel: "{{ steps.settings.channel }}", text: '{{ "Refunded " & steps.refund.refund.totalRefundedSet.shopMoney.amount & " " & steps.checks.currency & " on order " & steps.checks.order.name & "; Shopify e-mails the customer." }}' }
+      else:
+        - name: declined
+          if:
+            when: '{{ And(Not(steps.decide.timed_out), steps.decide.choice = "Decline") }}'
+            then:
+              - name: tell
+                gmail:
+                  action: send_email
+                  credential: gmail
+                  to: "{{ email }}"
+                  subject: '{{ "Your refund request - " & steps.settings.shop_name }}'
+                  text: "{{ steps.decide.reply }}"

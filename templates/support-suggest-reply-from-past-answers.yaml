@@ -1,3 +1,4 @@
+format: 2
 name: A suggested reply for each new ticket, from your best past answers
 description: >-
   When your help desk sends a new ticket over a webhook ({"ticket", "name", "email", "subject", "text"}), the three
@@ -41,7 +42,7 @@ steps:
         {{ value.text }}
 
         Past answers, nearest first:
-        {{ size(steps.similar.matches) == 0 ? '(none near enough)' : steps.similar.matches.map(m, '- (' + string(m.score) + ') ' + m.text).join('\n') }}
+        {{ If((Len(steps.similar.matches) = 0), "(none near enough)", Concat(ForAll(steps.similar.matches As m, ((("- (" & Text(m.score)) & ") ") & m.text)), Value, Char(10))) }}
       tools:
         - name: orders
           description: "Every order: a header row (order, date, email, items, total, status, address), then one order a row."
@@ -52,15 +53,15 @@ steps:
       max_tokens: 700
   - name: used
     set:
-      answers: "steps.similar.matches.map(m, {'source': m.source, 'score': m.score})"
-      count: size(steps.similar.matches)
+      answers: '{{ ForAll(steps.similar.matches As m, { source: m.source, score: m.score }) }}'
+      count: '{{ Len(steps.similar.matches) }}'
   - name: tell
     gmail:
       action: send_email
       credential: gmail
       to: support-duty@example.com
       subject: "Suggested reply for {{ value.ticket }}: {{ value.subject }}"
-      text: "{{ steps.draft.text }}\n\n---\nBuilt on {{ steps.used.count }} past answers: {{ steps.used.answers.map(a, a.source).join(', ') }}"
+      text: "{{ steps.draft.text }}\n\n---\nBuilt on {{ steps.used.count }} past answers: {{ Concat(ForAll(steps.used.answers As a, a.source), Value, \", \") }}"
     retry: { attempts: 3, wait: 30s }
   - name: log
     google_sheets:
@@ -68,7 +69,7 @@ steps:
       credential: sheets
       spreadsheet_id: your-sheet-id
       sheet: Suggestions
-      values: ["{{ value.ticket }}", "{{ value.subject }}", "{{ steps.used.count }}", "{{ steps.used.answers.map(a, a.source).join(', ') }}"]
+      values: ["{{ value.ticket }}", "{{ value.subject }}", "{{ steps.used.count }}", '{{ Concat(ForAll(steps.used.answers As a, a.source), Value, ", ") }}']
     retry: { attempts: 3, wait: 30s }
   - name: answer
     respond:

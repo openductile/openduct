@@ -1,0 +1,134 @@
+format: 2
+name: Send supplier invoices from Paperless-ngx to Xero as draft bills
+description: >-
+  When a scanned or emailed supplier invoice gets the Invoice tag in Paperless-ngx, its invoice number, dates, total
+  and currency are read from the document's text, and a draft bill is made in Xero for the supplier (Paperless-ngx's
+  correspondent; a new contact when Xero has none of that name), with a link back to the scan. The document gets a
+  note saying which bill it became, and the same document is never billed twice. You approve and pay the bill in
+  Xero as usual - no typing amounts from paper. Only the document's text, with email addresses, phone numbers and
+  bank account numbers hidden, goes to the model. Needs: a Paperless-ngx credential called paperless, an AI
+  credential called model, a Xero sign-in called xero, and a Paperless-ngx workflow (Document Added and Document
+  Updated, with the Invoice tag) whose Webhook action calls this workflow's address with the header "Authorization:
+  Bearer <this workflow's token>" and the parameters doc_id = {{ doc_id }}, doc_url = {{ doc_url }} and
+  correspondent = {{ correspondent }}.
+category: Finance
+trigger:
+  webhook: { token: "" }
+# What a test runs on: the parameters the Paperless-ngx workflow's webhook sends.
+sample:
+  doc_id: "412"
+  doc_url: https://paperless.example.com/documents/412/details
+  correspondent: Stadtwerke Beispiel GmbH
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the expense account bills go to, and the currency when the invoice names none.
+      account_code: '{{ "445" }}'
+      currency: '{{ "EUR" }}'
+      # Days to pay when the invoice gives no due date.
+      pay_within: "{{ 14 }}"
+  - name: done_before
+    table: { name: paperless_xero_bills, action: get, where: { document: "{{ doc_id }}" }, limit: 1 }
+  - where: "{{ CountRows(Coalesce(steps.done_before, [])) = 0 }}"
+  - name: document
+    paperless_ngx: { action: get_document, credential: paperless, document_id: "{{ Value(doc_id) }}" }
+    retry: { attempts: 3, wait: 30s }
+  # Email addresses, bank accounts (IBAN) and phone numbers are hidden before the model reads the text.
+  - name: masked
+    set:
+      text: >-
+        {{ Left(regex_replace(regex_replace(regex_replace(regex_replace(Coalesce(steps.document.content, ""),
+        "[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+[.][A-Za-z]{2,}", "[email]"),
+        "\b[A-Z]{2}[0-9]{2}(?:[ ]?[A-Z0-9]{4}){2,7}[ ]?[A-Z0-9]{1,4}\b", "[account]"),
+        "(?i)(tel[a-z.]*|phone|fax|mobil[a-z]*)[ :.]*[+0-9(][0-9 ()/-]{5,}[0-9]", "$1 [phone]"),
+        "[+][0-9][0-9 ()/-]{7,}[0-9]", "[phone]"), 8000) }}
+  - name: read
+    ai:
+      credential: model
+      system: >-
+        You read a supplier invoice's text (from OCR) and give its invoice number, the invoice date and the due date
+        as YYYY-MM-DD, the total to pay (tax included) exactly as printed, and its currency as a three-letter code.
+        Give an empty string for what the text does not say; never guess. is_invoice is false when the text is not
+        an invoice (a reminder, a delivery note, a statement).
+      prompt: "{{ steps.masked.text }}"
+      schema:
+        type: object
+        properties:
+          is_invoice: { type: boolean }
+          invoice_number: { type: string, maxLength: 60 }
+          invoice_date: { type: string, maxLength: 10 }
+          due_date: { type: string, maxLength: 10 }
+          total: { type: string, maxLength: 30 }
+          currency: { type: string, maxLength: 3 }
+          what_for: { type: string, maxLength: 120 }
+        required: [is_invoice, invoice_number, invoice_date, due_date, total, currency, what_for]
+      max_tokens: 400
+    retry: { attempts: 2, wait: 15s }
+  # "1.234,56" and "1,234.56" both read as 1234.56.
+  - name: bill
+    set:
+      total: >-
+        {{ With({ t: regex_replace(Coalesce(steps.read.json.total, ""), "[^0-9.,]", "") },
+        If(IsMatch(t, ".*,[0-9]{1,2}$"), Value(regex_replace(regex_replace(t, "[.]", ""), ",", ".")), Value(regex_replace(t, ",", "")))) }}
+      date: '{{ If(IsMatch(Coalesce(steps.read.json.invoice_date, ""), "[0-9]{4}-[0-9]{2}-[0-9]{2}"), steps.read.json.invoice_date, Left(steps.document.created, 10)) }}'
+      supplier: '{{ Trim(Coalesce(correspondent, "")) }}'
+  - name: due
+    set:
+      date: >-
+        {{ If(IsMatch(Coalesce(steps.read.json.due_date, ""), "[0-9]{4}-[0-9]{2}-[0-9]{2}"), steps.read.json.due_date,
+        format_time(add_time(parse_time(steps.bill.date & "T00:00:00Z"), steps.settings.pay_within, "days"), "%Y-%m-%d")) }}
+  # Not an invoice, no total, or no supplier: a person looks at it in Paperless-ngx.
+  - name: readable
+    if:
+      when: "{{ Or(Not(Coalesce(steps.read.json.is_invoice, false)), IsBlank(steps.bill.total), steps.bill.total <= 0, IsBlank(steps.bill.supplier)) }}"
+      then:
+        - name: unreadable_note
+          paperless_ngx:
+            action: add_note
+            credential: paperless
+            document_id: "{{ Value(doc_id) }}"
+            note: Not sent to Xero - the invoice's total or supplier could not be read. Please enter the bill by hand.
+          retry: { attempts: 3, wait: 30s }
+        - stop: {}
+  - name: found
+    xero: { action: find_contacts, credential: xero, search: "{{ steps.bill.supplier }}" }
+    retry: { attempts: 3, wait: 30s }
+  - name: same_name
+    set:
+      contact: '{{ First(Filter(Coalesce(steps.found, []), Lower(Name) = Lower(steps.bill.supplier))) }}'
+  - name: new_supplier
+    if:
+      when: "{{ IsBlank(steps.same_name.contact) }}"
+      then:
+        - name: added
+          xero: { action: add_contact, credential: xero, name: "{{ steps.bill.supplier }}" }
+          retry: { attempts: 3, wait: 30s }
+  - name: draft
+    xero:
+      action: create_bill
+      credential: xero
+      contact_id: "{{ Coalesce(steps.same_name.contact.ContactID, steps.added.ContactID) }}"
+      invoice_number: "{{ steps.read.json.invoice_number }}"
+      date: "{{ steps.bill.date }}"
+      due_date: "{{ steps.due.date }}"
+      amounts_are: Inclusive
+      currency: '{{ If(IsBlank(steps.read.json.currency), steps.settings.currency, Upper(steps.read.json.currency)) }}'
+      url: "{{ doc_url }}"
+      lines: >-
+        {{ [{ Description: Coalesce(steps.read.json.what_for, steps.document.title), Quantity: 1, UnitAmount: steps.bill.total,
+        AccountCode: steps.settings.account_code }] }}
+    retry: { attempts: 3, wait: 30s }
+  - name: remembered
+    table:
+      name: paperless_xero_bills
+      action: insert
+      row: { document: "{{ doc_id }}", bill: "{{ steps.draft.InvoiceID }}", supplier: "{{ steps.bill.supplier }}", total: "{{ steps.bill.total }}", at: "{{ Now() }}" }
+  - name: noted
+    paperless_ngx:
+      action: add_note
+      credential: paperless
+      document_id: "{{ Value(doc_id) }}"
+      note: >-
+        {{ "Sent to Xero as a draft bill: " & steps.bill.supplier & ", " & Coalesce(steps.read.json.invoice_number, "no number") &
+        ", " & Text(steps.bill.total, "0.00") & " " & Coalesce(steps.draft.CurrencyCode, steps.settings.currency) & ", due " & steps.due.date & "." }}
+    retry: { attempts: 3, wait: 30s }

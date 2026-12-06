@@ -1,0 +1,62 @@
+format: 2
+name: Send website and ad leads to Privyr and a Google Sheet, cleaned into one shape
+description: >-
+  Each lead from your website form, a landing page or an ad's lead form arrives at this workflow's address and is
+  tidied into one shape, whatever the form called its fields: the name with capitals in the right places, the phone
+  number with only its digits and +, the email in small letters, and where it came from (the form's source, its
+  utm_source, or the default you set). The lead is added as a row to a Google Sheet - when it came, name, phone,
+  email, source, the message - and sent into Privyr, so it lands on the salesperson's phone with a tap to call or
+  message on WhatsApp. A lead with neither phone nor email is left out. Privyr itself only takes leads in: it does not
+  send them on, so this workflow sits in front of it. Nothing is sent to a model. Needs: a Google Sheets sign-in
+  called sheets, a Privyr credential called privyr (the account's lead webhook address), and your forms posting to
+  this workflow's address with its token (?token=...).
+category: Sales
+trigger:
+  webhook: { token: "" }
+# What a test runs on: a lead as a website form posts it.
+sample:
+  name: "ana  EXAMPLE"
+  phone: "+49 (151) 0000-0000"
+  email: " Ana@Shop.Example "
+  source: ""
+  utm_source: google
+  message: Do you deliver to Hamburg?
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the spreadsheet (its id, in its address), the sheet's name, and the source a lead
+      # gets when its form says none.
+      spreadsheet: '{{ "1AbCdEfGhIjKlMnOpQrStUvWxYz0123456789" }}'
+      sheet: '{{ "Leads" }}'
+      default_source: '{{ "Website" }}'
+  # One shape for every form: the first of the field names each form may use.
+  - name: lead
+    set:
+      name: >-
+        {{ title(trim(regex_replace(coalesce(get(value, "name"), get(value, "full_name"),
+           trim(coalesce(get(value, "first_name"), "") & " " & coalesce(get(value, "last_name"), ""))), "\s+", " "))) }}
+      phone: '{{ regex_replace(coalesce(get(value, "phone"), get(value, "phone_number"), get(value, "mobile"), ""), "[^0-9+]", "") }}'
+      email: '{{ lower(trim(coalesce(get(value, "email"), get(value, "email_address"), ""))) }}'
+      source: >-
+        {{ coalesce(If(trim(coalesce(get(value, "source"), "")) = "", Blank(), trim(get(value, "source"))),
+           If(trim(coalesce(get(value, "utm_source"), "")) = "", Blank(), title(trim(get(value, "utm_source")))),
+           steps.settings.default_source) }}
+      note: '{{ Left(trim(coalesce(get(value, "message"), get(value, "comments"), get(value, "note"), "")), 2000) }}'
+  - where: '{{ Or(steps.lead.phone <> "", steps.lead.email <> "") }}'
+  - name: row
+    google_sheets:
+      action: add_row
+      credential: sheets
+      spreadsheet_id: "{{ steps.settings.spreadsheet }}"
+      sheet: "{{ steps.settings.sheet }}"
+      values: '{{ [format_time(Now(), "%Y-%m-%d %H:%M"), steps.lead.name, steps.lead.phone, steps.lead.email, steps.lead.source, steps.lead.note] }}'
+    retry: { attempts: 3, wait: 30s }
+  - name: privyr_lead
+    privyr:
+      action: create_lead
+      credential: privyr
+      name: '{{ If(steps.lead.name = "", "New lead", steps.lead.name) }}'
+      phone: "{{ steps.lead.phone }}"
+      email: "{{ steps.lead.email }}"
+      other_fields: '{{ {Source: steps.lead.source, Message: steps.lead.note} }}'
+    retry: { attempts: 3, wait: 30s }

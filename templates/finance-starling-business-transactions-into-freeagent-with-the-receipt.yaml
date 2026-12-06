@@ -1,0 +1,130 @@
+format: 2
+name: Starling business transactions into FreeAgent with the receipt
+description: >-
+  Each card payment from your Starling business account is explained in FreeAgent, receipt and all. The payment is
+  found among the account's bank transactions in FreeAgent (brought in by FreeAgent's bank feed - looked for again
+  six hours later when the feed has not brought it in yet, and added from here if you choose), explained with the
+  FreeAgent category you pair with Starling's spending category (business supplies as office costs, travel as
+  travel, and so on), and the receipt photo or PDF you attached to the payment in the Starling app is attached to the
+  explanation. Payments whose spending category you have not paired are left for you to explain, and money coming
+  in is passed over. Nothing is sent to a model. Needs: a
+  Starling Bank credential called starling_bank (a personal access token that may read transactions and
+  attachments), and a FreeAgent sign-in called freeagent (a user who may see Banking).
+category: Finance
+trigger:
+  starling_bank: { when: new_transaction, credential: starling_bank, account_uid: 5b8d3f1e-2a6c-4e97-b0d4-8c1f7a3e9d52, category_uid: c7e2a9b4-1f3d-4b8e-a650-9d2e7f1b3c58 }
+# What a test runs on: a new transaction as the trigger gives it.
+sample:
+  feedItemUid: 0f3b7a21-6e4c-4d9a-8b15-2c7e9f1a3d64
+  categoryUid: c7e2a9b4-1f3d-4b8e-a650-9d2e7f1b3c58
+  amount: { currency: GBP, minorUnits: 4250 }
+  direction: OUT
+  updatedAt: "2026-12-03T09:12:03.120Z"
+  transactionTime: "2026-12-03T09:11:58.000Z"
+  source: MASTER_CARD
+  status: SETTLED
+  counterPartyType: MERCHANT
+  counterPartyName: Paper Stop
+  reference: PAPER STOP LTD
+  spendingCategory: BUSINESS_SUPPLIES
+  hasAttachment: true
+steps:
+  - name: settings
+    set:
+      # Change these to your own.
+      # The Starling account and category (as in the trigger), its bank account in FreeAgent (its address), each
+      # Starling spending category with the FreeAgent category it is explained as (FreeAgent's addresses), and
+      # whether a payment the bank feed has not brought in after six hours is added from here.
+      account_uid: '{{ "5b8d3f1e-2a6c-4e97-b0d4-8c1f7a3e9d52" }}'
+      category_uid: '{{ "c7e2a9b4-1f3d-4b8e-a650-9d2e7f1b3c58" }}'
+      bank_account: '{{ "https://api.freeagent.com/v2/bank_accounts/41" }}'
+      categories: >-
+        {{ [{ starling: "BUSINESS_SUPPLIES", freeagent: "https://api.freeagent.com/v2/categories/285" },
+            { starling: "TRAVEL", freeagent: "https://api.freeagent.com/v2/categories/365" },
+            { starling: "EATING_OUT", freeagent: "https://api.freeagent.com/v2/categories/250" }] }}
+      add_when_missing: "{{ false }}"
+      time_zone: '{{ "Europe/London" }}'
+  - where: '{{ And(direction = "OUT", status = "SETTLED") }}'
+  - name: payment
+    set:
+      amount: "{{ -Round(amount.minorUnits / 100, 2) }}"
+      day: '{{ format_time(parse_time(transactionTime), "%Y-%m-%d", steps.settings.time_zone) }}'
+      category: "{{ First(Filter(steps.settings.categories As c, c.starling = spendingCategory)).freeagent }}"
+      description: '{{ Trim(Coalesce(counterPartyName, reference, "Card payment")) }}'
+  - where: "{{ Not(IsBlank(steps.payment.category)) }}"
+  - name: in_freeagent
+    freeagent: { action: list_bank_transactions, credential: freeagent, bank_account: "{{ steps.settings.bank_account }}", from_date: "{{ steps.payment.day }}", to_date: "{{ steps.payment.day }}", view: unexplained }
+    retry: { attempts: 3, wait: 30s }
+  - name: found
+    set:
+      match: "{{ First(Filter(steps.in_freeagent As t, And(Value(t.amount) = steps.payment.amount, Value(Coalesce(t.unexplained_amount, \"0\")) <> 0))) }}"
+  # Not there yet: the bank feed brings it in later; looked for once more, and added from here when you choose.
+  - name: not_yet
+    if:
+      when: "{{ IsBlank(steps.found.match) }}"
+      then:
+        - name: six_hours
+          wait: { until: '{{ Text(add_time(Now(), 6, "hours")) }}' }
+        - name: in_freeagent_later
+          freeagent: { action: list_bank_transactions, credential: freeagent, bank_account: "{{ steps.settings.bank_account }}", from_date: "{{ steps.payment.day }}", to_date: "{{ steps.payment.day }}", view: unexplained }
+          retry: { attempts: 3, wait: 30s }
+        - name: add
+          if:
+            when: "{{ And(steps.settings.add_when_missing, CountRows(Filter(Coalesce(steps.in_freeagent_later, []) As t, Value(t.amount) = steps.payment.amount)) = 0) }}"
+            then:
+              - name: added
+                freeagent:
+                  action: upload_statement
+                  credential: freeagent
+                  bank_account: "{{ steps.settings.bank_account }}"
+                  transactions: '{{ [{ dated_on: steps.payment.day, description: steps.payment.description & " " & Coalesce(reference, ""), amount: steps.payment.amount }] }}'
+                retry: { attempts: 3, wait: 30s }
+              - name: in_freeagent_added
+                freeagent: { action: list_bank_transactions, credential: freeagent, bank_account: "{{ steps.settings.bank_account }}", from_date: "{{ steps.payment.day }}", to_date: "{{ steps.payment.day }}", view: unexplained }
+                retry: { attempts: 3, wait: 30s }
+  - name: transaction
+    set:
+      match: >-
+        {{ Coalesce(steps.found.match,
+           First(Filter(Coalesce(steps.in_freeagent_added, steps.in_freeagent_later, []) As t, And(Value(t.amount) = steps.payment.amount, Value(Coalesce(t.unexplained_amount, "0")) <> 0)))) }}
+  - where: "{{ Not(IsBlank(steps.transaction.match)) }}"
+  - name: explained
+    freeagent:
+      action: explain_bank_transaction
+      credential: freeagent
+      bank_transaction: "{{ steps.transaction.match.url }}"
+      dated_on: "{{ steps.payment.day }}"
+      gross_value: "{{ steps.payment.amount }}"
+      description: "{{ steps.payment.description }}"
+      category: "{{ steps.payment.category }}"
+    retry: { attempts: 3, wait: 30s }
+  # The receipt attached in the Starling app, attached to the explanation.
+  - where: "{{ hasAttachment = true }}"
+  - name: receipts
+    starling_bank: { action: list_attachments, credential: starling_bank, account_uid: "{{ steps.settings.account_uid }}", category_uid: "{{ steps.settings.category_uid }}", feed_item_uid: "{{ feedItemUid }}" }
+    retry: { attempts: 3, wait: 30s }
+  - name: attach
+    for_each:
+      items: '{{ FirstN(Filter(Coalesce(steps.receipts, []) As a, a.feedItemAttachmentType in ["image/jpeg", "image/png", "image/gif", "application/pdf"]), 5) }}'
+      steps:
+        - name: receipt
+          starling_bank:
+            action: download_attachment
+            credential: starling_bank
+            account_uid: "{{ steps.settings.account_uid }}"
+            category_uid: "{{ steps.settings.category_uid }}"
+            feed_item_uid: "{{ feedItemUid }}"
+            attachment_uid: "{{ item.feedItemAttachmentUid }}"
+          retry: { attempts: 3, wait: 30s }
+        - name: receipt_data
+          extract_file: { file: "{{ steps.receipt }}", format: base64 }
+        - name: attached
+          freeagent:
+            action: add_explanation_attachment
+            credential: freeagent
+            explanation: "{{ steps.explained.url }}"
+            data: "{{ steps.receipt_data.base64 }}"
+            file_name: '{{ Coalesce(steps.receipt.name, "receipt-" & steps.payment.day & If(item.feedItemAttachmentType = "application/pdf", ".pdf", ".jpg")) }}'
+            content_type: '{{ If(item.feedItemAttachmentType = "application/pdf", "application/x-pdf", item.feedItemAttachmentType) }}'
+            description: '{{ "Receipt from " & steps.payment.description }}'
+          retry: { attempts: 3, wait: 30s }

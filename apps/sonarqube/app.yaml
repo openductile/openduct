@@ -1,0 +1,93 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# SonarQube: written by hand from SonarSource's documentation (read 2026-12-04): the Web API page
+# (https://docs.sonarsource.com/sonarqube-server/2026.4/extension-guide/web-api.md), the webhooks pages (2026.4 and
+# 10.4), and the web services list SonarQube Cloud serves itself (https://sonarcloud.io/api/webservices/list).
+format: 2
+app: sonarqube
+name: SonarQube
+category: development
+description: "Code quality from SonarQube - Server or Cloud: an analysis's quality gate as it finishes, its issues and its measures."
+docs: "https://docs.sonarsource.com/sonarqube-server/2026.4/extension-guide/web-api.md"
+hosts: [sonarcloud.io]
+base_url: "https://sonarcloud.io"
+base_url_field: address
+sign_in:
+  - id: sonarqube
+    label: "A user token"
+    fields:
+      - { name: token, label: "A user token (My Account → Security → Generate token)", secret: true }
+      - { name: address, label: "Your SonarQube Server's address, such as https://sonar.example.com (SonarQube Cloud when empty)", optional: true }
+      - { name: webhook_secret, label: "The webhook's secret, as entered in SonarQube's webhook settings", secret: true, optional: true }
+    headers: { Authorization: "Bearer {{ credential.token }}" }
+# SonarQube's refusals: a list of errors, each with its message.
+error: "status < 400 ? null : (has(value.errors) && size(value.errors) > 0 ? value.errors.map(e, e.msg).join('; ') : null)"
+actions:
+  search_issues:
+    label: "Find issues"
+    description: "A project's issues - those found by one analysis, of a branch or a pull request, still open - every page, up to 500."
+    method: GET
+    path: /api/issues/search
+    inputs:
+      - { name: project, label: "The project's key", required: true }
+      - { name: branch, label: "Only this branch's (its name)" }
+      - { name: pull_request, label: "Only this pull request's (its id)" }
+      - { name: created_at, label: "Only those found by the analysis of this time (as the webhook's analysedAt gives it)" }
+      - { name: resolved, label: "Resolved ones (true) or open ones (false); both when not given", kind: boolean }
+      - { name: organization, label: "The organization's key (SonarQube Cloud only)" }
+    query:
+      componentKeys: "{{ input.project }}"
+      branch: "{{ input.branch }}"
+      pullRequest: "{{ input.pull_request }}"
+      createdAt: "{{ input.created_at }}"
+      resolved: '{{ If(IsBlank(input.resolved), Blank(), If(input.resolved, "true", "false")) }}'
+      organization: "{{ input.organization }}"
+      ps: "100"
+    items: value.issues
+    next: "value.paging.pageIndex * value.paging.pageSize < value.paging.total ? {'p': string(value.paging.pageIndex + 1)} : null"
+    max_pages: 5
+    output:
+      key: text
+      rule: text
+      component: text
+      project: text
+      line: number
+      message: text
+      issueStatus: text
+      status: text
+      severity: text
+      type: text
+      impacts: list
+      author: text
+      effort: text
+      creationDate: text
+      tags: list
+  get_measures:
+    label: "Get a project's measures"
+    description: "Measures of a project (or a branch or pull request) by their metric keys: coverage, bugs, code smells, lines of code..."
+    method: GET
+    path: /api/measures/component
+    inputs:
+      - { name: project, label: "The project's key", required: true }
+      - { name: metrics, label: "The metrics' keys, with commas (such as coverage,bugs,code_smells,ncloc)", required: true }
+      - { name: branch, label: "Of this branch (its name)" }
+      - { name: pull_request, label: "Of this pull request (its id)" }
+    query:
+      component: "{{ input.project }}"
+      metricKeys: "{{ input.metrics }}"
+      branch: "{{ input.branch }}"
+      pullRequest: "{{ input.pull_request }}"
+    result: value.component
+    output: { id: text, key: text, name: text, qualifier: text, measures: list }
+triggers:
+  analysis_done:
+    label: "An analysis done"
+    description: "Each analysis SonarQube finishes, with its project, branch and quality gate (its status and each condition), sent by a webhook, signed."
+    webhook:
+      signature: { header: x-sonar-webhook-hmac-sha256, encoding: hex }
+      secret: webhook_secret
+      id: value.taskId
+      setup: >-
+        In SonarQube, Project Settings → Webhooks (or Administration → Configuration → Webhooks for every project) →
+        Create: a name, this address as the URL, and a secret of your choice, which goes in this credential's webhook
+        secret too.

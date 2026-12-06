@@ -1,5 +1,6 @@
 # Copyright 2026 Ductile AI, Inc
 # SPDX-License-Identifier: Apache-2.0
+format: 2
 app: wordpress
 name: WordPress
 category: content
@@ -37,7 +38,7 @@ actions:
     send:
       title: "{{ input.title }}"
       content: "{{ input.content }}"
-      status: "{{ has(input.status) && input.status != null ? input.status : 'draft' }}"
+      status: '{{ If(And(Not(IsMissing(input.status)), (input.status <> Blank())), input.status, "draft") }}'
       excerpt: "{{ input.excerpt }}"
       slug: "{{ input.slug }}"
       date: "{{ input.date }}"
@@ -58,6 +59,7 @@ actions:
       - { name: excerpt, label: A short summary }
       - { name: categories, label: "Its categories: a list of their ids", kind: list }
       - { name: tags, label: "Its tags: a list of their ids", kind: list }
+      - { name: featured_media, label: "Its featured image: the id Upload an image gave", kind: number }
     send:
       title: "{{ input.title }}"
       content: "{{ input.content }}"
@@ -65,12 +67,36 @@ actions:
       excerpt: "{{ input.excerpt }}"
       categories: "{{ input.categories }}"
       tags: "{{ input.tags }}"
+      featured_media: "{{ input.featured_media }}"
+  upload_media:
+    label: Upload an image
+    description: >-
+      A run's file - an image, a PDF - added to the site's media library under the name given (the file's own by
+      default), with its alt text: its id (for a post's featured image) and address given back.
+    write: true
+    method: POST
+    path: /wp-json/wp/v2/media
+    body: raw
+    inputs:
+      - { name: file, label: "The file (a run's, from an earlier step)", kind: record, required: true }
+      - { name: name, label: "Its name, such as cover.png (the file's own by default)" }
+      - { name: alt_text, label: "What the image shows, for people who cannot see it" }
+    headers:
+      Content-Disposition: '{{ "attachment; filename=""" & If(IsBlank(input.name), input.file.name, input.name) & """" }}'
+    send: "{{ input.file }}"
+    then:
+      - method: POST
+        path: "/wp-json/wp/v2/media/{{ input.previous.id }}"
+        send: { alt_text: "{{ input.alt_text }}" }
+    output: { id: number, source_url: text, media_type: text, mime_type: text }
   get_post:
     label: Look up a post
     method: GET
     path: "/wp-json/wp/v2/posts/{{ input.post_id }}"
     inputs:
       - { name: post_id, label: "The post's id", required: true }
+      - { name: context, label: "edit for the post as it was written - its raw content and title, for a user who may edit it (view when empty)" }
+    query: { context: "{{ input.context }}" }
   list_posts:
     label: Find posts
     description: Posts by a word they hold, their status or their date; every page, up to 1,000.
@@ -106,5 +132,32 @@ actions:
     send:
       title: "{{ input.title }}"
       content: "{{ input.content }}"
-      status: "{{ has(input.status) && input.status != null ? input.status : 'draft' }}"
+      status: '{{ If(And(Not(IsMissing(input.status)), (input.status <> Blank())), input.status, "draft") }}'
       parent: "{{ input.parent }}"
+triggers:
+  new_post:
+    label: A new post
+    description: >-
+      Each post published on the site, the newest asked for every few minutes; a scheduled post counts once its time
+      comes, and drafts never. The run gets its id, title and excerpt (as WordPress shows them, HTML), address, when
+      it was published (UTC), its categories and tags (ids), and its featured image's address when it has one.
+    inputs:
+      - { name: categories, label: "Only posts in these categories: their ids, with commas (all when empty)" }
+    poll:
+      method: GET
+      path: /wp-json/wp/v2/posts
+      query:
+        status: publish
+        orderby: date
+        order: desc
+        per_page: "20"
+        categories: "{{ input.categories }}"
+        _embed: "wp:featuredmedia"
+      items: value
+      newest_first: true
+      id: string(item.id)
+      event: >-
+        {'id': item.id, 'title': item.title.rendered, 'excerpt': item.excerpt.rendered, 'url': item.link,
+         'published_at': item.date_gmt + 'Z', 'categories': item.categories, 'tags': item.tags,
+         'image': has(item._embedded) && 'wp:featuredmedia' in item._embedded && size(item._embedded['wp:featuredmedia']) > 0
+           && has(item._embedded['wp:featuredmedia'][0].source_url) ? item._embedded['wp:featuredmedia'][0].source_url : ''}

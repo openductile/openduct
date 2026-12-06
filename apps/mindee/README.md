@@ -53,8 +53,10 @@ MIT licence). Written by hand after `openduct app from-openapi` showed the opera
 
 ## Tested
 
+Not run against a live account; tested against recorded exchanges.
+
 Recorded exchanges (`tests/`) made from the API description, with made-up values; the webhook delivery is signed as
-Mindee's library checks it, with a tool of our own. Not run against a live Mindee account.
+Mindee's library checks it, with a tool of our own.
 
 ```sh
 openduct app check apps/mindee --bar 80

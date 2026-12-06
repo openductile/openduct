@@ -1,0 +1,104 @@
+format: 2
+name: From a company's website to a first email, held for you to read
+description: >-
+  Give it a company's website and the person you want to reach - from a row added to a sheet, a form, or by hand. It
+  looks the company up (what it does, its size, its field) and finds the person's work address through Hunter, then has
+  a model write a first email of about ninety words that names one true thing about that company. Nothing is sent:
+  the draft waits for you to approve, change or decline. Approved, the person is kept in Pipedrive with the draft as
+  a note, ready for you to send from your own mailbox. Needs: hunter (a query credential: api_key), model (an AI
+  credential), pipedrive (a query credential: api_token).
+category: Sales
+trigger:
+  # Left empty here: each workflow made from the template is given a token of its own, for the caller to send.
+  webhook: { token: "" }
+# What a test runs on: an event as this trigger gives it.
+sample:
+  website: northwind.example
+  first_name: Ana
+  last_name: Reyes
+  about_us: We make scheduling software for small clinics.
+steps:
+  - name: settings
+    set:
+      pipedrive: '{{ "https://your-company.pipedrive.com" }}'
+  - name: company
+    http:
+      url: https://api.hunter.io/v2/companies/find
+      credential: hunter
+      query:
+        domain: "{{ value.website }}"
+      sample:
+        data:
+          name: Northwind Traders
+          domain: northwind.example
+          description: Wholesale supplier of dental and clinic consumables to independent practices in the north-east.
+          industry: Medical supplies
+          employees: 51-200
+          location: Boston, Massachusetts
+    retry: { attempts: 3, wait: 15s }
+    # A company Hunter does not know is still worth writing to: the email is then written from the address alone.
+    on_error: continue
+  - name: address
+    http:
+      url: https://api.hunter.io/v2/email-finder
+      credential: hunter
+      query:
+        domain: "{{ value.website }}"
+        first_name: "{{ value.first_name }}"
+        last_name: "{{ value.last_name }}"
+      sample:
+        data: { email: ana.reyes@northwind.example, score: 94, position: Operations Director }
+    retry: { attempts: 3, wait: 15s }
+  # No address worth trusting: stop here rather than write to a guess.
+  - where: '{{ And(steps.address.body.data.email <> Blank(), steps.address.body.data.score >= 70) }}'
+  - name: draft
+    ai:
+      credential: model
+      system: >-
+        You write a first email from one business to another. About ninety words. Plain, warm, no flattery, no
+        exclamation marks, no "I hope this finds you well". Name ONE specific thing about their company taken only
+        from the facts given - never invent a fact. Say in one sentence what we do and why it could matter to them.
+        End with one easy question. Give the email's text only: no subject line, no signature.
+      prompt: >-
+        To: {{ value.first_name }} {{ value.last_name }}, {{ steps.address.body.data.position }} at
+        {{ steps.company.body.data.name }}.
+        About their company: {{ steps.company.body.data.description }} Field: {{ steps.company.body.data.industry }}.
+        Size: {{ steps.company.body.data.employees }} people. Place: {{ steps.company.body.data.location }}.
+        About us: {{ value.about_us }}
+      max_tokens: 300
+  # THE REVIEW. Nothing below runs until a person has read the draft.
+  - name: review
+    approval:
+      title: "Send this first email to {{ value.first_name }} {{ value.last_name }} at {{ steps.company.body.data.name }}?"
+      description: "{{ steps.address.body.data.email }} ({{ steps.address.body.data.score }}% sure)\n\n{{ steps.draft.text }}"
+      comment: true
+      approve: Keep it, I will send it
+      reject: Not this one
+      timeout: 5d
+      on_timeout: continue
+  - name: kept
+    if:
+      when: '{{ steps.review.approved }}'
+      then:
+        - name: person
+          http:
+            method: POST
+            url: "{{ steps.settings.pipedrive }}/api/v1/persons"
+            credential: pipedrive
+            json:
+              name: "{{ value.first_name }} {{ value.last_name }}"
+              email: ["{{ steps.address.body.data.email }}"]
+            sample:
+              data: { id: 9001 }
+          retry: { attempts: 3, wait: 10s }
+        - name: note
+          http:
+            method: POST
+            url: "{{ steps.settings.pipedrive }}/api/v1/notes"
+            credential: pipedrive
+            json:
+              person_id: "{{ steps.person.body.data.id }}"
+              content: "First email, approved to send:\n\n{{ steps.draft.text }}"
+            sample:
+              data: { id: 7001 }
+          retry: { attempts: 3, wait: 10s }

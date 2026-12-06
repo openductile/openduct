@@ -1,0 +1,73 @@
+format: 2
+name: Save CompanyCam job photos to the customer's folder in Google Drive
+description: >-
+  Each photo a crew member takes in CompanyCam is copied, at full size, into the customer's folder in Google Drive:
+  a folder named after the project's main contact (or the project, when it has none), found inside your jobs folder or
+  made the first time. Each file is named by when the photo was taken, the project and the photo's number - "2026-12-04
+  1020 Lane kitchen 71001.jpg" - so the photos sort by date and the office, the insurer or the customer can be given
+  one folder with every picture of their job. Only new photos are copied; other CompanyCam events are passed over.
+  Nothing is sent to a model. Needs: a CompanyCam credential called companycam, and a Google Drive credential called
+  drive.
+category: Documents
+trigger:
+  companycam: { when: new_event, credential: companycam }
+# What a test runs on: a new photo as CompanyCam's webhook sends it.
+sample:
+  event_type: photo.created
+  created_at: 1795343400
+  record:
+    id: "71001"
+    project_id: "5501"
+    captured_at: "2026-12-04T10:20:00Z"
+    creator_name: Bo Field
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the Drive folder the customers' folders go in (its id, the end of its address),
+      # and the time zone the file names use.
+      jobs_folder: '{{ "1JobsPhotosFolderId" }}'
+      zone: '{{ "America/Chicago" }}'
+  - where: '{{ And(event_type = "photo.created", Not(IsBlank(record.id))) }}'
+  - name: photo
+    companycam: { action: get_photo, credential: companycam, photo_id: "{{ record.id }}" }
+    retry: { attempts: 3, wait: 30s }
+  - where: '{{ Not(IsBlank(steps.photo.original_url)) }}'
+  - name: project
+    companycam: { action: get_project, credential: companycam, project_id: '{{ Coalesce(steps.photo.project_id, record.project_id) }}' }
+    retry: { attempts: 3, wait: 30s }
+  # Names without quotes or slashes, so Drive finds the folder again.
+  - name: names
+    set:
+      folder: >-
+        {{ Left(Trim(regex_replace(Coalesce(steps.project.primary_contact.name, steps.project.name, "CompanyCam project " & steps.photo.project_id),
+          "['/\\\\]", "")), 120) }}
+      file: >-
+        {{ format_time(parse_time(Coalesce(steps.photo.captured_at, record.captured_at, format_time(Now()))), "%Y-%m-%d %H%M", steps.settings.zone) &
+          " " & Left(Trim(regex_replace(Coalesce(steps.project.name, ""), "['/\\\\]", "")), 80) & " " & steps.photo.id & ".jpg" }}
+  - name: existing
+    google_drive:
+      action: find_files
+      credential: drive
+      q: '{{ "name = ''" & steps.names.folder & "'' and ''" & steps.settings.jobs_folder & "'' in parents and mimeType = ''application/vnd.google-apps.folder'' and trashed = false" }}'
+    retry: { attempts: 3, wait: 30s }
+  - name: is_new
+    if:
+      when: "{{ CountRows(Coalesce(steps.existing, [])) = 0 }}"
+      then:
+        - name: made
+          google_drive: { action: make_folder, credential: drive, name: "{{ steps.names.folder }}", parent_id: "{{ steps.settings.jobs_folder }}" }
+          retry: { attempts: 3, wait: 30s }
+  - name: customer_folder
+    set:
+      id: "{{ Coalesce(First(Coalesce(steps.existing, [])).id, steps.made.id) }}"
+  - name: download
+    http:
+      url: "{{ steps.photo.original_url }}"
+      response: file
+      fail_on_status: true
+      # What a test reads instead of the picture.
+      sample: "JPEG picture"
+    retry: { attempts: 3, wait: 30s }
+  - name: saved
+    google_drive: { action: upload_file, credential: drive, file: "{{ steps.download.body }}", name: "{{ steps.names.file }}", folder_id: "{{ steps.customer_folder.id }}" }
+    retry: { attempts: 3, wait: 30s }

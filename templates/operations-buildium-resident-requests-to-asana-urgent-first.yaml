@@ -1,0 +1,75 @@
+format: 2
+name: Open an Asana task for each Buildium resident request, urgent ones first
+description: >-
+  Each time a tenant asks for a repair in Buildium (a resident request made in the resident portal or by the office),
+  a task is opened in the maintenance project in Asana: "Elm Court 4B - Kitchen sink leaking", with what the tenant
+  wrote, the unit's address, the category and the request's number in Buildium. Requests that mention a leak, flooding, no
+  heat, gas, sparks or smoke are marked urgent: the task's name starts with URGENT, it is due today and goes to the
+  person on call; the rest are due in three days and go to the maintenance coordinator. The request is read back from
+  Buildium by its id, so a forged delivery cannot open a task. Nothing is sent to a model. Needs: a Buildium credential
+  called buildium (an API key's client id and secret, with the webhook's signing secret), a Buildium webhook for
+  Task.Created pointed at this workflow, and an Asana credential called asana.
+category: Operations
+trigger:
+  buildium: { when: event, credential: buildium, events: Task.Created }
+# What a test runs on: an event as Buildium's webhook sends it.
+sample:
+  EventName: Task.Created
+  EventDateTime: "2026-12-04T09:12:46.2317653Z"
+  AccountId: 123456
+  TaskId: 88123
+  TaskType: ResidentRequest
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the Asana project, who is on call, the maintenance coordinator, and the words that
+      # make a request urgent.
+      project: '{{ "1209876543210001" }}'
+      on_call: '{{ "oncall@lettings.example" }}'
+      coordinator: '{{ "maintenance@lettings.example" }}'
+      urgent_words: '{{ "leak|flood|no heat|heating|gas|spark|smoke|burst|sewage" }}'
+  - where: '{{ value.TaskType = "ResidentRequest" }}'
+  - name: request
+    buildium:
+      action: get_task
+      credential: buildium
+      task_id: "{{ value.TaskId }}"
+    retry: { attempts: 3, wait: 30s }
+  - name: unit
+    if:
+      when: "{{ Not(IsBlank(steps.request.UnitId)) }}"
+      then:
+        - name: unit_details
+          buildium:
+            action: get_unit
+            credential: buildium
+            unit_id: "{{ steps.request.UnitId }}"
+          retry: { attempts: 3, wait: 30s }
+          on_error: continue
+  - name: sorted
+    set:
+      urgent: >-
+        {{ Not(IsBlank(regex_extract(Lower(Coalesce(steps.request.Title, "") & " " & Coalesce(steps.request.Description, "")),
+        "(" & steps.settings.urgent_words & ")", 1))) }}
+      place: >-
+        {{ If(IsBlank(steps.unit_details.UnitNumber), "Property " & Coalesce(steps.request.Property.Id, ""),
+        Trim(Coalesce(steps.unit_details.BuildingName, "") & " " & steps.unit_details.UnitNumber)) }}
+      address: >-
+        {{ If(IsBlank(steps.unit_details.Address.AddressLine1), "",
+        steps.unit_details.Address.AddressLine1 & If(IsBlank(steps.unit_details.Address.AddressLine2), "", ", " & steps.unit_details.Address.AddressLine2) &
+        ", " & Coalesce(steps.unit_details.Address.City, "")) }}
+  - name: task
+    asana:
+      action: create_task
+      credential: asana
+      project: "{{ steps.settings.project }}"
+      name: '{{ If(steps.sorted.urgent, "URGENT: ", "") & steps.sorted.place & " - " & Coalesce(steps.request.Title, "Resident request") }}'
+      assignee: "{{ If(steps.sorted.urgent, steps.settings.on_call, steps.settings.coordinator) }}"
+      due_on: '{{ format_time(add_time(Now(), If(steps.sorted.urgent, 0, 3), "days"), "%Y-%m-%d") }}'
+      notes: >-
+        {{ Coalesce(steps.request.Description, "(no description)") & Char(10) & Char(10) &
+        "Where: " & steps.sorted.place & If(IsBlank(steps.sorted.address), "", " (" & steps.sorted.address & ")") & Char(10) &
+        "Category: " & Coalesce(steps.request.Category.Name, "none") & Char(10) &
+        "Buildium priority: " & Coalesce(steps.request.Priority, "Normal") & Char(10) &
+        "Buildium request: " & steps.request.Id & " (made " & Coalesce(steps.request.CreatedDateTime, value.EventDateTime) & ")" }}
+    retry: { attempts: 3, wait: 30s }

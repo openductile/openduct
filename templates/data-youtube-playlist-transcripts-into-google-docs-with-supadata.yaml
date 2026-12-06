@@ -1,0 +1,128 @@
+format: 2
+name: Transcripts of a whole YouTube playlist into Google Docs with Supadata
+description: >-
+  Every morning your YouTube playlist - a course, a podcast, a series of talks - is looked at, and each video not done
+  yet gets its own Google Docs document holding its transcript, named by its place in the playlist and its title
+  (such as "003 Sharpening chisels"), with the video's address, channel and date at the top. The whole playlist
+  becomes text you can search, quote, translate or hand to a writer, and new videos are added as they appear. Only the
+  captions a video already has are used unless you change the mode below (Supadata can also write one with AI, at a
+  higher cost, and a long video's is picked up on the next run); a video with none is noted and skipped. Up to 20 videos a day by default. Nothing is sent to a model.
+  Needs: a Supadata credential called supadata (an API key) and a Google Docs credential called google_docs.
+category: Data
+trigger:
+  schedule: { every: day, at: "06:00", timezone: Europe/London }
+# What a test runs on: a scheduled run.
+sample:
+  scheduled_at: "2026-12-05T06:00:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the playlist (its address or id), the transcript's language, the mode (native: only
+      # captions the video has; auto: written by AI when there are none), and at most how many videos a day.
+      playlist: '{{ "https://www.youtube.com/playlist?list=PLhw0rkSh0pC0urse2026" }}'
+      lang: '{{ "en" }}'
+      mode: '{{ "native" }}'
+      most: "{{ 20 }}"
+  - name: videos
+    supadata: { action: playlist_videos, credential: supadata, playlist: "{{ steps.settings.playlist }}", limit: 5000 }
+    retry: { attempts: 3, wait: 30s }
+  - name: done
+    table: { name: playlist_transcripts, action: get, where: { playlist: "{{ steps.settings.playlist }}" }, limit: 10000 }
+  # One line per video, with its place in the playlist; those done before are left out.
+  - name: todo
+    set:
+      list: >-
+        {{ With({ ids: Coalesce(steps.videos.videoIds, []), seen: ForAll(Coalesce(steps.done, []) As r, r.video) },
+        FirstN(Filter(ForAll(Sequence(CountRows(ids)) As n, { video: Index(ids, n), position: n }) As v,
+        Not(v.video in seen)), steps.settings.most)) }}
+  - name: each
+    for_each:
+      items: "{{ steps.todo.list }}"
+      steps:
+        - name: address
+          set:
+            url: '{{ "https://www.youtube.com/watch?v=" & item.video }}'
+        - name: details
+          supadata: { action: get_metadata, credential: supadata, url: "{{ steps.address.url }}" }
+          retry: { attempts: 3, wait: 30s }
+          on_error: continue
+        - name: words
+          supadata: { action: get_transcript, credential: supadata, url: "{{ steps.address.url }}", lang: "{{ steps.settings.lang }}", mode: "{{ steps.settings.mode }}" }
+          retry: { attempts: 2, wait: 30s }
+          on_error: continue
+        - name: named
+          set:
+            title: '{{ Coalesce(steps.details.title, item.video) }}'
+            doc_name: '{{ pad_left(Text(item.position), 3, "0") & " " & Coalesce(steps.details.title, item.video) }}'
+            ready: "{{ And(Not(IsBlank(steps.words.content)), IsBlank(steps.words.jobId)) }}"
+            job: "{{ Coalesce(steps.words.jobId, Blank()) }}"
+        - name: write
+          if:
+            when: "{{ steps.named.ready }}"
+            then:
+              - name: doc
+                google_docs: { action: make_document, credential: google_docs, title: "{{ steps.named.doc_name }}" }
+                retry: { attempts: 3, wait: 30s }
+              - name: text
+                google_docs:
+                  action: add_text
+                  credential: google_docs
+                  document: "{{ steps.doc.id }}"
+                  text: >-
+                    {{ steps.named.title & Char(10) & steps.address.url & Char(10) &
+                    If(IsBlank(steps.details.author.displayName), "", steps.details.author.displayName & " - ") &
+                    If(IsBlank(steps.details.createdAt), "", format_time(parse_time(steps.details.createdAt), "%Y-%m-%d")) &
+                    " - transcript (" & Coalesce(steps.words.lang, steps.settings.lang) & ")" & Char(10) & Char(10) &
+                    steps.words.content }}
+                retry: { attempts: 3, wait: 30s }
+        - name: remember
+          table:
+            name: playlist_transcripts
+            action: insert
+            row:
+              playlist: "{{ steps.settings.playlist }}"
+              video: "{{ item.video }}"
+              position: "{{ item.position }}"
+              title: "{{ steps.named.title }}"
+              document: '{{ If(steps.named.ready, steps.doc.url, "") }}'
+              job: "{{ steps.named.job }}"
+              note: >-
+                {{ If(steps.named.ready, "done", If(Not(IsBlank(steps.named.job)), "writing",
+                "no transcript: " & Coalesce(steps.words.error, "none in this mode"))) }}
+              at: "{{ Now() }}"
+  # Transcripts Supadata was still writing on an earlier run (mode auto or generate, a long video).
+  - name: writing
+    table: { name: playlist_transcripts, action: get, where: { playlist: "{{ steps.settings.playlist }}", note: writing }, limit: 50 }
+  - name: finish
+    for_each:
+      items: "{{ Coalesce(steps.writing, []) }}"
+      steps:
+        - name: job
+          supadata: { action: get_transcript_job, credential: supadata, job_id: "{{ item.job }}" }
+          retry: { attempts: 3, wait: 30s }
+          on_error: continue
+        - name: finished
+          if:
+            when: '{{ And(steps.job.status = "completed", Not(IsBlank(steps.job.content))) }}'
+            then:
+              - name: late_doc
+                google_docs: { action: make_document, credential: google_docs, title: '{{ pad_left(Text(item.position), 3, "0") & " " & item.title }}' }
+                retry: { attempts: 3, wait: 30s }
+              - name: late_text
+                google_docs:
+                  action: add_text
+                  credential: google_docs
+                  document: "{{ steps.late_doc.id }}"
+                  text: '{{ item.title & Char(10) & "https://www.youtube.com/watch?v=" & item.video & Char(10) & "Transcript (" & Coalesce(steps.job.lang, steps.settings.lang) & ")" & Char(10) & Char(10) & steps.job.content }}'
+                retry: { attempts: 3, wait: 30s }
+        - name: settled
+          if:
+            when: '{{ steps.job.status in ["completed", "failed"] }}'
+            then:
+              - table:
+                  name: playlist_transcripts
+                  action: update
+                  where: { playlist: "{{ steps.settings.playlist }}", video: "{{ item.video }}" }
+                  set:
+                    document: '{{ If(IsBlank(steps.late_doc.url), "", steps.late_doc.url) }}'
+                    note: '{{ If(IsBlank(steps.late_doc.url), "no transcript: Supadata could not write one", "done") }}'

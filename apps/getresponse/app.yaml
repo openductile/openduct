@@ -1,0 +1,379 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# GetResponse: hosts, paths and fields from GetResponse's official PHP SDK, which is made from its API description:
+# https://github.com/GetResponse/sdk-php at a255de23ede4 and https://github.com/GetResponse/sdk-php-client at
+# 363323335cb5 (both MIT licence; fetched 2026-11-28). GetResponse's own description
+# (https://apireference.getresponse.com/open-api.json) could not be reached from the machine this was written on.
+# The labels and descriptions here are our own words. Written by hand.
+format: 2
+app: getresponse
+name: GetResponse
+category: email
+description: Contacts, lists, tags and newsletters in GetResponse.
+docs: https://apireference.getresponse.com
+hosts: [api.getresponse.com]
+base_url: https://api.getresponse.com/v3
+sign_in:
+  - id: getresponse
+    label: An API key
+    fields:
+      - { name: api_key, label: "The API key of your GetResponse account", secret: true }
+    headers: { X-Auth-Token: 'api-key {{ credential.api_key }}' }
+# GetResponse answers a refusal {httpStatus, code, codeDescription, message, context}.
+error: "status < 400 || type(value) != map ? null : (has(value.message) ? string(value.message) : (has(value.codeDescription) ? string(value.codeDescription) : null))"
+actions:
+  get_account:
+    label: Look up the account
+    description: The GetResponse account the key belongs to - its owner, company, country and time zone.
+    method: GET
+    path: /accounts
+    output: { accountId: text, email: text, firstName: text, lastName: text, companyName: text, phone: text, countryCode: record, industryTag: record, timeZone: record, state: text, city: text, street: text, zipCode: text, numberOfEmployees: text, timeFormat: text, href: text }
+  list_lists:
+    label: List the lists
+    description: The account's contact lists (GetResponse calls a list a campaign) - all, or by name.
+    method: GET
+    path: /campaigns
+    inputs: [{ name: name, label: "Only lists whose name holds this" }]
+    query: { "query[name]": '{{ input.name }}', "sort[name]": asc, perPage: "100" }
+    items: value
+    next: &next "has(headers.totalpages) && has(headers.currentpage) && int(headers.currentpage) < int(headers.totalpages) ? {'page': int(headers.currentpage) + 1} : null"
+    output: { campaignId: text, name: text, description: text, languageCode: text, isDefault: text, createdOn: text, href: text }
+  get_list:
+    label: Look up a list
+    description: One contact list with its settings - its postal address, confirmation email and how people may join.
+    method: GET
+    path: '/campaigns/{{ input.list_id }}'
+    inputs: [{ name: list_id, label: "The list's id (campaignId)", required: true }]
+    output: &list { campaignId: text, name: text, languageCode: text, isDefault: text, createdOn: text, href: text, postal: record, confirmation: record, optinTypes: record, subscriptionNotifications: record, profile: record }
+  create_list:
+    label: Add a list
+    description: A new, empty contact list.
+    write: true
+    method: POST
+    path: /campaigns
+    inputs:
+      - { name: name, label: "The list's name", required: true }
+      - { name: language_code, label: "Its language (a language code)" }
+    send: { name: '{{ input.name }}', languageCode: '{{ input.language_code }}' }
+    output: *list
+  list_contacts:
+    label: Find contacts
+    description: The account's contacts, newest first - all, those of one list, or those with an email or name.
+    method: GET
+    path: /contacts
+    inputs:
+      - { name: email, label: "Only with this email (or part of it)" }
+      - { name: exact_match, label: "The email must match exactly", kind: boolean }
+      - { name: name, label: "Only with this name (or part of it)" }
+      - { name: list_id, label: "Only in this list (its campaignId)" }
+      - { name: origin, label: "Only added this way, such as import, email, www or panel" }
+    query:
+      "query[email]": '{{ input.email }}'
+      "query[name]": '{{ input.name }}'
+      "query[campaignId]": '{{ input.list_id }}'
+      "query[origin]": '{{ input.origin }}'
+      additionalFlags: '{{ If(IsMissing(input.exact_match), Blank(), If((input.exact_match = true), "exactMatch", Blank())) }}'
+      "sort[createdOn]": desc
+      perPage: "100"
+    items: value
+    next: *next
+    max_pages: 50
+    output: &contact { contactId: text, name: text, email: text, origin: text, timeZone: text, campaign: record, createdOn: text, changedOn: text, dayOfCycle: text, scoring: number, engagementScore: number, note: text, ipAddress: text, activities: text, href: text }
+  get_contact:
+    label: Look up a contact
+    description: One contact with their list, tags, custom field values and where they are.
+    method: GET
+    path: '/contacts/{{ input.contact_id }}'
+    inputs: [{ name: contact_id, label: "The contact's id", required: true }]
+    output: &contact_full { contactId: text, name: text, email: text, origin: text, timeZone: text, campaign: record, createdOn: text, changedOn: text, dayOfCycle: text, scoring: number, engagementScore: number, note: text, ipAddress: text, geolocation: record, tags: list, customFieldValues: list, activities: text, href: text }
+  create_contact:
+    label: Add a contact
+    description: Someone added to a list. GetResponse takes the request in (it answers 202) and adds them shortly after.
+    write: true
+    method: POST
+    path: /contacts
+    inputs:
+      - { name: email, label: Email, required: true }
+      - { name: list_id, label: "The list's id (campaignId)", required: true }
+      - { name: name, label: Name }
+      - { name: day_of_cycle, label: "The day of the list's autoresponder cycle they start on, such as 0" }
+      - { name: scoring, label: "Their score", kind: number }
+      - { name: ip_address, label: "Their IP address" }
+      - { name: tag_ids, label: "Tags to give them (a list of tag ids)", kind: list }
+      - { name: custom_field_values, label: "Custom field values (as JSON), such as [{\"customFieldId\": \"n\", \"value\": [\"Lisbon\"]}]", kind: list }
+    send:
+      email: '{{ input.email }}'
+      campaign: { campaignId: '{{ input.list_id }}' }
+      name: '{{ input.name }}'
+      dayOfCycle: '{{ input.day_of_cycle }}'
+      scoring: '{{ input.scoring }}'
+      ipAddress: '{{ input.ip_address }}'
+      tags: '{{ If(IsBlank(input.tag_ids), Blank(), ForAll(input.tag_ids As t, { tagId: Text(t) })) }}'
+      customFieldValues: '{{ input.custom_field_values }}'
+    # GetResponse answers 202 with nothing.
+    result: "{'accepted': true}"
+    output: { accepted: boolean }
+  update_contact:
+    label: Change a contact
+    description: A contact's name, list, note, score, tags or custom field values changed.
+    write: true
+    method: POST
+    path: '/contacts/{{ input.contact_id }}'
+    inputs:
+      - { name: contact_id, label: "The contact's id", required: true }
+      - { name: name, label: Name }
+      - { name: list_id, label: "Move them to this list (its campaignId)" }
+      - { name: note, label: "A note about them" }
+      - { name: day_of_cycle, label: "The day of the autoresponder cycle they are on" }
+      - { name: scoring, label: "Their score", kind: number }
+      - { name: tag_ids, label: "Their tags (a list of tag ids)", kind: list }
+      - { name: custom_field_values, label: "Custom field values (as JSON)", kind: list }
+    send:
+      name: '{{ input.name }}'
+      campaign: { campaignId: '{{ input.list_id }}' }
+      note: '{{ input.note }}'
+      dayOfCycle: '{{ input.day_of_cycle }}'
+      scoring: '{{ input.scoring }}'
+      tags: '{{ If(IsBlank(input.tag_ids), Blank(), ForAll(input.tag_ids As t, { tagId: Text(t) })) }}'
+      customFieldValues: '{{ input.custom_field_values }}'
+    output: *contact_full
+  delete_contact:
+    label: Delete a contact
+    description: A contact removed from their list.
+    write: true
+    method: DELETE
+    path: '/contacts/{{ input.contact_id }}'
+    inputs: [{ name: contact_id, label: "The contact's id", required: true }]
+    result: "{'deleted': true}"
+    output: { deleted: boolean }
+  add_contact_tags:
+    label: Tag a contact
+    description: Tags given to a contact.
+    write: true
+    method: POST
+    path: '/contacts/{{ input.contact_id }}/tags'
+    inputs:
+      - { name: contact_id, label: "The contact's id", required: true }
+      - { name: tag_ids, label: "The tags (a list of tag ids)", kind: list, required: true }
+    send: { tags: '{{ If(IsBlank(input.tag_ids), Blank(), ForAll(input.tag_ids As t, { tagId: Text(t) })) }}' }
+    output: { tags: list }
+  set_contact_custom_fields:
+    label: Set a contact's custom fields
+    description: Values given for some of a contact's custom fields.
+    write: true
+    method: POST
+    path: '/contacts/{{ input.contact_id }}/custom-fields'
+    inputs:
+      - { name: contact_id, label: "The contact's id", required: true }
+      - { name: custom_field_values, label: "The values (as JSON), such as [{\"customFieldId\": \"n\", \"value\": [\"Lisbon\"]}]", kind: list, required: true }
+    send: { customFieldValues: '{{ input.custom_field_values }}' }
+    output: { customFieldValues: list }
+  list_contact_activities:
+    label: List a contact's activities
+    description: What a contact did with the emails sent to them - opens, clicks and the rest.
+    method: GET
+    path: '/contacts/{{ input.contact_id }}/activities'
+    inputs: [{ name: contact_id, label: "The contact's id", required: true }]
+    query: { perPage: "100" }
+    items: value
+    next: *next
+    output: { activity: text, subject: text, createdOn: text, previewUrl: text, resource: record, clickTrack: record }
+  list_tags:
+    label: List tags
+    description: The account's tags - all, or by name.
+    method: GET
+    path: /tags
+    inputs: [{ name: name, label: "Only tags whose name holds this" }]
+    query: { "query[name]": '{{ input.name }}', perPage: "100" }
+    items: value
+    next: *next
+    output: &tag { tagId: text, name: text, color: text, href: text }
+  create_tag:
+    label: Add a tag
+    description: A new tag for contacts.
+    write: true
+    method: POST
+    path: /tags
+    inputs: [{ name: name, label: "The tag's name", required: true }]
+    send: { name: '{{ input.name }}' }
+    output: *tag
+  list_custom_fields:
+    label: List custom fields
+    description: The extra fields the account keeps for its contacts, with the id each is filled in by and its kind.
+    method: GET
+    path: /custom-fields
+    inputs: [{ name: name, label: "Only fields whose name holds this" }]
+    query: { "query[name]": '{{ input.name }}', perPage: "100" }
+    items: value
+    next: *next
+    output: { customFieldId: text, name: text, type: text, valueType: text, format: text, fieldType: text, hidden: text, values: list, href: text }
+  list_from_fields:
+    label: List sender addresses
+    description: The addresses the account may send from ("from fields"), with the id a newsletter needs.
+    method: GET
+    path: /from-fields
+    query: { perPage: "100" }
+    items: value
+    next: *next
+    output: { fromFieldId: text, email: text, name: text, isActive: text, isDefault: text, createdOn: text, href: text }
+  list_newsletters:
+    label: List newsletters
+    description: The account's newsletters, newest first - all, or those of one list, status or kind.
+    method: GET
+    path: /newsletters
+    inputs:
+      - { name: list_id, label: "Only those of this list (its campaignId)" }
+      - { name: status, label: "Only of this status: enabled or disabled" }
+      - { name: type, label: "Only of this kind: broadcast, draft, splittest or automation" }
+      - { name: subject, label: "Only with this subject (or part of it)" }
+    query:
+      "query[campaignId]": '{{ input.list_id }}'
+      "query[status]": '{{ input.status }}'
+      "query[type]": '{{ input.type }}'
+      "query[subject]": '{{ input.subject }}'
+      "sort[createdOn]": desc
+      perPage: "100"
+    items: value
+    next: *next
+    output: &newsletter { newsletterId: text, name: text, type: text, status: text, editor: text, subject: text, fromField: record, replyTo: record, campaign: record, sendOn: text, createdOn: text, sendSettings: record, sendMetrics: record, flags: list, href: text }
+  get_newsletter:
+    label: Look up a newsletter
+    description: One newsletter with its content, who it goes to and how its sending went.
+    method: GET
+    path: '/newsletters/{{ input.newsletter_id }}'
+    inputs: [{ name: newsletter_id, label: "The newsletter's id", required: true }]
+    output: &newsletter_full { newsletterId: text, name: text, type: text, status: text, editor: text, subject: text, fromField: record, replyTo: record, campaign: record, sendOn: text, createdOn: text, content: record, attachments: list, sendSettings: record, sendMetrics: record, clickTracks: list, flags: list, href: text }
+  create_newsletter:
+    label: Send a newsletter
+    description: A newsletter written and queued for sending - now, or at a time given - to the contacts of some lists, segments or to contacts named one by one.
+    write: true
+    method: POST
+    path: /newsletters
+    inputs:
+      - { name: subject, label: Subject, required: true }
+      - { name: list_id, label: "The list it belongs to (its campaignId)", required: true }
+      - { name: from_field_id, label: "The sender address's id (from List sender addresses)", required: true }
+      - { name: html, label: "The email in HTML" }
+      - { name: plain, label: "The email in plain text" }
+      - { name: name, label: "A name for it, for yourself" }
+      - { name: reply_to_id, label: "The id of the sender address replies go to" }
+      - { name: send_on, label: "Send it later (ISO 8601, such as 2026-12-01T09:00:00+0000)" }
+      - { name: selected_lists, label: "Send to these lists (a list of campaignIds)", kind: list }
+      - { name: selected_segments, label: "And to these segments (a list of ids)", kind: list }
+      - { name: selected_contacts, label: "And to these contacts (a list of contact ids)", kind: list }
+      - { name: excluded_lists, label: "But not to these lists (a list of campaignIds)", kind: list }
+      - { name: excluded_segments, label: "Nor to these segments (a list of ids)", kind: list }
+      - { name: flags, label: "What to note, a list of: openrate, clicktrack, google_analytics", kind: list }
+    send:
+      subject: '{{ input.subject }}'
+      campaign: { campaignId: '{{ input.list_id }}' }
+      fromField: { fromFieldId: '{{ input.from_field_id }}' }
+      replyTo: { fromFieldId: '{{ input.reply_to_id }}' }
+      name: '{{ input.name }}'
+      content: { html: '{{ input.html }}', plain: '{{ input.plain }}' }
+      sendOn: '{{ input.send_on }}'
+      flags: '{{ input.flags }}'
+      sendSettings:
+        selectedCampaigns: '{{ input.selected_lists }}'
+        selectedSegments: '{{ input.selected_segments }}'
+        selectedContacts: '{{ input.selected_contacts }}'
+        excludedCampaigns: '{{ input.excluded_lists }}'
+        excludedSegments: '{{ input.excluded_segments }}'
+    output: *newsletter_full
+  send_newsletter_draft:
+    label: Send a newsletter draft
+    description: A draft written in GetResponse queued for sending - now, or at a time given - to the contacts of some lists or segments.
+    write: true
+    method: POST
+    path: /newsletters/send-draft
+    inputs:
+      - { name: message_id, label: "The draft's id", required: true }
+      - { name: send_on, label: "Send it later (ISO 8601)" }
+      - { name: selected_lists, label: "Send to these lists (a list of campaignIds)", kind: list }
+      - { name: selected_segments, label: "And to these segments (a list of ids)", kind: list }
+      - { name: selected_contacts, label: "And to these contacts (a list of contact ids)", kind: list }
+      - { name: excluded_lists, label: "But not to these lists (a list of campaignIds)", kind: list }
+      - { name: excluded_segments, label: "Nor to these segments (a list of ids)", kind: list }
+    send:
+      messageId: '{{ input.message_id }}'
+      sendOn: '{{ input.send_on }}'
+      sendSettings:
+        selectedCampaigns: '{{ input.selected_lists }}'
+        selectedSegments: '{{ input.selected_segments }}'
+        selectedContacts: '{{ input.selected_contacts }}'
+        excludedCampaigns: '{{ input.excluded_lists }}'
+        excludedSegments: '{{ input.excluded_segments }}'
+    output: *newsletter_full
+  cancel_newsletter:
+    label: Cancel a newsletter
+    description: A newsletter waiting to be sent taken back before it goes out.
+    write: true
+    method: POST
+    path: '/newsletters/{{ input.newsletter_id }}/cancel'
+    body: none
+    inputs: [{ name: newsletter_id, label: "The newsletter's id", required: true }]
+    output: *newsletter_full
+  list_segments:
+    label: List segments
+    description: The account's saved searches of contacts (segments), with the id a newsletter can be sent to.
+    method: GET
+    path: /search-contacts
+    inputs: [{ name: name, label: "Only segments whose name holds this" }]
+    query: { "query[name]": '{{ input.name }}', perPage: "100" }
+    items: value
+    next: *next
+    output: { searchContactId: text, name: text, createdOn: text, href: text }
+  list_segment_contacts:
+    label: List a segment's contacts
+    description: The contacts a saved search (segment) finds now.
+    method: GET
+    path: '/search-contacts/{{ input.segment_id }}/contacts'
+    inputs: [{ name: segment_id, label: "The segment's id (searchContactId)", required: true }]
+    query: { perPage: "100" }
+    items: value
+    next: *next
+    max_pages: 50
+    output: { contactId: text, name: text, email: text, origin: text, dayOfCycle: text, createdOn: text, campaign: record, score: number, reason: text }
+  send_transactional_email:
+    label: Send a transactional email
+    description: One email to one person - a receipt, a notice - outside any newsletter.
+    write: true
+    method: POST
+    path: /transactional-emails
+    inputs:
+      - { name: from_field_id, label: "The sender address's id (from List sender addresses)", required: true }
+      - { name: to_email, label: "To (an email address)", required: true }
+      - { name: to_name, label: "Their name" }
+      - { name: subject, label: Subject, required: true }
+      - { name: html, label: "The email in HTML" }
+      - { name: plain, label: "The email in plain text" }
+      - { name: reply_to_id, label: "The id of the sender address replies go to" }
+      - { name: cc, label: "Copies to (as JSON), such as [{\"email\": \"bo@example.com\", \"name\": \"Bo\"}]", kind: list }
+      - { name: bcc, label: "Blind copies to (as JSON)", kind: list }
+      - { name: tag_id, label: "A tag to count it under (its id)" }
+    send:
+      fromField: { fromFieldId: '{{ input.from_field_id }}' }
+      replyTo: { fromFieldId: '{{ input.reply_to_id }}' }
+      subject: '{{ input.subject }}'
+      content: { html: '{{ input.html }}', plain: '{{ input.plain }}' }
+      recipients:
+        to: { email: '{{ input.to_email }}', name: '{{ input.to_name }}' }
+        cc: '{{ input.cc }}'
+        bcc: '{{ input.bcc }}'
+      tag: { tagId: '{{ input.tag_id }}' }
+    output: { transactionalEmailId: text, fromField: record, replyTo: record, subject: text, tag: record, recipients: record, href: text }
+triggers:
+  new_contact:
+    label: A new contact
+    description: Each contact newly in the account - or in one list - asked for every few minutes, newest first.
+    inputs:
+      - { name: list_id, label: "Only in this list (its campaignId)" }
+    poll:
+      method: GET
+      path: /contacts
+      query: { "query[campaignId]": '{{ input.list_id }}', "sort[createdOn]": desc, perPage: "100" }
+      items: value
+      next: *next
+      newest_first: true
+      id: item.contactId
+      every: 5m

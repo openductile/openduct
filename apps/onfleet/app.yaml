@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Onfleet: written by hand from Onfleet's API reference, https://docs.onfleet.com/reference/introduction
 # (its pages as markdown, read 2026-11-27).
+format: 2
 app: onfleet
 name: Onfleet
 category: delivery
@@ -49,18 +50,14 @@ actions:
         address: { unparsed: "{{ input.address }}" }
         notes: "{{ input.address_notes }}"
       recipients: >-
-        {{ has(input.recipient_name) && input.recipient_name != null
-          ? [{'name': input.recipient_name, 'phone': has(input.recipient_phone) ? input.recipient_phone : null,
-              'notes': has(input.recipient_notes) ? input.recipient_notes : null}]
-          : null }}
+        {{ If(And(Not(IsMissing(input.recipient_name)), (input.recipient_name <> Blank())), If(IsBlank(input.recipient_name), Blank(), [{ name: input.recipient_name, phone: If(Not(IsMissing(input.recipient_phone)), input.recipient_phone, Blank()), notes: If(Not(IsMissing(input.recipient_notes)), input.recipient_notes, Blank()) }]), Blank()) }}
       notes: "{{ input.notes }}"
-      completeAfter: "{{ has(input.complete_after) && input.complete_after != null ? int(timestamp(input.complete_after)) * 1000 : null }}"
-      completeBefore: "{{ has(input.complete_before) && input.complete_before != null ? int(timestamp(input.complete_before)) * 1000 : null }}"
+      completeAfter: "{{ If(And(Not(IsMissing(input.complete_after)), (input.complete_after <> Blank())), If(IsBlank(input.complete_after), Blank(), Value(DateTimeValue(input.complete_after)) * 1000), Blank()) }}"
+      completeBefore: "{{ If(And(Not(IsMissing(input.complete_before)), (input.complete_before <> Blank())), If(IsBlank(input.complete_before), Blank(), Value(DateTimeValue(input.complete_before)) * 1000), Blank()) }}"
       pickupTask: "{{ input.pickup }}"
       container: >-
-        {{ has(input.worker_id) && input.worker_id != null ? {'type': 'WORKER', 'worker': input.worker_id}
-          : (has(input.team_id) && input.team_id != null ? {'type': 'TEAM', 'team': input.team_id} : null) }}
-      autoAssign: "{{ has(input.auto_assign) && input.auto_assign == true ? {'mode': 'distance'} : null }}"
+        {{ If(And(Not(IsMissing(input.worker_id)), (input.worker_id <> Blank())), If(IsBlank(input.worker_id), Blank(), { type: "WORKER", worker: input.worker_id }), If(And(Not(IsMissing(input.team_id)), (input.team_id <> Blank())), If(IsBlank(input.team_id), Blank(), { type: "TEAM", team: input.team_id }), Blank())) }}
+      autoAssign: '{{ If(And(Not(IsMissing(input.auto_assign)), (input.auto_assign = true)), { mode: "distance" }, Blank()) }}'
       quantity: "{{ input.quantity }}"
       serviceTime: "{{ input.service_time }}"
     output: &task
@@ -107,8 +104,8 @@ actions:
       - { name: state, label: "Only these states, with commas: 0 waiting, 1 assigned, 2 under way, 3 done" }
       - { name: worker_id, label: "Only this driver's (their ID)" }
     query:
-      from: "{{ string(int(timestamp(input.from)) * 1000) }}"
-      to: "{{ has(input.to) && input.to != null ? string(int(timestamp(input.to)) * 1000) : null }}"
+      from: "{{ If(IsBlank(input.from), Blank(), Text((Value(DateTimeValue(input.from)) * 1000))) }}"
+      to: "{{ If(And(Not(IsMissing(input.to)), (input.to <> Blank())), If(IsBlank(input.to), Blank(), Text((Value(DateTimeValue(input.to)) * 1000))), Blank()) }}"
       state: "{{ input.state }}"
       worker: "{{ input.worker_id }}"
     items: value.tasks
@@ -129,11 +126,10 @@ actions:
       - { name: worker_id, label: "Give it to this driver (their ID)" }
     send:
       notes: "{{ input.notes }}"
-      completeAfter: "{{ has(input.complete_after) && input.complete_after != null ? int(timestamp(input.complete_after)) * 1000 : null }}"
-      completeBefore: "{{ has(input.complete_before) && input.complete_before != null ? int(timestamp(input.complete_before)) * 1000 : null }}"
+      completeAfter: "{{ If(And(Not(IsMissing(input.complete_after)), (input.complete_after <> Blank())), If(IsBlank(input.complete_after), Blank(), Value(DateTimeValue(input.complete_after)) * 1000), Blank()) }}"
+      completeBefore: "{{ If(And(Not(IsMissing(input.complete_before)), (input.complete_before <> Blank())), If(IsBlank(input.complete_before), Blank(), Value(DateTimeValue(input.complete_before)) * 1000), Blank()) }}"
       container: >-
-        {{ has(input.worker_id) && input.worker_id != null ? {'type': 'WORKER', 'worker': input.worker_id}
-          : (has(input.team_id) && input.team_id != null ? {'type': 'TEAM', 'team': input.team_id} : null) }}
+        {{ If(And(Not(IsMissing(input.worker_id)), (input.worker_id <> Blank())), If(IsBlank(input.worker_id), Blank(), { type: "WORKER", worker: input.worker_id }), If(And(Not(IsMissing(input.team_id)), (input.team_id <> Blank())), If(IsBlank(input.team_id), Blank(), { type: "TEAM", team: input.team_id }), Blank())) }}
     output: *task
   complete_task:
     label: Mark a task done
@@ -147,7 +143,7 @@ actions:
       - { name: notes, label: A note }
     send:
       completionDetails:
-        success: "{{ !(has(input.failed) && input.failed == true) }}"
+        success: "{{ Not(And(Not(IsMissing(input.failed)), (input.failed = true))) }}"
         notes: "{{ input.notes }}"
     result: "{'completed': true}"
     output: { completed: boolean }
@@ -236,7 +232,7 @@ actions:
     label: Find a recipient
     description: "A recipient by their exact phone number or name."
     method: GET
-    path: "/recipients/{{ has(input.phone) && input.phone != null ? 'phone/' + input.phone : 'name/' + input.name }}"
+    path: '/recipients/{{ If(And(Not(IsMissing(input.phone)), (input.phone <> Blank())), If(IsBlank(input.phone), Blank(), "phone/" & input.phone), If(IsBlank(input.name), Blank(), "name/" & input.name)) }}'
     inputs:
       - { name: phone, label: "Their phone" }
       - { name: name, label: "Or their whole name" }
@@ -270,7 +266,7 @@ triggers:
     poll:
       method: GET
       path: /tasks/all
-      query: { from: "{{ string((int(timestamp(input.now)) - 604800) * 1000) }}" }
+      query: { from: "{{ If(IsBlank(input.now), Blank(), Text(((Value(DateTimeValue(input.now)) - 604800) * 1000))) }}" }
       items: value.tasks
       next: "has(value.lastId) && value.lastId != null ? {'lastId': value.lastId} : null"
       id: item.id
@@ -280,7 +276,7 @@ triggers:
     poll:
       method: GET
       path: /tasks/all
-      query: { from: "{{ string((int(timestamp(input.now)) - 604800) * 1000) }}", state: "3" }
+      query: { from: "{{ If(IsBlank(input.now), Blank(), Text(((Value(DateTimeValue(input.now)) - 604800) * 1000))) }}", state: "3" }
       items: value.tasks
       next: "has(value.lastId) && value.lastId != null ? {'lastId': value.lastId} : null"
       id: item.id

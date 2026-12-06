@@ -1,0 +1,95 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Grocy: written by hand from its OpenAPI description (github.com/grocy/grocy, public/openapi/grocy.openapi.json on
+# master, read 2026-12-04; each Grocy serves it at /api): the GROCY-API-KEY header (keys from Manage API keys), GET
+# /stock and /stock/volatile (due_soon_days -> due_products, overdue_products, expired_products, missing_products),
+# POST /stock/products/{productId}/add and /consume (answered with the stock log entries), POST
+# /stock/shoppinglist/add-product (204); refusals are 400 {error_message}.
+format: 2
+app: grocy
+name: Grocy
+category: productivity
+description: "Your own Grocy, for the pantry and household: what is in stock, what is due soon, overdue, expired or below its minimum, stock added and used, and products put on the shopping list."
+docs: https://demo.grocy.info/api
+base_url_field: address
+sign_in:
+  - id: grocy
+    label: "Your Grocy's address and an API key"
+    fields:
+      - { name: address, label: "Your Grocy's address, such as https://grocy.example.com" }
+      - { name: api_key, label: "An API key (the user menu → Manage API keys → Add)", secret: true }
+    headers: { GROCY-API-KEY: "{{ credential.api_key }}", Accept: application/json }
+error: "status >= 400 && type(value) == map && has(value.error_message) ? value.error_message : null"
+actions:
+  due_soon:
+    label: "What is due soon, overdue or expired"
+    description: "Products due within so many days, overdue (past their best-before date), expired (past their use-by date), and below their minimum stock, each with its amount, next due date and name."
+    method: GET
+    path: /api/stock/volatile
+    inputs:
+      - { name: due_soon_days, label: "Due within how many days (5 when empty)", kind: number }
+    query: { due_soon_days: "{{ input.due_soon_days }}" }
+    output: { due_products: list, overdue_products: list, expired_products: list, missing_products: list }
+  list_stock:
+    label: "What is in stock"
+    description: "Every product in stock with its amount, amount opened, next due date and the product's name and minimum."
+    method: GET
+    path: /api/stock
+    output: &stock { product_id: number, amount: number, amount_opened: number, best_before_date: text, product: record }
+  add_stock:
+    label: Add to stock
+    description: "An amount of a product bought or made, with its due date and price; gives the stock log entries made."
+    write: true
+    method: POST
+    path: "/api/stock/products/{{ input.product_id }}/add"
+    inputs:
+      - &product_id { name: product_id, label: "The product's id", kind: number, required: true }
+      - { name: amount, label: "How much, in the product's stock unit", kind: number, required: true }
+      - { name: best_before_date, label: "Its due date (YYYY-MM-DD; from the product's default days when empty)" }
+      - { name: price, label: "Price per stock unit", kind: number }
+      - { name: location_id, label: "Where it is kept (a location id)", kind: number }
+    send: { amount: "{{ input.amount }}", best_before_date: "{{ input.best_before_date }}", price: "{{ input.price }}", location_id: "{{ input.location_id }}" }
+    output: &log { id: number, product_id: number, amount: number, best_before_date: text, transaction_type: text, row_created_timestamp: text }
+  consume_stock:
+    label: Use up stock
+    description: "An amount of a product used, or thrown away when spoiled; gives the stock log entries made."
+    write: true
+    method: POST
+    path: "/api/stock/products/{{ input.product_id }}/consume"
+    inputs:
+      - *product_id
+      - { name: amount, label: "How much, in the product's stock unit", kind: number, required: true }
+      - { name: spoiled, label: "It was spoiled (thrown away)", kind: boolean }
+    send: { amount: "{{ input.amount }}", spoiled: "{{ input.spoiled }}" }
+    output: *log
+  add_to_shopping_list:
+    label: Put on the shopping list
+    description: "A product put on a shopping list (the default one when none is given), with an amount and a note."
+    write: true
+    method: POST
+    path: /api/stock/shoppinglist/add-product
+    inputs:
+      - *product_id
+      - { name: product_amount, label: "How much (1 when empty)", kind: number }
+      - { name: list_id, label: "Which shopping list (its id; 1, the default one, when empty)", kind: number }
+      - { name: note, label: A note }
+    send: { product_id: "{{ input.product_id }}", product_amount: "{{ input.product_amount }}", list_id: "{{ input.list_id }}", note: "{{ input.note }}" }
+    result: "{'added': true}"
+    output: { added: boolean }
+triggers:
+  product_due:
+    label: "A product due soon, overdue or expired"
+    description: "Each product that has become due soon, overdue or expired since the poll before (again when its due date changes): its name, amount, due date and which of the three it is. Grocy sends no webhooks: it is asked every hour unless the workflow says."
+    inputs:
+      - { name: due_soon_days, label: "Due within how many days (5 when empty)", kind: number }
+    poll:
+      method: GET
+      path: /api/stock/volatile
+      query: { due_soon_days: "{{ input.due_soon_days }}" }
+      items: >-
+        value.due_products.map(p, {'state': 'due', 'product_id': p.product_id, 'name': p.product.name, 'amount': p.amount, 'best_before_date': p.best_before_date})
+        + value.overdue_products.map(p, {'state': 'overdue', 'product_id': p.product_id, 'name': p.product.name, 'amount': p.amount, 'best_before_date': p.best_before_date})
+        + value.expired_products.map(p, {'state': 'expired', 'product_id': p.product_id, 'name': p.product.name, 'amount': p.amount, 'best_before_date': p.best_before_date})
+      id: "string(item.product_id) + '#' + item.state"
+      version: item.best_before_date
+      every: 1h

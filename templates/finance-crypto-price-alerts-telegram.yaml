@@ -1,3 +1,4 @@
+format: 2
 name: Crypto price alerts in Telegram
 description: >-
   For anyone holding or accepting crypto: every 15 minutes, read the prices of the coins you watch from CoinGecko and
@@ -16,17 +17,17 @@ steps:
     set:
       # The coins (CoinGecko's ids), the lines that matter to you, in US dollars, and the largest daily move in %.
       watch: >-
-        [{'coin': 'bitcoin', 'below': 80000, 'above': 120000, 'move': 8},
-         {'coin': 'ethereum', 'below': 2500, 'above': 5000, 'move': 10}]
+        {{ [{ coin: "bitcoin", below: 80000, above: 120000, move: 8 }, { coin: "ethereum", below: 2500, above: 5000,
+        move: 10 }] }}
       # The chat to tell: your own chat's id with the bot, or a group's.
-      chat: "'123456789'"
+      chat: '{{ "123456789" }}'
   - name: prices
     http:
       method: GET
       url: https://api.coingecko.com/api/v3/simple/price
       credential: coingecko
       query:
-        ids: "{{ steps.settings.watch.map(w, w.coin).join(',') }}"
+        ids: '{{ Concat(ForAll(steps.settings.watch As w, w.coin), Value, ",") }}'
         vs_currencies: usd
         include_24hr_change: "true"
       fail_on_status: true
@@ -49,9 +50,9 @@ steps:
           if (!p || typeof p.usd !== "number") continue;
           const change = p.usd_24h_change || 0;
           const checks = [
-            [`${w.coin}:below`, p.usd < w.below, `${w.coin} is below ${usd(w.below)}: ${usd(p.usd)}`],
-            [`${w.coin}:above`, p.usd > w.above, `${w.coin} is above ${usd(w.above)}: ${usd(p.usd)}`],
-            [`${w.coin}:move`, Math.abs(change) > w.move, `${w.coin} moved ${change.toFixed(1)}% in a day: ${usd(p.usd)}`],
+            [w.coin + ":below", p.usd < w.below, w.coin + " is below " + usd(w.below) + ": " + usd(p.usd)],
+            [w.coin + ":above", p.usd > w.above, w.coin + " is above " + usd(w.above) + ": " + usd(p.usd)],
+            [w.coin + ":move", Math.abs(change) > w.move, w.coin + " moved " + change.toFixed(1) + "% in a day: " + usd(p.usd)],
           ];
           for (const [key, crossed, text] of checks) {
             if (crossed) { now[key] = true; if (!was[key]) messages.push(text); }
@@ -61,11 +62,11 @@ steps:
         return { messages, count: messages.length };
   - name: tell
     if:
-      when: steps.alerts.count > 0
+      when: '{{ steps.alerts.count > 0 }}'
       then:
         - name: send
           telegram:
             credential: bot
             chat_id: "{{ steps.settings.chat }}"
-            text: "{{ steps.alerts.messages.join('\\n') }}"
+            text: "{{ Concat(steps.alerts.messages, Value, Char(10)) }}"
           retry: { attempts: 3, wait: 10s }

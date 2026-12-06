@@ -1,0 +1,131 @@
+format: 2
+name: Failed GoCardless payments retried, then passed to a person
+description: >-
+  When a Direct Debit payment fails in GoCardless, the person who approves retries gets an email with the customer,
+  the amount, why the bank refused it and how many times it was tried, and a link to approve or refuse a retry. Only
+  on their approval is the payment collected again - three days later, or on the mandate's next possible date if that
+  is later - so no money is taken without a person saying yes. A payment already retried three times (GoCardless's
+  limit), one whose mandate is no longer active, and one whose retry is refused or not answered within two days are
+  passed to your team by email instead, to contact the customer. Nothing is sent to a model. Needs: a GoCardless
+  credential called gocardless (a read-write access token and the webhook endpoint's secret) and a Gmail credential
+  called gmail.
+category: Finance
+trigger:
+  gocardless:
+    when: event
+    credential: gocardless
+    resource_types: payments
+    actions: failed
+# What a test runs on: a payment failed, as GoCardless sends it.
+sample:
+  id: EV01HZQ9FA11
+  created_at: "2026-12-01T16:02:11.000Z"
+  resource_type: payments
+  action: failed
+  links: { payment: PM01HZQ7XK2A }
+  details:
+    origin: bank
+    cause: insufficient_funds
+    scheme: bacs
+    reason_code: ARUDD-0
+    description: The customer's account had insufficient funds to make this payment.
+steps:
+  - name: settings
+    set:
+      # Change these to your own: who approves retries, who takes over the payments that keep failing, how many days
+      # after approval a retry is collected, and the most retries (GoCardless allows 3).
+      approver: '{{ "ana@harbourworks.example" }}'
+      team: '{{ "accounts@harbourworks.example" }}'
+      days_later: "{{ 3 }}"
+      most_retries: "{{ 3 }}"
+  - name: payment
+    gocardless: { action: get_payment, credential: gocardless, payment_id: "{{ value.links.payment }}" }
+    retry: { attempts: 3, wait: 30s }
+  - name: mandate
+    gocardless: { action: get_mandate, credential: gocardless, mandate_id: "{{ steps.payment.links.mandate }}" }
+    retry: { attempts: 3, wait: 30s }
+  - name: customer
+    gocardless: { action: get_customer, credential: gocardless, customer_id: "{{ steps.mandate.links.customer }}" }
+    retry: { attempts: 3, wait: 30s }
+  - name: retries
+    gocardless: { action: list_events, credential: gocardless, payment: "{{ value.links.payment }}", event_action: resubmission_requested }
+    retry: { attempts: 3, wait: 30s }
+  - name: facts
+    set:
+      who: >-
+        {{ Trim(Coalesce(steps.customer.company_name, Trim(Coalesce(steps.customer.given_name, "") & " " &
+        Coalesce(steps.customer.family_name, "")))) & " (" & Coalesce(steps.customer.email, "no email") & ")" }}
+      amount: '{{ Text(steps.payment.amount / 100, "0.00") & " " & steps.payment.currency }}'
+      tries: "{{ CountRows(Coalesce(steps.retries, [])) }}"
+      why: '{{ Coalesce(value.details.description, value.details.cause, "no reason given") }}'
+      wanted: '{{ format_time(add_time(Now(), steps.settings.days_later, "days"), "%Y-%m-%d") }}'
+  - name: route
+    set:
+      retry: '{{ And(steps.facts.tries < steps.settings.most_retries, steps.mandate.status = "active") }}'
+      charge_date: >-
+        {{ If(And(Not(IsBlank(steps.mandate.next_possible_charge_date)),
+        diff_time(parse_time(steps.mandate.next_possible_charge_date, "%Y-%m-%d"), parse_time(steps.facts.wanted, "%Y-%m-%d"), "days") > 0),
+        steps.mandate.next_possible_charge_date, steps.facts.wanted) }}
+      summary: >-
+        {{ "Payment " & steps.payment.id & " of " & steps.facts.amount & " (" & Coalesce(steps.payment.description, "no description") &
+        ", reference " & Coalesce(steps.payment.reference, "none") & ") from " & steps.facts.who & " failed on " &
+        Coalesce(steps.payment.charge_date, "its charge date") & ": " & steps.facts.why & Char(10) &
+        "Retried so far: " & steps.facts.tries & " of " & steps.settings.most_retries & ". Mandate " &
+        steps.mandate.id & " is " & steps.mandate.status & "." }}
+  - name: offer
+    if:
+      when: "{{ steps.route.retry }}"
+      then:
+        - name: ask
+          gmail:
+            action: send_email
+            credential: gmail
+            to: "{{ steps.settings.approver }}"
+            subject: '{{ "Retry a failed payment? " & steps.facts.amount & " - " & steps.facts.who }}'
+            text: >-
+              {{ steps.route.summary & Char(10) & Char(10) & "If approved, it is collected again on " &
+              steps.route.charge_date & ". Approve or refuse (within two days): " & links.decide }}
+          retry: { attempts: 3, wait: 30s }
+        - name: decide
+          approval:
+            title: '{{ "Retry " & steps.facts.amount & " from " & steps.facts.who & " on " & steps.route.charge_date & "?" }}'
+            comment: true
+            timeout: 2d
+            on_timeout: continue
+        - name: retried
+          if:
+            when: "{{ Coalesce(steps.decide.approved, false) }}"
+            then:
+              - name: retry
+                gocardless:
+                  action: retry_payment
+                  credential: gocardless
+                  payment_id: "{{ steps.payment.id }}"
+                  charge_date: "{{ steps.route.charge_date }}"
+                  reason: '{{ "approved by " & steps.settings.approver & If(IsBlank(steps.decide.comment), "", ": " & steps.decide.comment) }}'
+                retry: { attempts: 3, wait: 30s }
+                on_error: continue
+  - name: outcome
+    set:
+      handed_over: >-
+        {{ Or(Not(steps.route.retry), Not(Coalesce(steps.decide.approved, false)), Not(IsBlank(steps.retry.error))) }}
+      reason: >-
+        {{ If(Not(steps.route.retry),
+          If(steps.mandate.status <> "active", "its mandate is " & steps.mandate.status, "it was already retried " & steps.facts.tries & " times"),
+          If(Not(Coalesce(steps.decide.approved, false)),
+            If(Coalesce(steps.decide.timed_out, false), "nobody approved a retry within two days", "the retry was refused" & If(IsBlank(steps.decide.comment), "", ": " & steps.decide.comment)),
+            "GoCardless refused the retry: " & Coalesce(steps.retry.error, ""))) }}
+  - name: hand_over
+    if:
+      when: "{{ steps.outcome.handed_over }}"
+      then:
+        - name: tell_team
+          gmail:
+            action: send_email
+            credential: gmail
+            to: "{{ steps.settings.team }}"
+            subject: '{{ "Over to you: failed payment " & steps.facts.amount & " - " & steps.facts.who }}'
+            text: >-
+              {{ steps.route.summary & Char(10) & Char(10) & "Not retried automatically because " & steps.outcome.reason &
+              ". Please contact the customer and settle it by hand." }}
+          retry: { attempts: 3, wait: 30s }

@@ -95,7 +95,7 @@ pub(crate) fn conditions(filter: &Json, kind: StoreKind) -> Result<Vec<Cond>, St
     Ok(out)
 }
 
-/// Whether `kind` can express the filter as a workflow writes it (`{{ }}` texts stand for values worked out when it
+/// Whether `kind` can express the filter as a workflow writes it (formulas stand for values worked out when it
 /// runs); an expression is checked when it runs instead.
 pub(crate) fn check(filter: &Json, kind: StoreKind, at: &str) -> Result<(), String> {
     if !filter.is_object() {

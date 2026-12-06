@@ -109,6 +109,15 @@ impl Store {
     }
 }
 
+/// Whether `path` is a workspace's Git webhook (`/hooks/git/<workspace>`), answered by [`route`] - not a workflow's
+/// webhook, whose hook is 32 hex digits and never `git`.
+pub(crate) fn is_git_hook(path: &str) -> bool {
+    matches!(
+        path.trim_matches('/').split('/').collect::<Vec<_>>().as_slice(),
+        ["hooks", "git", _]
+    )
+}
+
 pub(crate) async fn route(state: &State, call: &Call) -> Option<Answer> {
     let segments: Vec<&str> = call.path.trim_matches('/').split('/').collect();
     Some(match (&call.method, segments.as_slice()) {
@@ -278,4 +287,18 @@ async fn whoami(state: &State, call: &Call) -> Answer {
             "token": token.map(|t| json!({ "name": t.name, "expires": t.expires, "workflows": t.workflows })),
         }),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_git_hook;
+
+    #[test]
+    fn only_a_workspaces_git_address_is_its_git_webhook() {
+        assert!(is_git_hook("/hooks/git/0193a1b2c3d4"));
+        assert!(!is_git_hook("/hooks/0193a1b2c3d4e5f60718293a4b5c6d7e"));
+        assert!(!is_git_hook("/hooks/0193a1b2c3d4e5f60718293a4b5c6d7e/git"));
+        assert!(!is_git_hook("/hooks/git"));
+        assert!(!is_git_hook("/hooks/git/w/more"));
+    }
 }

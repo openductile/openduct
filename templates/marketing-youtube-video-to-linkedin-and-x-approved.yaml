@@ -1,0 +1,154 @@
+format: 2
+name: Turn each new YouTube video into a LinkedIn post and an X thread, approved before posting
+description: >-
+  Every hour your channel's uploads are checked. For each video that has gone public since, a model writes a LinkedIn
+  post and a short X thread from the video's title and description (a description with chapters gives the best
+  posts). A person gets a Slack message with a form showing both, changes what they like, and chooses what to post:
+  both, one, or neither. The LinkedIn post carries the video's link; the X thread is posted as a post and its replies,
+  the link in the last one. The first run only notes the videos already there. Needs: a YouTube sign-in called
+  youtube, an AI credential called model, a Slack credential called slack, a LinkedIn sign-in called linkedin, and an
+  X sign-in called x.
+category: Marketing
+trigger:
+  schedule: { every: 1h }
+# What a test runs on: an event as this trigger gives it.
+sample:
+  scheduled_at: "2026-12-03T15:00:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: your channel's id (UC...), where approvals are asked, and a company page's id
+      # to post as (blank to post as yourself).
+      channel_id: '{{ "UCx7Rk2mPq9TzA4bLc0dEfGh" }}'
+      approvers: '{{ "#social" }}'
+      linkedin_page: '{{ "" }}'
+  # A channel's uploads are a playlist: its id is the channel's, starting UU instead of UC.
+  - name: uploads
+    youtube:
+      action: list_playlist_videos
+      credential: youtube
+      playlist_id: '{{ "UU" & Right(steps.settings.channel_id, Len(steps.settings.channel_id) - 2) }}'
+    retry: { attempts: 3, wait: 1m }
+  - name: fresh
+    javascript:
+      state: true
+      code: |
+        const ids = (steps.uploads || []).map((v) => (v.contentDetails || {}).videoId).filter(Boolean);
+        const seen = (state && state.seen) || null;
+        // The first run notes what is there and posts nothing.
+        if (!seen) return { first: true, ids: [], seen: ids.slice(0, 200) };
+        return { first: false, ids: ids.filter((id) => !seen.includes(id)).slice(0, 3), seen };
+  - name: posts
+    for_each:
+      items: "{{ steps.fresh.ids }}"
+      steps:
+        - name: video
+          youtube: { action: get_video, credential: youtube, video_id: "{{ item }}", parts: "snippet,status" }
+          retry: { attempts: 3, wait: 30s }
+        # A video still private or scheduled is looked at again next hour.
+        - where: '{{ steps.video.status.privacyStatus = "public" }}'
+        - name: draft
+          ai:
+            credential: model
+            system: >-
+              You write social posts about a new video, from its title and description only - nothing it does not say.
+              LinkedIn: a short post, a first line that makes people stop, what they will learn in two to four lines, no
+              more than three hashtags, no link (it is added). X: a thread of two to four posts, each under 250
+              characters, the first one standing on its own, no hashtags, no link (it is added to the last).
+            prompt: '{{ "Title: " & steps.video.snippet.title & Char(10) & "Description:" & Char(10) & Left(steps.video.snippet.description, 5000) }}'
+            schema:
+              type: object
+              properties:
+                linkedin: { type: string, maxLength: 2500 }
+                thread: { type: array, items: { type: string, maxLength: 250 }, minItems: 1, maxItems: 4 }
+              required: [linkedin, thread]
+            max_tokens: 1200
+          retry: { attempts: 2, wait: 30s }
+        - name: ask
+          slack:
+            action: send
+            credential: slack
+            channel: "{{ steps.settings.approvers }}"
+            text: '{{ "New video: " & steps.video.snippet.title & ". The posts for LinkedIn and X are ready to check: " & links.review }}'
+          retry: { attempts: 3, wait: 15s }
+        - name: review
+          form:
+            title: '{{ "Posts for " & steps.video.snippet.title }}'
+            description: '{{ "https://www.youtube.com/watch?v=" & item & " - change anything, then choose what to post. In the thread, a line with --- starts the next post." }}'
+            fields:
+              - { name: linkedin, label: LinkedIn post, type: long_text, required: true, max_length: 2800, default: '{{ Coalesce(steps.draft.json.linkedin, steps.video.snippet.title) }}' }
+              - { name: thread, label: X thread, type: long_text, required: true, max_length: 1200, default: '{{ Concat(Coalesce(steps.draft.json.thread, [steps.video.snippet.title]), Value, Char(10) & "---" & Char(10)) }}' }
+              - { name: post, label: Post, type: dropdown, required: true, options: [Both, LinkedIn only, X only, Neither], default: Both }
+            timeout: 3d
+            on_timeout: continue
+        - name: chosen
+          set:
+            linkedin: '{{ And(Not(steps.review.timed_out), Or(steps.review.post = "Both", steps.review.post = "LinkedIn only")) }}'
+            x: '{{ And(Not(steps.review.timed_out), Or(steps.review.post = "Both", steps.review.post = "X only")) }}'
+            link: '{{ "https://www.youtube.com/watch?v=" & item }}'
+            thread: '{{ FirstN(Filter(ForAll(Split(Coalesce(steps.review.thread, ""), "---"), Trim(Value)), Not(IsBlank(Value))), 4) }}'
+        - name: on_linkedin
+          if:
+            when: "{{ steps.chosen.linkedin }}"
+            then:
+              - name: li
+                linkedin:
+                  action: post
+                  credential: linkedin
+                  text: "{{ steps.review.linkedin }}"
+                  organization_id: "{{ steps.settings.linkedin_page }}"
+                  link: "{{ steps.chosen.link }}"
+                  link_title: "{{ steps.video.snippet.title }}"
+                retry: { attempts: 3, wait: 1m }
+        # The thread: its first post, then each next one as a reply to the one before; the link goes on the last.
+        - name: on_x
+          if:
+            when: "{{ And(steps.chosen.x, CountRows(steps.chosen.thread) >= 1) }}"
+            then:
+              - name: x1
+                x:
+                  action: post
+                  credential: x
+                  text: '{{ Index(steps.chosen.thread, 1) & If(CountRows(steps.chosen.thread) = 1, " " & steps.chosen.link, "") }}'
+                retry: { attempts: 3, wait: 1m }
+              - name: t2
+                if:
+                  when: "{{ CountRows(steps.chosen.thread) >= 2 }}"
+                  then:
+                    - name: x2
+                      x:
+                        action: post
+                        credential: x
+                        reply_to: "{{ steps.x1.id }}"
+                        text: '{{ Index(steps.chosen.thread, 2) & If(CountRows(steps.chosen.thread) = 2, " " & steps.chosen.link, "") }}'
+                      retry: { attempts: 3, wait: 1m }
+                    - name: t3
+                      if:
+                        when: "{{ CountRows(steps.chosen.thread) >= 3 }}"
+                        then:
+                          - name: x3
+                            x:
+                              action: post
+                              credential: x
+                              reply_to: "{{ steps.x2.id }}"
+                              text: '{{ Index(steps.chosen.thread, 3) & If(CountRows(steps.chosen.thread) = 3, " " & steps.chosen.link, "") }}'
+                            retry: { attempts: 3, wait: 1m }
+                          - name: t4
+                            if:
+                              when: "{{ CountRows(steps.chosen.thread) >= 4 }}"
+                              then:
+                                - name: x4
+                                  x:
+                                    action: post
+                                    credential: x
+                                    reply_to: "{{ steps.x3.id }}"
+                                    text: '{{ Index(steps.chosen.thread, 4) & " " & steps.chosen.link }}'
+                                  retry: { attempts: 3, wait: 1m }
+  # Only videos that were public are noted as done: a scheduled one is posted when it goes public.
+  - name: done
+    javascript: |
+      const done = (steps.posts || []).filter((p) => p.video && p.video.status && p.video.status.privacyStatus === "public").map((p) => p.video.id);
+      return [...done, ...steps.fresh.seen].slice(0, 200);
+  - name: remember
+    state:
+      set: { seen: "{{ steps.done }}" }

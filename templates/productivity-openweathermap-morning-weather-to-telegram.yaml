@@ -1,0 +1,64 @@
+format: 2
+name: Get the day's weather in one Telegram message each morning
+description: >-
+  Each morning one short Telegram message says what the day holds where you are: the weather now and how it feels,
+  today's low and high, whether and when rain or snow is likely (and how likely), the strongest wind, and sunrise and
+  sunset - enough to decide on a coat, a bike or a delivery round at a glance. Times follow the place's own clock. It
+  uses OpenWeather's current weather and 5-day forecast, which every OpenWeather account has, the free one too.
+  Nothing is sent to a model. Needs: an OpenWeather credential called openweathermap (an API key), and a Telegram
+  credential called telegram (your bot's token; message the bot once so it may write to you).
+category: Productivity
+trigger:
+  schedule: { cron: "30 6 * * *", timezone: Europe/London }
+# What a test runs on: the time the run was due.
+sample:
+  scheduled_at: "2026-12-03T06:30:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the place's name as you want it shown, where it is (latitude and longitude; Find a
+      # place gives them), metric or imperial, and your Telegram chat id (message @userinfobot to learn yours).
+      place: '{{ "Bristol" }}'
+      lat: "{{ 51.4545 }}"
+      lon: "{{ -2.5879 }}"
+      units: '{{ "metric" }}'
+      chat: '{{ "731942001" }}'
+  - name: now
+    openweathermap: { action: current_weather, credential: openweathermap, lat: "{{ steps.settings.lat }}", lon: "{{ steps.settings.lon }}", units: "{{ steps.settings.units }}" }
+    retry: { attempts: 3, wait: 2m }
+  - name: later
+    openweathermap: { action: forecast, credential: openweathermap, lat: "{{ steps.settings.lat }}", lon: "{{ steps.settings.lon }}", count: 8, units: "{{ steps.settings.units }}" }
+    retry: { attempts: 3, wait: 2m }
+  - name: message
+    javascript: |
+      const s = steps.settings, now = steps.now || {}, metric = s.units !== "imperial";
+      const shift = Number(now.timezone) || 0; // the place's offset from UTC, in seconds
+      const local = (unix) => new Date((Number(unix) + shift) * 1000);
+      const hhmm = (unix) => { const d = local(unix); return String(d.getUTCHours()).padStart(2, "0") + ":" + String(d.getUTCMinutes()).padStart(2, "0"); };
+      const day = (unix) => local(unix).toISOString().slice(0, 10);
+      const deg = (t) => Math.round(Number(t)) + "°" + (metric ? "C" : "F");
+      const wind = (v) => (metric ? Math.round(Number(v) * 3.6) + " km/h" : Math.round(Number(v)) + " mph");
+      const today = day(Math.floor(Date.parse(value.scheduled_at) / 1000));
+      const slots = (steps.later || []).filter((f) => day(f.dt) === today);
+      const temps = [Number((now.main || {}).temp), ...slots.map((f) => Number((f.main || {}).temp))].filter((t) => !isNaN(t));
+      const lo = temps.length ? Math.min(...temps) : null, hi = temps.length ? Math.max(...temps) : null;
+      // Rain or snow: the slots with a chance of at least 30%, their first time, the highest chance.
+      const wet = slots.filter((f) => Number(f.pop) >= 0.3);
+      const snow = wet.some((f) => ((f.weather || [])[0] || {}).main === "Snow");
+      const icon = (main) => ({ Clear: "☀️", Clouds: "☁️", Rain: "🌧", Drizzle: "🌦", Thunderstorm: "⛈", Snow: "❄️", Mist: "🌫", Fog: "🌫" })[main] || "🌤";
+      const w = (now.weather || [])[0] || {};
+      const gusts = [Number((now.wind || {}).gust || (now.wind || {}).speed), ...slots.map((f) => Number((f.wind || {}).gust || (f.wind || {}).speed))].filter((v) => !isNaN(v));
+      const esc = (t) => String(t).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+      const lines = [
+        icon(w.main) + " <b>" + esc(s.place) + " today</b>" + (lo !== null ? ": " + deg(lo) + " to " + deg(hi) : ""),
+        "Now " + deg((now.main || {}).temp) + ", feels like " + deg((now.main || {}).feels_like) + ", " + esc(w.description || "?"),
+        wet.length
+          ? (snow ? "Snow" : "Rain") + " likely from " + hhmm(wet[0].dt) + " (" + Math.round(Math.max(...wet.map((f) => Number(f.pop))) * 100) + "%)"
+          : "No rain expected",
+        gusts.length ? "Wind up to " + wind(Math.max(...gusts)) : null,
+        (now.sys || {}).sunrise ? "Sunrise " + hhmm(now.sys.sunrise) + ", sunset " + hhmm(now.sys.sunset) : null,
+      ].filter(Boolean);
+      return { text: lines.join("\n") };
+  - name: sent
+    telegram: { action: send, credential: telegram, chat_id: "{{ steps.settings.chat }}", text: "{{ steps.message.text }}", parse_mode: HTML }
+    retry: { attempts: 3, wait: 1m }

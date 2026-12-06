@@ -1,0 +1,78 @@
+format: 2
+name: Water treatment pH out of range - alert the operator, escalate after 15 minutes
+description: >-
+  For treatment plants and process water whose pH probes publish over MQTT: a pipeline brings readings into the
+  water-quality topic. When a point's pH leaves 6.5-8.5, the operator's Teams channel is alerted at once. If the point
+  is still out of range 15 minutes later, the supervisor gets one text message; when it is back in range, Teams is told
+  how long it was out. Needs: a pipeline from your MQTT broker into the water-quality topic, keyed by point (see the
+  MQTT connector), a Microsoft Teams credential called teams, and a Twilio credential called twilio.
+category: Operations
+trigger:
+  topic: { name: water-quality }
+# What a test runs on: a reading as the pipeline writes it.
+sample:
+  point: Clearwell outlet
+  ph: 9.1
+  at: "2026-12-03T03:12:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own.
+      supervisor: '{{ "+15551234567" }}'
+      from: '{{ "+15557654321" }}'
+  - name: band
+    javascript:
+      # Given the state: since when each point has been out of range, and whether its supervisor was texted.
+      state: true
+      code: |
+        const alarms = (state && state.alarms) || {};
+        const out = value.ph < 6.5 || value.ph > 8.5;
+        const was = alarms[value.point];
+        const result = { started: false, escalate: false, back: false, minutes: 0 };
+        if (out && !was) {
+          alarms[value.point] = { since: value.at, escalated: false };
+          result.started = true;
+        } else if (out && was) {
+          result.minutes = Math.round((Date.parse(value.at) - Date.parse(was.since)) / 60000);
+          if (!was.escalated && result.minutes >= 15) { was.escalated = true; result.escalate = true; }
+          result.since = was.since;
+        } else if (!out && was) {
+          result.back = true;
+          result.minutes = Math.round((Date.parse(value.at) - Date.parse(was.since)) / 60000);
+          delete alarms[value.point];
+        }
+        return Object.assign(result, { alarms });
+  - name: remember
+    state:
+      set: { alarms: "{{ steps.band.alarms }}" }
+  - name: started
+    if:
+      # pH outside 6.5 to 8.5, for the first reading of this alarm.
+      when: "{{ And(Or(ph < 6.5, ph > 8.5), steps.band.started) }}"
+      then:
+        - name: alert
+          teams:
+            credential: teams
+            text: '{{ "pH out of range at " & point & ": " & ph & " (allowed 6.5 to 8.5), " & format_time(at, "%H:%M") & " UTC." }}'
+          retry: { attempts: 3, wait: 10s }
+  - name: still_out
+    if:
+      when: "{{ steps.band.escalate }}"
+      then:
+        - name: supervisor
+          twilio:
+            action: send_sms
+            credential: twilio
+            to: "{{ steps.settings.supervisor }}"
+            from: "{{ steps.settings.from }}"
+            text: '{{ "pH still out of range at " & point & " after " & steps.band.minutes & " min: now " & ph & "." }}'
+          retry: { attempts: 3, wait: 30s }
+  - name: back
+    if:
+      when: "{{ steps.band.back }}"
+      then:
+        - name: all_clear
+          teams:
+            credential: teams
+            text: '{{ "pH back in range at " & point & " (" & ph & ") after " & steps.band.minutes & " minutes." }}'
+          retry: { attempts: 3, wait: 10s }

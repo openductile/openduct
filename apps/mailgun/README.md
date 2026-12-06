@@ -49,8 +49,10 @@ here as ordinary forms. The vendor's API reference: <https://documentation.mailg
 
 ## Tested
 
-Recorded exchanges built from the API description's requests and answers (`tests/`), with made-up addresses on
-reserved domains. Not run against a live Mailgun account.
+Not run against a live account; tested against recorded exchanges.
+
+Recorded exchanges built from the API description's requests and answers (`tests/`), with made-up addresses on reserved
+domains.
 
 ```sh
 openduct app check apps/mailgun

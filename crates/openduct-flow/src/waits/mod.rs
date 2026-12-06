@@ -26,7 +26,9 @@ mod resume;
 mod store;
 
 pub(crate) use resume::{Taken, launch, takes};
-pub use store::{Answered, MAX_STATE, MAX_WAITING, Summary, TOPIC, Waits, keep_sweeping};
+pub use store::{
+    Answered, KEEP_NOTHING_MOST, MAX_STATE, MAX_WAITING, Seal, Summary, TOPIC, Waits, keep_sweeping,
+};
 
 /// A step that waits: what for, how long, and what then.
 #[derive(Debug, Clone)]
@@ -35,6 +37,8 @@ pub struct Pause {
     /// How long it waits for its answer (a time comes when it comes: it has none).
     pub timeout: Duration,
     pub on_timeout: OnTimeout,
+    /// A form or an approval asked in a messenger: where it is sent.
+    pub via: Option<Box<crate::messenger_wait::Via>>,
 }
 
 /// What a step waits for.
@@ -48,6 +52,8 @@ pub enum PauseOn {
     Until(Compiled),
     /// A while: longer than a run is held for.
     For(Duration),
+    /// The person's next message in the chat the run came from, after this question.
+    Chat(crate::template::Template),
 }
 
 /// What a run does when its answer does not come in time.
@@ -66,6 +72,7 @@ impl Pause {
         match &self.on {
             PauseOn::Form(spec) if spec.is_approval() => "approval",
             PauseOn::Form(_) => "form",
+            PauseOn::Chat(_) => "chat_message",
             PauseOn::Webhook | PauseOn::Until(_) | PauseOn::For(_) => "wait",
         }
     }
@@ -76,6 +83,7 @@ impl Pause {
             PauseOn::Form(spec) if spec.is_approval() => "approval",
             PauseOn::Form(_) => "form",
             PauseOn::Webhook => "webhook",
+            PauseOn::Chat(_) => "chat",
             PauseOn::Until(_) | PauseOn::For(_) => "time",
         }
     }
@@ -98,6 +106,18 @@ pub struct Waiting {
     pub on_timeout: OnTimeout,
     /// When it began to wait.
     pub since: i64,
+    /// What the messenger answered when the question was sent (`via`): its message, to change or answer later.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sent: Option<Json>,
+}
+
+impl Waiting {
+    /// A question in the chat: what it asks.
+    pub(crate) fn question(&self) -> Option<&str> {
+        (self.kind == "chat")
+            .then(|| self.form.as_ref()?.get("title")?.as_str())
+            .flatten()
+    }
 }
 
 /// Every step of these (and of their branches and loops) that waits.

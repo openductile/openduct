@@ -1,0 +1,147 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Fathom: written by hand from the Fathom External API's description, https://developers.fathom.ai/api-reference/openapi.yaml
+# (version 1.0.0, read 2026-12-04, with https://developers.fathom.ai/api-overview.md for its rate limits and
+# https://developers.fathom.ai/webhooks.md): the X-Api-Key header; GET /meetings (created_after, created_before,
+# include_action_items, include_summary, include_transcript, include_crm_matches, meeting_type, recorded_by[], teams[],
+# calendar_invitees_domains_type, cursor; answered {items, next_cursor}); GET /recordings/{id}/summary and /transcript
+# (answered {summary} and {transcript} when no destination_url is given); GET /teams and /team_members (team).
+format: 2
+app: fathom
+name: Fathom
+category: productivity
+description: "Fathom's meeting notes: each recorded meeting with its summary, action items, transcript and the CRM records it matched; teams and their members; and a run for each new meeting."
+docs: https://developers.fathom.ai/api-overview
+hosts: [api.fathom.ai]
+base_url: https://api.fathom.ai/external/v1
+sign_in:
+  - id: fathom
+    label: An API key
+    fields:
+      - { name: api_key, label: "The API key (Settings → API Access → Generate API key)", secret: true }
+    headers: { X-Api-Key: "{{ credential.api_key }}" }
+# Fathom's description names no body for its refusals: one in text, or with message or error, is passed on.
+error: >-
+  status < 400 ? null
+  : (type(value) == map && has(value.message) ? value.message
+    : (type(value) == map && has(value.error) ? string(value.error)
+      : (type(value) == string && size(value) > 0 && size(value) < 300 ? value : null)))
+actions:
+  list_meetings:
+    label: Find meetings
+    description: "Meetings recorded in a time range, by who recorded them, their team, their meeting type or whether outsiders were invited, with their summary, action items, transcript or CRM matches when asked; every page, up to 500."
+    method: GET
+    path: /meetings
+    inputs:
+      - { name: created_after, label: "Made after (2026-12-01T00:00:00Z)" }
+      - { name: created_before, label: "Made before (2026-12-08T00:00:00Z)" }
+      - { name: recorded_by, label: "Recorded by this person (their email)" }
+      - { name: team, label: "Of this team (its name)" }
+      - { name: meeting_type, label: "Of this meeting type (its name)" }
+      - { name: invitees, label: "all (the default), only_internal or one_or_more_external" }
+      - { name: include_action_items, label: "With the action items", kind: boolean }
+      - { name: include_summary, label: "With the summary", kind: boolean }
+      - { name: include_transcript, label: "With the transcript", kind: boolean }
+      - { name: include_crm_matches, label: "With the CRM contacts, companies and deals it matched", kind: boolean }
+    query:
+      created_after: "{{ input.created_after }}"
+      created_before: "{{ input.created_before }}"
+      "recorded_by[]": "{{ input.recorded_by }}"
+      "teams[]": "{{ input.team }}"
+      meeting_type: "{{ input.meeting_type }}"
+      calendar_invitees_domains_type: "{{ input.invitees }}"
+      include_action_items: '{{ If(input.include_action_items = true, "true", Blank()) }}'
+      include_summary: '{{ If(input.include_summary = true, "true", Blank()) }}'
+      include_transcript: '{{ If(input.include_transcript = true, "true", Blank()) }}'
+      include_crm_matches: '{{ If(input.include_crm_matches = true, "true", Blank()) }}'
+    items: value.items
+    next: "has(value.next_cursor) && value.next_cursor != null && value.next_cursor != '' ? {'cursor': value.next_cursor} : null"
+    max_pages: 10
+    output: &meeting
+      recording_id: number
+      title: text
+      meeting_title: text
+      meeting_type: text
+      url: text
+      share_url: text
+      meeting_url: text
+      created_at: text
+      scheduled_start_time: text
+      scheduled_end_time: text
+      recording_start_time: text
+      recording_end_time: text
+      calendar_invitees_domains_type: text
+      shared_with: text
+      transcript_language: text
+      calendar_invitees: list
+      recorded_by: record
+      default_summary: record
+      action_items: list
+      transcript: list
+      crm_matches: record
+  get_summary:
+    label: Get a meeting's summary
+    description: "The summary Fathom wrote of one recording, in Markdown, with the name of its template."
+    method: GET
+    path: "/recordings/{{ input.recording_id }}/summary"
+    inputs:
+      - &recording { name: recording_id, label: "The recording's id (a meeting's recording_id)", kind: number, required: true }
+    result: value.summary
+    output: { template_name: text, markdown_formatted: text }
+  get_transcript:
+    label: Get a meeting's transcript
+    description: "What was said in one recording, line by line: each line's speaker (their name and, when matched, their invite's email), text and time from the start."
+    method: GET
+    path: "/recordings/{{ input.recording_id }}/transcript"
+    inputs:
+      - *recording
+    result: value.transcript
+    output: { speaker: record, text: text, timestamp: text }
+  list_teams:
+    label: List teams
+    description: "The teams of your Fathom organisation, each with its name and when it was made."
+    method: GET
+    path: /teams
+    items: value.items
+    next: "has(value.next_cursor) && value.next_cursor != null && value.next_cursor != '' ? {'cursor': value.next_cursor} : null"
+    max_pages: 10
+    output: { name: text, created_at: text }
+  list_team_members:
+    label: List team members
+    description: "The people of your organisation, or of one team: each one's name, email and when they joined."
+    method: GET
+    path: /team_members
+    inputs:
+      - { name: team, label: "Only this team (its name)" }
+    query: { team: "{{ input.team }}" }
+    items: value.items
+    next: "has(value.next_cursor) && value.next_cursor != null && value.next_cursor != '' ? {'cursor': value.next_cursor} : null"
+    max_pages: 10
+    output: { name: text, email: text, created_at: text }
+triggers:
+  new_meeting:
+    label: A new meeting
+    description: >-
+      Each meeting Fathom has recorded and written up, asked for every few minutes (those made since the poll before,
+      with an hour to spare for its processing), with its action items and summary - and its transcript or CRM
+      matches when asked.
+    inputs:
+      - { name: with, label: "What comes with each meeting, separated by commas: action_items, summary, transcript, crm_matches (action_items, summary when empty)" }
+      - { name: invitees, label: "all (the default), only_internal or one_or_more_external" }
+      - { name: team, label: "Only meetings of this team (its name)" }
+    poll:
+      method: GET
+      path: /meetings
+      query:
+        created_after: '{{ format_time(add_time(parse_time(Coalesce(input.cursor, input.now)), -60, "minutes"), "%Y-%m-%dT%H:%M:%SZ") }}'
+        calendar_invitees_domains_type: "{{ input.invitees }}"
+        "teams[]": "{{ input.team }}"
+        include_action_items: '{{ If(Or(IsBlank(input.with), IsMatch(input.with, ".*action_items.*")), "true", Blank()) }}'
+        include_summary: '{{ If(Or(IsBlank(input.with), IsMatch(input.with, ".*summary.*")), "true", Blank()) }}'
+        include_transcript: '{{ If(IsMatch(Coalesce(input.with, ""), ".*transcript.*"), "true", Blank()) }}'
+        include_crm_matches: '{{ If(IsMatch(Coalesce(input.with, ""), ".*crm_matches.*"), "true", Blank()) }}'
+      items: value.items
+      next: "has(value.next_cursor) && value.next_cursor != null && value.next_cursor != '' ? {'cursor': value.next_cursor} : null"
+      id: string(item.recording_id)
+      cursor: input.now
+      every: 5m

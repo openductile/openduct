@@ -4,7 +4,8 @@
 //! A model's answer as it is made: server-sent events, read part by part as they come, in either shape the AI step
 //! speaks - the chat completions API's (`choices[0].delta.content`, then `data: [DONE]`) or the messages API's
 //! (`message_start`, `content_block_delta`, `message_delta`). What has been read is then given back as the answer
-//! the same request would have had without streaming, so the AI step reads it as it always does.
+//! the same request would have had without streaming, so the AI step reads it as it always does - an agent's tool
+//! calls too, put together from their pieces (`delta.tool_calls`; a `tool_use` block and its `input_json_delta`s).
 
 use serde_json::{Value as Json, json};
 
@@ -12,6 +13,18 @@ use serde_json::{Value as Json, json};
 const MAX_LINE: usize = 1024 * 1024;
 /// The most text kept from an answer.
 const MAX_TEXT: usize = crate::effects::MAX_ANSWER;
+/// The most tool calls kept from one answer.
+const MAX_CALLS: usize = 128;
+
+/// A tool call as it comes in pieces: its id, its tool's name, and its arguments' JSON so far.
+#[derive(Debug, Default, Clone)]
+struct CallSoFar {
+    id: String,
+    name: String,
+    arguments: String,
+    /// The messages API's content block it is.
+    block: u64,
+}
 
 #[derive(Debug, Default)]
 pub(crate) struct Reader {
@@ -27,6 +40,9 @@ pub(crate) struct Reader {
     prompt_tokens: Option<u64>,
     completion_tokens: Option<u64>,
     pub(crate) error: Option<String>,
+    calls: Vec<CallSoFar>,
+    /// The bytes of the calls' arguments, all together.
+    arguments: usize,
     /// How many events were read: none means the answer was not events at all.
     pub(crate) events: usize,
     /// How many bytes were read.
@@ -133,6 +149,35 @@ impl Reader {
         if let Some(finish) = choice.get("finish_reason").and_then(Json::as_str) {
             self.finish = Some(finish.to_owned());
         }
+        for piece in choice
+            .pointer("/delta/tool_calls")
+            .and_then(Json::as_array)
+            .into_iter()
+            .flatten()
+        {
+            let at = piece
+                .get("index")
+                .and_then(Json::as_u64)
+                .and_then(|i| usize::try_from(i).ok())
+                .unwrap_or(self.calls.len().saturating_sub(1));
+            if at >= MAX_CALLS {
+                continue;
+            }
+            while self.calls.len() <= at {
+                self.calls.push(CallSoFar::default());
+            }
+            let said = |name: &str| piece.pointer(name).and_then(Json::as_str).unwrap_or_default();
+            let arguments = said("/function/arguments");
+            let room = self.arguments + arguments.len() <= MAX_TEXT;
+            if let Some(call) = self.calls.get_mut(at) {
+                call.id.push_str(said("/id"));
+                call.name.push_str(said("/function/name"));
+                if room {
+                    call.arguments.push_str(arguments);
+                    self.arguments += arguments.len();
+                }
+            }
+        }
         choice
             .pointer("/delta/content")
             .and_then(Json::as_str)
@@ -149,11 +194,48 @@ impl Reader {
                 self.prompt_tokens = message.pointer("/usage/input_tokens").and_then(Json::as_u64);
                 None
             }
+            "content_block_start" => {
+                let block = event.get("content_block")?;
+                if block.get("type").and_then(Json::as_str) == Some("tool_use")
+                    && self.calls.len() < MAX_CALLS
+                {
+                    let said = |name: &str| {
+                        block
+                            .get(name)
+                            .and_then(Json::as_str)
+                            .unwrap_or_default()
+                            .to_owned()
+                    };
+                    self.calls.push(CallSoFar {
+                        id: said("id"),
+                        name: said("name"),
+                        arguments: String::new(),
+                        block: event.get("index").and_then(Json::as_u64).unwrap_or(u64::MAX),
+                    });
+                }
+                None
+            }
             "content_block_delta" => {
                 let delta = event.get("delta")?;
-                (delta.get("type").and_then(Json::as_str) == Some("text_delta"))
-                    .then(|| delta.get("text").and_then(Json::as_str).map(str::to_owned))
-                    .flatten()
+                match delta.get("type").and_then(Json::as_str)? {
+                    "text_delta" => delta.get("text").and_then(Json::as_str).map(str::to_owned),
+                    "input_json_delta" => {
+                        let piece = delta
+                            .get("partial_json")
+                            .and_then(Json::as_str)
+                            .unwrap_or_default();
+                        let block = event.get("index").and_then(Json::as_u64).unwrap_or(u64::MAX);
+                        let room = self.arguments + piece.len() <= MAX_TEXT;
+                        if let Some(call) = self.calls.iter_mut().find(|c| c.block == block)
+                            && room
+                        {
+                            call.arguments.push_str(piece);
+                            self.arguments += piece.len();
+                        }
+                        None
+                    }
+                    _ => None,
+                }
             }
             "message_delta" => {
                 if let Some(reason) = event.pointer("/delta/stop_reason").and_then(Json::as_str) {
@@ -174,21 +256,49 @@ impl Reader {
             return None;
         }
         let model = self.model.clone().unwrap_or(Json::Null);
+        let calling = !self.calls.is_empty();
         Some(if self.messages {
+            let mut content = Vec::with_capacity(self.calls.len() + 1);
+            if !self.text.is_empty() || !calling {
+                content.push(json!({ "type": "text", "text": self.text }));
+            }
+            content.extend(self.calls.iter().map(|c| {
+                let input = serde_json::from_str::<Json>(&c.arguments)
+                    .ok()
+                    .filter(Json::is_object)
+                    .unwrap_or_else(|| json!({}));
+                json!({ "type": "tool_use", "id": c.id, "name": c.name, "input": input })
+            }));
+            let stop = if calling { "tool_use" } else { "end_turn" };
             json!({
                 "type": "message", "role": "assistant", "model": model,
-                "content": [{ "type": "text", "text": self.text }],
-                "stop_reason": self.finish.clone().unwrap_or_else(|| "end_turn".to_owned()),
+                "content": content,
+                "stop_reason": self.finish.clone().unwrap_or_else(|| stop.to_owned()),
                 "usage": { "input_tokens": self.prompt_tokens, "output_tokens": self.completion_tokens },
             })
         } else {
             let total = self.prompt_tokens.zip(self.completion_tokens).map(|(p, c)| p + c);
+            let mut message = json!({ "role": "assistant", "content": self.text });
+            if calling {
+                let calls: Vec<Json> = self
+                    .calls
+                    .iter()
+                    .map(|c| json!({ "id": c.id, "type": "function", "function": { "name": c.name, "arguments": c.arguments } }))
+                    .collect();
+                let content = if self.text.is_empty() {
+                    Json::Null
+                } else {
+                    json!(self.text)
+                };
+                message = json!({ "role": "assistant", "content": content, "tool_calls": calls });
+            }
+            let finish = if calling { "tool_calls" } else { "stop" };
             json!({
                 "object": "chat.completion", "model": model,
                 "choices": [{
                     "index": 0,
-                    "message": { "role": "assistant", "content": self.text },
-                    "finish_reason": self.finish.clone().unwrap_or_else(|| "stop".to_owned()),
+                    "message": message,
+                    "finish_reason": self.finish.clone().unwrap_or_else(|| finish.to_owned()),
                 }],
                 "usage": {
                     "prompt_tokens": self.prompt_tokens, "completion_tokens": self.completion_tokens,
@@ -257,6 +367,57 @@ mod tests {
             Reader::new(false).body().is_none(),
             "no events: not an answer of events"
         );
+    }
+
+    #[test]
+    fn tool_calls_come_together_from_their_pieces_in_either_shape() {
+        let events = concat!(
+            "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"order_status\",\"arguments\":\"\"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"{\\\"id\\\":\"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"A-1\\\"}\"}},{\"index\":1,\"id\":\"c2\",\"function\":{\"name\":\"think\",\"arguments\":\"{}\"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
+            "data: [DONE]\n\n",
+        );
+        for size in [1, 7, events.len()] {
+            let mut reader = Reader::new(false);
+            let mut said = String::new();
+            for piece in events.as_bytes().chunks(size) {
+                said.push_str(&reader.feed(piece));
+            }
+            said.push_str(&reader.finish());
+            assert_eq!(said, "", "a call is not told to the chat");
+            let body = reader.body().unwrap();
+            let message = &body["choices"][0]["message"];
+            assert_eq!(message["content"], Json::Null);
+            assert_eq!(
+                message["tool_calls"][0],
+                json!({ "id": "c1", "type": "function", "function": { "name": "order_status", "arguments": "{\"id\":\"A-1\"}" } })
+            );
+            assert_eq!(message["tool_calls"][1]["function"]["name"], "think");
+            assert_eq!(body["choices"][0]["finish_reason"], "tool_calls");
+        }
+
+        let events = concat!(
+            "data: {\"type\":\"message_start\",\"message\":{\"model\":\"m-2\",\"usage\":{\"input_tokens\":9}}}\n\n",
+            "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Looking.\"}}\n\n",
+            "data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"order_status\",\"input\":{}}}\n\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"id\\\": \"}}\n\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"\\\"A-1\\\"}\"}}\n\n",
+            "data: {\"type\":\"content_block_stop\",\"index\":1}\n\n",
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":20}}\n\n",
+        );
+        let mut reader = Reader::new(true);
+        let mut said = reader.feed(events.as_bytes());
+        said.push_str(&reader.finish());
+        assert_eq!(said, "Looking.");
+        let body = reader.body().unwrap();
+        assert_eq!(body["content"][0], json!({ "type": "text", "text": "Looking." }));
+        assert_eq!(
+            body["content"][1],
+            json!({ "type": "tool_use", "id": "t1", "name": "order_status", "input": { "id": "A-1" } })
+        );
+        assert_eq!(body["stop_reason"], "tool_use");
     }
 
     #[test]

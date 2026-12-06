@@ -1,0 +1,91 @@
+format: 2
+name: The week's new books in your Calibre-Web library, by email
+description: >-
+  Every Friday afternoon the readers of your Calibre-Web library - a family, a book club, a school or office library
+  - get one short email from your Gmail listing the books added that week: each title with its authors, tags and a
+  link to open it in Calibre-Web, newest first. A week with nothing new sends nothing. The list comes from Calibre-Web's
+  own catalogue feed for reading apps (OPDS, Recently added books), which is read with a Calibre-Web user that may
+  see the library; nothing is sent to a model. Needs: a basic credential called calibre_web (a Calibre-Web user name
+  and password), a Gmail credential called gmail, and - when Calibre-Web is on your local network - OpenDuct started
+  with --allow-private-network.
+category: Productivity
+trigger:
+  schedule: { every: week, on: [friday], at: "16:00", timezone: Europe/London }
+# What a test runs on: an event as this trigger gives it.
+sample:
+  scheduled_at: "2026-12-04T16:00:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: Calibre-Web's address and who gets the list (addresses separated by commas).
+      calibre_web: '{{ "https://books.home.example" }}'
+      readers: '{{ "family-readers@home.example" }}'
+  # Calibre-Web's "Recently added books" feed: newest first, as many as a page of its catalogue shows (60 unless set).
+  - name: feed
+    http:
+      method: GET
+      url: "{{ steps.settings.calibre_web & \"/opds/new\" }}"
+      credential: calibre_web
+      response: text
+      fail_on_status: true
+      sample: |-
+        <?xml version="1.0" encoding="UTF-8"?>
+        <feed xmlns="http://www.w3.org/2005/Atom" xmlns:dcterms="http://purl.org/dc/terms/">
+          <title>Calibre-Web</title>
+          <entry>
+            <title>The Lighthouse Keeper's Garden</title>
+            <id>urn:uuid:7d2c1f40-0000-4000-8000-00000000b001</id>
+            <updated>2026-12-03T19:42:10+00:00</updated>
+            <author><name>Mara Quill</name></author>
+            <published>2025-04-01T00:00:00+00:00</published>
+            <category term="Fiction" label="Fiction"/>
+            <category term="Gardening" label="Gardening"/>
+            <link rel="http://opds-spec.org/acquisition" href="/opds/download/412/epub/" title="EPUB" type="application/epub+zip"/>
+          </entry>
+          <entry>
+            <title>Bread at Home</title>
+            <id>urn:uuid:7d2c1f40-0000-4000-8000-00000000b002</id>
+            <updated>2026-12-01T08:05:00+00:00</updated>
+            <author><name>Tomas Reed</name></author>
+            <author><name>Ines Calder</name></author>
+            <published>2023-09-12T00:00:00+00:00</published>
+            <category term="Cooking" label="Cooking"/>
+            <link rel="http://opds-spec.org/acquisition" href="/opds/download/409/pdf/" title="PDF" type="application/pdf"/>
+          </entry>
+          <entry>
+            <title>A Short Atlas of Rivers</title>
+            <id>urn:uuid:7d2c1f40-0000-4000-8000-00000000b003</id>
+            <updated>2026-11-19T12:00:00+00:00</updated>
+            <author><name>Leon Ash</name></author>
+            <published>2021-02-02T00:00:00+00:00</published>
+            <link rel="http://opds-spec.org/acquisition" href="/opds/download/388/epub/" title="EPUB" type="application/epub+zip"/>
+          </entry>
+        </feed>
+    retry: { attempts: 3, wait: 1m }
+  # Each book with the day it was added to the library (the feed's "updated"; its "published" is the book's own date).
+  - name: books
+    set:
+      list: >-
+        {{ ForAll(Filter(Flatten([parsexml(steps.feed.body).feed.entry]), Not(IsBlank(title))) As e,
+        {title: e.title, added: e.updated,
+        authors: Concat(Flatten([e.author]), name, ", "),
+        tags: Concat(Filter(Flatten([e.category]) As c, Not(IsBlank(get(c, "@label")))) As c, get(c, "@label"), ", "),
+        id: regex_extract(to_json(e.link), "/opds/(?:download|cover)/([0-9]+)", 1)}) }}
+  # The week's: added in the last 7 days.
+  - name: new
+    set:
+      books: '{{ Filter(steps.books.list As b, diff_time(Now(), b.added, "days") <= 7) }}'
+  - where: "{{ CountRows(steps.new.books) > 0 }}"
+  - name: sent
+    gmail:
+      action: send_email
+      credential: gmail
+      to: "{{ steps.settings.readers }}"
+      subject: '{{ "New in the library this week: " & Text(CountRows(steps.new.books)) & If(CountRows(steps.new.books) = 1, " book", " books") }}'
+      text: >-
+        {{ "Added to the library this week:" & Char(10) & Char(10) &
+        Concat(steps.new.books As b, "- " & b.title & If(IsBlank(b.authors), "", ", by " & b.authors) &
+        If(IsBlank(b.tags), "", " (" & b.tags & ")") &
+        If(IsBlank(b.id), "", Char(10) & "  " & steps.settings.calibre_web & "/book/" & b.id), Char(10)) &
+        Char(10) & Char(10) & "Happy reading!" }}
+    retry: { attempts: 3, wait: 1m }

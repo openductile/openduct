@@ -1,0 +1,150 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Planning Center: written by hand from the Planning Center API documentation, https://api.planningcenteronline.com/docs
+# (read 2026-12-04): the guides Authentication (a personal access token's client id and secret in HTTP Basic, or OAuth
+# 2.0 at /oauth/authorize and /oauth/token with one scope per product), JSON-API (data, attributes, relationships,
+# included; where[...] and filter), Dates & Times (where[x][gte]=...), Errors and Rate Limiting (100 requests in 20
+# seconds); and the reference, read from https://api.planningcenteronline.com/services/v2/documentation/2018-11-01 and
+# /giving/v2/documentation/2019-10-18 (ServiceType, Plan with filter future/past and order sort_date, PlanPerson as a
+# plan's team_members with filter not_declined and include team, Person with include emails, Donation with
+# where[received_at] and order, Giving Person with email_addresses and first_donated_at; per_page up to 100 and
+# offset). Labels and descriptions are our own words.
+format: 2
+app: planning_center
+name: Planning Center
+category: church management
+description: "Services and Giving in Planning Center, the church management software: service types, upcoming plans and who is scheduled on which team and position, people's emails, donations and givers - with each new donation as it comes."
+docs: https://api.planningcenteronline.com/docs
+hosts: [api.planningcenteronline.com]
+base_url: https://api.planningcenteronline.com
+sign_in:
+  - id: planning_center
+    label: "A personal access token"
+    fields:
+      - { name: application_id, label: "The token's application ID (made at api.planningcenteronline.com/personal_access_tokens)" }
+      - { name: secret, label: "The token's secret", secret: true }
+    basic: { username: "{{ credential.application_id }}", password: "{{ credential.secret }}" }
+  - id: planning_center_oauth
+    label: "Sign in with Planning Center"
+    oauth2:
+      authorize: "https://api.planningcenteronline.com/oauth/authorize"
+      token: "https://api.planningcenteronline.com/oauth/token"
+      scopes: [services, giving, people]
+    headers: { Authorization: "Bearer {{ credential.access_token }}" }
+error: >-
+  type(value) == map && has(value.errors) && type(value.errors) == list && size(value.errors) > 0
+  ? value.errors.map(e, type(e) == map && has(e.detail) && e.detail != null ? string(e.detail)
+      : (type(e) == map && has(e.title) && e.title != null ? string(e.title) : 'refused')).join('; ')
+  : null
+actions:
+  list_service_types:
+    label: List service types
+    description: "The church's service types (such as Sunday Services or Youth), with their ids for the plans."
+    method: GET
+    path: /services/v2/service_types
+    query: { per_page: "100" }
+    items: "value.data.map(d, {'id': d.id, 'name': d.attributes.name, 'frequency': d.attributes.frequency})"
+    next: &pages "size(value.data) < 100 ? null : {'offset': string((page == null ? 0 : int(page.offset)) + 100)}"
+    max_pages: 5
+    output: { id: text, name: text, frequency: text }
+  list_plans:
+    label: Find plans
+    description: "A service type's plans - the next ones first (or the latest past ones) - each with its title, series, dates and the time of its first service."
+    method: GET
+    path: "/services/v2/service_types/{{ input.service_type_id }}/plans"
+    inputs:
+      - &service_type_id { name: service_type_id, label: "The service type's id", required: true }
+      - { name: which, label: "future (when empty) or past" }
+      - { name: how_many, label: "How many (1 to 100; 5 when empty)", kind: number }
+    query:
+      filter: "{{ If(IsBlank(input.which), \"future\", input.which) }}"
+      order: "{{ If(input.which = \"past\", \"-sort_date\", \"sort_date\") }}"
+      per_page: "{{ If(IsBlank(input.how_many), \"5\", Text(input.how_many)) }}"
+    result: "value.data.map(d, {'id': d.id, 'title': d.attributes.title, 'series_title': d.attributes.series_title, 'dates': d.attributes.dates, 'short_dates': d.attributes.short_dates, 'sort_date': d.attributes.sort_date})"
+    output: { id: text, title: text, series_title: text, dates: text, short_dates: text, sort_date: text }
+  list_team_members:
+    label: List who is scheduled
+    description: "Everyone scheduled on a plan - their name, team, position and whether they confirmed - leaving out those who declined unless asked."
+    method: GET
+    path: "/services/v2/service_types/{{ input.service_type_id }}/plans/{{ input.plan_id }}/team_members"
+    inputs:
+      - *service_type_id
+      - { name: plan_id, label: "The plan's id", required: true }
+      - { name: with_declined, label: "Those who declined too", kind: boolean }
+    query:
+      include: team
+      filter: "{{ If(input.with_declined = true, Blank(), \"not_declined\") }}"
+      per_page: "100"
+    items: >-
+      value.data.map(m, {'id': m.id, 'name': m.attributes.name, 'status': m.attributes.status,
+        'team_position_name': m.attributes.team_position_name,
+        'person_id': has(m.relationships.person) && m.relationships.person.data != null ? m.relationships.person.data.id : null,
+        'team_id': has(m.relationships.team) && m.relationships.team.data != null ? m.relationships.team.data.id : null,
+        'team_name': has(m.relationships.team) && m.relationships.team.data != null && has(value.included)
+          && value.included.exists(i, i.type == 'Team' && i.id == m.relationships.team.data.id)
+          ? value.included.filter(i, i.type == 'Team' && i.id == m.relationships.team.data.id)[0].attributes.name : null})
+    next: *pages
+    max_pages: 5
+    output: { id: text, name: text, status: text, team_position_name: text, person_id: text, team_id: text, team_name: text }
+  get_person:
+    label: Get a person
+    description: "A person in Services: their name and email addresses (the primary one first)."
+    method: GET
+    path: "/services/v2/people/{{ input.person_id }}"
+    inputs:
+      - { name: person_id, label: "The person's id", required: true }
+    query: { include: emails }
+    result: >-
+      {'id': value.data.id, 'first_name': value.data.attributes.first_name, 'last_name': value.data.attributes.last_name,
+       'full_name': value.data.attributes.full_name,
+       'email': has(value.included) && value.included.exists(i, i.type == 'Email')
+         ? (value.included.exists(i, i.type == 'Email' && i.attributes.primary == true)
+           ? value.included.filter(i, i.type == 'Email' && i.attributes.primary == true)[0].attributes.address
+           : value.included.filter(i, i.type == 'Email')[0].attributes.address) : null,
+       'emails': has(value.included) ? value.included.filter(i, i.type == 'Email').map(i, i.attributes.address) : []}
+    output: { id: text, first_name: text, last_name: text, full_name: text, email: text, emails: list }
+  list_donations:
+    label: Find donations
+    description: "Donations received on or after a day (the newest first), each with its amount in cents, currency, method, whether refunded and the giver's id; up to 500."
+    method: GET
+    path: /giving/v2/donations
+    inputs:
+      - { name: received_since, label: "Received on or after (such as 2026-12-01; the church's own time zone)" }
+      - { name: method, label: "Paid by: ach, cash, check or card" }
+    query:
+      "where[received_at][gte]": "{{ input.received_since }}"
+      "where[payment_method]": "{{ input.method }}"
+      order: "-received_at"
+      per_page: "100"
+    items: &donation "value.data.map(d, {'id': d.id, 'amount_cents': d.attributes.amount_cents, 'amount_currency': d.attributes.amount_currency, 'received_at': d.attributes.received_at, 'created_at': d.attributes.created_at, 'payment_method': d.attributes.payment_method, 'payment_status': d.attributes.payment_status, 'refunded': d.attributes.refunded, 'person_id': has(d.relationships.person) && d.relationships.person.data != null ? d.relationships.person.data.id : null})"
+    next: *pages
+    max_pages: 5
+    output: &donation_out { id: text, amount_cents: number, amount_currency: text, received_at: text, created_at: text, payment_method: text, payment_status: text, refunded: boolean, person_id: text }
+  get_giver:
+    label: Get a giver
+    description: "A person in Giving: their name, primary email, all their email addresses, donor number and when they first gave."
+    method: GET
+    path: "/giving/v2/people/{{ input.person_id }}"
+    inputs:
+      - { name: person_id, label: "The person's id (a donation's person_id)", required: true }
+    result: >-
+      {'id': value.data.id, 'first_name': value.data.attributes.first_name, 'last_name': value.data.attributes.last_name,
+       'donor_number': value.data.attributes.donor_number, 'first_donated_at': value.data.attributes.first_donated_at,
+       'email_addresses': value.data.attributes.email_addresses,
+       'email': type(value.data.attributes.email_addresses) == list && size(value.data.attributes.email_addresses) > 0
+         ? (value.data.attributes.email_addresses.exists(e, e.primary == true)
+           ? value.data.attributes.email_addresses.filter(e, e.primary == true)[0].address
+           : value.data.attributes.email_addresses[0].address) : null}
+    output: { id: text, first_name: text, last_name: text, donor_number: number, first_donated_at: text, email_addresses: list, email: text }
+triggers:
+  new_donation:
+    label: A new donation
+    description: "Each donation recorded since the last look, asked for every few minutes."
+    poll:
+      method: GET
+      path: /giving/v2/donations
+      query: { order: "-created_at", per_page: "100" }
+      items: *donation
+      id: item.id
+      newest_first: true
+      every: 5m

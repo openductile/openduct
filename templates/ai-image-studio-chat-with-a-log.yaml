@@ -1,3 +1,4 @@
+format: 2
 name: A chat that makes social images, with a log
 description: >-
   A chat page for your team: say the image you need in plain words ("a cosy winter flat lay of our green tote"), a
@@ -50,7 +51,7 @@ steps:
       json:
         input:
           prompt: "{{ steps.prompt.json.prompt }}"
-          aspect_ratio: "{{ has(steps.prompt.json.aspect_ratio) && steps.prompt.json.aspect_ratio != null ? steps.prompt.json.aspect_ratio : '1:1' }}"
+          aspect_ratio: '{{ If(And(Not(IsMissing(steps.prompt.json.aspect_ratio)), (steps.prompt.json.aspect_ratio <> Blank())), steps.prompt.json.aspect_ratio, "1:1") }}'
           output_format: webp
           num_outputs: 1
       timeout: 90s
@@ -61,18 +62,19 @@ steps:
     retry: { attempts: 2, wait: 10s }
   - name: image
     set:
-      url: "has(steps.draw.body.output) && size(steps.draw.body.output) > 0 ? steps.draw.body.output[0] : null"
+      url: >-
+        {{ If(And(Not(IsMissing(steps.draw.body.output)), Len(steps.draw.body.output) > 0),
+        steps.draw.body.output[0], Blank()) }}
   - name: log
     google_sheets:
       action: add_row
       credential: google_sheets
       spreadsheet_id: your-spreadsheet-id
       sheet: Images
-      values: "{{ [has(value.person.name) ? value.person.name : '', value.message, steps.prompt.json.prompt, steps.image.url] }}"
+      values: '{{ [If(Not(IsMissing(value.person.name)), value.person.name, ""), value.message, steps.prompt.json.prompt, steps.image.url] }}'
     retry: { attempts: 3, wait: 10s }
   - name: answer
     respond:
       body:
         text: >-
-          {{ steps.image.url != null ? 'Here it is: ' + steps.image.url + ' - download it within the hour, the link
-          does not last.' : 'The image is not ready yet - try again in a minute.' }}
+          {{ If((steps.image.url <> Blank()), (("Here it is: " & steps.image.url) & " - download it within the hour, the link does not last."), "The image is not ready yet - try again in a minute.") }}

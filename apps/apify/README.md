@@ -26,7 +26,8 @@ the run actions are writes: a preview shows them and does not send them.
 
 ## Tested
 
+Not run against a live account; tested against recorded exchanges.
+
 Recorded exchanges built from Apify's API reference (`tests/`): every action, paging by the
 `X-Apify-Pagination-*` headers, and a run refused for running longer than Apify waits.
 
-Not run against a live Apify account.

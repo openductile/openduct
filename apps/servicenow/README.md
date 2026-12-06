@@ -25,6 +25,12 @@ The instance is named as in its address: `acme` for `acme.service-now.com`.
   OAuth application user whose roles its steps use. The instance must allow the grant (the system property
   `glide.oauth.inbound.client.credential.grant_type.enabled`). The ID and secret are traded at the instance's
   `oauth_token.do` for a token whenever one is needed.
+- **Signing in at the instance** (`servicenow_oauth`, OAuth's authorization code): in the instance, **System OAuth →
+  Application Registry**, create an OAuth API endpoint for external clients whose redirect URL is the studio's
+  callback address (shown under Settings → App sign-ins: `https://<your studio>/oauth/callback`). Give the
+  credential the instance's name and that client's ID and secret, then **Connect**: you sign in at
+  `<instance>.service-now.com/oauth_auth.do`, and the token is renewed at its `oauth_token.do` as it runs out. The
+  steps then act as the person who signed in.
 
 ## Actions
 
@@ -50,18 +56,21 @@ Each asks the instance every 5 minutes for the newest 100; the first poll notes 
 
 ## Not done
 
-- A person signing in at the instance (OAuth's authorization code): its sign-in page is the instance's own
-  (`<instance>.service-now.com/oauth_auth.do`), and the app kit takes only a fixed sign-in address for that grant.
 - An instance at an address other than `<name>.service-now.com`.
 - Attachments, the Import Set, Aggregate and Service Catalog APIs, and ServiceNow's own outbound REST messages (to
   call a workflow's webhook, set one up in the instance, Business Rule or Flow Designer).
 
 ## Tested
 
-Recorded exchanges written from the Table API reference with made-up records (`tests/`): every action with each
-sign-in kind, names given as display values, a number no incident has, incidents over two pages, a table the
-instance does not have refused (400, with ServiceNow's message and detail), and the three triggers. Not run against
-a live instance.
+Not run against a live account; tested against recorded exchanges.
+
+Recorded exchanges written from the Table API reference with made-up records (`tests/`): every action with each sign-in
+kind, names given as display values, a number no incident has, incidents over two pages, a table the instance does not
+have refused (400, with ServiceNow's message and detail), and the three triggers.
+
+Find incidents got a recorded answer on 2026-11-28 - three made-up incidents with the fields the action names, as
+codes and sys_ids (the caller's sys_id, priority 1 to 5, state 1 to 3) - so a workflow's test run has incidents to
+work on. ServiceNow's reference pages need a browser and were not read again that day.
 
 ```sh
 openduct app check apps/servicenow --bar 80

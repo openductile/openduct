@@ -1,0 +1,104 @@
+format: 2
+name: Ask questions about the contracts in a Dropbox folder - answered with the contract, page and clause
+description: >-
+  Run it with a question - "Which contracts renew on their own, and how much notice do they need?" - and the PDF
+  contracts in your Dropbox folder are read, cut into their clauses, and those closest to the question are picked
+  here. A model answers from those clauses only, saying for each point which contract, page and clause it comes from,
+  and that it found nothing when the clauses do not say. Email addresses, phone numbers, bank account numbers and
+  signature blocks are taken out before the model reads a clause. Word files are listed as not read: save them as
+  PDFs to include them. This is a reading aid, not legal advice. Needs: a Dropbox credential called dropbox, and an
+  AI credential called model.
+category: Legal
+trigger: manual
+# What a test runs on: what you give when you press Run.
+sample:
+  question: Which contracts renew automatically, and how much notice is needed to end them?
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the folder the contracts are in (its folders too), and how many it reads at most.
+      folder: '{{ "/Contracts" }}'
+      most: "{{ 40 }}"
+  - where: '{{ Len(TrimEnds(Coalesce(question, ""))) > 5 }}'
+  - name: listed
+    dropbox: { action: list_folder, credential: dropbox, path: "{{ steps.settings.folder }}", recursive: true }
+    retry: { attempts: 3, wait: 15s }
+  - name: files
+    javascript: |
+      const all = (steps.listed || []).filter((e) => e[".tag"] === "file");
+      const pdfs = all.filter((e) => /\.pdf$/i.test(e.name || "")).slice(0, steps.settings.most);
+      return { pdfs: pdfs.map((e) => ({ path: e.path_lower || e.path_display, name: e.name })), not_read: all.filter((e) => /\.(docx?|odt|rtf|pages)$/i.test(e.name || "")).map((e) => e.name) };
+  - name: read
+    for_each:
+      items: "{{ steps.files.pdfs }}"
+      steps:
+        - name: link
+          dropbox: { action: get_temporary_link, credential: dropbox, path: "{{ item.path }}" }
+          retry: { attempts: 2, wait: 10s }
+        - name: download
+          http: { url: "{{ steps.link.link }}", response: file, timeout: 60s }
+          retry: { attempts: 2, wait: 10s }
+        - name: content
+          extract_file: { file: '{{ steps.download.body }}', format: pdf, by_page: true }
+          on_error: continue
+  # Each page cut into clauses at their numbers and headings; the clauses sharing most words with the question kept.
+  - name: clauses
+    javascript: |
+      const stop = new Set("a an and are as at be by can do does for from has have how i if in is it its my of on or the to we what when where which who will with you your me am our any there this that these those them they contract contracts".split(" "));
+      // Words by their first five letters, so renew, renews and renewal match.
+      const words = (t) => new Set(String(t).toLowerCase().split(/[^\p{L}\p{N}]+/u).filter((w) => w.length > 2 && !stop.has(w)).map((w) => w.slice(0, 5)));
+      const q = words(value.question);
+      const clean = (t) => t.split("\n").filter((l) => !/^\s*(name|signature|signed|signed by|title|date|witness|for and on behalf of)\b.{0,60}$/i.test(l)).join("\n")
+        .replace(/[\w.+-]+@[\w-]+(\.[\w-]+)+/g, "[email]").replace(/\b[A-Z]{2}\d{2}(?:\s?[A-Z0-9]{4}){2,7}(?:\s?[A-Z0-9]{1,3})?\b/g, "[bank account]")
+        .replace(/\+\d[\d\s().\/-]{7,}\d|\(\d{3}\)\s?\d{3}[\s.-]\d{4}|\b0\d{2,4}[\s\/-]\d{3,4}[\s-]?\d{0,5}\b|\b\d{3}[\s.-]\d{3}[\s.-]\d{4}\b/g, "[phone]");
+      const start = (l) => /^(\d+(\.\d+)*\.?|clause\s+\d+|section\s+\d+|article\s+\d+|schedule\s+\d+)\s+\S/i.test(l);
+      const pieces = [];
+      (steps.read || []).forEach((r, i) => {
+        const c = r.content || {};
+        (Array.isArray(c.page_texts) ? c.page_texts : []).forEach((page, p) => {
+          let clause = "", cur = [];
+          const flush = () => {
+            const text = clean(cur.join("\n")).trim();
+            if (text.length > 30) pieces.push({ contract: steps.files.pdfs[i].name, page: p + 1, clause, text: text.slice(0, 1600) });
+            cur = [];
+          };
+          for (const line of page.split("\n").map((l) => l.trim()).filter(Boolean)) {
+            if (start(line)) { flush(); clause = line.slice(0, 80); }
+            cur.push(line);
+          }
+          flush();
+        });
+      });
+      const read = (steps.read || []).filter((r) => Array.isArray((r.content || {}).page_texts)).length;
+      const top = pieces.map((p) => ({ ...p, score: [...words(p.text)].filter((w) => q.has(w)).length }))
+        .filter((p) => p.score > 0).sort((a, b) => b.score - a.score).slice(0, 8).map((p, i) => ({ n: i + 1, ...p }));
+      return { top, read, unreadable: steps.files.pdfs.length - read };
+  - name: drafted
+    if:
+      when: "{{ CountRows(steps.clauses.top) > 0 }}"
+      then:
+        - name: answer
+          ai:
+            credential: model
+            system: >-
+              You answer a question about a company's contracts using only the clauses given, numbered, each from a
+              named contract. Answer in short points, each naming the contract and ending with the clause numbers
+              you used in brackets, like [3]. Quote the exact words where it matters (notice periods, amounts,
+              dates). If the clauses do not answer the question, say so plainly. Do not give legal advice.
+            prompt: '{{ "Question: " & value.question & Char(10) & Char(10) & Concat(steps.clauses.top, "Clause " & n & " - " & contract & If(IsBlank(clause), "", ", " & clause) & ":" & Char(10) & text, Char(10) & Char(10)) }}'
+            temperature: 0
+            max_tokens: 1200
+          retry: { attempts: 2, wait: 15s }
+  - name: result
+    javascript: |
+      const said = String((steps.answer || {}).text || "").trim();
+      const top = steps.clauses.top;
+      const used = [...new Set([...said.matchAll(/\[(\d+)\]/g)].map((m) => Number(m[1])))];
+      return {
+        answer: top.length ? said : "No clause in the contracts read shares words with the question - try other words.",
+        sources: top.filter((p) => used.includes(p.n)).map((p) => "[" + p.n + "] " + p.contract + ", page " + p.page + (p.clause ? ", " + p.clause : "")),
+        contracts_read: steps.clauses.read,
+        could_not_read: steps.clauses.unreadable,
+        not_read_word_files: steps.files.not_read,
+        note: "Answered by a model from the clauses quoted - check the contract itself before relying on it.",
+      };

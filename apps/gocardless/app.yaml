@@ -1,0 +1,149 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# GoCardless: written by hand from GoCardless's API reference, read 2026-12-04 - its OpenAPI description (version
+# 2015-07-06, linked from https://docs.gocardless.com/api-reference/) and the pages
+# https://docs.gocardless.com/docs/api-reference/payment (get, list, retry: "up to 3 times", retry_failed unless the
+# payment failed; the action's body sent under "data", as the page's request example has it), /mandate, /customer and
+# /event (cursor pages, meta.cursors.after) - the GoCardless-Version header, the live and sandbox addresses, the
+# {error: {message, errors: [{reason, message}]}} refusals, and the webhooks guide (Webhook-Signature: a SHA-256 HMAC
+# hex digest of the body with the endpoint's secret; {events: [...]}).
+format: 2
+app: gocardless
+name: GoCardless
+category: payments
+description: Direct Debit payments in GoCardless - read, listed, and a failed one retried - with their mandates, customers and events.
+docs: https://docs.gocardless.com/api-reference/
+hosts: [api.gocardless.com, api-sandbox.gocardless.com]
+base_url: https://api.gocardless.com
+sign_in:
+  - id: gocardless
+    label: An access token (live)
+    fields:
+      - { name: access_token, label: "An access token (Developers → Create → Access token); read-only unless retries are wanted", secret: true }
+      - { name: webhook_secret, label: "The webhook endpoint's secret (for the trigger)", secret: true }
+    headers: &headers
+      Authorization: "Bearer {{ credential.access_token }}"
+      GoCardless-Version: "2015-07-06"
+  - id: gocardless_sandbox
+    label: An access token (sandbox, for trying things out)
+    base_url: https://api-sandbox.gocardless.com
+    fields:
+      - { name: access_token, label: "A sandbox access token", secret: true }
+      - { name: webhook_secret, label: "The sandbox webhook endpoint's secret (for the trigger)", secret: true }
+    headers: *headers
+error: >-
+  status >= 400 && type(value) == map && has(value.error)
+  ? value.error.message + (has(value.error.errors) && size(value.error.errors) > 0 && has(value.error.errors[0].message)
+    && value.error.errors[0].message != value.error.message ? ': ' + value.error.errors[0].message : '')
+  : null
+default_action: get_payment
+actions:
+  get_payment:
+    label: Get a payment
+    description: A payment by its id (PM...) - its amount (in pence or cents), currency, status, charge date, description, reference, and its mandate.
+    method: GET
+    path: "/payments/{{ input.payment_id }}"
+    inputs:
+      - { name: payment_id, label: "The payment's id, as PM123", required: true }
+    result: value.payments
+    output: &payment { id: text, amount: number, currency: text, status: text, charge_date: text, description: text, reference: text, retry_if_possible: boolean, metadata: record, links: record, created_at: text }
+  list_payments:
+    label: List payments
+    description: Payments of one status, mandate or customer, or made since a time, newest first; up to 5,000.
+    method: GET
+    path: /payments
+    inputs:
+      - { name: status, label: "Only of this status: failed, confirmed, paid_out, pending_submission, submitted, cancelled, charged_back ..." }
+      - { name: mandate, label: "Only on this mandate (MD...)" }
+      - { name: customer, label: "Only of this customer (CU...)" }
+      - { name: created_after, label: "Only made after this time, as 2026-12-01T00:00:00Z" }
+    query:
+      status: "{{ input.status }}"
+      mandate: "{{ input.mandate }}"
+      customer: "{{ input.customer }}"
+      "created_at[gt]": "{{ input.created_after }}"
+      limit: "500"
+    items: value.payments
+    next: "has(value.meta) && value.meta.cursors.after != null ? {'after': value.meta.cursors.after} : null"
+    max_pages: 10
+    output: *payment
+  retry_payment:
+    label: Retry a failed payment
+    description: >-
+      A failed payment collected again, if its mandate is still active - on the earliest date, or on the charge date
+      given. GoCardless allows up to 3 retries of a payment, and refuses one that has not failed.
+    write: true
+    method: POST
+    path: "/payments/{{ input.payment_id }}/actions/retry"
+    inputs:
+      - { name: payment_id, label: "The payment's id, as PM123", required: true }
+      - { name: charge_date, label: "Collect it on this day, as 2026-12-10 (the earliest possible when empty)" }
+      - { name: reason, label: "Why, kept with the retry (such as approved by Ana)" }
+    send:
+      data:
+        charge_date: "{{ If(IsBlank(input.charge_date), Blank(), input.charge_date) }}"
+        metadata: '{{ {reason: Left(Coalesce(input.reason, "retry"), 500)} }}'
+    result: value.payments
+    output: *payment
+  get_mandate:
+    label: Get a mandate
+    description: A mandate by its id (MD...) - its status (active, cancelled, expired, failed ...), scheme, reference, next possible charge date, and its customer.
+    method: GET
+    path: "/mandates/{{ input.mandate_id }}"
+    inputs:
+      - { name: mandate_id, label: "The mandate's id, as MD123", required: true }
+    result: value.mandates
+    output: { id: text, status: text, scheme: text, reference: text, next_possible_charge_date: text, links: record, metadata: record, created_at: text }
+  get_customer:
+    label: Get a customer
+    description: A customer by its id (CU...) - their name, company, email and address.
+    method: GET
+    path: "/customers/{{ input.customer_id }}"
+    inputs:
+      - { name: customer_id, label: "The customer's id, as CU123", required: true }
+    result: value.customers
+    output: { id: text, given_name: text, family_name: text, company_name: text, email: text, phone_number: text, country_code: text, metadata: record }
+  list_events:
+    label: List events
+    description: >-
+      What happened in the account, newest first - for one payment or mandate, of one kind (resource and action, as
+      payments and failed), or since a time - each with its cause and description; up to 5,000.
+    method: GET
+    path: /events
+    inputs:
+      - { name: payment, label: "Only of this payment (PM...)" }
+      - { name: mandate, label: "Only of this mandate (MD...)" }
+      - { name: resource_type, label: "Only of this kind of thing: payments, mandates, payouts, refunds, subscriptions ..." }
+      - { name: event_action, label: "Only this action, as failed, confirmed, resubmission_requested" }
+      - { name: created_after, label: "Only after this time, as 2026-12-01T00:00:00Z" }
+    query:
+      payment: "{{ input.payment }}"
+      mandate: "{{ input.mandate }}"
+      resource_type: "{{ input.resource_type }}"
+      action: "{{ input.event_action }}"
+      "created_at[gt]": "{{ input.created_after }}"
+      limit: "500"
+    items: value.events
+    next: "has(value.meta) && value.meta.cursors.after != null ? {'after': value.meta.cursors.after} : null"
+    max_pages: 10
+    output: &event { id: text, created_at: text, resource_type: text, action: text, details: record, links: record, metadata: record }
+triggers:
+  event:
+    label: An event
+    description: >-
+      Each event as GoCardless sends it - a payment failed, confirmed or charged back, a mandate cancelled, a payout
+      paid - each a run of its own; all, or only the resource types and actions given.
+    inputs:
+      - { name: resource_types, label: "Only these kinds, separated by commas: payments, mandates, payouts, refunds, subscriptions (all when empty)" }
+      - { name: actions, label: "Only these actions, separated by commas: failed, confirmed, charged_back, cancelled ... (all when empty)" }
+    webhook:
+      signature: { header: webhook-signature, algorithm: hmac_sha256, encoding: hex }
+      secret: webhook_secret
+      id: "value.events.map(e, e.id).join(',')"
+      events: >-
+        value.events.filter(e,
+          (!has(input.resource_types) || input.resource_types == null || input.resource_types == '' || e.resource_type in input.resource_types.split(',').map(t, t.trim()))
+          && (!has(input.actions) || input.actions == null || input.actions == '' || e.action in input.actions.split(',').map(t, t.trim())))
+      setup: >-
+        In GoCardless, Developers → Create → Webhook endpoint: the workflow's address as its URL, and a secret of your
+        own (put the same one in this credential's webhook secret).

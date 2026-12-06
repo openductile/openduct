@@ -1,0 +1,47 @@
+format: 2
+name: Warn on ntfy when Grocy pantry items are about to expire
+description: >-
+  Each afternoon your phone gets one ntfy notification of what in the pantry and fridge needs eating first, from
+  Grocy's own stock: "Expired: Chicken breast (1). Past best before: Yoghurt (1, since Wed 02 Dec). Due soon: Milk
+  (2, Sun 06 Dec)". Use-by dates come first and are sent as urgent; quiet days, with nothing due within the days you
+  choose, send nothing. Grocy works the dates out from what you booked in, so nothing else needs keeping up. Nothing
+  is sent to a model. Needs: a Grocy credential called grocy (its address and an API key), and an ntfy credential
+  called ntfy.
+category: Operations
+trigger:
+  schedule: { every: day, at: "16:00", timezone: Europe/Berlin }
+# What a test runs on: an event as this trigger gives it.
+sample:
+  scheduled_at: "2026-12-04T15:00:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: how many days ahead counts as "due soon", and the ntfy topic.
+      days: "{{ 3 }}"
+      topic: '{{ "pantry-7f3k" }}'
+  - name: stock
+    grocy: { action: due_soon, credential: grocy, due_soon_days: "{{ steps.settings.days }}" }
+    retry: { attempts: 3, wait: 30s }
+  - name: groups
+    set:
+      expired: "{{ coalesce(steps.stock.expired_products, []) }}"
+      overdue: "{{ coalesce(steps.stock.overdue_products, []) }}"
+      due: "{{ coalesce(steps.stock.due_products, []) }}"
+  - where: "{{ CountRows(steps.groups.expired) + CountRows(steps.groups.overdue) + CountRows(steps.groups.due) > 0 }}"
+  - name: notice
+    ntfy:
+      action: send
+      credential: ntfy
+      topic: "{{ steps.settings.topic }}"
+      title: '{{ If(CountRows(steps.groups.expired) > 0, "Expired food in stock", "Eat these first") }}'
+      message: >-
+        {{ join(filter([
+             If(CountRows(steps.groups.expired) = 0, "", "Expired: " & join(map(steps.groups.expired, p -> p.product.name & " (" & Text(p.amount) & ")"), ", ") & "."),
+             If(CountRows(steps.groups.overdue) = 0, "", "Past best before: " & join(map(steps.groups.overdue, p -> p.product.name & " (" & Text(p.amount) & ", since " &
+               format_time(parse_time(p.best_before_date & "T12:00:00Z"), "%a %d %b") & ")"), ", ") & "."),
+             If(CountRows(steps.groups.due) = 0, "", "Due soon: " & join(map(Sort(steps.groups.due, best_before_date), p -> p.product.name & " (" & Text(p.amount) & ", " &
+               format_time(parse_time(p.best_before_date & "T12:00:00Z"), "%a %d %b") & ")"), ", ") & ".")
+           ], l -> Not(IsBlank(l))), Char(10)) }}
+      priority: '{{ If(CountRows(steps.groups.expired) > 0, 5, 3) }}'
+      tags: '{{ If(CountRows(steps.groups.expired) > 0, ["warning"], ["hourglass"]) }}'
+    retry: { attempts: 3, wait: 30s }

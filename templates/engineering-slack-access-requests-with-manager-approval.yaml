@@ -1,0 +1,144 @@
+format: 2
+name: Access requests in Slack - the manager approves, the group is joined, Jira keeps the trail
+description: >-
+  When someone writes "access to <group name>" in your IT help channel in Slack, their Microsoft Entra ID account and
+  their manager are looked up, the manager gets a Slack message with a one-time link, and the run waits up to three
+  days for approve or reject. Approved, the person is added to the Entra ID group of that name and a Jira issue logs
+  who asked, who approved and when; either way the person is answered in the thread of their request. A group name
+  that matches no group, or a person with no manager on record, is answered in the thread and nothing is changed.
+  Needs: slack (the Slack app's sign-in, with its signing secret, for the trigger and the replies), slack_bot (a
+  bearer credential holding the same app's bot token, to read the requester's e-mail address), entra
+  (microsoft_365's admin sign-in), jira.
+category: Engineering
+trigger:
+  slack: { when: message, credential: slack }
+# What a test runs on: a message as Slack sends it.
+sample:
+  type: message
+  channel: C0IT4HELP
+  user: U012AB3CD
+  text: Hi - could I get access to Sales Team please?
+  ts: '1795800000.000100'
+steps:
+  # Only messages of the help channel (its id), written by a person, that ask for a group.
+  - where: '{{ And(value.channel = "C0IT4HELP", IsMissing(value.bot_id)) }}'
+  - name: asked
+    set:
+      group: >-
+        {{ regex_extract(value.text, "(?i)access to ([A-Za-z0-9][A-Za-z0-9 _&-]*?)(?: please|[.?!,]|$)", 1) }}
+  - where: '{{ And(steps.asked.group <> Blank(), TrimEnds(steps.asked.group) <> "") }}'
+  # Who wrote: Slack gives the member's id; their profile holds the e-mail address.
+  - name: member
+    http:
+      url: https://slack.com/api/users.info
+      credential: slack_bot
+      query: { user: '{{ value.user }}' }
+      sample:
+        ok: true
+        user: { id: U012AB3CD, real_name: Wren Abara, profile: { email: wren.abara@example.com } }
+    retry: { attempts: 3, wait: 10s }
+  - name: who
+    set:
+      email: >-
+        {{ If(And(Not(IsMissing(steps.member.body.user)), Not(IsMissing(steps.member.body.user.profile)),
+        Not(IsMissing(steps.member.body.user.profile.email))), steps.member.body.user.profile.email, "") }}
+  - name: person
+    microsoft_365:
+      action: get_user
+      credential: entra
+      user: '{{ steps.who.email }}'
+    retry: { attempts: 2, wait: 15s }
+    on_error: continue
+  - name: manager
+    microsoft_365:
+      action: get_manager
+      credential: entra
+      user: '{{ steps.who.email }}'
+    retry: { attempts: 2, wait: 15s }
+    on_error: continue
+  - name: groups
+    microsoft_365:
+      action: list_groups
+      credential: entra
+      filter: 'displayName eq ''{{ Substitute(TrimEnds(steps.asked.group), "''", "''''") }}'''
+    retry: { attempts: 2, wait: 15s }
+    on_error: continue
+  - name: found
+    set:
+      person: '{{ Not(IsMissing(steps.person.id)) }}'
+      manager: '{{ And(Not(IsMissing(steps.manager.id)), steps.manager.mail <> Blank()) }}'
+      group: '{{ And(IsTable(steps.groups), Len(steps.groups) = 1) }}'
+  - name: cannot
+    if:
+      when: '{{ Not(And(steps.found.person, steps.found.manager, steps.found.group)) }}'
+      then:
+        - name: say_why
+          slack:
+            action: reply
+            credential: slack
+            channel: '{{ value.channel }}'
+            thread_ts: '{{ value.ts }}'
+            text: >-
+              I could not start this request: {{ If(Not(steps.found.person), "I found no directory account for you", If(Not(steps.found.group), ("there is no one group called " & TrimEnds(steps.asked.group)), "the directory names no manager for you")) }}. Please ask the IT team directly.
+          retry: { attempts: 3, wait: 10s }
+        - stop: {}
+  - name: manager_in_slack
+    slack:
+      action: find_user_by_email
+      credential: slack
+      email: '{{ steps.manager.mail }}'
+    retry: { attempts: 3, wait: 10s }
+  - name: ask_manager
+    slack:
+      action: send
+      credential: slack
+      channel: '{{ steps.manager_in_slack.id }}'
+      text: '{{ steps.person.displayName }} asks to join the group {{ steps.groups[0].displayName }}. Approve or reject here (the link works once): {{ links.decide }}'
+    retry: { attempts: 3, wait: 10s }
+  - name: decide
+    approval:
+      title: 'Add {{ steps.person.displayName }} to {{ steps.groups[0].displayName }}?'
+      description: 'Asked in Slack: {{ value.text }}'
+      comment: true
+      approve: Approve
+      reject: Reject
+      timeout: 3d
+      on_timeout: continue
+  - name: outcome
+    if:
+      when: '{{ steps.decide.approved }}'
+      then:
+        - name: add
+          microsoft_365:
+            action: add_group_member
+            credential: entra
+            group_id: '{{ steps.groups[0].id }}'
+            member_id: '{{ steps.person.id }}'
+          retry: { attempts: 3, wait: 15s }
+        - name: log
+          jira:
+            action: open_issue
+            credential: jira
+            # The project that keeps access changes.
+            project: IT
+            summary: 'Access: {{ steps.person.displayName }} added to {{ steps.groups[0].displayName }}'
+            description: "Requested in Slack by {{ steps.who.email }}: {{ value.text }}\nApproved by {{ steps.manager.displayName }} ({{ steps.manager.mail }}). {{ steps.decide.comment }}\nGroup: {{ steps.groups[0].displayName }} ({{ steps.groups[0].id }})."
+            labels: [access-request]
+          retry: { attempts: 3, wait: 15s }
+        - name: granted
+          slack:
+            action: reply
+            credential: slack
+            channel: '{{ value.channel }}'
+            thread_ts: '{{ value.ts }}'
+            text: 'Done - {{ steps.manager.displayName }} approved, and you are now in {{ steps.groups[0].displayName }} (logged as {{ steps.log.key }}).'
+          retry: { attempts: 3, wait: 10s }
+      else:
+        - name: refused
+          slack:
+            action: reply
+            credential: slack
+            channel: '{{ value.channel }}'
+            thread_ts: '{{ value.ts }}'
+            text: '{{ If((steps.decide.decision = "timed_out"), "Your manager did not answer in three days, so nothing was changed.", "Your manager did not approve this request.") }} {{ steps.decide.comment }}'
+          retry: { attempts: 3, wait: 10s }

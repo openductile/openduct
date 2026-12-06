@@ -50,8 +50,9 @@ Written by hand after `openduct app from-openapi` showed the operations.
 
 ## Tested
 
-Recorded exchanges (`tests/`) made from the API description, with made-up values. Not run against a live
-UptimeRobot account.
+Not run against a live account; tested against recorded exchanges.
+
+Recorded exchanges (`tests/`) made from the API description, with made-up values.
 
 ```sh
 openduct app check apps/uptimerobot --bar 80

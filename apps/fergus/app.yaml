@@ -1,0 +1,121 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Fergus: written by hand from the Fergus API reference (https://api.fergus.com/docs, its OpenAPI description at
+# https://api.fergus.com/docs/json) and Fergus's help article on personal access tokens
+# (https://help.fergus.com/en/articles/14605426-fergus-api-personal-access-tokens-pats), read 2026-12-04: a personal
+# access token as a bearer token, GET /jobs/quotes (filterStatus, createdAfter, modifiedAfter, pageSize up to 100),
+# /jobs/quotes/{quoteId}, GET /jobs and /jobs/{jobId}, POST /jobs, the {result, data} answer and the
+# {error, message, statusCode} refusal. Fergus sends no webhooks: accepted quotes are asked for. Labels and
+# descriptions are our own words.
+format: 2
+app: fergus
+name: Fergus
+category: crm
+description: "Jobs and quotes in Fergus, the job management software for trades: quotes by status, jobs with their site address and contact, new jobs, and each quote accepted."
+docs: https://api.fergus.com/docs
+hosts: [api.fergus.com]
+base_url: https://api.fergus.com
+sign_in:
+  - id: fergus
+    label: A personal access token
+    fields:
+      - { name: token, label: "The personal access token (Settings → Integrations → Fergus API → Generate PAT)", secret: true }
+    headers: { Authorization: "Bearer {{ credential.token }}" }
+error: >-
+  status < 400 ? null
+  : (has(value.message) ? string(value.message) : (has(value.error) ? string(value.error) : null))
+actions:
+  list_quotes:
+    label: List quotes
+    description: "Quotes from every job, by status (accepted, declined, published, sent, draft, ...) and changed or made since a time; each with its job number, title, dates, who accepted it and its totals; up to 100."
+    method: GET
+    path: /jobs/quotes
+    inputs:
+      - { name: status, label: "Only of this status: draft, published, emailSent, emailNotSent, accepted, declined, voided, superseded" }
+      - { name: modified_after, label: "Only those changed after (such as 2026-12-01T00:00:00Z)" }
+      - { name: created_after, label: "Only those made after (such as 2026-12-01T00:00:00Z)" }
+    query:
+      filterStatus: "{{ input.status }}"
+      modifiedAfter: "{{ input.modified_after }}"
+      createdAfter: "{{ input.created_after }}"
+      sortField: lastModified
+      sortOrder: desc
+      pageSize: "100"
+    items: value.data
+    output: &quote { id: number, versionNumber: number, jobId: number, jobNo: number, title: text, description: text, quoteDate: text, isSent: boolean, isAccepted: boolean, isDraft: boolean, createdAt: text, lastModified: text, publishedAt: text, dueDate: text, acceptedAt: text, acceptedBy: text, declinedAt: text, receiverFullName: text, totals: record, sections: list }
+  get_quote:
+    label: Get a quote
+    description: "One quote: its job, title, description, dates, who accepted it, its sections and line items, and its totals (subTotal, discount, gst, total)."
+    method: GET
+    path: "/jobs/quotes/{{ input.quote_id }}"
+    inputs:
+      - { name: quote_id, label: "The quote's id", kind: number, required: true }
+    result: value.data
+    output: *quote
+  list_jobs:
+    label: List jobs
+    description: "Jobs by status (Active, Quote Sent, Completed, ...), type, job number or words in them, newest first; each with its customer, site address and main contact; up to 100."
+    method: GET
+    path: /jobs
+    inputs:
+      - { name: status, label: "Only of this status: Active, Completed, Estimate Rejected, Estimate Sent, Inactive, Quote Sent, Quote Rejected, To Price" }
+      - { name: job_type, label: "Only of this type: Quote, Estimate, Charge Up" }
+      - { name: job_no, label: "Only the job of this number" }
+      - { name: search, label: "Only jobs with these words (in the description, number, customer or site)" }
+    query:
+      filterJobStatus: "{{ input.status }}"
+      filterJobType: "{{ input.job_type }}"
+      filterJobNo: "{{ input.job_no }}"
+      filterSearchText: "{{ input.search }}"
+      sortField: createdAt
+      sortOrder: desc
+      pageSize: "100"
+    items: value.data
+    output: &job { id: number, jobNo: text, jobNumber: text, description: text, longDescription: text, createdAt: text, lastModified: text, jobType: text, status: text, customer: record, siteAddress: record, mainContact: record, activeQuote: record, onHold: boolean, archived: boolean, customerReference: text }
+  get_job:
+    label: Get a job
+    description: "One job: its number, description, type, status, customer, site address (address1, suburb, city, region, postcode), main contact and active quote."
+    method: GET
+    path: "/jobs/{{ input.job_id }}"
+    inputs:
+      - { name: job_id, label: "The job's id", kind: number, required: true }
+    result: value.data
+    output: *job
+  create_job:
+    label: Add a job
+    description: "A new job (Quote, Estimate or Charge Up) for a customer and site, with its title and description; or a draft when only the type is known."
+    write: true
+    method: POST
+    path: /jobs
+    inputs:
+      - { name: job_type, label: "Quote, Estimate or Charge Up", required: true }
+      - { name: title, label: Title }
+      - { name: description, label: Description }
+      - { name: customer_id, label: "The customer's id", kind: number }
+      - { name: site_id, label: "The site's id", kind: number }
+      - { name: customer_reference, label: "The customer's order number" }
+      - { name: draft, label: "A draft (when the title, customer or site are not known yet)", kind: boolean }
+    send:
+      jobType: "{{ input.job_type }}"
+      title: "{{ input.title }}"
+      description: "{{ input.description }}"
+      customerId: "{{ input.customer_id }}"
+      siteId: "{{ input.site_id }}"
+      customerReference: "{{ input.customer_reference }}"
+      isDraft: "{{ input.draft }}"
+    result: value.data
+    output: *job
+triggers:
+  quote_accepted:
+    label: A quote accepted
+    description: "Each quote accepted, asked for every few minutes (those changed in the two days before each poll); the job it belongs to is read with Get a job."
+    poll:
+      method: GET
+      path: /jobs/quotes
+      query:
+        filterStatus: accepted
+        modifiedAfter: '{{ format_time(add_time(Coalesce(input.now, Now()), -2, "days"), "%Y-%m-%dT%H:%M:%SZ") }}'
+        pageSize: "100"
+      items: value.data
+      id: string(item.id)
+      every: 5m

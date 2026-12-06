@@ -1,0 +1,61 @@
+format: 2
+name: Last week's unpaid shop orders, in a workbook every Monday
+description: >-
+  Every Monday at 8:00 the Shopify orders of the last seven days are read, and the ones still waiting for money -
+  payment pending or only partly paid - are added to the Unpaid table of an Excel workbook in OneDrive, one row an
+  order. Slack then gets one message: how many orders are unpaid, how much is owed, and the workbook's link. A week
+  with nothing owed says so. Needs: shop (shopify), work (microsoft_365), slack.
+category: Finance
+trigger:
+  # Choose your own time zone: the list comes at 08:00 there, summer and winter.
+  schedule: { every: week, on: [monday], at: "08:00", timezone: America/Chicago }
+# What a test runs on: an event as this trigger gives it.
+sample:
+  scheduled_at: '2026-11-30T14:00:00Z'
+steps:
+  - name: since
+    datetime: { value: '{{ value.scheduled_at }}', subtract: 7d }
+  - name: orders
+    shopify:
+      action: list_orders
+      credential: shop
+      status: any
+      created_at_min: '{{ steps.since.iso }}'
+    retry: { attempts: 3, wait: 30s }
+  # Unpaid: Shopify's financial status is pending or partially_paid.
+  - name: unpaid
+    list:
+      items: '{{ steps.orders }}'
+      filter: >-
+        {{ And(Not(IsMissing(item.financial_status)), item.financial_status exactin ["pending", "partially_paid"]) }}
+  - name: rows
+    for_each:
+      items: '{{ steps.unpaid }}'
+      steps:
+        - name: row
+          microsoft_365:
+            action: add_excel_row
+            credential: work
+            # The workbook's id in OneDrive, and its table: columns Order, Placed, Customer, Status, Total.
+            file_id: your-workbook-id
+            table: Unpaid
+            values:
+              - '{{ item.name }}'
+              - '{{ If(Not(IsMissing(item.created_at)), Mid(item.created_at, 1, 10), "") }}'
+              - '{{ If(And(Not(IsMissing(item.email)), (item.email <> Blank())), item.email, "") }}'
+              - '{{ item.financial_status }}'
+              - '{{ Value(item.total_price) }}'
+          retry: { attempts: 3, wait: 15s }
+  - name: owed
+    set:
+      count: '{{ Len(steps.unpaid) }}'
+      total: '{{ Round(Sum(ForAll(steps.unpaid As o, Value(o.total_price))), 2) }}'
+  - name: tell
+    slack:
+      action: send
+      credential: slack
+      channel: "#finance"
+      text: >-
+        {{ If((steps.owed.count = 0), "No unpaid orders from the last 7 days.", (((Text(steps.owed.count) & " unpaid orders from the last 7 days, ") & Text(steps.owed.total, "0.00")) & " owed.")) }} Workbook:
+        https://example.sharepoint.com/unpaid-orders
+    retry: { attempts: 3, wait: 10s }

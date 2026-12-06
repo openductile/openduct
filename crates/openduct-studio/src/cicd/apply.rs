@@ -338,6 +338,8 @@ async fn one(
     if let Some(definition) = &p.definition
         && matches!(p.action, Action::Create | Action::Update)
     {
+        // Its steps' packages, installed now: never during a run.
+        crate::packages::ensure(state, definition);
         let hash = state
             .model
             .keep_definition(&access.workspace.id, definition)

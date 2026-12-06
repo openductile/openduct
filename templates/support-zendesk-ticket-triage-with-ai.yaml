@@ -1,0 +1,83 @@
+format: 2
+name: New Zendesk tickets sorted by AI, sent to the right group, with a draft reply
+description: >-
+  Zendesk is asked every five minutes for new tickets. An AI model reads each one and names its topic (billing, bug,
+  outage or other) and urgency; a fixed rule then routes it - billing to the billing group, bugs and outages to the
+  technical group, the rest to the general queue - and a high or urgent ticket is marked so. A second AI call drafts
+  a reply, added to the ticket as an internal note for the agent to check and send: nothing reaches the customer on
+  its own. Needs: zendesk (the trigger and the note), zendesk_api (a basic credential for moving a ticket to a group:
+  your agent e-mail followed by /token as the user name, an API token as the password), and an AI credential (model).
+category: Support
+trigger:
+  zendesk: { when: new_ticket, credential: zendesk, every: 5m }
+# What a test runs on: a ticket as this trigger gives it.
+sample:
+  id: 5521
+  subject: Charged twice for November
+  description: My card shows two charges for the November plan. Please refund one of them.
+  status: new
+  priority: null
+  created_at: '2026-11-27T10:00:00Z'
+steps:
+  - name: read
+    ai:
+      credential: model
+      system: >-
+        You sort support tickets. Answer with the ticket's topic - billing (charges, invoices, refunds, plans), bug
+        (something does not work as it should), outage (the service is down or unreachable for them), or other - and
+        its urgency: low, normal, high or urgent.
+      prompt: "Subject: {{ value.subject }}\n\n{{ value.description }}"
+      schema:
+        type: object
+        properties:
+          topic: { type: string, enum: [billing, bug, outage, other] }
+          urgency: { type: string, enum: [low, normal, high, urgent] }
+        required: [topic, urgency]
+      max_tokens: 100
+    retry: { attempts: 2, wait: 15s }
+  # The model's answer, read; then the route: billing, technical (a bug or an outage), or other.
+  - name: answer
+    set:
+      topic: '{{ If(steps.read.json.topic <> Blank(), steps.read.json.topic, "other") }}'
+      urgency: '{{ If(steps.read.json.urgency <> Blank(), steps.read.json.urgency, "normal") }}'
+  - name: route
+    set:
+      to: >-
+        {{ If(steps.answer.topic = "billing", "billing", If(steps.answer.topic exactin ["bug", "outage"],
+        "technical", "other")) }}
+  - name: group
+    set:
+      # Your groups' ids: Zendesk's Admin Center, under Team, Groups.
+      id: '{{ Switch(steps.route.to, "billing", 360001000001, "technical", 360001000002, 360001000003) }}'
+  - name: assign
+    http:
+      method: PUT
+      # Your Zendesk subdomain.
+      url: 'https://your-subdomain.zendesk.com/api/v2/tickets/{{ value.id }}.json'
+      credential: zendesk_api
+      json:
+        ticket:
+          group_id: '{{ steps.group.id }}'
+          priority: '{{ steps.answer.urgency }}'
+          # Added to the tags the ticket has already.
+          additional_tags: ["ai-triaged", 'topic-{{ steps.answer.topic }}']
+      sample: { ticket: { id: 5521, group_id: 360001000001, priority: normal } }
+    retry: { attempts: 3, wait: 15s }
+  - name: draft
+    ai:
+      credential: model
+      system: >-
+        You draft replies for a support agent to check before sending. Be brief, kind and specific; say what happens
+        next; never promise a refund, a date or a fix that the ticket does not already confirm. Plain text, no
+        greeting line longer than "Hello,".
+      prompt: "Topic: {{ steps.answer.topic }}. Urgency: {{ steps.answer.urgency }}.\n\nSubject: {{ value.subject }}\n\n{{ value.description }}"
+      max_tokens: 400
+    retry: { attempts: 2, wait: 15s }
+  - name: note
+    zendesk:
+      action: answer_ticket
+      credential: zendesk
+      ticket_id: '{{ value.id }}'
+      text: "Draft reply (AI, {{ steps.answer.topic }} / {{ steps.answer.urgency }}) - check before sending:\n\n{{ steps.draft.text }}"
+      public: false
+    retry: { attempts: 3, wait: 15s }

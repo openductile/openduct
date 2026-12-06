@@ -1,5 +1,6 @@
 # Copyright 2026 Ductile AI, Inc
 # SPDX-License-Identifier: Apache-2.0
+format: 2
 app: linkedin
 name: LinkedIn
 category: social
@@ -49,15 +50,20 @@ actions:
       - { name: link_title, label: "The article's title (needed with a link)" }
       - { name: link_description, label: "A line about the article" }
       - { name: visibility, label: "PUBLIC (the default) or CONNECTIONS" }
+      - name: formatted
+        label: "The text is written in LinkedIn's own marks (sent as it is)"
+        description: "Such as a mention written as LinkedIn's {mention|...}; otherwise ( ) [ ] { } < > @ * _ ~ | \\ and a # that starts no hashtag are kept as written"
+        kind: boolean
     send:
-      author: "{{ has(input.organization_id) && input.organization_id != null ? 'urn:li:organization:' + input.organization_id : 'urn:li:person:' + credential.person_id }}"
-      commentary: "{{ input.text }}"
-      visibility: "{{ has(input.visibility) && input.visibility != null ? input.visibility : 'PUBLIC' }}"
+      author: '{{ If(And(Not(IsMissing(input.organization_id)), (input.organization_id <> Blank())), If(IsBlank(input.organization_id), Blank(), "urn:li:organization:" & input.organization_id), If(IsBlank(credential.person_id), Blank(), "urn:li:person:" & credential.person_id)) }}'
+      # LinkedIn reads these characters as its own marks unless escaped (its little text format); #word stays a hashtag.
+      commentary: '{{ If(If(IsBlank(input.formatted), false, input.formatted), input.text, regex_replace(regex_replace(input.text, "([|{}@\[\]()<>\\*_~])", "\$1"), "#([^\p{L}\p{N}_]|$)", "\#$1")) }}'
+      visibility: '{{ If(And(Not(IsMissing(input.visibility)), (input.visibility <> Blank())), input.visibility, "PUBLIC") }}'
       distribution:
         feedDistribution: MAIN_FEED
         targetEntities: []
         thirdPartyDistributionChannels: []
-      content: "{{ !has(input.link) || input.link == null ? null : {'article': {'source': input.link, 'title': has(input.link_title) ? input.link_title : null, 'description': has(input.link_description) ? input.link_description : null} } }}"
+      content: "{{ If(Or(Not(Not(IsMissing(input.link))), (input.link = Blank())), Blank(), If(IsBlank(input.link), Blank(), { article: { source: input.link, title: If(Not(IsMissing(input.link_title)), input.link_title, Blank()), description: If(Not(IsMissing(input.link_description)), input.link_description, Blank()) } })) }}"
       lifecycleState: PUBLISHED
       isReshareDisabledByAuthor: false
     # LinkedIn answers 201 with nothing but the new post's id, in a header.
@@ -66,7 +72,7 @@ actions:
     label: Remove a post
     write: true
     method: DELETE
-    path: "/rest/posts/{{ input.post_id.replace(':', '%3A') }}"
+    path: '/rest/posts/{{ If(IsBlank(input.post_id), Blank(), Substitute(input.post_id, ":", "%3A")) }}'
     headers: { LinkedIn-Version: "202611", X-Restli-Protocol-Version: 2.0.0, X-RestLi-Method: DELETE }
     inputs:
       - { name: post_id, label: "The post's id, such as urn:li:share:6844785523593134080", required: true }

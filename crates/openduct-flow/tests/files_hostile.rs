@@ -1,7 +1,8 @@
 // Copyright 2026 Ductile AI, Inc
 // SPDX-License-Identifier: Apache-2.0
 
-//! Files a run did not make are hostile input: PDFs, spreadsheets, CSV, web pages, JSON and multipart forms, each
+//! Files a run did not make are hostile input: PDFs, spreadsheets, documents, calendars, CSV, web pages, JSON and
+//! multipart forms, each
 //! mutated at random (with a fixed seed) and read - every one must give back an answer or a reason, without a panic
 //! and in a moment.
 
@@ -18,6 +19,15 @@ use std::time::{Duration, Instant};
 const PDF: &[u8] = include_bytes!("fixtures/invoice.pdf");
 const XLS: &[u8] = include_bytes!("fixtures/orders.xls");
 const XLSX: &[u8] = include_bytes!("fixtures/orders.xlsx");
+const ODS: &[u8] = include_bytes!("fixtures/orders.ods");
+const DOCX: &[u8] = include_bytes!("fixtures/order.docx");
+const RTF: &[u8] = include_bytes!("fixtures/order.rtf");
+const ICS: &[u8] =
+    b"BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VTIMEZONE\r\nTZID:Europe/Berlin\r\nEND:VTIMEZONE\r\n\
+BEGIN:VEVENT\r\nUID:1@example.com\r\nSUMMARY;LANGUAGE=en:Fit \"the\" kitchen\\, day 1\r\n  \
+ and more\r\nDTSTART;TZID=Europe/Berlin:20261208T090000\r\nDURATION:PT3H\r\nRRULE:FREQ=WEEKLY;COUNT=2\r\n\
+ATTENDEE;CN=\"Ada; L\";PARTSTAT=ACCEPTED:mailto:ada@example.com\r\nBEGIN:VALARM\r\nACTION:DISPLAY\r\n\
+END:VALARM\r\nEND:VEVENT\r\nBEGIN:VEVENT\r\nDTSTART;VALUE=DATE:20261224\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
 
 /// A small random number maker, the same every run.
 struct Random(u64);
@@ -104,6 +114,10 @@ fn damaged_pdfs_spreadsheets_and_texts_are_refused_or_read_never_followed() {
     drive("pdf", PDF, 400, extract("pdf"));
     drive("xls", XLS, 300, extract("xls"));
     drive("xlsx", XLSX, 400, extract("xlsx"));
+    drive("ods", ODS, 400, extract("ods"));
+    drive("docx", DOCX, 400, extract("docx"));
+    drive("rtf", RTF, 2_000, extract("rtf"));
+    drive("ics", ICS, 2_000, extract("ics"));
     drive(
         "csv",
         b"id,note\r\n1,\"a, b\"\n2,\"say \"\"hi\"\"\"\n",
@@ -138,4 +152,15 @@ fn a_seed_reads_as_it_should_so_the_mutations_start_from_something_real() {
     assert!(xlsx.to_json().contains("Summary"));
     let xls = openduct_flow::files::extract_bytes(XLS.to_vec(), "x.xls", "", None).unwrap();
     assert!(xls.to_json().contains("Ada Lovelace"));
+    let ods = openduct_flow::files::extract_bytes(ODS.to_vec(), "x.ods", "", None).unwrap();
+    assert!(ods.to_json().contains("Grüße"));
+    let docx = openduct_flow::files::extract_bytes(DOCX.to_vec(), "x.docx", "", None).unwrap();
+    assert!(docx.to_json().contains("Order A-1042"));
+    let rtf = openduct_flow::files::extract_bytes(RTF.to_vec(), "x.rtf", "", None).unwrap();
+    assert!(rtf.to_json().contains("Order A-1042"));
+    let ics = openduct_flow::files::extract_bytes(ICS.to_vec(), "x.ics", "", None)
+        .unwrap()
+        .to_json();
+    assert!(ics.contains("Fit \\\"the\\\" kitchen, day 1 and more"), "{ics}");
+    assert!(ics.contains("\"count\":2"), "{ics}");
 }

@@ -27,12 +27,24 @@ use rskafka::record::Record;
 const OPENDUCT: &str = env!("CARGO_BIN_EXE_openduct");
 const SECRET: &str = "a-cluster-secret-for-tests";
 
+/// A port a broker can be stopped on and started on again. Never one the system gives an outgoing connection
+/// (from 32768 on Linux, from 49152 on macOS): while a broker is down, a connection another broker makes can be
+/// given its port, and the start again fails with "address already in use".
 fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    const FIRST: u32 = 20_000;
+    const PORTS: u32 = 12_000;
+    loop {
+        // Each test program starts somewhere of its own, so two running at once seldom meet.
+        let step = std::process::id()
+            .wrapping_mul(97)
+            .wrapping_add(NEXT.fetch_add(1, Ordering::Relaxed));
+        let port = u16::try_from(FIRST + step % PORTS).unwrap();
+        if TcpListener::bind(("127.0.0.1", port)).is_ok() {
+            return port;
+        }
+    }
 }
 
 struct Cluster {
@@ -1007,6 +1019,7 @@ async fn a_transaction_spans_three_brokers_and_is_finished_by_another_when_its_c
     cluster.partition_leaders("ledger", 3).await;
 
     let coordinator;
+    let producer_id;
     {
         let mut t = Transactor {
             cluster: &cluster,
@@ -1016,6 +1029,7 @@ async fn a_transaction_spans_three_brokers_and_is_finished_by_another_when_its_c
         };
         t.init().await;
         assert_eq!(t.epoch, 0);
+        producer_id = t.producer_id;
         // The cluster's transactional ids are shared out over its brokers: not one broker coordinates them all.
         let mut coordinators = std::collections::BTreeSet::new();
         for id in [
@@ -1059,11 +1073,22 @@ async fn a_transaction_spans_three_brokers_and_is_finished_by_another_when_its_c
         producer_id: -1,
         epoch: -1,
     };
-    // Another broker coordinates the id now, and knows what the first one knew: the producer comes back, is
-    // given the next epoch, and what it had left open is aborted - on every partition, wherever it is led now.
+    // Another broker coordinates the id now, and knows what the first one knew: the producer comes back with the
+    // same producer id and a later epoch, and what it had left open is aborted - on every partition, wherever it
+    // is led now. The epoch is 1 or more, not exactly 1: init raises the epoch and stores the abort before it
+    // writes the markers, so when a partition has no leader yet just after the kill (or the answer is lost) the
+    // client asks again, and the second init raises it once more - as Kafka's coordinator does.
     assert_ne!(t.coordinator().await, coordinator);
     t.init().await;
-    assert_eq!(t.epoch, 1, "the id's producer and epoch outlived the coordinator");
+    assert_eq!(
+        t.producer_id, producer_id,
+        "the id's producer outlived the coordinator"
+    );
+    assert!(
+        t.epoch >= 1,
+        "the id's epoch outlived the coordinator, and rose: {}",
+        t.epoch
+    );
     assert_eq!(
         t.committed("ledger").await,
         [["first-0"], ["first-1"], ["first-2"]]

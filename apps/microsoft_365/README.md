@@ -86,7 +86,7 @@ Mail, calendar and Excel (`microsoft_365`):
 
 The **Files on a server or a folder** step (`storage`) and its trigger take a Microsoft 365 credential: files in the
 person's OneDrive (`drive: me`, the default), another drive (its id), or a SharePoint site's document library
-(`drive: site:<the site's id>`) - see [the studio's guide](../../docs/studio.md#stores-and-drives-over-their-own-apis).
+(`drive: site:<the site's id>`) - see [the studio's guide](../../docs/studio/storage.md#stores-and-drives-over-their-own-apis).
 
 SharePoint - a site is named by its id, which **Look up a SharePoint site** gives from the site's address:
 
@@ -100,6 +100,13 @@ SharePoint - a site is named by its id, which **Look up a SharePoint site** give
 - **List files in a SharePoint library** (`list_library_files`: at the top of the site's library or in a folder
   path), **Find files in a SharePoint library** (`find_library_files`), **Get a sharing link to a SharePoint file**
   (`share_library_file`: to view or edit, for the organization or anyone).
+- **Look up a file in a SharePoint library** (`get_library_file`): its name, link, size, who put it there and when,
+  and its `sharepointIds` - the library's `listId` and the file's `listItemId`, for **Change a SharePoint list item**
+  to set the file's own columns (an approval status, say).
+- **Download a file from a SharePoint library** (`download_library_file`): kept by the run as a file - or, with
+  `as_pdf`, a Word, PowerPoint or other Office file turned into a PDF by Microsoft first.
+- **Download a file from OneDrive** (`download_drive_file`): a file of the signed-in person's OneDrive by its path
+  (`Policies/Leave.docx`), as it is or, with `as_pdf`, turned into a PDF by Microsoft (files up to 2 MB).
 
 Microsoft Entra ID (`microsoft_entra_admin` or `microsoft_entra_app`):
 
@@ -142,7 +149,8 @@ A search (`search`) of users or groups is sent with `ConsistencyLevel: eventual`
 
 ## Tested
 
-Recorded exchanges from Microsoft's documented requests and answers (`tests/`), with made-up values. Not yet run
-against a live account.
+Not run against a live account; tested against recorded exchanges.
 
-Triggers are tested with recorded exchanges (`tests/trigger_*.yaml`); none was run against a live account.
+Recorded exchanges from Microsoft's documented requests and answers (`tests/`), with made-up values.
+
+Triggers are tested with recorded exchanges (`tests/trigger_*.yaml`).

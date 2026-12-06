@@ -4,7 +4,7 @@ OpenDuct is a Kafka-protocol broker written in Rust. That choice decides where i
 
 - **No garbage collector.** Nothing stops the world to tidy memory, so the time a write takes does not jump now and
   then, and memory stays where it is set.
-- **Small.** One binary - 11 MB as a broker alone - that starts listening in about 6 ms and idles in 9-11 MiB.
+- **Small.** One binary - 14 MB as a broker alone - that starts listening in about 12 ms and idles in 10.5-13 MiB.
 - **Memory-safe.** `unsafe` is forbidden in every OpenDuct crate, and the broker alone has no C in it, so a malformed
   request cannot become a memory error.
 - **Bounded.** Request size, request memory, connections, fetch size and every wait have a limit. A client that
@@ -167,8 +167,8 @@ can find the nearest ones to a question.
 
 ### Events in and out of AI agents
 
-An agent built in code - with LangGraph, or any other framework - reads its work from a topic and writes what it
+An agent built in code - with any agent library - reads its work from a topic and writes what it
 did to another, with any Kafka client. Work is not lost when the agent restarts, two agents can share a busy topic,
 and what each did stays on record for people and other programs to read.
 
-- Relies on: consumer groups; durable topics; any Kafka client ([comparison](comparison.md#ai-frameworks-langgraph-and-langchain)).
+- Relies on: consumer groups; durable topics; any Kafka client ([comparison](comparison.md#agent-libraries)).

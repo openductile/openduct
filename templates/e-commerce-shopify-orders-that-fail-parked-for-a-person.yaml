@@ -1,0 +1,61 @@
+format: 2
+name: Park Shopify orders your system could not take, for a person to look at
+description: >-
+  Each paid Shopify order is written to your order database. When that fails - the database is down, a product is
+  missing, a field is too long - it is tried again five times over about twenty minutes; one that still fails is not
+  lost and not retried forever: it is parked in a dead letters table, whole, with the error, the number of tries and
+  when, and the team is told once in Slack with the order and what went wrong. Fix the cause, then load the parked
+  order (its body is the order exactly as Shopify sent it). Nothing is sent to a model. Needs: a Shopify credential
+  called shopify, a PostgreSQL credential called orders_db with orders and shopify_dead_letters tables, and a Slack
+  credential called slack.
+category: E-commerce
+trigger:
+  shopify: { when: order_paid, credential: shopify }
+# What a test runs on: an order as Shopify sends it.
+sample:
+  id: 5891204571234
+  name: "#1442"
+  email: sam.okafor@example.com
+  created_at: "2026-12-04T09:12:44+00:00"
+  currency: GBP
+  total_price: "159.00"
+  line_items:
+    - { sku: LAMP-OAK-01, title: Oak table lamp, quantity: 1, price: "129.00" }
+    - { sku: SHADE-LIN-30, title: Linen shade 30 cm, quantity: 1, price: "30.00" }
+steps:
+  - name: saved
+    postgres:
+      credential: orders_db
+      transaction: true
+      statements:
+        - sql: >-
+            INSERT INTO orders (shop_id, number, email, currency, total, placed_at)
+            VALUES (:id, :number, :email, :currency, :total, :placed) ON CONFLICT (shop_id) DO NOTHING
+          params: { id: "{{ id }}", number: "{{ name }}", email: "{{ Lower(email) }}", currency: "{{ currency }}", total: "{{ Value(total_price) }}", placed: "{{ created_at }}" }
+        - sql: >-
+            INSERT INTO order_lines (shop_id, sku, title, qty, price)
+            SELECT :id, l.sku, l.title, l.quantity, l.price::numeric FROM jsonb_to_recordset(:lines::jsonb) AS l(sku text, title text, quantity int, price text)
+            ON CONFLICT DO NOTHING
+          params: { id: "{{ id }}", lines: "{{ to_json(line_items) }}" }
+    # Each wait twice the one before: 1, 2, 4, 5 and 5 minutes.
+    retry: { attempts: 6, wait: 1m }
+    on_error: continue
+  - name: failed
+    if:
+      when: "{{ Not(IsBlank(steps.saved.error)) }}"
+      then:
+        - name: parked
+          postgres:
+            credential: orders_db
+            sql: >-
+              INSERT INTO shopify_dead_letters (shop_id, topic, body, error, tries, failed_at)
+              VALUES (:id, 'orders/paid', :body::jsonb, :error, 6, now())
+            params: { id: "{{ id }}", body: "{{ to_json(value) }}", error: "{{ steps.saved.error }}" }
+          retry: { attempts: 3, wait: 1m }
+        - name: told
+          slack:
+            action: send
+            credential: slack
+            channel: "#orders"
+            text: '{{ ":warning: Order " & name & " could not be saved after six tries and is parked: " & steps.saved.error }}'
+          retry: { attempts: 3, wait: 10s }

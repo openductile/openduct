@@ -1,3 +1,4 @@
+format: 2
 name: Research each new signup your app announces on Redis
 description: >-
   Your app publishes each signup on a Redis channel ({"email", "name", "plan"}). For a work address, this reads the
@@ -16,11 +17,14 @@ sample:
 steps:
   - name: who
     set:
-      domain: "value.email == null || !value.email.contains('@') ? null : value.email.split('@')[1].lowerAscii()"
+      domain: >-
+        {{ If(Or(value.email = Blank(), Not(contains(value.email, "@"))), Blank(), Lower(Split(value.email,
+        "@")[1])) }}
   # Free mail says nothing about a company.
   - where: >-
-      steps.who.domain != null && !(steps.who.domain in ['gmail.com', 'googlemail.com', 'yahoo.com', 'outlook.com',
-      'hotmail.com', 'live.com', 'icloud.com', 'me.com', 'aol.com', 'proton.me', 'protonmail.com', 'gmx.com', 'mail.com'])
+      {{ And(steps.who.domain <> Blank(), Not(steps.who.domain exactin ["gmail.com", "googlemail.com", "yahoo.com",
+      "outlook.com", "hotmail.com", "live.com", "icloud.com", "me.com", "aol.com", "proton.me", "protonmail.com",
+      "gmx.com", "mail.com"])) }}
   - name: home
     http:
       url: "https://{{ steps.who.domain }}"
@@ -34,9 +38,9 @@ steps:
         servicing included.</p><p>Founded 2019. 60 people in Denver and Austin.</p></body></html>
     retry: { attempts: 2, wait: 10s }
   - name: page
-    convert: { format: html, text: "{{ steps.home.status < 400 ? string(steps.home.body) : '' }}", name: home.html }
+    convert: { format: html, text: '{{ If((steps.home.status < 400), Text(steps.home.body), "") }}', name: home.html }
   - name: words
-    extract_file: { file: steps.page, format: html }
+    extract_file: { file: '{{ steps.page }}', format: html }
   - name: research
     agent:
       credential: model
@@ -47,7 +51,7 @@ steps:
         Fit is 0 to 100: higher for businesses with staff on the road or in shifts.
       input: >-
         Signup: {{ value.name }} <{{ value.email }}>, plan {{ value.plan }}. Site: https://{{ steps.who.domain }}
-        Home page ({{ steps.words.title }}): {{ steps.words.text.substring(0, math.least(size(steps.words.text), 6000)) }}
+        Home page ({{ steps.words.title }}): {{ Mid(steps.words.text, 1, Min(Len(steps.words.text), 6000) - 0) }}
       tools:
         - name: page
           description: "The HTML of one page of the company's site, by its path (as /about)."
@@ -57,7 +61,7 @@ steps:
               path: { type: string, description: "The page's path, starting with /" }
             required: [path]
           http:
-            url: "https://{{ steps.who.domain }}{{ args.path.startsWith('/') ? args.path : '/' + args.path }}"
+            url: 'https://{{ steps.who.domain }}{{ If(StartsWith(args.path, "/"), args.path, ("/" & args.path)) }}'
             response: text
             timeout: 20s
       allow: [page]
@@ -83,8 +87,8 @@ steps:
         - "{{ value.name }}"
         - "{{ steps.who.domain }}"
         - "{{ value.plan }}"
-        - "{{ has(steps.research.json.does) ? steps.research.json.does : steps.research.text }}"
-        - "{{ has(steps.research.json.size) ? steps.research.json.size : 'unknown' }}"
-        - "{{ has(steps.research.json.fit) ? steps.research.json.fit : '' }}"
-        - "{{ has(steps.research.json.opener) ? steps.research.json.opener : '' }}"
+        - "{{ If(Not(IsMissing(steps.research.json.does)), steps.research.json.does, steps.research.text) }}"
+        - '{{ If(Not(IsMissing(steps.research.json.size)), steps.research.json.size, "unknown") }}'
+        - '{{ If(Not(IsMissing(steps.research.json.fit)), steps.research.json.fit, "") }}'
+        - '{{ If(Not(IsMissing(steps.research.json.opener)), steps.research.json.opener, "") }}'
     retry: { attempts: 3, wait: 30s }

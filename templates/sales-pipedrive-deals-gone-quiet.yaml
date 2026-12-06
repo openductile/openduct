@@ -1,0 +1,70 @@
+format: 2
+name: Pipedrive deals with no activity for two weeks, to each owner
+description: >-
+  Every Monday at 8:30, read the open deals in Pipedrive and tell each owner in Slack which of theirs have had no
+  activity for fourteen days or more - the largest first, with the stage, the value and a link - so the week starts
+  with the deals that are slipping. An owner with none gets nothing. Needs: pipedrive (a query credential: api_token,
+  from your Pipedrive personal preferences), slack.
+category: Sales
+trigger:
+  schedule: { every: week, on: [monday], at: "08:30", timezone: America/New_York }
+# What a test runs on: an event as this trigger gives it.
+sample:
+  scheduled_at: "2026-11-30T13:30:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: your Pipedrive address, and where a deal with no owner in Slack goes.
+      pipedrive: '{{ "https://your-company.pipedrive.com" }}'
+      fallback: '{{ "#sales" }}'
+      quiet_days: "14"
+  - name: deals
+    http:
+      url: "{{ steps.settings.pipedrive }}/api/v1/deals"
+      credential: pipedrive
+      query:
+        status: open
+        limit: "500"
+      sample:
+        data:
+          - { id: 301, title: Northwind annual plan, value: 24000, currency: USD, stage_id: 3, owner_name: Dana Kim, last_activity_date: "2026-11-02", update_time: "2026-11-03 10:00:00" }
+          - { id: 302, title: Lee Bakery starter, value: 1800, currency: USD, stage_id: 2, owner_name: Dana Kim, last_activity_date: "2026-11-26", update_time: "2026-11-26 09:00:00" }
+          - { id: 303, title: Contoso pilot, value: 9000, currency: USD, stage_id: 4, owner_name: Leo Park, last_activity_date: null, update_time: "2026-10-30 15:00:00" }
+    retry: { attempts: 3, wait: 15s }
+  - name: quiet
+    javascript: |
+      const now = Date.parse(value.scheduled_at);
+      const limit = Number(steps.settings.quiet_days);
+      // A deal's last sign of life: its last activity, or failing that its last change.
+      const last = (d) => Date.parse((d.last_activity_date || String(d.update_time || "").slice(0, 10)) + "T00:00:00Z");
+      const byOwner = {};
+      for (const d of (steps.deals.body && steps.deals.body.data) || []) {
+        const t = last(d);
+        if (!Number.isFinite(t)) continue;
+        const days = Math.floor((now - t) / 86400000);
+        if (days < limit) continue;
+        const owner = d.owner_name || "";
+        (byOwner[owner] = byOwner[owner] || []).push({ id: d.id, title: d.title, value: d.value || 0, currency: d.currency || "", days });
+      }
+      return Object.entries(byOwner).map(([owner, deals]) => {
+        deals.sort((a, b) => b.value - a.value);
+        const lines = deals.map((d) =>
+          "- <" + steps.settings.pipedrive + "/deal/" + d.id + "|" + d.title + "> - " + d.value + " " + d.currency + ", " + d.days + " days with no activity");
+        return {
+          owner,
+          // A Slack channel named after the owner is one way to reach them; put a member id or a channel here.
+          channel: steps.settings.fallback,
+          text: (owner || "No owner") + ": " + deals.length + " deal" + (deals.length === 1 ? "" : "s") + " gone quiet\n" + lines.join("\n"),
+        };
+      });
+  - name: each_owner
+    for_each:
+      items: '{{ steps.quiet }}'
+      steps:
+        - name: tell
+          slack:
+            credential: slack
+            channel: "{{ item.channel }}"
+            text: "{{ item.text }}"
+          retry: { attempts: 3, wait: 10s }
+          on_error: continue

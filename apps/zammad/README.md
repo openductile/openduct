@@ -57,8 +57,10 @@ words.
 
 ## Tested
 
-Recorded exchanges (`tests/`) made from the documented requests and answers, with made-up values; the webhook
-deliveries are signed as Zammad documents, with a tool of our own. Not run against a live Zammad.
+Not run against a live account; tested against recorded exchanges.
+
+Recorded exchanges (`tests/`) made from the documented requests and answers, with made-up values; the webhook deliveries
+are signed as Zammad documents, with a tool of our own.
 
 ```sh
 openduct app check apps/zammad --bar 80

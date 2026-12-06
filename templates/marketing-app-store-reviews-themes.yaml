@@ -1,3 +1,4 @@
+format: 2
 name: New App Store reviews in Airtable, with the themes in Slack
 description: >-
   Every six hours, read the newest reviews of an app - yours, or a competitor's - from the App
@@ -39,8 +40,8 @@ steps:
             version: e["im:version"] ? e["im:version"].label : "", title: e.title.label, text: e.content.label,
           }));
         state.seen = [...reviews.map((r) => r.id), ...(state.seen || [])].slice(0, 500);
-        return { reviews, texts: reviews.map((r) => `${r.title}. ${r.text}`) };
-  - where: size(steps.fresh.reviews) > 0
+        return { reviews, texts: reviews.map((r) => r.title + ". " + r.text) };
+  - where: '{{ Len(steps.fresh.reviews) > 0 }}'
   - name: vectors
     embed:
       credential: model
@@ -61,12 +62,12 @@ steps:
         if (g) g.push(i); else groups.push([i]);
       });
       const repeated = groups.filter((g) => g.length > 1)
-        .map((g) => `${g.length} reviews say much the same: "${reviews[g[0]].title}" (${g.map((i) => reviews[i].rating + "★").join(", ")})`);
-      const low = reviews.filter((r) => r.rating <= 2).map((r) => `${r.rating}★ ${r.title}: ${r.text}`);
+        .map((g) => g.length + " reviews say much the same: \"" + reviews[g[0]].title + "\" (" + g.map((i) => reviews[i].rating + "★").join(", ") + ")");
+      const low = reviews.filter((r) => r.rating <= 2).map((r) => r.rating + "★ " + r.title + ": " + r.text);
       return { repeated, low, any: repeated.length + low.length > 0 };
   - name: each
     for_each:
-      items: steps.fresh.reviews
+      items: '{{ steps.fresh.reviews }}'
       steps:
         - name: record
           airtable:
@@ -85,12 +86,10 @@ steps:
           retry: { attempts: 3, wait: 10s }
   - name: tell
     if:
-      when: steps.themes.any
+      when: '{{ steps.themes.any }}'
       then:
         - slack:
             credential: slack
             channel: "#product"
             text: >-
-              {{ size(steps.fresh.reviews) }} new App Store reviews.{{ size(steps.themes.repeated) > 0 ? '\nThemes: '
-              + steps.themes.repeated.join('; ') : '' }}{{ size(steps.themes.low) > 0 ? '\nLow ratings:\n'
-              + steps.themes.low.join('\n') : '' }}
+              {{ Len(steps.fresh.reviews) }} new App Store reviews.{{ If((Len(steps.themes.repeated) > 0), (Char(10) & "Themes: " & Concat(steps.themes.repeated, Value, "; ")), "") }}{{ If((Len(steps.themes.low) > 0), (Char(10) & "Low ratings:" & Char(10) & Concat(steps.themes.low, Value, Char(10))), "") }}

@@ -1,0 +1,63 @@
+format: 2
+name: Back up an Airtable base to Google Drive every night
+description: >-
+  Every night each table of your Airtable base is read in full - up to 10,000 records a table - and saved to Google
+  Drive as a JSON file holding its fields (their names and types) and every record, in a folder for that night
+  (airtable-<base>-2026-12-04). Folders older than the days you keep go to Drive's bin, where they stay 30 days more.
+  Attachments are kept as their Airtable links, which expire: download the ones you need. A night holds up to 18
+  tables and about 30 MB in all. Nothing is sent to a model. Needs: an Airtable credential called airtable (a token
+  that may read the base's records and schema), and a Google Drive credential called drive.
+category: Data
+trigger:
+  schedule: { cron: "15 2 * * *", timezone: Europe/London }
+# What a test runs on: the time the run was due.
+sample:
+  scheduled_at: "2026-12-04T02:15:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the base (its id, app..., in its address), the Drive folder the nightly folders go
+      # in (its id, the end of its address), how many nights to keep, and your time zone (as the trigger's).
+      base: '{{ "appX1y2Z3w4V5u6T" }}'
+      folder: '{{ "1BackupsFolderId" }}'
+      keep_days: "{{ 30 }}"
+      zone: '{{ "Europe/London" }}'
+  - name: night
+    set:
+      name: '{{ "airtable-" & steps.settings.base & "-" & format_time(scheduled_at, "%Y-%m-%d", steps.settings.zone) }}'
+      cutoff: '{{ format_time(add_time(scheduled_at, -steps.settings.keep_days, "days"), "%Y-%m-%dT%H:%M:%SZ") }}'
+  - name: tables
+    airtable: { action: list_tables, credential: airtable, base_id: "{{ steps.settings.base }}" }
+    retry: { attempts: 3, wait: 1m }
+  - name: kept_in
+    google_drive: { action: make_folder, credential: drive, name: "{{ steps.night.name }}", parent_id: "{{ steps.settings.folder }}" }
+    retry: { attempts: 3, wait: 1m }
+  - name: saved
+    for_each:
+      items: "{{ FirstN(steps.tables, 18) }}"
+      steps:
+        - name: records
+          airtable: { action: list_records, credential: airtable, base_id: "{{ steps.settings.base }}", table: "{{ item.id }}" }
+          retry: { attempts: 3, wait: 1m }
+        - name: as_file
+          convert:
+            format: json
+            data: '{{ { base: steps.settings.base, table: item.name, table_id: item.id, saved_at: scheduled_at, fields: item.fields, count: CountRows(steps.records), records: steps.records } }}'
+            name: '{{ Substitute(Substitute(item.name, "/", "-"), "\", "-") & ".json" }}'
+        - name: stored
+          google_drive: { action: upload_file, credential: drive, file: "{{ steps.as_file }}", folder_id: "{{ steps.kept_in.id }}" }
+          retry: { attempts: 3, wait: 1m }
+  # Nights older than those kept: to the bin.
+  - name: old
+    google_drive:
+      action: find_files
+      credential: drive
+      q: '{{ "''" & steps.settings.folder & "'' in parents and mimeType = ''application/vnd.google-apps.folder'' and name contains ''airtable-" & steps.settings.base & "-'' and createdTime < ''" & steps.night.cutoff & "'' and trashed = false" }}'
+    retry: { attempts: 3, wait: 1m }
+  - name: binned
+    for_each:
+      items: "{{ Coalesce(steps.old, []) }}"
+      steps:
+        - name: to_bin
+          google_drive: { action: trash_file, credential: drive, file_id: "{{ item.id }}" }
+          retry: { attempts: 3, wait: 1m }

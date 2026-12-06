@@ -1,0 +1,112 @@
+format: 2
+name: Keep a website's pages fresh in Qdrant each week - changed pages indexed again, removed ones dropped
+description: >-
+  Every Sunday Firecrawl lists your site's pages and reads each as clean text. A fingerprint of each page's text
+  (its SHA-256) is compared here with last week's: only new and changed pages are cut into passages at their
+  headings and made into vectors again, in the Qdrant collection website, each passage with the page's address
+  and title; a page that is no longer on the site is taken out. Unchanged pages cost no vectors. A page that could
+  not be read this week keeps its passages, and a week where the site lists no pages changes nothing. The
+  collection is ready for "Answer from documents kept in Qdrant". Needs: a bearer credential called firecrawl (your
+  Firecrawl API key), an AI credential called model with an embedding model, and a Qdrant credential called
+  vectors.
+category: AI
+trigger:
+  schedule: { every: week, on: [sunday], at: "04:00", timezone: Europe/London }
+# What a test runs on: an event as this trigger gives it.
+sample:
+  scheduled_at: "2026-12-06T04:00:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the site, and at most how many of its pages to read.
+      site: '{{ "https://docs.harbourworks.example" }}'
+      max_pages: "{{ 200 }}"
+  - name: pages
+    http:
+      method: POST
+      url: https://api.firecrawl.dev/v2/map
+      credential: firecrawl
+      json: { url: "{{ steps.settings.site }}", limit: "{{ steps.settings.max_pages }}", sitemap: include, includeSubdomains: false }
+      timeout: 60s
+      fail_on_status: true
+      sample:
+        success: true
+        links:
+          - { url: "https://docs.harbourworks.example/billing/refunds", title: Refunds }
+          - { url: "https://docs.harbourworks.example/delivery", title: Delivery }
+    retry: { attempts: 3, wait: 1m }
+  - name: read
+    for_each:
+      items: "{{ FirstN(Coalesce(steps.pages.body.links, []), steps.settings.max_pages) }}"
+      steps:
+        - name: page
+          http:
+            method: POST
+            url: https://api.firecrawl.dev/v2/scrape
+            credential: firecrawl
+            json: { url: "{{ item.url }}", formats: [markdown], onlyMainContent: true }
+            timeout: 60s
+            fail_on_status: true
+            sample:
+              success: true
+              data:
+                markdown: |-
+                  # Refunds
+
+                  ## How long a refund takes
+                  A refund reaches your card 5 to 10 working days after we approve it.
+                metadata: { title: Refunds - Harbourworks Help, statusCode: 200 }
+          retry: { attempts: 2, wait: 20s }
+          on_error: continue
+        - name: text
+          set:
+            url: "{{ item.url }}"
+            title: '{{ Coalesce(steps.page.body.data.metadata.title, item.title, item.url) }}'
+            markdown: '{{ Coalesce(steps.page.body.data.markdown, "") }}'
+            read: '{{ And(IsBlank(steps.page.error), Len(Coalesce(steps.page.body.data.markdown, "")) > 100) }}'
+            fingerprint: '{{ hash(Coalesce(steps.page.body.data.markdown, "")) }}'
+  # Last week's fingerprints are kept here: what is new, what changed, and what left the site.
+  - name: plan
+    javascript:
+      state: true
+      code: |
+        const known = (state && state.pages) || {};
+        const listed = ((steps.pages.body || {}).links || []).map((l) => l.url);
+        const read = (steps.read || []).map((r) => r.text).filter((t) => t && t.read);
+        const fresh = read.filter((t) => known[t.url] !== t.fingerprint);
+        // An empty listing (the site down, or Firecrawl failing) removes nothing.
+        const removed = listed.length ? Object.keys(known).filter((u) => !listed.includes(u)) : [];
+        const next = { ...known };
+        for (const u of removed) delete next[u];
+        for (const t of read) next[t.url] = t.fingerprint;
+        return {
+          fresh: fresh.map((t) => ({ text: t.markdown, source: t.url, metadata: { title: t.title, url: t.url } })),
+          new_pages: fresh.filter((t) => !(t.url in known)).length, changed: fresh.filter((t) => t.url in known).length,
+          unchanged: read.length - fresh.length, removed, next,
+        };
+  - name: index
+    if:
+      when: "{{ CountRows(steps.plan.fresh) > 0 }}"
+      then:
+        - name: split
+          split_text: { documents: "{{ steps.plan.fresh }}", by: markdown, size: 1200, overlap: 150 }
+        - name: kept
+          vector_store: { action: add, store: qdrant, credential: vectors, collection: website, create: true, embed_with: model, pieces: "{{ steps.split.pieces }}" }
+          retry: { attempts: 3, wait: 1m }
+  - name: drop
+    if:
+      when: "{{ CountRows(steps.plan.removed) > 0 }}"
+      then:
+        - name: dropped
+          vector_store: { action: delete, store: qdrant, credential: vectors, collection: website, source: "{{ steps.plan.removed }}" }
+          retry: { attempts: 3, wait: 1m }
+  # Kept only once the index is up to date, so a failed week is tried again in full.
+  - name: remember
+    state:
+      set: { pages: "{{ steps.plan.next }}" }
+  - name: result
+    set:
+      new_pages: "{{ steps.plan.new_pages }}"
+      changed: "{{ steps.plan.changed }}"
+      unchanged: "{{ steps.plan.unchanged }}"
+      removed: "{{ CountRows(steps.plan.removed) }}"

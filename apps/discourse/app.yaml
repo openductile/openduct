@@ -1,0 +1,407 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Discourse: made by `openduct app from-openapi` from Discourse's API description, https://docs.discourse.org/openapi.json
+# (github.com/discourse/discourse_api_docs at 1580709f521af4ce2c30b5df4881ee6997a62b2e, MIT), fetched 2026-11-28, then
+# finished by hand.
+app: discourse
+name: Discourse
+category: messaging
+description: 'Topics, posts, categories, users and groups of a Discourse forum: topics started and answered, personal
+  messages sent, posts found and edited, users added, invited and put in groups.'
+docs: https://docs.discourse.org/
+sign_in:
+- id: discourse
+  label: An API key and the user it acts as
+  fields:
+  - {name: site_url, label: 'Your forum''s address, such as https://forum.example.com'}
+  - {name: api_key, label: 'An API key (the admin pages of the forum, API keys)', secret: true}
+  - {name: api_username, label: 'The user name it acts as, such as system'}
+  - {name: webhook_secret, label: 'The secret of the forum''s webhook, for triggers', secret: true, optional: true}
+  headers: {Api-Key: '{{ credential.api_key }}', Api-Username: '{{ credential.api_username }}'}
+actions:
+  create_topic:
+    label: Start a topic
+    description: A new topic in a category, with its first post; the text may be Markdown.
+    write: true
+    method: POST
+    path: /posts.json
+    inputs:
+    - {name: title, label: Title, required: true}
+    - {name: raw, label: The post (Markdown), required: true}
+    - {name: category, label: The category's id (the default category when empty), kind: number}
+    - {name: external_id, label: An id of your own for the topic}
+    send: {title: '{{ input.title }}', raw: '{{ input.raw }}', category: '{{ input.category }}', external_id: '{{
+        input.external_id }}'}
+    output: {id: number, username: text, created_at: text, cooked: text, raw: text, post_number: number, post_type: number,
+      topic_id: number, topic_slug: text, reply_to_post_number: number, user_id: number, updated_at: text}
+  reply:
+    label: Reply in a topic
+    description: A new post in a topic - to the topic, or to one of its posts.
+    write: true
+    method: POST
+    path: /posts.json
+    inputs:
+    - {name: topic_id, label: The topic's id, required: true, kind: number}
+    - {name: raw, label: The post (Markdown), required: true}
+    - {name: reply_to_post_number, label: 'The number, in the topic, of the post it answers', kind: number}
+    send: {topic_id: '{{ input.topic_id }}', raw: '{{ input.raw }}', reply_to_post_number: '{{ input.reply_to_post_number
+        }}'}
+    output: {id: number, username: text, created_at: text, cooked: text, raw: text, post_number: number, post_type: number,
+      topic_id: number, topic_slug: text, reply_to_post_number: number, user_id: number, updated_at: text}
+  send_private_message:
+    label: Send a personal message
+    description: A personal message to one user or several, by their user names.
+    write: true
+    method: POST
+    path: /posts.json
+    inputs:
+    - {name: target_recipients, label: 'Who it goes to: user names, with commas (such as ann,bob)', required: true}
+    - {name: title, label: Title, required: true}
+    - {name: raw, label: The message (Markdown), required: true}
+    send: {title: '{{ input.title }}', raw: '{{ input.raw }}', target_recipients: '{{ input.target_recipients }}',
+      archetype: private_message}
+    output: {id: number, username: text, created_at: text, cooked: text, raw: text, post_number: number, post_type: number,
+      topic_id: number, topic_slug: text, reply_to_post_number: number, user_id: number, updated_at: text}
+  get_post:
+    label: Look up a post
+    description: One post, by id, with its text.
+    method: GET
+    path: /posts/{{ input.id }}.json
+    inputs:
+    - {name: id, label: The post's id, required: true}
+    output: {id: number, username: text, avatar_template: text, created_at: text, cooked: text, post_number: number,
+      post_type: number, posts_count: number, updated_at: text, reply_count: number, reply_to_post_number: text,
+      quote_count: number, incoming_link_count: number, reads: number, readers_count: number, score: number, yours: boolean,
+      topic_id: number, topic_slug: text, primary_group_name: text, flair_name: text, flair_url: text, flair_bg_color: text,
+      flair_color: text, flair_group_id: number, version: number, can_edit: boolean, can_delete: boolean, can_recover: boolean,
+      can_see_hidden_post: boolean, can_wiki: boolean, user_title: text, bookmarked: boolean, raw: text, actions_summary: list,
+      moderator: boolean, admin: boolean, staff: boolean, user_id: number, hidden: boolean, trust_level: number,
+      deleted_at: text, user_deleted: boolean, edit_reason: text, can_view_edit_history: boolean, wiki: boolean,
+      reviewable_id: number, reviewable_score_count: number, reviewable_score_pending_count: number, post_url: text,
+      mentioned_users: list, name: text, display_username: text}
+  update_post:
+    label: Edit a post
+    description: Changes a post's text, with a reason if given.
+    write: true
+    method: PUT
+    path: /posts/{{ input.id }}.json
+    inputs:
+    - {name: id, label: The post's id, required: true}
+    - {name: raw, label: The new text (Markdown), required: true}
+    - {name: edit_reason, label: Why it is edited}
+    send:
+      post: {raw: '{{ input.raw }}', edit_reason: '{{ input.edit_reason }}'}
+    result: value.post
+    output: {id: number, username: text, created_at: text, cooked: text, raw: text, post_number: number, post_type: number,
+      topic_id: number, topic_slug: text, reply_to_post_number: number, user_id: number, updated_at: text}
+  delete_post:
+    label: Delete a post
+    write: true
+    method: DELETE
+    path: /posts/{{ input.id }}.json
+    inputs:
+    - {name: id, label: The post's id, required: true, kind: number}
+    description: Removes a post.
+    result: '{''deleted'': true}'
+    output: {deleted: boolean}
+  list_posts:
+    label: List the latest posts
+    method: GET
+    path: /posts.json
+    items: value.latest_posts
+    output: {id: number, username: text, created_at: text, cooked: text, raw: text, post_number: number, post_type: number,
+      topic_id: number, topic_slug: text, reply_to_post_number: number, user_id: number, updated_at: text}
+    description: 'The newest posts of the whole forum, the newest first: one page.'
+  like_post:
+    label: Like or flag a post
+    write: true
+    method: POST
+    path: /post_actions.json
+    inputs:
+    - {name: id, label: The post's id, required: true, kind: number}
+    - {name: post_action_type_id, label: 'What to do: 2 to like; 3 off-topic, 4 inappropriate, 8 spam to flag',
+      required: true, kind: number}
+    headers: {}
+    send: {id: '{{ input.id }}', post_action_type_id: '{{ input.post_action_type_id }}'}
+    output: {id: number, name: text, username: text, avatar_template: text, created_at: text, cooked: text, post_number: number,
+      post_type: number, posts_count: number, updated_at: text, reply_count: number, reply_to_post_number: text,
+      quote_count: number, incoming_link_count: number, reads: number, readers_count: number, score: number, yours: boolean,
+      topic_id: number, topic_slug: text, display_username: text, primary_group_name: text, flair_name: text, flair_url: text,
+      flair_bg_color: text, flair_color: text, flair_group_id: number, badges_granted: list, version: number, can_edit: boolean,
+      can_delete: boolean, can_recover: boolean, can_see_hidden_post: boolean, can_wiki: boolean, user_title: text,
+      bookmarked: boolean, actions_summary: list, moderator: boolean, admin: boolean, staff: boolean, user_id: number,
+      hidden: boolean, trust_level: number, deleted_at: text, user_deleted: boolean, edit_reason: text, can_view_edit_history: boolean,
+      wiki: boolean, reviewable_id: number, reviewable_score_count: number, reviewable_score_pending_count: number,
+      post_url: text}
+    description: Likes a post (action type 2) or raises a flag on it (the other types).
+  list_topics:
+    label: List the latest topics
+    description: 'The topics last written in (or, if asked, last made), the newest first: one page.'
+    method: GET
+    path: /latest.json
+    inputs:
+    - {name: order, label: 'Sort by: default, created, activity, views, posts, category, likes, op_likes or posters'}
+    - {name: ascending, label: true for the oldest first}
+    - {name: per_page, label: How many, kind: number}
+    query: {order: '{{ input.order }}', ascending: '{{ input.ascending }}', per_page: '{{ input.per_page }}'}
+    items: value.topic_list.topics
+    output: {id: number, title: text, fancy_title: text, slug: text, posts_count: number, reply_count: number, created_at: text,
+      last_posted_at: text, bumped_at: text, category_id: number, views: number, like_count: number, closed: boolean,
+      archived: boolean, pinned: boolean, visible: boolean, last_poster_username: text}
+  get_topic:
+    label: Look up a topic
+    method: GET
+    path: /t/{{ input.id }}.json
+    inputs:
+    - {name: id, label: The topic's id, required: true}
+    headers: {}
+    output: {post_stream: record, timeline_lookup: list, suggested_topics: list, tags: list, tags_descriptions: record,
+      id: number, title: text, fancy_title: text, posts_count: number, created_at: text, views: number, reply_count: number,
+      like_count: number, last_posted_at: text, visible: boolean, closed: boolean, archived: boolean, has_summary: boolean,
+      archetype: text, slug: text, category_id: number, word_count: number, deleted_at: text, user_id: number, featured_link: text,
+      pinned_globally: boolean, pinned_at: text, pinned_until: text, image_url: text, slow_mode_seconds: number,
+      draft: text, draft_key: text, draft_sequence: number, unpinned: text, pinned: boolean, current_post_number: number,
+      highest_post_number: number, deleted_by: text, has_deleted: boolean, actions_summary: list, chunk_size: number,
+      bookmarked: boolean, bookmarks: list, topic_timer: text, message_bus_last_id: number, participant_count: number,
+      show_read_indicator: boolean, thumbnails: text, slow_mode_enabled_until: text, details: record}
+    description: One topic, by id, with its first posts.
+  update_topic:
+    label: Change a topic
+    write: true
+    method: PUT
+    path: /t/-/{{ input.id }}.json
+    inputs:
+    - {name: id, label: The topic's id, required: true}
+    - {name: title, label: A new title}
+    - {name: category_id, label: The id of the category to move it to, kind: number}
+    headers: {}
+    send:
+      topic: {title: '{{ input.title }}', category_id: '{{ input.category_id }}'}
+    output: {basic_topic: record}
+    description: Changes a topic's title or moves it to another category.
+  delete_topic:
+    label: Delete a topic
+    write: true
+    method: DELETE
+    path: /t/{{ input.id }}.json
+    inputs:
+    - {name: id, label: The topic's id, required: true}
+    headers: {}
+    description: Removes a topic.
+    result: '{''deleted'': true}'
+    output: {deleted: boolean}
+  set_topic_status:
+    label: Close, pin or hide a topic
+    write: true
+    method: PUT
+    path: /t/{{ input.id }}/status.json
+    inputs:
+    - {name: id, label: The topic's id, required: true}
+    - {name: status, label: 'Which: closed, pinned, pinned_globally, archived or visible', required: true}
+    - {name: enabled, label: 'true to turn it on, false to turn it off', required: true}
+    - {name: until, label: 'For pinned: until when (such as 2030-12-31)'}
+    headers: {}
+    send: {status: '{{ input.status }}', enabled: '{{ input.enabled }}', until: '{{ input.until }}'}
+    output: {success: text, topic_status_update: text}
+    description: 'Turns a status of a topic on or off: closed, pinned, pinned everywhere, archived or visible.'
+  invite_to_topic:
+    label: Invite someone to a topic
+    write: true
+    method: POST
+    path: /t/{{ input.id }}/invite.json
+    inputs:
+    - {name: id, label: The topic's id, required: true}
+    - {name: user, label: A user name}
+    - {name: email, label: Or an email}
+    headers: {}
+    send: {user: '{{ input.user }}', email: '{{ input.email }}'}
+    output: {user: record}
+    description: Invites a user (by user name) or a person (by email) to a topic.
+  search:
+    label: Search
+    method: GET
+    path: /search.json
+    inputs:
+    - {name: q, label: What to look for}
+    - {name: page, label: Which page, kind: number}
+    query: {q: '{{ input.q }}', page: '{{ input.page }}'}
+    output: {posts: list, users: list, categories: list, tags: list, groups: list, grouped_search_result: record}
+    description: Topics, posts and users that fit words or a search such as @ann category:support.
+  list_categories:
+    label: List categories
+    description: The categories, with their ids and slugs.
+    method: GET
+    path: /categories.json
+    inputs:
+    - {name: include_subcategories, label: With the categories under them, kind: boolean}
+    query: {include_subcategories: '{{ input.include_subcategories }}'}
+    result: value.category_list.categories
+    output: {id: number, name: text, slug: text, color: text, description: text, topic_count: number, post_count: number,
+      position: number, parent_category_id: number, read_restricted: boolean}
+  list_category_topics:
+    label: List a category's topics
+    description: 'A category''s topics, the last written in first: one page.'
+    method: GET
+    path: /c/{{ input.slug }}/{{ input.id }}.json
+    inputs:
+    - {name: slug, label: The category's slug (its name in addresses), required: true}
+    - {name: id, label: The category's id, required: true, kind: number}
+    result: value.topic_list.topics
+    output: {id: number, title: text, fancy_title: text, slug: text, posts_count: number, reply_count: number, created_at: text,
+      last_posted_at: text, bumped_at: text, category_id: number, views: number, like_count: number, closed: boolean,
+      archived: boolean, pinned: boolean, visible: boolean, last_poster_username: text}
+  create_category:
+    label: Add a category
+    write: true
+    method: POST
+    path: /categories.json
+    inputs:
+    - {name: name, label: Name, required: true}
+    - {name: color, label: 'Colour, as hex without # (such as 49d9e9)'}
+    - {name: text_color, label: 'Text colour, as hex without # (such as f0fcfd)'}
+    - {name: parent_category_id, label: The id of the category it goes under, kind: number}
+    - {name: slug, label: Its name in addresses}
+    send: {name: '{{ input.name }}', color: '{{ input.color }}', text_color: '{{ input.text_color }}', parent_category_id: '{{
+        input.parent_category_id }}', slug: '{{ input.slug }}'}
+    output: {category: record}
+    description: A new category, with its colours.
+  get_user:
+    label: Look up a user by user name
+    description: 'One user, by user name: name, trust level, groups and what the profile shows.'
+    method: GET
+    path: /u/{{ input.username }}.json
+    inputs:
+    - {name: username, label: User name, required: true}
+    result: value.user
+    output: {id: number, username: text, name: text, trust_level: number, admin: boolean, moderator: boolean, created_at: text,
+      last_seen_at: text, last_posted_at: text, title: text, groups: list}
+  admin_get_user:
+    label: Look up a user by id
+    method: GET
+    path: /admin/users/{{ input.id }}.json
+    inputs:
+    - {name: id, label: The user's id, required: true, kind: number}
+    output: {id: number, username: text, name: text, avatar_template: text, active: boolean, admin: boolean, interactive_bot: boolean,
+      moderator: boolean, last_seen_at: text, last_emailed_at: text, created_at: text, last_seen_age: number, last_emailed_age: number,
+      created_at_age: number, trust_level: number, manual_locked_trust_level: text, title: text, time_read: number,
+      staged: boolean, days_visited: number, posts_read_count: number, topics_entered: number, post_count: number,
+      associated_accounts: list, can_send_activation_email: boolean, can_activate: boolean, can_deactivate: boolean,
+      can_change_trust_level: boolean, ip_address: text, registration_ip_address: text, can_grant_admin: boolean,
+      can_revoke_admin: boolean, can_grant_moderation: boolean, can_revoke_moderation: boolean, can_impersonate: boolean,
+      like_count: number, like_given_count: number, topic_count: number, flags_given_count: number, flags_received_count: number,
+      private_topics_count: number, can_delete_all_posts: boolean, can_be_deleted: boolean, can_be_anonymized: boolean,
+      can_be_merged: boolean, full_suspend_reason: text, latest_export: record, full_silence_reason: text, silence_reason: text,
+      post_edits_count: number, primary_group_id: number, badge_count: number, warnings_received_count: number,
+      bounce_score: number, reset_bounce_score_after: text, can_view_action_logs: boolean, can_disable_second_factor: boolean,
+      can_delete_sso_record: boolean, api_key_count: number, similar_users_count: number}
+    description: One user, by id, as an admin sees it.
+  list_users:
+    label: List users
+    method: GET
+    path: /admin/users.json
+    inputs:
+    - {name: order, label: 'Sort by: created, last_emailed, seen, username, email, trust_level, days_visited, posts_read,
+        topics_viewed, posts or read_time'}
+    - {name: asc, label: true for the lowest first}
+    - {name: show_emails, label: With their emails, kind: boolean}
+    - {name: email, label: Only the user with this email}
+    query: {order: '{{ input.order }}', asc: '{{ input.asc }}', show_emails: '{{ input.show_emails }}', email: '{{
+        input.email }}'}
+    items: value
+    next: 'size(value) == 0 ? null : {''page'': (page == null ? 1 : int(page[''page''])) + 1}'
+    output: {id: number, username: text, name: text, avatar_template: text, email: text, secondary_emails: list,
+      active: boolean, admin: boolean, moderator: boolean, last_seen_at: text, last_emailed_at: text, created_at: text,
+      last_seen_age: number, last_emailed_age: number, created_at_age: number, trust_level: number, manual_locked_trust_level: text,
+      title: text, time_read: number, staged: boolean, days_visited: number, posts_read_count: number, topics_entered: number,
+      post_count: number}
+    description: 'The users, as an admin sees them: one page of 100.'
+  create_user:
+    label: Add a user
+    write: true
+    method: POST
+    path: /users.json
+    inputs:
+    - {name: name, label: Full name, required: true}
+    - {name: email, label: Email, required: true}
+    - {name: password, label: A password, required: true}
+    - {name: username, label: User name, required: true}
+    - {name: active, label: Active at once (no confirmation email), kind: boolean}
+    - {name: approved, label: Approved at once, kind: boolean}
+    headers: {}
+    send: {name: '{{ input.name }}', email: '{{ input.email }}', password: '{{ input.password }}', username: '{{
+        input.username }}', active: '{{ input.active }}', approved: '{{ input.approved }}'}
+    output: {success: boolean, active: boolean, message: text, user_id: number}
+    description: A new user account, active at once if asked.
+  list_groups:
+    label: List groups
+    method: GET
+    path: /groups.json
+    items: value.groups
+    output: {id: number, automatic: boolean, name: text, display_name: text, user_count: number, mentionable_level: number,
+      messageable_level: number, visibility_level: number, primary_group: boolean, title: text, grant_trust_level: text,
+      incoming_email: text, has_messages: boolean, flair_url: text, flair_bg_color: text, flair_color: text, bio_raw: text,
+      bio_cooked: text, bio_excerpt: text, public_admission: boolean, public_exit: boolean, allow_membership_requests: boolean,
+      full_name: text, default_notification_level: number, membership_request_template: text, is_group_user: boolean,
+      is_group_owner: boolean, members_visibility_level: number, can_see_members: boolean, can_admin_group: boolean,
+      can_edit_group: boolean, publish_read_state: boolean}
+    description: The groups, with their ids.
+  add_group_members:
+    label: Add users to a group
+    write: true
+    method: PUT
+    path: /groups/{{ input.id }}/members.json
+    inputs:
+    - {name: id, label: The group's id, required: true, kind: number}
+    - {name: usernames, label: 'User names, with commas (such as ann,bob)'}
+    send: {usernames: '{{ input.usernames }}'}
+    output: {success: text, usernames: list, emails: list}
+    description: Puts users in a group, by their user names.
+  create_invite:
+    label: Invite someone to the forum
+    write: true
+    method: POST
+    path: /invites.json
+    inputs:
+    - {name: email, label: The email to invite (a link for anyone when empty)}
+    - {name: skip_email, label: Do not send the email (give the link only), kind: boolean}
+    - {name: custom_message, label: A message to go with it}
+    - {name: topic_id, label: A topic's id to land on, kind: number}
+    - {name: group_names, label: 'Groups to join, with commas'}
+    headers: {}
+    send: {email: '{{ input.email }}', skip_email: '{{ input.skip_email }}', custom_message: '{{ input.custom_message
+        }}', topic_id: '{{ input.topic_id }}', group_names: '{{ input.group_names }}'}
+    output: {id: number, invite_key: text, link: text, description: text, email: text, domain: text, emailed: boolean,
+      can_delete_invite: boolean, custom_message: text, created_at: text, updated_at: text, expires_at: text, expired: boolean,
+      grants_admin: boolean, grants_moderator: boolean, topics: list, groups: list}
+    description: An invitation by email (or a link to pass on), to a topic or groups if named.
+error: 'type(value) == map && has(value.errors) && type(value.errors) == list && size(value.errors) > 0 ? value.errors.map(e,
+  string(e)).join(''; '') : null'
+base_url_field: site_url
+triggers:
+  new_topic:
+    label: A new topic
+    description: Each topic started on the forum, the newest asked for every few minutes.
+    poll:
+      method: GET
+      path: /latest.json
+      query: {order: created}
+      items: value.topic_list.topics
+      newest_first: true
+      id: string(item.id)
+      every: 5m
+  new_post:
+    label: A new post
+    description: Each post written on the forum - a new topic's first post or a reply - the newest asked for every
+      few minutes.
+    poll: {action: list_posts, newest_first: true, id: string(item.id), every: 5m}
+  post_event:
+    label: A post made or edited (as the forum says so)
+    description: Each post event the forum's webhook sends - made, edited, deleted - checked by its signature.
+    webhook:
+      signature: {header: x-discourse-event-signature, prefix: sha256=, encoding: hex}
+      secret: webhook_secret
+      only: has(value.post)
+      id: string(value.post.id) + ':' + string(value.post.updated_at)
+      event: value.post
+      setup: 'In the admin pages of the forum, under Webhooks, a new webhook: the workflow''s address as the payload URL,
+        content type application/json, a secret of your own (put the same in the credential), and the post events.'

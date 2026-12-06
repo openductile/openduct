@@ -65,9 +65,10 @@ All asked every 5 minutes, for one project:
 
 ## Tested
 
-Recorded exchanges built from Asana's API description and reference (`tests/`): what each request sends, answers of
-the documented shape (two pages followed by Asana's offset token), refusals in Asana's own words, and the polls.
-Not run against a live Asana account.
+Not run against a live account; tested against recorded exchanges.
+
+Recorded exchanges built from Asana's API description and reference (`tests/`): what each request sends, answers of the
+documented shape (two pages followed by Asana's offset token), refusals in Asana's own words, and the polls.
 
 ```sh
 openduct app check apps/asana --bar 80

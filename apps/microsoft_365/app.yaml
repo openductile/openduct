@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # The SharePoint actions and triggers: written by hand from Microsoft Graph's v1.0 reference
 # (https://github.com/microsoftgraph/microsoft-graph-docs-contrib at 951930b591f9, CC BY 4.0), read 2026-11-27.
+format: 2
 app: microsoft_365
 name: Microsoft 365
 category: productivity
@@ -109,7 +110,7 @@ actions:
       - { name: file_id, label: "The workbook's id in OneDrive", required: true }
       - { name: table, label: "The table's name, such as Table1", required: true }
       - { name: values, label: "The row's values, in order (as JSON)", required: true, kind: list }
-    send: { values: "{{ [input.values] }}" }
+    send: { values: "{{ If(IsBlank(input.values), Blank(), [input.values]) }}" }
     output: { index: number, values: list }
   # SharePoint
   find_sites:
@@ -128,7 +129,7 @@ actions:
     description: A site from its address (such as https://example.sharepoint.com/sites/sales), with its id, which the other SharePoint actions ask for.
     method: GET
     path: >-
-      {{ '/sites/' + regex.extract(input.site, r'^https://([^/]+)') + (regex.extract(input.site, r'^https://[^/]+(/[^?#]*[^/?#])') == null ? '' : ':' + regex.extract(input.site, r'^https://[^/]+(/[^?#]*[^/?#])')) }}
+      {{ If(IsBlank(input.site), Blank(), ("/sites/" & Index(Match(input.site, "^https://([^/]+)").SubMatches, 1)) & If((Index(Match(input.site, "^https://[^/]+(/[^?#]*[^/?#])").SubMatches, 1) = Blank()), "", If(IsBlank(input.site), Blank(), ":" & Index(Match(input.site, "^https://[^/]+(/[^?#]*[^/?#])").SubMatches, 1)))) }}
     inputs:
       - { name: site, label: "The site's address, such as https://example.sharepoint.com/sites/sales", required: true }
     output: *site
@@ -207,7 +208,7 @@ actions:
     label: List files in a SharePoint library
     description: The files and folders in the site's document library - at its top, or in a folder named by its path.
     method: GET
-    path: "/sites/{{ input.site_id }}/drive/root{{ has(input.folder) && input.folder != null && input.folder.trim() != '' ? ':/' + input.folder.trim() + ':' : '' }}/children"
+    path: '/sites/{{ input.site_id }}/drive/root{{ If(And(And(Not(IsMissing(input.folder)), (input.folder <> Blank())), (TrimEnds(input.folder) <> "")), If(IsBlank(input.folder), Blank(), (":/" & TrimEnds(input.folder)) & ":"), "") }}/children'
     inputs:
       - *site_id
       - { name: folder, label: "The folder's path, such as Contracts/2026 (the top when empty)" }
@@ -218,13 +219,51 @@ actions:
     label: Find files in a SharePoint library
     description: The files and folders of the site's document library whose name or content holds some words.
     method: GET
-    path: "/sites/{{ input.site_id }}/drive/root/search(q='{{ input.words.replace(\"'\", \"''\") }}')"
+    path: '/sites/{{ input.site_id }}/drive/root/search(q=''{{ If(IsBlank(input.words), Blank(), Substitute(input.words, "''", "''''")) }}'')'
     inputs:
       - *site_id
       - { name: words, label: "The words to look for", required: true }
     items: value.value
     next: "value['@odata.nextLink']"
     output: *drive_item
+  get_library_file:
+    label: Look up a file in a SharePoint library
+    description: >-
+      One file of the site's document library - its name, link, size, who put it there and when - with its
+      SharePoint ids (sharepointIds: the library's listId and the file's listItemId), which Change a SharePoint list
+      item takes to set the file's columns.
+    method: GET
+    path: "/sites/{{ input.site_id }}/drive/items/{{ input.file_id }}"
+    inputs:
+      - *site_id
+      - { name: file_id, label: "The file's id", required: true }
+    query: { "$select": "id,name,webUrl,size,file,createdBy,createdDateTime,lastModifiedBy,lastModifiedDateTime,parentReference,sharepointIds" }
+    output: { id: text, name: text, webUrl: text, size: number, file: record, createdBy: record, createdDateTime: text, lastModifiedBy: record, lastModifiedDateTime: text, parentReference: record, sharepointIds: record }
+  download_library_file:
+    label: Download a file from a SharePoint library
+    description: >-
+      A file of the site's document library, kept by the run as a file - or, with as_pdf, a Word, PowerPoint, Excel
+      or other Office file turned into a PDF by Microsoft first.
+    method: GET
+    path: "/sites/{{ input.site_id }}/drive/items/{{ input.file_id }}/content"
+    inputs:
+      - *site_id
+      - { name: file_id, label: "The file's id", required: true }
+      - { name: as_pdf, label: "As a PDF (true: Office files turned into PDFs)", kind: boolean }
+    query: { format: '{{ If(input.as_pdf = true, "pdf", Blank()) }}' }
+    response: file
+  download_drive_file:
+    label: Download a file from OneDrive
+    description: >-
+      A file of the signed-in person's OneDrive, by its path, kept by the run as a file - or, with as_pdf, a Word,
+      PowerPoint, Excel or other Office file turned into a PDF by Microsoft first (files up to 2 MB).
+    method: GET
+    path: "/me/drive/root:/{{ input.path }}:/content"
+    inputs:
+      - { name: path, label: "The file's path from the top of OneDrive, such as Policies/Leave.docx", required: true }
+      - { name: as_pdf, label: "As a PDF (true: Office files turned into PDFs)", kind: boolean }
+    query: { format: '{{ If(input.as_pdf = true, "pdf", Blank()) }}' }
+    response: file
   share_library_file:
     label: Get a sharing link to a SharePoint file
     description: A link to a file or folder of the site's library, to view or to edit, for people in your organization or for anyone.
@@ -319,10 +358,9 @@ actions:
       - { name: categories, label: "Categories, by name", kind: list }
     send:
       title: "{{ input.title }}"
-      body: "{{ !has(input.notes) || input.notes == null ? null : {'content': input.notes, 'contentType': 'text'} }}"
+      body: '{{ If(Or(Not(Not(IsMissing(input.notes))), (input.notes = Blank())), Blank(), If(IsBlank(input.notes), Blank(), { content: input.notes, contentType: "text" })) }}'
       dueDateTime: >-
-        {{ !has(input.due) || input.due == null ? null : {'dateTime': input.due,
-        'timeZone': has(input.time_zone) && input.time_zone != null ? input.time_zone : 'UTC'} }}
+        {{ If(Or(Not(Not(IsMissing(input.due))), (input.due = Blank())), Blank(), If(IsBlank(input.due), Blank(), { dateTime: input.due, timeZone: If(And(Not(IsMissing(input.time_zone)), (input.time_zone <> Blank())), input.time_zone, "UTC") })) }}
       importance: "{{ input.importance }}"
       categories: "{{ input.categories }}"
     output:
@@ -358,8 +396,7 @@ actions:
       status: "{{ input.status }}"
       importance: "{{ input.importance }}"
       dueDateTime: >-
-        {{ !has(input.due) || input.due == null ? null : {'dateTime': input.due,
-        'timeZone': has(input.time_zone) && input.time_zone != null ? input.time_zone : 'UTC'} }}
+        {{ If(Or(Not(Not(IsMissing(input.due))), (input.due = Blank())), Blank(), If(IsBlank(input.due), Blank(), { dateTime: input.due, timeZone: If(And(Not(IsMissing(input.time_zone)), (input.time_zone <> Blank())), input.time_zone, "UTC") })) }}
       categories: "{{ input.categories }}"
     output:
       id: text
@@ -420,12 +457,12 @@ actions:
       - { name: select, label: "Only these fields (with commas), such as id,displayName,mail,accountEnabled" }
     query:
       "$filter": "{{ input.filter }}"
-      "$search": "{{ '\"' + input.search + '\"' }}"
+      "$search": '{{ If(IsBlank(input.search), Blank(), ("""" & input.search) & """") }}'
       "$select": "{{ input.select }}"
       # A search needs a count and eventual consistency.
-      "$count": "{{ has(input.search) && input.search != null ? 'true' : '' }}"
+      "$count": '{{ If(And(Not(IsMissing(input.search)), (input.search <> Blank())), "true", "") }}'
       "$top": "999"
-    headers: { ConsistencyLevel: "{{ has(input.search) && input.search != null ? 'eventual' : '' }}" }
+    headers: { ConsistencyLevel: '{{ If(And(Not(IsMissing(input.search)), (input.search <> Blank())), "eventual", "") }}' }
     items: value.value
     next: "value['@odata.nextLink']"
     output:
@@ -484,13 +521,13 @@ actions:
       - { name: usage_location, label: "Country, as two letters such as US (needed before a licence is given)" }
       - { name: account_enabled, label: "Can sign in (true by default)", kind: boolean }
     send:
-      accountEnabled: "{{ has(input.account_enabled) && input.account_enabled != null ? input.account_enabled : true }}"
+      accountEnabled: "{{ If(And(Not(IsMissing(input.account_enabled)), (input.account_enabled <> Blank())), input.account_enabled, true) }}"
       displayName: "{{ input.display_name }}"
       userPrincipalName: "{{ input.user_principal_name }}"
       mailNickname: "{{ input.mail_nickname }}"
       passwordProfile:
         password: "{{ input.password }}"
-        forceChangePasswordNextSignIn: "{{ has(input.change_password) && input.change_password != null ? input.change_password : true }}"
+        forceChangePasswordNextSignIn: "{{ If(And(Not(IsMissing(input.change_password)), (input.change_password <> Blank())), input.change_password, true) }}"
       givenName: "{{ input.given_name }}"
       surname: "{{ input.surname }}"
       jobTitle: "{{ input.job_title }}"
@@ -638,8 +675,8 @@ actions:
       - { name: add, label: "Licences to give (their sku ids)", kind: list }
       - { name: remove, label: "Licences to take away (their sku ids)", kind: list }
     send:
-      addLicenses: "{{ has(input.add) && input.add != null ? input.add.map(s, {'skuId': s, 'disabledPlans': []}) : [] }}"
-      removeLicenses: "{{ has(input.remove) && input.remove != null ? input.remove : [] }}"
+      addLicenses: "{{ If(And(Not(IsMissing(input.add)), (input.add <> Blank())), If(IsBlank(input.add), Blank(), ForAll(input.add As s, { skuId: s, disabledPlans: [] })), []) }}"
+      removeLicenses: "{{ If(And(Not(IsMissing(input.remove)), (input.remove <> Blank())), input.remove, []) }}"
     output: { id: text, displayName: text, userPrincipalName: text, assignedLicenses: list }
   list_groups:
     label: List groups
@@ -652,11 +689,11 @@ actions:
       - { name: select, label: "Only these fields (with commas)" }
     query:
       "$filter": "{{ input.filter }}"
-      "$search": "{{ '\"' + input.search + '\"' }}"
+      "$search": '{{ If(IsBlank(input.search), Blank(), ("""" & input.search) & """") }}'
       "$select": "{{ input.select }}"
-      "$count": "{{ has(input.search) && input.search != null ? 'true' : '' }}"
+      "$count": '{{ If(And(Not(IsMissing(input.search)), (input.search <> Blank())), "true", "") }}'
       "$top": "999"
-    headers: { ConsistencyLevel: "{{ has(input.search) && input.search != null ? 'eventual' : '' }}" }
+    headers: { ConsistencyLevel: '{{ If(And(Not(IsMissing(input.search)), (input.search <> Blank())), "eventual", "") }}' }
     items: value.value
     next: "value['@odata.nextLink']"
     output:
@@ -704,9 +741,9 @@ actions:
       displayName: "{{ input.display_name }}"
       mailNickname: "{{ input.mail_nickname }}"
       description: "{{ input.description }}"
-      groupTypes: "{{ has(input.kind) && input.kind == 'security' ? [] : ['Unified'] }}"
-      mailEnabled: "{{ !(has(input.kind) && input.kind == 'security') }}"
-      securityEnabled: "{{ has(input.kind) && input.kind == 'security' }}"
+      groupTypes: '{{ If(And(Not(IsMissing(input.kind)), (input.kind = "security")), [], ["Unified"]) }}'
+      mailEnabled: '{{ Not(And(Not(IsMissing(input.kind)), (input.kind = "security"))) }}'
+      securityEnabled: '{{ And(Not(IsMissing(input.kind)), (input.kind = "security")) }}'
       visibility: "{{ input.visibility }}"
     output:
       id: text
@@ -834,7 +871,7 @@ triggers:
       - { name: folder, label: "The folder's path, such as Invoices (the top when empty)" }
     poll:
       method: GET
-      path: "/sites/{{ input.site_id }}/drive/root{{ input.folder != null && input.folder.trim() != '' ? ':/' + input.folder.trim() + ':' : '' }}/children"
+      path: '/sites/{{ input.site_id }}/drive/root{{ If(And((input.folder <> Blank()), (TrimEnds(input.folder) <> "")), If(IsBlank(input.folder), Blank(), (":/" & TrimEnds(input.folder)) & ":"), "") }}/children'
       items: "value.value.filter(i, has(i.file))"
       next: "value['@odata.nextLink']"
       id: item.id

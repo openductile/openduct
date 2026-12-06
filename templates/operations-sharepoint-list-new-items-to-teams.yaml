@@ -1,0 +1,51 @@
+format: 2
+name: Post each new item in a SharePoint list to a Microsoft Teams channel
+description: >-
+  SharePoint is asked every few minutes for items added to a list - requests, orders, incidents, new starters,
+  whatever the list keeps - and each new one is posted to a Teams channel: its title, the columns you choose with
+  their values, who added it and a link to open it. The team sees new items as they come, without watching the
+  list. Needs: a Microsoft 365 credential called microsoft (signed in with a user who may read the list), and a
+  Teams credential called teams (an incoming webhook of the channel, or signed in with the team and channel set
+  below).
+category: Operations
+trigger:
+  # The site's id (Microsoft 365's Look up a SharePoint site gives it) and the list's name or id.
+  microsoft_365: { when: new_list_item, credential: microsoft, site_id: "harbourworks.sharepoint.com,1f2e3d4c-0000-4000-8000-000000000001,5a6b7c8d-0000-4000-8000-000000000002", list_id: Purchase requests }
+# What a test runs on: a list item as SharePoint gives it.
+sample:
+  id: "57"
+  createdDateTime: "2026-12-03T10:05:00Z"
+  webUrl: https://harbourworks.sharepoint.com/sites/ops/Lists/Purchase%20requests/DispForm.aspx?ID=57
+  createdBy: { user: { displayName: Lee Park, email: lee.park@harbourworks.example } }
+  fields: { Title: Oak boards for the Leeds shop, Supplier: Nordic Timber, Amount: 1480, NeededBy: "2026-12-12T00:00:00Z", Urgent: true }
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the list's name as shown, the columns to show (their internal names) with the
+      # labels to show them by, and the team and channel (when Teams is signed in rather than a webhook).
+      list_name: '{{ "Purchase requests" }}'
+      columns: '{{ [ { name: "Supplier", label: "Supplier" }, { name: "Amount", label: "Amount" }, { name: "NeededBy", label: "Needed by" }, { name: "Urgent", label: "Urgent" } ] }}'
+      team: '{{ "" }}'
+      channel: '{{ "" }}'
+  - name: message
+    javascript: |
+      const f = value.fields || {};
+      const show = (v) => {
+        if (v === null || v === undefined || v === "") return "";
+        if (typeof v === "boolean") return v ? "Yes" : "No";
+        if (Array.isArray(v)) return v.map((x) => (x && typeof x === "object" ? x.LookupValue || x.Email || JSON.stringify(x) : x)).join(", ");
+        if (typeof v === "object") return v.LookupValue || v.Email || v.Label || "";
+        const s = String(v);
+        return /^\d{4}-\d{2}-\d{2}T00:00:00Z$/.test(s) ? s.slice(0, 10) : s.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim().slice(0, 300);
+      };
+      const lines = steps.settings.columns.map((c) => [c.label || c.name, show(f[c.name])]).filter(([, v]) => v !== "").map(([k, v]) => "- " + k + ": " + v);
+      const who = ((value.createdBy || {}).user || {}).displayName || "someone";
+      return { text: "New in " + steps.settings.list_name + ": **" + (show(f.Title) || "(no title)") + "**, added by " + who + "\n\n" + lines.join("\n") + (lines.length ? "\n\n" : "") + "[Open it](" + value.webUrl + ")" };
+  - name: posted
+    teams:
+      action: send
+      credential: teams
+      text: "{{ steps.message.text }}"
+      team_id: '{{ If(IsBlank(steps.settings.team), Blank(), steps.settings.team) }}'
+      channel_id: '{{ If(IsBlank(steps.settings.channel), Blank(), steps.settings.channel) }}'
+    retry: { attempts: 3, wait: 30s }

@@ -1,0 +1,96 @@
+format: 2
+name: Text Buildium tenants a rent reminder three days before rent is due
+description: >-
+  Every morning, each active Buildium lease whose rent falls due in three days gets a text to its tenants' mobile
+  numbers: "Hi Ana, a friendly reminder: rent of USD 1450.00 for unit 4B is due on Tuesday 01 December." When the lease
+  already owes money, the text says how much is still open, so it can be paid together. Tenants who opted out of texts
+  in Buildium, and tenants with no mobile number, are skipped. A short summary of who was reminded goes to the
+  property manager by text as well. Nothing is sent to a model. Needs: a Buildium credential called buildium (an API
+  key's client id and secret with read access to leases) and a Twilio credential called twilio.
+category: Finance
+trigger:
+  schedule: { every: day, at: "09:00", timezone: UTC }
+# What a test runs on: an event as this trigger gives it.
+sample:
+  scheduled_at: "2026-11-28T09:00:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: your Twilio number, the manager's mobile for the summary, the currency (with a space after it), how
+      # many days ahead, and how the texts are signed.
+      from_number: '{{ "+4915100000000" }}'
+      manager_mobile: '{{ "+4915100000001" }}'
+      currency: '{{ "USD " }}'
+      days_ahead: "{{ 3 }}"
+      signed: '{{ "Harbour Lettings" }}'
+  - name: due
+    set:
+      date: '{{ add_time(scheduled_at, steps.settings.days_ahead, "days") }}'
+  - name: due_day
+    set:
+      day: '{{ Value(format_time(steps.due.date, "%d")) }}'
+      text: '{{ format_time(steps.due.date, "%A %d %B") }}'
+  - name: leases
+    buildium:
+      action: list_leases
+      credential: buildium
+      status: Active
+    retry: { attempts: 3, wait: 30s }
+  - name: balances
+    buildium:
+      action: list_outstanding_balances
+      credential: buildium
+      status: Active
+    retry: { attempts: 3, wait: 30s }
+  - name: falling_due
+    set:
+      leases: '{{ Filter(Coalesce(steps.leases, []) As l, l.PaymentDueDay = steps.due_day.day) }}'
+  - name: reminders
+    for_each:
+      items: "{{ steps.falling_due.leases }}"
+      steps:
+        - name: lease
+          set:
+            owed: '{{ Coalesce(First(Filter(Coalesce(steps.balances, []) As b, b.LeaseId = item.Id)).TotalBalance, 0) }}'
+            unit: '{{ If(IsBlank(item.UnitNumber), "your home", "unit " & item.UnitNumber) }}'
+            rent: '{{ Coalesce(item.AccountDetails.Rent, 0) }}'
+            # Each tenant with a mobile number who has not opted out of texts.
+            to_text: >-
+              {{ Filter(ForAll(Coalesce(item.CurrentTenants, []) As t,
+                { first_name: Coalesce(t.FirstName, "there"),
+                  mobile: First(Filter(Coalesce(t.PhoneNumbers, []) As p, p.Type = "Cell")).Number,
+                  opted_out: Coalesce(t.SMSOptInStatus, "") = "OptedOut" }) As c,
+                And(Not(IsBlank(c.mobile)), Not(c.opted_out))) }}
+        - name: texts
+          for_each:
+            items: "{{ steps.lease.to_text }}"
+            steps:
+              - name: text
+                twilio:
+                  action: send_sms
+                  credential: twilio
+                  from: "{{ steps.settings.from_number }}"
+                  to: "{{ item.mobile }}"
+                  text: >-
+                    {{ "Hi " & item.first_name & ", a friendly reminder: rent of " & steps.settings.currency &
+                    fixed(steps.lease.rent, 2) & " for " & steps.lease.unit & " is due on " & steps.due_day.text & "." &
+                    If(steps.lease.owed > 0, " There is also " & steps.settings.currency & fixed(steps.lease.owed, 2) &
+                    " still open on your account, which can be paid together.", "") & " - " & steps.settings.signed }}
+                retry: { attempts: 3, wait: 30s }
+                on_error: continue
+        - name: line
+          set:
+            text: '{{ Coalesce(item.UnitNumber, "Lease " & item.Id) & ": " & CountRows(steps.lease.to_text) & " texted" & If(steps.lease.owed > 0, ", " & steps.settings.currency & fixed(steps.lease.owed, 2) & " open", "") }}'
+  - name: summary
+    if:
+      when: "{{ CountRows(steps.falling_due.leases) > 0 }}"
+      then:
+        - name: tell_manager
+          twilio:
+            action: send_sms
+            credential: twilio
+            from: "{{ steps.settings.from_number }}"
+            to: "{{ steps.settings.manager_mobile }}"
+            text: >-
+              {{ "Rent reminders for " & steps.due_day.text & ": " & Concat(steps.reminders As r, r.line.text, "; ") }}
+          retry: { attempts: 3, wait: 30s }

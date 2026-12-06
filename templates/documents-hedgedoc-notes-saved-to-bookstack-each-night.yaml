@@ -1,0 +1,85 @@
+format: 2
+name: Save the day's shared HedgeDoc notes to your BookStack wiki each night
+description: >-
+  Each night the HedgeDoc notes your team shares - meeting notes, the kitchen rota, a project's plan - are looked at,
+  and each one changed that day is saved as a new page in a BookStack book, named by the date and the note's title -
+  "notes/2026-12-04-kitchen-rota" - with its Markdown as it stood that night and a tag pointing back to the note. The
+  wiki keeps one dated copy for every day a note changed, so what a note said on any day can be found again, even
+  after the note is edited or deleted. Run again the same night, it updates that night's page instead of adding a
+  second one. The notes must be readable without signing in to HedgeDoc. Nothing is sent to a model. Needs: a
+  HedgeDoc credential called hedgedoc (its address) and a BookStack credential called bookstack (its address and an
+  API token allowed to add pages).
+category: Documents
+trigger:
+  schedule: { every: day, at: "23:30", timezone: Europe/Berlin }
+# What a test runs on: an event as this trigger gives it.
+sample:
+  scheduled_at: "2026-12-04T22:30:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the notes kept (their ids or names, from their addresses), the BookStack book the
+      # copies go in (its id), your time zone (also in the trigger), and the prefix of each page's name.
+      notes: '{{ ["kitchen-rota", "Xk3pQ9vLm2AbCd8e"] }}'
+      book_id: "{{ 7 }}"
+      time_zone: '{{ "Europe/Berlin" }}'
+      prefix: '{{ "notes/" }}'
+  - name: today
+    set:
+      date: '{{ format_time(Now(), "%Y-%m-%d", steps.settings.time_zone) }}'
+  - name: kept
+    for_each:
+      items: "{{ steps.settings.notes }}"
+      steps:
+        - name: info
+          hedgedoc: { action: get_note, credential: hedgedoc, note: "{{ item }}" }
+          retry: { attempts: 3, wait: 30s }
+          on_error: continue
+        # Only a note changed today (in your time zone).
+        - name: changed
+          set:
+            today: '{{ And(Not(IsBlank(steps.info.updatetime)), format_time(steps.info.updatetime, "%Y-%m-%d", steps.settings.time_zone) = steps.today.date) }}'
+        - name: copy
+          if:
+            when: "{{ steps.changed.today }}"
+            then:
+              - name: text
+                hedgedoc: { action: download_note, credential: hedgedoc, note: "{{ item }}" }
+                retry: { attempts: 3, wait: 30s }
+              # The page's name: "notes/2026-12-04-kitchen-rota".
+              - name: named
+                set:
+                  page: >-
+                    {{ steps.settings.prefix & steps.today.date & "-" &
+                    Left(Coalesce(regex_extract(regex_replace(Lower(Coalesce(steps.info.title, item)), "[^a-z0-9]+", "-"), "[a-z0-9]+(-[a-z0-9]+)*", 0), "note"), 80) }}
+              - name: same_night
+                bookstack: { action: list_pages, credential: bookstack, book_id: "{{ steps.settings.book_id }}", name_like: "{{ steps.named.page }}" }
+                retry: { attempts: 3, wait: 30s }
+              - name: existing
+                set:
+                  page: "{{ First(Filter(steps.same_night As p, p.name = steps.named.page)) }}"
+              - name: saved
+                if:
+                  when: "{{ IsBlank(steps.existing.page) }}"
+                  then:
+                    - name: added
+                      bookstack:
+                        action: create_page
+                        credential: bookstack
+                        book_id: "{{ steps.settings.book_id }}"
+                        name: "{{ steps.named.page }}"
+                        markdown: "{{ steps.text.markdown }}"
+                        tags: '{{ [{ name: "hedgedoc", value: item }, { name: "date", value: steps.today.date }] }}'
+                      retry: { attempts: 3, wait: 30s }
+                  else:
+                    - name: updated
+                      bookstack:
+                        action: update_page
+                        credential: bookstack
+                        page_id: "{{ steps.existing.page.id }}"
+                        markdown: "{{ steps.text.markdown }}"
+                        changelog: Saved again from HedgeDoc
+                      retry: { attempts: 3, wait: 30s }
+              - name: done
+                set:
+                  page: "{{ steps.named.page }}"

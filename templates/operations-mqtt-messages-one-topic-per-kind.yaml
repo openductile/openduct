@@ -1,0 +1,49 @@
+format: 2
+name: Sort plant MQTT messages into one topic per site and kind
+description: >-
+  For sites whose machines all publish to one MQTT topic: each message is checked, given a clean shape, and keyed by
+  its site and kind - plant/<site>/<kind> - so a pipeline back to the broker publishes alarms, counts and states on
+  topics of their own, and each screen, historian or workflow subscribes only to what it needs. A message without a
+  site or of a kind nobody has named goes to plant.unsorted with the reason, so nothing is lost and someone can name
+  it. Needs: a pipeline from your broker (Eclipse Mosquitto, EMQX) into the plant.raw topic, and one from
+  plant.sorted to the broker with topic "plant/{key}" (see the MQTT connector).
+category: Operations
+trigger:
+  topic: { name: plant.raw }
+# What a test runs on: one machine message as the pipeline writes it.
+sample:
+  site: Leeds-2
+  machine: press-07
+  type: ALARM
+  code: HYD-PRESSURE-LOW
+  text: Hydraulic pressure below 120 bar
+  at: "2026-12-03T06:42:10Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the kinds of message your machines send, as they name them.
+      kinds: '{{ ["alarm", "count", "state", "energy"] }}'
+  - name: shape
+    set:
+      site: '{{ Lower(regex_replace(Trim(Coalesce(site, "")), "[^A-Za-z0-9-]+", "-")) }}'
+      kind: '{{ Lower(Trim(Coalesce(type, ""))) }}'
+      message: >-
+        {{ { site: site, machine: Coalesce(machine, ""), kind: Lower(Coalesce(type, "")), code: Coalesce(code, ""),
+        text: Coalesce(text, ""), at: Coalesce(at, Text(Now())) } }}
+  - name: sorted
+    if:
+      when: '{{ And(Not(IsBlank(steps.shape.site)), CountRows(Filter(steps.settings.kinds, Value = steps.shape.kind)) > 0) }}'
+      then:
+        - name: to_its_topic
+          topic:
+            name: plant.sorted
+            # The MQTT topic it is published on is plant/ and this key.
+            key: '{{ steps.shape.site & "/" & steps.shape.kind }}'
+            value: "{{ steps.shape.message }}"
+      else:
+        - name: unsorted
+          topic:
+            name: plant.unsorted
+            value: >-
+              {{ { reason: If(IsBlank(steps.shape.site), "no site", "a kind not in the list: " & steps.shape.kind),
+              message: value } }}

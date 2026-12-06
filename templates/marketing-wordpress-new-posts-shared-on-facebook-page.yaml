@@ -1,0 +1,64 @@
+format: 2
+name: Share new WordPress posts on your Facebook Page
+description: >-
+  Each post you publish on your WordPress site is shared on your Facebook Page a few minutes later: its title, a line
+  or two from its excerpt, and its link - Facebook shows the post's picture and summary from the link - with hashtags
+  of your choosing. Only the categories you pick are shared, if you like, and a post can wait for your best time of
+  day. A post is shared once, however often it is edited later. Nothing is sent to a model. Needs: a WordPress
+  credential called wordpress (a user and an application password), and a Facebook credential called facebook (a
+  Page token that may publish to the Page).
+category: Marketing
+trigger:
+  # Only posts in these categories (their ids, with commas); leave it out to share every post.
+  wordpress: { when: new_post, credential: wordpress, categories: "4" }
+# What a test runs on: a post as this trigger gives it.
+sample:
+  id: 318
+  title: "Winter lamps that don&#8217;t dazzle"
+  excerpt: "<p>Five warm lamps for short, dark days &#8211; and where to put them so they light the room, not your eyes. [&hellip;]</p>\n"
+  url: https://blog.harbourhome.example/2026/12/winter-lamps/
+  published_at: "2026-12-03T09:30:00Z"
+  categories: [4]
+  tags: [12, 19]
+  image: https://blog.harbourhome.example/wp-content/uploads/2026/12/lamps.jpg
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the Page (its id, in About, Page transparency), hashtags added to each post (none
+      # when empty), and an hour of the day to post at in UTC (now when empty; 0 to 23).
+      page: '{{ "104857600000001" }}'
+      hashtags: '{{ "#HarbourHome #interiors" }}'
+      hour: '{{ "" }}'
+  - name: post
+    javascript: |
+      // WordPress gives HTML: its tags taken off and its entities read back as letters.
+      const named = { amp: "&", lt: "<", gt: ">", quot: '"', apos: "'", nbsp: " ", hellip: "…", ndash: "–", mdash: "—", rsquo: "’", lsquo: "‘", rdquo: "”", ldquo: "“" };
+      const text = (h) => String(h || "").replace(/<[^>]*>/g, " ")
+        .replace(/&#x([0-9a-f]+);/gi, (_, x) => String.fromCodePoint(parseInt(x, 16)))
+        .replace(/&#(\d+);/g, (_, d) => String.fromCodePoint(Number(d)))
+        .replace(/&([a-z]+);/gi, (m, n) => named[n.toLowerCase()] ?? m)
+        .replace(/\s*\[…\]\s*$/, "").replace(/\s+/g, " ").trim();
+      const title = text(value.title);
+      let lead = text(value.excerpt);
+      if (lead.length > 280) lead = lead.slice(0, 279).replace(/\s+\S*$/, "") + "…";
+      const tags = String(steps.settings.hashtags || "").trim();
+      const message = [title, lead && lead !== title ? lead : null, tags || null].filter(Boolean).join("\n\n");
+      // A post kept for the hour asked for: the next time that hour comes, at least 10 minutes ahead.
+      let at = "";
+      const h = String(steps.settings.hour).trim();
+      if (/^\d{1,2}$/.test(h) && Number(h) < 24) {
+        const now = Date.parse(value.published_at) || Date.now();
+        const t = new Date(now); t.setUTCHours(Number(h), 0, 0, 0);
+        while (t.getTime() < now + 10 * 60000) t.setUTCDate(t.getUTCDate() + 1);
+        at = t.toISOString().replace(/\.\d{3}Z$/, "Z");
+      }
+      return { message, at };
+  - name: shared
+    facebook:
+      action: post_to_page
+      credential: facebook
+      page_id: "{{ steps.settings.page }}"
+      message: "{{ steps.post.message }}"
+      link: "{{ url }}"
+      publish_at: '{{ If(IsBlank(steps.post.at), Blank(), steps.post.at) }}'
+    retry: { attempts: 3, wait: 2m }

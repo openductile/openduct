@@ -106,7 +106,7 @@ export function MailboxBody(props: { fields: Fields; set: Put; setBody: (v: unkn
         </>
       )}
       {MAILBOX_OWN[action]?.includes("uid") && (
-        <Text label="Message (its UID)" value={String(fields.uid ?? "")} onChange={(v) => set("uid", v)} placeholder="{{ value.uid }}" />
+        <Text label="Message (its UID)" value={String(fields.uid ?? "")} onChange={(v) => set("uid", v)} placeholder="=value.uid" />
       )}
       {action === "read" && (
         <div className="row">

@@ -1,0 +1,167 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Frame.io (V4): written by hand from Frame.io's V4 API pages, https://developer.frame.io/platform/v4/llms.txt (read
+# 2026-12-04): Authentication (Adobe IMS: /ims/authorize/v2 and /ims/token/v3, user scopes openid email profile
+# offline_access additional_info.roles, server-to-server openid AdobeID frame.s2s.all; Bearer tokens; legacy developer
+# tokens with x-frameio-legacy-token-auth: true), List accounts,
+# List workspaces, List projects, Show file, List comments, Show comment, Create comment, Create and Delete webhook,
+# and the Webhooks guide (events, the payload {type, resource {id, type}, account, workspace, project, user}, the
+# X-Frameio-Signature "v0=" HMAC-SHA256 of "v0:<X-Frameio-Request-Timestamp>:<body>"); Adobe IMS from
+# https://developer.adobe.com/developer-console/docs/guides/authentication/UserAuthentication/ims; refusals as
+# {errors: [{detail, title}]}; pages by links.next (only the after cursor).
+format: 2
+app: frameio
+name: Frame.io
+category: files
+description: "Video review in Frame.io (V4): accounts, workspaces, projects and files, the comments on a file with their timecodes, comments added, and a run for each new comment, upload or other event of a workspace."
+docs: https://developer.frame.io/platform/v4/docs/overview
+hosts: [api.frame.io, ims-na1.adobelogin.com]
+base_url: https://api.frame.io/v4
+sign_in:
+  - id: frameio
+    label: Sign in with Adobe (Frame.io)
+    oauth2:
+      authorize: https://ims-na1.adobelogin.com/ims/authorize/v2
+      token: https://ims-na1.adobelogin.com/ims/token/v3
+      scopes: [openid, email, profile, offline_access, additional_info.roles]
+      client_auth: basic
+      after_connect:
+        url: https://api.frame.io/v4/accounts
+        keep:
+          account_id: "value.data[0].id"
+    headers: { Authorization: "Bearer {{ credential.access_token }}" }
+  - id: frameio_server
+    label: A server-to-server credential (Adobe Admin Console accounts)
+    fields:
+      - { name: client_id, label: "Client ID (Adobe Developer Console → your project → OAuth Server-to-Server)" }
+      - { name: client_secret, label: "Client secret", secret: true }
+      - { name: account_id, label: "The Frame.io account's id (from List accounts)" }
+    oauth2: { grant: client_credentials, token: "https://ims-na1.adobelogin.com/ims/token/v3", scopes: [openid, AdobeID, frame.s2s.all] }
+    headers: { Authorization: "Bearer {{ credential.access_token }}" }
+  - id: frameio_legacy_token
+    label: A legacy developer token (accounts not yet on Adobe sign-in)
+    fields:
+      - { name: token, label: "The developer token (developer.frame.io → Tokens)", secret: true }
+      - { name: account_id, label: "The Frame.io account's id (from List accounts)" }
+    headers: { Authorization: "Bearer {{ credential.token }}", x-frameio-legacy-token-auth: "true" }
+# Frame.io refuses with {errors: [{detail, title}]}.
+error: >-
+  status >= 400 && type(value) == map && has(value.errors) && type(value.errors) == list && size(value.errors) > 0
+  ? (has(value.errors[0].title) && value.errors[0].title != null ? string(value.errors[0].title) + ': ' : '') + string(value.errors[0].detail)
+  : null
+actions:
+  list_accounts:
+    label: List accounts
+    description: "The Frame.io accounts you belong to, with their ids, names and your roles in them."
+    method: GET
+    path: /accounts
+    query: { page_size: "100" }
+    items: value.data
+    next: &next "has(value.links) && value.links.next != null ? {'after': regex.extract(value.links.next, r'[?&]after=([^&]+)')} : null"
+    max_pages: 10
+    output: { id: text, display_name: text, roles: list, created_at: text }
+  list_workspaces:
+    label: List workspaces
+    description: "The workspaces of an account, each with its id and name."
+    method: GET
+    path: "/accounts/{{ Coalesce(input.account_id, credential.account_id) }}/workspaces"
+    inputs:
+      - &account_id { name: account_id, label: "The account's id (your first account when empty)" }
+    query: { page_size: "100" }
+    items: value.data
+    next: *next
+    max_pages: 10
+    output: { id: text, name: text, account_id: text, created_at: text }
+  list_projects:
+    label: List projects
+    description: "The projects of a workspace: name, status, description, root folder and link."
+    method: GET
+    path: "/accounts/{{ Coalesce(input.account_id, credential.account_id) }}/workspaces/{{ input.workspace_id }}/projects"
+    inputs:
+      - *account_id
+      - &workspace_id { name: workspace_id, label: "The workspace's id", required: true }
+    query: { page_size: "100" }
+    items: value.data
+    next: *next
+    max_pages: 10
+    output: { id: text, name: text, status: text, description: text, root_folder_id: text, view_url: text, workspace_id: text }
+  get_file:
+    label: Get a file
+    description: "One file (a video, picture or document) by its id: name, type, size, status, project and its link in Frame.io."
+    method: GET
+    path: "/accounts/{{ Coalesce(input.account_id, credential.account_id) }}/files/{{ input.file_id }}"
+    inputs:
+      - *account_id
+      - &file_id { name: file_id, label: "The file's id", required: true }
+    query: { include: project }
+    result: value.data
+    output: { id: text, name: text, media_type: text, file_size: number, status: text, type: text, project_id: text, parent_id: text, view_url: text, project: record, created_at: text, updated_at: text }
+  list_comments:
+    label: List a file's comments
+    description: "The comments on a file, oldest first: text, timecode (such as 00:01:12:05), who wrote it, whether it is done, and replies when asked; up to 1,000."
+    method: GET
+    path: "/accounts/{{ Coalesce(input.account_id, credential.account_id) }}/files/{{ input.file_id }}/comments"
+    inputs:
+      - *account_id
+      - *file_id
+      - { name: with_replies, label: "With their replies", kind: boolean }
+    query: { include: '{{ If(Coalesce(input.with_replies, false), "replies", "owner") }}', timestamp_as_timecode: "true", sort: created_at_asc, page_size: "100" }
+    items: value.data
+    next: *next
+    max_pages: 10
+    output: &comment { id: text, file_id: text, text: text, timestamp: text, duration: number, page: number, completed_at: text, owner: record, replies: list, mentions: list, created_at: text, updated_at: text }
+  get_comment:
+    label: Get a comment
+    description: "One comment by its id: its text, timecode, who wrote it and whether it is done."
+    method: GET
+    path: "/accounts/{{ Coalesce(input.account_id, credential.account_id) }}/comments/{{ input.comment_id }}"
+    inputs:
+      - *account_id
+      - { name: comment_id, label: "The comment's id", required: true }
+    query: { include: owner, timestamp_as_timecode: "true" }
+    result: value.data
+    output: *comment
+  add_comment:
+    label: Comment on a file
+    description: "A comment on a file, at a timecode when given (such as 00:01:12:05); <@someone@example.com> in the text mentions a person."
+    write: true
+    method: POST
+    path: "/accounts/{{ Coalesce(input.account_id, credential.account_id) }}/files/{{ input.file_id }}/comments"
+    inputs:
+      - *account_id
+      - *file_id
+      - { name: text, label: "The comment", required: true }
+      - { name: timecode, label: "At this timecode (00:01:12:05)" }
+    query: { timestamp_as_timecode: "true" }
+    send:
+      data: { text: "{{ input.text }}", timestamp: "{{ input.timecode }}" }
+    result: value.data
+    output: *comment
+triggers:
+  event:
+    label: A new comment, upload or other event in a workspace
+    description: >-
+      Each event of a workspace's projects that is named - by default a new comment (comment.created); others such as
+      comment.completed, file.ready (a file uploaded and processed), file.versioned or share.viewed when named. A run
+      gets type and resource (the id and kind of the comment, file or other thing), with the account, workspace,
+      project and user ids; a workflow reads the comment or file by that id. Turning the workflow on adds a webhook to
+      the workspace, and turning it off deletes it.
+    inputs:
+      - { name: workspace_id, label: "The workspace's id (from List workspaces)", required: true }
+      - { name: events, label: "Which, separated by commas: comment.created, comment.completed, file.ready, file.versioned...", description: "comment.created when empty" }
+    webhook:
+      signature: { header: x-frameio-signature, prefix: "v0=", time_header: x-frameio-request-timestamp, signed: "v0:{time}:{body}", encoding: hex, tolerance: 5m }
+      secret: webhook_secret
+      id: "value.type + ':' + value.resource.id + ':' + headers['x-frameio-request-timestamp']"
+      only: "has(value.type) && value.type in (input.events == null ? ['comment.created'] : input.events.split(',').map(e, e.trim()))"
+      register:
+        - method: POST
+          path: "/accounts/{{ credential.account_id }}/workspaces/{{ input.workspace_id }}/webhooks"
+          send:
+            data:
+              name: OpenDuct workflow
+              url: "{{ input.address }}"
+              events: '{{ If(IsBlank(input.events), ["comment.created"], ForAll(Split(input.events, ",") As e, TrimEnds(e))) }}'
+      keep: { webhook_secret: value.data.secret, webhook_id: value.data.id }
+      unregister:
+        - { method: DELETE, path: "/accounts/{{ credential.account_id }}/webhooks/{{ input.registered.webhook_id }}" }

@@ -1,0 +1,89 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Jellyfin: written by hand from its OpenAPI description (https://api.jellyfin.org/openapi/jellyfin-openapi-stable.json,
+# Jellyfin 12.4, read 2026-12-04): GET /Items (includeItemTypes, searchTerm, sortBy, sortOrder, recursive, fields,
+# startIndex, limit; {Items, TotalRecordCount, StartIndex}; userId needed only without an API key), GET /Items/{itemId},
+# POST /Library/Refresh (204), and the ProblemDetails refusal {title, status, detail}. The API key goes in the
+# Authorization header as MediaBrowser Token="..." - the form Jellyfin's own code reads
+# (Jellyfin.Server.Implementations/Security/AuthorizationContext.cs, read the same day).
+format: 2
+app: jellyfin
+name: Jellyfin
+category: media
+description: "Your own Jellyfin media server: films, series, episodes and music in the library, found and read, a library scan started, and a run for each new film or episode added."
+docs: https://api.jellyfin.org/
+base_url_field: address
+sign_in:
+  - id: jellyfin
+    label: "Your Jellyfin's address and an API key"
+    fields:
+      - { name: address, label: "Your Jellyfin's address, such as https://media.example.com" }
+      - { name: api_key, label: "An API key (Dashboard → API Keys)", secret: true }
+    headers: { Authorization: 'MediaBrowser Token="{{ credential.api_key }}"' }
+# Jellyfin refuses with ProblemDetails {title, status, detail}, or with a short text.
+error: >-
+  status < 400 ? null
+  : (type(value) == map ? (has(value.detail) && value.detail != null ? value.detail : (has(value.title) ? value.title : null))
+    : (type(value) == string && size(value) > 0 && size(value) < 300 ? value : null))
+actions:
+  list_items:
+    label: Find in the library
+    description: "Films, series, episodes, songs or books in the library - of the kinds given, matching words, newest added first or in another order - each with its name, year, kind, date added, overview and genres; up to 500."
+    method: GET
+    path: /Items
+    inputs:
+      - { name: kinds, label: "Which kinds, separated by commas: Movie, Series, Episode, MusicAlbum, Audio, Book... (every kind when empty)" }
+      - { name: search, label: "Words in the name" }
+      - { name: sort_by, label: "Sort by: DateCreated (when added), SortName, ProductionYear, PremiereDate, CommunityRating, Random (DateCreated when empty)" }
+      - { name: ascending, label: "Oldest or smallest first (newest first when empty)", kind: boolean }
+    query: &items_query
+      includeItemTypes: "{{ input.kinds }}"
+      searchTerm: "{{ input.search }}"
+      sortBy: '{{ If(IsBlank(input.sort_by), "DateCreated", input.sort_by) }}'
+      sortOrder: '{{ If(input.ascending = true, "Ascending", "Descending") }}'
+      recursive: "true"
+      fields: "DateCreated,Overview,Genres,ProviderIds,Path"
+      limit: "100"
+    items: value.Items
+    next: >-
+      size(value.Items) == 0 || value.StartIndex + size(value.Items) >= value.TotalRecordCount ? null
+      : {'startIndex': string(value.StartIndex + size(value.Items))}
+    max_pages: 5
+    output: &item { Id: text, Name: text, OriginalTitle: text, Type: text, ProductionYear: number, PremiereDate: text, DateCreated: text, Overview: text, Genres: list, CommunityRating: number, OfficialRating: text, RunTimeTicks: number, SeriesName: text, ParentIndexNumber: number, IndexNumber: number, ProviderIds: record, Path: text }
+  get_item:
+    label: Get an item
+    description: "One film, series, episode or song by its id: name, year, kind, overview, genres, rating, running time, people and where its file is."
+    method: GET
+    path: "/Items/{{ input.item_id }}"
+    inputs:
+      - { name: item_id, label: "The item's id", required: true }
+    output: *item
+  refresh_library:
+    label: Scan the library
+    description: "Starts a scan of every library for new and changed files, as Dashboard → Scan All Libraries does."
+    write: true
+    method: POST
+    path: /Library/Refresh
+    body: none
+    result: "{'started': true}"
+    output: { started: boolean }
+triggers:
+  new_item:
+    label: A new film or episode
+    description: "Each item of the kinds given (films when empty) added to the library, asked for every 15 minutes, newest first: its name, year, kind, date added, overview and genres."
+    inputs:
+      - { name: kinds, label: "Which kinds, separated by commas: Movie, Episode, Series, MusicAlbum... (Movie when empty)" }
+    poll:
+      method: GET
+      path: /Items
+      query:
+        includeItemTypes: '{{ If(IsBlank(input.kinds), "Movie", input.kinds) }}'
+        sortBy: DateCreated
+        sortOrder: Descending
+        recursive: "true"
+        fields: "DateCreated,Overview,Genres,ProviderIds"
+        limit: "50"
+      items: value.Items
+      newest_first: true
+      id: item.Id
+      every: 15m

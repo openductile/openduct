@@ -1,0 +1,90 @@
+format: 2
+name: Let your Webflow site and your back office share one Airtable base
+description: >-
+  Your team keeps products (or listings, courses, menu items) in Airtable; every 15 minutes the ones ticked Published
+  that changed since the last look are written to the Webflow collection - added when new, updated when they are
+  there already - and published, and each Airtable record gets its Webflow item id, so the two never drift apart and
+  nobody copies text between them. Unticking Published hides the item on the site (it is archived, not deleted).
+  Nothing is sent to a model. Needs: an Airtable credential called airtable (a table with Name, Slug, Description,
+  Price, Published and a Webflow ID field), and a Webflow credential called webflow (CMS read and write).
+category: Marketing
+trigger:
+  schedule: { every: 15m }
+sample:
+  scheduled_at: "2026-12-04T09:15:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own.
+      base: '{{ "appYourBaseId" }}'
+      table: '{{ "Products" }}'
+      collection: '{{ "your-webflow-collection-id" }}'
+  - name: since
+    javascript:
+      state: true
+      code: |
+        const from = (state && state.since) || new Date(Date.now() - 3600000).toISOString();
+        state.since = new Date().toISOString();
+        return { from };
+  - name: changed
+    airtable:
+      action: list_records
+      credential: airtable
+      base_id: "{{ steps.settings.base }}"
+      table: "{{ steps.settings.table }}"
+      formula: '{{ "IS_AFTER(LAST_MODIFIED_TIME(), ''" & steps.since.from & "'')" }}'
+    retry: { attempts: 3, wait: 30s }
+  - name: synced
+    for_each:
+      items: "{{ Coalesce(steps.changed, []) }}"
+      steps:
+        - name: fields
+          set:
+            data: >-
+              {{ { name: item.fields.Name, slug: Coalesce(item.fields.Slug, Lower(regex_replace(Coalesce(item.fields.Name, item.id), "[^A-Za-z0-9]+", "-"))),
+              description: If(IsBlank(item.fields.Description), "", item.fields.Description), price: Coalesce(item.fields.Price, 0) } }}
+            published: "{{ item.fields.Published = true }}"
+        - name: existing
+          if:
+            when: "{{ Not(IsBlank(item.fields.'Webflow ID')) }}"
+            then:
+              - name: updated
+                webflow:
+                  action: update_item
+                  credential: webflow
+                  collection_id: "{{ steps.settings.collection }}"
+                  item_id: "{{ item.fields.'Webflow ID' }}"
+                  field_data: "{{ steps.fields.data }}"
+                  is_archived: "{{ Not(steps.fields.published) }}"
+                retry: { attempts: 3, wait: 30s }
+            else:
+              - name: new_one
+                if:
+                  when: "{{ steps.fields.published }}"
+                  then:
+                    - name: created
+                      webflow: { action: create_item, credential: webflow, collection_id: "{{ steps.settings.collection }}", field_data: "{{ steps.fields.data }}" }
+                      retry: { attempts: 3, wait: 30s }
+                    - name: linked
+                      airtable:
+                        action: update_record
+                        credential: airtable
+                        base_id: "{{ steps.settings.base }}"
+                        table: "{{ steps.settings.table }}"
+                        record_id: "{{ item.id }}"
+                        fields: '{{ { "Webflow ID": steps.created.id } }}'
+                      retry: { attempts: 3, wait: 30s }
+        - name: item_id
+          set:
+            id: "{{ Coalesce(item.fields.'Webflow ID', steps.created.id, \"\") }}"
+            live: "{{ steps.fields.published }}"
+  - name: published
+    if:
+      when: "{{ CountRows(Filter(steps.synced, And(item_id.live, Not(IsBlank(item_id.id))))) > 0 }}"
+      then:
+        - webflow:
+            action: publish_items
+            credential: webflow
+            collection_id: "{{ steps.settings.collection }}"
+            item_ids: "{{ ForAll(Filter(steps.synced, And(item_id.live, Not(IsBlank(item_id.id)))) As s, s.item_id.id) }}"
+          retry: { attempts: 3, wait: 30s }

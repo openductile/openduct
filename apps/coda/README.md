@@ -64,9 +64,11 @@ Both are asked every 5 minutes by default, with the values named by column name.
 
 ## Tested
 
-Recorded exchanges (`tests/`): what each request must send, and an answer that fits it, made from the vendor's API description and reference. Not run against a live Coda account.
+Not run against a live account; tested against recorded exchanges.
 
-Triggers are tested with recorded exchanges and deliveries (`tests/trigger_*.yaml`), any signature made as Coda documents it; none was run against a live account.
+Recorded exchanges (`tests/`): what each request must send, and an answer that fits it, made from the vendor's API description and reference.
+
+Triggers are tested with recorded exchanges and deliveries (`tests/trigger_*.yaml`), any signature made as Coda documents it.
 
 ```sh
 openduct app check apps/coda --bar 80

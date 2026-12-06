@@ -296,7 +296,10 @@ impl Writer<'_> {
             .page
             .attr(id, "href")
             .and_then(|h| self.base.link(h))
-            .filter(|t| t.starts_with("http") || t.starts_with("mailto:") || t.starts_with("tel:"));
+            // A relative address is left only by HTML of no page (`Base::none`): it is kept as it is written.
+            .filter(|t| {
+                t.starts_with("http") || t.starts_with("mailto:") || t.starts_with("tel:") || !t.contains(':')
+            });
         let shown = match target {
             Some(t) if self.markdown && !text.is_empty() => {
                 format!("[{}]({})", link_text(&text), link_target(&t))

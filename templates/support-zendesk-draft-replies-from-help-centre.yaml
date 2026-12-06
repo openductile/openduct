@@ -1,0 +1,76 @@
+format: 2
+name: Draft a reply to each new Zendesk ticket from your help centre articles
+description: >-
+  For each new ticket an agent searches your Zendesk help centre, reads the articles that fit and drafts a reply that
+  answers from them, with their links. The draft is added to the ticket as an internal note - the customer sees
+  nothing until one of your agents sends it, changed or not. When no article answers the question, the note says so
+  and nothing is drafted. The model reads the ticket's subject and text with email addresses, phone numbers, the
+  greeting and the signature taken out. Needs: a Zendesk credential called zendesk (with the help centre turned on)
+  and an AI credential called model.
+category: Support
+trigger:
+  zendesk: { when: new_ticket, credential: zendesk }
+# What a test runs on: a ticket as Zendesk gives it.
+sample:
+  id: 48213
+  subject: Cannot reset my password
+  description: |-
+    Hi,
+    I asked for a password reset twice this morning but no email arrives. My address is j.ortiz@cornerbakery.example.
+    Can you help? We need to place an order today.
+    Thanks,
+    Julia Ortiz
+    +34 912 345 678
+  status: new
+  priority: normal
+steps:
+  - name: question
+    javascript: |
+      let lines = String(value.description || "").split(/\r?\n/).filter((l) => !l.startsWith(">"));
+      if (lines.length && /^\s*(hi|hello|dear|hey|good (morning|afternoon)|hallo|bonjour|hola)\b/i.test(lines[0])) lines = lines.slice(1);
+      const end = lines.findIndex((l) => /^\s*(regards|best|kind regards|best regards|many thanks|thanks|thank you|cheers|sincerely|yours|saludos|gracias)\b/i.test(l));
+      if (end > 0) lines = lines.slice(0, end);
+      return lines.join("\n")
+        .replace(/[\w.+-]+@[\w-]+(\.[\w-]+)+/g, "[email]")
+        .replace(/\+?\d[\d\s().-]{7,}\d/g, "[phone]")
+        .slice(0, 4000);
+  - name: agent
+    agent:
+      credential: model
+      instructions: >-
+        You draft replies for a support team. Search the help centre - try two or three different wordings - and read
+        what you find. Answer the customer's question only from the articles: plain, friendly, short, in the customer's
+        language, with the links of the articles you used. No greeting name and no sign-off: the agent adds them. When
+        no article answers it, say so and draft nothing - never guess, and never promise refunds, dates or changes.
+      input: '{{ "Subject: " & Coalesce(subject, "") & Char(10) & Char(10) & steps.question }}'
+      tools:
+        - name: search_help
+          description: Help centre articles that match words, best first, with their text and address.
+          zendesk: { action: search_articles, credential: zendesk, limit: 5 }
+      allow: [search_help]
+      output:
+        schema:
+          type: object
+          properties:
+            answered: { type: boolean }
+            reply: { type: string, maxLength: 2000 }
+            articles: { type: array, items: { type: string }, maxItems: 5 }
+            missing: { type: string, maxLength: 300 }
+          required: [answered, reply, articles]
+      max_turns: 6
+    retry: { attempts: 2, wait: 30s }
+    on_error: continue
+  - name: note
+    zendesk:
+      action: answer_ticket
+      credential: zendesk
+      ticket_id: "{{ id }}"
+      public: false
+      text: >-
+        {{ If(Not(IsBlank(steps.agent.error)), "No draft: the help centre could not be searched this time.",
+           If(Coalesce(steps.agent.json.answered, false),
+             "Draft reply from the help centre (written by a model - check it, then send it as your reply):" & Char(10) & Char(10) &
+             steps.agent.json.reply & Char(10) & Char(10) & "Articles used:" & Char(10) & Concat(Coalesce(steps.agent.json.articles, []), "- " & Value, Char(10)),
+             "No help centre article answers this, so nothing is drafted." &
+             If(IsBlank(steps.agent.json.missing), "", Char(10) & "What an article would need to say: " & steps.agent.json.missing))) }}
+    retry: { attempts: 3, wait: 30s }

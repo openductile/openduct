@@ -1,0 +1,54 @@
+format: 2
+name: File each completed DocuSign envelope in Google Drive, named so you can find it
+description: >-
+  The moment everyone has signed an envelope in DocuSign, its documents - as one PDF with the certificate of
+  completion at the end - are saved in a Google Drive folder under a name that says what it is and when it was
+  signed: "Engagement letter - Lena Vogt - signed 03 Dec 2026.pdf". A folder for each year is used when you list
+  them, so last year's contracts stay apart. Your signed contracts, leases and agreements are kept where your team
+  already looks, without downloading them one by one. Nothing is sent to a model. Needs: a DocuSign sign-in called
+  docusign, a DocuSign Connect credential called docusign_connect (its HMAC key, with Connect sending
+  envelope-completed to this workflow), and a Google Drive sign-in called drive.
+category: Documents
+trigger:
+  docusign: { when: envelope_event, credential: docusign_connect, events: envelope-completed }
+# What a test runs on: an event as DocuSign Connect sends it.
+sample:
+  event: envelope-completed
+  apiVersion: v2.1
+  uri: /restapi/v2.1/accounts/7d3b1e52-8c4a-4f6e-9a21-5c0b7e8f9d14/envelopes/4f8a2c61-93be-4d07-b5e2-1a6c9d0e7f38
+  retryCount: 0
+  configurationId: 10418273
+  generatedDateTime: "2026-12-03T09:12:46.1180000Z"
+  data:
+    accountId: 7d3b1e52-8c4a-4f6e-9a21-5c0b7e8f9d14
+    userId: 2b6e9f40-1d3c-4a8b-9e57-6c0f1a2b3d4e
+    envelopeId: 4f8a2c61-93be-4d07-b5e2-1a6c9d0e7f38
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the folder for signed documents, and one for each year when you want them apart.
+      folder_id: '{{ "1AbCdEfGhIjKlMnOpQrStUvWxYz012345" }}'
+      year_folders: '{{ { "2026": "1Yr2026FolderIdAbCdEfGhIjKlMnOp", "2027": "1Yr2027FolderIdAbCdEfGhIjKlMnOp" } }}'
+      time_zone: '{{ "Europe/London" }}'
+  - name: envelope
+    docusign: { action: get_envelope, credential: docusign, envelope_id: "{{ data.envelopeId }}" }
+    retry: { attempts: 3, wait: 30s }
+  - where: '{{ steps.envelope.status = "completed" }}'
+  - name: name
+    set:
+      # Characters Drive and most computers dislike in a name are taken out.
+      file: >-
+        {{ Trim(regex_replace(Coalesce(steps.envelope.emailSubject, "Signed documents"), "[/\\:*?<>|""]+", " ")) &
+        " - signed " & format_time(Coalesce(steps.envelope.completedDateTime, Now()), "%d %b %Y", steps.settings.time_zone) & ".pdf" }}
+      year: '{{ format_time(Coalesce(steps.envelope.completedDateTime, Now()), "%Y", steps.settings.time_zone) }}'
+  - name: signed
+    docusign: { action: download_document, credential: docusign, envelope_id: "{{ data.envelopeId }}", certificate: true }
+    retry: { attempts: 3, wait: 30s }
+  - name: filed
+    google_drive:
+      action: upload_file
+      credential: drive
+      file: "{{ steps.signed }}"
+      name: "{{ steps.name.file }}"
+      folder_id: "{{ get(steps.settings.year_folders, steps.name.year, steps.settings.folder_id) }}"
+    retry: { attempts: 3, wait: 30s }

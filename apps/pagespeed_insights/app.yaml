@@ -1,0 +1,59 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# PageSpeed Insights: written by hand from Google's PageSpeed Insights API pages
+# (https://developers.google.com/speed/docs/insights/v5/get-started, updated 2025-08-28, and
+# https://developers.google.com/speed/docs/insights/v5/about, updated 2024-10-21, read 2026-12-04) and its discovery
+# document (https://pagespeedonline.googleapis.com/$discovery/rest?version=v5, revision 20261202, read 2026-12-04):
+# GET https://www.googleapis.com/pagespeedonline/v5/runPagespeed (url, strategy desktop or mobile, locale; key as an
+# API key), the answer's lighthouseResult (categories.performance.score from 0 to 1, audits with numericValue:
+# largest-contentful-paint, cumulative-layout-shift, total-blocking-time, first-contentful-paint, speed-index),
+# loadingExperience (the Chrome UX Report's 75th percentile: metrics INTERACTION_TO_NEXT_PAINT {percentile,
+# category}, overall_category), and the thresholds of good (LCP 2.5 s, CLS 0.1, INP 200 ms). Labels and descriptions
+# are our own words.
+format: 2
+app: pagespeed_insights
+name: PageSpeed Insights
+category: engineering
+description: "How fast a web page loads, from Google's PageSpeed Insights: its performance score, its largest paint, layout shift and blocking time as measured now, and how quickly it answers real visitors."
+docs: https://developers.google.com/speed/docs/insights/v5/get-started
+hosts: [www.googleapis.com]
+base_url: https://www.googleapis.com/pagespeedonline/v5
+sign_in:
+  - id: pagespeed_insights
+    label: A Google API key
+    fields:
+      - { name: api_key, label: "An API key with the PageSpeed Insights API on (Google Cloud console - APIs & Services - Credentials)", secret: true }
+    query: { key: "{{ credential.api_key }}" }
+error: "type(value) == map && has(value.error) && has(value.error.message) ? string(value.error.message) : null"
+default_action: analyze_page
+actions:
+  analyze_page:
+    label: Check a page's speed
+    description: >-
+      One page checked by Google on a phone (or a computer): its performance score (0 to 100), its largest
+      contentful paint, layout shift, total blocking time and first paint as measured now, and - when Chrome has
+      enough visits to it - how quickly it answers real visitors' clicks (INP, 75th percentile). Takes up to a minute.
+    method: GET
+    path: /runPagespeed
+    timeout: 120
+    query:
+      url: "{{ input.url }}"
+      strategy: '{{ If(Lower(Coalesce(input.device, "mobile")) = "desktop", "DESKTOP", "MOBILE") }}'
+      locale: "{{ input.locale }}"
+    inputs:
+      - { name: url, label: "The page's whole address", required: true }
+      - { name: device, label: "mobile (the default) or desktop" }
+      - { name: locale, label: "The language of its words, such as en or de" }
+    result: >-
+      {'url': has(value.lighthouseResult.finalUrl) ? value.lighthouseResult.finalUrl : value.id,
+       'score': has(value.lighthouseResult.categories.performance.score) && value.lighthouseResult.categories.performance.score != null
+         ? int(round(value.lighthouseResult.categories.performance.score * 100.0)) : null,
+       'lcp_ms': has(value.lighthouseResult.audits['largest-contentful-paint'].numericValue) ? int(round(value.lighthouseResult.audits['largest-contentful-paint'].numericValue)) : null,
+       'cls': has(value.lighthouseResult.audits['cumulative-layout-shift'].numericValue) ? round(value.lighthouseResult.audits['cumulative-layout-shift'].numericValue * 1000.0) / 1000.0 : null,
+       'tbt_ms': has(value.lighthouseResult.audits['total-blocking-time'].numericValue) ? int(round(value.lighthouseResult.audits['total-blocking-time'].numericValue)) : null,
+       'fcp_ms': has(value.lighthouseResult.audits['first-contentful-paint'].numericValue) ? int(round(value.lighthouseResult.audits['first-contentful-paint'].numericValue)) : null,
+       'inp_ms': has(value.loadingExperience.metrics) && has(value.loadingExperience.metrics.INTERACTION_TO_NEXT_PAINT) ? value.loadingExperience.metrics.INTERACTION_TO_NEXT_PAINT.percentile : null,
+       'inp_category': has(value.loadingExperience.metrics) && has(value.loadingExperience.metrics.INTERACTION_TO_NEXT_PAINT) ? value.loadingExperience.metrics.INTERACTION_TO_NEXT_PAINT.category : '',
+       'field_overall': has(value.loadingExperience.overall_category) ? value.loadingExperience.overall_category : '',
+       'checked_at': value.analysisUTCTimestamp}
+    output: { url: text, score: number, lcp_ms: number, cls: number, tbt_ms: number, fcp_ms: number, inp_ms: number, inp_category: text, field_overall: text, checked_at: text }

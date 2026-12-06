@@ -19,6 +19,8 @@ use tokio::net::TcpStream;
 use super::keys::{self, Pin, UserKey};
 use super::wire::{In, Out};
 
+pub(crate) mod exec; // command and SSH: a command run on the server
+
 /// The largest packet taken.
 const MAX_PACKET: usize = 256 * 1024;
 /// How long one packet may take to come.
@@ -140,6 +142,8 @@ pub(crate) struct Transport {
     pin: Option<Pin>,
     channel: Option<Channel>,
     rng: SystemRandom,
+    /// How long one read waits for the server (a command run on it may be silent for longer than a file's part).
+    read_time: Duration,
 }
 
 impl Transport {
@@ -161,6 +165,7 @@ impl Transport {
             pin,
             channel: None,
             rng: SystemRandom::new(),
+            read_time: READ_TIME,
         };
         let mut hello = t.client_version.clone();
         hello.extend(b"\r\n");
@@ -180,7 +185,7 @@ impl Transport {
     async fn fill(&mut self, want: usize) -> Result<(), String> {
         while self.buffer.len() < want {
             let mut chunk = vec![0u8; (want - self.buffer.len()).clamp(4096, 64 * 1024)];
-            let n = tokio::time::timeout(READ_TIME, self.stream.read(&mut chunk))
+            let n = tokio::time::timeout(self.read_time, self.stream.read(&mut chunk))
                 .await
                 .map_err(|_| format!("{} did not answer in time", self.host))?
                 .map_err(|e| format!("{} could not be read: {e}", self.host))?;

@@ -1,0 +1,51 @@
+format: 2
+name: Email yesterday's orders by channel and status from your MySQL shop database
+description: >-
+  Every morning at 7:00 yesterday's orders are read from your shop's MySQL (or MariaDB) database - counted and totalled
+  by sales channel and status in the query itself - and emailed: paid revenue first, then each channel's paid orders and
+  takings, and what is still pending, refunded or cancelled. Only a read is run, with the day as parameters. Needs: a
+  MySQL credential called shop_db (a user that may only read the orders table is enough), and a Gmail sign-in called
+  gmail. Change the table's and columns' names in the query to yours.
+category: E-commerce
+trigger:
+  schedule: { every: day, at: "07:00", timezone: Europe/Madrid }
+# What a test runs on: an event as this trigger gives it.
+sample:
+  scheduled_at: "2026-12-03T06:00:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own.
+      timezone: '{{ "Europe/Madrid" }}'
+      send_to: '{{ "owner@example.com" }}'
+  - name: day
+    set:
+      # Yesterday, where the shop is: its first moment and today's.
+      from: '{{ format_time(add_time(trunc_time(ConvertTimeZone(scheduled_at, steps.settings.timezone), "day"), -1, "days"), "%Y-%m-%d") }}'
+      to: '{{ format_time(trunc_time(ConvertTimeZone(scheduled_at, steps.settings.timezone), "day"), "%Y-%m-%d") }}'
+  - name: orders
+    mysql:
+      credential: shop_db
+      read_only: true
+      sql: >-
+        SELECT channel, status, COUNT(*) AS orders, ROUND(SUM(total), 2) AS total
+        FROM orders WHERE created_at >= :from AND created_at < :to GROUP BY channel, status ORDER BY channel, status
+      params: { from: "{{ steps.day.from }}", to: "{{ steps.day.to }}" }
+    retry: { attempts: 3, wait: 1m }
+  - name: report
+    gmail:
+      action: send_email
+      credential: gmail
+      to: "{{ steps.settings.send_to }}"
+      subject: >-
+        {{ "Orders on " & steps.day.from & ": " & Text(Sum(Filter(steps.orders.rows, status = "paid"), total), "#,##0.00") &
+        " paid, " & Sum(Filter(steps.orders.rows, status = "paid"), orders) & " orders" }}
+      text: >-
+        {{ "Paid on " & steps.day.from & ": " & Text(Sum(Filter(steps.orders.rows, status = "paid"), total), "#,##0.00") &
+        " from " & Sum(Filter(steps.orders.rows, status = "paid"), orders) & " orders." & Char(10) & Char(10) &
+        "By channel:" & Char(10) &
+        Concat(Filter(steps.orders.rows, status = "paid"), "  " & channel & ": " & orders & " orders, " & Text(total, "#,##0.00"), Char(10)) &
+        If(CountRows(Filter(steps.orders.rows, status <> "paid")) = 0, "",
+           Char(10) & Char(10) & "Not paid:" & Char(10) &
+           Concat(Filter(steps.orders.rows, status <> "paid"), "  " & channel & ", " & status & ": " & orders & " (" & Text(total, "#,##0.00") & ")", Char(10))) }}
+    retry: { attempts: 3, wait: 30s }

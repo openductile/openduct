@@ -63,5 +63,7 @@ labels and descriptions are our own words.
 
 ## Tested
 
-Recorded exchanges from Todoist's documented requests and answers (`tests/`), with made-up tasks, and deliveries
-signed as Todoist's documentation says. Not run against a live Todoist account.
+Not run against a live account; tested against recorded exchanges.
+
+Recorded exchanges from Todoist's documented requests and answers (`tests/`), with made-up tasks, and deliveries signed
+as Todoist's documentation says.

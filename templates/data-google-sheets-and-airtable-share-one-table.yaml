@@ -1,0 +1,136 @@
+format: 2
+name: Keep a Google Sheet and an Airtable table as one shared table
+description: >-
+  Some of the team work in a Google Sheet, others in Airtable; every ten minutes the two are made one table again.
+  Rows are matched by a key column (a SKU, an email, an order number): a row added on either side is added to the
+  other, and a row changed on one side since the last time is changed on the other - only the columns you share, so
+  each side keeps its own extras. When the same row changed on both sides in between, the side you choose wins and
+  the other's change is noted in the run. A row deleted on one side is left alone on the other (delete it there too)
+  and is not added back. A sheet without one of the columns changes nothing, and the run says which is missing. Nothing is sent to a model. Needs: a Google Sheets credential called google_sheets, and an
+  Airtable credential called airtable (a token that may read and write the base); the sheet's first row holds the
+  headers, named as Airtable's fields.
+category: Data
+trigger:
+  schedule: { every: 10m }
+# What a test runs on: the time the run was due.
+sample:
+  scheduled_at: "2026-12-03T10:00:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the spreadsheet (its id, in its address) and tab, the Airtable base (app..., in its
+      # address) and table, the columns both share - the key first - with how Airtable holds them (text, number,
+      # checkbox), and which side wins when a row changed on both sides (sheet or airtable).
+      spreadsheet: '{{ "1SharedStockSheetId" }}'
+      tab: '{{ "Stock" }}'
+      base: '{{ "appStock000000001" }}'
+      table: '{{ "Stock" }}'
+      columns: >-
+        {{ [ { name: "SKU" }, { name: "Product" }, { name: "In stock", type: "number" },
+             { name: "Price", type: "number" }, { name: "Active", type: "checkbox" }, { name: "Supplier" } ] }}
+      wins: '{{ "sheet" }}'
+  - name: sheet
+    google_sheets: { action: read_rows, credential: google_sheets, spreadsheet_id: "{{ steps.settings.spreadsheet }}", range: "{{ steps.settings.tab }}" }
+    retry: { attempts: 3, wait: 1m }
+  - name: records
+    airtable: { action: list_records, credential: airtable, base_id: "{{ steps.settings.base }}", table: "{{ steps.settings.table }}" }
+    retry: { attempts: 3, wait: 1m }
+  - name: plan
+    javascript:
+      # Given the state to read what was synced last time; it is changed only once every change is written.
+      state: true
+      code: |
+        const s = steps.settings, cols = s.columns, key = cols[0].name;
+        // One way to write each value, whichever side it came from.
+        const norm = (v, type) => {
+          if (v === undefined || v === null) return "";
+          if (Array.isArray(v)) v = v.join(", ");
+          let t = String(v).trim();
+          if (type === "checkbox") return /^(true|yes|y|1|x|✓)$/i.test(t) ? "true" : "false";
+          if (type === "number") { const n = Number(t.replace(/[^\d.\-]/g, "")); return t === "" || !isFinite(n) ? "" : String(n); }
+          return t;
+        };
+        // A short fingerprint (FNV-1a) of a row's shared values, kept to tell what changed since the last time.
+        const hash = (t) => { let h = 2166136261; for (const ch of t) { h ^= ch.codePointAt(0); h = Math.imul(h, 16777619) >>> 0; } return h.toString(36); };
+        const print = (get) => hash(cols.map((c) => norm(get(c.name), c.type)).join("\u241f"));
+        const rows = steps.sheet || [];
+        const head = (rows[0] || []).map((h) => String(h).trim());
+        const missing = cols.filter((c) => !head.includes(c.name)).map((c) => c.name);
+        // A sheet set up otherwise changes nothing on either side, and the run says why.
+        if (missing.length) return { toAir: [], toAirNew: [], toSheet: [], toSheetNew: [], both: [], gone: [], next: (state && state.last) || {},
+          said: "Nothing synced: the sheet has no column " + missing.join(", ") + " in its first row." };
+        const at = Object.fromEntries(head.map((h, i) => [h, i]));
+        const sheet = new Map();
+        rows.slice(1).forEach((r, i) => {
+          const k = norm(r[at[key]]);
+          if (k && !sheet.has(k)) sheet.set(k, { line: i + 2, cells: r, print: print((n) => r[at[n]]) });
+        });
+        const air = new Map();
+        for (const rec of steps.records || []) {
+          const f = rec.fields || {}, k = norm(f[key]);
+          if (k && !air.has(k)) air.set(k, { id: rec.id, fields: f, print: print((n) => f[n]) });
+        }
+        const last = (state && state.last) || {};
+        const next = {}, toAir = [], toAirNew = [], toSheet = [], toSheetNew = [], both = [], gone = [];
+        const fields = (get) => Object.fromEntries(cols.map((c) => {
+          const v = norm(get(c.name), c.type);
+          return [c.name, c.type === "number" ? (v === "" ? null : Number(v)) : c.type === "checkbox" ? v === "true" : v];
+        }));
+        const lastCol = String.fromCharCode(65 + Math.min(Math.max(head.length - 1, 0), 25));
+        const cellsFrom = (rec, old) => head.map((h, i) => {
+          const c = cols.find((x) => x.name === h);
+          if (!c) return old ? old[i] ?? "" : "";
+          const v = norm(rec.fields[h], c.type);
+          return c.type === "checkbox" ? (v === "true" ? "TRUE" : "FALSE") : /^[=+\-@]/.test(v) ? "'" + v : v;
+        });
+        for (const k of new Set([...sheet.keys(), ...air.keys(), ...Object.keys(last)])) {
+          const a = sheet.get(k), b = air.get(k), was = last[k];
+          if (a && b) {
+            if (a.print === b.print) { next[k] = a.print; continue; }
+            const sheetMoved = a.print !== was, airMoved = b.print !== was;
+            let from = sheetMoved && !airMoved ? "sheet" : airMoved && !sheetMoved ? "airtable" : s.wins;
+            if (sheetMoved && airMoved && was !== undefined) both.push(k);
+            if (from === "sheet") { toAir.push({ id: b.id, fields: fields((n) => a.cells[at[n]]) }); next[k] = a.print; }
+            else { toSheet.push({ range: s.tab + "!A" + a.line + ":" + lastCol + a.line, cells: cellsFrom(b, a.cells) }); next[k] = b.print; }
+          } else if (a || b) {
+            if (was !== undefined) { gone.push(k); next[k] = was; continue; } // deleted on the other side: left alone
+            if (a) { toAirNew.push(fields((n) => a.cells[at[n]])); next[k] = a.print; }
+            else { toSheetNew.push(cellsFrom(b, null)); next[k] = b.print; }
+          }
+          // On neither side any more: forgotten.
+        }
+        return { toAir, toAirNew, toSheet, toSheetNew, both, gone, next,
+          said: "Sheet to Airtable: " + toAir.length + " changed, " + toAirNew.length + " added. Airtable to sheet: " + toSheet.length + " changed, " + toSheetNew.length + " added." +
+            (both.length ? " Changed on both sides (" + s.wins + " kept): " + both.slice(0, 20).join(", ") + "." : "") +
+            (gone.length ? " Deleted on one side only: " + gone.slice(0, 20).join(", ") + "." : "") };
+  - name: air_changed
+    for_each:
+      items: "{{ steps.plan.toAir }}"
+      steps:
+        - name: air_record_changed
+          airtable: { action: update_record, credential: airtable, base_id: "{{ steps.settings.base }}", table: "{{ steps.settings.table }}", record_id: "{{ item.id }}", fields: "{{ item.fields }}" }
+          retry: { attempts: 3, wait: 1m }
+  - name: air_added
+    for_each:
+      items: "{{ steps.plan.toAirNew }}"
+      steps:
+        - name: air_record_added
+          airtable: { action: add_record, credential: airtable, base_id: "{{ steps.settings.base }}", table: "{{ steps.settings.table }}", fields: "{{ item }}" }
+          retry: { attempts: 3, wait: 1m }
+  - name: sheet_changed
+    for_each:
+      items: "{{ steps.plan.toSheet }}"
+      steps:
+        - name: sheet_row_changed
+          google_sheets: { action: set_rows, credential: google_sheets, spreadsheet_id: "{{ steps.settings.spreadsheet }}", range: "{{ item.range }}", rows: "{{ [item.cells] }}" }
+          retry: { attempts: 3, wait: 1m }
+  - name: sheet_added
+    if:
+      when: "{{ CountRows(steps.plan.toSheetNew) > 0 }}"
+      then:
+        - name: sheet_rows_added
+          google_sheets: { action: add_rows, credential: google_sheets, spreadsheet_id: "{{ steps.settings.spreadsheet }}", sheet: "{{ steps.settings.tab }}", rows: "{{ steps.plan.toSheetNew }}" }
+          retry: { attempts: 3, wait: 1m }
+  # Kept only once every change is written, so a run that fails is worked out again the next time.
+  - name: synced
+    state: { set: { last: "{{ steps.plan.next }}" } }

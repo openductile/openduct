@@ -1,0 +1,99 @@
+format: 2
+name: Trace each AI agent run in Langfuse with its tokens, cost and time, and keep a copy in PostgreSQL
+description: >-
+  Your AI helper answers each question sent to this workflow - from your website, your app or another workflow - and
+  every run is recorded twice as it finishes: in Langfuse, as a trace with the question, the answer, the model, the
+  input and output tokens, what it cost and how long it took, so you can follow quality and spending there; and as a
+  row in your own PostgreSQL database (agent_runs), so your reports and invoices can count it without Langfuse. The
+  cost is worked out from the prices per million tokens you set. A run that fails is recorded too, marked as failed.
+  The person who asked gets the answer. Needs: a webhook call with {question, user_id, session_id}, an AI credential
+  called model, a Langfuse credential called langfuse (the project's public and secret keys), and a PostgreSQL
+  credential called runs_db with a table made by CREATE TABLE agent_runs (trace_id text PRIMARY KEY, name text, user_id
+  text, model text, input_tokens integer, output_tokens integer, cost_usd numeric(12,6), seconds numeric(10,3), failed
+  boolean, started_at timestamptz).
+category: AI
+trigger:
+  webhook: { token: "" }
+# What a test runs on: a question as your site sends it.
+sample:
+  question: Can I change the delivery address of an order that has already shipped?
+  user_id: cust-1042
+  session_id: chat-88f1
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the run's name in Langfuse, what the helper is told, and the model's prices in US
+      # dollars per million input and output tokens.
+      name: '{{ "website helper" }}'
+      instructions: >-
+        {{ "You answer customers' questions about orders, delivery and returns for an online shop. Be brief and kind.
+        When you do not know, say so and offer to pass the question to a person." }}
+      in_price: "{{ 3 }}"
+      out_price: "{{ 15 }}"
+  - name: started
+    set:
+      at: "{{ Now() }}"
+  - name: agent
+    agent:
+      credential: model
+      instructions: "{{ steps.settings.instructions }}"
+      input: "{{ question }}"
+      max_turns: 4
+    # A failed run is recorded too.
+    on_error: continue
+  - name: run
+    # The copy: the same record for Langfuse and for the database.
+    set:
+      trace_id: '{{ Left(sha256(Coalesce(trigger.id, "") & ":" & Text(steps.started.at) & ":" & Coalesce(question, "")), 32) }}'
+      ended: "{{ Now() }}"
+      model: '{{ Coalesce(steps.agent.model, "") }}'
+      input_tokens: "{{ Coalesce(steps.agent.usage.prompt_tokens, 0) }}"
+      output_tokens: "{{ Coalesce(steps.agent.usage.completion_tokens, 0) }}"
+      cost: >-
+        {{ Round(Coalesce(steps.agent.usage.prompt_tokens, 0) * steps.settings.in_price / 1000000 +
+        Coalesce(steps.agent.usage.completion_tokens, 0) * steps.settings.out_price / 1000000, 6) }}
+      seconds: '{{ Round(Coalesce(steps.agent.metrics.latency_ms, diff_time(Now(), steps.started.at, "seconds") * 1000) / 1000, 3) }}'
+      failed: "{{ Not(IsBlank(steps.agent.error)) }}"
+  - name: traced
+    langfuse:
+      action: record_run
+      credential: langfuse
+      trace_id: "{{ steps.run.trace_id }}"
+      name: "{{ steps.settings.name }}"
+      type: agent
+      started: "{{ steps.started.at }}"
+      ended: "{{ steps.run.ended }}"
+      model: "{{ steps.run.model }}"
+      input: "{{ question }}"
+      output: '{{ Coalesce(steps.agent.text, steps.agent.error, "") }}'
+      input_tokens: "{{ steps.run.input_tokens }}"
+      output_tokens: "{{ steps.run.output_tokens }}"
+      cost: "{{ steps.run.cost }}"
+      user_id: "{{ user_id }}"
+      session_id: "{{ session_id }}"
+      failed: "{{ steps.run.failed }}"
+    retry: { attempts: 3, wait: 20s }
+    on_error: continue
+  - name: kept
+    postgres:
+      credential: runs_db
+      sql: >-
+        INSERT INTO agent_runs (trace_id, name, user_id, model, input_tokens, output_tokens, cost_usd, seconds, failed, started_at)
+        VALUES (:trace_id, :name, :user_id, :model, :input_tokens, :output_tokens, :cost, :seconds, :failed, :started_at)
+        ON CONFLICT (trace_id) DO NOTHING
+      params:
+        trace_id: "{{ steps.run.trace_id }}"
+        name: "{{ steps.settings.name }}"
+        user_id: "{{ user_id }}"
+        model: "{{ steps.run.model }}"
+        input_tokens: "{{ steps.run.input_tokens }}"
+        output_tokens: "{{ steps.run.output_tokens }}"
+        cost: "{{ steps.run.cost }}"
+        seconds: "{{ steps.run.seconds }}"
+        failed: "{{ steps.run.failed }}"
+        started_at: "{{ steps.started.at }}"
+    retry: { attempts: 3, wait: 20s }
+  - name: answer
+    respond:
+      status: 200
+      body: { answer: '{{ Coalesce(steps.agent.text, "Sorry, the helper could not answer just now.") }}', trace_id: "{{ steps.run.trace_id }}" }

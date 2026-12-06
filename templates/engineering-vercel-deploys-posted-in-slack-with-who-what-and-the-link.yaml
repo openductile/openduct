@@ -1,0 +1,65 @@
+format: 2
+name: Deploys from Vercel posted in Slack with who, what and the preview link
+description: >-
+  Each time a Vercel deployment is ready or fails, one line goes to your team's Slack channel: whether it went live
+  in production or is a preview, the project, the branch, who pushed it and the commit's message, with a link to open
+  the deployment - the preview, for a reviewer to click - and, for a failure, a link to its build log. Nobody has to
+  watch the dashboard or ask "is it up yet?". Nothing is sent to a model. Needs: a Vercel credential called vercel
+  (account webhooks need Vercel's Pro or Enterprise plan; the trigger adds the webhook itself), and a Slack credential
+  called slack.
+category: Engineering
+trigger:
+  vercel: { when: deployment, credential: vercel, events: "deployment.succeeded, deployment.error" }
+# What a test runs on: a delivery as the trigger gives it.
+sample:
+  type: deployment.succeeded
+  id: uHbxT5uV3l4DSk4y5Sq8Qe2d
+  createdAt: 1796380000000
+  payload:
+    team: { id: team_a1B2c3D4e5F6g7H8 }
+    user: { id: usr_k9L8m7N6 }
+    deployment:
+      id: dpl_7Qz9XyWvUt5Sr3Pq1On
+      name: lumen-shop
+      url: lumen-shop-git-autumn-menu-lumen.vercel.app
+      meta:
+        githubCommitAuthorName: Ana Example
+        githubCommitAuthorLogin: ana-example
+        githubCommitMessage: "Add the autumn menu page\n\nWith the new photos."
+        githubCommitRef: autumn-menu
+        githubRepo: lumen-shop
+    links:
+      deployment: https://vercel.com/lumen/lumen-shop/7Qz9XyWvUt5Sr3Pq1On
+      project: https://vercel.com/lumen/lumen-shop
+    target: null
+    project: { id: prj_Ab12Cd34Ef56Gh78 }
+    plan: pro
+steps:
+  - name: settings
+    set:
+      # Change this to your own: the channel the deploys go to.
+      channel: '{{ "#deploys" }}'
+  - name: deploy
+    set:
+      ok: '{{ type = "deployment.succeeded" }}'
+      live: '{{ payload.target = "production" }}'
+      project: "{{ Coalesce(payload.deployment.name, \"a project\") }}"
+      branch: "{{ Coalesce(payload.deployment.meta.githubCommitRef, payload.deployment.meta.gitlabCommitRef, payload.deployment.meta.bitbucketCommitRef) }}"
+      who: >-
+        {{ Coalesce(payload.deployment.meta.githubCommitAuthorName, payload.deployment.meta.gitlabCommitAuthorName,
+        payload.deployment.meta.bitbucketCommitAuthorName, payload.deployment.meta.githubCommitAuthorLogin, "someone (not from Git)") }}
+      what: >-
+        {{ Left(regex_replace(Coalesce(payload.deployment.meta.githubCommitMessage, payload.deployment.meta.gitlabCommitMessage,
+        payload.deployment.meta.bitbucketCommitMessage, "no commit message"), "(?s)" & Char(10) & ".*$", ""), 120) }}
+      address: '{{ "https://" & payload.deployment.url }}'
+  - name: posted
+    slack:
+      action: send
+      credential: slack
+      channel: "{{ steps.settings.channel }}"
+      text: >-
+        {{ If(steps.deploy.ok, If(steps.deploy.live, "Live in production: ", "Preview ready: "), If(steps.deploy.live, "Production deploy failed: ", "Preview failed: ")) &
+        "*" & steps.deploy.project & "*" & If(IsBlank(steps.deploy.branch), "", " (" & steps.deploy.branch & ")") &
+        " by " & steps.deploy.who & " - " & steps.deploy.what & Char(10) &
+        If(steps.deploy.ok, "<" & steps.deploy.address & "|Open it>", "<" & payload.links.deployment & "|See the build log>") }}
+    retry: { attempts: 3, wait: 30s }

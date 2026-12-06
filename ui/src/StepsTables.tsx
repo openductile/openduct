@@ -57,7 +57,7 @@ function Which(props: { fields: Fields; required: boolean; columns: string[]; pu
           {props.required && mode === "all" && <option value="all">choose which rows</option>}
           <option value="equal">where columns hold these values</option>
           <option value="tests">where columns compare with values</option>
-          <option value="expression">where an expression is true</option>
+          <option value="expression">where a formula is true</option>
         </select>
       </label>
       {mode === "equal" && <Pairs value={(where ?? {}) as Record<string, string>} onChange={(v) => props.put("where", v)} keyLabel="Column" valueLabel="Value" />}
@@ -73,7 +73,7 @@ function Which(props: { fields: Fields; required: boolean; columns: string[]; pu
                 ))}
               </select>
               {!String(t.op ?? "").includes("empty") && (
-                <input className="code" aria-label="Value" placeholder="value, with {{ }}" value={t.value ?? ""} onChange={(e) => props.put("where", tests.map((x, j) => (j === i ? { ...x, value: e.target.value } : x)))} />
+                <input className="code" aria-label="Value" placeholder="value, or a formula" value={t.value ?? ""} onChange={(e) => props.put("where", tests.map((x, j) => (j === i ? { ...x, value: e.target.value } : x)))} />
               )}
               <button type="button" className="quiet" title="Remove" onClick={() => props.put("where", tests.filter((_, j) => j !== i))}>
                 ✕
@@ -234,7 +234,7 @@ function StateBody(props: { fields: Fields; setBody: (v: unknown) => void }) {
       )}
       {action === "set" && (
         <>
-          <p className="hint">Each value with {"{{ }}"}; state is what it keeps now: {"{{ has(state.runs) ? state.runs + 1 : 1 }}"}. Null forgets it.</p>
+          <p className="hint">Each value text, or a formula; state is what it keeps now: {"{{ If(IsBlank(state.runs), 1, state.runs + 1) }}"}. Null forgets it.</p>
           <Pairs value={(fields.set ?? {}) as Record<string, string>} onChange={(v) => props.setBody({ set: v })} keyLabel="Name" valueLabel="Value" />
         </>
       )}

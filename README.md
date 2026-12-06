@@ -1,25 +1,228 @@
 # OpenDuct
 
-**The open metal streaming broker.** OpenDuct is an event broker that speaks the Kafka protocol, in one small
-binary written in Rust. Use the Kafka clients you already have; run it on a server, an edge gateway, a robot or a
-device; or put it inside your own program as a library. With it come pipelines and connectors that move and clean up
-data, and a studio in the browser where workflows are built on top of the broker, with apps for the services a
-business uses.
+**Build AI agents and workflows on your own machine. Nothing gets lost, and your data stays with you.**
+
+OpenDuct is one small program. You start it, open the page it shows, and draw what should happen: *when a message
+arrives, read its mood, sort it, and tell the right team*. It connects to the apps a business already uses and to
+any AI model you choose. It is open source under the Apache License 2.0, with no licence keys and nothing limited by a plan or a payment.
 
 [![CI](https://github.com/openductile/openduct/actions/workflows/ci.yml/badge.svg)](https://github.com/openductile/openduct/actions/workflows/ci.yml)
 [![License: Apache 2.0](https://img.shields.io/badge/license-Apache%202.0-blue.svg)](LICENSE)
 
+![A workflow on the canvas: a message arrives, its mood is read, it is sorted into one of four branches, and an answer goes back](docs/images/readme/canvas.png)
+
+## What makes it different
+
+- **It does the same thing every time.** A workflow is a file of steps, checked before it runs. Once built, it runs
+  with no AI model in it, unless one of its own steps asks one.
+- **It runs where your data is.** On a laptop, a server, a small device. Your records, passwords and
+  conversations stay on your machine, and your own databases, files, devices and MCP servers are reached inside your
+  network ([the list](docs/capabilities.md#on-your-own-network)).
+- **It is open.** OpenDuct's own code in this repository - the studio, the apps, the AI steps, clustering and
+  storage - is open source under Apache 2.0. A workflow is
+  a plain file. What it speaks are open standards - the Kafka protocol, MCP both ways, CEL - and the model is any
+  AI service, or one on your own computer.
+- **AI where it is needed, and checked.** Agents and AI steps are steps like any other. Before a request leaves for a model, the values in it with a recognisable shape - e-mail addresses, phone and card
+  numbers, keys and tokens among them - are replaced by placeholders; names, free text and the contents of files go
+  as they are ([what a model is sent](docs/security.md#what-a-model-is-sent)). A step can wait for a person's
+  approval, and every run is kept step by step.
+- **It does not lose things.** Each event is written to disk before anything is done with it. If the machine
+  stops halfway, the run happens again when it comes back. Nothing is skipped.
+- **It is small and quick.** It idles in about 21 MiB of memory and answers a workflow in about 10 milliseconds
+  ([measured below](#how-fast-and-how-small)).
+
+[Why OpenDuct was built](docs/story.md) tells the longer story.
+
+## A tour, in pictures
+
+Every picture below is the real program, running on a laptop on 30 November and 6 December 2026 with made-up shop data. Where a
+model answers, a real model was asked.
+
+### 1. Start from a ready-made workflow
+
+Templates are ready-made workflows for common work - a morning brief of the support inbox, reminders for overdue
+invoices, new leads sent to the right person - grouped by the kind of work: support, sales, finance, documents, AI
+and more. Pick one and change it to fit.
+
+![The templates page: ready-made workflows, grouped by the kind of work](docs/images/readme/templates.png)
+
+### 2. Or draw your own
+
+A workflow is a trigger and a list of steps. The trigger says when it starts: a webhook, a schedule, a form, a
+chat, a new e-mail, a new row in a database, or an event from an app. Then you add steps.
+
+![Adding a step: Ask AI, Embed text, Classify text, Sentiment, Extract fields, Summarise, AI agent, Agent memory, Guard a text, Transcribe audio, and the steps below them](docs/images/readme/add-step.png)
+
+### 3. Let AI sort and read things
+
+Classify puts a text into one of your own categories, and each category gets its own branch. Sentiment reads the
+mood. Extract pulls named fields out of free text. Summarise shortens a text or a whole list of texts.
+
+![The classify step: three categories, each with a description, and "other" when none fits](docs/images/readme/classify-step.png)
+
+### 4. Try it before it goes live
+
+**Test** runs the workflow on a sample and sends nothing anywhere. **Preview** reads for real, asks the model for
+real, and only shows what it would have written. Each step gets a tick and its time. Here the message was read as
+negative, sorted as a refund, and would have gone to the refunds topic.
+
+![A preview: each step ticked with its time, the path that was taken highlighted](docs/images/readme/preview.png)
+
+### 5. Give an AI agent tools and a memory
+
+An agent is a model that works towards a goal over several turns. You say what it may use: a web request, a few
+lines of JavaScript or Python, another workflow, an app's action, another agent. It can remember each conversation,
+and it may only run the tools you ticked.
+
+![An AI agent step: its instructions, its tools, and which of them may run](docs/images/readme/agent-step.png)
+
+### 6. Put a chat on your site
+
+Choose **Chat** as the trigger and the workflow gets a chat page of its own. One line of HTML puts it on your site.
+Each message is a run.
+
+![The chat trigger: the chat's own page, the script tag for a site, a frame, and a request for your own front end](docs/images/readme/chat-setup.png)
+
+This is the page a customer sees. The agent looked the order up with its tool before it answered, and answered
+the second question from what it remembered.
+
+<img src="docs/images/readme/chat.png" alt="A customer asks where an order is; the agent answers with its status and the day it arrives" width="560">
+
+### 7. See what happened, step by step
+
+Every run is kept: how long each step took, how many AI tokens it used, and exactly what the model was asked and
+what it said back.
+
+![The Runs page: every run with how it ended, the workflow, what started it, when, and how long it took](docs/images/readme/runs.png)
+
+![One run opened: the words sent to the model, its answer, the model's name, tokens and time](docs/images/readme/run-steps.png)
+
+### 8. Watch everything from one page
+
+The dashboard shows what is on, what ran, what failed, and what needs a person. A record whose run failed is not
+thrown away: it waits in **CatchErr** and runs again once the cause is fixed.
+
+![The dashboard: workflows on, runs, success rate, records waiting, and recent activity](docs/images/readme/dashboard.png)
+
+### 9. Connect what you already use
+
+Apps for popular services come with it - Stripe, Shopify, HubSpot, Google Sheets, Gmail, Microsoft 365 and Slack
+among them - and your own databases, files, devices and MCP servers, inside your network
+([the list](docs/capabilities.md#on-your-own-network)). Each app is a definition file, not code, and there is a kit
+to make one from any API's description. Databases, mail servers, file stores and AI models are credentials too. A credential is sealed when it is kept and never shown back.
+
+![Adding a credential: API keys, an AI model, databases, mail, file stores, vector databases](docs/images/readme/credentials.png)
+
+### 10. Work things out with formulas
+
+A field is text, with formulas between `{{` and `}}`: `Order {{ value.id }}`,
+`{{ If(value.total > 500, "big", "small") }}`. Conditions, lists and computed values take a formula in braces too.
+The step's window shows what it can read, the formulas, and the output side by side. Given an order of two totes and a mug,
+`{{ Round(Sum(value.lines, qty * price), 2) }}` gave `51`.
+
+![A Set fields step: the input, seven formulas, and their output](docs/images/tour/expressions.png)
+
+### 11. Repeat steps, and reuse workflows
+
+A **Loop** runs its steps once for each item of a list. **Run a workflow** calls another workflow and uses what it
+gives back. Here each line of an order is checked by a small stock workflow; one item was short, so the order took
+the back-order branch.
+
+![A loop that calls another workflow for each order line, then a branch](docs/images/tour/loop-canvas.png)
+
+### 12. Decide what happens when a step fails
+
+Try it again, carry on, catch the error in a branch, stop with a reason of your own, or start another workflow
+when a run fails. A record whose run failed is kept in CatchErr with the reason, and runs again with one click.
+
+![CatchErr: the failed orders, each with its reason, and a button to run them all again](docs/images/tour/catcherr.png)
+
+**[The longer tour](docs/tour.md)** has every one of these with its input, its output and more pictures - and a
+plain list of what is not there yet (single sign-on among them).
+
+## How fast and how small
+
+Measured, not estimated. Each row says how it was taken so it can be repeated.
+
+**On a laptop, 30 November 2026** (Apple M2 Pro, 10 cores, 16 GB; a release build of this repository; every write
+synced to disk before it is acknowledged; three runs, the range shown; the first two rows measured again on
+6 December 2026, on this release's program):
+
+| What | Result |
+|---|---|
+| `openduct start` until the studio answers | 240 to 255 ms |
+| Memory when idle, broker and studio together | 21 MiB |
+| One workflow run, from webhook to answer, one caller at a time | 10 ms typical, 11 ms for 95 in 100, 13 ms for 99 in 100 |
+| The same with 16 callers at once | 640 to 740 runs a second; 31 to 36 ms for 95 in 100 |
+| Failed or lost requests in 9,600 | 0 |
+| Memory after that load | 47 MiB |
+
+The workflow was a webhook, a step that works out an order's total, and an answer. Each of the 9,600 requests was
+a full run, kept in the history.
+
+**With a real AI model in the workflow**, almost all the time is the model's, not OpenDuct's:
+
+| What | Result |
+|---|---|
+| Sort a message (mood, then category: two model calls) | 3.5 s, of which the model took 3.5 s |
+| A chat answer from the agent, with a tool lookup (17 runs) | 6.9 s typical, 8.5 s for 95 in 100 |
+
+**Published earlier**, with how each was measured, in [test results](docs/regression.md#measured):
+
+| What | Result |
+|---|---|
+| The broker alone, listening after launch | about 12 ms |
+| The broker alone, idle | 10.5 MiB (13 MiB with pipelines and connectors) |
+| 1,000 workflows loaded and idle on one node | 113 MiB, 8% of one core |
+| A burst of runs on that node | about 8,000 runs a second |
+| 6,000 resting partitions on one node | 0.5% of one core |
+
+These are one machine's numbers. OpenDuct has not yet been measured side by side with other tools at large scale,
+and this page does not say that it has.
+
+## Start it
+
+Download a [release](#download) or [build from source](#build-from-source), then:
+
 ```sh
-openduct serve --data-dir /var/lib/openduct        # a durable broker on 127.0.0.1:9092
+openduct start --data-dir ./data
+# OpenDuct is running.
+#   Studio:  http://127.0.0.1:5480
 ```
 
-## Why OpenDuct
+The first visit makes the owner's account. (A studio that other machines can reach - in a container, or with
+`--studio-listen 0.0.0.0:5480` - also asks for the setup token OpenDuct writes to its output at its start:
+[the first account](docs/security.md#the-first-account).) Add a credential for a model, pick a template, press **Preview**, and
+turn it on. [Your first workflow](docs/tutorials/first-workflow.md) goes through it step by step.
+
+## Read more
+
+- [www.ductileai.com](https://www.ductileai.com): the website of Ductile AI, which makes OpenDuct
+- [How it is built](docs/architecture.md): its parts, and what happens when something fails, in two diagrams
+- [The longer tour, in pictures](docs/tour.md)
+- [Why OpenDuct was built](docs/story.md)
+- [Formulas](docs/formula-guide.md): what a field holds, with every function
+- [Expressions](docs/expressions.md), with every function
+- [User guide](docs/guide/README.md) and [tutorials](docs/tutorials/README.md)
+- [The studio and workflows](docs/studio.md), [AI steps](docs/ai-steps.md), [apps](docs/apps.md)
+- [Adding your own apps and your own functions](docs/extending.md)
+- [The apps](apps) and [the templates](templates)
+- [What OpenDuct does, and does not do yet](docs/capabilities.md)
+- [OpenDuct beside other kinds of tools](docs/comparison.md)
+- [Deployment](docs/deployment.md) and [security](docs/security.md)
+- [The schema registry](docs/registry.md), [pipelines](docs/pipelines.md) and [connectors](docs/connectors.md)
+- [What the broker is for](docs/use-cases.md), and [test results](docs/regression.md)
+
+## The broker underneath
+
+Everything above runs on an event broker that is part of the same program. It is useful on its own, too.
 
 - **Your Kafka clients work.** OpenDuct speaks the Kafka wire protocol, so clients written for Kafka connect
   unchanged ([compatibility](#compatibility)).
-- **One small binary.** Nothing else to install: no ZooKeeper, no separate controllers, no runtime. About 26 MB with
-  pipelines and connectors, or 11 MB as a broker alone for small devices. On a laptop (arm64) it is listening about
-  6 ms after launch and idles in 11 MiB of memory (9 MiB as a broker alone).
+- **One small binary.** Nothing else to install: no ZooKeeper, no separate controllers, no runtime. The released
+  program, with the studio and every app in it, is about 71 MB ([sizes](#download)). Built from source with pipelines
+  and connectors only it is about 30 MB, and 14 MB as a broker alone for small devices. On a laptop (arm64) the broker
+  is listening about 12 ms after launch and idles in 13 MiB of memory (10.5 MiB as a broker alone).
 - **Durable by default.** Every write is on disk (`fsync`) before it is acknowledged. Every read is
   checksum-verified. After a crash, recovery cuts off only a write that never finished and was never acknowledged.
   If acknowledged data is damaged, OpenDuct refuses to start rather than serve a log with a hole in it
@@ -39,66 +242,30 @@ openduct serve --data-dir /var/lib/openduct        # a durable broker on 127.0.0
   more coming ([connectors](docs/connectors.md)).
 - **Embeddable.** The broker is a library too. An edge gateway or vehicle computer can carry its own durable
   event log, with nothing else to install.
-- **Workflows in the browser.** `openduct start` adds the studio: workflows started by webhooks, schedules, topics
-  or a click, with steps for data, AI (any model, including one on your own machine), SQL, e-mail, code and HTTP,
-  tried on sample input before they run. Each runs on the broker, so an event is never lost and events with the same
-  key stay in order ([studio](docs/studio.md)).
-- **Apps.** 36 apps - Stripe, Shopify, QuickBooks, Xero, HubSpot, Google Sheets, Gmail, Microsoft 365, Slack and
-  more - each a definition file rather than code, with a kit to build your own ([apps](docs/apps.md)).
-- **Open.** Apache License 2.0, with no usage caps and no licence keys.
 
 ## Status
 
-OpenDuct is new: **0.1**. It runs as one broker or as a cluster. It is tested hard (see [testing](#testing)), but
-it does not yet do everything Kafka does. Today it supports:
+OpenDuct is new, and it does not yet do everything Kafka does. It runs as one broker or as a cluster, with
+transactions, log compaction, consumer groups, replication, tiered storage, a schema registry, TLS and access
+rules, metrics, pipelines, connectors and the studio. **Not yet:** single sign-on.
+[What OpenDuct does, and does not do yet](docs/capabilities.md) has the full list, and
+[the protocol page](docs/protocol.md) exactly what each Kafka API does.
 
-- producing (idempotent producers included) and fetching, with long polling;
-- offsets, including lookup by timestamp;
-- topics: create, list and delete (by name or by id), add partitions, and change a topic's settings while it runs:
-  retention by time and by size, compaction, the broker's timestamps, the copies a write needs
-  ([protocol](docs/protocol.md#other-topic-settings));
-- transactions: a producer writes to several partitions and commits a consumer group's offsets together or not at
-  all (exactly-once), on one broker and in a cluster, with `read_committed` consumers and Kafka 4's second
-  transaction protocol ([protocol](docs/protocol.md#transactions));
-- log compaction: `cleanup.policy=compact` keeps the newest record of each key at its offset, tombstones delete,
-  compressed batches included, on one broker or in a cluster ([protocol](docs/protocol.md#log-compaction));
-- a schema registry built in (`--registry-listen`): Confluent's REST API for Avro, JSON Schema and Protobuf, with
-  references, compatibility levels, HTTPS and access rules, served by every broker of a cluster
-  ([schema registry](docs/registry.md));
-- consumer groups with committed offsets, spread over the brokers;
-- compressed batches, passed through untouched;
-- an in-memory store, and a durable store on local disk;
-- replication: each partition kept by several brokers (a Raft group per partition, leaders spread over them), so a
-  broker can be lost without losing a write; brokers join and leave, and partitions move, while clients carry on;
-- tiered storage: older segments kept in S3-compatible storage, and read back from it;
-- security: TLS 1.3, sign-in (SCRAM, OAuth bearer tokens, client certificates), access rules that deny by default,
-  and quotas for each principal ([security](docs/security.md));
-- metrics for Prometheus at `/metrics`: requests by Kafka API, bytes, connections, offsets, consumer group lag,
-  leaderless partitions, workflow runs and AI tokens ([metrics](docs/deployment.md#metrics));
-- upgrades one broker at a time ([upgrades](docs/upgrades.md));
-- pipelines: read a topic, change each message with expressions, write another topic, with failed messages set
-  aside and several copies sharing the work;
-- the studio: workflows, workspaces and their members, credentials sealed and never shown back, run history,
-  failed runs kept to run again, versions, templates and 36 apps, 20 of which start workflows (a new email, row,
-  order or payment);
-- JavaScript and Python steps in workflows, built in and run in a sandbox
-  ([JavaScript and Python steps](#javascript-and-python-steps)).
-
-**Not yet:** single sign-on. [docs/capabilities.md](docs/capabilities.md) lists what OpenDuct does
-and does not do yet, and [docs/protocol.md](docs/protocol.md) exactly what each Kafka API does.
-
-## Quick start
+## Download and build
 
 ### Download
 
-Each [release](https://github.com/openductile/openduct/releases) has the program for Linux (x86-64 and ARM64) and for
-macOS on Apple silicon, with the studio's page built in and `openduct-python` beside it (what Python steps run in).
-The Linux programs need glibc 2.28 or newer: Ubuntu 20.04, Debian 10, RHEL 8, NVIDIA Jetson (JetPack 5 and 6) or
-later. v0.1.0's are the exception: they need glibc 2.39 (Ubuntu 24.04 or later), so on an older system build v0.1.0
-from source (below), or take a later release.
+Each [release](https://github.com/openductile/openduct/releases) has the program for Linux (x86-64 and ARM64, glibc
+2.28 or newer) and for macOS on Apple silicon, with the studio's page built in.
+
+**Sizes** (macOS on Apple silicon, measured on 2026-12-06): the download is about 44 MB. Unpacked, `openduct` is
+71 MB - the broker, pipelines, connectors, the studio and every app - and `openduct-python`, which runs the built-in
+Python steps, is 34 MB beside it. The container image also carries Python and Node.js for code steps (about 180 MB
+more); the `-slim` image leaves them out. A build from source without the studio is about 30 MB, and a broker alone
+14 MB ([small devices](docs/guide/running.md#small-devices-and-edge-gateways)).
 
 ```sh
-V=v0.1.0
+V=v0.2.0
 T=x86_64-unknown-linux-gnu    # or aarch64-unknown-linux-gnu, aarch64-apple-darwin
 curl -fsSLO https://github.com/openductile/openduct/releases/download/$V/openduct-$V-$T.tar.gz
 curl -fsSLO https://github.com/openductile/openduct/releases/download/$V/openduct-$V-$T.tar.gz.sha256
@@ -120,124 +287,25 @@ git clone https://github.com/openductile/openduct
 cd openduct
 (cd ui && npm ci && npm run build)    # the studio's page, built into the program
 cargo build --release
-./target/release/openduct serve --memory
+./target/release/openduct start --data-dir ./data    # the broker and the studio
 ```
 
-In another terminal:
-
-```sh
-./target/release/openduct topic create sensors --partitions 3
-./target/release/openduct send sensors '{"temp_c": 21.4}' --key sensor-1
-./target/release/openduct read sensors
-```
-
-Or start the broker with the studio, and open the address it prints to build a workflow:
-
-```sh
-./target/release/openduct start --data-dir ./data
-```
-
-Then use any Kafka client. The bundled example sends simulated sensor readings and reads them back:
-
-```sh
-cargo run -p sensor-telemetry -- produce --count 5
-cargo run -p sensor-telemetry -- consume --from-beginning --max 20
-```
-
-From your own Rust program, with the [rskafka](https://crates.io/crates/rskafka) client:
-
-```rust
-use rskafka::client::ClientBuilder;
-use rskafka::client::partition::{Compression, UnknownTopicHandling};
-use rskafka::record::Record;
-
-let client = ClientBuilder::new(vec!["127.0.0.1:9092".to_owned()]).build().await?;
-let sensors = client.partition_client("sensors", 0, UnknownTopicHandling::Retry).await?;
-let record = Record {
-    key: Some(b"sensor-1".to_vec()),
-    value: Some(br#"{"temp_c": 21.4}"#.to_vec()),
-    headers: Default::default(),
-    timestamp: chrono::Utc::now(),
-};
-let offsets = sensors.produce(vec![record], Compression::NoCompression).await?;
-let (records, _high_watermark) = sensors.fetch_records(offsets[0], 1..1_000_000, 1_000).await?;
-```
+Then [getting started](docs/guide/getting-started.md) creates a topic and sends to it, and
+[connecting](docs/guide/connecting.md) shows a Kafka client in a program of your own.
 
 ## JavaScript and Python steps
 
-A workflow step can be a few lines of JavaScript or Python, for what [expressions](docs/expressions.md) do not
-reach: scoring rules, a loop over a list, reshaping a payload. Both languages are built in, with nothing to install:
-JavaScript runs on [Boa](https://boajs.dev) inside `openduct`, and Python on [RustPython](https://rustpython.github.io)
-in `openduct-python`, which ships beside it. Neither needs Node.js or CPython on the machine.
+A workflow step can be a few lines of JavaScript or Python, for what formulas and expressions do not reach: scoring
+rules, a loop over a list, reshaping a payload. Both languages are built in, with nothing to install, and each
+script runs in a sandbox with no files and no network.
+[Adding your own functions](docs/extending.md#a-code-step) has an example, the limits and what the sandbox allows.
 
-```yaml
-name: Score a lead
-trigger:
-  webhook: {}
-sample:                     # what `workflow test` runs on
-  email: Sam@LeeBakery.example
-  employees: 25
-  message: Could you send a quote for 200 bags?
-steps:
-  - name: score
-    python: |
-      score = 30 if value.get("employees", 0) >= 10 else 0
-      if "quote" in (value.get("message") or "").lower():
-          score += 40
-      print("score", score)
-      result = {"score": score, "call_today": score >= 60}
-  - name: shape
-    javascript:
-      code: |
-        return { email: value.email.toLowerCase(), ...steps.score };
-      timeout: 5s
-```
-
-```sh
-openduct workflow test lead.yaml    # runs it on its sample, step by step, sending nothing
-```
-
-- **What a step is given:** `value` (the event), `steps` (each earlier step's result, by name), `trigger`, and in a
-  loop `item` and `index`. JavaScript `return`s its answer; Python sets `result`. `console.log` and `print` are kept
-  as the step's logs, beside its input and output in the studio.
-- **Limits:** 10 seconds unless the step sets `timeout` (up to 60 s); 256 KiB of code; a 4 MiB answer; 1 GiB of
-  memory; 64 KiB of logs.
-- **A sandbox:** each script runs in a process of its own, with no environment, no files and no network. On Linux the
-  process also gives up, before the script starts, file access (Landlock, from Linux 5.13) and TCP connections (from
-  Linux 6.7); an older kernel, as on JetPack 5, keeps the rest of the sandbox. JavaScript is the language
-  alone: no `fetch`, timers, `require` or files. Python has the computing part of its standard library (`json`, `re`,
-  `datetime`, `math`, `decimal`, `statistics`, `collections`, `itertools`, `hashlib`, `base64`, `csv` and more) and
-  none of the modules that open a socket or start a process. A script cannot reach OpenDuct's data, keys or
-  credentials: it computes an answer from what it is given.
-- **Not inside a step:** packages from pip or npm (NumPy, pandas, a model of your own). For those, run your own
-  Python or Node.js service with any Kafka client: it reads a topic and writes its results to another, and
-  OpenDuct carries both as Kafka would ([connecting](docs/guide/connecting.md)).
-- **Pipelines** (topic to topic, at the broker's speed) use [CEL expressions](docs/expressions.md) only.
-
-Two [templates](templates) start from code: `code-score-a-lead.yaml` (Python) and `code-dedupe-contacts.yaml`
-(JavaScript).
-
-## Documentation
-
-The [user guide](docs/guide/README.md) covers the rest:
-
-- getting started in ten minutes;
-- the concepts in plain words;
-- connecting applications;
-- running OpenDuct in production;
-- every command and setting;
-- troubleshooting;
-- [pipelines](docs/pipelines.md), [expressions](docs/expressions.md) and [connectors](docs/connectors.md);
-- [the studio and workflows](docs/studio.md), and [apps](docs/apps.md) with the kit to build them;
-- [tutorials](docs/tutorials/README.md): a first workflow with real apps, triggers, forms, and building an app.
-
-And beside it:
-
-- [what OpenDuct does, and does not do yet](docs/capabilities.md);
-- [the schema registry](docs/registry.md): Confluent's REST API, built into the broker;
-- [OpenDuct beside the other workflow, integration and streaming tools](docs/comparison.md);
-- [what the broker is for](docs/use-cases.md): the edge, small machines, moving data, low trust, AI;
-- [test results](docs/regression.md): the broker's suites as last run, and what was measured.
+A step can instead run on the machine's own Python or Node.js (`runtime: python`, `runtime: node`) with any package
+from PyPI or npm, each at an exact version: installed and locked when the workflow is saved, run in a process of its
+own with a clean environment and, on Linux, no access to OpenDuct's data or keys. On macOS and Windows, where a step
+cannot be kept from OpenDuct's own files, such steps do not run unless the admin starts OpenDuct with
+`--allow-unconfined-code-steps`. The container image carries Python and Node.js for
+them; the `-slim` image leaves them out. [Code steps](docs/studio/code-steps.md) has the details.
 
 ## Running it for real
 
@@ -270,9 +338,10 @@ probes, small devices and sizing.
 | `openduct read <topic> [--follow]` | Print the messages a topic holds, and optionally wait for more. |
 | `openduct pipeline run <file>` | Run a pipeline (also `check` and `test`). |
 | `openduct workflow check <file>` | Check a workflow file (also `test`, on sample events, sending nothing). |
+| `openduct workflow to-formulas <files>` | Convert files made before formulas, so that what is between `{{` and `}}` is a formula (`--write` changes them). |
 | `openduct app new <id>` | Start an app (also `check`, `test`, `try` and `list`): see [apps](docs/apps.md). |
 | `openduct cluster status` | A cluster's brokers, what each holds and leads, and the moves under way (also `rebalance` and `remove-broker <id>`). |
-| `openduct user add <name>` | Let a name sign in with SCRAM, its password read from standard input (also `remove`). |
+| `openduct user add --file <file> --name <name>` | Let a name sign in with SCRAM: written to the credentials file, its password read from standard input (also `user remove`). |
 | `openduct health` | Exit 0 if the broker answers, 1 if not. |
 
 ## Examples
@@ -281,7 +350,7 @@ probes, small devices and sizing.
 |---|---|
 | [`examples/sensor-telemetry`](examples/sensor-telemetry) | Simulated sensors producing readings, keyed so each sensor stays in order, and a consumer following every partition (Rust, with an ordinary Kafka client). |
 | [`examples/embedded-broker`](examples/embedded-broker) | OpenDuct inside your own program: an edge gateway with its own durable log that survives restarts. |
-| [`examples/pipelines`](examples/pipelines) | Sixteen pipelines: cleaning orders, sensor alerts, access logs, payment events, masking personal data, splitting orders into lines, machine states read over MQTT, an energy meter read over Modbus, a curing oven watched over OPC UA, paid orders read from another Kafka cluster, order changes captured from PostgreSQL, stock levels captured from MySQL, a product catalogue captured from MongoDB, deals won in Salesforce, ServiceNow incidents opened for machine faults, and orders loaded into Snowflake. Each with sample input and its exact output. |
+| [`examples/pipelines`](examples/pipelines) | Sixteen pipelines, from cleaning orders to reading machines over MQTT, Modbus and OPC UA and capturing changes from PostgreSQL, MySQL and MongoDB. Each with sample input and its exact output. |
 
 ## As a library
 
@@ -296,30 +365,15 @@ let broker = Broker::start(BrokerConfig::new("127.0.0.1:9092".parse()?), Arc::ne
 broker.shutdown().await;
 ```
 
-The workspace's crates:
-
-- **`openduct-storage`** holds the log. It defines the `Store` trait and provides an in-memory store and the
-  durable file store.
-- **`openduct-broker`** speaks the Kafka protocol on top of any store.
-- **`openduct-raft`** keeps a log on several brokers: the controller and a Raft group for each partition.
-- **`openduct-value`** holds the values a message carries: JSON in and out, numbers, times.
-- **`openduct-expr`** holds the expressions pipelines and connectors use: CEL, with OpenDuct's limits.
-- **`openduct-pipeline`** reads a pipeline file and works out what each message becomes.
-- **`openduct-connect`** holds the connectors.
-- **`openduct-flow`** runs workflows: their steps, the apps' definitions, and each workflow's consumer of its topic.
-- **`openduct-script`** runs a code step's snippet in a locked-down process.
-- **`openduct-studio`** serves the studio: its page, accounts, workspaces, credentials, webhooks and runs.
-- **`openduct-hostile`** mutates input at random for the tests of every reader of untrusted bytes.
-- **`openduct`** is the command-line tool.
-
-[docs/architecture.md](docs/architecture.md) explains how they fit together.
+[Architecture](docs/architecture.md) names each crate and how they fit together.
 
 ## Compatibility
 
 OpenDuct implements the Kafka APIs a producer, a consumer, a consumer group and a transaction need, and those that
 change a topic's settings, at the versions current clients use; [docs/protocol.md](docs/protocol.md) lists each one.
-Every change is tested end to end over TCP with an independent Kafka client,
-[rskafka](https://crates.io/crates/rskafka). Each run creates, lists and deletes topics, produces and fetches, runs
+The end-to-end tests run over TCP with an independent Kafka client,
+[rskafka](https://crates.io/crates/rskafka), in the full test run made before each release
+([what runs, and when](docs/regression.md#what-runs-and-when)). Each run creates, lists and deletes topics, produces and fetches, runs
 long polls, checks consumer groups and their commits and idempotent producers, and sends hostile input.
 Transactions and the schema registry are also run against other people's clients: Apache Kafka's own command-line
 tools, librdkafka's transactional producer (through `confluent-kafka`), and Confluent's serializers
@@ -328,27 +382,19 @@ tools, librdkafka's transactional producer (through `confluent-kafka`), and Conf
 
 ## Testing
 
-Run `cargo xtask check` before every change. It runs the formatter, the linter (every warning is an error, and `unwrap`,
-`expect`, `panic` and unchecked indexing are refused outside tests), all tests, and a licence and advisory check
-of every dependency. The tests include:
-
-- unit tests of the log's recovery: torn writes, damage in place, interrupted topic creation, interrupted deletes,
-  and producer state after a restart;
-- end-to-end tests over TCP with an independent Kafka client: durability across restarts, long polls, consumer
-  groups, idempotent retries, transactions (committed, aborted, fenced, timed out, on one broker and in a cluster),
-  compaction, topic settings, and hostile input (oversized, negative, garbage and unknown-API frames, a request
-  that never arrives);
-- hostile input everywhere OpenDuct reads bytes it did not write - requests, record batches, segment files,
-  expressions, pipeline files and what connectors read from other systems - mutated at random with a fixed seed in
-  every run, and fuzzed with cargo-fuzz in CI ([fuzz](fuzz/README.md)).
-
-[docs/regression.md](docs/regression.md) has the broker's suites as last run, and the measurements.
+Every pull request runs format and lint, the unit tests of the crates it can reach - the log's recovery among
+them - on Linux and macOS, builds for other targets, the container image and half a minute of fuzzing a target. The
+integration tests - end to end over TCP with an independent Kafka client, the cluster drills, hostile input
+everywhere OpenDuct reads bytes it did not write, every template on its own sample - run in the full test, started
+by hand on `main` before each release. [Test results](docs/regression.md) says what runs when, what each suite
+covers, and the measurements;
+[CONTRIBUTING.md](CONTRIBUTING.md) says how to run them.
 
 ## Contributing
 
 Contributions are welcome. Read [CONTRIBUTING.md](CONTRIBUTING.md) first. Every contributor agrees to the
-[Contributor License Agreement](CLA.md) on their first pull request, and maintainers merge through reviewed pull
-requests ([governance](GOVERNANCE.md)). Please follow the [Code of Conduct](CODE_OF_CONDUCT.md).
+[Contributor License Agreement](CLA.md) on their first pull request, and maintainers merge through pull requests
+with every check passed ([governance](GOVERNANCE.md) says how changes arrive today). Please follow the [Code of Conduct](CODE_OF_CONDUCT.md).
 
 Report security problems privately, as [SECURITY.md](SECURITY.md) describes, never in a public issue.
 

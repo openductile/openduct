@@ -1,0 +1,116 @@
+format: 2
+name: Signed documents from DocuSeal filed in the client's folder
+description: >-
+  When everyone has signed a document in DocuSeal, the signed PDF - and DocuSeal's audit log, the record of who
+  signed when - is saved in the client's own folder in Google Drive, under your clients folder, in a "Signed"
+  folder: the client's folder (named after their company, or their name) and its Signed folder are made the first
+  time. The files are named with the date and the document, such as 2026-12-04 Service agreement.pdf, so a folder
+  reads in order. Only the link to each file travels on: the run keeps the Drive links, not the files. A document
+  filed once is never filed twice. Nothing is sent to a model. Needs: a DocuSeal credential called docuseal (an API
+  key, and the webhook's secret, the webhook set up as the trigger says), a Google Drive credential called
+  google_drive, and a data table called documents_filed (submission_id, folder_id, files, at).
+category: Documents
+trigger:
+  docuseal: { when: signing_event, credential: docuseal, events: submission.completed }
+# What a test runs on: a completed submission as the trigger gives it.
+sample:
+  event: submission.completed
+  at: "2026-12-04T15:20:01.204Z"
+  data:
+    id: 502
+    name: Service agreement - Weber Design
+    status: completed
+    submitters:
+      - { id: 1201, email: ana@weberdesign.example, name: Ana Weber, role: Client, status: completed, values: [{ field: Company, value: Weber Design }] }
+      - { id: 1202, email: sam@harbourworks.example, name: Sam Patel, role: Provider, status: completed, values: [] }
+    template: { id: 31, name: Service agreement }
+    audit_log_url: "https://docuseal.com/file/eyJfcmFpbHMiOnsiZGF0YSI6M319/audit-log.pdf"
+    completed_at: "2026-12-04T15:20:00.000Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own.
+      # Your clients folder in Drive (its id), the signer role that is the client, and the template field holding
+      # their company.
+      clients_folder_id: '{{ "1Clients0FolderId0001" }}'
+      client_role: '{{ "Client" }}'
+      company_field: '{{ "Company" }}'
+  - name: filed_before
+    table: { name: documents_filed, action: get, where: { submission_id: "{{ Text(data.id) }}" }, limit: 1 }
+  - where: "{{ CountRows(steps.filed_before) = 0 }}"
+  # The client: the signer in the client's role, by company or by name.
+  - name: client
+    set:
+      signer: "{{ Coalesce(First(Filter(Coalesce(data.submitters, []) As s, s.role = steps.settings.client_role)), First(Coalesce(data.submitters, []))) }}"
+  - name: folder_name
+    set:
+      text: >-
+        {{ Trim(regex_replace(Coalesce(First(Filter(Coalesce(steps.client.signer.values, []) As v, v.field = steps.settings.company_field)).value,
+           steps.client.signer.name, "Unknown client"), "[\\\\/:*?""<>|]+", " ")) }}
+      day: '{{ format_time(parse_time(Coalesce(data.completed_at, at)), "%Y-%m-%d") }}'
+  - name: found
+    google_drive:
+      action: find_files
+      credential: google_drive
+      q: >-
+        {{ "name = '" & Substitute(steps.folder_name.text, "'", "\'") & "' and '" & steps.settings.clients_folder_id &
+           "' in parents and mimeType = 'application/vnd.google-apps.folder' and trashed = false" }}
+    retry: { attempts: 3, wait: 30s }
+  - name: client_folder
+    if:
+      when: "{{ CountRows(Coalesce(steps.found, [])) = 0 }}"
+      then:
+        - name: made
+          google_drive: { action: make_folder, credential: google_drive, name: "{{ steps.folder_name.text }}", parent_id: "{{ steps.settings.clients_folder_id }}" }
+          retry: { attempts: 3, wait: 30s }
+  - name: signed_found
+    google_drive:
+      action: find_files
+      credential: google_drive
+      q: >-
+        {{ "name = 'Signed' and '" & Coalesce(steps.made.id, First(steps.found).id) &
+           "' in parents and mimeType = 'application/vnd.google-apps.folder' and trashed = false" }}
+    retry: { attempts: 3, wait: 30s }
+  - name: signed_folder
+    if:
+      when: "{{ CountRows(Coalesce(steps.signed_found, [])) = 0 }}"
+      then:
+        - name: signed_made
+          google_drive: { action: make_folder, credential: google_drive, name: Signed, parent_id: "{{ Coalesce(steps.made.id, First(steps.found).id) }}" }
+          retry: { attempts: 3, wait: 30s }
+  - name: target
+    set:
+      folder_id: "{{ Coalesce(steps.signed_made.id, First(steps.signed_found).id) }}"
+  - name: documents
+    docuseal: { action: get_documents, credential: docuseal, id: "{{ Text(data.id) }}" }
+    retry: { attempts: 3, wait: 30s }
+  # Each signed file and the audit log, fetched and filed; only their Drive links are kept.
+  - name: files
+    set:
+      list: >-
+        {{ Flatten([ForAll(Coalesce(steps.documents.documents, []) As d, { url: d.url, name: steps.folder_name.day & " " & d.name & ".pdf" }),
+           If(IsBlank(data.audit_log_url), [], [{ url: data.audit_log_url, name: steps.folder_name.day & " " & Coalesce(data.template.name, data.name) & " - audit log.pdf" }])]) }}
+  - name: filing
+    for_each:
+      items: "{{ steps.files.list }}"
+      steps:
+        - name: download
+          http: { url: "{{ item.url }}" }
+          retry: { attempts: 3, wait: 30s }
+        - name: upload
+          google_drive:
+            action: upload_file
+            credential: google_drive
+            file: "{{ steps.download.body }}"
+            name: "{{ item.name }}"
+            folder_id: "{{ steps.target.folder_id }}"
+          retry: { attempts: 3, wait: 30s }
+  - name: noted
+    table:
+      name: documents_filed
+      action: insert
+      row:
+        submission_id: "{{ Text(data.id) }}"
+        folder_id: "{{ steps.target.folder_id }}"
+        files: '{{ Concat(steps.filing, upload.webViewLink, " ") }}'
+        at: "{{ Text(Now()) }}"

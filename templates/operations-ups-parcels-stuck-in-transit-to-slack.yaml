@@ -1,0 +1,71 @@
+format: 2
+name: UPS parcels stuck in transit for 3 days, flagged in Slack each morning
+description: >-
+  Every weekday morning, the UPS tracking numbers of your Shopify orders shipped in the last three weeks are checked
+  with UPS. A parcel not delivered whose last scan is three days old or more - stuck at a depot, held, lost between
+  scans - goes into one Slack message for your team: the order, the tracking number with its UPS link, UPS's status
+  and where and when it was last scanned. You hear about it before the customer writes in, and can ask UPS or send a
+  replacement. Delivered parcels and those moving normally are left out; no message on a day with none stuck.
+  Tracking numbers come from the orders' fulfillments (company UPS, or a number starting 1Z). Nothing is sent to a
+  model. Needs: a Shopify credential called shopify, a UPS credential called ups, and a Slack credential called slack.
+category: Operations
+trigger:
+  schedule: { every: weekday, at: "08:30", timezone: America/New_York }
+# What a test runs on: the time the run was due.
+sample:
+  scheduled_at: "2026-12-14T13:30:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the Slack channel, how many days without a scan count as stuck, and how far back
+      # shipped orders are looked at.
+      channel: '{{ "#shipping" }}'
+      stuck_days: "{{ 3 }}"
+      look_back_days: "{{ 21 }}"
+  - name: orders
+    shopify:
+      action: find_orders
+      credential: shopify
+      search: '{{ "fulfillment_status:shipped created_at:>" & format_time(add_time(Now(), -steps.settings.look_back_days, "days"), "%Y-%m-%d") }}'
+      limit: 50
+    retry: { attempts: 3, wait: 30s }
+  - name: parcels
+    set:
+      list: >-
+        {{ Filter(Flatten(ForAll(Coalesce(steps.orders, []) As o, Flatten(ForAll(Coalesce(o.fulfillments, []) As f,
+        ForAll(Coalesce(f.trackingInfo, []) As t, {order: o.name, number: t.number, company: Coalesce(t.company, "")}))))),
+        And(Not(IsBlank(number)), Or(contains(Upper(company), "UPS"), starts_with(Upper(number), "1Z")))) }}
+  - where: "{{ CountRows(steps.parcels.list) > 0 }}"
+  - name: checks
+    for_each:
+      items: "{{ steps.parcels.list }}"
+      steps:
+        - name: tracked
+          ups: { action: track_parcel, credential: ups, tracking_number: "{{ item.number }}" }
+          retry: { attempts: 3, wait: 30s }
+          on_error: continue
+        - name: parcel
+          set:
+            order: "{{ item.order }}"
+            number: "{{ item.number }}"
+            stuck: >-
+              {{ And(IsBlank(steps.tracked.error), steps.tracked.found, Not(steps.tracked.delivered), Not(IsBlank(steps.tracked.last_scan_at)),
+              diff_time(Now(), parse_time(steps.tracked.last_scan_at, "%Y-%m-%dT%H:%M:%S", "UTC"), "days") >= steps.settings.stuck_days) }}
+            line: >-
+              {{ "- " & item.order & ": <https://www.ups.com/track?tracknum=" & item.number & "|" & item.number & "> " &
+              Coalesce(steps.tracked.status, "no status") & ", last scan " &
+              If(IsBlank(steps.tracked.last_scan_at), "unknown", format_time(parse_time(steps.tracked.last_scan_at, "%Y-%m-%dT%H:%M:%S", "UTC"), "%b %d") &
+              " in " & Coalesce(steps.tracked.last_scan_location.city, "?") & ", " & Coalesce(steps.tracked.last_scan_location.stateProvince, "")) }}
+  - name: stuck
+    set:
+      lines: "{{ ForAll(Filter(steps.checks, parcel.stuck) As c, c.parcel.line) }}"
+  - where: "{{ CountRows(steps.stuck.lines) > 0 }}"
+  - name: told
+    slack:
+      action: send
+      credential: slack
+      channel: "{{ steps.settings.channel }}"
+      text: >-
+        {{ ":package: " & Text(CountRows(steps.stuck.lines)) & If(CountRows(steps.stuck.lines) = 1, " UPS parcel has", " UPS parcels have") &
+        " not moved for " & Text(steps.settings.stuck_days) & " days or more:" & Char(10) & Concat(steps.stuck.lines, Value, Char(10)) }}
+    retry: { attempts: 3, wait: 30s }

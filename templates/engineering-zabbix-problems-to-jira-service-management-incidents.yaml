@@ -1,0 +1,106 @@
+format: 2
+name: Turn Zabbix problems into Jira Service Management incidents
+description: >-
+  When Zabbix raises a problem of High or Disaster severity (or the level you choose), an incident is opened in your
+  Jira Service Management project with the host, the trigger, its operational data and when it started, at a
+  priority that follows the severity. When Zabbix closes the problem, the same incident gets a comment saying so and
+  is moved to resolved. A problem Zabbix sends again opens no second incident: each is marked with the Zabbix event
+  id. Updates (acknowledgements in Zabbix) are left out. Nothing is sent to a model. Needs: a Jira credential called
+  jira (an agent of the service project, on the same Atlassian site), and in Zabbix a webhook media type that posts
+  the problem to this workflow's address with its token (see the comment below), given to a user an action sends
+  problems and recoveries to.
+category: Engineering
+# In Zabbix: Alerts > Media types > Create media type, type Webhook, with the parameters
+#   url = this workflow's address with ?token=..., event_id = {EVENT.ID}, event_value = {EVENT.VALUE},
+#   update_status = {EVENT.UPDATE.STATUS}, severity = {EVENT.NSEVERITY}, severity_name = {EVENT.SEVERITY},
+#   host = {HOST.NAME}, trigger = {EVENT.NAME}, opdata = {EVENT.OPDATA}, started = {EVENT.DATE} {EVENT.TIME}
+# and the script:
+#   var p = JSON.parse(value); var r = new HttpRequest(); r.addHeader('Content-Type: application/json');
+#   var url = p.url; delete p.url; r.post(url, JSON.stringify(p)); if (r.getStatus() >= 300) throw 'HTTP ' + r.getStatus(); return 'OK';
+trigger:
+  # Left empty here: each workflow made from the template is given a token of its own.
+  webhook: { token: "" }
+# What a test runs on: a problem as the Zabbix webhook sends it.
+sample:
+  event_id: "48213"
+  event_value: "1"
+  update_status: "0"
+  severity: "4"
+  severity_name: High
+  host: db-02
+  trigger: Free disk space is less than 10% on volume /var/lib/postgresql
+  opdata: "Free: 8.2 %"
+  started: "2026.12.04 07:41:12"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the service project's key, its incident type, the lowest Zabbix severity that opens
+      # an incident (4 High, 5 Disaster, 3 Average), each severity's priority, and the names of the resolving step.
+      project: '{{ "OPS" }}'
+      issue_type: '{{ "Incident" }}'
+      lowest: "{{ 4 }}"
+      priorities: '{{ { "5": "Highest", "4": "High", "3": "Medium", "2": "Low" } }}'
+      resolve_steps: '{{ ["Resolve", "Resolve this issue", "Resolved", "Done", "Close"] }}'
+  # Problems and recoveries only, not acknowledgements and other updates.
+  - where: '{{ Text(Coalesce(value.update_status, "0")) = "0" }}'
+  - name: event
+    set:
+      label: '{{ "zabbix-event-" & Text(value.event_id) }}'
+      problem: '{{ Text(value.event_value) = "1" }}'
+  - name: open
+    jira:
+      action: find_issues
+      credential: jira
+      jql: '{{ "project = """ & steps.settings.project & """ AND labels = """ & steps.event.label & """" }}'
+      fields: summary,status
+    retry: { attempts: 3, wait: 15s }
+  - name: kind
+    if:
+      when: "{{ steps.event.problem }}"
+      then:
+        # High enough, and not opened before.
+        - name: new_incident
+          if:
+            when: "{{ And(to_number(value.severity) >= steps.settings.lowest, CountRows(Coalesce(steps.open, [])) = 0) }}"
+            then:
+              - name: incident
+                jira:
+                  action: open_issue
+                  credential: jira
+                  project: "{{ steps.settings.project }}"
+                  issue_type: "{{ steps.settings.issue_type }}"
+                  summary: '{{ Left("[Zabbix] " & value.host & ": " & value.trigger, 250) }}'
+                  description: >-
+                    {{ "Zabbix raised a problem." & Char(10) & "Host: " & value.host & Char(10) & "Trigger: " & value.trigger & Char(10) &
+                    "Severity: " & value.severity_name & " (" & value.severity & ")" & Char(10) & "Operational data: " & Coalesce(value.opdata, "-") & Char(10) &
+                    "Started: " & value.started & Char(10) & "Zabbix event id: " & value.event_id & Char(10) & Char(10) &
+                    "This incident is resolved by itself when Zabbix closes the problem." }}
+                  labels: '{{ ["zabbix", steps.event.label] }}'
+                  priority: '{{ Coalesce(get(steps.settings.priorities, Text(value.severity)), "High") }}'
+                retry: { attempts: 3, wait: 30s }
+      else:
+        - name: recovered
+          if:
+            when: "{{ CountRows(Coalesce(steps.open, [])) > 0 }}"
+            then:
+              - name: noted
+                jira:
+                  action: comment_on_issue
+                  credential: jira
+                  issue: "{{ First(steps.open).key }}"
+                  text: '{{ "Zabbix closed the problem on " & value.host & " (" & value.trigger & ")" & If(IsBlank(value.opdata), ".", ", now: " & value.opdata & ".") }}'
+                retry: { attempts: 3, wait: 30s }
+              - name: steps_now
+                jira: { action: list_transitions, credential: jira, issue: "{{ First(steps.open).key }}" }
+                retry: { attempts: 3, wait: 15s }
+              - name: resolving
+                set:
+                  id: '{{ First(Filter(Coalesce(steps.steps_now, []), name in steps.settings.resolve_steps)).id }}'
+              - name: resolve
+                if:
+                  when: "{{ Not(IsBlank(steps.resolving.id)) }}"
+                  then:
+                    - name: resolved
+                      jira: { action: move_issue, credential: jira, issue: "{{ First(steps.open).key }}", transition_id: "{{ steps.resolving.id }}" }
+                      retry: { attempts: 3, wait: 30s }
+  - respond: { status: 200, body: { ok: true, incident: '{{ Coalesce(steps.incident.key, First(Coalesce(steps.open, [])).key, "none") }}' } }

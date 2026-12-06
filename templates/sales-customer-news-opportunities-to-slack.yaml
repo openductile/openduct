@@ -1,0 +1,103 @@
+format: 2
+name: Find sales openings in your customers' news - funding, hiring, launches - posted to Slack
+description: >-
+  Every weekday morning, a news search is read for each of your customers. New stories are sorted by a model into
+  funding, hiring, a launch, an expansion, a leadership change or none of these - and passed over when the story is
+  not about that company. Those that are an opening are posted to your sales channel with the story's link and a
+  suggested first line for the account owner, once each. The model reads only the news headlines and summaries.
+  Needs: a Slack credential called slack, and an AI credential called model.
+category: Sales
+trigger:
+  schedule: { every: week, on: [monday, tuesday, wednesday, thursday, friday], at: "07:30", timezone: Europe/London }
+# What a test runs on: an event as this trigger gives it.
+sample:
+  scheduled_at: "2026-12-03T07:30:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: your customers (their names as the news writes them, and who owns each), the
+      # Slack channel, the kinds of story worth posting, and the news search's feed address ({q} is the name).
+      customers: >-
+        {{ [ { name: "Nordfrakt", owner: "Lena" }, { name: "Corner Bakery Group", owner: "Tom" }, { name: "Harbour Logistics", owner: "Amira" } ] }}
+      channel: '{{ "#sales-signals" }}'
+      kinds: '{{ ["funding", "hiring", "launch", "expansion", "leadership"] }}'
+      search: '{{ "https://news.google.com/rss/search?hl=en-GB&gl=GB&ceid=GB:en&q=%22{q}%22+when:3d" }}'
+  - name: news
+    for_each:
+      items: "{{ steps.settings.customers }}"
+      steps:
+        - name: feed
+          web: { action: feed, url: '{{ Substitute(steps.settings.search, "{q}", EncodeUrl(item.name)) }}' }
+          on_error: continue
+  - name: fresh
+    javascript:
+      state: true
+      code: |
+        const seen = new Set((state && state.seen) || []);
+        const out = [];
+        (steps.news || []).forEach((n, i) => {
+          const c = steps.settings.customers[i];
+          for (const it of ((n.feed || {}).items || []).slice(0, 10)) {
+            const link = String(it.link || it.id || "");
+            if (!link || seen.has(link)) continue;
+            seen.add(link);
+            const strip = (t) => String(t || "").replace(/[\w.+-]+@[\w-]+(\.[\w-]+)+/g, "").replace(/\s+/g, " ").trim();
+            out.push({ n: out.length + 1, customer: c.name, owner: c.owner, title: strip(it.title).slice(0, 200), summary: strip(it.summary).slice(0, 400), link, date: String(it.date || "").slice(0, 10) });
+          }
+        });
+        return { stories: out.slice(0, 40), seen: [...seen].slice(-3000) };
+  - name: sorting
+    if:
+      when: "{{ CountRows(steps.fresh.stories) > 0 }}"
+      then:
+        - name: sorted
+          ai:
+            credential: model
+            system: >-
+              You sort news stories about a company a seller already sells to. For each story, by its number: whether it
+              is really about that company (not a namesake), what kind of news it is - funding, hiring, launch, expansion,
+              leadership, or other - and one friendly, specific opening line the account owner could write to the
+              customer about it (no flattery, no sales pitch, under 30 words).
+            prompt: '{{ Concat(steps.fresh.stories, n & ". Company: " & customer & Char(10) & "Headline: " & title & Char(10) & "Summary: " & summary, Char(10) & Char(10)) }}'
+            schema:
+              type: object
+              properties:
+                stories:
+                  type: array
+                  items:
+                    type: object
+                    properties:
+                      n: { type: integer }
+                      about_company: { type: boolean }
+                      kind: { type: string, enum: [funding, hiring, launch, expansion, leadership, other] }
+                      opener: { type: string, maxLength: 220 }
+                    required: [n, about_company, kind]
+              required: [stories]
+            temperature: 0.2
+            max_tokens: 3000
+          retry: { attempts: 2, wait: 30s }
+  # Only stories the model put in a kind you want, about the company itself; the rest of each line comes from the feed.
+  - name: openings
+    javascript: |
+      const by = new Map((((steps.sorted || {}).json || {}).stories || []).map((s) => [Number(s.n), s]));
+      return steps.fresh.stories.map((s) => ({ ...s, ...(by.get(s.n) ? { kind: by.get(s.n).kind, about: by.get(s.n).about_company === true, opener: String(by.get(s.n).opener || "") } : { kind: "other", about: false, opener: "" }) }))
+        .filter((s) => s.about && steps.settings.kinds.includes(s.kind));
+  - name: posting
+    if:
+      when: "{{ CountRows(steps.openings) > 0 }}"
+      then:
+        - name: post
+          slack:
+            action: send
+            credential: slack
+            channel: "{{ steps.settings.channel }}"
+            text: >-
+              {{ "*Openings in customer news today*" & Char(10) &
+                 Concat(steps.openings, Char(10) & "*" & customer & "* (" & owner & ") - " & Proper(kind) & ": <" & link & "|" & Substitute(Substitute(title, "<", ""), ">", "") & ">" &
+                        If(IsBlank(opener), "", Char(10) & "_Opener:_ " & opener), "") & Char(10) & Char(10) &
+                 "_Sorted by a model from the headlines; check the story before you write._" }}
+          retry: { attempts: 3, wait: 30s }
+  # Remembered once the stories are posted, so a failure on the way posts them the next morning.
+  - name: remember
+    state:
+      set: { seen: "{{ steps.fresh.seen }}" }

@@ -1,0 +1,71 @@
+format: 2
+name: Sort new Zammad tickets by topic and urgency with a model on your own server
+description: >-
+  For help desks whose tickets may not go to an outside AI service. Zammad calls the workflow for each new ticket;
+  a model running in Ollama beside it reads the subject and first message and chooses a topic and an urgency. The
+  ticket gets the topic as a tag, its priority set from the urgency, and an internal note with the model's one-line
+  reason, so an agent sees why. A ticket a person has already given a high priority keeps it. Needs: a Zammad
+  trigger (on: created) with a webhook to the workflow's address, a Zammad credential called zammad, an AI credential
+  called local_model with Ollama's address (http://<server>:11434/v1), and OpenDuct started with
+  --allow-private-network. Change the topics to your own.
+category: Support
+trigger:
+  webhook: {}
+# What a test runs on: a new ticket as Zammad's webhook sends it.
+sample:
+  ticket:
+    id: 4127
+    number: "84127"
+    title: Can't log in since the password reset
+    priority: 2 normal
+    group: Users
+    customer: { email: n.osei@lakeside-dental.example }
+  article:
+    subject: Can't log in since the password reset
+    body: >-
+      Hello, since resetting my password yesterday none of our three front desk PCs can log in to the booking system.
+      Patients are arriving and we can't see the day's appointments. Please help urgently.
+steps:
+  - name: settings
+    set:
+      # Change these to your own.
+      model: '{{ "llama3.1:8b" }}'
+  - name: sort
+    ai:
+      credential: local_model
+      model: "{{ steps.settings.model }}"
+      system: >-
+        You sort a software company's support tickets. Choose the one topic that fits best, and the urgency: high when
+        the customer cannot work or is losing money now, low for questions and wishes, normal otherwise.
+      prompt: '{{ "Subject: " & ticket.title & Char(10) & Char(10) & Left(Coalesce(article.body, ""), 6000) }}'
+      schema:
+        type: object
+        properties:
+          topic: { enum: [login, billing, bug, how-to, feature-request, other] }
+          urgency: { enum: [low, normal, high] }
+          reason: { type: string, maxLength: 200 }
+        required: [topic, urgency, reason]
+      temperature: 0
+      max_tokens: 200
+    retry: { attempts: 2, wait: 20s }
+  - name: sorted
+    set:
+      topic: '{{ Coalesce(steps.sort.json.topic, "other") }}'
+      urgency: '{{ Coalesce(steps.sort.json.urgency, "normal") }}'
+      reason: '{{ Coalesce(steps.sort.json.reason, "") }}'
+  - name: tag
+    zammad: { action: add_ticket_tag, credential: zammad, ticket_id: "{{ ticket.id }}", tag: "{{ steps.sorted.topic }}" }
+    retry: { attempts: 3, wait: 15s }
+  - name: update
+    zammad:
+      action: update_ticket
+      credential: zammad
+      id: "{{ ticket.id }}"
+      # A high priority a person gave is kept.
+      priority: >-
+        {{ If(starts_with(Coalesce(ticket.priority, ""), "3"), ticket.priority,
+           If(steps.sorted.urgency = "high", "3 high", If(steps.sorted.urgency = "low", "1 low", "2 normal"))) }}
+      note: '{{ "Sorted by " & steps.settings.model & ": " & steps.sorted.topic & ", " & steps.sorted.urgency & " - " & steps.sorted.reason }}'
+    retry: { attempts: 3, wait: 15s }
+  - name: answer
+    respond: { status: 200, body: { topic: "{{ steps.sorted.topic }}", urgency: "{{ steps.sorted.urgency }}" } }

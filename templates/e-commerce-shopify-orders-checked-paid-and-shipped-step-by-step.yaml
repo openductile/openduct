@@ -1,0 +1,145 @@
+format: 2
+name: Give each Shopify order its own list of steps - check, pay, ship - and work through it
+description: >-
+  Each new order in your Shopify store gets its own list of steps, written on the order's note: "check, ship" for an
+  order paid at checkout, "check, pay, ship" for one still to be paid (an order on payment terms, or paid by bank
+  transfer). Check: an order that is cancelled, has no shipping address or has nothing to ship is tagged
+  "check-failed" with the reason, and goes no further. Pay: the customer is found or added in Stripe and a draft
+  Stripe invoice for the order's total is made, for you to send from Stripe; the order is tagged "awaiting-payment" and
+  is not shipped. Ship: a label is bought in Shippo for the service you choose, sized by the order's weight, and its
+  tracking number and label link go on the order's note, tagged "label-bought". Nothing is sent to a model. Needs: a
+  Shopify credential called shopify (an app with read_orders, write_orders and its secret), a Stripe credential called
+  stripe and a Shippo credential called shippo.
+category: E-commerce
+trigger:
+  shopify: { when: new_order, credential: shopify }
+# What a test runs on: an order as Shopify sends it (the fields used).
+sample:
+  id: 5532104221
+  admin_graphql_api_id: gid://shopify/Order/5532104221
+  name: "#1042"
+  email: bo@mailbox.example
+  financial_status: paid
+  cancelled_at: null
+  total_price: "64.90"
+  currency: USD
+  total_weight: 1200
+  line_items:
+    - { title: Blue mug 350 ml, quantity: 2, requires_shipping: true }
+    - { title: Gift wrap, quantity: 1, requires_shipping: false }
+  shipping_address:
+    { name: Bo Lind, address1: 40 Harbor Road, address2: null, city: Seattle, province_code: WA, zip: "98101", country_code: US, phone: null }
+steps:
+  - name: settings
+    set:
+      # Change these to your own: where parcels leave from, the Shippo carrier account and service labels are bought
+      # for, the box (its weight comes from the order), and the days a customer has to pay a Stripe invoice.
+      ship_from: >-
+        {{ { name: "Harbour Supply", street1: "12 Mill Lane", city: "Portland", state: "OR", zip: "97205", country: "US",
+        phone: "+4915100000000", email: "shipping@shop.example" } }}
+      carrier_account: '{{ "078870331023437cb917f5187429b093" }}'
+      service: '{{ "usps_ground_advantage" }}'
+      box: '{{ { length: "30", width: "20", height: "10", distance_unit: "cm" } }}'
+      days_to_pay: "{{ 14 }}"
+  # The order's own list of steps.
+  - name: slip
+    set:
+      steps: '{{ Filter(["check", If(value.financial_status = "paid", "", "pay"), "ship"] As s, Not(IsBlank(s))) }}'
+      problems: >-
+        {{ Filter([If(Not(IsBlank(value.cancelled_at)), "the order is cancelled", ""),
+        If(IsBlank(value.shipping_address.address1), "it has no shipping address", ""),
+        If(CountRows(Filter(Coalesce(value.line_items, []) As l, Coalesce(l.requires_shipping, false))) = 0, "it has nothing to ship", ""),
+        If(And("pay" in Filter(["check", If(value.financial_status = "paid", "", "pay"), "ship"] As s, Not(IsBlank(s))), IsBlank(value.email)),
+          "it is still to be paid and has no email address", "")] As p, Not(IsBlank(p))) }}
+  - name: check
+    if:
+      when: "{{ CountRows(steps.slip.problems) > 0 }}"
+      then:
+        - name: check_tag
+          shopify: { action: add_tags, credential: shopify, id: "{{ value.admin_graphql_api_id }}", tags: '{{ ["check-failed"] }}' }
+          retry: { attempts: 3, wait: 30s }
+        - name: check_note
+          shopify:
+            action: add_order_note
+            credential: shopify
+            order_id: "{{ value.admin_graphql_api_id }}"
+            text: '{{ "Steps: " & Concat(steps.slip.steps As s, s, ", ") & ". Stopped at check: " & Concat(steps.slip.problems As p, p, "; ") & "." }}'
+          retry: { attempts: 3, wait: 30s }
+  - where: "{{ CountRows(steps.slip.problems) = 0 }}"
+  - name: pay_or_ship
+    if:
+      when: '{{ "pay" in steps.slip.steps }}'
+      then:
+        - name: in_stripe
+          stripe: { action: find_customers, credential: stripe, email: "{{ Lower(value.email) }}" }
+          retry: { attempts: 3, wait: 30s }
+        - name: new_in_stripe
+          if:
+            when: "{{ CountRows(Coalesce(steps.in_stripe, [])) = 0 }}"
+            then:
+              - name: added
+                stripe: { action: create_customer, credential: stripe, email: "{{ Lower(value.email) }}", name: "{{ value.shipping_address.name }}" }
+                retry: { attempts: 3, wait: 30s }
+        - name: payer
+          set:
+            id: "{{ Coalesce(First(Coalesce(steps.in_stripe, [])).id, steps.added.id) }}"
+        - name: draft
+          stripe:
+            action: create_invoice
+            credential: stripe
+            customer: "{{ steps.payer.id }}"
+            days_until_due: "{{ steps.settings.days_to_pay }}"
+            currency: "{{ value.currency }}"
+            description: '{{ "Shopify order " & value.name }}'
+            reference: "{{ value.name }}"
+          retry: { attempts: 3, wait: 30s }
+        - name: draft_line
+          stripe:
+            action: add_invoice_item
+            credential: stripe
+            customer: "{{ steps.payer.id }}"
+            invoice: "{{ steps.draft.id }}"
+            amount: "{{ round(Value(value.total_price) * 100, 0) }}"
+            currency: "{{ value.currency }}"
+            description: '{{ "Order " & value.name & ": " & Concat(value.line_items As l, l.quantity & " x " & l.title, ", ") }}'
+          retry: { attempts: 3, wait: 30s }
+        - name: pay_tag
+          shopify: { action: add_tags, credential: shopify, id: "{{ value.admin_graphql_api_id }}", tags: '{{ ["awaiting-payment"] }}' }
+          retry: { attempts: 3, wait: 30s }
+        - name: pay_note
+          shopify:
+            action: add_order_note
+            credential: shopify
+            order_id: "{{ value.admin_graphql_api_id }}"
+            text: >-
+              {{ "Steps: " & Concat(steps.slip.steps As s, s, ", ") & ". Checked. Pay: Stripe draft invoice " & steps.draft.id &
+              " made - send it from Stripe. Ship once it is paid." }}
+          retry: { attempts: 3, wait: 30s }
+      else:
+        - name: label
+          shippo:
+            action: buy_label_for_service
+            credential: shippo
+            address_from: "{{ steps.settings.ship_from }}"
+            address_to: >-
+              {{ { name: value.shipping_address.name, street1: value.shipping_address.address1, street2: Coalesce(value.shipping_address.address2, ""),
+              city: value.shipping_address.city, state: Coalesce(value.shipping_address.province_code, ""), zip: value.shipping_address.zip,
+              country: value.shipping_address.country_code, phone: Coalesce(value.shipping_address.phone, ""), email: value.email } }}
+            parcels: >-
+              {{ [Patch(steps.settings.box, { weight: Text(Max(Coalesce(value.total_weight, 0), 100) / 1000), mass_unit: "kg" })] }}
+            carrier_account: "{{ steps.settings.carrier_account }}"
+            servicelevel_token: "{{ steps.settings.service }}"
+            metadata: '{{ "Shopify order " & value.name }}'
+          retry: { attempts: 3, wait: 30s }
+        - name: ship_tag
+          shopify: { action: add_tags, credential: shopify, id: "{{ value.admin_graphql_api_id }}", tags: '{{ ["label-bought"] }}' }
+          retry: { attempts: 3, wait: 30s }
+        - name: ship_note
+          shopify:
+            action: add_order_note
+            credential: shopify
+            order_id: "{{ value.admin_graphql_api_id }}"
+            text: >-
+              {{ "Steps: " & Concat(steps.slip.steps As s, s, ", ") & ". Checked. Ship: label bought, tracking " &
+              steps.label.tracking_number & " - " & steps.label.tracking_url_provider & Char(10) & "Label: " & steps.label.label_url }}
+          retry: { attempts: 3, wait: 30s }

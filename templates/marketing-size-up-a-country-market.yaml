@@ -1,3 +1,4 @@
+format: 2
 name: Size up a country before you sell there
 description: >-
   For teams weighing a new market: fill in a short form with a country's two-letter code and what you would sell, and a
@@ -23,8 +24,8 @@ steps:
   - name: settings
     set:
       # Change this to your own spreadsheet.
-      spreadsheet: "'your-spreadsheet-id'"
-      code: value.country.trim().upperAscii()
+      spreadsheet: '{{ "your-spreadsheet-id" }}'
+      code: '{{ Upper(TrimEnds(value.country)) }}'
   - name: today
     datetime: {}
   - name: country
@@ -63,10 +64,14 @@ steps:
   - name: facts
     set:
       # REST Countries answers one country as a record, or a list of one.
-      c: "type(steps.country.body) == list ? steps.country.body[0] : steps.country.body"
+      c: '{{ If(IsTable(steps.country.body), steps.country.body[0], steps.country.body) }}'
       # The World Bank answers [paging, [the latest value]]; a country with no figure has an empty list or null.
-      gdp: "type(steps.income.body) == list && size(steps.income.body) > 1 && type(steps.income.body[1]) == list && size(steps.income.body[1]) > 0 ? steps.income.body[1][0] : null"
-      web: "type(steps.online.body) == list && size(steps.online.body) > 1 && type(steps.online.body[1]) == list && size(steps.online.body[1]) > 0 ? steps.online.body[1][0] : null"
+      gdp: >-
+        {{ If(And(IsTable(steps.income.body), Len(steps.income.body) > 1, IsTable(steps.income.body[1]),
+        Len(steps.income.body[1]) > 0), steps.income.body[1][0], Blank()) }}
+      web: >-
+        {{ If(And(IsTable(steps.online.body), Len(steps.online.body) > 1, IsTable(steps.online.body[1]),
+        Len(steps.online.body[1]) > 0), steps.online.body[1][0], Blank()) }}
   - name: add
     google_sheets:
       credential: sheets
@@ -78,11 +83,11 @@ steps:
         - "{{ value.product }}"
         - "{{ steps.facts.c.name.common }}"
         - "{{ steps.facts.c.region }} / {{ steps.facts.c.subregion }}"
-        - "{{ size(steps.facts.c.capital) > 0 ? steps.facts.c.capital[0] : '' }}"
+        - '{{ If((Len(steps.facts.c.capital) > 0), steps.facts.c.capital[0], "") }}'
         - "{{ steps.facts.c.population }}"
-        - "{{ steps.facts.c.currencies.map(k, k).join(', ') }}"
-        - "{{ steps.facts.c.languages.map(k, steps.facts.c.languages[k]).join(', ') }}"
-        - "{{ steps.facts.gdp == null || steps.facts.gdp.value == null ? 'n/a' : string(round(steps.facts.gdp.value, 0)) + ' USD (' + steps.facts.gdp.date + ')' }}"
-        - "{{ steps.facts.web == null || steps.facts.web.value == null ? 'n/a' : string(round(steps.facts.web.value, 1)) + '% (' + steps.facts.web.date + ')' }}"
-        - "{{ has(value.notes) && value.notes != null ? value.notes : '' }}"
+        - '{{ Concat(ForAll(steps.facts.c.currencies As k, k), Value, ", ") }}'
+        - '{{ Concat(ForAll(steps.facts.c.languages As k, steps.facts.c.languages[k]), Value, ", ") }}'
+        - '{{ If(Or((steps.facts.gdp = Blank()), (steps.facts.gdp.value = Blank())), "n/a", (((Text(Round(steps.facts.gdp.value, 0)) & " USD (") & steps.facts.gdp.date) & ")")) }}'
+        - '{{ If(Or((steps.facts.web = Blank()), (steps.facts.web.value = Blank())), "n/a", (((Text(Round(steps.facts.web.value, 1)) & "% (") & steps.facts.web.date) & ")")) }}'
+        - '{{ If(And(Not(IsMissing(value.notes)), (value.notes <> Blank())), value.notes, "") }}'
     retry: { attempts: 3, wait: 10s }

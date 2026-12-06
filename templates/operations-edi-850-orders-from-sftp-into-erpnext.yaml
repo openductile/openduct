@@ -1,0 +1,190 @@
+format: 2
+name: Load EDI purchase orders from SFTP into ERPNext
+description: >-
+  Your trading partners drop EDI purchase orders (X12 850) on your SFTP server. Each new file is read, every order in
+  it becomes a sales order in ERPNext for the partner's customer - their PO number and date, the delivery date they
+  ask for, and each line's item, quantity and price - and a functional acknowledgement (an X12 997) is written to the
+  outbound folder for the partner to collect. An order already loaded (the same customer and PO number) is not made
+  twice. Items are matched by the vendor part number on the line (your ERPNext item code), or by its UPC or EAN
+  barcode. Orders are kept as drafts for a person to check unless you choose to submit them. A file from a partner
+  not on your list, or with a line no item matches, is moved to a folder to check and the run fails, saying why, so
+  it shows in the run history; an empty file is left where it is. Nothing is sent to a model. Needs: an SFTP credential called edi_sftp, and an ERPNext
+  credential called erpnext.
+category: Operations
+trigger:
+  storage: { credential: edi_sftp, folder: inbound, pattern: "*.edi, *.x12, *.850, *.txt", every: 15m }
+# What a test runs on: a new file as the trigger gives it.
+sample:
+  name: PO_7781_20261204.edi
+  path: inbound/PO_7781_20261204.edi
+  size: 612
+  modified: "2026-12-04T06:12:00Z"
+  change: new
+steps:
+  - name: settings
+    set:
+      # Change these to your own: each partner's sender id (ISA06) and its customer in ERPNext, your own id (ISA08)
+      # and its qualifier, the folders, and whether orders are submitted (false: drafts to check).
+      partners: >-
+        {{ [{ id: "HARBOURMKTS", customer: "Harbour Markets" }, { id: "6125550100", customer: "Bo's Deli Group" }] }}
+      our_qualifier: '{{ "ZZ" }}'
+      our_id: '{{ "HARBOURFOODS" }}'
+      outbound: '{{ "outbound" }}'
+      done: '{{ "processed" }}'
+      check: '{{ "to-check" }}'
+      submit_orders: "{{ false }}"
+  - name: file
+    storage: { action: read, credential: edi_sftp, path: "{{ value.path }}" }
+    retry: { attempts: 3, wait: 30s }
+  - name: content
+    extract_file: { file: "{{ steps.file }}", format: text }
+  # X12 says its own separators in the ISA segment: the element one is its 4th character, the segment one its 106th.
+  - name: edi
+    set:
+      text: '{{ Trim(Coalesce(steps.content.text, "")) }}'
+  # An empty file is left where it is.
+  - where: "{{ Not(IsBlank(steps.edi.text)) }}"
+  - name: separators
+    set:
+      element: '{{ Mid(steps.edi.text, 4, 1) }}'
+      segment: '{{ Mid(steps.edi.text, 106, 1) }}'
+  - name: segments
+    set:
+      list: >-
+        {{ If(Left(steps.edi.text, 3) <> "ISA", [], ForAll(Filter(Split(steps.edi.text, steps.separators.segment), Trim(Value) <> "") As s,
+        Split(Trim(s), steps.separators.element))) }}
+  - name: read
+    javascript: |
+      const segs = steps.segments.list;
+      const el = (s, i) => (s[i] === undefined ? "" : String(s[i]).trim());
+      const isa = segs.find((s) => s[0] === "ISA") || [];
+      const gs = segs.find((s) => s[0] === "GS") || [];
+      const day = (d) => (d && d.length === 8 ? d.slice(0, 4) + "-" + d.slice(4, 6) + "-" + d.slice(6, 8) : "");
+      const orders = [];
+      let cur = null;
+      for (const s of segs) {
+        if (s[0] === "ST") cur = { set: el(s, 1), control: el(s, 2), po: "", po_date: "", deliver: "", ship_to: "", lines: [] };
+        else if (!cur) continue;
+        else if (s[0] === "BEG") { cur.po = el(s, 3); cur.po_date = day(el(s, 5)); }
+        else if (s[0] === "DTM" && (el(s, 1) === "002" || el(s, 1) === "010") && !cur.deliver) cur.deliver = day(el(s, 2));
+        else if (s[0] === "N1" && el(s, 1) === "ST") cur.ship_to = el(s, 2);
+        else if (s[0] === "PO1") {
+          const ids = {};
+          for (let i = 6; i + 1 < s.length; i += 2) if (el(s, i)) ids[el(s, i)] = el(s, i + 1);
+          cur.lines.push({ line: el(s, 1), qty: Number(el(s, 2)), uom: el(s, 3), price: el(s, 4) === "" ? null : Number(el(s, 4)),
+            vendor_part: ids.VP || "", barcode: ids.UP || ids.EN || ids.UK || "", buyer_part: ids.BP || ids.IN || "" });
+        } else if (s[0] === "SE") { if (cur.set === "850") orders.push(cur); cur = null; }
+      }
+      return { sender: el(isa, 6), qualifier: el(isa, 5), receiver: el(isa, 8), version: el(isa, 12) || "00401",
+        group: el(gs, 6), gs_sender: el(gs, 2), gs_receiver: el(gs, 3), gs_version: el(gs, 8) || "004010", orders };
+  - name: partner
+    set:
+      customer: '{{ First(Filter(steps.settings.partners, id = steps.read.sender)).customer }}'
+  - name: known_partner
+    if:
+      when: "{{ Or(IsBlank(steps.partner.customer), CountRows(steps.read.orders) = 0) }}"
+      then:
+        - name: set_aside
+          storage: { action: move, credential: edi_sftp, path: "{{ value.path }}", to: "{{ steps.settings.check }}/{{ value.name }}", overwrite: true }
+        - stop:
+            error: >-
+              {{ value.name & If(CountRows(steps.read.orders) = 0, " holds no 850 purchase order",
+              " is from sender " & steps.read.sender & ", not one of your partners") & " - moved to " & steps.settings.check }}
+  - name: orders
+    for_each:
+      items: "{{ steps.read.orders }}"
+      steps:
+        - name: already
+          erpnext:
+            action: find_records
+            credential: erpnext
+            doctype: Sales Order
+            filters: '{{ [["customer", "=", steps.partner.customer], ["po_no", "=", item.po], ["docstatus", "<", 2]] }}'
+          retry: { attempts: 3, wait: 30s }
+        - name: lines
+          for_each:
+            items: '{{ If(CountRows(steps.already) > 0, [], item.lines) }}'
+            steps:
+              - name: by_barcode
+                if:
+                  when: "{{ And(IsBlank(item.vendor_part), Not(IsBlank(item.barcode))) }}"
+                  then:
+                    - name: scanned
+                      erpnext: { action: scan_barcode, credential: erpnext, code: "{{ item.barcode }}" }
+                      retry: { attempts: 3, wait: 30s }
+              - name: line
+                set:
+                  item_code: >-
+                    {{ If(Not(IsBlank(item.vendor_part)), item.vendor_part, If(IsBlank(item.barcode), "", Coalesce(steps.scanned.item_code, ""))) }}
+                  qty: "{{ item.qty }}"
+                  rate: "{{ item.price }}"
+                  said: '{{ "line " & item.line & " (" & Coalesce(item.vendor_part, "") & Coalesce(item.barcode, "") & Coalesce(item.buyer_part, "") & ")" }}'
+        - name: matched
+          set:
+            items: '{{ ForAll(Filter(steps.lines As l, Not(IsBlank(l.line.item_code))) As m, Patch({ item_code: m.line.item_code, qty: m.line.qty, rate: m.line.rate }, If(IsBlank(item.deliver), {}, { delivery_date: item.deliver }))) }}'
+            missing: '{{ ForAll(Filter(steps.lines As l, IsBlank(l.line.item_code)) As m, m.line.said) }}'
+        - name: made
+          if:
+            when: "{{ And(CountRows(steps.already) = 0, CountRows(steps.matched.missing) = 0) }}"
+            then:
+              - name: order
+                erpnext:
+                  action: create_record
+                  credential: erpnext
+                  doctype: Sales Order
+                  submit: "{{ steps.settings.submit_orders }}"
+                  fields: >-
+                    {{ { customer: steps.partner.customer, po_no: item.po, po_date: item.po_date,
+                    delivery_date: Coalesce(item.deliver, format_time(add_time(Now(), 7, "days"), "%Y-%m-%d")),
+                    remarks: "EDI 850 from " & steps.read.sender & ", file " & value.name & If(IsBlank(item.ship_to), "", ", ship to " & item.ship_to),
+                    items: steps.matched.items } }}
+                retry: { attempts: 2, wait: 30s }
+  - name: unmatched
+    set:
+      list: '{{ Flatten(ForAll(steps.orders As o, o.matched.missing)) }}'
+  # The functional acknowledgement (997): every order in the file received and accepted.
+  - name: ack
+    javascript:
+      state: true
+      code: |
+        const n = ((state && state.control) || 0) + 1;
+        state.control = n;
+        const r = steps.read;
+        const pad = (t, w) => String(t).padEnd(w, " ").slice(0, w);
+        const ctl = String(n).padStart(9, "0");
+        const now = new Date();
+        const ymd = now.toISOString().slice(0, 10).replace(/-/g, "");
+        const hm = now.toISOString().slice(11, 16).replace(":", "");
+        const body = ["ST*997*0001", "AK1*PO*" + r.group];
+        for (const o of r.orders) body.push("AK2*" + o.set + "*" + o.control, "AK5*A");
+        body.push("AK9*A*" + r.orders.length + "*" + r.orders.length + "*" + r.orders.length);
+        body.push("SE*" + (body.length + 1) + "*0001");
+        const segs = [
+          "ISA*00*" + pad("", 10) + "*00*" + pad("", 10) + "*" + pad(steps.settings.our_qualifier, 2) + "*" + pad(steps.settings.our_id, 15) +
+            "*" + pad(r.qualifier, 2) + "*" + pad(r.sender, 15) + "*" + ymd.slice(2) + "*" + hm + "*U*" + r.version + "*" + ctl + "*0*P*>",
+          "GS*FA*" + (r.gs_receiver || steps.settings.our_id) + "*" + (r.gs_sender || r.sender) + "*" + ymd + "*" + hm + "*" + n + "*X*" + r.gs_version,
+          ...body, "GE*1*" + n, "IEA*1*" + ctl];
+        return { text: segs.join("~\n") + "~\n", name: "997_" + r.sender + "_" + ctl + ".edi" };
+  - name: acknowledged
+    storage:
+      action: write
+      credential: edi_sftp
+      path: "{{ steps.settings.outbound }}/{{ steps.ack.name }}"
+      file: "{{ steps.ack.text }}"
+    retry: { attempts: 3, wait: 30s }
+  - name: moved
+    storage:
+      action: move
+      credential: edi_sftp
+      path: "{{ value.path }}"
+      to: '{{ If(CountRows(steps.unmatched.list) > 0, steps.settings.check, steps.settings.done) }}/{{ value.name }}'
+      overwrite: true
+    retry: { attempts: 3, wait: 30s }
+  - name: lines_to_check
+    if:
+      when: "{{ CountRows(steps.unmatched.list) > 0 }}"
+      then:
+        - stop:
+            error: >-
+              {{ value.name & ": no ERPNext item for " & Concat(steps.unmatched.list, Value, ", ") &
+              " - those orders were not made; the file is in " & steps.settings.check }}

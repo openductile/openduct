@@ -1,0 +1,100 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Immich: written by hand from its OpenAPI description (github.com/immich-app/immich, open-api/immich-openapi-specs.json,
+# v3.4.0-rc.0 on main, read 2026-12-04) and its API docs (https://api.immich.app): the x-api-key header (keys from
+# Account Settings → API Keys, with permissions asset.read, asset.download, memory.read), POST /api/search/metadata
+# (createdAfter, takenAfter, takenBefore, type, isFavorite, withExif, size up to 1,000, page -> assets.nextPage; these
+# flat filters work from v2 and are marked deprecated from v3.2 in favour of filter and cursor), GET /api/assets/{id},
+# GET /api/assets/{id}/original (the file's bytes) and GET /api/memories (for, type on_this_day).
+format: 2
+app: immich
+name: Immich
+category: productivity
+description: "Your own Immich photo library: photos and videos found by when they were taken or uploaded, one read or its original downloaded, and the day's \"on this day\" memories."
+docs: https://api.immich.app
+base_url_field: address
+sign_in:
+  - id: immich
+    label: "Your Immich's address and an API key"
+    fields:
+      - { name: address, label: "Your Immich's address, such as https://photos.example.com" }
+      - { name: api_key, label: "An API key (Account Settings → API Keys; asset.read, asset.download and memory.read are enough)", secret: true }
+    headers: { x-api-key: "{{ credential.api_key }}", Accept: application/json }
+# A refusal says what is wrong in message (a text, or a list of texts for a request that does not hold).
+error: >-
+  status < 400 ? null
+  : (has(value.message) ? (type(value.message) == list ? value.message.join('; ') : string(value.message)) : null)
+actions:
+  search_assets:
+    label: Find photos and videos
+    description: "Photos and videos uploaded after a time, or taken between two times - only images or videos, only favourites - newest first, each with its file name, type, dates and camera details, every page up to 5,000."
+    method: POST
+    path: /api/search/metadata
+    page_in: body
+    inputs:
+      - { name: uploaded_after, label: "Uploaded after this time (such as 2026-12-03T00:00:00.000Z)" }
+      - { name: taken_after, label: "Taken after this time" }
+      - { name: taken_before, label: "Taken before this time" }
+      - { name: type, label: "Only IMAGE or VIDEO" }
+      - { name: favourites_only, label: "Only favourites", kind: boolean }
+    send:
+      createdAfter: "{{ input.uploaded_after }}"
+      takenAfter: "{{ input.taken_after }}"
+      takenBefore: "{{ input.taken_before }}"
+      type: "{{ input.type }}"
+      isFavorite: "{{ input.favourites_only }}"
+      withExif: true
+      size: 250
+      order: desc
+    items: value.assets.items
+    next: "has(value.assets.nextPage) && value.assets.nextPage != null ? {'page': int(value.assets.nextPage)} : null"
+    max_pages: 20
+    output: &asset { id: text, type: text, originalFileName: text, originalMimeType: text, fileCreatedAt: text, localDateTime: text, createdAt: text, isFavorite: boolean, isArchived: boolean, width: number, height: number, exifInfo: record }
+  get_asset:
+    label: Get a photo or video
+    description: "One photo or video by its id: file name, type, dates, size, place and camera from its EXIF, people and tags."
+    method: GET
+    path: "/api/assets/{{ input.asset_id }}"
+    inputs:
+      - &asset_id { name: asset_id, label: "The photo's or video's id", required: true }
+    output: *asset
+  download_original:
+    label: Download the original
+    description: "The original file of a photo or video, as it was uploaded, kept by the run as a file for the steps after."
+    method: GET
+    path: "/api/assets/{{ input.asset_id }}/original"
+    inputs: [*asset_id]
+    headers: { Accept: application/octet-stream }
+    response: file
+    output: { name: text, type: text, size: number }
+  list_memories:
+    label: "On this day"
+    description: "The memories Immich made for a day - photos from the same day in years before - each with its year and its photos."
+    method: GET
+    path: /api/memories
+    inputs:
+      - { name: for, label: "The day (YYYY-MM-DD; today when empty)" }
+      - { name: type, label: "on_this_day or birthday (on_this_day when empty)" }
+    query: { for: "{{ input.for }}", type: "{{ Coalesce(input.type, \"on_this_day\") }}" }
+    output: { id: text, type: text, memoryAt: text, data: record, assets: list, isSaved: boolean }
+triggers:
+  new_asset:
+    label: "A new photo or video"
+    description: "Each photo or video uploaded since the poll before (from the phone app, the web or a library), with its file name, type, dates and EXIF. Immich sends no webhooks: it is asked every 15 minutes unless the workflow says."
+    inputs:
+      - { name: type, label: "Only IMAGE or VIDEO" }
+    poll:
+      method: POST
+      path: /api/search/metadata
+      page_in: body
+      # What came in over the last two days: those seen before are not run again.
+      send:
+        createdAfter: '{{ format_time(add_time(input.now, -2, "days"), "%Y-%m-%dT%H:%M:%S.000Z") }}'
+        type: "{{ input.type }}"
+        withExif: true
+        size: 250
+        order: desc
+      items: value.assets.items
+      next: "has(value.assets.nextPage) && value.assets.nextPage != null ? {'page': int(value.assets.nextPage)} : null"
+      id: item.id
+      every: 15m

@@ -66,8 +66,10 @@ a key it does not know, and the rest are listed in seven's SMS reference.
 
 ## Tested
 
+Not run against a live account; tested against recorded exchanges.
+
 Recorded exchanges made from the API description's schemas and seven's documented answers (`tests/`), with made-up
-values; the trigger's poll is recorded too. Not run against a live seven account.
+values; the trigger's poll is recorded too.
 
 ```sh
 openduct app check apps/seven --bar 80

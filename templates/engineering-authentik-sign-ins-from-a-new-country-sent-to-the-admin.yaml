@@ -1,0 +1,62 @@
+format: 2
+name: Sign-ins from a new country in authentik, sent to the admin's phone
+description: >-
+  Each time someone signs in to your own authentik, the country their address is in is checked against the countries
+  they have signed in from before. A sign-in from a country new for that person sends the admin an urgent ntfy
+  notification - who, from where, from which address, and a tap to open the user in authentik - so a stolen password
+  is noticed while it is being used. A person's first sign-in only learns their country, without a notification, and
+  sign-ins whose country authentik could not tell are passed. Nothing is sent to a model. Needs: authentik's GeoIP
+  turned on (the GeoLite2 City database), an authentik credential called authentik, an ntfy credential called ntfy,
+  and a data table called authentik_countries with the text columns username and country.
+category: Engineering
+trigger:
+  authentik: { when: event, credential: authentik, kind: login }
+# What a test runs on: a sign-in as the trigger gives it.
+sample:
+  pk: a1b2c3d4-0000-4000-8000-000000000002
+  user: { pk: 7, email: ana@home.example, username: ana }
+  action: login
+  app: authentik.events.signals
+  context:
+    auth_method: password
+    geo: { country: PT, city: Lisbon, continent: EU, lat: 38.7, long: -9.1 }
+  client_ip: 203.0.113.9
+  created: "2026-12-04T10:02:00.000000Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the admin's ntfy topic and your authentik's address (for the link).
+      topic: '{{ "home-admin-alerts" }}'
+      authentik: '{{ "https://auth.home.example" }}'
+  - name: signed_in
+    set:
+      username: "{{ Lower(Coalesce(user.username, \"\")) }}"
+      country: '{{ Upper(Coalesce(context.geo.country, "")) }}'
+  - where: '{{ And(steps.signed_in.username <> "", steps.signed_in.country <> "") }}'
+  - name: known
+    table: { name: authentik_countries, action: get, where: { username: "{{ steps.signed_in.username }}" }, limit: 500 }
+  - where: '{{ Not(steps.signed_in.country in ForAll(Coalesce(steps.known, []) As k, k.country)) }}'
+  - name: learned
+    table:
+      name: authentik_countries
+      action: insert
+      row: { username: "{{ steps.signed_in.username }}", country: "{{ steps.signed_in.country }}" }
+  - name: new_country
+    if:
+      # A person's first sign-in only learns their country.
+      when: '{{ CountRows(Coalesce(steps.known, [])) > 0 }}'
+      then:
+        - name: told
+          ntfy:
+            action: send
+            credential: ntfy
+            topic: "{{ steps.settings.topic }}"
+            title: '{{ "authentik: " & steps.signed_in.username & " signed in from " & steps.signed_in.country }}'
+            message: >-
+              {{ Coalesce(user.username, "Someone") & " signed in from " & Coalesce(context.geo.city & ", ", "") & steps.signed_in.country &
+              " (address " & client_ip & ") at " & format_time(parse_time(created), "%H:%M UTC") & ", a country new for them. Before: " &
+              Concat(Coalesce(steps.known, []), country, ", ") & ". If it was not them, turn the user off and change their password." }}
+            priority: 5
+            tags: [warning]
+            click: '{{ steps.settings.authentik & "/if/admin/#/identity/users/" & user.pk }}'
+          retry: { attempts: 3, wait: 30s }

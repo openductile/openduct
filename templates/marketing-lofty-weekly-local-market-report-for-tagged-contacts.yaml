@@ -1,0 +1,106 @@
+format: 2
+name: Send Lofty contacts a weekly local market report
+description: >-
+  Every Monday morning, each Lofty lead tagged "Market report" who may be emailed is checked: anyone without a market
+  snapshot yet gets one set up in Lofty, for the city they are looking in (or your home market when Lofty does not
+  know it), so Lofty emails them the homes sold there every week from then on, starting at once. Leads who already
+  have a snapshot - running or paused by them - are left as they are, and leads who asked not to be emailed or have no
+  email address are skipped. You get one email with who was set up, for which city, and who was skipped. Tagging a
+  lead in Lofty is all it takes to add them. Nothing is sent to a model. Needs: a Lofty credential called lofty (an
+  API key, or the Lofty sign-in) and a Gmail credential called gmail.
+category: Marketing
+trigger:
+  schedule: { every: week, on: [monday], at: "07:00", timezone: America/New_York }
+# What a test runs on: an event as this trigger gives it.
+sample:
+  scheduled_at: "2026-11-30T12:00:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the tag that asks for the report, your home market (city and state), the day Lofty
+      # sends it, how many days of sales it covers, and who gets the weekly list.
+      tag: '{{ "Market report" }}'
+      home_market: '{{ "Cary, NC" }}'
+      day: '{{ "MON" }}'
+      days_sold: "{{ 30 }}"
+      agent_email: '{{ "agent@homes.example" }}'
+  - name: leads
+    lofty:
+      action: list_leads
+      credential: lofty
+      any_tags: "{{ steps.settings.tag }}"
+    retry: { attempts: 3, wait: 30s }
+  - name: reachable
+    set:
+      # With() reads the list once: long lists stay quick.
+      leads: >-
+        {{ With({ all: Coalesce(steps.leads, []) },
+          Filter(all As l, And(Not(Coalesce(l.cannotEmail, false)), CountRows(Coalesce(l.emails, [])) > 0))) }}
+      skipped: >-
+        {{ With({ all: Coalesce(steps.leads, []) },
+          ForAll(Filter(all As l, Or(Coalesce(l.cannotEmail, false), CountRows(Coalesce(l.emails, [])) = 0)) As l,
+            Trim(Coalesce(l.firstName, "") & " " & Coalesce(l.lastName, "")))) }}
+  - name: each
+    for_each:
+      items: "{{ steps.reachable.leads }}"
+      steps:
+        - name: searches
+          lofty:
+            action: list_saved_searches
+            credential: lofty
+            lead_id: "{{ item.leadId }}"
+            include_paused: true
+          retry: { attempts: 3, wait: 30s }
+        - name: lead
+          set:
+            name: '{{ Trim(Coalesce(item.firstName, "") & " " & Coalesce(item.lastName, "")) }}'
+            has_one: '{{ CountRows(Filter(Coalesce(steps.searches, []) As s, s.category = "MARKET_SNAPSHOT")) > 0 }}'
+            where: >-
+              {{ With({ place: First(Coalesce(item.leadInquiry.locations, [])) },
+                If(IsBlank(place.city), steps.settings.home_market,
+                  place.city & If(IsBlank(place.stateCode), "", ", " & place.stateCode))) }}
+        - name: setup
+          if:
+            when: "{{ Not(steps.lead.has_one) }}"
+            then:
+              - name: snapshot
+                lofty:
+                  action: create_saved_search
+                  credential: lofty
+                  lead_id: "{{ item.leadId }}"
+                  category: MARKET_SNAPSHOT
+                  name: '{{ "Homes sold in " & steps.lead.where }}'
+                  frequency: WEEKLY
+                  day: "{{ steps.settings.day }}"
+                  cities: "{{ [steps.lead.where] }}"
+                  days_sold: "{{ steps.settings.days_sold }}"
+                  send_now: true
+                retry: { attempts: 3, wait: 30s }
+                # A lead whose saved search Lofty refuses is listed, and the others go on.
+                on_error: continue
+        - name: line
+          set:
+            new: "{{ And(Not(steps.lead.has_one), Not(IsBlank(steps.snapshot.id))) }}"
+            text: >-
+              {{ steps.lead.name & ": " &
+              If(steps.lead.has_one, "already has a market snapshot",
+                If(IsBlank(steps.snapshot.id), "Lofty refused the snapshot - set it up by hand", "set up for " & steps.lead.where)) }}
+  - name: summary
+    set:
+      new: "{{ CountRows(Filter(steps.each As e, e.line.new)) }}"
+  - name: report
+    if:
+      when: "{{ CountRows(steps.reachable.leads) + CountRows(steps.reachable.skipped) > 0 }}"
+      then:
+        - name: to_agent
+          gmail:
+            action: send_email
+            credential: gmail
+            to: "{{ steps.settings.agent_email }}"
+            subject: '{{ "Market reports: " & steps.summary.new & " new this week" }}'
+            text: >-
+              {{ "Leads tagged " & Char(34) & steps.settings.tag & Char(34) & " in Lofty:" & Char(10) & Char(10) &
+              Concat(steps.each As e, "- " & e.line.text, Char(10)) &
+              If(CountRows(steps.reachable.skipped) = 0, "",
+                Char(10) & Char(10) & "Not emailed (they asked not to be, or have no email address): " & Concat(steps.reachable.skipped As n, n, ", ")) }}
+          retry: { attempts: 3, wait: 30s }

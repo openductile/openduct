@@ -1,0 +1,89 @@
+format: 2
+name: Save Gmail attachments to Google Drive, in a folder for each sender
+description: >-
+  Every few minutes, the attachments of new emails in your inbox are saved to Google Drive, each sender's in a folder
+  of their own under the folder you choose: one for each company (by the domain of their email address), or for each
+  person who writes from Gmail, Outlook and other webmail. Each file is named with the email's date before its own
+  name - "2026-12-03 invoice-58213.pdf" - so a folder reads in order. Small pictures in signatures and calendar
+  invitations are not saved. Nothing is sent to a model. Needs: a Gmail credential called gmail, and a Google Drive
+  credential called drive.
+category: Documents
+trigger:
+  gmail: { when: new_email, credential: gmail, q: "in:inbox has:attachment -from:me", every: 5m }
+# What a test runs on: an email as this trigger gives it.
+sample:
+  id: 18c4b1c2d3e4f5a6
+  thread_id: 18c4b1c2d3e4f5a6
+  from: Hillside Office Supply <billing@hillside-supply.example>
+  to: ana@example.com
+  subject: Your invoice 58213
+  date: "Thu, 3 Dec 2026 08:40:00 +0000"
+  snippet: Please find your invoice attached.
+  labels: [INBOX, UNREAD]
+  message:
+    internalDate: "1796287200000"
+    payload:
+      mimeType: multipart/mixed
+      parts:
+        - { mimeType: text/plain, body: { data: UGxlYXNlIGZpbmQgeW91ciBpbnZvaWNlIGF0dGFjaGVkLg } }
+        - { mimeType: application/pdf, filename: invoice-58213.pdf, headers: [{ name: Content-Disposition, value: "attachment; filename=invoice-58213.pdf" }], body: { attachmentId: ANGjdJ_example, size: 48211 } }
+        - { mimeType: image/png, filename: logo.png, headers: [{ name: Content-Disposition, value: "inline; filename=logo.png" }], body: { attachmentId: ANGjdJ_logo, size: 4210 } }
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the Drive folder the senders' folders go in (its id, the end of its address).
+      folder: '{{ "1AttachmentsFolderId" }}'
+  # The attachments worth keeping, and the sender's folder name.
+  - name: mail
+    javascript: |
+      const found = [];
+      const walk = (p) => {
+        if (!p) return;
+        const h = Object.fromEntries((p.headers || []).map((x) => [String(x.name).toLowerCase(), String(x.value)]));
+        const b = p.body || {};
+        const inline = /^\s*inline/i.test(h["content-disposition"] || "") || !!h["content-id"];
+        const small_picture = /^image\//.test(p.mimeType || "") && (inline || Number(b.size) < 15000);
+        if (p.filename && b.attachmentId && !small_picture && !/\.ics$/i.test(p.filename) && p.mimeType !== "text/calendar") {
+          found.push({ name: String(p.filename).replace(/[\/\\]/g, "-").slice(0, 180), id: b.attachmentId, type: p.mimeType || "application/octet-stream" });
+        }
+        (p.parts || []).forEach(walk);
+      };
+      walk((value.message || {}).payload);
+      const address = (String(value.from || "").match(/<([^>]+)>/) || [, String(value.from || "")])[1].trim().toLowerCase();
+      const domain = address.split("@")[1] || "unknown";
+      const webmail = /^(gmail|googlemail|outlook|hotmail|live|msn|yahoo|ymail|icloud|me|mac|aol|proton|protonmail|gmx|web|mail|yandex|zoho)\.[a-z.]+$/.test(domain);
+      const ms = Number((value.message || {}).internalDate) || Date.now();
+      return { files: found, folder: (webmail ? address : domain).replace(/'/g, ""), day: new Date(ms).toISOString().slice(0, 10) };
+  - where: "{{ CountRows(steps.mail.files) > 0 }}"
+  # The sender's folder: found, or made the first time.
+  - name: existing
+    google_drive:
+      action: find_files
+      credential: drive
+      q: '{{ "name = ''" & steps.mail.folder & "'' and ''" & steps.settings.folder & "'' in parents and mimeType = ''application/vnd.google-apps.folder'' and trashed = false" }}'
+    retry: { attempts: 3, wait: 30s }
+  - name: is_new
+    if:
+      when: "{{ CountRows(Coalesce(steps.existing, [])) = 0 }}"
+      then:
+        - name: made
+          google_drive: { action: make_folder, credential: drive, name: "{{ steps.mail.folder }}", parent_id: "{{ steps.settings.folder }}" }
+          retry: { attempts: 3, wait: 30s }
+  - name: sender_folder
+    set:
+      id: "{{ Coalesce(First(Coalesce(steps.existing, [])).id, steps.made.id) }}"
+  - name: saved
+    for_each:
+      items: "{{ steps.mail.files }}"
+      steps:
+        - name: attachment
+          gmail: { action: get_attachment, credential: gmail, message_id: "{{ id }}", attachment_id: "{{ item.id }}" }
+          retry: { attempts: 3, wait: 30s }
+        - name: as_file
+          convert:
+            format: base64
+            base64: '{{ Substitute(Substitute(steps.attachment.data, "-", "+"), "_", "/") }}'
+            name: '{{ steps.mail.day & " " & item.name }}'
+        - name: uploaded
+          google_drive: { action: upload_file, credential: drive, file: "{{ steps.as_file }}", folder_id: "{{ steps.sender_folder.id }}" }
+          retry: { attempts: 3, wait: 30s }

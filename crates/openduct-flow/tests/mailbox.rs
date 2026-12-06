@@ -591,8 +591,8 @@ fn runner(
 
 fn watching(idle: bool) -> String {
     format!(
-        "name: mail-{idle}\ntrigger:\n  mailbox: {{ credential: mail, folder: INBOX, every: 1m, idle: {idle} }}\n\
-         steps:\n  - name: call\n    http:\n      method: POST\n      url: 'http://127.0.0.1:9/{{{{ value.subject }}}}-{{{{ value.text.trim() }}}}'\n"
+        "format: 2\nname: mail-{idle}\ntrigger:\n  mailbox: {{ credential: mail, folder: INBOX, every: 1m, idle: {idle} }}\n\
+         steps:\n  - name: call\n    http:\n      method: POST\n      url: 'http://127.0.0.1:9/{{{{ value.subject }}}}-{{{{ TrimEnds(value.text) }}}}'\n"
     )
 }
 

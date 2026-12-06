@@ -1,0 +1,294 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Zulip: made by `openduct app from-openapi` from Zulip's API description,
+# https://github.com/zulip/zulip/blob/2d436719f565bd026b3e5364db2846ef8d471904/zerver/openapi/zulip.yaml (Apache-2.0),
+# fetched 2026-11-28, then finished by hand.
+app: zulip
+name: Zulip
+category: messaging
+description: 'Messages, channels and people in a Zulip organization: messages sent to channels and people, read,
+  edited and reacted to; channels made and found; users found.'
+docs: https://zulip.com/api/rest
+sign_in:
+- id: zulip
+  label: A bot's (or your) email and API key
+  fields:
+  - {name: server_url, label: 'Your Zulip''s address, such as https://example.zulipchat.com'}
+  - {name: email, label: The bot's email (or yours)}
+  - {name: api_key, label: 'Its API key (Personal settings, Bots - or Account & privacy for your own)', secret: true}
+  basic: {username: '{{ credential.email }}', password: '{{ credential.api_key }}'}
+actions:
+  send_message:
+    label: Send a message to a channel
+    description: A message in a topic of a channel; its text may be Markdown.
+    write: true
+    method: POST
+    path: /api/v1/messages
+    body: form
+    inputs:
+    - {name: channel, label: The channel's name (or its id), required: true}
+    - {name: topic, label: The topic, required: true}
+    - {name: content, label: The message, required: true}
+    send: {type: channel, to: '{{ input.channel }}', topic: '{{ input.topic }}', content: '{{ input.content }}'}
+    output: {id: number, result: text, msg: text}
+  send_direct_message:
+    label: Send a direct message
+    description: A direct message to one person or several, by their ids or emails; its text may be Markdown.
+    write: true
+    method: POST
+    path: /api/v1/messages
+    body: form
+    inputs:
+    - {name: to, label: 'Who it goes to: users'' ids, or their emails', required: true, kind: list}
+    - {name: content, label: The message, required: true}
+    send: {type: direct, to: '{{ [input.to] }}', content: '{{ input.content }}'}
+    output: {id: number, result: text, msg: text}
+  list_messages:
+    label: List messages
+    description: 'The newest messages of a channel, a topic, a sender or a search - or of everything you may read: up
+      to 100, the oldest of them first. From the oldest instead: anchor oldest, num_before 0 and num_after how many.'
+    method: GET
+    path: /api/v1/messages
+    inputs:
+    - {name: channel, label: Only this channel's (its name; no double quotes in it)}
+    - {name: topic, label: Only this topic's (no double quotes in it)}
+    - {name: sender, label: 'Only this sender''s (their email address, such as alerts-bot@example.zulipchat.com)'}
+    - {name: search, label: Only those with these words (no double quotes in them)}
+    - {name: num_before, label: How many (100 when empty), kind: number}
+    - {name: num_after, label: 'And how many after the anchor (0 when empty; with anchor oldest, the oldest ones)', kind: number}
+    - {name: anchor, label: 'Start from: newest (the default), oldest, first_unread or a message id'}
+    query: {anchor: '{{ has(input.anchor) && input.anchor != null ? input.anchor : ''newest'' }}', num_before: '{{
+        has(input.num_before) && input.num_before != null ? string(int(input.num_before)) : ''100'' }}', num_after: '{{
+        has(input.num_after) && input.num_after != null ? string(int(input.num_after)) : ''0'' }}',
+      apply_markdown: 'false', narrow: '{{ ''['' + [has(input.channel) && input.channel != null ? ''{"operator":"channel","operand":"''
+        + input.channel + ''"}'' : '''', has(input.topic) && input.topic != null ? ''{"operator":"topic","operand":"''
+        + input.topic + ''"}'' : '''', has(input.sender) && input.sender != null ? ''{"operator":"sender","operand":"''
+        + input.sender + ''"}'' : '''', has(input.search) && input.search != null ? ''{"operator":"search","operand":"''
+        + input.search + ''"}'' : ''''].filter(x, x != '''').join('','') + '']'' }}'}
+    output: {id: number, sender_id: number, sender_full_name: text, sender_email: text, type: text, stream_id: number,
+      display_recipient: text, subject: text, content: text, timestamp: number, flags: list, reactions: list}
+    items: value.messages
+  get_message:
+    label: Look up a message
+    description: One message, by id.
+    method: GET
+    path: /api/v1/messages/{{ input.message_id }}
+    inputs:
+    - {name: message_id, label: The message's id, required: true, kind: number}
+    output: {avatar_url: text, client: text, content: text, content_type: text, display_recipient: text, edit_history: list,
+      id: number, is_me_message: boolean, last_edit_timestamp: number, last_moved_timestamp: number, reactions: list,
+      recipient_id: number}
+    result: value.message
+  update_message:
+    label: Edit a message
+    description: Changes a message's text or topic, or moves it to another channel.
+    write: true
+    method: PATCH
+    path: /api/v1/messages/{{ input.message_id }}
+    body: form
+    inputs:
+    - {name: message_id, label: The message's id, required: true, kind: number}
+    - {name: topic, label: The new topic}
+    - {name: propagate_mode, label: 'When the topic changes, which messages move: change_one, change_later or change_all'}
+    - {name: content, label: The new text (Markdown)}
+    - {name: stream_id, label: The id of the channel to move it to, kind: number}
+    send: {topic: '{{ input.topic }}', propagate_mode: '{{ input.propagate_mode }}', content: '{{ input.content
+        }}', stream_id: '{{ input.stream_id }}'}
+    output: {result: text, msg: text, ignored_parameters_unsupported: list, detached_uploads: list}
+  delete_message:
+    label: Delete a message
+    description: Removes a message for good (it needs the right to).
+    write: true
+    method: DELETE
+    path: /api/v1/messages/{{ input.message_id }}
+    inputs:
+    - {name: message_id, label: The message's id, required: true, kind: number}
+    output: {result: text, msg: text, ignored_parameters_unsupported: list}
+  add_reaction:
+    label: Add an emoji reaction
+    description: Puts an emoji on a message.
+    write: true
+    method: POST
+    path: /api/v1/messages/{{ input.message_id }}/reactions
+    body: form
+    inputs:
+    - {name: message_id, label: The message's id, required: true, kind: number}
+    - {name: emoji_name, label: 'The emoji''s name, such as thumbs_up or octopus', required: true}
+    send: {emoji_name: '{{ input.emoji_name }}'}
+    output: {result: text, msg: text, ignored_parameters_unsupported: list}
+  remove_reaction:
+    label: Remove an emoji reaction
+    description: Takes your emoji off a message.
+    write: true
+    method: DELETE
+    path: /api/v1/messages/{{ input.message_id }}/reactions
+    body: form
+    inputs:
+    - {name: message_id, label: The message's id, required: true, kind: number}
+    - {name: emoji_name, label: 'The emoji''s name, such as thumbs_up or octopus'}
+    send: {emoji_name: '{{ input.emoji_name }}'}
+    output: {result: text, msg: text, ignored_parameters_unsupported: list}
+  schedule_message:
+    label: Schedule a message
+    description: A message to a channel (by id) or to users, sent at a time to come.
+    write: true
+    method: POST
+    path: /api/v1/scheduled_messages
+    body: form
+    inputs:
+    - {name: type, label: channel or direct, required: true}
+    - {name: to, label: 'The channel''s id (or, for a direct message, a user''s id)', required: true, kind: number}
+    - {name: content, label: The message, required: true}
+    - {name: topic, label: The topic (for a channel)}
+    - {name: scheduled_delivery_timestamp, label: 'When to send it, in seconds since 1970', required: true, kind: number}
+    send: {type: '{{ input.type }}', to: '{{ input.to }}', content: '{{ input.content }}', topic: '{{ input.topic
+        }}', scheduled_delivery_timestamp: '{{ input.scheduled_delivery_timestamp }}'}
+    output: {result: text, msg: text, ignored_parameters_unsupported: list, scheduled_message_id: number}
+  list_channels:
+    label: List channels
+    description: The channels you may see, with their ids.
+    method: GET
+    path: /api/v1/streams
+    inputs:
+    - {name: include_public, label: With every public channel (true by default), kind: boolean}
+    - {name: include_subscribed, label: With the channels you are in (true by default), kind: boolean}
+    - {name: exclude_archived, label: Without archived channels (true by default), kind: boolean}
+    query: {include_public: '{{ input.include_public }}', include_subscribed: '{{ input.include_subscribed }}',
+      exclude_archived: '{{ input.exclude_archived }}'}
+    output: {stream_id: number, name: text, is_archived: boolean, description: text, date_created: number, creator_id: number,
+      invite_only: boolean, rendered_description: text, is_web_public: boolean, stream_post_policy: number, message_retention_days: number,
+      default_push_notifications: boolean}
+    result: value.streams
+  get_channel:
+    label: Look up a channel
+    description: One channel, by id.
+    method: GET
+    path: /api/v1/streams/{{ input.stream_id }}
+    inputs:
+    - {name: stream_id, label: The channel's id, required: true, kind: number}
+    output: {stream_id: number, name: text, is_archived: boolean, description: text, date_created: number, creator_id: number,
+      invite_only: boolean, rendered_description: text, is_web_public: boolean, stream_post_policy: number, message_retention_days: number,
+      default_push_notifications: boolean}
+    result: value.stream
+  subscribe:
+    label: Subscribe to a channel (or make one)
+    description: Subscribes you - or the users named - to a channel, making the channel when there is none of that
+      name.
+    write: true
+    method: POST
+    path: /api/v1/users/me/subscriptions
+    body: form
+    inputs:
+    - {name: name, label: The channel's name, required: true}
+    - {name: description, label: What the channel is for (when it is made)}
+    - {name: principals, label: 'Whom to subscribe: users'' ids or emails (you when empty)', kind: list}
+    - {name: invite_only, label: A private channel (when it is made), kind: boolean}
+    send: {subscriptions: '{{ has(input.description) && input.description != null ? [[{''name'': input.name, ''description'':
+        input.description}]] : [[{''name'': input.name}]] }}', principals: '{{ has(input.principals) && input.principals
+        != null ? [input.principals] : null }}', invite_only: '{{ input.invite_only }}'}
+    output: {result: text, msg: text, subscribed: record, already_subscribed: record}
+  update_channel:
+    label: Change a channel
+    description: Changes a channel's name or description, makes it private or public, or archives it.
+    write: true
+    method: PATCH
+    path: /api/v1/streams/{{ input.stream_id }}
+    body: form
+    inputs:
+    - {name: stream_id, label: The channel's id, required: true, kind: number}
+    - {name: description, label: A new description}
+    - {name: new_name, label: A new name}
+    - {name: is_private, label: Private, kind: boolean}
+    - {name: is_archived, label: Archived, kind: boolean}
+    send: {description: '{{ input.description }}', new_name: '{{ input.new_name }}', is_private: '{{ input.is_private
+        }}', is_archived: '{{ input.is_archived }}'}
+    output: {result: text, msg: text, ignored_parameters_unsupported: list}
+  list_subscriptions:
+    label: List your channels
+    description: The channels you are subscribed to.
+    method: GET
+    path: /api/v1/users/me/subscriptions
+    output: {stream_id: number, name: text, description: text, rendered_description: text, date_created: number,
+      creator_id: number, invite_only: boolean, subscribers: list, partial_subscribers: list, desktop_notifications: boolean,
+      email_notifications: boolean, wildcard_mentions_notify: boolean}
+    result: value.subscriptions
+  list_channel_members:
+    label: List a channel's subscribers
+    description: The ids of the users subscribed to a channel.
+    method: GET
+    path: /api/v1/streams/{{ input.stream_id }}/members
+    inputs:
+    - {name: stream_id, label: The channel's id, required: true, kind: number}
+    output: {user_id: number}
+    result: 'value.subscribers.map(s, {''user_id'': s})'
+  list_users:
+    label: List users
+    description: The organization's users, with their ids and emails.
+    method: GET
+    path: /api/v1/users
+    output: {user_id: number, delivery_email: text, email: text, full_name: text, date_joined: text, is_active: boolean,
+      is_owner: boolean, is_admin: boolean, is_guest: boolean, is_bot: boolean, bot_type: number, bot_owner_id: number}
+    result: value.members
+  get_user_by_email:
+    label: Look up a user by email
+    description: One user, by email.
+    method: GET
+    path: /api/v1/users/{{ input.email }}
+    inputs:
+    - {name: email, label: Email, required: true}
+    output: {user_id: number, delivery_email: text, email: text, full_name: text, date_joined: text, is_active: boolean,
+      is_owner: boolean, is_admin: boolean, is_guest: boolean, is_bot: boolean, bot_type: number, bot_owner_id: number}
+    result: value.user
+  get_user:
+    label: Look up a user
+    description: One user, by id.
+    method: GET
+    path: /api/v1/users/{{ input.user_id }}
+    inputs:
+    - {name: user_id, label: The user's id, required: true, kind: number}
+    output: {user_id: number, delivery_email: text, email: text, full_name: text, date_joined: text, is_active: boolean,
+      is_owner: boolean, is_admin: boolean, is_guest: boolean, is_bot: boolean, bot_type: number, bot_owner_id: number}
+    result: value.user
+  get_own_user:
+    label: Look up yourself
+    description: 'The user (or bot) the credential is of: its id, name, email and role.'
+    method: GET
+    path: /api/v1/users/me
+    output: {user_id: number, email: text, full_name: text, is_bot: boolean, is_admin: boolean, role: number, timezone: text,
+      is_active: boolean}
+  create_user:
+    label: Add a user
+    description: A new user account (it needs the right to make users).
+    write: true
+    method: POST
+    path: /api/v1/users
+    body: form
+    inputs:
+    - {name: email, label: Email, required: true}
+    - {name: password, label: A password for the account, required: true}
+    - {name: full_name, label: Full name, required: true}
+    send: {email: '{{ input.email }}', password: '{{ input.password }}', full_name: '{{ input.full_name }}'}
+    output: {result: text, msg: text, ignored_parameters_unsupported: list, user_id: number}
+  list_user_groups:
+    label: List user groups
+    description: The organization's user groups, with their members' ids.
+    method: GET
+    path: /api/v1/user_groups
+    result: value.user_groups
+    output: {id: number, name: text, description: text, members: list, is_system_group: boolean}
+error: 'type(value) == map && has(value.result) && value.result == ''error'' ? string(value.msg) : null'
+base_url_field: server_url
+default_action: send_message
+triggers:
+  new_message:
+    label: A new message
+    description: Each new message of a channel or a topic - or of everything the bot may read - asked for every
+      minute or so.
+    inputs:
+    - {name: channel, label: Only this channel's (its name; no double quotes in it)}
+    - {name: topic, label: Only this topic's (no double quotes in it)}
+    poll:
+      action: list_messages
+      input: {channel: '{{ input.channel }}', topic: '{{ input.topic }}'}
+      id: string(item.id)
+      every: 1m

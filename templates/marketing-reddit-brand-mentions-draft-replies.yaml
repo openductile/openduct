@@ -1,0 +1,80 @@
+format: 2
+name: Find new Reddit posts that mention your brand and draft replies for a person to post
+description: >-
+  Every hour Reddit is searched for new posts naming your brand. Each one not seen before is sorted - praise, a
+  question, a complaint, or not about you - by a model, and for questions and complaints a short, honest reply is
+  drafted in your voice. Each mention goes to your marketing channel in Slack with its link, its kind and the draft,
+  for a person to edit and post themselves; nothing is posted to Reddit. Needs: a Reddit credential called reddit, an
+  AI credential called model, and a Slack credential called slack.
+  Before you use it: reading Reddit this way falls under Reddit's Data API terms - commercial use needs Reddit's
+  agreement, and its content may not be used to train a model without it - and each community's own rules say
+  whether AI-written or promotional replies are allowed. Check both first.
+category: Marketing
+trigger:
+  schedule: { every: 1h }
+# What a test runs on: an event as this trigger gives it.
+sample:
+  scheduled_at: "2026-12-03T15:00:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own.
+      brand: '{{ "Lumen Lamps" }}'
+      about_us: '{{ "We make dimmable LED desk and floor lamps, sold online with a 3-year warranty and free returns for 60 days." }}'
+      channel: '{{ "#social" }}'
+  - name: found
+    reddit:
+      action: search_posts
+      credential: reddit
+      q: '{{ Char(34) & steps.settings.brand & Char(34) }}'
+      sort: new
+      period: day
+    retry: { attempts: 3, wait: 1m }
+  # The posts seen before are passed over: the last 500 ids are kept.
+  - name: seen
+    javascript:
+      state: true
+      code: |
+        const before = new Set((state && state.ids) || []);
+        // At most 25 a run go to the channel (a first run can find a whole day's): the rest come the next hour.
+        const fresh = (steps.found || []).filter((p) => p && p.id && !before.has(p.id)).slice(0, 25);
+        const ids = [...fresh.map((p) => p.id), ...((state && state.ids) || [])].slice(0, 500);
+        return { fresh, ids };
+  - name: remember
+    state:
+      set: { ids: "{{ steps.seen.ids }}" }
+  - name: mentions
+    for_each:
+      items: "{{ steps.seen.fresh }}"
+      steps:
+        - name: sort
+          ai:
+            credential: model
+            system: >-
+              {{ "You look after " & steps.settings.brand & " on Reddit. " & steps.settings.about_us & " Say what kind of
+              post this is for us. For a question or a complaint, draft a reply: short, friendly, honest, no marketing,
+              and never promise what you cannot know - offer to help in a direct message when it needs an order's
+              details. No reply for praise or for a post not about us." }}
+            prompt: '{{ "r/" & item.subreddit & ": " & item.title & Char(10) & Left(Coalesce(item.selftext, ""), 4000) }}'
+            schema:
+              type: object
+              properties:
+                kind: { enum: [praise, question, complaint, not about us] }
+                reply: { type: [string, "null"], maxLength: 1200 }
+              required: [kind]
+            max_tokens: 500
+          retry: { attempts: 2, wait: 30s }
+        - name: tell
+          if:
+            when: '{{ Coalesce(steps.sort.json.kind, "question") <> "not about us" }}'
+            then:
+              - name: post
+                slack:
+                  action: send
+                  credential: slack
+                  channel: "{{ steps.settings.channel }}"
+                  text: >-
+                    {{ Switch(Coalesce(steps.sort.json.kind, "question"), "praise", ":star: Praise", "complaint", ":rotating_light: Complaint", ":grey_question: Question") &
+                    " in r/" & item.subreddit & ": " & item.title & Char(10) & "https://www.reddit.com" & item.permalink &
+                    If(IsBlank(steps.sort.json.reply), "", Char(10) & "Draft reply:" & Char(10) & "> " & Substitute(steps.sort.json.reply, Char(10), Char(10) & "> ")) }}
+                retry: { attempts: 3, wait: 15s }

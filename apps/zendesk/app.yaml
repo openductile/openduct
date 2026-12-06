@@ -1,9 +1,10 @@
 # Copyright 2026 Ductile AI, Inc
 # SPDX-License-Identifier: Apache-2.0
+format: 2
 app: zendesk
 name: Zendesk
 category: support
-description: Support tickets in Zendesk, opened, answered and read.
+description: Support tickets in Zendesk, opened, answered, read and given to a group.
 docs: https://developer.zendesk.com/api-reference/ticketing/tickets/tickets/
 hosts: ["*.zendesk.com"]
 base_url: "https://{{ credential.subdomain }}.zendesk.com/api/v2"
@@ -32,6 +33,7 @@ error: "value.description == null ? value.error : value.description"
 actions:
   open_ticket:
     label: Open a ticket
+    description: A new ticket, with its subject and what it is about and, when given, who it is for and its priority.
     write: true
     method: POST
     path: /tickets.json
@@ -41,15 +43,33 @@ actions:
       - { name: requester_email, label: "Who it is for: their email" }
       - { name: requester_name, label: Their name }
       - { name: priority, label: "urgent, high, normal or low" }
+      - { name: tags, label: "Its tags", kind: list }
     send:
       ticket:
         subject: "{{ input.subject }}"
         comment: { body: "{{ input.text }}" }
         requester: { email: "{{ input.requester_email }}", name: "{{ input.requester_name }}" }
         priority: "{{ input.priority }}"
+        tags: "{{ input.tags }}"
     result: value.ticket
+    output: &ticket
+      id: number
+      subject: text
+      description: text
+      status: text
+      priority: text
+      type: text
+      requester_id: number
+      assignee_id: number
+      group_id: number
+      organization_id: number
+      tags: list
+      created_at: text
+      updated_at: text
+      url: text
   answer_ticket:
     label: Answer a ticket
+    description: A reply to the customer on a ticket, or a note only agents see, and its new status when given.
     write: true
     method: PUT
     path: "/tickets/{{ input.ticket_id }}.json"
@@ -63,13 +83,127 @@ actions:
         comment: { body: "{{ input.text }}", public: "{{ input.public }}" }
         status: "{{ input.status }}"
     result: value.ticket
+    output: *ticket
+  set_ticket_group:
+    label: Give a ticket to a group
+    description: A ticket moved to a group of agents (a group's id, from List groups), for routing or escalating it.
+    write: true
+    method: PUT
+    path: '/tickets/{{ input.ticket_id }}.json'
+    inputs:
+      - { name: ticket_id, label: "The ticket's number", required: true }
+      - { name: group_id, label: "The group's id (from List groups)", required: true }
+    send:
+      ticket: { group_id: '{{ If(IsBlank(input.group_id), Blank(), Value(input.group_id)) }}' }
+    result: value.ticket
+    output: *ticket
+  list_groups:
+    label: List groups
+    description: The account's groups of agents, with their ids and names, every page.
+    method: GET
+    path: /groups
+    query: { per_page: "100" }
+    items: value.groups
+    next: value.next_page
+    output: { id: number, name: text, description: text, default: boolean, is_public: boolean, deleted: boolean, created_at: text, updated_at: text, url: text }
   list_tickets:
     label: List tickets
+    description: Every ticket of the account, page after page.
     method: GET
     path: /tickets.json
     query: { per_page: "100" }
     items: value.tickets
     next: value.next_page
+    output: *ticket
+  search_articles:
+    label: Search the help centre
+    description: Published help centre articles that match words, best first - each with its title, text (HTML), address and language.
+    method: GET
+    path: /help_center/articles/search.json
+    inputs:
+      - { name: query, label: The words to search for, required: true }
+      - { name: locale, label: "Only articles in this language, as en-us" }
+      - { name: limit, label: "How many at most (5 by default, at most 25)", kind: number }
+    query: { query: "{{ input.query }}", locale: "{{ input.locale }}", per_page: "{{ If(IsBlank(input.limit), 5, Min(input.limit, 25)) }}" }
+    result: value.results
+  search_records:
+    label: Search a custom object's records
+    description: Records of one of your custom objects (product registrations, assets, contracts...) whose text fields hold the words given - each with its name and fields; at most 25.
+    method: GET
+    path: "/custom_objects/{{ input.object }}/records/search"
+    inputs:
+      - { name: object, label: "The custom object's key, such as product_registration", required: true }
+      - { name: query, label: "The words to find, such as a serial number", required: true }
+      - { name: limit, label: "How many at most (10 by default, at most 25)", kind: number }
+    query:
+      query: "{{ input.query }}"
+      "page[size]": '{{ If(IsBlank(input.limit), 10, Min(input.limit, 25)) }}'
+    items: value.custom_object_records
+  get_user:
+    label: Look up a user
+    description: One user - a customer or an agent - by their id (a ticket's requester_id), with their email address, details, tags and user fields.
+    method: GET
+    path: "/users/{{ input.user_id }}.json"
+    inputs:
+      - { name: user_id, label: "The user's id", required: true }
+    result: value.user
+    output: { id: number, name: text, email: text, phone: text, role: text, organization_id: number, created_at: text, time_zone: text, locale: text, tags: list, user_fields: record }
+  find_user:
+    label: Find a user
+    description: The users - customers or agents - whose email address, name or phone matches, each with their details, organization, tags and user fields.
+    method: GET
+    path: /users/search.json
+    inputs:
+      - { name: query, label: "An email address, a name or a phone number", required: true }
+    query: { query: "{{ input.query }}" }
+    items: value.users
+    output: { id: number, name: text, email: text, phone: text, role: text, organization_id: number, created_at: text, last_login_at: text, time_zone: text, locale: text, tags: list, user_fields: record, notes: text, details: text }
+  search_tickets:
+    label: Search tickets
+    description: >-
+      Tickets a Zendesk search finds - such as status:solved solved>2026-11-01 or tags:billing - every page, up to
+      1,000 (Zendesk's limit for a search).
+    method: GET
+    path: /search.json
+    inputs:
+      - { name: query, label: "The search, as Zendesk's (type:ticket is added)", required: true }
+    query: { query: "{{ \"type:ticket \" & input.query }}", per_page: "100" }
+    items: value.results
+    next: value.next_page
+  list_comments:
+    label: List a ticket's comments
+    description: Every comment on a ticket, oldest first - each with who wrote it, whether the customer saw it, and its text.
+    method: GET
+    path: "/tickets/{{ input.ticket_id }}/comments.json"
+    inputs:
+      - { name: ticket_id, label: "The ticket's number", required: true }
+    items: value.comments
+    next: value.next_page
+  create_article:
+    label: Add a help centre article
+    description: >-
+      An article in a section of the help centre - a draft unless said, so nobody sees it before an editor publishes
+      it. Its text is HTML.
+    write: true
+    method: POST
+    path: "/help_center/sections/{{ input.section_id }}/articles.json"
+    inputs:
+      - { name: section_id, label: "The section's id", required: true }
+      - { name: title, label: Its title, required: true }
+      - { name: body, label: "Its text (HTML)", required: true }
+      - { name: permission_group_id, label: "Who may edit it: a permission group's id", required: true }
+      - { name: locale, label: "Its language (en-us when empty)" }
+      - { name: user_segment_id, label: "Who may see it once published: a user segment's id (everyone when empty)" }
+      - { name: draft, label: "A draft (true when empty)", kind: boolean }
+    send:
+      article:
+        title: "{{ input.title }}"
+        body: "{{ input.body }}"
+        locale: "{{ If(IsBlank(input.locale), \"en-us\", input.locale) }}"
+        permission_group_id: "{{ Value(input.permission_group_id) }}"
+        user_segment_id: "{{ If(IsBlank(input.user_segment_id), Blank(), Value(input.user_segment_id)) }}"
+        draft: "{{ If(IsBlank(input.draft), true, input.draft) }}"
+    result: value.article
 triggers:
   new_ticket:
     label: A new ticket

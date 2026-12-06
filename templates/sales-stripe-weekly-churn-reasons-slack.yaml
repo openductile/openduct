@@ -1,0 +1,108 @@
+format: 2
+name: Sum up why customers cancelled their Stripe subscriptions this week, in Slack
+description: >-
+  Every Monday the subscriptions that ended in the last seven days are read from Stripe: how many, the monthly revenue
+  they took with them, whether they were cancelled or ended by failed payments, and the reasons customers chose
+  when cancelling. A model groups the comments customers wrote into a few themes - their numbers checked here, and
+  an example comment for each - and the summary goes to Slack. Every count and sum is worked out here; the model
+  reads only the comments, with email addresses, phone numbers and links taken out. Needs: a Stripe credential
+  called stripe, an AI credential called model, and a Slack credential called slack.
+category: Sales
+trigger:
+  schedule: { every: week, on: [monday], at: "09:00", timezone: America/New_York }
+# What a test runs on: an event as this trigger gives it.
+sample:
+  scheduled_at: "2026-11-30T14:00:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own.
+      channel: '{{ "#customers" }}'
+  - name: ended
+    stripe:
+      action: list_events
+      credential: stripe
+      type: customer.subscription.deleted
+      since: '{{ add_time(scheduled_at, -7, "days") }}'
+    retry: { attempts: 3, wait: 1m }
+  - name: facts
+    javascript: |
+      const words = { too_expensive: "too expensive", missing_features: "missing features", switched_service: "switched to another service",
+        unused: "not using it enough", customer_service: "customer service", too_complex: "too complex", low_quality: "quality", other: "other" };
+      const perMonth = { day: 30, week: 52 / 12, month: 1, year: 1 / 12 };
+      const subs = (steps.ended || []).map((e) => (e.data && e.data.object) || {});
+      let mrr = {};
+      const reasons = {}, chose = {};
+      const comments = [];
+      for (const s of subs) {
+        for (const it of ((s.items && s.items.data) || [])) {
+          const p = it.price || {}, r = p.recurring || {};
+          const monthly = (Number(p.unit_amount || 0) * Number(it.quantity || 1) * (perMonth[r.interval] || 1)) / Number(r.interval_count || 1);
+          const cur = String(p.currency || s.currency || "usd").toUpperCase();
+          mrr[cur] = (mrr[cur] || 0) + monthly;
+        }
+        const c = s.cancellation_details || {};
+        const how = c.reason === "payment_failed" ? "ended by failed payments" : c.reason === "payment_disputed" ? "ended by a dispute" : "cancelled";
+        reasons[how] = (reasons[how] || 0) + 1;
+        if (c.feedback) chose[words[c.feedback] || c.feedback] = (chose[words[c.feedback] || c.feedback] || 0) + 1;
+        if (c.comment && c.comment.trim()) comments.push(c.comment.replace(/https?:\/\/\S+/g, "[link]").replace(/[\w.+-]+@[\w-]+(\.[\w-]+)+/g, "[email]")
+          .replace(/\+?\d[\d\s().-]{7,}\d/g, "[phone]").replace(/\s+/g, " ").trim().slice(0, 400));
+      }
+      const list = (o) => Object.entries(o).sort((a, b) => b[1] - a[1]).map(([k, v]) => k + " " + v).join(", ");
+      return {
+        count: subs.length,
+        lost: Object.entries(mrr).filter(([c, v]) => v > 0).map(([c, v]) => (v / 100).toFixed(2) + " " + c).join(" + "),
+        how: list(reasons), chose: list(chose) || "none given",
+        comments: comments.slice(0, 150).map((text, i) => ({ n: i + 1, text })),
+      };
+  - where: "{{ steps.facts.count > 0 }}"
+  - name: themes
+    if:
+      when: "{{ CountRows(steps.facts.comments) >= 2 }}"
+      then:
+        - name: grouped
+          ai:
+            credential: model
+            system: >-
+              You group customers' cancellation comments into at most five themes, each a few plain words. Give each
+              theme the numbers of its comments, and the number of the one comment that says it best. Every comment in
+              one theme at most.
+            prompt: '{{ Concat(steps.facts.comments, n & ". " & text, Char(10)) }}'
+            schema:
+              type: object
+              properties:
+                themes:
+                  type: array
+                  maxItems: 5
+                  items:
+                    type: object
+                    properties: { theme: { type: string, maxLength: 80 }, numbers: { type: array, items: { type: integer } }, example: { type: integer } }
+                    required: [theme, numbers]
+              required: [themes]
+            temperature: 0
+            max_tokens: 1200
+          retry: { attempts: 2, wait: 30s }
+  - name: checked
+    javascript: |
+      const byN = Object.fromEntries(steps.facts.comments.map((c) => [c.n, c.text]));
+      const used = new Set();
+      const themes = ((((steps.grouped || {}).json) || {}).themes || []).map((t) => {
+        const ns = (t.numbers || []).filter((n) => byN[n] && !used.has(n));
+        ns.forEach((n) => used.add(n));
+        const ex = ns.includes(t.example) ? t.example : ns[0];
+        return { theme: t.theme, count: ns.length, example: ex ? byN[ex] : "" };
+      }).filter((t) => t.count > 0).sort((a, b) => b.count - a.count);
+      const rest = steps.facts.comments.length - used.size;
+      return themes.map((t) => "- " + t.theme + " (" + t.count + "): \"" + t.example.slice(0, 200) + "\"")
+        .concat(rest > 0 && themes.length ? ["- other comments (" + rest + ")"] : []).join("\n");
+  - name: post
+    slack:
+      action: send
+      credential: slack
+      channel: "{{ steps.settings.channel }}"
+      text: >-
+        {{ "*Subscriptions that ended this week: " & steps.facts.count & "*" & If(IsBlank(steps.facts.lost), ".", ", about " & steps.facts.lost & " a month.") & Char(10) &
+           "How: " & steps.facts.how & Char(10) & "Reasons chosen: " & steps.facts.chose & Char(10) &
+           If(IsBlank(steps.checked), If(CountRows(steps.facts.comments) = 1, "One comment: " & First(steps.facts.comments).text, "No comments written."),
+              "What customers wrote:" & Char(10) & steps.checked) }}
+    retry: { attempts: 3, wait: 30s }

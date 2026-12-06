@@ -1,0 +1,236 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Venafi TLS Protect Cloud (now CyberArk Certificate Manager, SaaS): made by `openduct app from-openapi` from the
+# service's own API description, https://api.venafi.cloud/v3/api-docs/outagedetection-service (OpenAPI 3.0.1, v1,
+# fetched 2026-11-28; no licence named), which the official reference at developer.venafi.com shows - then finished
+# by hand: names, labels and descriptions are our own words.
+format: 2
+app: venafi_cloud
+name: Venafi TLS Protect Cloud
+category: security
+description: TLS certificates in Venafi TLS Protect Cloud (now CyberArk Certificate Manager, SaaS) - found, requested, renewed, downloaded and retired - and the applications
+  they belong to.
+docs: https://developer.venafi.com/tlsprotectcloud/reference
+hosts: [api.venafi.cloud, '*.venafi.cloud']
+base_url: 'https://{{ credential.api_host }}/outagedetection'
+sign_in:
+- id: venafi_cloud
+  label: An API key
+  fields:
+  - {name: api_host, label: 'Your region''s API host: api.venafi.cloud (US) or api.eu.venafi.cloud (EU)'}
+  - {name: api_key, label: 'Your API key for the service', secret: true}
+  headers: {tppl-api-key: '{{ credential.api_key }}'}
+error: 'status >= 400 && value != null && has(value.errors) && size(value.errors) > 0 ? value.errors.map(e, e.message).join(''; '') : null'
+default_action: list_certificates
+actions:
+  list_applications:
+    label: List applications
+    description: The applications that certificates are grouped under.
+    method: GET
+    path: /v1/applications
+    inputs:
+    - {name: owner_details, label: Give each one's owners too, kind: boolean}
+    - {name: issuing_template_assigned, label: Only those with an issuing template, kind: boolean}
+    query: {ownerDetails: '{{ input.owner_details }}', issuingTemplateAssigned: '{{ input.issuing_template_assigned }}'}
+    items: value.applications
+    output: {id: text, companyId: text, name: text, description: text, ownerIdsAndTypes: list, owningUsers: list, owningTeams: list, owningServiceAccounts: list, fullyQualifiedDomainNames: list, ipRanges: list, ports: list, certificateIssuingTemplateAliasIdMap: record, modificationDate: text, creationDate: text, ownership: record}
+  list_certificates:
+    label: List certificates
+    description: The certificates in the inventory - all of them, or those whose subject fits a pattern.
+    method: GET
+    path: /v1/certificates
+    inputs:
+    - {name: subject, label: Only those whose subject fits this pattern (a regular expression)}
+    - {name: limit, label: At most this many, kind: number}
+    query: {subject: '{{ input.subject }}', limit: '{{ input.limit }}'}
+    items: value.certificates
+    output: &id001 {id: text, companyId: text, tsgId: text, workspaceId: text, managedCertificateId: text, certificateRequestId: text, certificateAuthorityAccountId: text, fingerprint: text, certificateName: text, issuerCertificateIds: list, certificateStatus: text, statusModificationUserId: text, modificationDate: text, archivedDate: text, statusModificationDate: text, validityStart: text, validityEnd: text, selfSigned: boolean, signatureAlgorithm: text, signatureHashAlgorithm: text, encryptionType: text, keyStrength: number, keyCurve: text, subjectKeyIdentifierHash: text, authorityKeyIdentifierHash: text, serialNumber: text, subjectDN: text, subjectCN: list, subjectO: text, subjectOU: list, subjectST: text, subjectL: text, subjectC: text, subjectAlternativeNamesByType: record, subjectAlternativeNameDns: list, subjectAlternativeNameNonDns: list, issuerDN: text, issuerCN: list, issuerOU: list, issuerST: text, issuerL: text, issuerC: text, issuerAlternativeNameDns: list, issuerAlternativeNameNonDns: list, keyUsage: list, extendedKeyUsage: list, pathLength: number, ocspNoCheck: boolean, requireExplicitPolicy: number, inhibitPolicyMapping: number, inhibitAnyPolicy: number, versionType: text, totalInstanceCount: number, totalActiveInstanceCount: number, instances: list, dekHash: text, applicationIds: list, tags: list, ownership: record, lastNotification: number}
+  list_certificate_requests:
+    label: List certificate requests
+    description: Every request for a certificate, with its status.
+    method: GET
+    path: /v1/certificaterequests
+    items: value.certificateRequests
+    output: {id: text, companyId: text, tsgId: text, workspaceId: text, applicationId: text, creationDate: text, modificationDate: text, status: text, errorInformation: record, certificateOwnerUserId: text, certificateIssuingTemplateId: text, caOrderId: text, certificateIds: list, certificateSigningRequest: text, keyPairId: text, subjectDN: text, keyCurve: text, keyLength: number, keyType: text, keyAlgorithm: record, subjectAlternativeNamesByType: record, customAttributesInformation: record, apiClientInformation: record, certificateUsageMetadata: list, validityPeriod: text, tags: list, approverUserIds: list, approverTeamIds: list, finalApproverId: text, approvedIds: list, originalCertificateFingerprint: text, keyUsages: list, extendedKeyUsages: list, customExtendedKeyUsageOids: list, fingerprintsSHA512: list, classificationType: text}
+  create_application:
+    label: Add an application
+    description: A new application to group certificates under, with its owners and the issuing templates it may use.
+    write: true
+    method: POST
+    path: /v1/applications
+    inputs:
+    - {name: name, label: Its name, required: true}
+    - {name: owner_ids_and_types, label: 'Its owners: a list of {ownerId, ownerType}, the type USER or TEAM', kind: list}
+    - {name: description, label: What it is for}
+    - {name: fqdns, label: Its host names (a list), kind: list}
+    - {name: certificate_issuing_template_alias_id, label: 'Its issuing templates: {alias: the template''s id}', kind: record}
+    send: {name: '{{ input.name }}', ownerIdsAndTypes: '{{ input.owner_ids_and_types }}', description: '{{ input.description }}', fqdns: '{{ input.fqdns }}', certificateIssuingTemplateAliasIdMap: '{{ input.certificate_issuing_template_alias_id }}'}
+    output: {applications: list, totalCount: number, ownershipCount: number}
+  request_certificate:
+    label: Request a certificate
+    description: A certificate asked for under an application and an issuing template - from a signing request of your own, or with the key made by the service; or
+      the renewal of one there is.
+    write: true
+    method: POST
+    path: /v1/certificaterequests
+    inputs:
+    - {name: service_generated, label: The service makes the key and the signing request (give the subject below); otherwise give your own signing request, required: true, kind: boolean}
+    - {name: csr_attributes, label: 'For a key the service makes: the subject, such as {"commonName": "shop.example.com", "organization": "Example Shop"}', kind: record}
+    - {name: certificate_signing_request, label: 'Your signing request (CSR), in PEM'}
+    - {name: application_id, label: The application's id}
+    - {name: certificate_issuing_template_id, label: The issuing template's id}
+    - {name: certificate_owner_user_id, label: Its owner's user id}
+    - {name: tags, label: Tags (a list), kind: list}
+    - {name: existing_certificate_id, label: 'To renew: the id of the certificate this takes the place of'}
+    - {name: validity_period, label: 'How long it holds, as an ISO 8601 period such as P90D'}
+    send: {isVaaSGenerated: '{{ input.service_generated }}', csrAttributes: '{{ input.csr_attributes }}', certificateSigningRequest: '{{ input.certificate_signing_request }}', applicationId: '{{ input.application_id }}', certificateIssuingTemplateId: '{{ input.certificate_issuing_template_id }}', certificateOwnerUserId: '{{ input.certificate_owner_user_id }}', tags: '{{ input.tags }}', existingCertificateId: '{{ input.existing_certificate_id }}', validityPeriod: '{{ input.validity_period }}'}
+    output: {certificateRequests: list}
+  get_application:
+    label: Look up an application
+    description: One application by its id.
+    method: GET
+    path: '/v1/applications/{{ input.id }}'
+    inputs:
+    - {name: id, label: The application's id, required: true}
+    output: {id: text, companyId: text, name: text, description: text, ownerIdsAndTypes: list, owningUsers: list, owningTeams: list, owningServiceAccounts: list, fullyQualifiedDomainNames: list, ipRanges: list, ports: list, certificateIssuingTemplateAliasIdMap: record, modificationDate: text, creationDate: text, ownership: record}
+  get_application_by_name:
+    label: Look up an application by name
+    description: One application by its name.
+    method: GET
+    path: '/v1/applications/name/{{ input.name }}'
+    inputs:
+    - {name: name, label: The application's name, required: true}
+    output: {id: text, companyId: text, name: text, description: text, ownerIdsAndTypes: list, owningUsers: list, owningTeams: list, owningServiceAccounts: list, fullyQualifiedDomainNames: list, ipRanges: list, ports: list, certificateIssuingTemplateAliasIdMap: record, modificationDate: text, creationDate: text, ownership: record}
+  get_certificate:
+    label: Look up a certificate
+    description: One certificate by its id - its subject, issuer, validity, status and where it is installed.
+    method: GET
+    path: '/v1/certificates/{{ input.id }}'
+    inputs:
+    - {name: id, label: The certificate's id, required: true}
+    output: {id: text, companyId: text, tsgId: text, workspaceId: text, managedCertificateId: text, certificateRequestId: text, certificateAuthorityAccountId: text, fingerprint: text, certificateName: text, issuerCertificateIds: list, certificateStatus: text, statusModificationUserId: text, modificationDate: text, archivedDate: text, statusModificationDate: text, validityStart: text, validityEnd: text, selfSigned: boolean, signatureAlgorithm: text, signatureHashAlgorithm: text, encryptionType: text, keyStrength: number, keyCurve: text, subjectKeyIdentifierHash: text, authorityKeyIdentifierHash: text, serialNumber: text, subjectDN: text, subjectCN: list, subjectO: text, subjectOU: list, subjectST: text, subjectL: text, subjectC: text, subjectAlternativeNamesByType: record, subjectAlternativeNameDns: list, subjectAlternativeNameNonDns: list, issuerDN: text, issuerCN: list, issuerOU: list, issuerST: text, issuerL: text, issuerC: text, issuerAlternativeNameDns: list, issuerAlternativeNameNonDns: list, keyUsage: list, extendedKeyUsage: list, pathLength: number, ocspNoCheck: boolean, requireExplicitPolicy: number, inhibitPolicyMapping: number, inhibitAnyPolicy: number, versionType: text, totalInstanceCount: number, totalActiveInstanceCount: number, instances: list, dekHash: text, applicationIds: list, tags: list, ownership: record, lastNotification: number}
+  get_certificate_request:
+    label: Look up a certificate request
+    description: One request by its id - its status and, once issued, the ids of its certificates.
+    method: GET
+    path: '/v1/certificaterequests/{{ input.id }}'
+    inputs:
+    - {name: id, label: The request's id, required: true}
+    output: {id: text, companyId: text, tsgId: text, workspaceId: text, applicationId: text, creationDate: text, modificationDate: text, status: text, errorInformation: record, certificateOwnerUserId: text, certificateIssuingTemplateId: text, caOrderId: text, certificateIds: list, certificateSigningRequest: text, keyPairId: text, subjectDN: text, keyCurve: text, keyLength: number, keyType: text, keyAlgorithm: record, subjectAlternativeNamesByType: record, customAttributesInformation: record, apiClientInformation: record, certificateUsageMetadata: list, validityPeriod: text, tags: list, approverUserIds: list, approverTeamIds: list, finalApproverId: text, approvedIds: list, originalCertificateFingerprint: text, keyUsages: list, extendedKeyUsages: list, customExtendedKeyUsageOids: list, fingerprintsSHA512: list, classificationType: text}
+  get_issuing_template:
+    label: Look up an application's issuing template
+    description: An issuing template by the alias it has in an application - its id, its certificate authority and what it allows.
+    method: GET
+    path: '/v1/applications/{{ input.name }}/certificateissuingtemplates/{{ input.alias }}'
+    inputs:
+    - {name: name, label: The application's name, required: true}
+    - {name: alias, label: The template's alias in that application, required: true}
+    output: {id: text, companyId: text, name: text, certificateAuthority: text, certificateAuthorityAccountId: text, certificateAuthorityProductOptionId: text, pluginId: text, product: record, priority: number, systemGenerated: boolean, creationDate: text, modificationDate: text, status: text, reason: text, subjectCNRegexes: list, subjectORegexes: list, subjectOURegexes: list, subjectSTRegexes: list, subjectLRegexes: list, subjectCValues: list, sanRegexes: list, sanDnsNameRegexes: list, sanRfc822NameRegexes: list, sanIpAddressRegexes: list, sanUniformResourceIdentifierRegexes: list, keyTypes: list, keyAlgorithmTypes: list, keyReuse: boolean, csrUploadAllowed: boolean, keyGeneratedByVenafiAllowed: boolean, recommendedSettings: record, productEntitlement: text, resourceConsumerUserIds: list, resourceConsumerTeamIds: list, everyoneIsConsumer: boolean, validityPeriod: text}
+  update_application:
+    label: Change an application
+    description: All the details of an application are replaced by the ones given.
+    write: true
+    method: PUT
+    path: '/v1/applications/{{ input.id }}'
+    inputs:
+    - {name: id, label: The application's id, required: true}
+    - {name: name, label: Its name, required: true}
+    - {name: owner_ids_and_types, label: 'Its owners: a list of {ownerId, ownerType}, the type USER or TEAM', kind: list}
+    - {name: description, label: What it is for}
+    - {name: fqdns, label: Its host names (a list), kind: list}
+    - {name: certificate_issuing_template_alias_id, label: 'Its issuing templates: {alias: the template''s id}', kind: record}
+    send: {name: '{{ input.name }}', ownerIdsAndTypes: '{{ input.owner_ids_and_types }}', description: '{{ input.description }}', fqdns: '{{ input.fqdns }}', certificateIssuingTemplateAliasIdMap: '{{ input.certificate_issuing_template_alias_id }}'}
+    output: {id: text, companyId: text, name: text, description: text, ownerIdsAndTypes: list, owningUsers: list, owningTeams: list, owningServiceAccounts: list, fullyQualifiedDomainNames: list, ipRanges: list, ports: list, certificateIssuingTemplateAliasIdMap: record, modificationDate: text, creationDate: text, ownership: record}
+  download_certificate:
+    label: Download a certificate
+    description: The certificate itself as PEM text, alone or with its chain.
+    method: GET
+    path: '/v1/certificates/{{ input.id }}/contents'
+    inputs:
+    - {name: id, label: The certificate's id, required: true}
+    - {name: chain_order, label: 'With its chain: EE_ONLY (the certificate alone), EE_FIRST or ROOT_FIRST'}
+    query: {chainOrder: '{{ input.chain_order }}', format: PEM}
+    result: '{''pem'': value}'
+    output: {pem: text}
+  delete_certificates:
+    label: Delete retired certificates
+    description: Retired certificates are removed from the inventory for good.
+    write: true
+    method: POST
+    path: /v1/certificates/deletion
+    inputs:
+    - {name: certificate_ids, label: The certificates' ids (a list), required: true, kind: list}
+    send: {certificateIds: '{{ input.certificate_ids }}'}
+    result: '{''deleted'': true}'
+    output: {deleted: boolean}
+  recover_certificates:
+    label: Bring back retired certificates
+    description: Retired certificates are made active again, with their earlier versions.
+    write: true
+    method: POST
+    path: /v1/certificates/recovery
+    inputs:
+    - {name: certificate_ids, label: The certificates' ids (a list), required: true, kind: list}
+    - {name: application_ids, label: Put them under these applications (a list of ids), kind: list}
+    send: {certificateIds: '{{ input.certificate_ids }}', applicationIds: '{{ input.application_ids }}'}
+    output: {count: number, certificates: list}
+  retire_certificates:
+    label: Retire certificates
+    description: Certificates no longer in use are retired, so they stop counting and warning.
+    write: true
+    method: POST
+    path: /v1/certificates/retirement
+    inputs:
+    - {name: certificate_ids, label: The certificates' ids (a list), required: true, kind: list}
+    - {name: add_to_blocklist, label: Keep discovery from finding them again, kind: boolean}
+    send: {certificateIds: '{{ input.certificate_ids }}', addToBlocklist: '{{ input.add_to_blocklist }}'}
+    output: {count: number, certificates: list}
+  validate_certificates:
+    label: Check certificates where they are installed
+    description: Certificates are queued for a TLS check of the places they are installed.
+    write: true
+    method: POST
+    path: /v1/certificates/validation
+    inputs:
+    - {name: certificate_ids, label: The certificates' ids (a list), required: true, kind: list}
+    send: {certificateIds: '{{ input.certificate_ids }}'}
+    output: {fingerprints: list}
+  resubmit_certificate_request:
+    label: Send a certificate request again
+    description: A request that failed or was held is sent again, with another issuing template or validity if given.
+    write: true
+    method: POST
+    path: '/v1/certificaterequests/{{ input.id }}/resubmission'
+    inputs:
+    - {name: id, label: The request's id, required: true}
+    - {name: certificate_issuing_template_id, label: Another issuing template's id}
+    - {name: validity_period, label: 'How long it holds, as an ISO 8601 period such as P90D'}
+    send: {certificateIssuingTemplateId: '{{ input.certificate_issuing_template_id }}', validityPeriod: '{{ input.validity_period }}'}
+    output: {certificateRequests: list}
+  delete_application:
+    label: Remove an application
+    description: One application is removed, by its id.
+    write: true
+    method: DELETE
+    path: '/v1/applications/{{ input.id }}'
+    inputs:
+    - {name: id, label: The application's id, required: true}
+    result: '{''deleted'': true}'
+    output: {deleted: boolean}
+  search_certificates:
+    label: Search certificates
+    description: Certificates that fit a filter - such as those that run out before a date - in an order of your choice; every page, up to 1,000.
+    method: POST
+    path: /v1/certificatesearch
+    inputs:
+    - {name: expression, label: 'The filter, such as {"field": "validityEnd", "operator": "LTE", "value": "2026-12-31T00:00:00.000Z"}; several under {"operator": "AND", "operands": [...]}', kind: record}
+    - {name: ordering, label: 'The order, such as {"orders": [{"field": "validityEnd", "direction": "ASC"}]}', kind: record}
+    send:
+      expression: '{{ input.expression }}'
+      ordering: '{{ input.ordering }}'
+      paging: {pageNumber: '{{ 0 }}', pageSize: '{{ 100 }}'}
+    output: *id001
+    items: value.certificates
+    page_in: body
+    max_pages: 10
+    next: 'size(value.certificates) < 100 ? null : {''paging'': {''pageNumber'': (page == null ? 0 : int(page.paging.pageNumber)) + 1, ''pageSize'': 100}}'

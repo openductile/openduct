@@ -22,6 +22,7 @@ use super::remote::Listed;
 use crate::apps::Credential;
 use crate::run::Effects;
 
+pub(crate) mod command; // command and SSH
 mod keys;
 mod ssh;
 mod wire;

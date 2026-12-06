@@ -51,8 +51,10 @@ Mattermost's words, with its message id.
 
 ## Tested
 
+Not run against a live account; tested against recorded exchanges.
+
 Recorded exchanges built from the description (`tests/`): each action, a reply, a message through a webhook (which
-answers `ok` as plain text), a refusal in Mattermost's words, and the trigger. Not run against a live Mattermost.
+answers `ok` as plain text), a refusal in Mattermost's words, and the trigger.
 
 ```sh
 openduct app check apps/mattermost --bar 80

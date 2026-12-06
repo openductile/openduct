@@ -1,0 +1,97 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# SuiteCRM: written by hand from SuiteCRM's V8 API pages (read 2026-12-04):
+# https://docs.suitecrm.com/developer/integration-api/v8/authentication/ (POST {site}/Api/access_token with a JSON
+# body of grant_type client_credentials, client_id and client_secret; a Bearer token back, with expires_in) and
+# https://docs.suitecrm.com/developer/integration-api/v8/endpoints/ (GET /Api/V8/module/{module} with fields[...],
+# filter[field][eq] and filter[operator], page[number], page[size] and sort; GET one by id; POST and PATCH
+# /Api/V8/module with {data: {type, id, attributes}}). The server is the person's own: the sign-in asks it for a
+# token, keeps it, and asks again as it runs out (or is no longer taken).
+format: 2
+app: suitecrm
+name: SuiteCRM
+category: crm
+description: "Leads, contacts, accounts, opportunities, cases and every other module of a SuiteCRM - found, read, added and changed - through its V8 API."
+docs: https://docs.suitecrm.com/developer/integration-api/v8/
+sign_in:
+  - id: suitecrm
+    label: "An OAuth2 client's id and secret (client credentials)"
+    fields:
+      - { name: site, label: "SuiteCRM's address, where /Api answers (such as https://crm.example.com, or .../legacy for SuiteCRM 8)" }
+      - { name: client_id, label: "The client's id (Admin - OAuth2 Clients and Tokens - New Client Credentials Client)" }
+      - { name: client_secret, label: "The client's secret", secret: true }
+    # The client credentials grant, as the authentication page shows it: a JSON body to {site}/Api/access_token.
+    login:
+      url: "{{ credential.site }}/Api/access_token"
+      send: { grant_type: client_credentials, client_id: "{{ credential.client_id }}", client_secret: "{{ credential.client_secret }}" }
+      token: value.access_token
+      expires_in: value.expires_in
+    headers:
+      Authorization: "Bearer {{ credential.access_token }}"
+      Accept: application/vnd.api+json
+base_url_field: site
+error: >-
+  status < 400 ? null
+  : (has(value.errors) && type(value.errors) == list && size(value.errors) > 0 ? (has(value.errors[0].detail) ? value.errors[0].detail : string(value.errors[0].title))
+    : (has(value.errors) && type(value.errors) == map && has(value.errors.detail) ? string(value.errors.detail)
+      : (has(value.message) ? value.message : (has(value.error) ? string(value.error) : null))))
+actions:
+  list_records:
+    label: Find records
+    description: "Records of a module - all, or those where a field has a value - with the fields asked for, sorted, a page at a time (up to 100 a page)."
+    method: GET
+    # The query's names hold the module's and the field's names, so the query is written into the path.
+    path: >-
+      /Api/V8/module/{{ input.module }}?page[number]={{ Coalesce(input.page, 1) }}&page[size]={{ Min(Coalesce(input.page_size, 20), 100) }}{{
+      If(IsBlank(input.fields), "", "&fields[" & input.module & "]=" & EncodeUrl(input.fields)) }}{{
+      If(IsBlank(input.field), "", "&filter[" & input.field & "][eq]=" & EncodeUrl(Coalesce(input.value, ""))) }}{{
+      If(IsBlank(input.sort), "", "&sort=" & EncodeUrl(input.sort)) }}
+    inputs:
+      - &module { name: module, label: "The module (such as Leads, Contacts, Accounts, Opportunities or Cases)", required: true }
+      - { name: field, label: "Only those where this field (such as email1 or status) ..." }
+      - { name: value, label: "... equals this" }
+      - &fields { name: fields, label: "Only these fields, with commas (such as first_name,last_name,email1)" }
+      - { name: sort, label: "Sorted by this field (with - before it for newest or largest first, such as -date_entered)" }
+      - { name: page, label: "Page (1 when empty)", kind: number }
+      - { name: page_size, label: "Records a page (20 when empty, at most 100)", kind: number }
+    result: "has(value.data) && type(value.data) == list ? value.data : []"
+    output: &record { type: text, id: text, attributes: record, relationships: record }
+  get_record:
+    label: Get a record
+    description: "One record of a module by its id, with all its fields or those asked for."
+    method: GET
+    path: "/Api/V8/module/{{ input.module }}/{{ input.id }}"
+    query: { "fields[{{ input.module }}]": "{{ input.fields }}" }
+    inputs:
+      - *module
+      - &id { name: id, label: "The record's id", required: true }
+      - *fields
+    result: value.data
+    output: *record
+  create_record:
+    label: Add a record
+    description: "A record added to a module - a lead, contact, account, case ... - with its fields (such as first_name, last_name, email1, status, lead_source, description)."
+    write: true
+    method: POST
+    path: /Api/V8/module
+    headers: &json_api { Content-Type: application/vnd.api+json }
+    inputs:
+      - *module
+      - { name: attributes, label: "Its fields and values (such as {last_name: Weber, email1: ana@shop.example})", kind: record, required: true }
+    send: { data: { type: "{{ input.module }}", attributes: "{{ input.attributes }}" } }
+    result: value.data
+    output: *record
+  update_record:
+    label: Change a record
+    description: "Fields of a record changed; the others are left as they are."
+    write: true
+    method: PATCH
+    path: /Api/V8/module
+    headers: *json_api
+    inputs:
+      - *module
+      - *id
+      - { name: attributes, label: "The fields to change and their values", kind: record, required: true }
+    send: { data: { type: "{{ input.module }}", id: "{{ input.id }}", attributes: "{{ input.attributes }}" } }
+    result: value.data
+    output: *record

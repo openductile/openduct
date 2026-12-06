@@ -10,18 +10,30 @@ import { Icon } from "./flow/Icon";
 import { FAMILY } from "./flow/look";
 import { MORE_KINDS, MoreBody } from "./StepsMore";
 import { AppBody, appStep, catalogApp, remember } from "./StepsApps";
-import { AI_STEP_KINDS, AiStepBody, SchemaField, freshAi } from "./StepsAi"; // G7 more AI steps
-import { aiInnerLists } from "./flow/aiBranches"; // G7 more AI steps
+import { AI_STEP_KINDS, AiStepBody, SchemaField, freshAi } from "./StepsAi"; // more AI steps
+import { aiInnerLists } from "./flow/aiBranches"; // more AI steps
 import { McpBody } from "./StepsMcp"; // MCP
 import { RETRIEVAL_KINDS, RetrievalBody, retrievalStep } from "./StepsRetrieval"; // retrieval
 import { TABLE_KINDS, TableStepBody } from "./StepsTables"; // data tables
-import { Attachments, FILE_KINDS, FilesBody, HttpFiles, freshFile } from "./StepsFiles"; // G6 files
+import { Attachments, FILE_KINDS, FilesBody, HttpFiles, freshFile } from "./StepsFiles"; // files
+import { HttpBatch, HttpFromCurl, HttpPages, HttpWay } from "./StepsHttp";
 import { STORAGE_KINDS, StorageBody, freshStorage } from "./StepsStorage"; // storage
+import { BrowserBody, freshBrowser } from "./StepsBrowser"; // browser
 import { WebBody, freshWeb } from "./StepsWeb"; // web
+import { ComputerBody, freshComputer } from "./StepsComputer"; // computer use
 import { MailboxBody, freshMailbox } from "./StepsMailbox"; // messaging
+import { ScriptRuntime } from "./StepsScript"; // this machine's Python and Node.js
+import { CommandBody, SshBody, freshCommand, freshSsh } from "./StepsCommands"; // command and SSH
+import { DATA_KINDS, DataBody, freshData } from "./StepsData"; // data steps
+import { CHAT_KINDS, ChatBody, freshChat } from "./StepsChat"; // chat during a run
+import { OWN_API_KINDS, OwnApiBody, freshOwnApi } from "./StepsOwnApi"; // the studio's own API
 import type { AppInfo } from "./api";
-import { AgentBody, agentStep } from "./StepsAgent"; // G2 AI agents
-import { DATABASE_KINDS, DatabaseBody, DatabaseLimits, freshDatabase } from "./StepsDatabases"; // sql databases
+import { AgentBody, agentStep } from "./StepsAgent"; // AI agents
+import { ModelFallback, ModelFiles } from "./StepsModelMore"; // files to the model, fallback models
+import { MAKE_KINDS, MAKE_KIND_LIST, MakeBody, freshMake } from "./StepsAiMake"; // transcribe, make_image, speak
+import { MEMORY_KIND, MemoryBody, freshMemory } from "./StepsMemory"; // the memory step
+import { GUARD_KIND, GuardBody, freshGuard } from "./StepsGuard"; // guards
+import { DATABASE_KINDS, DatabaseBody, DatabaseLimits, SqlValues, freshDatabase, placesHint } from "./StepsDatabases"; // sql databases
 // forms-and-resume
 import { FormStepBody, WaitBody } from "./FormBuilder";
 
@@ -32,11 +44,12 @@ export const CredentialsContext = createContext<CredentialSummary[]>([]);
 export const TAKES: Record<string, string[]> = {
   ai: ["ai"],
   embed: ["ai"],
-  classify: ["ai"], // G7 more AI steps
+  classify: ["ai"], // more AI steps
   sentiment: ["ai"],
   extract: ["ai"],
   summarise: ["ai"],
-  agent: ["ai"], // G2 AI agents
+  agent: ["ai"], // AI agents
+  ...Object.fromEntries(MAKE_KINDS.map((k) => [k, ["ai"]])),
   telegram: ["telegram"],
   slack: ["slack", "slack_webhook"],
   discord: ["discord_webhook"],
@@ -44,14 +57,18 @@ export const TAKES: Record<string, string[]> = {
   google_chat: ["google_chat_webhook"],
   whatsapp: ["whatsapp"],
   http: ["bearer", "header", "basic"],
+  webhook: ["basic", "bearer", "header", "jwt"], // webhook sign-ins: what a webhook's callers sign in with
   postgres: ["postgres"],
   mysql: ["mysql"], // sql databases
   sqlserver: ["sqlserver"], // sql databases
   email: ["smtp"],
+  computer: ["vnc"], // computer use
   mcp: ["bearer", "header", "basic"], // MCP
   storage: ["sftp", "ftp", "s3", "azure_blob", "gcs", "dropbox", "box", "box_token", "microsoft_365", "google_drive"], // storage, storage places
   redis: ["redis"], // storage
   mailbox: ["imap"], // messaging
+  ssh: ["ssh", "sftp"], // command and SSH
+  jwt: ["jwt"], // data steps
 };
 
 export const KINDS: { kind: string; label: string; hint: string }[] = [
@@ -64,14 +81,22 @@ export const KINDS: { kind: string; label: string; hint: string }[] = [
   { kind: "group", label: "Group and summarise", hint: "Count, sum, average, least and greatest per group" },
   { kind: "merge", label: "Merge", hint: "Make several lists, or records, one" },
   { kind: "datetime", label: "Date and time", hint: "Read, move and write a time, in a time zone" },
+  { kind: "jwt", label: "JSON Web Token", hint: "Sign a token with your key, check one that came in, or read it" }, // data steps
+  { kind: "markdown", label: "Markdown and HTML", hint: "Write Markdown as HTML, or HTML as Markdown" }, // data steps
+  { kind: "compare", label: "Compare two lists", hint: "What is in both, what differs and what is only in one" }, // data steps
+  { kind: "only_new", label: "Only new items", hint: "Pass on only what no earlier run passed, remembered between runs" }, // data steps
+  { kind: "run_data", label: "Save with the run", hint: "Keep a few values with the run - an order's number - to find its runs by" }, // a run's own data
   { kind: "ai", label: "Ask AI", hint: "A model's answer, the same form whatever the model" },
   { kind: "embed", label: "Embed text", hint: "Vectors for search and retrieval" },
-  // G7 more AI steps
+  // more AI steps
   { kind: "classify", label: "Classify text", hint: "Sort a text into your categories; each category's steps run" },
   { kind: "sentiment", label: "Sentiment", hint: "Positive, neutral or negative (or your labels), with a score" },
   { kind: "extract", label: "Extract fields", hint: "Named fields with types pulled out of a text, checked" },
   { kind: "summarise", label: "Summarise", hint: "A text, or many, to a length and a style; long ones in pieces" },
-  { kind: "agent", label: "AI agent", hint: "A model that uses tools over several turns to reach a goal, with memory" }, // G2 AI agents
+  { kind: "agent", label: "AI agent", hint: "A model that uses tools over several turns to reach a goal, with memory" }, // AI agents
+  MEMORY_KIND,
+  GUARD_KIND,
+  ...MAKE_KIND_LIST,
   { kind: "split_text", label: "Split text", hint: "Cut documents into pieces for search" }, // retrieval
   { kind: "vector_store", label: "Vector store", hint: "Keep pieces with their vectors in Postgres or a vector database; find the nearest" }, // retrieval, vector stores
   { kind: "ask_documents", label: "Ask your documents", hint: "An answer from your documents, with its sources" }, // retrieval
@@ -95,21 +120,27 @@ export const KINDS: { kind: string; label: string; hint: string }[] = [
   { kind: "topic", label: "Write to a topic", hint: "Keep a message for other workflows and apps" },
   { kind: "respond", label: "Respond to webhook", hint: "Answer the webhook's caller with a status and a body" },
   { kind: "run_workflow", label: "Run a workflow", hint: "Run another workflow of this workspace and use its result" },
+  { kind: "openduct", label: "OpenDuct", hint: "This workspace's workflows, runs and AI tokens; start a run, turn a workflow on or off" }, // the studio's own API
   { kind: "wait", label: "Wait", hint: "Pause the run for a while, until a time, or for a call to its address" },
   // forms-and-resume
   { kind: "form", label: "Ask with a form", hint: "The run waits for a form to be filled in: its link goes out in a step before" },
   { kind: "approval", label: "Ask for approval", hint: "The run waits for someone to approve or reject" },
+  { kind: "chat_message", label: "Chat message", hint: "In a chat's run: say something now, or ask and wait for the reply" }, // chat during a run
   { kind: "stop", label: "Stop", hint: "End the run, or fail it with a reason" },
-  // G6 files
-  { kind: "extract_file", label: "Extract from a file", hint: "Rows, a value or text from CSV, JSON, a spreadsheet, a web page or a PDF" },
-  { kind: "convert", label: "Convert to a file", hint: "A CSV, JSON, XLSX or text file made of rows or fields" },
+  // files
+  { kind: "extract_file", label: "Extract from a file", hint: "Rows, a value, text or events from CSV, JSON, a spreadsheet, a page, a PDF, a document or a calendar" },
+  { kind: "convert", label: "Convert to a file", hint: "A CSV, spreadsheet, JSON, text, RTF or calendar file made of rows or fields" },
   { kind: "file_details", label: "File details", hint: "A file's name, type and size; rename it" },
+  { kind: "computer", label: "Use a computer", hint: "A model works a whole desktop from pictures of it: for programs with no API and no web page" }, // computer use
   // storage
   { kind: "storage", label: "Files on a server or a folder", hint: "List, read, write, move, copy or delete files: SFTP, FTP, S3, Azure, Google Cloud, Dropbox, Box, OneDrive, Google Drive, or a folder here" }, // storage places
   { kind: "compress", label: "Zip and unzip", hint: "Pack files into a ZIP, gzip or tar archive, or unpack one" },
   { kind: "redis", label: "Redis", hint: "Get and set values, count, use lists as queues, publish to a channel" },
+  { kind: "browser", label: "Use a browser", hint: "Open a page in a real browser and act on it as a person would: sign in, click, read, fetch a file, take a picture or a PDF" }, // browser
   { kind: "web", label: "Read a web page", hint: "A page's text, fields picked by CSS selectors, a site crawled, a sitemap or a feed" }, // web
   { kind: "mailbox", label: "Mailbox (IMAP)", hint: "List, search and read emails of any mailbox, their attachments as files; mark, move or delete them" }, // messaging
+  { kind: "command", label: "Run a command", hint: "A program on the machine OpenDuct runs on - one its admin allowed - with its exit code and output" }, // command and SSH
+  { kind: "ssh", label: "Run a command over SSH", hint: "A command or a script on another server, with its exit code and output" }, // command and SSH
 ];
 
 /**
@@ -134,50 +165,78 @@ export function kindOf(step: Step): string {
 }
 
 /** A new step of `kind`, named so no other step has its name. */
+/** The kinds that reach a service, a model or a server: what can fail for a moment and work the next. */
+const REACHES_OUTSIDE = new Set([
+  "http", "email", "ai", "embed", ...AI_STEP_KINDS, ...MAKE_KINDS, "postgres", ...DATABASE_KINDS, "storage", "redis", "web", "mailbox", "mcp",
+  "run_workflow", "telegram", "slack", "discord", "teams", "google_chat", "whatsapp", "vector_store", "ask_documents",
+]);
+
+/** What a new step that reaches outside starts with: three tries, five seconds apart. */
+export const FIRST_RETRY = { attempts: 3, wait: "5s" };
+
+/**
+ * A new step of a kind, named so no other step has its name. One that reaches outside - a service, a model, an
+ * app - starts with a few tries, because the commonest failure is a moment's: a person may take them away, and
+ * no longer has to know to add them. An agent does not: tried again, it would do again what its tools already did.
+ */
 export function fresh(kind: string, taken: Set<string>): Step {
   let n = 1;
   while (taken.has(`${kind}_${n}`)) n++;
-  const name = `${kind}_${n}`;
-  if (AI_STEP_KINDS.includes(kind)) return freshAi(kind, name); // G7 more AI steps
-  if (FILE_KINDS.includes(kind)) return freshFile(kind, name); // G6 files
+  const step = made(kind, `${kind}_${n}`);
+  return REACHES_OUTSIDE.has(kind) || catalogApp(kind) ? { ...step, retry: { ...FIRST_RETRY } } : step;
+}
+
+function made(kind: string, name: string): Step {
+  if (AI_STEP_KINDS.includes(kind)) return freshAi(kind, name); // more AI steps
+  if (MAKE_KINDS.includes(kind)) return freshMake(kind, name);
+  if (kind === "memory") return freshMemory(name);
+  if (kind === "guard") return freshGuard(name);
+  if (FILE_KINDS.includes(kind)) return freshFile(kind, name); // files
   if (DATABASE_KINDS.includes(kind)) return freshDatabase(kind, name); // sql databases
+  if (kind === "computer") return freshComputer(name); // computer use
   if (STORAGE_KINDS.includes(kind)) return freshStorage(kind, name); // storage
+  if (kind === "browser") return freshBrowser(name); // browser
   if (kind === "web") return freshWeb(name); // web
   if (kind === "mailbox") return freshMailbox(name); // messaging
+  if (kind === "command") return freshCommand(name); // command and SSH
+  if (kind === "ssh") return freshSsh(name); // command and SSH
+  if (DATA_KINDS.includes(kind)) return freshData(kind, name); // data steps
+  if (CHAT_KINDS.includes(kind)) return freshChat(name); // chat during a run
+  if (OWN_API_KINDS.includes(kind)) return freshOwnApi(name); // the studio's own API
   switch (kind) {
     case "set":
-      return { name, set: { field: "value.id" } };
+      return { name, set: { field: "{{ value.id }}" } };
     case "where":
-      return { name, where: "value != null" };
+      return { name, where: "{{ Not(IsBlank(value)) }}" };
     case "email":
-      return { name, email: { credential: "", to: "{{ value.email }}", subject: "Order {{ value.id }}", text: "Hello {{ value.name }}," } };
+      return { name, email: { credential: "", to: "{{ value.email }}", subject: 'Order {{ value.id }}', text: 'Hello {{ value.name }},' } };
     case "javascript":
       return { name, javascript: "// value: what came in; steps: earlier steps' results\nreturn { total: value.lines.reduce((t, l) => t + l.qty * l.price, 0) };" };
     case "python":
       return { name, python: "# value: what came in; steps: earlier steps' results\nresult = {\"total\": sum(l[\"qty\"] * l[\"price\"] for l in value[\"lines\"])}" };
     case "if":
-      return { name, if: { when: "value.total > 100", then: [], else: [] } };
+      return { name, if: { when: "{{ value.total > 100 }}", then: [], else: [] } };
     case "for_each":
-      return { name, for_each: { items: "value.items", steps: [] } };
+      return { name, for_each: { items: "{{ value.items }}", steps: [] } };
     case "switch":
       return {
         name,
         switch: {
           cases: [
-            { label: "big", when: "value.total > 500", steps: [] },
-            { label: "middling", when: "value.total > 100", steps: [] },
+            { label: "big", when: "{{ value.total > 500 }}", steps: [] },
+            { label: "middling", when: "{{ value.total > 100 }}", steps: [] },
           ],
           default: [],
         },
       };
     case "list":
-      return { name, list: { items: "value.items", filter: "item.total > 0", sort: "item.total", order: "desc", limit: 10 } };
+      return { name, list: { items: "{{ value.items }}", filter: "{{ item.total > 0 }}", sort: "{{ item.total }}", order: "desc", limit: 10 } };
     case "group":
-      return { name, group: { items: "value.items", by: "item.category", sum: { total: "item.total" } } };
+      return { name, group: { items: "{{ value.items }}", by: "{{ item.category }}", sum: { total: "{{ item.total }}" } } };
     case "merge":
-      return { name, merge: { of: ["value.items", "value.more"] } };
+      return { name, merge: { of: ["{{ value.items }}", "{{ value.more }}"] } };
     case "datetime":
-      return { name, datetime: { value: "value.at", timezone: "UTC", format: "%Y-%m-%d %H:%M" } };
+      return { name, datetime: { value: "{{ value.at }}", timezone: "UTC", format: "%Y-%m-%d %H:%M" } };
     case "respond":
       return { name, respond: { status: 200, body: { ok: true, id: "{{ value.id }}" } } };
     case "run_workflow":
@@ -188,7 +247,7 @@ export function fresh(kind: string, taken: Set<string>): Step {
       return { name, ai: { credential: "", model: "", system: "You are a helpful assistant.", prompt: "{{ value.text }}" } };
     case "embed":
       return { name, embed: { credential: "", model: "", input: "{{ value.text }}" } };
-    case "agent": // G2 AI agents
+    case "agent": // AI agents
       return agentStep(name);
     case "lookup":
       return { name, lookup: { file: "/rates.csv", where: { currency: "{{ value.currency }}" } } };
@@ -197,7 +256,7 @@ export function fresh(kind: string, taken: Set<string>): Step {
     case "state": // data tables
       return { name, state: { set: { last_seen: "{{ value.id }}" } } };
     case "postgres":
-      return { name, postgres: { credential: "", sql: "SELECT * FROM orders WHERE id = $1", params: ["value.id"] } };
+      return { name, postgres: { credential: "", sql: "SELECT * FROM orders WHERE id = :id", params: { id: "{{ value.id }}" } } };
     case "telegram":
       return { name, telegram: { credential: "", chat_id: "", text: "{{ value.text }}" } };
     case "slack":
@@ -222,7 +281,7 @@ export function fresh(kind: string, taken: Set<string>): Step {
     case "form":
       return { name, form: { title: "A few details", fields: [{ name: "answer", label: "Your answer", type: "text", required: true }], timeout: "7d" } };
     case "approval":
-      return { name, approval: { title: "Approve {{ value.id }}?", comment: true, timeout: "3d", on_timeout: "continue" } };
+      return { name, approval: { title: 'Approve {{ value.id }}?', comment: true, timeout: "3d", on_timeout: "continue" } };
     default: {
       const app = catalogApp(kind);
       return app ? appStep(app, name) : { name, stop: {} };
@@ -235,7 +294,7 @@ export function innerLists(step: Step): Step[][] {
   const branch = step.if as { then?: Step[]; else?: Step[] } | undefined;
   const loop = step.for_each as { steps?: Step[] } | undefined;
   const choice = step.switch as { cases?: { steps?: Step[] }[]; default?: Step[] } | undefined;
-  return [branch?.then, branch?.else, ...(choice?.cases ?? []).map((c) => c.steps), choice?.default, loop?.steps, ...aiInnerLists(step) /* G7 */].filter(
+  return [branch?.then, branch?.else, ...(choice?.cases ?? []).map((c) => c.steps), choice?.default, loop?.steps, ...aiInnerLists(step)].filter(
     (l): l is Step[] => Array.isArray(l),
   );
 }
@@ -337,14 +396,24 @@ function Body({ kind, body, setBody }: BodyProps) {
   const fields = (body ?? {}) as Record<string, unknown>;
   const set = (name: string, value: unknown) => setBody({ ...fields, [name]: value });
   if (MORE_KINDS.includes(kind)) return <MoreBody kind={kind} fields={fields} set={set} setBody={setBody} />;
-  if (AI_STEP_KINDS.includes(kind)) return <AiStepBody kind={kind} fields={fields} set={set} setBody={setBody} />; // G7 more AI steps
+  if (AI_STEP_KINDS.includes(kind)) return <AiStepBody kind={kind} fields={fields} set={set} setBody={setBody} />; // more AI steps
+  if (MAKE_KINDS.includes(kind)) return <MakeBody kind={kind} fields={fields} set={set} />;
+  if (kind === "memory") return <MemoryBody fields={fields} setBody={setBody} />;
+  if (kind === "guard") return <GuardBody fields={fields} setBody={setBody} />;
   if (RETRIEVAL_KINDS.includes(kind)) return <RetrievalBody kind={kind} fields={fields} set={set} setBody={setBody} />; // retrieval
   if (TABLE_KINDS.includes(kind)) return <TableStepBody kind={kind} fields={fields} set={set} setBody={setBody} />; // data tables
-  if (FILE_KINDS.includes(kind)) return <FilesBody kind={kind} fields={fields} set={set} setBody={setBody} />; // G6 files
+  if (FILE_KINDS.includes(kind)) return <FilesBody kind={kind} fields={fields} set={set} setBody={setBody} />; // files
   if (DATABASE_KINDS.includes(kind)) return <DatabaseBody kind={kind} fields={fields} set={set} setBody={setBody} />; // sql databases
+  if (kind === "computer") return <ComputerBody fields={fields} set={set} />; // computer use
   if (STORAGE_KINDS.includes(kind)) return <StorageBody kind={kind} fields={fields} set={set} setBody={setBody} />; // storage
+  if (kind === "browser") return <BrowserBody fields={fields} set={set} />; // browser
   if (kind === "web") return <WebBody fields={fields} set={set} setBody={setBody} />; // web
   if (kind === "mailbox") return <MailboxBody fields={fields} set={set} setBody={setBody} />; // messaging
+  if (kind === "command") return <CommandBody fields={fields} set={set} setBody={setBody} />; // command and SSH
+  if (kind === "ssh") return <SshBody fields={fields} set={set} setBody={setBody} />; // command and SSH
+  if (DATA_KINDS.includes(kind)) return <DataBody kind={kind} fields={fields} set={set} setBody={setBody} />; // data steps
+  if (CHAT_KINDS.includes(kind)) return <ChatBody fields={fields} setBody={setBody} />; // chat during a run
+  if (OWN_API_KINDS.includes(kind)) return <OwnApiBody fields={fields} set={set} setBody={setBody} />; // the studio's own API
   const app = catalogApp(kind);
   if (app) return <AppBody app={app} fields={fields} set={set} setBody={setBody} />;
   switch (kind) {
@@ -373,13 +442,17 @@ function Body({ kind, body, setBody }: BodyProps) {
       return (
         <>
           <CredentialPicker kind="http" value={String(fields.credential ?? "")} onChange={(v) => set("credential", v || undefined)} optional />
+          <HttpFromCurl fields={fields} setBody={setBody} />
           <HttpBody fields={fields} setBody={setBody} />
+          <HttpPages fields={fields} set={set} />
+          <HttpBatch fields={fields} set={set} />
+          <HttpWay fields={fields} set={set} />
           <JsonField label="Sample answer (optional: a test run answers with it, sending nothing)" value={fields.sample} onChange={(v) => set("sample", v ?? undefined)} /> {/* test runs */}
         </>
       );
     case "ai":
       return <AiBody fields={fields} set={set} />;
-    case "agent": // G2 AI agents
+    case "agent": // AI agents
       return <AgentBody fields={fields} set={set} setBody={setBody} />;
     case "embed":
       return (
@@ -414,9 +487,9 @@ function Body({ kind, body, setBody }: BodyProps) {
             <Text label="Reply to" value={String(fields.reply_to ?? "")} onChange={(v) => set("reply_to", v || undefined)} />
           </div>
           <Text label="Subject" value={String(fields.subject ?? "")} onChange={(v) => set("subject", v)} wide />
-          <Area label="Text" hint="with {{ }} for values" value={String(fields.text ?? "")} onChange={(v) => set("text", v || undefined)} />
+          <Area label="Text" hint="text, with formulas in {{ }}" value={String(fields.text ?? "")} onChange={(v) => set("text", v || undefined)} />
           <Area label="HTML" hint="optional: sent beside the text" value={String(fields.html ?? "")} onChange={(v) => set("html", v || undefined)} />
-          <Attachments value={fields.attachments} onChange={(v) => set("attachments", v)} /> {/* G6 files */}
+          <Attachments value={fields.attachments} onChange={(v) => set("attachments", v)} /> {/* files */}
         </>
       );
     case "telegram":
@@ -456,9 +529,19 @@ function Body({ kind, body, setBody }: BodyProps) {
   }
 }
 
+/** Kinds of credential that are not for calling an API over HTTP: every other kind - an app's own sign-in among them -
+ * an HTTP step may name, and is then signed in as the app signs in, to the app's hosts only. */
+const NOT_HTTP = ["ai", "jwt", "postgres", "mysql", "sqlserver", "smtp", "vnc", "sftp", "ftp", "ssh", "s3", "azure_blob", "gcs", "box_token", "redis", "imap", "weaviate", "milvus", "chroma", "pinecone", "mongodb"];
+
+/** Whether a step of `kind` may name a credential of `credential` kind. */
+export function takes(kind: string, credential: string): boolean {
+  if (kind === "http") return !NOT_HTTP.includes(credential);
+  return TAKES[kind]?.includes(credential) ?? false;
+}
+
 /** The credentials a step of `kind` may name. */
 export function CredentialPicker(props: { kind: string; value: string; onChange: (v: string) => void; optional?: boolean }) {
-  const credentials = useContext(CredentialsContext).filter((c) => TAKES[props.kind]?.includes(c.kind));
+  const credentials = useContext(CredentialsContext).filter((c) => takes(props.kind, c.kind));
   return (
     <label>
       Credential {props.optional && <span className="hint">optional</span>}
@@ -536,8 +619,8 @@ function AiBody({ fields, set }: { fields: Record<string, unknown>; set: (name: 
         <CredentialPicker kind="ai" value={String(fields.credential ?? "")} onChange={(v) => set("credential", v)} />
         <ModelPicker credential={String(fields.credential ?? "")} value={String(fields.model ?? "")} onChange={(v) => set("model", v)} />
       </div>
-      <Area label="System prompt" hint="how the model should behave; {{ steps.writer.text }} uses another step's answer" value={String(fields.system ?? "")} onChange={(v) => set("system", v || undefined)} />
-      <Area label="Prompt" hint="what to ask, with {{ }} for values" value={String(fields.prompt ?? "")} onChange={(v) => set("prompt", v)} />
+      <Area label="System prompt" hint="how the model should behave; a formula can use another step's answer: {{ steps.writer.text }}" value={String(fields.system ?? "")} onChange={(v) => set("system", v || undefined)} />
+      <Area label="Prompt" hint="what to ask, text, with formulas in {{ }}" value={String(fields.prompt ?? "")} onChange={(v) => set("prompt", v)} />
       <div className="row">
         <label className="narrow">
           Temperature
@@ -552,7 +635,9 @@ function AiBody({ fields, set }: { fields: Record<string, unknown>; set: (name: 
           Answer as JSON
         </label>
       </div>
-      <SchemaField fields={fields} set={set} /> {/* G7 more AI steps */}
+      <SchemaField fields={fields} set={set} /> {/* more AI steps */}
+      <ModelFiles fields={fields} set={set} />
+      <ModelFallback fields={fields} set={set} />
     </>
   );
 }
@@ -573,21 +658,24 @@ function MessengerBody(props: { kind: string; fields: Record<string, unknown>; s
       {(MESSENGER_FIELDS[props.kind] ?? []).map((f) => (
         <Text key={f.name} label={f.label} value={String(props.fields[f.name] ?? "")} onChange={(v) => props.set(f.name, v)} />
       ))}
-      <Area label="Message" hint="with {{ }} for values" value={String(props.fields.text ?? "")} onChange={(v) => props.set("text", v)} />
+      <Area label="Message" hint="text, with formulas in {{ }}" value={String(props.fields.text ?? "")} onChange={(v) => props.set("text", v)} />
     </>
   );
 }
 
-/** A script: its code, kept as the step's body - or with a time limit, as {code, timeout}. */
+/** A script: its code, kept as the step's body - or with settings (a time limit, state, where it runs), as {code, ...}. */
 function ScriptBody(props: { kind: string; body: unknown; setBody: (b: unknown) => void }) {
   const fields = typeof props.body === "object" && props.body !== null ? (props.body as Record<string, unknown>) : { code: props.body };
   const code = String(fields.code ?? "");
   const timeout = String(fields.timeout ?? "");
   const state = fields.state === true; // data tables
-  const keep = (next: { code: string; timeout: string; state?: boolean }) => {
-    const kept = next.state ?? state;
-    props.setBody(next.timeout || kept ? { code: next.code, ...(next.timeout ? { timeout: next.timeout } : {}), ...(kept ? { state: true } : {}) } : next.code);
+  const onMachine = typeof fields.runtime === "string" && fields.runtime !== "built-in"; // this machine's interpreter
+  const change = (changes: Record<string, unknown>) => {
+    const next: Record<string, unknown> = { ...fields, code: fields.code ?? "", ...changes };
+    for (const k of Object.keys(next)) if (next[k] === undefined || (k === "state" && next[k] === false) || (k === "timeout" && next[k] === "")) delete next[k];
+    props.setBody(Object.keys(next).length === 1 ? next.code : next);
   };
+  const put = (name: string, value: unknown) => change({ [name]: value });
   return (
     <>
       <label>
@@ -596,53 +684,40 @@ function ScriptBody(props: { kind: string; body: unknown; setBody: (b: unknown) 
           {props.kind === "javascript"
             ? "given value, steps and trigger; return the result; console.log for the logs"
             : "given value, steps and trigger; set result; print for the logs"}
+          {onMachine && (props.kind === "javascript" ? "; import or require its packages" : "; import its packages")}
         </span>
-        <Grow className="code script" rows={6} max={560} value={code} onChange={(v) => keep({ code: v, timeout })} />
+        <Grow className="code script" rows={6} max={560} value={code} onChange={(v) => put("code", v)} />
       </label>
+      <ScriptRuntime kind={props.kind} fields={fields} change={change} />
       <div className="row">
         <label className="narrow">
-          Time limit <span className="hint">up to 60s</span>
-          <input className="code" placeholder="10s" value={timeout} onChange={(e) => keep({ code, timeout: e.target.value })} />
+          Time limit <span className="hint">{onMachine ? "up to 10m" : "up to 60s"}</span>
+          <input className="code" placeholder={onMachine ? "30s" : "10s"} value={timeout} onChange={(e) => put("timeout", e.target.value)} />
         </label>
-        <p className="hint">It runs on its own, with no files, network or programs: it only works out its answer.</p>
+        <p className="hint">
+          {onMachine
+            ? "It runs on this machine with its packages, and may reach other systems: a test run gives its sample instead."
+            : "It runs on its own, with no files, network or programs: it only works out its answer."}
+        </p>
       </div>
       {/* data tables */}
-      <label className="check">
-        <input type="checkbox" checked={state} onChange={(e) => keep({ code, timeout, state: e.target.checked })} />
-        Give it the workflow's state (state): what it leaves there is kept for the next run
-      </label>
+      {!onMachine && (
+        <label className="check">
+          <input type="checkbox" checked={state} onChange={(e) => put("state", e.target.checked)} />
+          Give it the workflow's state (state): what it leaves there is kept for the next run
+        </label>
+      )}
     </>
   );
 }
 
 function PostgresBody({ fields, set }: { fields: Record<string, unknown>; set: (name: string, value: unknown) => void }) {
-  const params = Array.isArray(fields.params) ? (fields.params as unknown[]).map(String) : [];
-  const change = (next: string[]) => set("params", next.length ? next : undefined);
   return (
     <>
       <CredentialPicker kind="postgres" value={String(fields.credential ?? "")} onChange={(v) => set("credential", v)} />
       <DatabaseLimits fields={fields} set={set} /> {/* sql databases */}
-      <Area
-        label="SQL"
-        hint="values go in as $1, $2 ... - never written into the SQL"
-        value={String(fields.sql ?? "")}
-        onChange={(v) => set("sql", v)}
-      />
-      <p className="hint">Values, each an expression: the first for $1, the next for $2 ...</p>
-      {params.map((p, i) => (
-        <div className="row" key={i}>
-          <label className="wide">
-            {`$${i + 1}`}
-            <input className="code" data-expr value={p} onChange={(e) => change(params.map((q, j) => (j === i ? e.target.value : q)))} />
-          </label>
-          <button type="button" className="quiet" onClick={() => change(params.filter((_, j) => j !== i))} aria-label={`Remove $${i + 1}`}>
-            Remove
-          </button>
-        </div>
-      ))}
-      <button type="button" className="quiet" onClick={() => change([...params, "value."])}>
-        Add a value
-      </button>
+      <Area label="SQL" hint={placesHint("postgres", fields.params)} value={String(fields.sql ?? "")} onChange={(v) => set("sql", v)} />
+      <SqlValues kind="postgres" params={fields.params} onChange={(v) => set("params", v)} />
     </>
   );
 }
@@ -663,20 +738,20 @@ function HttpBody({ fields, setBody }: { fields: Record<string, unknown>; setBod
     setBody(next);
   };
   const bodyKind = "json" in fields ? "json" : "body" in fields ? "text" : "form" in fields ? "form" : "none";
-  // G6 files: a file, or a form with files, as the body.
+  // files: a file, or a form with files, as the body.
   const kind = "file" in fields ? "file" : "multipart" in fields ? "multipart" : bodyKind;
   const setBodyKind = (k: string) => {
     const next: Record<string, unknown> = { ...fields };
     delete next.json;
     delete next.body;
     delete next.form;
-    delete next.file; // G6 files
-    delete next.multipart; // G6 files
+    delete next.file; // files
+    delete next.multipart; // files
     if (k === "json") next.json = {};
     if (k === "text") next.body = "";
     if (k === "form") next.form = {};
-    if (k === "file") next.file = ""; // G6 files
-    if (k === "multipart") next.multipart = {}; // G6 files
+    if (k === "file") next.file = ""; // files
+    if (k === "multipart") next.multipart = {}; // files
     setBody(next);
   };
   return (
@@ -704,11 +779,11 @@ function HttpBody({ fields, setBody }: { fields: Record<string, unknown>; setBod
           <option value="json">JSON</option>
           <option value="text">text</option>
           <option value="form">form</option>
-          <option value="file">a file</option> {/* G6 files */}
-          <option value="multipart">a form with files</option> {/* G6 files */}
+          <option value="file">a file</option> {/* files */}
+          <option value="multipart">a form with files</option> {/* files */}
         </select>
       </label>
-      <HttpFiles fields={fields} set={set} bodyKind={kind} /> {/* G6 files */}
+      <HttpFiles fields={fields} set={set} bodyKind={kind} /> {/* files */}
       {bodyKind === "json" && <JsonField label="JSON" value={fields.json} onChange={(v) => set("json", v)} />}
       {bodyKind === "text" && <Area label="Text" value={String(fields.body ?? "")} onChange={(v) => set("body", v)} />}
       {bodyKind === "form" && (
@@ -721,7 +796,7 @@ function HttpBody({ fields, setBody }: { fields: Record<string, unknown>; setBod
 export function Expr(props: { label: string; value: string; onChange: (v: string) => void }) {
   return (
     <label>
-      {props.label} <span className="hint">an expression, as value.total &gt; 100</span>
+      {props.label} <span className="hint">{"a formula, as {{ value.total > 100 }}"}</span>
       <Grow className="code" oneLine data-expr="" value={props.value} onChange={props.onChange} />
     </label>
   );
@@ -742,7 +817,7 @@ export function Pairs(props: {
   onChange: (v: Record<string, string>) => void;
   keyLabel: string;
   valueLabel: string;
-  /** Its values are expressions (value.total), not text with {{ }}. */
+  /** Its values are expressions (value.total), not text with formulas in {{ }}. */
   expressions?: boolean;
 }) {
   const rows = Object.entries(props.value ?? {});
@@ -779,7 +854,7 @@ export function Pairs(props: {
   );
 }
 
-/** JSON written as text, with {{ }} in its strings; kept as it is written until it reads as JSON. */
+/** JSON written as text, a string in it text with formulas in {{ }}; kept as it is written until it reads as JSON. */
 export function JsonField(props: { label: string; value: unknown; onChange: (v: unknown) => void }) {
   const [text, setText] = useState(() => JSON.stringify(props.value ?? null, null, 2));
   const [bad, setBad] = useState("");

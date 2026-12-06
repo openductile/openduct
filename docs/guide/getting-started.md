@@ -3,9 +3,10 @@
 In about ten minutes you will have OpenDuct running, a topic created, messages sent into it and read back out, and
 the data still there after a restart.
 
-## 1. Build OpenDuct
+## 1. Get OpenDuct
 
-OpenDuct is built from source for now. Install Rust with [rustup](https://rustup.rs), then:
+Each [release](../../README.md#download) has the program for Linux and for macOS on Apple silicon. Or build it from
+source: install Rust with [rustup](https://rustup.rs), then:
 
 ```sh
 git clone https://github.com/openductile/openduct
@@ -21,7 +22,7 @@ for example to `/usr/local/bin`. It needs nothing else to run.
 ```
 
 ```text
-openduct 0.1.0
+openduct 0.2.0
 ```
 
 The commands below assume `openduct` is on your `PATH`. Otherwise, write `./target/release/openduct` instead.
@@ -50,7 +51,7 @@ openduct health
 ```
 
 ```text
-ok: 127.0.0.1:9092 answers 15 APIs
+ok: 127.0.0.1:9092 answers 39 APIs
 ```
 
 `health` exits with status 0 when the broker answers and 1 when it does not, so scripts and service managers can

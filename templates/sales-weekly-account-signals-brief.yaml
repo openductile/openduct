@@ -1,3 +1,4 @@
+format: 2
 name: A Monday brief on each key account, for its owner
 description: >-
   For account managers and founders who sell to a few big customers: every Monday at 8:00, for each account in an
@@ -16,10 +17,10 @@ steps:
   - name: settings
     set:
       # Change this to your own spreadsheet; columns A to D: company, domain, owner's email, Greenhouse board.
-      spreadsheet: "'your-spreadsheet-id'"
+      spreadsheet: '{{ "your-spreadsheet-id" }}'
       # Who gets the brief of an account with no owner's email in column C.
-      no_owner: "'sales-lead@example.com'"
-      since: string(timestamp(value.scheduled_at) - duration('168h')).substring(0, 10)
+      no_owner: '{{ "sales-lead@example.com" }}'
+      since: '{{ Mid(Text(DateAdd(DateTimeValue(value.scheduled_at), -168, "hours")), 1, 10) }}'
   - name: accounts
     google_sheets:
       credential: sheets
@@ -29,14 +30,16 @@ steps:
     retry: { attempts: 3, wait: 10s }
   - name: each_account
     for_each:
-      items: steps.accounts.filter(r, size(r) > 0 && string(r[0]).trim() != '')
+      items: '{{ Filter(steps.accounts As r, And(Len(r) > 0, TrimEnds(Text(r[0])) <> "")) }}'
       steps:
         - name: account
           set:
-            company: string(item[0]).trim()
-            domain: "size(item) > 1 ? string(item[1]).trim() : ''"
-            owner: "size(item) > 2 && string(item[2]).contains('@') ? string(item[2]).trim() : steps.settings.no_owner"
-            board: "size(item) > 3 ? string(item[3]).trim() : ''"
+            company: '{{ TrimEnds(Text(item[0])) }}'
+            domain: '{{ If(Len(item) > 1, TrimEnds(Text(item[1])), "") }}'
+            owner: >-
+              {{ If(And(Len(item) > 2, contains(Text(item[2]), "@")), TrimEnds(Text(item[2])),
+              steps.settings.no_owner) }}
+            board: '{{ If(Len(item) > 3, TrimEnds(Text(item[3])), "") }}'
         - name: analyst
           agent:
             credential: model
@@ -46,8 +49,8 @@ steps:
               points), what it may mean for us as their supplier, and one thing to do this week. Plain words, no
               hype; if nothing changed, say so in one line. Name a link for each point.
             input: >-
-              Company: {{ steps.account.company }}; site: {{ steps.account.domain == '' ? 'unknown' : 'https://' + steps.account.domain }};
-              job board: {{ steps.account.board == '' ? 'none' : steps.account.board }}
+              Company: {{ steps.account.company }}; site: {{ If((steps.account.domain = ""), "unknown", ("https://" & steps.account.domain)) }};
+              job board: {{ If((steps.account.board = ""), "none", steps.account.board) }}
             tools:
               - name: recent_news
                 description: News articles about the company since last week, newest first.
@@ -92,7 +95,7 @@ steps:
           on_error: continue
         - name: send
           if:
-            when: has(steps.analyst.text) && steps.analyst.text != ''
+            when: '{{ And(Not(IsMissing(steps.analyst.text)), steps.analyst.text <> "") }}'
             then:
               - name: brief
                 gmail:

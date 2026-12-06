@@ -1,6 +1,7 @@
 # Copyright 2026 Ductile AI, Inc
 # SPDX-License-Identifier: Apache-2.0
 # Cortex (StrangeBee): written by hand from its API guide, https://docs.strangebee.com/cortex/api/api-guide/ (read 2026-11-27).
+format: 2
 app: cortex
 name: Cortex
 category: security
@@ -94,7 +95,7 @@ actions:
       - { name: message, label: "A note the analyzer can read" }
       - { name: parameters, label: "Parameters for the analyzer (as JSON)", kind: record }
       - { name: force, label: "Run again even if a recent report of the same is kept", kind: boolean }
-    query: { force: "{{ has(input.force) && input.force == true ? '1' : null }}" }
+    query: { force: '{{ If(And(Not(IsMissing(input.force)), (input.force = true)), "1", Blank()) }}' }
     send:
       data: "{{ input.data }}"
       dataType: "{{ input.data_type }}"
@@ -127,15 +128,12 @@ actions:
       - { name: data_type, label: "Only jobs on this kind of observable, such as ip" }
       - { name: how_many, label: "How many, the newest first (100 by default)", kind: number }
     query:
-      range: "{{ '0-' + string(has(input.how_many) && input.how_many != null ? int(input.how_many) : 100) }}"
+      range: "0-{{ Text(If(And(Not(IsMissing(input.how_many)), (input.how_many <> Blank())), If(IsBlank(input.how_many), Blank(), Value(input.how_many)), 100)) }}"
       sort: "-createdAt"
     send:
       # Cortex's query: each filter given, all of them to hold; none, and every job.
       query: >-
-        {{ (has(input.status) && input.status != null ? [{'status': input.status}] : [])
-        + (has(input.data_type) && input.data_type != null ? [{'dataType': input.data_type}] : []) == [] ? {}
-        : {'_and': (has(input.status) && input.status != null ? [{'status': input.status}] : [])
-        + (has(input.data_type) && input.data_type != null ? [{'dataType': input.data_type}] : [])} }}
+        {{ If(((If(And(Not(IsMissing(input.status)), (input.status <> Blank())), If(IsBlank(input.status), Blank(), [{ status: input.status }]), []) + If(And(Not(IsMissing(input.data_type)), (input.data_type <> Blank())), If(IsBlank(input.data_type), Blank(), [{ dataType: input.data_type }]), [])) = []), {  }, { _and: (If(And(Not(IsMissing(input.status)), (input.status <> Blank())), If(IsBlank(input.status), Blank(), [{ status: input.status }]), []) + If(And(Not(IsMissing(input.data_type)), (input.data_type <> Blank())), If(IsBlank(input.data_type), Blank(), [{ dataType: input.data_type }]), [])) }) }}
     items: value
     output:
       id: text
@@ -202,7 +200,7 @@ actions:
     inputs:
       - { name: job_id, label: "The job's id (Analyse an observable gives it)", required: true }
       - { name: wait, label: "How long to wait: 30second, 1minute (the default) ... at most 4minute" }
-    query: { atMost: "{{ has(input.wait) && input.wait != null ? input.wait : '1minute' }}" }
+    query: { atMost: '{{ If(And(Not(IsMissing(input.wait)), (input.wait <> Blank())), input.wait, "1minute") }}' }
     output:
       id: text
       analyzerName: text
@@ -243,7 +241,7 @@ triggers:
       path: /api/job/_search
       query: { range: "0-100", sort: "-createdAt" }
       send:
-        query: { status: "{{ has(input.status) && input.status != null ? input.status : 'Success' }}" }
+        query: { status: '{{ If(And(Not(IsMissing(input.status)), (input.status <> Blank())), input.status, "Success") }}' }
       items: value
       id: item.id
       every: 5m

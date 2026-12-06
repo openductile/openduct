@@ -1,0 +1,102 @@
+format: 2
+name: Post Azure DevOps work items to the team's Teams channel when they change state
+description: >-
+  Each time a work item in your Azure DevOps project moves to another state - a bug resolved, a user story closed, a
+  task picked up - the team's Microsoft Teams channel gets one line: "Bug 1482 is now Resolved (was Active):
+  Checkout button does nothing on Safari - Ana Lind", with a link to open it. The work item is read back from Azure
+  DevOps, so the message always shows its current title and who it is assigned to. Changes that do not touch the
+  state, and work item types you leave out, post nothing. Nothing is sent to a model. Needs: an Azure DevOps
+  credential called azure_devops (a personal access token with Work Items read, and a webhook token), a Microsoft
+  Teams sign-in called teams, and a service hook in the project (Web Hooks, Work item updated, Field: State) pointed
+  at this workflow's address with ?token= and the webhook token after it.
+category: Engineering
+trigger:
+  azure_devops: { when: work_item_event, credential: azure_devops, events: workitem.updated }
+# What a test runs on: a work item change as an Azure DevOps service hook sends it.
+sample:
+  subscriptionId: 4f1d2c3b-5a6e-4b7c-8d9e-0f1a2b3c4d5e
+  notificationId: 12
+  id: 9c2b1a0d-3e4f-4a5b-8c7d-6e5f4a3b2c1d
+  eventType: workitem.updated
+  publisherId: tfs
+  message:
+    text: 'Bug #1482 (Checkout button does nothing on Safari) updated by Ana Lind.'
+  detailedMessage:
+    text: "Bug #1482 (Checkout button does nothing on Safari) updated by Ana Lind.\r\n\r\n- State: Resolved\r\n"
+  resource:
+    id: 7
+    workItemId: 1482
+    rev: 7
+    revisedBy:
+      displayName: Ana Lind
+      uniqueName: ana@shop.example
+      id: 5c1f0a2e-7b3d-4e8f-9a6b-2d4c8e1f3a5b
+    revisedDate: '9999-01-01T00:00:00Z'
+    fields:
+      System.Rev:
+        oldValue: 6
+        newValue: 7
+      System.State:
+        oldValue: Active
+        newValue: Resolved
+      System.Reason:
+        oldValue: Approved
+        newValue: Fixed
+      System.ChangedDate:
+        oldValue: '2026-12-03T15:10:02.1Z'
+        newValue: '2026-12-04T08:55:40.12Z'
+    revision:
+      id: 1482
+      rev: 7
+      fields:
+        System.TeamProject: Storefront
+        System.WorkItemType: Bug
+        System.State: Resolved
+        System.Title: Checkout button does nothing on Safari
+        System.AreaPath: Storefront\Web
+      url: https://dev.azure.com/shop-example/_apis/wit/workItems/1482/revisions/7
+    _links:
+      parent:
+        href: https://dev.azure.com/shop-example/_apis/wit/workItems/1482
+    url: https://dev.azure.com/shop-example/_apis/wit/workItems/1482/updates/7
+  resourceVersion: '1.0'
+  resourceContainers:
+    project:
+      id: 00aa00aa-bb11-cc22-dd33-44ee44ee44ee
+  createdDate: '2026-12-04T08:55:41.2Z'
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the project, the Teams team and channel (their ids), and the types to announce.
+      project: '{{ "Storefront" }}'
+      team_id: '{{ "8f2c1d3e-4b5a-4c6d-9e7f-0a1b2c3d4e5f" }}'
+      channel_id: '{{ "19:3a1b2c4d5e6f7a8b9c0d1e2f3a4b5c6d@thread.tacv2" }}'
+      types: '{{ ["Bug", "User Story", "Task", "Issue", "Feature"] }}'
+  - name: change
+    set:
+      id: "{{ Coalesce(value.resource.workItemId, value.resource.id) }}"
+      state: '{{ get(Coalesce(value.resource.fields, {}), "System.State") }}'
+  # Only a change of state goes on.
+  - where: "{{ And(Not(IsBlank(steps.change.state.newValue)), steps.change.state.newValue <> Coalesce(steps.change.state.oldValue, \"\")) }}"
+  - name: item
+    azure_devops: { action: get_work_item, credential: azure_devops, project: "{{ steps.settings.project }}", id: "{{ steps.change.id }}" }
+    retry: { attempts: 3, wait: 30s }
+  - name: about
+    set:
+      type: '{{ get(steps.item.fields, "System.WorkItemType") }}'
+      title: '{{ get(steps.item.fields, "System.Title") }}'
+      state: '{{ Coalesce(get(steps.item.fields, "System.State"), steps.change.state.newValue) }}'
+      assigned: '{{ get(Coalesce(get(steps.item.fields, "System.AssignedTo"), {}), "displayName") }}'
+      link: "{{ Coalesce(steps.item._links.html.href, steps.item.url) }}"
+  - where: "{{ steps.about.type in steps.settings.types }}"
+  - name: post
+    teams:
+      action: send_channel_message
+      credential: teams
+      team_id: "{{ steps.settings.team_id }}"
+      channel_id: "{{ steps.settings.channel_id }}"
+      text: >-
+        {{ steps.about.type & " " & steps.change.id & " is now " & steps.about.state &
+        If(IsBlank(steps.change.state.oldValue), "", " (was " & steps.change.state.oldValue & ")") & ": " & steps.about.title &
+        If(IsBlank(steps.about.assigned), " - not assigned", " - " & steps.about.assigned) & Char(10) & steps.about.link }}
+    retry: { attempts: 3, wait: 30s }

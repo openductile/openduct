@@ -1,0 +1,97 @@
+format: 2
+name: Answer customers' order questions on WhatsApp with an agent that looks the order up in Shopify
+description: >-
+  Customers write to your WhatsApp Business number - "where is my order 1042?" - and an agent finds the order in
+  Shopify by its number, checks it is the customer's (by the phone number or email on it, or what they tell it), and
+  answers with its status and tracking link, in the customer's language. It remembers the conversation for a day.
+  Refunds, returns, changes and anything it cannot answer go to a person: the agent says so, and the team's Slack
+  channel gets the customer's number and what they asked. Needs: a WhatsApp credential called whatsapp (the number's
+  webhook pointed at this workflow), a Shopify credential called shopify, an AI credential called model, and a Slack
+  credential called slack.
+category: E-commerce
+trigger:
+  whatsapp: { when: new_message, credential: whatsapp }
+# What a test runs on: a message as the trigger gives it.
+sample:
+  from: "4915123456789"
+  name: Lena
+  phone_number_id: "109876543210"
+  message:
+    id: wamid.HBgNNDkxNTEyMzQ1Njc4OVUCABIYFjNFQjBDNUE
+    from: "4915123456789"
+    timestamp: "1764770000"
+    type: text
+    text: { body: "Hallo, wo ist meine Bestellung 1042? Sie sollte gestern kommen." }
+steps:
+  - name: settings
+    set:
+      # Change these to your own.
+      shop_name: '{{ "Haus & Holz" }}'
+      team_channel: '{{ "#customer-care" }}'
+  # Only text: a picture or a voice note goes to a person.
+  - name: kind
+    if:
+      when: '{{ value.message.type <> "text" }}'
+      then:
+        - name: not_text
+          whatsapp:
+            action: send
+            credential: whatsapp
+            to: "{{ from }}"
+            text: Thanks - a colleague will look at this and answer you here soon.
+          retry: { attempts: 3, wait: 10s }
+        - name: tell_team
+          slack:
+            action: send
+            credential: slack
+            channel: "{{ steps.settings.team_channel }}"
+            text: '{{ "WhatsApp from +" & from & " (" & name & "): a " & value.message.type & " message to look at." }}'
+          retry: { attempts: 3, wait: 15s }
+        - stop: {}
+  - name: agent
+    agent:
+      credential: model
+      instructions: >-
+        {{ "You answer " & steps.settings.shop_name & "'s customers on WhatsApp about their orders, in their own
+        language, in two or three short sentences. Look an order up before you say anything about it, by its number
+        (name:1042) or the customer's email (email:...). Only talk about an order whose phone or email matches what the
+        customer gives you, or that they name with its number and email. Give its status and its tracking link when it
+        has one. You cannot refund, return, cancel or change anything: for those, or anything you cannot answer, say a
+        colleague will reply here today and set handover to true." }}
+      input: "{{ value.message.text.body }}"
+      tools:
+        - name: find_orders
+          description: Orders by number (name:1042) or by the customer's email (email:ann@example.com), newest first.
+          shopify: { action: find_orders, credential: shopify, limit: 5 }
+      allow: [find_orders]
+      memory: { key: "{{ from }}", window: 10, forget_after: 1d }
+      output:
+        schema:
+          type: object
+          properties:
+            reply: { type: string, maxLength: 1000 }
+            handover: { type: boolean }
+            topic: { type: string, maxLength: 120 }
+          required: [reply, handover]
+      max_turns: 5
+    retry: { attempts: 2, wait: 10s }
+  - name: answer
+    whatsapp:
+      action: send
+      credential: whatsapp
+      to: "{{ from }}"
+      text: '{{ Coalesce(steps.agent.json.reply, "Thanks - a colleague will answer you here soon.") }}'
+    retry: { attempts: 3, wait: 10s }
+  - name: handover
+    if:
+      when: "{{ Coalesce(steps.agent.json.handover, false) }}"
+      then:
+        - name: tell
+          slack:
+            action: send
+            credential: slack
+            channel: "{{ steps.settings.team_channel }}"
+            text: >-
+              {{ "WhatsApp from +" & from & " (" & name & ") needs a person: " & Coalesce(steps.agent.json.topic, "") &
+              Char(10) & "> " & value.message.text.body }}
+          retry: { attempts: 3, wait: 15s }

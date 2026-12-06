@@ -1,0 +1,82 @@
+format: 2
+name: Turn Slack messages marked todo into Trello cards
+description: >-
+  Write "todo" at the start of a message in a Slack channel the bot is in - "todo: call the oak supplier about the
+  delay" or "TODO send the March invoices by friday" - and a card is added to your Trello list: the message as its
+  name, who asked and a link back to the message in its description, due on the day it names (today, tomorrow, a
+  weekday, or a date such as 2026-12-15), with a label if you choose one. The bot answers in the thread with the
+  card's link and marks the message with a tick, so everyone sees it is taken care of. Messages that only mention a
+  todo part way through are left alone. Needs: a Slack credential called slack (an app with its signing secret,
+  sending message.channels events to the workflow's address, and a bot that may post, react and read users), and a
+  Trello credential called trello.
+category: Productivity
+trigger:
+  slack: { when: message, credential: slack }
+# What a test runs on: a message as Slack's Events API sends it.
+sample:
+  type: message
+  channel: C04QWERTY12
+  user: U02ANNBERG
+  text: "todo: call the oak supplier about the delay by friday"
+  ts: "1796369200.004500"
+  team: T01HARBOUR
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the Trello list cards go to and a label for them (ids from the list's and
+      # label's JSON in Trello; no label when empty), your Slack workspace's address, the channels watched (all the
+      # bot is in when empty) and your time zone.
+      list: '{{ "6567a1b2c3d4e5f6000000a1" }}'
+      label: '{{ "" }}'
+      workspace: '{{ "https://harbourworks.slack.com" }}'
+      channels: '{{ [] }}'
+      timezone: '{{ "Europe/London" }}'
+  # "todo" at the start, the rest the task; and a day it names, if any.
+  - name: asked
+    javascript: |
+      const text = String(value.text || "").trim();
+      const m = text.match(/^\s*(?:\[\s*\]\s*)?(?:#|:)?to-?do:?\s*[:\-–]?\s*([\s\S]+)$/i);
+      if (!m || "bot_id" in value) return { todo: false };
+      let task = m[1].replace(/<@[A-Z0-9]+>/g, "someone").replace(/<(https?:[^|>]+)\|([^>]+)>/g, "$2").replace(/<(https?:[^>]+)>/g, "$1").replace(/\s+/g, " ").trim();
+      const days = ["sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday"];
+      let due = { kind: "", day: "" };
+      const when = task.match(/\s*\b(?:by|on|due)?\s*(today|tomorrow|monday|tuesday|wednesday|thursday|friday|saturday|sunday|\d{4}-\d{2}-\d{2})\b\.?$/i);
+      if (when) {
+        const w = when[1].toLowerCase();
+        due = /^\d/.test(w) ? { kind: "date", day: w } : w === "today" ? { kind: "in", day: 0 } : w === "tomorrow" ? { kind: "in", day: 1 } : { kind: "weekday", day: days.indexOf(w) };
+        task = task.slice(0, when.index).trim() || task;
+      }
+      return { todo: task.length > 0, task: task.charAt(0).toUpperCase() + task.slice(1), due };
+  - where: '{{ And(steps.asked.todo, Or(CountRows(steps.settings.channels) = 0, CountRows(Filter(steps.settings.channels, Value = channel)) > 0)) }}'
+  # The due day, where you are: a date as written, or the next such weekday (today counts as 0 days).
+  - name: due
+    set:
+      today: '{{ format_time(ConvertTimeZone(Now(), steps.settings.timezone), "%Y-%m-%d") }}'
+      weekday: '{{ Weekday(Now(), steps.settings.timezone) - 1 }}'
+  - name: due_day
+    javascript: |
+      const d = steps.asked.due, base = new Date(steps.due.today + "T12:00:00Z");
+      if (d.kind === "date") return { at: d.day + "T17:00:00Z" };
+      if (d.kind === "") return { at: "" };
+      const add = d.kind === "in" ? d.day : (d.day - steps.due.weekday + 7) % 7 || 7;
+      base.setUTCDate(base.getUTCDate() + add);
+      return { at: base.toISOString().slice(0, 10) + "T17:00:00Z" };
+  - name: who
+    slack: { action: get_user, credential: slack, user: "{{ user }}" }
+    on_error: continue
+  - name: card
+    trello:
+      action: create_card
+      credential: trello
+      list_id: "{{ steps.settings.list }}"
+      name: "{{ Left(steps.asked.task, 200) }}"
+      desc: '{{ "Asked by " & Coalesce(steps.who.real_name, steps.who.name, "someone") & " in Slack: " & steps.settings.workspace & "/archives/" & channel & "/p" & Substitute(ts, ".", "") }}'
+      due: "{{ steps.due_day.at }}"
+      label_ids: '{{ If(IsBlank(steps.settings.label), Blank(), [steps.settings.label]) }}'
+    retry: { attempts: 3, wait: 30s }
+  - name: answered
+    slack: { action: reply, credential: slack, channel: "{{ channel }}", thread_ts: '{{ Coalesce(thread_ts, ts) }}', text: '{{ "Added to Trello: <" & steps.card.url & "|" & Substitute(Substitute(steps.card.name, "<", "‹"), ">", "›") & ">" & If(IsBlank(steps.due_day.at), "", ", due " & Left(steps.due_day.at, 10)) }}' }
+    retry: { attempts: 2, wait: 30s }
+  - name: ticked
+    slack: { action: react, credential: slack, channel: "{{ channel }}", ts: "{{ ts }}", emoji: white_check_mark }
+    on_error: continue

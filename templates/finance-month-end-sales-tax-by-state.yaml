@@ -1,0 +1,68 @@
+format: 2
+name: Sales and tax collected by state, for your accountant at month end
+description: >-
+  On the last day of each month at 11 pm the month's Shopify orders are read. Paid orders that were not cancelled are
+  totalled by the state they shipped to - how many orders, sales before tax, and tax collected - and one row a state
+  is added to the Sales tax table of an Excel workbook in OneDrive, with the month. Your accountant then gets an
+  e-mail from your Outlook mailbox with the same figures and the workbook's link. Orders made in the month's last
+  hour are not in it. Needs: shop (shopify), work (microsoft_365).
+category: Finance
+trigger:
+  schedule: { every: month, on: [last], at: "23:00", timezone: America/Chicago }
+# What a test runs on: an event as this trigger gives it.
+sample:
+  scheduled_at: '2026-12-01T05:00:00Z'
+steps:
+  - name: month
+    datetime: { value: '{{ value.scheduled_at }}', timezone: America/Chicago, format: "%Y-%m" }
+  # The month's first midnight, on the schedule's clock.
+  - name: month_start
+    datetime: { value: '{{ value.scheduled_at }}', timezone: America/Chicago, format: "%Y-%m-01T00:00:00%:z" }
+  - name: orders
+    shopify:
+      action: list_orders
+      credential: shop
+      status: any
+      created_at_min: '{{ steps.month_start.formatted }}'
+    retry: { attempts: 3, wait: 30s }
+  # Paid (or partly refunded), not cancelled, with the figures the totals need.
+  - name: sold
+    list:
+      items: '{{ steps.orders }}'
+      filter: >-
+        {{ And(Not(IsMissing(item.financial_status)), item.financial_status exactin ["paid", "partially_refunded"],
+        Or(IsMissing(item.cancelled_at), item.cancelled_at = Blank()), Not(IsMissing(item.subtotal_price)),
+        Not(IsMissing(item.total_tax))) }}
+  # The state: the shipping address's province code (TX), or "No shipping address" for an order without one.
+  - name: by_state
+    group:
+      items: '{{ steps.sold }}'
+      by: >-
+        {{ If(And(item.shipping_address <> Blank(), item.shipping_address.province_code <> Blank()),
+        item.shipping_address.province_code, "No shipping address") }}
+      sum: { sales: '{{ Value(item.subtotal_price) }}', tax: '{{ Value(item.total_tax) }}' }
+  - name: states
+    list: { items: '{{ steps.by_state }}', sort: '{{ item.key }}' }
+  - name: rows
+    for_each:
+      items: '{{ steps.states }}'
+      steps:
+        - name: row
+          microsoft_365:
+            action: add_excel_row
+            credential: work
+            # The workbook's id in OneDrive, and its table: columns Month, State, Orders, Sales, Tax.
+            file_id: your-workbook-id
+            table: SalesTax
+            values: ['{{ steps.month.formatted }}', '{{ item.key }}', '{{ item.count }}', '{{ Round(item.sales, 2) }}', '{{ Round(item.tax, 2) }}']
+          retry: { attempts: 3, wait: 15s }
+  - name: send
+    microsoft_365:
+      action: send_email
+      credential: work
+      to: accountant@example.com
+      subject: 'Sales tax by state, {{ steps.month.formatted }}'
+      text: >-
+        Sales and tax collected by ship-to state for {{ steps.month.formatted }} ({{ Len(steps.sold) }} paid
+        orders): {{ If((Len(steps.states) = 0), "no paid orders this month", Concat(ForAll(steps.states As s, ((((((s.key & ": ") & Text(s.count)) & " orders, sales ") & Text(s.sales, "0.00")) & ", tax ") & Text(s.tax, "0.00"))), Value, "; ")) }}. The rows are in the workbook: https://example.sharepoint.com/sales-tax
+    retry: { attempts: 3, wait: 30s }

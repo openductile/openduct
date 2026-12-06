@@ -1,0 +1,64 @@
+format: 2
+name: Errors in your Loki logs, counted per service and posted each hour
+description: >-
+  Every hour, the lines with error, fatal or panic in your production logs in Grafana Loki are counted per service and
+  posted in Slack beside the hour before - "checkout 42 (the hour before: 5)" - largest first, with a link to the logs
+  in Grafana. A service whose errors jump to five times the hour before (and at least 10) is marked "up sharply", so
+  it stands out without anyone watching a dashboard; an hour with no errors posts nothing. Loki does the counting, so
+  no log line leaves it - only the counts per service. Nothing is sent to a model. Needs: a Grafana Loki credential
+  called loki and a Slack credential called slack.
+category: Engineering
+trigger:
+  schedule: { every: 1h }
+# What a test runs on: an event as this trigger gives it.
+sample:
+  scheduled_at: "2026-12-04T10:00:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: which logs, the label that names a service, the channel, and your Grafana.
+      logs: '{{ "{env=""production""}" }}'
+      service_label: '{{ "service_name" }}'
+      channel: '{{ "#ops" }}'
+      grafana: '{{ "https://grafana.example.com/explore" }}'
+  - name: queries
+    set:
+      this_hour: >-
+        {{ "sum by (" & steps.settings.service_label & ") (count_over_time(" & steps.settings.logs &
+        " |~ `(?i)\b(error|fatal|panic)\b` [1h]))" }}
+      hour_before: >-
+        {{ "sum by (" & steps.settings.service_label & ") (count_over_time(" & steps.settings.logs &
+        " |~ `(?i)\b(error|fatal|panic)\b` [1h] offset 1h))" }}
+  - name: now
+    loki: { action: metric_query, credential: loki, query: "{{ steps.queries.this_hour }}", time: "{{ scheduled_at }}" }
+    retry: { attempts: 3, wait: 30s }
+  - name: before
+    loki: { action: metric_query, credential: loki, query: "{{ steps.queries.hour_before }}", time: "{{ scheduled_at }}" }
+    retry: { attempts: 3, wait: 30s }
+  # One row per service with errors this hour, the most first, beside its count the hour before.
+  - name: counts
+    set:
+      rows: >-
+        {{ Sort(ForAll(Filter(Coalesce(steps.now, []) As n, n.value > 0) As n,
+        With({ name: Coalesce(get(n.labels, steps.settings.service_label), "(no service)") },
+        { service: name, errors: round(n.value, 0),
+          before: round(Coalesce(First(Filter(Coalesce(steps.before, []) As b, Coalesce(get(b.labels, steps.settings.service_label), "(no service)") = name)).value, 0), 0) })),
+        errors, "desc") }}
+  - name: totals
+    set:
+      now: "{{ Sum(steps.counts.rows, errors) }}"
+      before: "{{ Sum(Coalesce(steps.before, []), value) }}"
+  - where: "{{ steps.totals.now > 0 }}"
+  - name: posted
+    slack:
+      action: send
+      credential: slack
+      channel: "{{ steps.settings.channel }}"
+      text: >-
+        {{ "Errors in the logs, hour to " & format_time(parse_time(scheduled_at), "%H:%M UTC") & ": " & steps.totals.now &
+        " (the hour before: " & round(steps.totals.before, 0) & ")" & Char(10) &
+        Concat(FirstN(steps.counts.rows, 15) As r, "- " & r.service & ": " & r.errors & " (the hour before: " & r.before & ")" &
+        If(And(r.errors >= 10, r.errors >= 5 * Max(r.before, 1)), " - up sharply", ""), Char(10)) &
+        If(CountRows(steps.counts.rows) > 15, Char(10) & "... and " & (CountRows(steps.counts.rows) - 15) & " more services", "") &
+        Char(10) & "Logs: " & steps.settings.grafana }}
+    retry: { attempts: 3, wait: 30s }

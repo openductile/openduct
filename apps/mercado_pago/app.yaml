@@ -1,0 +1,61 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Mercado Pago: written by hand from Mercado Pago's API reference (read 2026-12-04): Create preference
+# (developers/en/reference/online-payments/checkout-pro-preferences/create-preference/post: POST
+# https://api.mercadopago.com/checkout/preferences with a bearer access token; items with title, quantity,
+# currency_id and unit_price; external_reference of at most 64 letters, digits, - and _; expires and
+# expiration_date_to; notification_url; init_point in the answer) and Get payment (GET /v1/payments/{id}).
+format: 2
+app: mercado_pago
+name: Mercado Pago
+category: payments
+description: "Payment links (Checkout Pro preferences) in Mercado Pago, and the payments made through them."
+docs: https://www.mercadopago.com.ar/developers/en/reference
+hosts: [api.mercadopago.com]
+base_url: https://api.mercadopago.com
+sign_in:
+  - id: mercado_pago
+    label: An access token
+    fields:
+      - { name: access_token, label: "The access token (Your integrations → your application → Production credentials)", secret: true }
+    headers: { Authorization: "Bearer {{ credential.access_token }}" }
+# Mercado Pago says what is wrong in message, with a code in error.
+error: >-
+  status < 400 ? null
+  : (has(value.message) ? value.message + (has(value.error) ? ' (' + string(value.error) + ')' : '')
+    : (has(value.error) ? string(value.error) : null))
+actions:
+  create_payment_link:
+    label: Make a payment link
+    description: >-
+      A Checkout Pro preference - what is being paid for, item by item - and the link (init_point) where the
+      customer pays it, by card, Pix or whatever the country allows; it may expire, and it carries your reference
+      to the order.
+    write: true
+    method: POST
+    path: /checkout/preferences
+    inputs:
+      - { name: items, label: "What is paid for: each with title, quantity, unit_price and currency_id (such as BRL)", kind: list, required: true }
+      - { name: external_reference, label: "Your reference, such as order-1042 (at most 64 letters, digits, - and _)" }
+      - { name: expires, label: "Whether the link expires", kind: boolean }
+      - { name: expiration_date_to, label: "Until when it can be paid, such as 2026-12-07T18:00:00.000-03:00" }
+      - { name: notification_url, label: "An address told of each payment" }
+      - { name: payer_email, label: "The customer's email, to fill in for them" }
+      - { name: statement_descriptor, label: "What the card statement shows" }
+    send:
+      items: "{{ input.items }}"
+      external_reference: "{{ input.external_reference }}"
+      expires: "{{ input.expires }}"
+      expiration_date_to: "{{ input.expiration_date_to }}"
+      notification_url: "{{ input.notification_url }}"
+      payer: '{{ If(IsBlank(input.payer_email), Blank(), { email: input.payer_email }) }}'
+      statement_descriptor: "{{ input.statement_descriptor }}"
+    output: { id: text, init_point: text, external_reference: text, expires: boolean, expiration_date_to: text, date_created: text, items: list }
+  get_payment:
+    label: Look up a payment
+    description: "One payment: its status (approved, pending, rejected, refunded ...), the amount, the method and your reference to the order."
+    method: GET
+    path: "/v1/payments/{{ input.payment_id }}"
+    inputs:
+      - { name: payment_id, label: "The payment's id", kind: number, required: true }
+    output: { id: number, status: text, status_detail: text, transaction_amount: number, currency_id: text, external_reference: text, payment_method_id: text, payment_type_id: text, date_approved: text }

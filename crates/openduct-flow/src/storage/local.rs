@@ -86,6 +86,22 @@ impl Roots {
         self.roots.iter().map(|r| r.name.as_str()).collect()
     }
 
+    /// A folder inside the folder called `name`, as the disk names it: where a command works. Where it leads -
+    /// through any link - must still be inside.
+    pub(crate) fn folder(&self, name: &str, inside: &str) -> Result<PathBuf, String> {
+        let root = self.session(name)?.root;
+        let rel = Rel::parse(inside, false).map_err(|e| format!("folder: {e}"))?;
+        let found = std::fs::canonicalize(root.join(rel.text()))
+            .map_err(|e| format!("folder: {} cannot be found ({e})", shown(&rel)))?;
+        if !found.starts_with(root.as_path()) {
+            return Err(format!("folder: {}", outside(&rel)));
+        }
+        if !found.is_dir() {
+            return Err(format!("folder: {} is not a folder", shown(&rel)));
+        }
+        Ok(found)
+    }
+
     pub(crate) fn session(&self, name: &str) -> Result<Session, String> {
         let root = self.roots.iter().find(|r| r.name == name).ok_or_else(|| {
             if self.roots.is_empty() {

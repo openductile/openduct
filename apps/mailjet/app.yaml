@@ -3,6 +3,7 @@
 # Mailjet: written by hand from Mailjet's own API description (OpenAPI 3.1, "Mailjet API 1.0.0"),
 # https://dev.mailjet.com/_spec/openapi/openapi-mailjet.json (fetched 2026-11-27; no licence stated), and its
 # reference pages, https://dev.mailjet.com/docs/api-reference.
+format: 2
 app: mailjet
 name: Mailjet
 category: email
@@ -44,14 +45,14 @@ actions:
     send:
       Messages:
         - From: { Email: "{{ input.from_email }}", Name: "{{ input.from_name }}" }
-          To: "{{ input.to.split(',').map(e, {'Email': e.trim()}) }}"
+          To: '{{ If(IsBlank(input.to), Blank(), ForAll(Split(input.to, ",") As e, { Email: TrimEnds(e) })) }}'
           Subject: "{{ input.subject }}"
           TextPart: "{{ input.text }}"
           HTMLPart: "{{ input.html }}"
           TemplateID: "{{ input.template_id }}"
-          TemplateLanguage: "{{ has(input.template_id) && input.template_id != null ? true : null }}"
+          TemplateLanguage: "{{ If(And(Not(IsMissing(input.template_id)), (input.template_id <> Blank())), true, Blank()) }}"
           Variables: "{{ input.variables }}"
-          ReplyTo: "{{ has(input.reply_to) && input.reply_to != null ? {'Email': input.reply_to} : null }}"
+          ReplyTo: "{{ If(And(Not(IsMissing(input.reply_to)), (input.reply_to <> Blank())), If(IsBlank(input.reply_to), Blank(), { Email: input.reply_to }), Blank()) }}"
           CustomID: "{{ input.custom_id }}"
     result: value.Messages[0]
     output: { Status: text, CustomID: text, To: list, Cc: list, Bcc: list, Errors: list }
@@ -135,7 +136,7 @@ actions:
         required: true
         description: "A record, such as {\"firstname\": \"Pat\", \"country\": \"US\"}: each name must be a contact property of the account."
         kind: record
-    send: { Data: "{{ input.properties.map(k, {'Name': k, 'Value': input.properties[k]}) }}" }
+    send: { Data: "{{ If(IsBlank(input.properties), Blank(), ForAll(input.properties As k, { Name: k, Value: input.properties[k] })) }}" }
     result: value.Data[0]
     output: *contactdata
   list_contact_lists:
@@ -195,7 +196,7 @@ actions:
         description: "true adds them only if they are not on the list already; by default they are subscribed again."
         kind: boolean
     send:
-      Action: "{{ has(input.keep_unsubscribed) && input.keep_unsubscribed == true ? 'addnoforce' : 'addforce' }}"
+      Action: '{{ If(And(Not(IsMissing(input.keep_unsubscribed)), (input.keep_unsubscribed = true)), "addnoforce", "addforce") }}'
       Email: "{{ input.email }}"
       Name: "{{ input.name }}"
       Properties: "{{ input.properties }}"
@@ -212,7 +213,7 @@ actions:
       - { name: email, label: Email, required: true }
       - { name: remove, label: "Take them off the list rather than unsubscribe them", kind: boolean }
     send:
-      Action: "{{ has(input.remove) && input.remove == true ? 'remove' : 'unsub' }}"
+      Action: '{{ If(And(Not(IsMissing(input.remove)), (input.remove = true)), "remove", "unsub") }}'
       Email: "{{ input.email }}"
     result: value.Data[0]
     output: *managed
@@ -288,7 +289,7 @@ actions:
       - { name: owner_type, label: "Whose: user (yours, the default), apikey or all" }
       - { name: name, label: "Only the one of this name" }
     query:
-      OwnerType: "{{ has(input.owner_type) && input.owner_type != null ? input.owner_type : 'user' }}"
+      OwnerType: '{{ If(And(Not(IsMissing(input.owner_type)), (input.owner_type <> Blank())), input.owner_type, "user") }}'
       Name: "{{ input.name }}"
       Limit: "1000"
     items: value.Data
@@ -424,7 +425,7 @@ triggers:
         - method: POST
           path: /v3/REST/eventcallbackurl
           send:
-            Url: "{{ input.address.replace('https://', 'https://openduct:' + input.secret + '@') }}"
+            Url: '{{ If(Or(IsBlank(input.address), IsBlank(input.secret)), Blank(), Substitute(input.address, "https://", (("https://openduct:" & input.secret) & "@"))) }}'
             EventType: "{{ input.event }}"
             Status: alive
       keep:

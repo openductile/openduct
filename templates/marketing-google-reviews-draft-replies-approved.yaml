@@ -1,0 +1,79 @@
+format: 2
+name: Draft a reply to each new Google review that fits its rating, and post it once approved
+description: >-
+  For each new review of your business on Google, a model drafts a reply suited to its stars and what it says: thanks
+  that mention what the person liked, or for a low rating an apology, what you will look at, and a way to reach you -
+  never an argument and never a promise you have not made. A person gets a Slack message with a form to change the
+  reply and post it, or leave it; a review of one or two stars is flagged. The model reads the stars and the review's
+  text, never the reviewer's name. Needs: a Google Business Profile sign-in called google_business (and your account and
+  location ids in the trigger), an AI credential called model, and a Slack credential called slack.
+category: Marketing
+trigger:
+  google_business_profile: { when: new_review, credential: google_business, account_id: "1001", location_id: "2002" }
+# What a test runs on: a review as the trigger gives it.
+sample:
+  name: accounts/1001/locations/2002/reviews/rv3
+  reviewId: rv3
+  reviewer: { displayName: Marta K., isAnonymous: false }
+  starRating: TWO
+  comment: The pastries were lovely but we waited 25 minutes for two coffees and nobody said why.
+  createTime: "2026-12-03T08:00:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: your business, how people reach you, and where to ask.
+      business: '{{ "Corner Bakery, a neighbourhood cafe and bakery" }}'
+      contact: '{{ "hello@cornerbakery.example" }}'
+      approvers: '{{ "#reviews" }}'
+  - name: review
+    set:
+      # The review's name is accounts/<account>/locations/<location>/reviews/<id>.
+      account_id: '{{ regex_replace(name, "^accounts/([^/]+)/.*$", "$1") }}'
+      location_id: '{{ regex_replace(name, "^accounts/[^/]+/locations/([^/]+)/.*$", "$1") }}'
+      stars: '{{ Switch(starRating, "ONE", 1, "TWO", 2, "THREE", 3, "FOUR", 4, "FIVE", 5, 0) }}'
+      text: '{{ Left(Coalesce(comment, ""), 3000) }}'
+  - name: draft
+    ai:
+      credential: model
+      system: >-
+        {{ "You write the owner's public reply to a Google review of " & steps.settings.business & ". Short (two to four
+        sentences), warm, in the review's language, no name and no sign-off. 4-5 stars: thank them and mention what they
+        liked. 3 stars: thank them and take up what fell short. 1-2 stars: apologise without excuses, say what you will
+        look at, and invite them to write to " & steps.settings.contact & ". Never argue, never offer refunds or
+        discounts, never promise anything specific. With stars and no text: a one-line thank you." }}
+      prompt: '{{ steps.review.stars & " stars." & If(IsBlank(steps.review.text), " No text.", Char(10) & steps.review.text) }}'
+      max_tokens: 300
+      temperature: 0.4
+    retry: { attempts: 2, wait: 30s }
+  - name: ask
+    slack:
+      action: send
+      credential: slack
+      channel: "{{ steps.settings.approvers }}"
+      text: >-
+        {{ If(steps.review.stars <= 2, ":warning: ", "") & "New " & steps.review.stars & "-star review on Google" &
+           If(IsBlank(steps.review.text), " (no text)", ": " & Char(34) & Left(steps.review.text, 300) & Char(34)) &
+           Char(10) & "Check the reply and post it here: " & links.review_reply }}
+    retry: { attempts: 3, wait: 15s }
+  - name: review_reply
+    form:
+      title: '{{ "Reply to a " & steps.review.stars & "-star review" }}'
+      description: '{{ If(IsBlank(steps.review.text), "No text, only stars.", steps.review.text) }}'
+      fields:
+        - { name: reply, label: Reply (shown to everyone under the review), type: long_text, required: true, max_length: 4000, default: "{{ Coalesce(steps.draft.text, \"Thank you for your review.\") }}" }
+        - { name: post, label: "Post it?", type: dropdown, required: true, options: [Post, "Don't post"], default: Post }
+      timeout: 7d
+      on_timeout: continue
+  - name: post
+    if:
+      when: '{{ And(Not(steps.review_reply.timed_out), steps.review_reply.post = "Post") }}'
+      then:
+        - name: reply
+          google_business_profile:
+            action: reply_to_review
+            credential: google_business
+            account_id: "{{ steps.review.account_id }}"
+            location_id: "{{ steps.review.location_id }}"
+            review_id: "{{ reviewId }}"
+            comment: "{{ steps.review_reply.reply }}"
+          retry: { attempts: 3, wait: 1m }

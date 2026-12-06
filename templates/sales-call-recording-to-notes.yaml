@@ -1,3 +1,4 @@
+format: 2
 name: Notes and next steps from a sales call's recording
 description: >-
   Run it with a call's recording address (from your phone system or meeting tool), the customer and who looks after
@@ -44,7 +45,7 @@ steps:
     retry: { attempts: 3, wait: 20s }
   - name: ready
     if:
-      when: steps.transcript.body.status != 'completed'
+      when: '{{ steps.transcript.body.status <> "completed" }}'
       then:
         - stop: { error: "the transcript is not ready: {{ steps.transcript.body.status }} {{ steps.transcript.body.error }}" }
   - name: notes
@@ -54,8 +55,8 @@ steps:
         You write a salesperson's notes from a call transcript. Keep to what was said. Next steps name who does what
         and by when, only when said.
       prompt: >-
-        Call with {{ value.customer }}, {{ int(steps.transcript.body.audio_duration / 60) }} minutes. Speaker A is our side.
-        {{ steps.transcript.body.utterances.map(u, u.speaker + ': ' + u.text).join('\n') }}
+        Call with {{ value.customer }}, {{ Value((steps.transcript.body.audio_duration / 60)) }} minutes. Speaker A is our side.
+        {{ Concat(ForAll(steps.transcript.body.utterances As u, ((u.speaker & ": ") & u.text)), Value, Char(10)) }}
       max_tokens: 900
       schema:
         type: object
@@ -68,9 +69,15 @@ steps:
         required: [summary, agreed, objections, next_steps, mood]
   - name: lists
     set:
-      agreed: "steps.notes.json.agreed == null ? '' : steps.notes.json.agreed.map(x, '- ' + x).join('\\n')"
-      objections: "steps.notes.json.objections == null ? '' : steps.notes.json.objections.map(x, '- ' + x).join('\\n')"
-      next_steps: "steps.notes.json.next_steps == null ? '' : steps.notes.json.next_steps.map(x, '- ' + x).join('\\n')"
+      agreed: >-
+        {{ If(steps.notes.json.agreed = Blank(), "", Concat(ForAll(steps.notes.json.agreed As x, "- " & x), Value,
+        Char(10))) }}
+      objections: >-
+        {{ If(steps.notes.json.objections = Blank(), "", Concat(ForAll(steps.notes.json.objections As x, "- " & x),
+        Value, Char(10))) }}
+      next_steps: >-
+        {{ If(steps.notes.json.next_steps = Blank(), "", Concat(ForAll(steps.notes.json.next_steps As x, "- " & x),
+        Value, Char(10))) }}
   - name: log
     google_sheets:
       action: add_row

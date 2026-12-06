@@ -1,0 +1,382 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Iterable: hosts, paths and fields from Iterable's API description, https://api.iterable.com/api-docs
+# (Iterable API 1.8, Swagger 2.0; fetched 2026-11-28). It states no licence, so the labels and descriptions here are
+# our own words. Written by hand.
+format: 2
+app: iterable
+name: Iterable
+category: email
+description: Users, their events, lists and campaigns in Iterable, and messages sent to one person.
+docs: https://api.iterable.com/api/docs
+hosts: [api.iterable.com]
+base_url: https://api.iterable.com/api
+sign_in:
+  - id: iterable
+    label: An API key
+    fields:
+      - { name: api_key, label: "The API key (a server-side key of the Iterable project)", secret: true }
+    headers: { Api-Key: '{{ credential.api_key }}' }
+# Iterable answers {code, msg, params}; a code other than Success is a refusal, whatever the status.
+error: "type(value) == map && has(value.code) && has(value.msg) && value.code != 'Success' ? value.msg : null"
+actions:
+  update_user:
+    label: Add or change a user
+    description: >-
+      A user made, or - when the email or user id is known - their fields changed. Fields not named stay as they are.
+      Iterable takes it in and works on it shortly after.
+    write: true
+    method: POST
+    path: /users/update
+    inputs:
+      - { name: email, label: "The user's email (or their user id below)" }
+      - { name: user_id, label: "The user's id of your own" }
+      - { name: data_fields, label: "What to keep of them (as JSON), such as {\"firstName\": \"Ann\", \"plan\": \"pro\"}", kind: record }
+      - { name: merge_nested_objects, label: "Merge fields that hold records, rather than replace them", kind: boolean }
+      - { name: create_new_fields, label: "Allow fields the project has not seen before", kind: boolean }
+      - { name: prefer_user_id, label: "With both given, find the user by user id first", kind: boolean }
+    send:
+      email: '{{ input.email }}'
+      userId: '{{ input.user_id }}'
+      dataFields: '{{ input.data_fields }}'
+      mergeNestedObjects: '{{ input.merge_nested_objects }}'
+      createNewFields: '{{ input.create_new_fields }}'
+      preferUserId: '{{ input.prefer_user_id }}'
+    output: &done { code: text, msg: text, params: record }
+  get_user:
+    label: Look up a user by email
+    description: One user by email address, with every field kept of them.
+    method: GET
+    path: /users/getByEmail
+    inputs: [{ name: email, label: Email, required: true }]
+    query: { email: '{{ input.email }}' }
+    result: value.user
+    output: &user { email: text, userId: text, dataFields: record }
+  get_user_by_id:
+    label: Look up a user by user id
+    description: One user by the id of your own they were given, with every field kept of them.
+    method: GET
+    path: '/users/byUserId/{{ input.user_id }}'
+    inputs: [{ name: user_id, label: "The user's id", required: true }]
+    result: value.user
+    output: *user
+  delete_user:
+    label: Delete a user
+    description: A user removed from the project, by email. It does not stop them being added again later.
+    write: true
+    method: DELETE
+    path: '/users/{{ input.email }}'
+    inputs: [{ name: email, label: Email, required: true }]
+    output: *done
+  update_user_email:
+    label: Change a user's email
+    description: A user's email address replaced with a new one, in a project that knows its users by email.
+    write: true
+    method: POST
+    path: /users/updateEmail
+    inputs:
+      - { name: current_email, label: "Their email now (or their user id below)" }
+      - { name: current_user_id, label: "Their user id" }
+      - { name: new_email, label: "The new email", required: true }
+    send:
+      currentEmail: '{{ input.current_email }}'
+      currentUserId: '{{ input.current_user_id }}'
+      newEmail: '{{ input.new_email }}'
+    output: *done
+  update_subscriptions:
+    label: Set what a user is subscribed to
+    description: >-
+      A user's lists, and the channels and message types they have left or joined, set as given. Each list given
+      replaces what was there before, rather than adding to it.
+    write: true
+    method: POST
+    path: /users/updateSubscriptions
+    inputs:
+      - { name: email, label: "The user's email (or their user id below)" }
+      - { name: user_id, label: "The user's id" }
+      - { name: email_list_ids, label: "The lists they are on (a list of ids)", kind: list }
+      - { name: unsubscribed_channel_ids, label: "The channels they have left (ids)", kind: list }
+      - { name: unsubscribed_message_type_ids, label: "The message types they have left (ids)", kind: list }
+      - { name: subscribed_message_type_ids, label: "The opt-in message types they have joined (ids)", kind: list }
+      - { name: campaign_id, label: "The campaign the unsubscribe is counted for", kind: number }
+      - { name: template_id, label: "The template the unsubscribe is counted for", kind: number }
+    send:
+      email: '{{ input.email }}'
+      userId: '{{ input.user_id }}'
+      emailListIds: '{{ input.email_list_ids }}'
+      unsubscribedChannelIds: '{{ input.unsubscribed_channel_ids }}'
+      unsubscribedMessageTypeIds: '{{ input.unsubscribed_message_type_ids }}'
+      subscribedMessageTypeIds: '{{ input.subscribed_message_type_ids }}'
+      campaignId: '{{ input.campaign_id }}'
+      templateId: '{{ input.template_id }}'
+    output: *done
+  get_user_fields:
+    label: Look up the user fields
+    description: Every field the project keeps for its users, each with its kind.
+    method: GET
+    path: /users/getFields
+    output: { fields: record }
+  list_sent_messages:
+    label: List the messages sent to a user
+    description: The messages a user was sent - up to 1,000, between two times, or of one kind - each with its campaign and template.
+    method: GET
+    path: /users/getSentMessages
+    inputs:
+      - { name: email, label: "The user's email (or their user id below)" }
+      - { name: user_id, label: "The user's id" }
+      - { name: message_medium, label: "Only: Email, Push, InApp or SMS" }
+      - { name: start_date_time, label: "Only since (yyyy-MM-dd HH:mm:ss ZZ, such as 2026-11-01 00:00:00 +00:00)" }
+      - { name: end_date_time, label: "Only until (yyyy-MM-dd HH:mm:ss ZZ)" }
+      - { name: exclude_blast_campaigns, label: "Leave out campaigns sent to everyone at once", kind: boolean }
+    query:
+      email: '{{ input.email }}'
+      userId: '{{ input.user_id }}'
+      messageMedium: '{{ input.message_medium }}'
+      startDateTime: '{{ input.start_date_time }}'
+      endDateTime: '{{ input.end_date_time }}'
+      excludeBlastCampaigns: '{{ input.exclude_blast_campaigns }}'
+      limit: "1000"
+    items: value.messages
+    output: { messageId: text, campaignId: number, templateId: number, createdAt: text }
+  list_user_events:
+    label: List a user's events
+    description: The newest events kept for a user, up to 200 - what they did and what was sent to them.
+    method: GET
+    path: '/events/{{ input.email }}'
+    inputs: [{ name: email, label: "The user's email", required: true }]
+    query: { limit: "200" }
+    items: value.events
+    output: { eventName: text, createdAt: text, email: text, dataFields: record, campaignId: number, templateId: number }
+  track_event:
+    label: Record an event
+    description: Something a user did - a sign-up, a booking, a page seen - noted for them, where it can start journeys.
+    write: true
+    method: POST
+    path: /events/track
+    inputs:
+      - { name: event_name, label: "The event's name, such as bookedDemo", required: true }
+      - { name: email, label: "The user's email (or their user id below)" }
+      - { name: user_id, label: "The user's id" }
+      - { name: data_fields, label: "Its details (as JSON), such as {\"plan\": \"pro\"}", kind: record }
+      - { name: id, label: "An id of your own; the same id again replaces the event" }
+      - { name: created_at, label: "When it happened (seconds since 1970); now when empty", kind: number }
+      - { name: campaign_id, label: "The campaign it is counted for", kind: number }
+      - { name: template_id, label: "The template it is counted for", kind: number }
+    send:
+      eventName: '{{ input.event_name }}'
+      email: '{{ input.email }}'
+      userId: '{{ input.user_id }}'
+      dataFields: '{{ input.data_fields }}'
+      id: '{{ input.id }}'
+      createdAt: '{{ input.created_at }}'
+      campaignId: '{{ input.campaign_id }}'
+      templateId: '{{ input.template_id }}'
+    output: *done
+  track_purchase:
+    label: Record a purchase
+    description: A purchase noted for a user, with what was bought and the total; their shopping cart in Iterable is emptied.
+    write: true
+    method: POST
+    path: /commerce/trackPurchase
+    inputs:
+      - { name: email, label: "The buyer's email (or their user id below)" }
+      - { name: user_id, label: "The buyer's user id" }
+      - { name: total, label: "The total paid", kind: number, required: true }
+      - name: items
+        label: "What was bought (as JSON), each with id, name, price and quantity, such as [{\"id\": \"P-100\", \"name\": \"Field guide\", \"price\": 29, \"quantity\": 1}]"
+        kind: list
+        required: true
+      - { name: id, label: "Your own id for the order" }
+      - { name: data_fields, label: "More about the purchase (as JSON)", kind: record }
+      - { name: created_at, label: "When it was bought (seconds since 1970); now when empty", kind: number }
+      - { name: campaign_id, label: "The campaign it is counted for", kind: number }
+    send:
+      user: { email: '{{ input.email }}', userId: '{{ input.user_id }}' }
+      total: '{{ input.total }}'
+      items: '{{ input.items }}'
+      id: '{{ input.id }}'
+      dataFields: '{{ input.data_fields }}'
+      createdAt: '{{ input.created_at }}'
+      campaignId: '{{ input.campaign_id }}'
+    output: *done
+  list_lists:
+    label: List the lists
+    description: The project's lists, with whether each is kept by hand (Standard) or by rules (Dynamic).
+    method: GET
+    path: /lists
+    items: value.lists
+    output: { id: number, name: text, description: text, listType: text, createdAt: number }
+  create_list:
+    label: Add a list
+    description: A new, empty list that users are added to by hand or by a workflow.
+    write: true
+    method: POST
+    path: /lists
+    inputs:
+      - { name: name, label: "The list's name", required: true }
+      - { name: description, label: "What it is for" }
+    send: { name: '{{ input.name }}', description: '{{ input.description }}' }
+    output: { listId: number }
+  delete_list:
+    label: Delete a list
+    description: A list removed; its users stay in the project. Iterable refuses a list a campaign or journey still uses.
+    write: true
+    method: DELETE
+    path: '/lists/{{ input.list_id }}'
+    inputs: [{ name: list_id, label: "The list's id", required: true }]
+    output: *done
+  get_list_size:
+    label: Count a list's users
+    description: How many users a list holds now.
+    method: GET
+    path: '/lists/{{ input.list_id }}/size'
+    inputs: [{ name: list_id, label: "The list's id", required: true }]
+    # Iterable answers with the number alone.
+    result: "{'size': int(value)}"
+    output: { size: number }
+  subscribe_to_list:
+    label: Add users to a list
+    description: Users put on a list, each by email or user id, made if they are new - with fields to keep of them, if given.
+    write: true
+    method: POST
+    path: /lists/subscribe
+    inputs:
+      - { name: list_id, label: "The list's id", kind: number, required: true }
+      - name: subscribers
+        label: "The users (as JSON), such as [{\"email\": \"ann@example.com\", \"dataFields\": {\"firstName\": \"Ann\"}}]"
+        kind: list
+        required: true
+      - { name: update_existing_users_only, label: "Skip anyone who is not a user already", kind: boolean }
+    send:
+      listId: '{{ input.list_id }}'
+      subscribers: '{{ input.subscribers }}'
+      updateExistingUsersOnly: '{{ input.update_existing_users_only }}'
+    output: &counted { successCount: number, failCount: number, invalidEmails: list, invalidUserIds: list, failedUpdates: record, createdFields: list, filteredOutFields: list }
+  unsubscribe_from_list:
+    label: Take users off a list
+    description: Users removed from a list, each by email or user id - and, if asked, unsubscribed from the list's whole channel.
+    write: true
+    method: POST
+    path: /lists/unsubscribe
+    inputs:
+      - { name: list_id, label: "The list's id", kind: number, required: true }
+      - name: subscribers
+        label: "The users (as JSON), such as [{\"email\": \"ann@example.com\"}]"
+        kind: list
+        required: true
+      - { name: channel_unsubscribe, label: "Unsubscribe them from the email channel too", kind: boolean }
+      - { name: campaign_id, label: "The campaign the unsubscribe is counted for", kind: number }
+    send:
+      listId: '{{ input.list_id }}'
+      subscribers: '{{ input.subscribers }}'
+      channelUnsubscribe: '{{ input.channel_unsubscribe }}'
+      campaignId: '{{ input.campaign_id }}'
+    output: *counted
+  send_email:
+    label: Send an email to a user
+    description: One email to one user, from a triggered campaign made in Iterable, with values for its template.
+    write: true
+    method: POST
+    path: /email/target
+    inputs: &target_inputs
+      - { name: campaign_id, label: "The triggered campaign's id", kind: number, required: true }
+      - { name: recipient_email, label: "To this user's email (or their user id below)" }
+      - { name: recipient_user_id, label: "To this user id" }
+      - { name: data_fields, label: "Values for the template (as JSON), such as {\"order\": \"T-1001\"}", kind: record }
+      - { name: send_at, label: "Send it later (yyyy-MM-dd HH:mm:ss, in UTC)" }
+      - { name: allow_repeat_marketing_sends, label: "Send it even if they got this campaign before", kind: boolean }
+    send: &target_send
+      campaignId: '{{ input.campaign_id }}'
+      recipientEmail: '{{ input.recipient_email }}'
+      recipientUserId: '{{ input.recipient_user_id }}'
+      dataFields: '{{ input.data_fields }}'
+      sendAt: '{{ input.send_at }}'
+      allowRepeatMarketingSends: '{{ input.allow_repeat_marketing_sends }}'
+    output: *done
+  send_sms:
+    label: Send a text message to a user
+    description: One text message to one user, from a triggered SMS campaign made in Iterable.
+    write: true
+    method: POST
+    path: /sms/target
+    inputs: *target_inputs
+    send: *target_send
+    output: *done
+  send_push:
+    label: Send a push notification to a user
+    description: One push notification to one user's devices, from a triggered push campaign made in Iterable.
+    write: true
+    method: POST
+    path: /push/target
+    inputs: *target_inputs
+    send: *target_send
+    output: *done
+  list_campaigns:
+    label: List campaigns
+    description: The project's campaigns - all, or those in some state - with their kind, lists and template.
+    method: GET
+    path: /campaigns
+    inputs:
+      - { name: campaign_state, label: "Only in this state: Draft, Ready, Scheduled, Running, Finished, Starting, Aborted, Recurring or Archived" }
+      - { name: sort, label: "Order by a field, such as -createdAt (newest first) or name" }
+    query: { campaignState: '{{ input.campaign_state }}', sort: '{{ input.sort }}', pageSize: "1000" }
+    items: value.campaigns
+    next: "size(value.campaigns) < 1000 ? null : {'page': (page == null ? 1 : int(page.page)) + 1}"
+    output: &campaign { id: number, name: text, campaignState: text, type: text, messageMedium: text, templateId: number, listIds: list, suppressionListIds: list, labels: list, sendSize: number, startAt: number, endedAt: number, createdAt: number, updatedAt: number, createdByUserId: text, workflowId: number, recurringCampaignId: number }
+  get_campaign:
+    label: Look up a campaign
+    description: One campaign with its state, kind, lists and template.
+    method: GET
+    path: '/campaigns/{{ input.campaign_id }}'
+    inputs: [{ name: campaign_id, label: "The campaign's id", required: true }]
+    output: *campaign
+  trigger_campaign:
+    label: Send a campaign to lists
+    description: A triggered campaign sent now to everyone on the lists given, less those on the suppression lists.
+    write: true
+    method: POST
+    path: /campaigns/trigger
+    inputs:
+      - { name: campaign_id, label: "The triggered campaign's id", kind: number, required: true }
+      - { name: list_ids, label: "Send to these lists (ids)", kind: list, required: true }
+      - { name: suppression_list_ids, label: "But not to anyone on these lists (ids)", kind: list }
+      - { name: data_fields, label: "Values for the template (as JSON)", kind: record }
+      - { name: allow_repeat_marketing_sends, label: "Send it even to those who got this campaign before", kind: boolean }
+    send:
+      campaignId: '{{ input.campaign_id }}'
+      listIds: '{{ input.list_ids }}'
+      suppressionListIds: '{{ input.suppression_list_ids }}'
+      dataFields: '{{ input.data_fields }}'
+      allowRepeatMarketingSends: '{{ input.allow_repeat_marketing_sends }}'
+    output: *done
+  trigger_journey:
+    label: Start a journey for a user
+    description: A journey (workflow) of Iterable started for one user, or for everyone on a list, with values it can read.
+    write: true
+    method: POST
+    path: /workflows/triggerWorkflow
+    inputs:
+      - { name: workflow_id, label: "The journey's id", kind: number, required: true }
+      - { name: email, label: "For this user's email (or a user id or list below)" }
+      - { name: user_id, label: "For this user id" }
+      - { name: list_id, label: "Or for everyone on this list (its id)", kind: number }
+      - { name: data_fields, label: "Values the journey can read (as JSON)", kind: record }
+    send:
+      workflowId: '{{ input.workflow_id }}'
+      email: '{{ input.email }}'
+      userId: '{{ input.user_id }}'
+      listId: '{{ input.list_id }}'
+      dataFields: '{{ input.data_fields }}'
+    output: *done
+  list_templates:
+    label: List templates
+    description: The project's message templates - all, or those of one kind of message or campaign.
+    method: GET
+    path: /templates
+    inputs:
+      - { name: message_medium, label: "Only: Email, Push, InApp or SMS" }
+      - { name: template_type, label: "Only: Base, Blast, Triggered or Workflow" }
+    query: { messageMedium: '{{ input.message_medium }}', templateType: '{{ input.template_type }}', pageSize: "1000" }
+    items: value.templates
+    next: "size(value.templates) < 1000 ? null : {'page': (page == null ? 1 : int(page.page)) + 1}"
+    output: { templateId: number, name: text, messageTypeId: number, campaignId: number, clientTemplateId: text, creatorUserId: text, createdAt: text, updatedAt: text }

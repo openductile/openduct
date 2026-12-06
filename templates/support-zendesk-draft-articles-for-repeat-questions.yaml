@@ -1,0 +1,146 @@
+format: 2
+name: Draft help articles for the questions your Zendesk support keeps answering
+description: >-
+  Every Monday the tickets solved in the last 30 days are read and a model groups them by the question asked. A
+  question asked at least five times (counted here, not by the model) whose answer is not already in a help centre
+  article gets a draft article, written from your agents' own public answers to those tickets. Drafts go into the
+  help centre section you choose, unpublished, for an editor to check; a question drafted before is not drafted
+  again. The model reads tickets' subjects and text and agents' answers with email addresses, phone numbers,
+  greetings and signatures taken out. Needs: a Zendesk credential called zendesk (with the help centre turned on)
+  and an AI credential called model.
+category: Support
+trigger:
+  schedule: { every: week, on: [monday], at: "06:00", timezone: America/Toronto }
+# What a test runs on: an event as this trigger gives it.
+sample:
+  scheduled_at: "2026-11-30T11:00:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the section drafts go in, the permission group that may edit them, the language,
+      # and how often a question must have come.
+      section: '{{ "360001234567" }}'
+      editors: '{{ "3101" }}'
+      locale: '{{ "en-us" }}'
+      at_least: "{{ 5 }}"
+  - name: tickets
+    zendesk:
+      action: search_tickets
+      credential: zendesk
+      query: '{{ "status:solved solved>" & format_time(add_time(scheduled_at, -30, "days"), "%Y-%m-%d") }}'
+    retry: { attempts: 3, wait: 1m }
+  - name: questions
+    javascript:
+      state: true
+      code: |
+        const clean = (t) => {
+          let lines = String(t || "").split(/\r?\n/).map((l) => l.trim()).filter((l) => l && !l.startsWith(">"));
+          if (lines.length && /^(hi|hello|dear|hey|good (morning|afternoon)|hallo|bonjour|hola)\b/i.test(lines[0])) lines = lines.slice(1);
+          const end = lines.findIndex((l) => /^(regards|best|kind regards|best regards|many thanks|thanks|thank you|cheers|sincerely)\b/i.test(l));
+          if (end > 0) lines = lines.slice(0, end);
+          return lines.join(" ").replace(/[\w.+-]+@[\w-]+(\.[\w-]+)+/g, "[email]").replace(/\+?\d[\d\s().-]{7,}\d/g, "[phone]");
+        };
+        const list = (steps.tickets || []).slice(0, 400).map((t, i) => ({
+          n: i + 1, id: t.id, requester: t.requester_id, text: (t.subject || "") + " - " + clean(t.description).slice(0, 240),
+        }));
+        return { list, drafted: (state && state.drafted) || [] };
+  - where: "{{ CountRows(steps.questions.list) >= steps.settings.at_least }}"
+  - name: grouped
+    ai:
+      credential: model
+      system: >-
+        You group support tickets by the question the customer asked - the same question in different words is one.
+        Give each question a short plain title, as a customer would ask it, and the numbers of its tickets. Only
+        questions with at least two tickets. Leave out questions in the "already drafted" list.
+      prompt: >-
+        {{ "Already drafted: " & If(CountRows(steps.questions.drafted) = 0, "none", Concat(steps.questions.drafted, Value, "; ")) & Char(10) & Char(10) &
+           "Tickets:" & Char(10) & Concat(steps.questions.list, n & ". " & text, Char(10)) }}
+      schema:
+        type: object
+        properties:
+          questions:
+            type: array
+            maxItems: 30
+            items:
+              type: object
+              properties: { title: { type: string, maxLength: 120 }, numbers: { type: array, items: { type: integer } } }
+              required: [title, numbers]
+        required: [questions]
+      max_tokens: 3000
+      temperature: 0
+    retry: { attempts: 2, wait: 30s }
+  - name: frequent
+    javascript: |
+      const byN = Object.fromEntries(steps.questions.list.map((t) => [t.n, t]));
+      const used = new Set();
+      const frequent = (((steps.grouped.json || {}).questions) || []).map((q) => {
+        const items = (q.numbers || []).filter((n) => byN[n] && !used.has(n));
+        items.forEach((n) => used.add(n));
+        return { title: q.title, count: items.length, tickets: items.slice(0, 4).map((n) => ({ id: byN[n].id, requester: byN[n].requester })) };
+      }).filter((q) => q.count >= steps.settings.at_least && !steps.questions.drafted.includes(q.title))
+        .sort((a, b) => b.count - a.count).slice(0, 5);
+      return { list: frequent, remember: [...steps.questions.drafted, ...frequent.map((q) => q.title)].slice(-300) };
+  - name: drafts
+    for_each:
+      items: "{{ steps.frequent.list }}"
+      steps:
+        - name: articles
+          zendesk: { action: search_articles, credential: zendesk, query: "{{ item.title }}", locale: "{{ steps.settings.locale }}", limit: 3 }
+          retry: { attempts: 3, wait: 30s }
+        - name: threads
+          for_each:
+            items: "{{ item.tickets }}"
+            steps:
+              - name: comments
+                zendesk: { action: list_comments, credential: zendesk, ticket_id: "{{ item.id }}" }
+                retry: { attempts: 3, wait: 30s }
+              - name: answers
+                javascript: |
+                  const clean = (t) => String(t || "").replace(/[\w.+-]+@[\w-]+(\.[\w-]+)+/g, "[email]").replace(/\+?\d[\d\s().-]{7,}\d/g, "[phone]");
+                  return (steps.comments || []).filter((c) => c.public && c.author_id !== item.requester).map((c) => {
+                    let lines = clean(c.body).split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+                    if (lines.length && /^(hi|hello|dear|hey)\b/i.test(lines[0])) lines = lines.slice(1);
+                    const end = lines.findIndex((l) => /^(regards|best|kind regards|best regards|thanks|thank you|cheers)\b/i.test(l));
+                    if (end > 0) lines = lines.slice(0, end);
+                    return lines.join("\n").slice(0, 1500);
+                  }).join("\n---\n");
+        - name: write
+          ai:
+            credential: model
+            system: >-
+              You write help centre articles from a support team's own answers. First say whether one of the existing
+              articles already answers the question (covered). If not, write the article: a title as a customer would
+              search for it, then the answer in short steps or paragraphs as simple HTML (p, ol, ul, li, strong). Only
+              what the agents' answers say - nothing invented, no names, no ticket details.
+            prompt: >-
+              {{ "Question (asked " & item.count & " times): " & item.title & Char(10) & Char(10) & "Existing articles: " &
+                 If(CountRows(Coalesce(steps.articles, [])) = 0, "none", Concat(steps.articles, title, "; ")) & Char(10) & Char(10) &
+                 "The agents' answers:" & Char(10) & Concat(steps.threads, answers, Char(10) & "===" & Char(10)) }}
+            schema:
+              type: object
+              properties:
+                covered: { type: boolean }
+                title: { type: string, maxLength: 150 }
+                body_html: { type: string, maxLength: 8000 }
+              required: [covered]
+            max_tokens: 1500
+          retry: { attempts: 2, wait: 30s }
+        - name: save
+          if:
+            when: '{{ And(Not(Coalesce(steps.write.json.covered, true)), Not(IsBlank(steps.write.json.body_html))) }}'
+            then:
+              - name: article
+                zendesk:
+                  action: create_article
+                  credential: zendesk
+                  section_id: "{{ steps.settings.section }}"
+                  permission_group_id: "{{ steps.settings.editors }}"
+                  locale: "{{ steps.settings.locale }}"
+                  title: "{{ Coalesce(steps.write.json.title, item.title) }}"
+                  body: >-
+                    {{ steps.write.json.body_html & "<p><em>Drafted by a model from " & item.count & " answered tickets - check before publishing.</em></p>" }}
+                retry: { attempts: 3, wait: 30s }
+  # A question drafted, or found already covered, is not taken up again.
+  - name: remember
+    state:
+      set: { drafted: "{{ steps.frequent.remember }}" }

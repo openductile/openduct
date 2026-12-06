@@ -1,0 +1,226 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Beeminder, written by hand from Beeminder's own API reference (https://api.beeminder.com/; its source,
+# github.com/beeminder/apidocs at 21e92e36bc15, source/index.html.md and source/includes/_errors.md), read 2026-11-28.
+format: 2
+app: beeminder
+name: Beeminder
+category: productivity
+description: Goals of a Beeminder account and their datapoints, read, added, changed and removed.
+docs: "https://api.beeminder.com/"
+hosts: [www.beeminder.com]
+base_url: "https://www.beeminder.com/api/v1"
+sign_in:
+  - id: beeminder
+    label: "A personal auth token"
+    fields:
+      - { name: username, label: "Your Beeminder user name" }
+      - { name: auth_token, label: "Your personal auth token (signed in, open https://www.beeminder.com/api/v1/auth_token.json)", secret: true }
+    query: { auth_token: '{{ credential.auth_token }}' }
+# Beeminder says what went wrong in errors; adding many datapoints answers a list of them, which is no refusal.
+error: "type(value) == map && 'errors' in value && type(value.errors) == string ? value.errors : null"
+default_action: create_datapoint
+actions:
+  get_user:
+    label: "Look up my account"
+    description: "The account: its time zone, when it last changed, and the names of its goals."
+    method: GET
+    path: '/users/{{ credential.username }}.json'
+    output: { username: text, timezone: text, updated_at: number, goals: list, deadbeat: boolean, urgency_load: number }
+  list_goals:
+    label: "List goals"
+    description: "The account's goals, the most urgent first."
+    method: GET
+    path: '/users/{{ credential.username }}/goals.json'
+    query: &emaciated { emaciated: "true" }
+    items: value
+    output: &goal { id: text, slug: text, title: text, fineprint: text, goal_type: text, yaxis: text, goaldate: number, goalval: number, rate: number, runits: text, losedate: number, safebuf: number, limsum: text, pledge: number, curval: number, lastday: number, numpts: number, autodata: text, queued: boolean, secret: boolean, datapublic: boolean, frozen: boolean, won: boolean, lost: boolean, colorkey: text, graph_url: text, thumb_url: text, svg_url: text, updated_at: number }
+  list_archived_goals:
+    label: "List archived goals"
+    description: "The account's goals that were archived."
+    method: GET
+    path: '/users/{{ credential.username }}/goals/archived.json'
+    query: *emaciated
+    items: value
+    output: *goal
+  get_goal:
+    label: "Look up a goal"
+    description: "One goal: its target, its rate, when it derails and how much buffer is left; with its datapoints if asked."
+    method: GET
+    path: '/users/{{ credential.username }}/goals/{{ input.goal }}.json'
+    inputs:
+      - &goal_slug { name: goal, label: "The goal's name in its address (weight for beeminder.com/alice/weight)", required: true }
+      - { name: datapoints, label: "With its datapoints", kind: boolean }
+    query: { datapoints: '{{ input.datapoints }}', emaciated: "true" }
+    output: *goal
+  create_goal:
+    label: "Add a goal"
+    description: "A new goal. Exactly two of its end date, end value and rate are given; Beeminder works out the third."
+    write: true
+    method: POST
+    path: '/users/{{ credential.username }}/goals.json'
+    body: form
+    inputs:
+      - { name: slug, label: "Its name in its address, such as exercise", required: true }
+      - { name: title, label: "Its title", required: true }
+      - { name: goal_type, label: "Its kind: hustler (do more), biker (odometer), fatloser (weight loss), gainer (gain weight), inboxer (inbox fewer), drinker (do less) or custom", required: true }
+      - { name: gunits, label: "What is counted, such as workouts", required: true }
+      - { name: goaldate, label: "When it ends, as seconds since 1970 (or null)" }
+      - { name: goalval, label: "The value to reach (or null)" }
+      - { name: rate, label: "Its rate, in the goal's rate units (or null)" }
+      - { name: initval, label: "The value it starts from today (0 when empty)", kind: number }
+      - { name: secret, label: "Only you may see it", kind: boolean }
+      - { name: datapublic, label: "Anyone may see its datapoints", kind: boolean }
+      - { name: datasource, label: "Where its data comes from: api, or the name Beeminder gives another source" }
+      - { name: dryrun, label: "Only try it: no goal is made", kind: boolean }
+    send: { slug: '{{ input.slug }}', title: '{{ input.title }}', goal_type: '{{ input.goal_type }}', gunits: '{{ input.gunits }}', goaldate: '{{ input.goaldate }}', goalval: '{{ input.goalval }}', rate: '{{ input.rate }}', initval: '{{ input.initval }}', secret: '{{ input.secret }}', datapublic: '{{ input.datapublic }}', datasource: '{{ input.datasource }}', dryrun: '{{ input.dryrun }}' }
+    output: *goal
+  update_goal:
+    label: "Change a goal"
+    description: "A goal's title, axis label, graph dates, privacy or data source given anew."
+    write: true
+    method: PUT
+    path: '/users/{{ credential.username }}/goals/{{ input.goal }}.json'
+    body: form
+    inputs:
+      - *goal_slug
+      - { name: title, label: "Its new title" }
+      - { name: yaxis, label: "The label of the graph's y-axis" }
+      - { name: tmin, label: "The graph's first day, as yyyy-mm-dd" }
+      - { name: tmax, label: "The graph's last day, as yyyy-mm-dd" }
+      - { name: secret, label: "Only you may see it", kind: boolean }
+      - { name: datapublic, label: "Anyone may see its datapoints", kind: boolean }
+      - { name: datasource, label: "Where its data comes from: api, or the name Beeminder gives another source" }
+    send: { title: '{{ input.title }}', yaxis: '{{ input.yaxis }}', tmin: '{{ input.tmin }}', tmax: '{{ input.tmax }}', secret: '{{ input.secret }}', datapublic: '{{ input.datapublic }}', datasource: '{{ input.datasource }}' }
+    output: *goal
+  refresh_graph:
+    label: "Refresh a goal's graph"
+    description: "Asks Beeminder to fetch a goal's automatic data again and redraw its graph, as the refresh button does. Use it sparingly."
+    write: true
+    method: GET
+    path: '/users/{{ credential.username }}/goals/{{ input.goal }}/refresh_graph.json'
+    inputs: [*goal_slug]
+    result: "{'queued': value}"
+    output: { queued: boolean }
+  ratchet_goal:
+    label: "Ratchet a goal"
+    description: "Makes a goal harder by cutting its safety buffer down to the days (or, for a do-less goal, the units) given."
+    write: true
+    method: POST
+    path: '/users/{{ credential.username }}/goals/{{ input.goal }}/ratchet.json'
+    body: form
+    inputs:
+      - *goal_slug
+      - { name: newsafety, label: "The buffer to keep: days for a do-more goal, units for a do-less goal", required: true, kind: number }
+      - { name: beemergency, label: "Yes, cut it to nothing (needed when the buffer to keep is 0)", kind: boolean }
+    send: { newsafety: '{{ input.newsafety }}', beemergency: '{{ input.beemergency }}' }
+    output: *goal
+  stepdown_goal:
+    label: "Step down a goal's pledge"
+    description: "Lowers a goal's pledge by one level, a week from now."
+    write: true
+    method: POST
+    path: '/users/{{ credential.username }}/goals/{{ input.goal }}/stepdown.json'
+    body: none
+    inputs: [*goal_slug]
+    output: *goal
+  cancel_stepdown:
+    label: "Cancel a pledge step-down"
+    description: "Stops a pledge step-down that is waiting; the pledge stays as it is."
+    write: true
+    method: POST
+    path: '/users/{{ credential.username }}/goals/{{ input.goal }}/cancel_stepdown.json'
+    body: none
+    inputs: [*goal_slug]
+    output: *goal
+  list_datapoints:
+    label: "List a goal's datapoints"
+    description: "The datapoints of a goal, the newest first; only so many if said."
+    method: GET
+    path: '/users/{{ credential.username }}/goals/{{ input.goal }}/datapoints.json'
+    inputs:
+      - *goal_slug
+      - { name: sort, label: "In the order of this attribute, largest first, such as timestamp or updated_at (id when empty)" }
+      - { name: count, label: "At most this many (all when empty)", kind: number }
+    query: { sort: '{{ input.sort }}', count: '{{ input.count }}' }
+    items: value
+    output: &datapoint { id: text, timestamp: number, daystamp: text, value: number, comment: text, updated_at: number, requestid: text, origin: text, creator: text, is_dummy: boolean, is_initial: boolean, created_at: text }
+  create_datapoint:
+    label: "Add a datapoint"
+    description: "A new value on a goal, for now or the time or day given. With a request id it is safe to send again: the same one is not added twice."
+    write: true
+    method: POST
+    path: '/users/{{ credential.username }}/goals/{{ input.goal }}/datapoints.json'
+    body: form
+    inputs:
+      - *goal_slug
+      - { name: value, label: "The value", required: true, kind: number }
+      - { name: comment, label: "A comment" }
+      - { name: timestamp, label: "When, as seconds since 1970 (now when empty)", kind: number }
+      - { name: daystamp, label: "Or the day, as yyyymmdd" }
+      - { name: requestid, label: "A request id of your own: the same one changes the datapoint instead of adding another" }
+    send: { value: '{{ input.value }}', comment: '{{ input.comment }}', timestamp: '{{ input.timestamp }}', daystamp: '{{ input.daystamp }}', requestid: '{{ input.requestid }}' }
+    output: *datapoint
+  create_datapoints:
+    label: "Add many datapoints"
+    description: "Several values added to a goal at once."
+    write: true
+    method: POST
+    path: '/users/{{ credential.username }}/goals/{{ input.goal }}/datapoints/create_all.json'
+    body: form
+    inputs:
+      - *goal_slug
+      - { name: datapoints, label: "The datapoints as JSON text, such as [{\"value\": 2, \"comment\": \"run\"}, {\"value\": 1}]", required: true }
+    send: { datapoints: '{{ input.datapoints }}' }
+    result: "type(value) == list ? {'successes': value, 'errors': []} : value"
+    output: { successes: list, errors: list }
+  update_datapoint:
+    label: "Change a datapoint"
+    description: "A datapoint's value, time or comment given anew."
+    write: true
+    method: PUT
+    path: '/users/{{ credential.username }}/goals/{{ input.goal }}/datapoints/{{ input.datapoint_id }}.json'
+    body: form
+    inputs:
+      - *goal_slug
+      - &datapoint_id { name: datapoint_id, label: "The datapoint's id", required: true }
+      - { name: value, label: "Its new value", kind: number }
+      - { name: comment, label: "Its new comment" }
+      - { name: timestamp, label: "Its new time, as seconds since 1970", kind: number }
+    send: { value: '{{ input.value }}', comment: '{{ input.comment }}', timestamp: '{{ input.timestamp }}' }
+    output: *datapoint
+  delete_datapoint:
+    label: "Delete a datapoint"
+    description: "A datapoint removed from a goal; gives the one removed."
+    write: true
+    method: DELETE
+    path: '/users/{{ credential.username }}/goals/{{ input.goal }}/datapoints/{{ input.datapoint_id }}.json'
+    inputs: [*goal_slug, *datapoint_id]
+    output: *datapoint
+  create_charge:
+    label: "Charge myself"
+    description: "Charges the account's card an amount in US dollars, with a note saying why. It takes real money unless it is only tried."
+    write: true
+    method: POST
+    path: /charges.json
+    body: form
+    inputs:
+      - { name: amount, label: "The amount in US dollars (at least 1.00)", required: true, kind: number }
+      - { name: note, label: "Why" }
+      - { name: dryrun, label: "Only try it: nothing is charged", kind: boolean }
+    send: { user_id: '{{ credential.username }}', amount: '{{ input.amount }}', note: '{{ input.note }}', dryrun: '{{ input.dryrun }}' }
+    output: { id: text, amount: number, note: text, username: text }
+triggers:
+  new_datapoint:
+    label: "A new datapoint on a goal"
+    description: "Each datapoint added to a goal, asked for every few minutes."
+    inputs:
+      - { name: goal, label: "The goal's name in its address (weight for beeminder.com/alice/weight)", required: true }
+    poll:
+      method: GET
+      path: '/users/{{ credential.username }}/goals/{{ input.goal }}/datapoints.json'
+      query: { sort: id, count: "100" }
+      items: value
+      newest_first: true
+      id: item.id
+      every: 5m

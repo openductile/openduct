@@ -1,0 +1,153 @@
+format: 2
+name: A weekly TrueNAS storage report by email, with anything failing first
+description: >-
+  Every Monday morning you get one email about your TrueNAS: first anything that needs you - a pool that is not
+  healthy (degraded, faulted, a scrub that found errors), a share whose newest snapshot is older than it should be,
+  and every alert TrueNAS is showing at warning level or above, such as a disk's errors or a failed replication or
+  cloud sync, most serious first - then each pool's status and how full it is, with a warning past 80%, and each
+  share's newest snapshot. The subject says at once whether all is well, and a TrueNAS that cannot be read is said
+  too. It reads TrueNAS with its own API client, midclt, over its WebSocket API (its REST API is going away).
+  Nothing is sent to a model. Needs: TrueNAS's API client on the OpenDuct machine (pip install
+  git+https://github.com/truenas/api_client.git@<your TrueNAS's version tag>), OpenDuct started with
+  --allow-commands --script-shell sh=/bin/sh (a short script runs midclt, so the key is in no record), a bearer
+  credential called truenas holding the API key of a user with the Read-only Administrator role as its token,
+  TrueNAS's address with a certificate the OpenDuct machine trusts, and a Gmail credential called gmail.
+category: Operations
+trigger:
+  schedule: { cron: "0 8 * * 1", timezone: Europe/Amsterdam }
+sample: {}
+steps:
+  - name: settings
+    set:
+      # Change these to your own.
+      midclt: '{{ "/usr/local/bin/midclt" }}'
+      # wss:// only: TrueNAS revokes an API key that is sent without encryption.
+      api: '{{ "wss://nas.harbourworks.example/api/current" }}'
+      # TrueNAS 26 and later: the user the API key belongs to. Empty for 25.10 and before.
+      key_user: '{{ "" }}'
+      to: '{{ "it@harbourworks.example" }}'
+      # The shares (datasets) whose snapshots to check, and how old their newest snapshot may be.
+      shares: '{{ ["tank/office", "tank/photos"] }}'
+      snapshot_hours: "{{ 26 }}"
+      full_warning: "{{ 80 }}"
+      time_zone: '{{ "Europe/Amsterdam" }}'
+  - name: read
+    command:
+      shell: sh
+      script: |
+        # $1 midclt, $2 TrueNAS's API address, $3 the key's user (TrueNAS 26 and later). The key is TRUENAS_KEY.
+        M="$1"; URI="$2"; WHO="$3"
+        call() {
+          if [ -n "$WHO" ]; then "$M" -u "$URI" -U "$WHO" -K "$TRUENAS_KEY" call "$@"
+          else "$M" -u "$URI" -K "$TRUENAS_KEY" call "$@"; fi
+        }
+        pools=$(call pool.query) || exit 1
+        alerts=$(call alert.list) || exit 1
+        snapshots=$(call pool.snapshot.query '[]' '{"extra": {"properties": ["creation"]}}') || exit 1
+        printf '{"pools": %s, "alerts": %s, "snapshots": %s}\n' "$pools" "$alerts" "$snapshots"
+      args: ["{{ steps.settings.midclt }}", "{{ steps.settings.api }}", "{{ steps.settings.key_user }}"]
+      secrets: { TRUENAS_KEY: truenas.token }
+      timeout: 3m
+      max_output: 8MB
+      fail_on_exit: false
+      # What a test run gives instead: two pools, one degraded, two alerts that need you and one that does not.
+      sample:
+        exit_code: 0
+        stderr: ""
+        stdout: >-
+          {"pools": [{"name": "tank", "status": "DEGRADED", "healthy": false, "warning": false, "status_code": "DEGRADED",
+          "status_detail": "One or more devices are faulted in response to persistent errors.", "size": 15994458210304,
+          "allocated": 11195813675008, "free": 4798644535296, "scan": {"state": "FINISHED", "errors": 0}},
+          {"name": "apps", "status": "ONLINE", "healthy": true, "warning": false, "status_code": null, "status_detail": null,
+          "size": 998579896320, "allocated": 312470618112, "free": 686109278208, "scan": {"state": "FINISHED", "errors": 0}}],
+          "alerts": [{"id": "a1", "klass": "SMART", "level": "CRITICAL", "formatted": "Device: /dev/sdc [SAT], 8 Currently unreadable (pending) sectors.", "dismissed": false},
+          {"id": "a2", "klass": "CloudSyncTaskFailed", "level": "ERROR", "formatted": "Cloud sync task <b>Offsite photos</b> failed.", "dismissed": false},
+          {"id": "a3", "klass": "NewVersionAvailable", "level": "INFO", "formatted": "A new version is available.", "dismissed": false}],
+          "snapshots": [{"name": "tank/office@auto-2026-12-04_00-00", "dataset": "tank/office", "pool": "tank",
+          "properties": {"creation": {"value": "Fri Dec  4 00:00 2026", "rawvalue": "1796342400", "source": "NONE", "parsed": null}}},
+          {"name": "tank/office@auto-2026-12-03_00-00", "dataset": "tank/office", "pool": "tank",
+          "properties": {"creation": {"value": "Thu Dec  3 00:00 2026", "rawvalue": "1796256000", "source": "NONE", "parsed": null}}},
+          {"name": "tank/photos@auto-2026-11-20_00-00", "dataset": "tank/photos", "pool": "tank",
+          "properties": {"creation": {"value": "Fri Nov 20 00:00 2026", "rawvalue": "1795132800", "source": "NONE", "parsed": null}}}]}
+  # What TrueNAS said, and each share's newest snapshot.
+  - name: got
+    javascript: |
+      let all;
+      try { all = JSON.parse(steps.read.stdout); } catch (e) { all = null; }
+      if (steps.read.exit_code !== 0 || !all || !Array.isArray(all.pools)) {
+        const why = ((steps.read.stderr || "") + " " + (steps.read.stdout || "")).trim().split("\n")[0];
+        return { ok: false, why: why.slice(0, 300) || "midclt gave no reason" };
+      }
+      const newest = {};
+      for (const s of all.snapshots || []) {
+        const at = parseInt(((s.properties || {}).creation || {}).rawvalue, 10);
+        if (at && (!newest[s.dataset] || at > newest[s.dataset])) newest[s.dataset] = at;
+      }
+      const shares = (steps.settings.shares || []).map((d) => ({
+        dataset: d,
+        at: newest[d] || null,
+        hours: newest[d] ? Math.floor((Date.now() / 1000 - newest[d]) / 3600) : null,
+      }));
+      return { ok: true, pools: all.pools, alerts: all.alerts || [], shares };
+  - name: unreadable
+    if:
+      when: "{{ Not(steps.got.ok) }}"
+      then:
+        - gmail:
+            action: send_email
+            credential: gmail
+            to: "{{ steps.settings.to }}"
+            subject: "TrueNAS this week: it could not be read"
+            text: >-
+              {{ "This week's report could not be made: TrueNAS could not be read at " & steps.settings.api & "." &
+              Char(10) & Char(10) & "What midclt said: " & steps.got.why & Char(10) & Char(10) &
+              "Check that TrueNAS is up, that the API key still exists in TrueNAS and that this address is right." }}
+          retry: { attempts: 3, wait: 30s }
+        - stop: {}
+  - name: findings
+    set:
+      sick: '{{ Filter(steps.got.pools As p, Or(Not(p.healthy), p.warning, Coalesce(p.scan.errors, 0) > 0)) }}'
+      # Alerts not dismissed, at warning level or above, the most serious first.
+      alerts: >-
+        {{ Sort(ForAll(Filter(steps.got.alerts As a, And(Not(Coalesce(a.dismissed, false)),
+        Or(a.level = "WARNING", a.level = "ERROR", a.level = "CRITICAL", a.level = "ALERT", a.level = "EMERGENCY"))) As a,
+        { level: a.level, rank: Switch(a.level, "EMERGENCY", 5, "ALERT", 4, "CRITICAL", 3, "ERROR", 2, 1),
+          text: Trim(regex_replace(Coalesce(a.formatted, a.text, a.klass), "<[^>]+>", "")) }), rank, "desc") }}
+      used: >-
+        {{ ForAll(steps.got.pools As p, { name: p.name, status: p.status,
+           percent: If(Coalesce(p.size, 0) = 0, 0, Round(100 * Coalesce(p.allocated, 0) / p.size, 0)),
+           free_tb: Round(Coalesce(p.free, 0) / 1000000000000, 2) }) }}
+      full: >-
+        {{ ForAll(Filter(steps.got.pools As p, And(Coalesce(p.size, 0) > 0, 100 * Coalesce(p.allocated, 0) / p.size >= steps.settings.full_warning)) As p,
+        { name: p.name, percent: Round(100 * Coalesce(p.allocated, 0) / p.size, 0), free_tb: Round(Coalesce(p.free, 0) / 1000000000000, 2) }) }}
+      stale: "{{ Filter(steps.got.shares As s, Or(IsBlank(s.hours), s.hours > steps.settings.snapshot_hours)) }}"
+      shares: >-
+        {{ ForAll(steps.got.shares As s, { dataset: s.dataset,
+           newest: If(IsBlank(s.at), "no snapshot", format_time(from_unix(s.at), "%a %d %b %H:%M", steps.settings.time_zone)) }) }}
+  - name: report
+    set:
+      problems: "{{ CountRows(steps.findings.sick) + CountRows(steps.findings.stale) + CountRows(steps.findings.alerts) + CountRows(steps.findings.full) }}"
+      text: >-
+        {{ If(CountRows(steps.findings.sick) + CountRows(steps.findings.stale) + CountRows(steps.findings.alerts) + CountRows(steps.findings.full) = 0,
+        "Nothing needs you this week." & Char(10),
+        "NEEDS YOU" & Char(10) &
+        Concat(steps.findings.sick As p, "- Pool " & p.name & " is " & p.status & If(IsBlank(p.status_detail), "", ": " & p.status_detail) &
+          If(Coalesce(p.scan.errors, 0) > 0, " (the last scrub found " & p.scan.errors & " errors)", "") & Char(10), "") &
+        Concat(steps.findings.stale As s, "- Share " & s.dataset & If(IsBlank(s.hours), " has no snapshot at all",
+          " has had no snapshot for " & If(s.hours >= 48, RoundDown(s.hours / 24, 0) & " days", s.hours & " hours")) & Char(10), "") &
+        Concat(steps.findings.alerts As a, "- " & a.level & ": " & a.text & Char(10), "") &
+        Concat(steps.findings.full As u, "- Pool " & u.name & " is " & u.percent & "% full (" & u.free_tb & " TB free)" & Char(10), "")) &
+        Char(10) & "POOLS" & Char(10) &
+        Concat(steps.findings.used As u, "- " & u.name & ": " & u.status & ", " & u.percent & "% used, " & u.free_tb & " TB free", Char(10)) &
+        If(CountRows(steps.findings.shares) = 0, "", Char(10) & Char(10) & "NEWEST SNAPSHOTS" & Char(10) &
+        Concat(steps.findings.shares As s, "- " & s.dataset & ": " & s.newest, Char(10))) }}
+  - name: sent
+    gmail:
+      action: send_email
+      credential: gmail
+      to: "{{ steps.settings.to }}"
+      subject: >-
+        {{ If(steps.report.problems = 0, "TrueNAS this week: all well",
+        "TrueNAS this week: " & steps.report.problems & If(steps.report.problems = 1, " thing needs", " things need") & " you") }}
+      text: "{{ steps.report.text }}"
+    retry: { attempts: 3, wait: 30s }

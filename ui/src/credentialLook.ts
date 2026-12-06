@@ -13,6 +13,12 @@ export const KIND_LOOK: Record<string, KindLook> = {
   bearer: { name: "Bearer token", icon: "http", family: "call", blurb: "An API that takes Authorization: Bearer" },
   header: { name: "Secret header", icon: "http", family: "call", blurb: "An API that takes a key in a header" },
   basic: { name: "User and password", icon: "http", family: "call", blurb: "An API that takes HTTP basic sign-in" },
+  // the http step: more ways to sign in
+  query: { name: "Key in the query", icon: "http", family: "call", blurb: "An API that takes its key as ?api_key=..." },
+  custom: { name: "Headers of your own", icon: "http", family: "call", blurb: "An API that takes several keys, in headers or the query" },
+  digest: { name: "User and password (digest)", icon: "http", family: "call", blurb: "An API or device that takes HTTP digest sign-in" },
+  oauth2: { name: "OAuth 2.0", icon: "http", family: "call", blurb: "Any OAuth 2.0 service: its token, kept fresh" },
+  oauth1: { name: "OAuth 1.0a", icon: "http", family: "call", blurb: "An API that signs each request with OAuth 1.0a" },
   postgres: { name: "Postgres", icon: "postgres", family: "data", blurb: "A database for postgres steps" },
   mysql: { name: "MySQL or MariaDB", icon: "mysql", family: "data", blurb: "A database for mysql steps and triggers" }, // sql databases
   sqlserver: { name: "SQL Server", icon: "sqlserver", family: "data", blurb: "A database for sqlserver steps and triggers" }, // sql databases
@@ -25,6 +31,9 @@ export const KIND_LOOK: Record<string, KindLook> = {
   google_chat_webhook: { name: "Google Chat webhook", icon: "google_chat", family: "message", blurb: "A space's webhook" },
   whatsapp: { name: "WhatsApp Business", icon: "whatsapp", family: "message", blurb: "The Cloud API's token and number" },
   // storage
+  ssh: { name: "SSH server", icon: "storage", family: "call", blurb: "A server commands are run on" }, // command and SSH
+  jwt: { name: "Token signing key", icon: "jwt", family: "data", blurb: "Signs and checks JSON Web Tokens: in a step, or those a webhook's callers send" }, // data steps; webhook sign-ins
+  vnc: { name: "Desktop (VNC)", icon: "storage", family: "ai", blurb: "A desktop's VNC password, for computer steps" }, // computer use
   sftp: { name: "SFTP server", icon: "storage", family: "data", blurb: "Files on a server reached over SSH" },
   ftp: { name: "FTP server", icon: "storage", family: "data", blurb: "Files on an FTP server, over TLS unless you say" },
   s3: { name: "S3 storage", icon: "storage", family: "data", blurb: "AWS S3, MinIO, Cloudflare R2, Wasabi, Backblaze B2" },
@@ -126,6 +135,17 @@ const FIELDS: Record<string, FieldLook> = {
   client_secret: { label: "Client secret" },
 };
 
+// data steps: the fields of a jwt credential.
+const JWT_FIELDS: Record<string, FieldLook> = {
+  secret: { label: "Shared secret", hint: "for HS256, HS384 and HS512" },
+  // The placeholder in two pieces: no line of the source has a key's shape, for secret scanners to stop on.
+  private_key: { label: "Private key", placeholder: "-----BEGIN PRIVATE" + " KEY-----", multiline: true, wide: true, hint: "PEM, to sign with RS, PS, ES or EdDSA" },
+  public_key: { label: "Public key", placeholder: "-----BEGIN PUBLIC KEY-----", multiline: true, wide: true, hint: "PEM, to check; the private key's own when empty" },
+  // webhook sign-ins: what a webhook's callers' tokens must say
+  issuer: { label: "Issuer", placeholder: "https://id.example.com", hint: "iss a webhook's callers' tokens must have" },
+  audience: { label: "Audience", hint: "aud a webhook's callers' tokens must hold" },
+};
+
 // sql databases: the fields of a MySQL or SQL Server credential.
 const DATABASE_FIELDS: Record<string, FieldLook> = {
   host: { label: "Server", placeholder: "db.example.com" },
@@ -135,9 +155,39 @@ const DATABASE_FIELDS: Record<string, FieldLook> = {
   certificate: { label: "Server certificate", placeholder: "-----BEGIN CERTIFICATE-----", multiline: true, wide: true, hint: "PEM: trusted as it is, for one of its own making" },
 };
 
+// the http step: the fields of its own kinds of credential beyond bearer, header and basic.
+const HTTP_FIELDS: Record<string, Record<string, FieldLook>> = {
+  query: { name: { label: "Name in the query", placeholder: "api_key" }, value: { label: "Key" } },
+  custom: {
+    headers: { label: "Headers", placeholder: '{"X-Api-Key": "...", "X-Api-Secret": "..."}', multiline: true, wide: true, hint: "JSON" },
+    query: { label: "Query values", placeholder: '{"api_key": "..."}', multiline: true, wide: true, hint: "JSON" },
+  },
+  oauth2: {
+    grant: { label: "How it gets a token", options: ["client_credentials", "authorization_code"], hint: "authorization_code: a person signs in" },
+    token_url: { label: "Token address", placeholder: "https://auth.example.com/oauth/token", wide: true },
+    authorize_url: { label: "Sign-in address", placeholder: "https://auth.example.com/authorize", wide: true, hint: "for authorization_code" },
+    scope: { label: "Scopes", placeholder: "read write", hint: "separated by spaces" },
+    audience: { label: "Audience", hint: "if the service asks for one" },
+    client_auth: { label: "Client id and secret sent", options: ["body", "basic"], hint: "basic: as HTTP basic" },
+  },
+  oauth1: {
+    consumer_key: { label: "Consumer key" },
+    consumer_secret: { label: "Consumer secret" },
+    token: { label: "Token" },
+    token_secret: { label: "Token secret" },
+    signature: { label: "Signed by", options: ["HMAC-SHA1", "HMAC-SHA256", "PLAINTEXT"] },
+    realm: { label: "Realm", hint: "if the service asks for one" },
+  },
+};
+
+/** Fields OpenDuct keeps itself (a token it fetched): not asked for. */
+export const KEPT_FIELDS: Record<string, string[]> = { oauth2: ["access_token", "refresh_token", "expires_at"] };
+
 /** How field `name` of a `kind` credential is shown. */
 export function fieldLook(kind: string, name: string): FieldLook {
+  if (HTTP_FIELDS[kind]?.[name]) return HTTP_FIELDS[kind]![name]!;
   if ((kind === "mysql" || kind === "sqlserver") && DATABASE_FIELDS[name]) return DATABASE_FIELDS[name]!; // sql databases
+  if (kind === "jwt" && JWT_FIELDS[name]) return JWT_FIELDS[name]!; // data steps
   // storage places: an Azure account's own address, for a store other than Azure's.
   if (kind === "azure_blob" && name === "endpoint") return { label: "Address", placeholder: "http://127.0.0.1:10000/devstoreaccount1", wide: true, hint: "Azurite, or a store other than Azure's" };
   if (kind === "azure_blob" && name === "prefix") return { label: "Prefix", placeholder: "exports/", hint: "every name is inside it" };

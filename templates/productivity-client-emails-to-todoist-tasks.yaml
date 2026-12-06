@@ -1,3 +1,4 @@
+format: 2
 name: Turn clients' e-mails into Todoist tasks
 description: >-
   Press Run when you sit down to plan: the unread mail of the last two days under your Gmail label clients is read,
@@ -18,11 +19,11 @@ steps:
   # At most 25 a run: a long holiday's backlog is taken in pieces.
   - name: some
     list:
-      items: steps.unread
+      items: '{{ steps.unread }}'
       limit: 25
   - name: each
     for_each:
-      items: steps.some
+      items: '{{ steps.some }}'
       steps:
         - name: mail
           gmail:
@@ -33,7 +34,8 @@ steps:
         - name: about
           set:
             subject: >-
-              has(steps.mail.payload) ? steps.mail.payload.headers.filter(h, h.name.lowerAscii() == 'subject').map(h, h.value).join(' ') : ''
+              {{ If(Not(IsMissing(steps.mail.payload)), Concat(ForAll(Filter(steps.mail.payload.headers As h,
+              Lower(h.name) = "subject") As h, h.value), Value, " "), "") }}
         - name: ask
           extract:
             credential: model
@@ -47,7 +49,7 @@ steps:
               - { name: urgent, type: boolean, description: "the client says it is urgent or blocking" }
         - name: add
           if:
-            when: steps.ask.json.task != null && steps.ask.json.task != ''
+            when: '{{ And(steps.ask.json.task <> Blank(), steps.ask.json.task <> "") }}'
             then:
               - name: task
                 http:
@@ -59,7 +61,7 @@ steps:
                     description: "From the e-mail: {{ steps.about.subject }}"
                     due_date: "{{ steps.ask.json.due }}"
                     # Todoist's 4 is its most urgent.
-                    priority: "{{ steps.ask.json.urgent == true ? 4 : 1 }}"
+                    priority: "{{ If((steps.ask.json.urgent = true), 4, 1) }}"
                     labels: [email]
                   sample: { id: "6X7rM8997g3RQmvh", content: Send the revised quote, url: "https://app.todoist.com/app/task/6X7rM8997g3RQmvh" }
                 retry: { attempts: 3, wait: 10s }

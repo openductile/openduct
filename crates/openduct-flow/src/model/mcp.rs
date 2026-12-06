@@ -42,7 +42,7 @@ impl Reader {
             .get("url")
             .ok_or_else(|| format!("{at}.url: the MCP server's address, as https://tools.example.com/mcp"))?;
         if let Some(written) = address.as_str()
-            && !written.contains("{{")
+            && !crate::template::is_worked_out(written)
             && !(written.starts_with("https://") || written.starts_with("http://"))
         {
             return Err(format!(
@@ -66,7 +66,7 @@ impl Reader {
             Some(a @ (Json::Object(_) | Json::String(_))) => Some(self.tree(a, &format!("{at}.arguments"))?),
             Some(_) => {
                 return Err(format!(
-                    "{at}.arguments: a record of the tool's arguments, each a value or text with {{{{ }}}}"
+                    "{at}.arguments: a record of the tool's arguments, each a value, text or a formula"
                 ));
             }
         };

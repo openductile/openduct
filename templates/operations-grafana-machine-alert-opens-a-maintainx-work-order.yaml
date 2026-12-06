@@ -1,0 +1,103 @@
+format: 2
+name: Open a MaintainX work order when Grafana sees a machine going wrong
+description: >-
+  When a Grafana alert fires on a machine - vibration on a compressor, temperature on a freezer, pressure on a pump -
+  a work order is opened in MaintainX on that asset: titled "Compressor 2: Vibration high", high priority when the
+  alert is critical and medium otherwise, with the reading that tripped it, the summary from the alert rule and a link
+  to the graph. The technician gets the job in the app they already work in, instead of a chart nobody was watching.
+  Grafana repeats a firing alert every few hours: the same alert opens no second work order. When it clears, the work
+  order gets a comment saying when, and stays for the technician to close. Each alert rule carries the labels asset
+  (the machine's name) and maintainx_asset_id (its id in MaintainX), and severity. Nothing is sent to a model. Needs:
+  a MaintainX credential called maintainx, and a Grafana webhook contact point pointed at this workflow's address,
+  with its token as the Authorization header's credentials (scheme Bearer).
+category: Operations
+trigger:
+  webhook: { token: "" }
+# What a test runs on: a notification as Grafana's webhook contact point sends it.
+sample:
+  receiver: maintenance
+  status: firing
+  orgId: 1
+  alerts:
+    - status: firing
+      labels: { alertname: Vibration high, asset: Compressor 2, maintainx_asset_id: "963", severity: critical, site: Hall B }
+      annotations:
+        summary: Vibration on Compressor 2 above 9 mm/s for 5 minutes
+        runbook_url: https://wiki.example.com/runbooks/compressor-vibration
+      startsAt: "2026-12-04T09:12:00Z"
+      endsAt: "0001-01-01T00:00:00Z"
+      generatorURL: https://grafana.example.com/alerting/grafana/c91d2e/view
+      fingerprint: 5f2a91c0d3b4e8a1
+      silenceURL: https://grafana.example.com/alerting/silence/new?matcher=alertname%3DVibration+high
+      dashboardURL: https://grafana.example.com/d/hall-b
+      panelURL: https://grafana.example.com/d/hall-b?viewPanel=2
+      values: { B: 11.8, C: 1 }
+  groupLabels: { alertname: Vibration high }
+  commonLabels: { site: Hall B }
+  externalURL: https://grafana.example.com/
+  version: "1"
+  state: alerting
+  title: "[FIRING:1] Vibration high"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the categories new work orders get, and the query whose value the alert is about
+      # (B in Grafana's default rule).
+      categories: '{{ ["Mechanical"] }}'
+      value_of: '{{ "B" }}'
+  - name: alerts
+    for_each:
+      items: "{{ Coalesce(value.alerts, []) }}"
+      steps:
+        - name: alert
+          set:
+            asset: '{{ Coalesce(item.labels.asset, item.labels.instance, "Machine") }}'
+            rule: '{{ Coalesce(item.labels.alertname, "Grafana alert") }}'
+            value: '{{ Coalesce(get(Coalesce(item.values, {}), steps.settings.value_of), First(values(Coalesce(item.values, {})))) }}'
+            # One work order for each time the alert starts firing, not for each repeat.
+            key: '{{ "grafana-" & item.fingerprint & "-" & regex_replace(item.startsAt, "[^0-9]", "") }}'
+        - name: known
+          table: { name: grafana_work_orders, action: get, where: { key: "{{ steps.alert.key }}" }, limit: 1 }
+        - name: opened
+          if:
+            when: '{{ And(item.status = "firing", CountRows(Coalesce(steps.known, [])) = 0) }}'
+            then:
+              - name: work_order
+                maintainx:
+                  action: upsert_work_order
+                  credential: maintainx
+                  external_id: "{{ steps.alert.key }}"
+                  title: '{{ Left(steps.alert.asset & ": " & steps.alert.rule, 120) }}'
+                  priority: '{{ If(Lower(Coalesce(item.labels.severity, "")) = "critical", "HIGH", "MEDIUM") }}'
+                  asset_id: '{{ If(IsMatch(Coalesce(item.labels.maintainx_asset_id, ""), "^[0-9]+$"), Value(item.labels.maintainx_asset_id), Blank()) }}'
+                  categories: "{{ steps.settings.categories }}"
+                  type: REACTIVE
+                  description: >-
+                    {{ Coalesce(item.annotations.summary, item.annotations.description, steps.alert.rule) &
+                    Char(10) & Char(10) & "Reading: " & If(IsBlank(steps.alert.value), "not given", fixed(steps.alert.value, 2)) &
+                    " - since " & format_time(parse_time(item.startsAt), "%Y-%m-%d %H:%M UTC") &
+                    Char(10) & "Graph: " & Coalesce(item.panelURL, item.dashboardURL, item.generatorURL) &
+                    If(IsBlank(item.annotations.runbook_url), "", Char(10) & "What to do: " & item.annotations.runbook_url) }}
+                retry: { attempts: 3, wait: 30s }
+              - name: remembered
+                table:
+                  name: grafana_work_orders
+                  action: upsert
+                  key: key
+                  row: { key: "{{ steps.alert.key }}", work_order: "{{ steps.work_order.id }}", asset: "{{ steps.alert.asset }}", opened_at: "{{ Now() }}" }
+        - name: cleared
+          if:
+            when: '{{ And(item.status = "resolved", CountRows(Coalesce(steps.known, [])) > 0) }}'
+            then:
+              - name: comment
+                maintainx:
+                  action: add_comment
+                  credential: maintainx
+                  work_order_id: "{{ Value(First(steps.known).work_order) }}"
+                  content: >-
+                    {{ "Grafana: " & steps.alert.rule & " cleared at " & format_time(parse_time(item.endsAt), "%Y-%m-%d %H:%M UTC") &
+                    If(IsBlank(steps.alert.value), "", " (last reading " & fixed(steps.alert.value, 2) & ")") &
+                    ". Close this work order once the cause is dealt with." }}
+                retry: { attempts: 3, wait: 30s }
+              - name: forgotten
+                table: { name: grafana_work_orders, action: delete, where: { key: "{{ steps.alert.key }}" } }

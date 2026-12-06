@@ -1,0 +1,376 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Plivo: written by hand from Plivo's API reference (https://plivo.com/docs, read 2026-11-28): the Messages, Calls,
+# Phone Numbers, Account Phone Numbers, Verify Session and Account pages. Plivo publishes no API description file.
+# The labels and descriptions are our own words.
+format: 2
+app: plivo
+name: Plivo
+category: messaging
+description: "Texts, picture messages and WhatsApp messages, phone calls, one-time codes and phone numbers, with Plivo."
+docs: "https://plivo.com/docs/messaging/api/overview"
+hosts: [api.plivo.com]
+base_url: 'https://api.plivo.com/v1/Account/{{ credential.auth_id }}'
+sign_in:
+  - id: plivo
+    label: "An Auth ID and Auth Token"
+    fields:
+      - { name: auth_id, label: "The Auth ID (Plivo console, the home page)" }
+      - { name: auth_token, label: "The Auth Token", secret: true }
+    basic: { username: '{{ credential.auth_id }}', password: '{{ credential.auth_token }}' }
+# A refusal is {api_id, error}: the error is text, or now and then a record.
+error: "status < 400 || !has(value.error) ? null : (type(value.error) == string ? value.error : string(value.error))"
+default_action: send_sms
+actions:
+  send_sms:
+    label: "Send a text message (SMS)"
+    description: "A text to a phone number - or to several - from one of your numbers, a short code or a sender name."
+    write: true
+    method: POST
+    path: /Message/
+    inputs:
+      - &to { name: to, label: "To: the phone number with its country code, such as +14155550100 (several: separate them with <)", required: true }
+      - { name: from, label: "From: your Plivo number, short code or sender name (this or a Powerpack)" }
+      - { name: text, label: "The message", required: true }
+      - { name: powerpack_uuid, label: "Send from this Powerpack's numbers instead (its id)" }
+      - &status_url { name: status_url, label: "An address Plivo tells of the message's delivery" }
+      - { name: message_expiry, label: "Give up if it is still waiting after this many seconds (5 to 10799)", kind: number }
+    send:
+      src: '{{ input.from }}'
+      powerpack_uuid: '{{ input.powerpack_uuid }}'
+      dst: '{{ input.to }}'
+      text: '{{ input.text }}'
+      url: '{{ input.status_url }}'
+      message_expiry: '{{ input.message_expiry }}'
+    output: &queued { message: text, message_uuid: list, api_id: text }
+  send_mms:
+    label: "Send a picture message (MMS)"
+    description: "Pictures or files, with words if wanted, to a phone number in the US or Canada."
+    write: true
+    method: POST
+    path: /Message/
+    inputs:
+      - *to
+      - { name: from, label: "From: your Plivo number", required: true }
+      - { name: media_urls, label: "The pictures' or files' public addresses, as a list (at most 10)", required: true, kind: list }
+      - { name: text, label: "Words to go with them" }
+      - *status_url
+    send:
+      type: mms
+      src: '{{ input.from }}'
+      dst: '{{ input.to }}'
+      text: '{{ input.text }}'
+      media_urls: '{{ input.media_urls }}'
+      url: '{{ input.status_url }}'
+    output: *queued
+  send_whatsapp:
+    label: "Send a WhatsApp message"
+    description: "A WhatsApp text, or a picture or file by its address, to someone who wrote to you in the last 24 hours."
+    write: true
+    method: POST
+    path: /Message/
+    inputs:
+      - { name: to, label: "To: the phone number with its country code", required: true }
+      - { name: from, label: "From: your WhatsApp Business number", required: true }
+      - { name: text, label: "The message (or the words under a picture)" }
+      - { name: media_url, label: "A picture's or file's public address" }
+      - *status_url
+    send:
+      type: whatsapp
+      src: '{{ input.from }}'
+      dst: '{{ input.to }}'
+      text: '{{ input.text }}'
+      media_urls: '{{ If(And(Not(IsMissing(input.media_url)), (input.media_url <> Blank())), If(IsBlank(input.media_url), Blank(), [input.media_url]), Blank()) }}'
+      url: '{{ input.status_url }}'
+    output: *queued
+  send_whatsapp_template:
+    label: "Send a WhatsApp template"
+    description: "An approved WhatsApp template with its values filled in - the way to write first, or after 24 hours of silence."
+    write: true
+    method: POST
+    path: /Message/
+    inputs:
+      - { name: to, label: "To: the phone number with its country code", required: true }
+      - { name: from, label: "From: your WhatsApp Business number", required: true }
+      - { name: template, label: "The template's name", required: true }
+      - { name: language, label: "The template's language, such as en_US", required: true }
+      - { name: body_values, label: "The values of the template's text, in order, as a list", kind: list }
+      - { name: components, label: "Or all the template's parts as WhatsApp writes them (header, body, buttons), as a list", kind: list }
+      - *status_url
+    send:
+      type: whatsapp
+      src: '{{ input.from }}'
+      dst: '{{ input.to }}'
+      template:
+        name: '{{ input.template }}'
+        language: '{{ input.language }}'
+        components: >-
+          {{ If(And(Not(IsMissing(input.components)), (input.components <> Blank())), input.components, If(And(Not(IsMissing(input.body_values)), (input.body_values <> Blank())), If(IsBlank(input.body_values), Blank(), [{ type: "body", parameters: ForAll(input.body_values As v, { type: "text", text: Text(v) }) }]), Blank())) }}
+      url: '{{ input.status_url }}'
+    output: *queued
+  get_message:
+    label: "Look up a message"
+    description: "One message sent or received: whether it was delivered, its parts and what it cost."
+    method: GET
+    path: '/Message/{{ input.message_uuid }}/'
+    inputs:
+      - { name: message_uuid, label: "The message's id", required: true }
+    output: &message
+      message_uuid: text
+      message_time: text
+      message_direction: text
+      message_state: text
+      message_type: text
+      from_number: text
+      to_number: text
+      units: number
+      total_rate: text
+      total_amount: text
+      error_code: text
+  list_messages:
+    label: "List messages"
+    description: "Messages sent and received; only those of a direction, a state, a kind or a stretch of time, if asked."
+    method: GET
+    path: /Message/
+    inputs:
+      - { name: message_direction, label: "Only inbound (received) or outbound (sent)" }
+      - { name: message_state, label: "Only queued, sent, delivered, undelivered, failed or received" }
+      - { name: message_type, label: "Only sms, mms or whatsapp" }
+      - { name: after, label: "Only those after this time, as 2026-11-28 09:00:00" }
+      - { name: before, label: "Only those before this time, as 2026-11-28 18:00:00" }
+      - { name: powerpack_id, label: "Only those of this Powerpack" }
+    query:
+      message_direction: '{{ input.message_direction }}'
+      message_state: '{{ input.message_state }}'
+      message_type: '{{ input.message_type }}'
+      message_time__gt: '{{ input.after }}'
+      message_time__lt: '{{ input.before }}'
+      powerpack_id: '{{ input.powerpack_id }}'
+      limit: "20"
+    items: value.objects
+    next: &next "value.meta.next == null ? null : {'offset': string(int(value.meta.offset) + int(value.meta.limit))}"
+    max_pages: 25
+    output: *message
+  make_call:
+    label: "Make a phone call"
+    description: "Calls a number from one of yours; when it is answered, Plivo asks the answer address what to say or do."
+    write: true
+    method: POST
+    path: /Call/
+    inputs:
+      - { name: from, label: "From: the caller's number with its country code, such as 14157654321", required: true }
+      - { name: to, label: "To: the number to call (several: separate them with <)", required: true }
+      - { name: answer_url, label: "The address that gives Plivo the call's instructions (Plivo XML) once answered", required: true }
+      - { name: answer_method, label: "How that address is asked: POST (by default) or GET" }
+      - { name: hangup_url, label: "An address told when the call ends" }
+      - { name: caller_name, label: "The caller's name to show (up to 50 characters)" }
+      - { name: time_limit, label: "End the call after this many seconds", kind: number }
+      - { name: ring_timeout, label: "Stop ringing after this many seconds", kind: number }
+      - { name: machine_detection, label: "On an answering machine: true (say so) or hangup" }
+    send:
+      from: '{{ input.from }}'
+      to: '{{ input.to }}'
+      answer_url: '{{ input.answer_url }}'
+      answer_method: '{{ input.answer_method }}'
+      hangup_url: '{{ input.hangup_url }}'
+      caller_name: '{{ input.caller_name }}'
+      time_limit: '{{ input.time_limit }}'
+      ring_timeout: '{{ input.ring_timeout }}'
+      machine_detection: '{{ input.machine_detection }}'
+    output: { message: text, request_uuid: text, api_id: text }
+  get_call:
+    label: "Look up a call"
+    description: "One finished call: who called whom, when, for how long and what it cost."
+    method: GET
+    path: '/Call/{{ input.call_uuid }}/'
+    inputs:
+      - &call_uuid { name: call_uuid, label: "The call's id", required: true }
+    output: &call
+      call_uuid: text
+      from_number: text
+      to_number: text
+      call_direction: text
+      call_state: text
+      call_duration: number
+      bill_duration: number
+      total_amount: text
+      total_rate: text
+      initiation_time: text
+      answer_time: text
+      end_time: text
+      hangup_cause_name: text
+      hangup_source: text
+  list_calls:
+    label: "List calls"
+    description: "Finished calls of the last days; only those from or to a number, or of a direction, if asked."
+    method: GET
+    path: /Call/
+    inputs:
+      - { name: from_number, label: "Only calls from this number" }
+      - { name: to_number, label: "Only calls to this number" }
+      - { name: call_direction, label: "Only inbound or outbound" }
+      - { name: ended_after, label: "Only calls that ended after this time, as 2026-11-28 09:00" }
+      - { name: ended_before, label: "Only calls that ended before this time (within 30 days of the other)" }
+    query:
+      from_number: '{{ input.from_number }}'
+      to_number: '{{ input.to_number }}'
+      call_direction: '{{ input.call_direction }}'
+      end_time__gt: '{{ input.ended_after }}'
+      end_time__lt: '{{ input.ended_before }}'
+      limit: "20"
+    items: value.objects
+    next: *next
+    max_pages: 25
+    output: *call
+  hang_up_call:
+    label: "Hang up a call"
+    description: "Ends a call that is going on, or takes back one still waiting to be made."
+    write: true
+    method: DELETE
+    path: '/Call/{{ input.call_uuid }}/'
+    inputs: [*call_uuid]
+    result: "{'ended': true}"
+    output: { ended: boolean }
+  list_numbers:
+    label: "List your phone numbers"
+    description: "The phone numbers the account rents, with what each can do and costs."
+    method: GET
+    path: /Number/
+    inputs:
+      - { name: type, label: "Only local, mobile, fixed, national or tollfree numbers" }
+      - { name: number_startswith, label: "Only numbers that start with these digits" }
+      - { name: services, label: "Only numbers that can do these: voice, sms, mms, or several with commas" }
+      - { name: alias, label: "Only the number with exactly this alias" }
+    query:
+      type: '{{ input.type }}'
+      number_startswith: '{{ input.number_startswith }}'
+      services: '{{ input.services }}'
+      alias: '{{ input.alias }}'
+      limit: "20"
+    items: value.objects
+    next: *next
+    max_pages: 25
+    output: &number
+      number: text
+      alias: text
+      added_on: text
+      application: text
+      carrier: text
+      region: text
+      number_type: text
+      monthly_rental_rate: text
+      renewal_date: text
+      sms_enabled: boolean
+      mms_enabled: boolean
+      voice_enabled: boolean
+      sms_rate: text
+      voice_rate: text
+  get_number:
+    label: "Look up one of your phone numbers"
+    description: "One number the account rents: what it can do, what it costs, and which application answers it."
+    method: GET
+    path: '/Number/{{ input.number }}/'
+    inputs:
+      - { name: number, label: "The number, digits only with its country code, such as 17609915566", required: true }
+    output: *number
+  search_numbers:
+    label: "Search phone numbers to rent"
+    description: "Phone numbers Plivo has free in a country, by kind, digits, city or what they can do, with their prices."
+    method: GET
+    path: /PhoneNumber/
+    inputs:
+      - { name: country_iso, label: "The country, as a two-letter code such as US", required: true }
+      - { name: type, label: "Only tollfree, local, mobile, national or fixed numbers" }
+      - { name: pattern, label: "Only numbers that start with these digits after the country code, such as 415" }
+      - { name: city, label: "Only numbers of this city (local numbers)" }
+      - { name: services, label: "Only numbers that can do these: voice, sms, mms, voice,sms or voice,sms,mms" }
+    query:
+      country_iso: '{{ input.country_iso }}'
+      type: '{{ input.type }}'
+      pattern: '{{ input.pattern }}'
+      city: '{{ input.city }}'
+      services: '{{ input.services }}'
+      limit: "20"
+    items: value.objects
+    next: *next
+    max_pages: 5
+    output:
+      number: text
+      prefix: text
+      city: text
+      country: text
+      region: text
+      type: text
+      sub_type: text
+      setup_rate: text
+      monthly_rental_rate: text
+      sms_enabled: boolean
+      mms_enabled: boolean
+      voice_enabled: boolean
+      sms_rate: text
+      voice_rate: text
+      restriction: text
+  send_code:
+    label: "Send a one-time code"
+    description: "A one-time code sent to a phone number by text or by a call, to check that a person holds it."
+    write: true
+    method: POST
+    path: /Verify/Session/
+    inputs:
+      - { name: recipient, label: "The phone number with its country code", required: true }
+      - { name: channel, label: "How: sms (by default) or voice" }
+      - { name: app_uuid, label: "The Verify application to use (the default one when empty)" }
+      - { name: brand_name, label: "The name the message says the code is for" }
+      - { name: locale, label: "The message's language, such as en_US, es or fr_FR" }
+      - { name: code_length, label: "How many digits the code has (4 to 8)", kind: number }
+    send:
+      recipient: '{{ input.recipient }}'
+      channel: '{{ input.channel }}'
+      app_uuid: '{{ input.app_uuid }}'
+      brand_name: '{{ input.brand_name }}'
+      locale: '{{ input.locale }}'
+      code_length: '{{ input.code_length }}'
+    output: { message: text, session_uuid: text, api_id: text }
+  check_code:
+    label: "Check a one-time code"
+    description: "Says whether the code a person typed is the one that was sent; a wrong one is refused in Plivo's words."
+    write: true
+    method: POST
+    path: '/Verify/Session/{{ input.session_uuid }}/'
+    inputs:
+      - &session_uuid { name: session_uuid, label: "The id Send a one-time code gave", required: true }
+      - { name: code, label: "The code the person typed", required: true }
+    send: { otp: '{{ input.code }}' }
+    output: { message: text, api_id: text }
+  get_code_session:
+    label: "Look up a one-time code's sending"
+    description: "How a one-time code fared: each try to deliver it, and whether it was checked or ran out."
+    method: GET
+    path: '/Verify/Session/{{ input.session_uuid }}/'
+    inputs: [*session_uuid]
+    output: { session_uuid: text, app_uuid: text, recipient: text, channel: text, status: text, attempt_details: list, charges: record, created_at: text, updated_at: text }
+  get_account:
+    label: "Look up the account"
+    description: "The account's name, kind, time zone and the credit it has left."
+    method: GET
+    path: /
+    output: { auth_id: text, name: text, account_type: text, billing_mode: text, cash_credits: text, auto_recharge: boolean, timezone: text, city: text, state: text, address: text }
+triggers:
+  message_received:
+    label: "A message received"
+    description: "Each text, picture message or WhatsApp message sent to one of your numbers, asked for every few minutes."
+    inputs:
+      - { name: message_type, label: "Only sms, mms or whatsapp" }
+    poll:
+      method: GET
+      path: /Message/
+      query:
+        message_direction: inbound
+        message_type: '{{ input.message_type }}'
+        # Plivo is asked for the last day's messages (it takes no time zone): those seen before start nothing.
+        message_time__gt: '{{ If(IsBlank(input.now), Blank(), Mid(Substitute(Text(DateAdd(DateTimeValue(input.now), -24, "hours")), "T", " "), 1, 19)) }}'
+        limit: "20"
+      items: value.objects
+      next: *next
+      id: item.message_uuid
+      every: 2m

@@ -1,0 +1,107 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# ClickSend SMS: written by hand from ClickSend's REST API (v3) reference, https://developers.clicksend.com/docs/,
+# and its OpenAPI files (_spec/messaging/sms.yaml and _spec/accounts/management.yaml), read 2026-12-04: the user name
+# and API key as basic auth on https://rest.clicksend.com; POST /v3/sms/send {messages: [{body, to, from, schedule,
+# custom_string, country}]} answered {http_code, response_code, response_msg, data: {total_price, total_count,
+# queued_count, messages: [{message_id, to, from, body, status, message_price, ...}]}}, each message's own status
+# SUCCESS or why not (INVALID_RECIPIENT, INSUFFICIENT_CREDIT, ...); GET /v3/sms/history (q, order_by, date_from,
+# date_to, page, limit up to 100), GET /v3/sms/inbound (unread replies, for an inbound rule set to POLL) and
+# GET /v3/sms/receipts/{id}, paged as {data: {total, current_page, last_page, next_page_url, data}};
+# GET /v3/account. Refusals as {http_code, response_code, response_msg}. Labels and descriptions are our own words.
+format: 2
+app: clicksend
+name: ClickSend SMS
+category: communication
+description: "ClickSend text messages, worldwide: SMS sent (now or at a time), sent ones looked up with their delivery status, replies read and picked up by a trigger, and the account's balance."
+docs: https://developers.clicksend.com/docs/
+hosts: [rest.clicksend.com]
+base_url: https://rest.clicksend.com/v3
+sign_in:
+  - id: clicksend_api_key
+    label: Your user name and API key
+    fields:
+      - { name: username, label: "Your ClickSend user name (Dashboard → Developers → API Credentials)" }
+      - { name: api_key, label: "The API key on the same page", secret: true }
+    basic: { username: "{{ credential.username }}", password: "{{ credential.api_key }}" }
+# ClickSend refuses with {"response_code": "...", "response_msg": "..."}; a message it did not take has a status of
+# its own in an answer of 200.
+error: >-
+  status >= 400
+    ? (type(value) == map && has(value.response_msg) ? string(value.response_code) + ': ' + string(value.response_msg) : null)
+  : (type(value) == map && has(value.data) && type(value.data) == map && has(value.data.messages)
+      && type(value.data.messages) == list && size(value.data.messages) > 0
+      && value.data.messages.all(m, string(m.status) != 'SUCCESS')
+      ? 'ClickSend took none of the messages: ' + value.data.messages.map(m, string(m.to) + ' ' + string(m.status)).join(', ')
+    : null)
+actions:
+  send_sms:
+    label: Send an SMS
+    description: "A text message sent to a number (with its country code), now or at a time, from your number or sender name; gives the message's id, status (SUCCESS, or why not) and price."
+    write: true
+    method: POST
+    path: /sms/send
+    inputs:
+      - { name: to, label: "The number, with the country code (+61411111111)", required: true }
+      - { name: body, label: "The message", required: true }
+      - { name: from, label: "Your number or sender name (your account's default by default)" }
+      - { name: send_at, label: "When to send it, as a Unix time (now by default)", kind: number }
+      - { name: reference, label: "Your own reference, given back with replies and receipts" }
+    send:
+      messages:
+        - body: "{{ input.body }}"
+          to: "{{ input.to }}"
+          from: "{{ input.from }}"
+          schedule: "{{ input.send_at }}"
+          custom_string: "{{ input.reference }}"
+          source: openduct
+    result: "value.data.messages[0]"
+    output: { message_id: text, to: text, from: text, body: text, status: text, message_parts: number, message_price: text, custom_string: text, country: text, carrier: text, date: number, schedule: text }
+  find_sent:
+    label: Find sent messages
+    description: "Messages sent (and received), the newest first, by status, number or id, between two times, each with its delivery status in words (up to 500)."
+    method: GET
+    path: /sms/history
+    inputs:
+      - { name: search, label: "Field and value, such as status:Failed, to:+61411111111 or message_id:..." }
+      - { name: since, label: "Sent at or after this Unix time", kind: number }
+      - { name: until, label: "Sent before this Unix time", kind: number }
+    query: { q: "{{ input.search }}", date_from: "{{ input.since }}", date_to: "{{ input.until }}", order_by: "date:desc", limit: "100" }
+    items: value.data.data
+    next: "value.data.next_page_url != null ? {'page': string(int(value.data.current_page) + 1)} : null"
+    max_pages: 5
+    output: { message_id: text, direction: text, date: number, to: text, from: text, body: text, status: text, status_code: text, status_text: text, message_parts: number, message_price: text, custom_string: text, country: text, carrier: text }
+  list_replies:
+    label: List replies
+    description: "Replies and messages sent to your numbers not yet marked as read, each with who sent it, its text, and the message it answers (for an inbound rule set to POLL in ClickSend)."
+    method: GET
+    path: /sms/inbound
+    query: { limit: "100" }
+    items: value.data.data
+    next: "value.data.next_page_url != null ? {'page': string(int(value.data.current_page) + 1)} : null"
+    max_pages: 5
+    output: &reply { message_id: text, from: text, to: text, body: text, timestamp: number, original_body: text, original_message_id: text, custom_string: text, _keyword: text }
+  get_receipt:
+    label: Get a delivery receipt
+    description: "Whether a message reached the phone, in the network's words, by the message's id (for an inbound rule set to POLL for receipts)."
+    method: GET
+    path: "/sms/receipts/{{ input.message_id }}"
+    inputs:
+      - { name: message_id, label: "The message's id", required: true }
+    result: value.data
+    output: { message_id: text, timestamp_send: number, timestamp: number, status_code: text, status_text: text, error_code: text, error_text: text, custom_string: text }
+  get_account:
+    label: Get the account
+    description: "The account's balance, name, country and default sender settings."
+    method: GET
+    path: /account
+    result: value.data
+    output: { user_id: number, username: text, balance: text, account_name: text, country: text, default_country_sms: text, on_trial: boolean, _currency: record }
+triggers:
+  new_reply:
+    label: A reply
+    description: "Each reply or message sent to your numbers, asked for every few minutes (for an inbound rule set to POLL in ClickSend)."
+    poll:
+      action: list_replies
+      id: item.message_id
+      every: 5m

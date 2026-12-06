@@ -1,0 +1,102 @@
+format: 2
+name: Outdoor jobs moved when rain or frost is forecast, with the customer told
+description: >-
+  Each afternoon at 3, the Tomorrow.io daily forecast for your service area is read for the next days, and the open
+  outdoor jobs in Workiz for tomorrow and the day after - the job types you name, such as gutters or exterior painting
+  - are checked against it. A job on a day with rain over your limit, snow, or frost is moved in Workiz to the first
+  dry working day in the forecast, at the same time of day, with a note on the job saying why, and the customer gets
+  a text from your Twilio number with the new day. When the forecast has no dry day, the job stays where it is and
+  gets a note for the office to call. Crews stop driving out to work they cannot do, and customers hear of it a day
+  ahead instead of at the door. Nothing is sent to a model. Needs: a Tomorrow.io credential called tomorrow_io, a
+  Workiz credential called workiz, and a Twilio credential called twilio.
+category: Operations
+trigger:
+  schedule: { every: day, at: "15:00", timezone: America/Chicago }
+# What a test runs on: an event as this trigger gives it.
+sample:
+  scheduled_at: '2026-12-04T21:00:00Z'
+steps:
+  - name: settings
+    set:
+      # Change these to your own: where the forecast is for (a ZIP with US, a town, or latitude,longitude), the Workiz
+      # job types done outdoors, the rain (mm) and lowest temperature (°C) that stop work, the working days (1 Monday
+      # to 7 Sunday), your business name, Twilio number, calling code and time zone.
+      location: '{{ "62704 US" }}'
+      outdoor_types: '{{ ["Gutters", "Roofing", "Fence staining", "Exterior painting", "Landscaping"] }}'
+      rain_mm: "{{ 5 }}"
+      frost_c: "{{ 0 }}"
+      work_days: "{{ [1, 2, 3, 4, 5, 6] }}"
+      business: '{{ "Harbour Gutters" }}'
+      from: '{{ "+15550100000" }}'
+      calling_code: '{{ "+1" }}'
+      zone: '{{ "America/Chicago" }}'
+  - name: day
+    set:
+      tomorrow: '{{ format_time(add_time(Now(), 1, "days"), "%Y-%m-%d", steps.settings.zone) }}'
+      after: '{{ format_time(add_time(Now(), 2, "days"), "%Y-%m-%d", steps.settings.zone) }}'
+  - name: forecast
+    tomorrow_io: { action: forecast, credential: tomorrow_io, location: "{{ steps.settings.location }}", every: 1d, units: metric }
+    retry: { attempts: 3, wait: 30s }
+  - name: weather
+    set:
+      days: >-
+        {{ ForAll(Coalesce(steps.forecast, []) As f,
+          { date: Left(f.time, 10),
+            bad: Or(Coalesce(f.values.rainAccumulationSum, 0) >= steps.settings.rain_mm, Coalesce(f.values.snowAccumulationSum, 0) > 0,
+              Coalesce(f.values.temperatureMin, 99) <= steps.settings.frost_c),
+            why: If(Coalesce(f.values.snowAccumulationSum, 0) > 0, "snow",
+              If(Coalesce(f.values.rainAccumulationSum, 0) >= steps.settings.rain_mm, Text(f.values.rainAccumulationSum, "0") & " mm of rain",
+              If(Coalesce(f.values.temperatureMin, 99) <= steps.settings.frost_c, "frost (" & Text(f.values.temperatureMin, "0") & " °C)", ""))),
+            weekday: Value(format_time(parse_time(Left(f.time, 10), "%Y-%m-%d", "UTC"), "%u")) }) }}
+  - name: jobs
+    workiz: { action: list_jobs, credential: workiz, from: "{{ steps.day.tomorrow }}", to: "{{ steps.day.after }}", open: true }
+    retry: { attempts: 3, wait: 30s }
+  - name: at_risk
+    set:
+      list: >-
+        {{ Filter(Coalesce(steps.jobs, []) As j,
+          And(j.isScheduled = true, Not(IsBlank(j.date)), Coalesce(j.jobType.name, "") in steps.settings.outdoor_types,
+            CountRows(Filter(steps.weather.days As d, And(d.date = Left(j.date, 10), d.bad))) > 0)) }}
+  - where: "{{ CountRows(steps.at_risk.list) > 0 }}"
+  - name: moved
+    for_each:
+      items: "{{ steps.at_risk.list }}"
+      steps:
+        - name: plan
+          javascript: |
+            const s = steps.settings, job = item, days = steps.weather.days, c = job.clientInfo || {};
+            const day = String(job.date).slice(0, 10), time = String(job.date).slice(11) || "08:00:00";
+            const endTime = String(job.endDate || "").slice(11);
+            const why = (days.find((d) => d.date === day) || {}).why || "the weather";
+            const dry = days.find((d) => d.date > day && !d.bad && s.work_days.includes(d.weekday));
+            let n = String(c.primaryPhone || c.secondaryPhone || "").replace(/[\s().-]/g, "");
+            if (n.startsWith("00")) n = "+" + n.slice(2);
+            else if (n && !n.startsWith("+")) n = s.calling_code + n.replace(/^0/, "");
+            const names = ["", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"];
+            const months = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
+            const say = (d) => names[d.weekday] + " " + Number(d.date.slice(8, 10)) + " " + months[Number(d.date.slice(5, 7)) - 1];
+            const what = (job.name || (job.jobType || {}).name || "visit").toLowerCase();
+            return dry ? {
+              move: true, start: dry.date + " " + time, end: endTime ? dry.date + " " + endTime : "",
+              note: "Moved from " + day + " to " + dry.date + ": " + why + " forecast (Tomorrow.io).",
+              to: /^\+/.test(n) && !/\D/.test(n.slice(1)) && n.length >= 9 && n.length <= 16 ? n : "",
+              text: s.business + ": " + (c.firstName ? "Hi " + c.firstName + ", " : "") + why + " is forecast for your " + what +
+                " day, so it is moved to " + say(dry) + " at the same time. If that does not suit you, just reply to this message.",
+            } : { move: false, note: why + " forecast for " + day + " (Tomorrow.io) and no dry working day in the forecast after it: call the customer." };
+        - name: rescheduled
+          if:
+            when: "{{ steps.plan.move }}"
+            then:
+              - name: changed
+                workiz: { action: update_job, credential: workiz, job_id: "{{ item.id }}", start: "{{ steps.plan.start }}", end: "{{ steps.plan.end }}", time_zone: "{{ steps.settings.zone }}" }
+                retry: { attempts: 3, wait: 30s }
+              - name: told
+                if:
+                  when: "{{ Not(IsBlank(steps.plan.to)) }}"
+                  then:
+                    - name: sms
+                      twilio: { action: send_sms, credential: twilio, to: "{{ steps.plan.to }}", from: "{{ steps.settings.from }}", text: "{{ steps.plan.text }}" }
+                      retry: { attempts: 3, wait: 30s }
+        - name: noted
+          workiz: { action: add_job_note, credential: workiz, job_id: "{{ item.id }}", note: "{{ steps.plan.note }}" }
+          retry: { attempts: 3, wait: 30s }

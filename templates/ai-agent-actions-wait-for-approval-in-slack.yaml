@@ -1,0 +1,127 @@
+format: 2
+name: An AI agent that looks things up, with refunds and cancellations approved in Slack
+description: >-
+  For shops that want an agent to handle customer requests without letting it move money on its own. The agent may
+  only read - it looks the order up - and answers the customer. What would change something, a refund or a
+  cancellation, it only proposes: the proposal is posted to the approver in Slack with its reason and a link, and it
+  runs only once that person approves it. Every decision - approved, refused or not answered in a day - is written to
+  the agent_approvals data table, and the outcome is posted under the proposal. Needs: an AI credential called model,
+  a bearer credential called shop for your shop's API (its address in the first step), a Slack credential called
+  slack, and a data table called agent_approvals (columns at, order_id, action, amount, why, decision, comment).
+category: AI
+trigger:
+  webhook: {}
+# What a test runs on: a customer's request as your help desk forwards it.
+sample:
+  customer: m.tanaka@example.com
+  message: >-
+    My order 70412 arrived with the lamp shade cracked. I'd like my money back for the lamp, I don't want a
+    replacement.
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the approver as Slack mentions a member, <@ and their member id (in their profile).
+      shop: '{{ "https://shop.example.com/api" }}'
+      approver: '{{ "<@U0123ABCD>" }}'
+      channel: '{{ "#refunds" }}'
+  - name: agent
+    agent:
+      credential: model
+      instructions: >-
+        You handle a home goods shop's customer requests. Look the order up before you say anything about it. You
+        cannot change anything yourself: when a refund or a cancellation is right, propose it with the amount and a
+        one-line reason, and tell the customer a person will confirm it today. Never propose more than the order's
+        total. When nothing needs changing, propose none.
+      input: '{{ "From " & customer & ": " & value.message }}'
+      tools:
+        - name: order
+          description: An order by its number - its items, total, status and payment.
+          parameters:
+            type: object
+            properties: { id: { type: string } }
+            required: [id]
+          http:
+            url: '{{ steps.settings.shop & "/orders/" & EncodeUrl(args.id) }}'
+            credential: shop
+            sample: { id: "70412", status: delivered, total: 84.0, items: [{ sku: LMP-22, name: Arc floor lamp, price: 84.0 }] }
+      # Only reading tools: anything that changes an order goes through the approval below.
+      allow: [order]
+      output:
+        schema:
+          type: object
+          properties:
+            reply: { type: string }
+            proposal:
+              type: object
+              properties:
+                action: { enum: [none, refund, cancel] }
+                order_id: { type: string }
+                amount: { type: number, minimum: 0 }
+                why: { type: string, maxLength: 300 }
+              required: [action]
+          required: [reply, proposal]
+      max_turns: 6
+    retry: { attempts: 2, wait: 15s }
+  - name: proposed
+    set:
+      action: '{{ Coalesce(steps.agent.json.proposal.action, "none") }}'
+      order_id: '{{ Coalesce(steps.agent.json.proposal.order_id, "") }}'
+      amount: "{{ Coalesce(steps.agent.json.proposal.amount, 0) }}"
+      why: '{{ Coalesce(steps.agent.json.proposal.why, "") }}'
+  # The customer's answer now; a change, if any, waits for its approver.
+  - name: answer
+    respond: { status: 200, body: { reply: "{{ steps.agent.json.reply }}", waiting_for_approval: '{{ steps.proposed.action <> "none" }}' } }
+  - where: '{{ steps.proposed.action <> "none" }}'
+  - name: ask
+    slack:
+      action: send
+      credential: slack
+      channel: "{{ steps.settings.channel }}"
+      text: >-
+        {{ steps.settings.approver & " the agent proposes to " & steps.proposed.action & " order " & steps.proposed.order_id &
+        If(steps.proposed.action = "refund", " for " & fixed(steps.proposed.amount, 2), "") & " (" & customer & "): " &
+        steps.proposed.why & Char(10) & "Approve or refuse: " & links.decide }}
+    retry: { attempts: 3, wait: 15s }
+  - name: decide
+    approval:
+      title: '{{ "The agent proposes to " & steps.proposed.action & " order " & steps.proposed.order_id & If(steps.proposed.action = "refund", " for " & fixed(steps.proposed.amount, 2), "") }}'
+      comment: true
+      timeout: 1d
+      on_timeout: continue
+  - name: log
+    table:
+      name: agent_approvals
+      action: insert
+      row:
+        at: "{{ Now() }}"
+        order_id: "{{ steps.proposed.order_id }}"
+        action: "{{ steps.proposed.action }}"
+        amount: "{{ steps.proposed.amount }}"
+        why: "{{ steps.proposed.why }}"
+        decision: "{{ steps.decide.decision }}"
+        comment: "{{ steps.decide.comment }}"
+  - name: run
+    if:
+      when: "{{ steps.decide.approved }}"
+      then:
+        - name: change
+          http:
+            method: POST
+            url: >-
+              {{ steps.settings.shop & "/orders/" & EncodeUrl(steps.proposed.order_id) &
+              If(steps.proposed.action = "refund", "/refunds", "/cancel") }}
+            credential: shop
+            json: { amount: "{{ steps.proposed.amount }}", reason: "{{ steps.proposed.why }}" }
+            fail_on_status: true
+            sample: { ok: true }
+          retry: { attempts: 3, wait: 30s }
+  - name: outcome
+    slack:
+      action: reply
+      credential: slack
+      channel: "{{ Coalesce(steps.ask.answer.channel, steps.settings.channel) }}"
+      thread_ts: "{{ steps.ask.answer.ts }}"
+      text: >-
+        {{ If(steps.decide.approved, "Approved - done.", If(steps.decide.decision = "timed_out", "Not answered in a day - nothing was done.", "Refused - nothing was done.")) &
+        If(IsBlank(steps.decide.comment), "", " " & steps.decide.comment) }}
+    retry: { attempts: 3, wait: 15s }

@@ -1,0 +1,69 @@
+format: 2
+name: Email a weekly digest of unread Miniflux articles
+description: >-
+  Every Sunday afternoon an e-mail lists what came in over the week in your Miniflux reader and is still unread: how
+  many articles in all, then each feed with its unread count, busiest first, and its newest few headlines with their
+  minutes to read and links - so the week's reading can be picked in one look rather than scrolled through. Starred
+  articles are listed on their own at the top. A week with nothing unread sends nothing. You can also have the
+  articles in the e-mail marked read once it is sent. Nothing is sent to a model. Needs: a Miniflux credential called
+  miniflux (its address ending in /v1 and an API key from its settings) and a Gmail credential called gmail.
+category: Productivity
+trigger:
+  schedule: { every: week, on: [sunday], at: "16:00", timezone: Europe/London }
+# What a test runs on: the time the schedule was due.
+sample:
+  scheduled_at: "2026-12-06T16:00:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: who gets the digest, headlines for each feed, and whether the articles listed are
+      # marked read once it is sent.
+      to: '{{ "ana@home.example" }}'
+      per_feed: '{{ 5 }}'
+      mark_read: '{{ false }}'
+  - name: since
+    set:
+      at: '{{ to_unix(add_time(Now(), -7, "days")) }}'
+  - name: entries
+    miniflux: { action: list_entries, credential: miniflux, status: unread, published_after: "{{ steps.since.at }}", limit: 500 }
+    retry: { attempts: 3, wait: 30s }
+  - name: week
+    set:
+      unread: '{{ Filter(Coalesce(steps.entries, []), status = "unread") }}'
+  - where: '{{ CountRows(steps.week.unread) > 0 }}'
+  - name: groups
+    set:
+      starred: '{{ Filter(steps.week.unread, Coalesce(starred, false)) }}'
+      feeds: >-
+        {{ Sort(ForAll(Distinct(ForAll(steps.week.unread As e, Coalesce(e.feed.title, "Other"))) As f,
+        { feed: f, items: Filter(steps.week.unread As e2, Coalesce(e2.feed.title, "Other") = f) }), CountRows(items), "desc") }}
+  - name: digest
+    set:
+      listed: >-
+        {{ Distinct(Flatten([ForAll(steps.groups.starred As s0, s0.id),
+        Flatten(ForAll(steps.groups.feeds As g0, ForAll(FirstN(g0.items, steps.settings.per_feed) As a0, a0.id)))])) }}
+      text: >-
+        {{ CountRows(steps.week.unread) & If(CountRows(steps.week.unread) = 1, " unread article", " unread articles") & " from the last 7 days in " & CountRows(steps.groups.feeds) &
+        If(CountRows(steps.groups.feeds) = 1, " feed.", " feeds.") & Char(10) & Char(10) &
+        If(CountRows(steps.groups.starred) = 0, "",
+        "Starred" & Char(10) & Concat(steps.groups.starred As s, "  - " & s.title & " (" & Coalesce(s.reading_time, 1) & " min)" & Char(10) & "    " & s.url, Char(10)) & Char(10) & Char(10)) &
+        Concat(steps.groups.feeds As g,
+        g.feed & " - " & CountRows(g.items) & " unread" & Char(10) &
+        Concat(FirstN(g.items, steps.settings.per_feed) As a, "  - " & a.title & " (" & Coalesce(a.reading_time, 1) & " min)" & Char(10) & "    " & a.url, Char(10)) &
+        If(CountRows(g.items) > steps.settings.per_feed, Char(10) & "  and " & (CountRows(g.items) - steps.settings.per_feed) & " more", ""),
+        Char(10) & Char(10)) }}
+  - name: mail
+    gmail:
+      action: send_email
+      credential: gmail
+      to: "{{ steps.settings.to }}"
+      subject: '{{ "Your week in Miniflux: " & CountRows(steps.week.unread) & " unread" }}'
+      text: "{{ steps.digest.text }}"
+    retry: { attempts: 3, wait: 30s }
+  - name: read
+    if:
+      when: '{{ steps.settings.mark_read }}'
+      then:
+        - name: marked
+          miniflux: { action: mark_entries, credential: miniflux, entry_ids: "{{ steps.digest.listed }}", status: read }
+          retry: { attempts: 3, wait: 30s }

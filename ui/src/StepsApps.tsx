@@ -14,7 +14,7 @@ export function remember(app: AppInfo) {
   CATALOG[app.id] = app;
 }
 
-/** Every app this page makes forms for. */ // G3 app triggers
+/** Every app this page makes forms for. */ // app triggers
 export function catalogApps(): AppInfo[] {
   return Object.values(CATALOG);
 }
@@ -75,7 +75,7 @@ export function AppBody(props: { app: AppInfo; fields: Record<string, unknown>; 
           return <JsonField key={input.name} label={label} value={value ?? (input.kind === "list" ? [] : {})} onChange={set} />;
         }
         if (input.name === "text" || input.name === "body" || input.name === "message" || input.name === "description") {
-          return <Area key={input.name} label={label} hint="with {{ }} for values" value={String(value ?? "")} onChange={set} />;
+          return <Area key={input.name} label={label} hint="text, with formulas in {{ }}" value={String(value ?? "")} onChange={set} />;
         }
         return <Text key={input.name} label={label} value={String(value ?? "")} onChange={set} placeholder={input.description || undefined} wide />;
       })}

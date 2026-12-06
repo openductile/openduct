@@ -11,7 +11,7 @@ import { Icon } from "./flow/Icon";
 import { FAMILY, type Family } from "./flow/look";
 import { innerLists, kindOf } from "./Steps";
 
-const BLANK: Definition = { name: "New workflow", trigger: { webhook: {} }, steps: [] };
+const BLANK: Definition = { format: 2, name: "New workflow", trigger: { webhook: {} }, steps: [] };
 
 const TRIGGERS: Record<string, string> = {
   webhook: "Webhook",
@@ -19,7 +19,7 @@ const TRIGGERS: Record<string, string> = {
   topic: "Topic",
   manual: "By hand",
   failed: "When one fails",
-  chat: "Chat", // chat trigger (G8)
+  chat: "Chat", // chat trigger
 };
 
 /** The colour of a template's category. */
@@ -201,7 +201,7 @@ export function Templates(props: { onOpen: (id: string) => void }) {
       <div className="page-head">
         <div>
           <h1 className="visually-hidden">Templates</h1>
-          <p className="hint">{templates === null ? "" : `${all.length} ready-made workflows: pick one, then make it yours.`}</p>
+          <p className="hint">{templates === null ? "" : "Ready-made workflows: pick one, then make it yours."}</p>
         </div>
         <div className="head-tools">
           <input className="search" type="search" placeholder="Search templates" aria-label="Search templates" value={query} onChange={(e) => setQuery(e.target.value)} />

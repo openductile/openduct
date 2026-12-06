@@ -1,0 +1,336 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+#
+# Written from Mubert's own API description (https://music-api.mubert.com/swagger-doc/openapi-prod.json, "Mubert AI
+# Music API v3" 3.0, OpenAPI 3.0, fetched 2026-11-28), after `openduct app from-openapi` showed the operations.
+format: 2
+app: mubert
+name: Mubert
+category: media
+description: Make royalty-free music with Mubert - a track from a prompt or a channel - find tracks in its library, and stream music.
+docs: https://mubert.com/api/docs
+hosts: [music-api.mubert.com]
+base_url: https://music-api.mubert.com/api/v3
+sign_in:
+  - id: mubert
+    label: A customer's id and access token (to make and find music)
+    fields:
+      - { name: customer_id, label: "The customer id" }
+      - { name: access_token, label: "The customer's access token", secret: true }
+    headers: { customer-id: '{{ credential.customer_id }}', access-token: '{{ credential.access_token }}' }
+  - id: mubert_company
+    label: A company's id and license token (to manage customers and licenses)
+    fields:
+      - { name: company_id, label: "The company id" }
+      - { name: license_token, label: "The license token", secret: true }
+    headers: { company-id: '{{ credential.company_id }}', license-token: '{{ credential.license_token }}' }
+error: "status >= 400 && has(value.message) ? value.message : null"
+actions:
+  create_track:
+    label: Make a track
+    description: >-
+      Starts a new piece of music from a prompt in words or one of Mubert's channels - a track, a jingle, a
+      loop or a mix of the length you ask for. The answer is the track; Get a track gives the address to
+      download it from once its generation is done. Signed in as a customer.
+    write: true
+    method: POST
+    path: /public/tracks
+    inputs: &make
+      - { name: duration, label: "How long, in seconds", required: true, kind: number }
+      - { name: prompt, label: "What it should sound like, in words" }
+      - { name: playlist_index, label: "Or a channel (its index, from List channels, such as 1.0.0)" }
+      - { name: mode, label: "track (by default), jingle, loop or mix" }
+      - { name: intensity, label: "low, medium or high" }
+      - { name: format, label: "mp3 or wav" }
+      - { name: bitrate, label: "32, 96, 128, 192, 256 or 320", kind: number }
+      - { name: bpm, label: "The tempo, in beats a minute", kind: number }
+      - { name: key, label: "The key (C, C#, D ... or Cm, C#m, Dm ...)" }
+    send: &make_send
+      duration: '{{ input.duration }}'
+      prompt: '{{ input.prompt }}'
+      playlist_index: '{{ input.playlist_index }}'
+      mode: '{{ input.mode }}'
+      intensity: '{{ input.intensity }}'
+      format: '{{ input.format }}'
+      bitrate: '{{ input.bitrate }}'
+      bpm: '{{ input.bpm }}'
+      key: '{{ input.key }}'
+    result: value.data
+    output: &track { id: text, session_id: text, playlist_index: text, prompt: text, duration: number, intensity: text, mode: text, key: text, bpm: number, created_at: text, generations: list }
+  record_track:
+    label: Make a track, never one made before
+    description: Like Make a track, but always records a new one rather than giving one Mubert already holds. Signed in as a customer.
+    write: true
+    method: POST
+    path: /public/tracks/record
+    inputs: *make
+    send: *make_send
+    result: value.data
+    output: *track
+  get_stored_track:
+    label: Get a ready-made track
+    description: Gives a track Mubert already holds for a channel, of the length and kind asked for, if there is one. Signed in as a customer.
+    write: true
+    method: POST
+    path: /public/tracks/stored
+    inputs:
+      - { name: duration, label: "How long, in seconds", required: true, kind: number }
+      - { name: playlist_index, label: "The channel (its index, from List channels)" }
+      - { name: mode, label: "track, jingle, loop or mix" }
+      - { name: intensity, label: "low, medium or high" }
+      - { name: format, label: "mp3 or wav" }
+      - { name: bitrate, label: "32, 96, 128, 192, 256 or 320", kind: number }
+    send:
+      duration: '{{ input.duration }}'
+      playlist_index: '{{ input.playlist_index }}'
+      mode: '{{ input.mode }}'
+      intensity: '{{ input.intensity }}'
+      format: '{{ input.format }}'
+      bitrate: '{{ input.bitrate }}'
+    result: value.data
+    output: *track
+  get_track:
+    label: Get a track
+    description: >-
+      A track with its generations: each one's status (processing, done or failed) and, once done, the address to
+      download it from (url) and when that runs out. Signed in as a customer.
+    method: GET
+    path: '/public/tracks/{{ input.track_id }}'
+    inputs: &track_id
+      - { name: track_id, label: "The track's id", required: true }
+    result: value.data
+    output: *track
+  get_track_by_session:
+    label: Get a track by its session
+    description: A track found by its session id, with its generations and their download addresses. Signed in as a customer.
+    method: GET
+    path: '/public/tracks/session/{{ input.session_id }}'
+    inputs:
+      - { name: session_id, label: "The track's session id", required: true }
+    result: value.data
+    output: *track
+  list_tracks:
+    label: List tracks
+    description: The tracks the customer has made, the newest first; every page.
+    method: GET
+    path: /public/tracks
+    query: { limit: "100", order: desc, order_by: created_at }
+    items: value.data
+    next: &next "value.meta.offset + value.meta.limit < value.meta.total ? {'offset': value.meta.offset + value.meta.limit} : null"
+    max_pages: 20
+    output: *track
+  edit_track:
+    label: Change a track
+    description: Makes a track again with another length, format or intensity, or with instruments and stems replaced or taken out. Signed in as a customer.
+    write: true
+    method: POST
+    path: '/public/tracks/{{ input.track_id }}/edit'
+    inputs:
+      - { name: track_id, label: "The track's id", required: true }
+      - { name: duration, label: "How long, in seconds", kind: number }
+      - { name: intensity, label: "low, medium or high" }
+      - { name: format, label: "mp3 or wav" }
+      - { name: bitrate, label: "32, 96, 128, 192, 256 or 320", kind: number }
+      - { name: replace_stems, label: "Stems to make anew, separated by commas: DRUMS, BASS, LEADS, VOCALS, FX" }
+      - { name: delete_stems, label: "Stems to take out, separated by commas" }
+      - { name: replace_instruments, label: "Instruments to make anew, separated by commas: DRUMS, PERCS, HATS, CLAPS, BASS, MIDS, LEADS, FX, VOCALS, PADS, RISER, IMPACT" }
+      - { name: delete_instruments, label: "Instruments to take out, separated by commas" }
+    send:
+      duration: '{{ input.duration }}'
+      intensity: '{{ input.intensity }}'
+      format: '{{ input.format }}'
+      bitrate: '{{ input.bitrate }}'
+      replace_stems: '{{ If(And(Not(IsMissing(input.replace_stems)), (input.replace_stems <> Blank())), If(IsBlank(input.replace_stems), Blank(), ForAll(Split(input.replace_stems, ",") As s, TrimEnds(s))), Blank()) }}'
+      delete_stems: '{{ If(And(Not(IsMissing(input.delete_stems)), (input.delete_stems <> Blank())), If(IsBlank(input.delete_stems), Blank(), ForAll(Split(input.delete_stems, ",") As s, TrimEnds(s))), Blank()) }}'
+      replace_instruments: '{{ If(And(Not(IsMissing(input.replace_instruments)), (input.replace_instruments <> Blank())), If(IsBlank(input.replace_instruments), Blank(), ForAll(Split(input.replace_instruments, ",") As s, TrimEnds(s))), Blank()) }}'
+      delete_instruments: '{{ If(And(Not(IsMissing(input.delete_instruments)), (input.delete_instruments <> Blank())), If(IsBlank(input.delete_instruments), Blank(), ForAll(Split(input.delete_instruments, ",") As s, TrimEnds(s))), Blank()) }}'
+    result: value.data
+    output: *track
+  create_similar_track:
+    label: Make a track like another
+    description: Makes a new track that sounds like one you have, of the length asked for. Signed in as a customer.
+    write: true
+    method: POST
+    path: '/public/tracks/{{ input.track_id }}/similar'
+    inputs:
+      - { name: track_id, label: "The track's id", required: true }
+      - { name: duration, label: "How long, in seconds", required: true, kind: number }
+      - { name: mode, label: "track, jingle, loop or mix" }
+      - { name: intensity, label: "low, medium or high" }
+      - { name: format, label: "mp3 or wav" }
+      - { name: bitrate, label: "32, 96, 128, 192, 256 or 320", kind: number }
+    send:
+      duration: '{{ input.duration }}'
+      mode: '{{ input.mode }}'
+      intensity: '{{ input.intensity }}'
+      format: '{{ input.format }}'
+      bitrate: '{{ input.bitrate }}'
+    result: value.data
+    output: *track
+  list_channels:
+    label: List channels
+    description: Mubert's music channels by category and group (genres, moods, activities), each with its index and the tempos and keys it has. Signed in as a customer.
+    method: GET
+    path: /public/playlists
+    result: value.data
+    output: { playlist_index: text, category: text, group: text, channel: text, params: list }
+  search_library:
+    label: Find tracks in the music library
+    description: Mubert's ready-made tracks that fit a genre, a mood, an activity, a tempo, a key or a length; up to 500. Signed in as a customer.
+    method: GET
+    path: /public/music-library/tracks
+    inputs: &library
+      - { name: genres, label: "The genre" }
+      - { name: moods, label: "The mood" }
+      - { name: activities, label: "The activity (what the music is for)" }
+      - { name: themes, label: "The theme" }
+      - { name: instruments, label: "The instrument" }
+      - { name: playlists, label: "The channel" }
+      - { name: bpm, label: "The tempo, in beats a minute", kind: number }
+      - { name: key, label: "The key (C, C#, D ... or Cm, C#m, Dm ...)" }
+      - { name: duration, label: "The length, in seconds", kind: number }
+      - { name: mode, label: "track, jingle, loop or mix" }
+    query: &library_query
+      genres: '{{ input.genres }}'
+      moods: '{{ input.moods }}'
+      activities: '{{ input.activities }}'
+      themes: '{{ input.themes }}'
+      instruments: '{{ input.instruments }}'
+      playlists: '{{ input.playlists }}'
+      bpm: '{{ input.bpm }}'
+      key: '{{ input.key }}'
+      duration: '{{ input.duration }}'
+      mode: '{{ input.mode }}'
+      limit: "100"
+    items: value.data
+    next: *next
+    max_pages: 5
+    output: *track
+  get_library_filters:
+    label: Get the music library's filters
+    description: The genres, moods, activities and other values the library can be searched by, with how many tracks each has - narrowed by the filters already chosen. Signed in as a customer.
+    method: GET
+    path: /public/music-library/params
+    inputs: *library
+    query:
+      genres: '{{ input.genres }}'
+      moods: '{{ input.moods }}'
+      activities: '{{ input.activities }}'
+      themes: '{{ input.themes }}'
+      instruments: '{{ input.instruments }}'
+      playlists: '{{ input.playlists }}'
+      bpm: '{{ input.bpm }}'
+      key: '{{ input.key }}'
+      duration: '{{ input.duration }}'
+      mode: '{{ input.mode }}'
+    output: { param: text, values: list }
+  get_stream_link:
+    label: Get a link to a music stream
+    description: An address that plays a channel's music without end, for any player that takes an http stream (or WebRTC). Signed in as a customer.
+    method: GET
+    path: /public/streaming/get-link
+    inputs:
+      - { name: playlist_index, label: "The channel (its index, from List channels)", required: true }
+      - { name: intensity, label: "low, medium or high" }
+      - { name: bitrate, label: "32, 96, 128, 192, 256 or 320", kind: number }
+      - { name: type, label: "http (by default) or webrtc" }
+    query: { playlist_index: '{{ input.playlist_index }}', intensity: '{{ input.intensity }}', bitrate: '{{ input.bitrate }}', type: '{{ input.type }}' }
+    result: value.data
+    output: { link: text }
+  restart_stream:
+    label: Skip to another track in the stream
+    description: Makes the customer's stream play a different track, at the same address.
+    write: true
+    method: POST
+    path: /public/streaming/restart
+    body: none
+    result: "{'restarted': true}"
+    output: { restarted: boolean }
+  set_stream_intensity:
+    label: Set the stream's intensity
+    description: Makes the customer's stream fuller or sparser as it plays, without a break.
+    write: true
+    method: POST
+    path: /public/streaming/set-intensity
+    inputs:
+      - { name: intensity, label: "low, medium or high", required: true }
+    send: { intensity: '{{ input.intensity }}' }
+    result: "{'changed': status < 300}"
+    output: { changed: boolean }
+  set_stream_loop:
+    label: Loop the stream, or stop looping
+    description: Turns looping of the stream's current part on or off.
+    write: true
+    method: POST
+    path: /public/streaming/set-loop-state
+    inputs:
+      - { name: loop, label: "on or off", required: true }
+      - { name: time, label: "From which second", kind: number }
+    send: { loop: '{{ input.loop }}', time: '{{ input.time }}' }
+    result: "{'changed': status < 300}"
+    output: { changed: boolean }
+  list_customers:
+    label: List customers
+    description: The company's customers (the people music is made for), with their ids and status; every page. Signed in as a company.
+    method: GET
+    path: /service/customers
+    query: { limit: "100" }
+    items: value.data
+    next: *next
+    output: &customer { id: text, company_id: text, custom_id: text, status: text, access: record, company: record }
+  create_customer:
+    label: Create a customer
+    description: Makes a customer under the company, with an id of your own for them; the answer holds the customer's id and access token, to sign in with. Signed in as a company.
+    write: true
+    method: POST
+    path: /service/customers
+    inputs:
+      - { name: custom_id, label: "Your own id for the customer (letters and digits)", required: true }
+    send: { custom_id: '{{ input.custom_id }}' }
+    result: "has(value.data) ? value.data : value"
+    output: *customer
+  get_customer:
+    label: Get a customer
+    description: A customer by Mubert's id for them, with their status and access token. Signed in as a company.
+    method: GET
+    path: '/service/customers/{{ input.customer_id }}'
+    inputs: &customer_id
+      - { name: customer_id, label: "The customer's id", required: true }
+    result: "has(value.data) ? value.data : value"
+    output: *customer
+  get_customer_by_custom_id:
+    label: Get a customer by your own id
+    description: A customer found by the id you gave them. Signed in as a company.
+    method: GET
+    path: '/service/customers/custom-id/{{ input.custom_id }}'
+    inputs:
+      - { name: custom_id, label: "Your own id for the customer", required: true }
+    result: "has(value.data) ? value.data : value"
+    output: *customer
+  delete_customer:
+    label: Delete a customer
+    description: Removes a customer for good. Signed in as a company.
+    write: true
+    method: DELETE
+    path: '/service/customers/{{ input.customer_id }}'
+    inputs: *customer_id
+    result: "{'deleted': status < 300}"
+    output: { deleted: boolean }
+  list_licenses:
+    label: List licenses
+    description: The company's licenses, with what each allows (features, formats, bitrates, modes) and its limits; every page. Signed in as a company.
+    method: GET
+    path: /service/licenses
+    query: { limit: "100" }
+    items: value.data
+    next: *next
+    output: &license { id: text, company_id: text, type: text, status: text, webhook_url: text, webhook_enabled: boolean, track_expiration_time: number, features: list, bitrates: list, intensities: list, track_formats: list, track_modes: list, default_bitrate: number, default_format: text, default_mode: text, expired_at: text, license_limits: record }
+  get_license:
+    label: Get a license
+    description: One license with what it allows and how much of its limits is used. Signed in as a company.
+    method: GET
+    path: '/service/licenses/{{ input.license_id }}'
+    inputs:
+      - { name: license_id, label: "The license's id", required: true }
+    result: "has(value.data) ? value.data : value"
+    output: *license

@@ -1,0 +1,85 @@
+format: 2
+name: Website form leads into EspoCRM, shared out to your salespeople in turn
+description: >-
+  A contact form for your website - its own page, or linked from your site - that puts each enquiry into EspoCRM as
+  a lead, with where it came from (source Web Site and the campaign you set) and what the person wrote, assigned to
+  the next salesperson in turn, so leads are shared out evenly and none waits for someone to pick it up. EspoCRM
+  tells the salesperson as it does for any lead assigned to them. Someone who writes again with the same email
+  address is not made a second lead: what they wrote is added to their lead's note, for the salesperson who has it.
+  Nothing is sent to a model. Needs: an EspoCRM credential called espocrm (an API user whose role may read, create
+  and edit leads).
+category: Sales
+trigger:
+  form:
+    title: Talk to us
+    description: Tell us what you need and one of our team will be in touch within a working day.
+    fields:
+      - { name: first_name, type: text, label: First name, required: true, max_length: 80 }
+      - { name: last_name, type: text, label: Last name, required: true, max_length: 80 }
+      - { name: email, type: email, label: Work email, required: true }
+      - { name: company, type: text, label: Company, max_length: 120 }
+      - { name: phone, type: text, label: Phone (optional), max_length: 40 }
+      - { name: message, type: long_text, label: "How can we help?", required: true, max_length: 3000 }
+    thanks: Thank you - one of our team will be in touch within a working day.
+# What a test runs on: an answer as the form gives it.
+sample:
+  first_name: Chen
+  last_name: Wu
+  email: chen@wu-cafe.example
+  company: Wu Cafe
+  phone: "+4915100000000"
+  message: We need weekly deliveries of flour for two shops, from January.
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the salespeople's user ids in EspoCRM, in the order leads go to them, and the
+      # campaign these leads belong to (empty for none).
+      salespeople: '{{ ["66a1b2c3d4e5f6071", "66a1b2c3d4e5f6072", "66a1b2c3d4e5f6073"] }}'
+      campaign_id: '{{ "6650f0a1b2c3d4e5f" }}'
+      time_zone: '{{ "Europe/Berlin" }}'
+  - name: earlier
+    espocrm: { action: find_leads, credential: espocrm, email: "{{ Lower(Trim(value.email)) }}" }
+    retry: { attempts: 3, wait: 10s }
+  - name: known
+    set:
+      lead: '{{ First(Filter(steps.earlier As l, Lower(l.emailAddress) = Lower(Trim(value.email)))) }}'
+  # Written again: the new message is added to the lead they already have.
+  - name: again
+    if:
+      when: "{{ Not(IsBlank(steps.known.lead)) }}"
+      then:
+        - espocrm:
+            action: update_lead
+            credential: espocrm
+            lead_id: "{{ steps.known.lead.id }}"
+            description: >-
+              {{ Coalesce(steps.known.lead.description, "") & Char(10) & Char(10) & "(" &
+              format_time(Now(), "%d %b %Y", steps.settings.time_zone) & ", the website form again) " & value.message }}
+          retry: { attempts: 3, wait: 10s }
+        - stop: {}
+  # Whose turn it is: the leads shared out so far, kept between runs.
+  - name: count
+    javascript:
+      state: true
+      code: |
+        const lead_count = state.lead_count || 0;
+        state.lead_count = lead_count + 1;
+        return { lead_count };
+  - name: turn
+    set:
+      user_id: "{{ Index(steps.settings.salespeople, Mod(steps.count.lead_count, CountRows(steps.settings.salespeople)) + 1) }}"
+  - name: lead
+    espocrm:
+      action: create_lead
+      credential: espocrm
+      first_name: "{{ Trim(value.first_name) }}"
+      last_name: "{{ Trim(value.last_name) }}"
+      email: "{{ Lower(Trim(value.email)) }}"
+      account_name: "{{ value.company }}"
+      phone: "{{ value.phone }}"
+      description: "{{ value.message }}"
+      source: Web Site
+      campaign_id: "{{ steps.settings.campaign_id }}"
+      assigned_user_id: "{{ steps.turn.user_id }}"
+      status: Assigned
+    retry: { attempts: 3, wait: 10s }

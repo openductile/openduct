@@ -1,0 +1,102 @@
+format: 2
+name: Ask three suppliers for a price by Gmail and keep the best
+description: >-
+  Fill in a short form (what you need, how many, by when) and the same request goes by Gmail to each of your
+  suppliers, with a reference in the subject. Two working days later the replies with that reference are read, the
+  price in each is found (EUR 1,240.00, £980, 1.240,00 €), and the cheapest that can deliver in time is kept: you get
+  one email comparing them, and every quote is added to your quotes sheet. A supplier who has not answered is named,
+  so you can chase them. Nothing is sent to a model. Needs: a Gmail sign-in called gmail (gmail.send and
+  gmail.readonly), and a Google Sheets sign-in called sheets with a sheet named Quotes.
+category: Operations
+trigger:
+  form:
+    title: Ask suppliers for a price
+    fields:
+      - { name: product, label: "What do you need?", required: true }
+      - { name: quantity, label: "How many?", type: number, required: true }
+      - { name: needed_by, label: Needed by, type: date, required: true }
+      - { name: buyer, label: Your email, type: email, required: true }
+# What a test runs on: the form as someone fills it in.
+sample:
+  product: Oak table lamp, 40 cm, warm white
+  quantity: 40
+  needed_by: "2027-01-15"
+  buyer: lena.fischer@example.com
+steps:
+  - name: settings
+    set:
+      # Change these to your own.
+      suppliers: '{{ ["sales@nordlicht-lamps.example", "orders@lumen-works.example", "trade@oakandlight.example"] }}'
+      spreadsheet: '{{ "your-spreadsheet-id" }}'
+  - name: request
+    set:
+      ref: '{{ "RFQ-" & Upper(Left(Substitute(uuid(), "-", ""), 6)) }}'
+  - name: asked
+    for_each:
+      items: "{{ steps.settings.suppliers }}"
+      steps:
+        - name: ask
+          gmail:
+            action: send_email
+            credential: gmail
+            to: "{{ item }}"
+            subject: '{{ "Price request " & steps.request.ref & ": " & quantity & " x " & product }}'
+            text: >-
+              {{ "Hello," & Char(10) & Char(10) & "Please send us your best price for " & quantity & " x " & product &
+              ", delivered by " & needed_by & "." & Char(10) & "Reply to this email with the total price and the date you
+              can deliver, keeping " & steps.request.ref & " in the subject." & Char(10) & Char(10) & "Thank you." }}
+          retry: { attempts: 3, wait: 30s }
+  - name: two_days
+    wait: 2d
+  - name: replies
+    gmail: { action: find_emails, credential: gmail, q: '{{ "subject:" & steps.request.ref & " -from:me newer_than:7d" }}' }
+    retry: { attempts: 3, wait: 1m }
+  - name: read
+    for_each:
+      items: "{{ Coalesce(steps.replies, []) }}"
+      steps:
+        - name: one
+          gmail: { action: read_email, credential: gmail, message_id: "{{ item.id }}" }
+          retry: { attempts: 3, wait: 30s }
+  - name: quotes
+    javascript: |
+      // The price in each reply: the first amount with a currency, in either decimal style.
+      const header = (m, n) => ((m.payload && m.payload.headers) || []).find((h) => h.name.toLowerCase() === n)?.value || "";
+      const amount = (t) => {
+        const m = t.match(/(?:€|eur|£|gbp|\$|usd|chf)\s*([\d.,' ]+\d)|([\d.,' ]+\d)\s*(?:€|eur|£|gbp|\$|usd|chf)/i);
+        if (!m) return null;
+        let n = (m[1] || m[2]).replace(/[' ]/g, "");
+        // 1.240,00 -> 1240.00; 1,240.00 -> 1240.00
+        if (/,\d{2}$/.test(n)) n = n.replace(/\./g, "").replace(",", "."); else n = n.replace(/,/g, "");
+        return Number(n);
+      };
+      const quotes = steps.read.map((r) => {
+        const from = header(r.one, "from"), email = (from.match(/<([^>]+)>/) || [null, from])[1].toLowerCase();
+        return { email, price: amount(r.one.snippet || ""), said: (r.one.snippet || "").slice(0, 160) };
+      }).filter((q) => q.price !== null);
+      quotes.sort((a, b) => a.price - b.price);
+      const answered = quotes.map((q) => q.email);
+      return { quotes, best: quotes[0] || null, silent: steps.settings.suppliers.filter((s) => !answered.includes(s.toLowerCase())) };
+  - name: logged
+    if:
+      when: "{{ CountRows(steps.quotes.quotes) > 0 }}"
+      then:
+        - name: rows
+          google_sheets:
+            action: add_rows
+            credential: sheets
+            spreadsheet_id: "{{ steps.settings.spreadsheet }}"
+            sheet: Quotes
+            rows: '{{ ForAll(steps.quotes.quotes As q, [steps.request.ref, product, quantity, q.email, q.price, If(q.email = steps.quotes.best.email, "best", "")]) }}'
+          retry: { attempts: 3, wait: 30s }
+  - name: told
+    gmail:
+      action: send_email
+      credential: gmail
+      to: "{{ buyer }}"
+      subject: '{{ steps.request.ref & ": " & If(IsBlank(steps.quotes.best), "no prices yet", "best price " & steps.quotes.best.price & " from " & steps.quotes.best.email) }}'
+      text: >-
+        {{ "Quotes for " & quantity & " x " & product & ":" & Char(10) &
+        Concat(steps.quotes.quotes, "- " & email & ": " & price & " (" & said & ")", Char(10)) &
+        If(CountRows(steps.quotes.silent) > 0, Char(10) & Char(10) & "No answer yet from: " & Concat(steps.quotes.silent, Value, ", "), "") }}
+    retry: { attempts: 3, wait: 30s }

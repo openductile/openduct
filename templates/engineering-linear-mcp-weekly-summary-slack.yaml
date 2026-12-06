@@ -1,0 +1,51 @@
+format: 2
+name: Summarise the team's week in Linear through Linear's own MCP server and post it to Slack
+description: >-
+  Every Friday afternoon a workflow step calls Linear's own MCP server - its read-only address, with an API key that
+  may only read - for the team's issues updated most recently, and a model writes a short summary for the team: what
+  was finished, what is in progress, and what is stuck or late. It is posted to the team's Slack channel. The same
+  step reaches any vendor's MCP server: a step without a tool lists the server's tools and their arguments. Needs: a
+  bearer credential called linear holding a Linear API key with only the Read permission, an AI credential called
+  model, and a Slack credential called slack.
+category: Engineering
+trigger:
+  schedule: { every: week, on: [friday], at: "16:00", timezone: Europe/London }
+# What a test runs on: an event as this trigger gives it.
+sample:
+  scheduled_at: "2026-12-04T16:00:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the team's name in Linear, and the channel.
+      team: '{{ "Platform" }}'
+      channel: '{{ "#platform" }}'
+  - name: issues
+    mcp:
+      url: https://mcp.linear.app/mcp/readonly
+      credential: linear
+      tool: list_issues
+      # The tool's arguments are Linear's: list the server's tools (a step without tool:) to see them all.
+      arguments: { team: "{{ steps.settings.team }}", orderBy: updatedAt, limit: 100 }
+      read_only: true
+      timeout: 60s
+    retry: { attempts: 3, wait: 1m }
+  - name: summary
+    ai:
+      credential: model
+      system: >-
+        You write a team's weekly update from its issue tracker. Keep only issues updated in the 7 days before the
+        date given. Write three short sections - Done, In progress, Stuck or late - with one line an issue (its
+        identifier and title, and who has it), most important first; then one line on what needs a decision. Plain
+        text for Slack, no tables. Say so plainly when a section has nothing.
+      prompt: >-
+        {{ "Today is " & format_time(scheduled_at, "%A %d %B %Y") & ". The " & steps.settings.team & " team's issues, as Linear gave them:" &
+        Char(10) & Left(Coalesce(steps.issues.text, ""), 60000) }}
+      max_tokens: 900
+    retry: { attempts: 2, wait: 30s }
+  - name: post
+    slack:
+      action: send
+      credential: slack
+      channel: "{{ steps.settings.channel }}"
+      text: '{{ "*" & steps.settings.team & ": the week to " & format_time(scheduled_at, "%d %B") & "*" & Char(10) & steps.summary.text }}'
+    retry: { attempts: 3, wait: 30s }

@@ -1,0 +1,97 @@
+format: 2
+name: Frigate sees a person after hours - the snapshot sent to Telegram
+description: >-
+  When your Frigate NVR picks out a person on one of the cameras you choose, outside your opening hours, the
+  snapshot of that moment is sent to a Telegram chat within seconds, with the camera, the time, how sure Frigate is,
+  the zones the person entered, and a link to the clip on your network (it plays once the event is over). Events in
+  opening hours, other objects (cars, cats) and detections less sure than 70% are left alone, and each event is sent
+  once. Telegram fetches the picture from a private link to your S3 bucket that works for a day, as it cannot reach
+  your NVR. Nothing is sent to a model. Needs: a pipeline from your MQTT broker's frigate/events topic into the
+  frigate.events topic (see the MQTT connector), OpenDuct allowed to reach Frigate on your network
+  (--allow-private-network; its port 5000 is the one without a sign-in), an S3 credential called snapshots (a
+  bucket on Amazon S3 or any store Telegram can reach), and a Telegram credential called telegram.
+category: Operations
+trigger:
+  # Each message Frigate publishes on frigate/events, as the pipeline from the broker writes it.
+  topic: { name: frigate.events }
+# What a test runs on: a new tracked object, as Frigate publishes it.
+sample:
+  type: new
+  before: { id: 1796511822.418-xk3v9q, camera: yard_gate, label: person, top_score: 0.81 }
+  after:
+    id: 1796511822.418-xk3v9q
+    camera: yard_gate
+    frame_time: 1796511823.104
+    label: person
+    sub_label: null
+    score: 0.79
+    top_score: 0.81
+    false_positive: false
+    start_time: 1796511822.418
+    end_time: null
+    current_zones: [loading_bay]
+    entered_zones: [loading_bay]
+    has_snapshot: true
+    has_clip: true
+steps:
+  - name: settings
+    set:
+      # Change these to your own.
+      frigate: '{{ "http://192.168.1.20:5000" }}'
+      cameras: '{{ ["yard_gate", "back_door", "workshop"] }}'
+      min_score: "{{ 0.7 }}"
+      chat_id: '{{ "-1001234567890" }}'
+      time_zone: '{{ "Europe/Dublin" }}'
+      # Opening hours: the day (1 Sunday ... 7 Saturday) and the hours open, from and until.
+      open: >-
+        {{ [{ day: 2, from: 7, until: 18 }, { day: 3, from: 7, until: 18 }, { day: 4, from: 7, until: 18 },
+            { day: 5, from: 7, until: 18 }, { day: 6, from: 7, until: 16 }] }}
+  - name: seen
+    set:
+      at: "{{ from_unix(Int(Coalesce(after.start_time, 0))) }}"
+  - name: when
+    set:
+      day: "{{ weekday(steps.seen.at, steps.settings.time_zone) }}"
+      hour: "{{ hour(steps.seen.at, steps.settings.time_zone) }}"
+  # A first message of a person on a watched camera, sure enough, outside opening hours.
+  - where: >-
+      {{ And(value.type = "new", after.label = "person", Coalesce(after.top_score, after.score) >= steps.settings.min_score,
+      after.camera in steps.settings.cameras,
+      CountRows(Filter(steps.settings.open As o, And(o.day = steps.when.day, steps.when.hour >= o.from, steps.when.hour < o.until))) = 0) }}
+  - name: snapshot
+    http:
+      url: '{{ steps.settings.frigate & "/api/events/" & after.id & "/snapshot.jpg" }}'
+      query: { bbox: "1", quality: "80" }
+      response: file
+      timeout: 20s
+      fail_on_status: true
+      # What a test reads instead of the picture.
+      sample: "(the snapshot, a JPEG)"
+    retry: { attempts: 3, wait: 5s }
+  - name: kept
+    storage:
+      action: write
+      credential: snapshots
+      path: '{{ "frigate/" & format_time(steps.seen.at, "%Y-%m-%d") & "/" & after.id & ".jpg" }}'
+      file: "{{ steps.snapshot.body }}"
+      overwrite: true
+    retry: { attempts: 3, wait: 10s }
+  - name: link
+    storage:
+      action: presign
+      credential: snapshots
+      path: '{{ "frigate/" & format_time(steps.seen.at, "%Y-%m-%d") & "/" & after.id & ".jpg" }}'
+      expires: 1d
+  - name: sent
+    telegram:
+      action: send_photo
+      credential: telegram
+      chat_id: "{{ steps.settings.chat_id }}"
+      # A test run makes no link: the path stands in for it there.
+      photo: "{{ Coalesce(steps.link.url, steps.link.path) }}"
+      caption: >-
+        {{ "Person on " & Substitute(after.camera, "_", " ") & " at " & format_time(steps.seen.at, "%H:%M", steps.settings.time_zone) &
+        " (" & Round(Coalesce(after.top_score, after.score) * 100, 0) & "% sure)" &
+        If(CountRows(Coalesce(after.entered_zones, [])) = 0, "", " - in " & Concat(after.entered_zones, Substitute(Value, "_", " "), ", ")) &
+        Char(10) & "Clip: " & steps.settings.frigate & "/api/events/" & after.id & "/clip.mp4" }}
+    retry: { attempts: 3, wait: 10s }

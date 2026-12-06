@@ -1,3 +1,4 @@
+format: 2
 name: Yesterday's uptime, in Slack and a sheet
 description: >-
   For whoever answers for the website and the apps: every morning at 8:00, read your Better Stack monitors and
@@ -15,9 +16,9 @@ steps:
   - name: settings
     set:
       # Change these to your own.
-      spreadsheet: "'your-spreadsheet-id'"
-      channel: "'#ops'"
-      day: string(timestamp(value.scheduled_at) - duration('24h')).substring(0, 10)
+      spreadsheet: '{{ "your-spreadsheet-id" }}'
+      channel: '{{ "#ops" }}'
+      day: '{{ Mid(Text(DateAdd(DateTimeValue(value.scheduled_at), -24, "hours")), 1, 10) }}'
   - name: monitors
     http:
       method: GET
@@ -58,7 +59,7 @@ steps:
       });
       const downtime = incidents.reduce((s, i) => s + i.minutes, 0);
       const longest = incidents.slice().sort((a, b) => b.minutes - a.minutes)[0] || null;
-      const lines = incidents.map(i => `${i.name}: ${i.minutes} min (${i.cause})${i.open ? ", not over" : ""}`);
+      const lines = incidents.map(i => i.name + ": " + i.minutes + " min (" + i.cause + ")" + (i.open ? ", not over" : ""));
       return { monitors: monitors.length, down_now: downNow, incidents: incidents.length, downtime, longest, lines };
   - name: words
     ai:
@@ -68,8 +69,8 @@ steps:
         worst, and what is still down now (if anything). Figures as given, plain words.
       prompt: >-
         Day: {{ steps.settings.day }}. Monitors: {{ steps.figures.monitors }}. Incidents: {{ steps.figures.incidents }},
-        {{ steps.figures.downtime }} minutes in all. Each: {{ steps.figures.lines.join('; ') }}.
-        Down now: {{ size(steps.figures.down_now) > 0 ? steps.figures.down_now.join(', ') : 'nothing' }}.
+        {{ steps.figures.downtime }} minutes in all. Each: {{ Concat(steps.figures.lines, Value, "; ") }}.
+        Down now: {{ If((Len(steps.figures.down_now) > 0), Concat(steps.figures.down_now, Value, ", "), "nothing") }}.
       max_tokens: 200
   - name: log
     google_sheets:
@@ -82,8 +83,8 @@ steps:
         - "{{ steps.figures.monitors }}"
         - "{{ steps.figures.incidents }}"
         - "{{ steps.figures.downtime }}"
-        - "{{ steps.figures.longest == null ? '' : steps.figures.longest.name }}"
-        - "{{ steps.figures.down_now.join(', ') }}"
+        - '{{ If((steps.figures.longest = Blank()), "", steps.figures.longest.name) }}'
+        - '{{ Concat(steps.figures.down_now, Value, ", ") }}'
     retry: { attempts: 3, wait: 10s }
   - name: post
     slack:

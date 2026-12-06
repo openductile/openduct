@@ -278,6 +278,91 @@ fn rows_under_a_header_are_records_and_a_changed_row_runs_again() {
 }
 
 #[test]
+fn a_version_may_depend_on_an_input_and_none_is_kept_as_none() {
+    let chosen = APP.replace(
+        "      version: item\n      every: 2m",
+        "      version: \"input.sheet == 'changes' ? item.Qty : ''\"\n      every: 2m",
+    );
+    let app = AppDef::parse(&chosen, "trig.yaml").unwrap();
+    let (_, t) = app.trigger(Some("row")).unwrap();
+    let sheet = |qty: &str| json!({ "values": [["Name", "Qty"], ["tea", qty]] });
+    let poll = |settings: Json, seen: Option<&Seen>, qty: &str| {
+        let mut p = Polling::new(&app, t, key(), &settings, "w", seen, 50, 0).unwrap();
+        drive(&mut p, vec![sheet(qty)]);
+        p.finish(1).unwrap()
+    };
+    // The input off: the version is '' for every item, kept as no version - what a recording writes as "".
+    let off = json!({ "sheet": "plain" });
+    let first = poll(off.clone(), None, "1");
+    assert_eq!(first.seen.items, [("2".to_owned(), String::new())]);
+    assert!(poll(off.clone(), Some(&first.seen), "1").runs.is_empty());
+    assert!(
+        poll(off.clone(), Some(&first.seen), "2").runs.is_empty(),
+        "a change is not told with the input off"
+    );
+    let recorded = Seen {
+        items: vec![("2".to_owned(), String::new())],
+        ..Seen::default()
+    };
+    assert!(poll(off.clone(), Some(&recorded), "1").runs.is_empty());
+    // The input on: a changed item runs again, an unchanged one does not.
+    let on = json!({ "sheet": "changes" });
+    let first = poll(on.clone(), None, "1");
+    assert_eq!(first.seen.items[0].1.len(), 16, "{:?}", first.seen.items);
+    assert!(poll(on.clone(), Some(&first.seen), "1").runs.is_empty());
+    assert_eq!(poll(on, Some(&first.seen), "2").runs.len(), 1);
+    // What polls before this kept for null and for empty text - their hashes - is read as none: nothing runs again.
+    for none in ["null", "\"\""] {
+        let d = ring::digest::digest(&ring::digest::SHA256, none.as_bytes());
+        let kept: String = d.as_ref().iter().take(8).map(|b| format!("{b:02x}")).collect();
+        let before = Seen {
+            items: vec![("2".to_owned(), kept)],
+            ..Seen::default()
+        };
+        let found = poll(off.clone(), Some(&before), "1");
+        assert!(found.runs.is_empty(), "{none}");
+        assert_eq!(found.seen.items, [("2".to_owned(), String::new())]);
+    }
+}
+
+#[test]
+fn a_poll_s_own_request_and_its_items_read_its_inputs_and_the_time_now() {
+    let recent = APP.replace(
+        "  paid:\n",
+        "  recent:\n    label: Events up to now\n    inputs:\n      - { name: kind, label: Which kind }\n    \
+         poll:\n      method: GET\n      path: /events\n      \
+         query: { until: \"{{ input.now }}\", kind: \"{{ input.kind }}\" }\n      \
+         items: \"value.events.filter(e, e.at <= input.now && e.kind == input.kind)\"\n      id: item.id\n  paid:\n",
+    );
+    let app = AppDef::parse(&recent, "trig.yaml").unwrap();
+    let (_, t) = app.trigger(Some("recent")).unwrap();
+    let seen = Seen::default();
+    let settings = json!({ "kind": "sale" });
+    let mut p = Polling::new(&app, t, key(), &settings, "w", Some(&seen), 50, 1_796_461_200_000).unwrap();
+    let events = json!({ "events": [
+        { "id": "e1", "kind": "sale", "at": "2026-12-05T08:59:00Z" },
+        { "id": "e2", "kind": "refund", "at": "2026-12-05T08:59:00Z" },
+        { "id": "e3", "kind": "sale", "at": "2026-12-05T09:01:00Z" }
+    ] });
+    // The time of the poll, as RFC 3339, in the request and in what reads its answer.
+    assert_eq!(
+        drive(&mut p, vec![events]),
+        ["https://api.trig.example/events?kind=sale&until=2026-12-05T09:00:00Z"]
+    );
+    let runs: Vec<Json> = p
+        .finish(1)
+        .unwrap()
+        .runs
+        .iter()
+        .map(|(_, v)| json_of(v))
+        .collect();
+    assert_eq!(
+        runs,
+        [json!({ "id": "e1", "kind": "sale", "at": "2026-12-05T08:59:00Z" })]
+    );
+}
+
+#[test]
 fn what_is_seen_is_kept_to_its_most_the_newest_kept() {
     let app = app();
     let (_, t) = app.trigger(Some("new_order")).unwrap();
@@ -546,6 +631,21 @@ fn a_trigger_s_mistakes_are_found_when_the_app_is_read() {
         )
         .contains("name of the trigger's own")
     );
+    // A name that means nothing where it is read is refused, not null for every poll.
+    assert!(
+        wrong(
+            "input: { id: \"{{ item.id }}\" }",
+            "input: { id: \"{{ value.id }}\" }"
+        )
+        .contains("poll.each.input.id: reads value")
+    );
+    assert!(
+        wrong(
+            "      id: item.id\n      newest_first",
+            "      id: item.id\n      cursor: item.id\n      newest_first"
+        )
+        .contains("poll.cursor: reads item")
+    );
 }
 
 #[test]
@@ -569,6 +669,59 @@ runs: [{ id: o2, total: 3 }]
             .unwrap_err()
             .contains("no more exchanges")
     );
+}
+
+#[test]
+fn a_registration_recording_registers_with_the_recorded_secret() {
+    let registering = APP.replace(
+        "  bot:\n    label: A token\n",
+        "  told:\n    label: An app told the secret it signs with\n    webhook:\n      \
+         signature: { header: x-hmac }\n      secret: hook_secret\n      register:\n        \
+         - { method: POST, path: /hooks, send: { url: \"{{ input.address }}\", secret: \"{{ input.secret }}\" } }\n      \
+         keep: { hook_secret: input.secret, hook_id: value.id }\n  \
+         bot:\n    label: A token\n",
+    );
+    let app = AppDef::parse(&registering, "trig.yaml").unwrap();
+    let recording = |secret: &str| {
+        format!(
+            "trigger: told\ncredential: {{ key: k1 }}\nregister: true\nworkflow: wf1\n\
+             address: https://studio.example/hooks/h1\nexchanges:\n  - sent:\n      method: POST\n      \
+             body: {{ url: https://studio.example/hooks/h1, secret: {secret} }}\n    \
+             answer: {{ body: {{ id: hook_7 }} }}\nkept: {{ hook_secret: {secret}, hook_id: hook_7 }}\n"
+        )
+    };
+    // What it sends of the secret, and what it keeps, are the same each run: they can be recorded and checked.
+    for _ in 0..2 {
+        super::recorded::check(
+            &app,
+            &recording(super::recorded_triggers::RECORDED_SECRET),
+            "t.yaml",
+        )
+        .unwrap();
+    }
+    assert_eq!(
+        super::recorded_triggers::RECORDED_SECRET,
+        "recorded-secret",
+        "as docs/apps.md says"
+    );
+    let e = super::recorded::check(&app, &recording("another-secret"), "t.yaml").unwrap_err();
+    assert!(
+        e.contains("exchanges[0].sent.body") && e.contains("recorded-secret"),
+        "{e}"
+    );
+    // A recording that leaves the body out still has what is kept checked.
+    let kept_only = recording("recorded-secret").replace(
+        "      body: { url: https://studio.example/hooks/h1, secret: recorded-secret }\n",
+        "",
+    );
+    super::recorded::check(&app, &kept_only, "t.yaml").unwrap();
+    let e = super::recorded::check(
+        &app,
+        &kept_only.replace("hook_secret: recorded-secret", "hook_secret: x"),
+        "t.yaml",
+    )
+    .unwrap_err();
+    assert!(e.contains("kept:"), "{e}");
 }
 
 #[test]
@@ -639,14 +792,17 @@ fn every_app_s_trigger_recordings_hold_and_each_trigger_has_one() {
         for entry in entries.flatten() {
             let path = entry.path();
             let text = std::fs::read_to_string(&path).unwrap_or_default();
-            if path.extension().is_none_or(|e| e != "yaml")
-                || !text.contains("\ntrigger: ") && !text.starts_with("trigger: ")
-            {
+            if path.extension().is_none_or(|e| e != "yaml") {
                 continue;
             }
-            if let Some(t) = text.lines().find_map(|l| l.strip_prefix("trigger: ")) {
-                tried.insert(t.trim().to_owned());
-            }
+            // The trigger it names, read as YAML reads it: quoted or not.
+            let named = crate::yaml::to_json(&text)
+                .ok()
+                .and_then(|j| j["trigger"].as_str().map(str::to_owned));
+            let Some(t) = named else {
+                continue;
+            };
+            tried.insert(t);
             ran += 1;
             if let Err(e) = super::recorded::check(app, &text, &path.display().to_string()) {
                 failed.push(e);

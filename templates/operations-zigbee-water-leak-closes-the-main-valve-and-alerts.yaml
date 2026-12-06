@@ -1,0 +1,99 @@
+format: 2
+name: Close the main water valve and send an alert when a Zigbee leak sensor finds water
+description: >-
+  Zigbee water leak sensors, read through Zigbee2MQTT, guard the kitchen, the bathroom and the boiler room. The moment
+  one reports water, the main valve is sent the command to close and a Telegram message says which room it is, with
+  the sensor's battery level. One leak gives one alert: the sensor's later reports while it is still wet are passed
+  over, and when it is dry again a second message says so - the valve stays closed until someone opens it. Nothing
+  is sent to a model. Needs: a pipeline from your MQTT broker into the topic water-sensors, reading the leak sensors'
+  Zigbee2MQTT topics (zigbee2mqtt/ and the sensor's name: the message's key is its MQTT topic); a pipeline from the
+  topic valve-commands to your MQTT broker, publishing to zigbee2mqtt/{key}/set (see the MQTT connector); and a
+  Telegram credential called telegram (a bot in the chat that gets the alerts).
+category: Operations
+# The two pipelines, as they could be written (change the broker's address and the sensors' names):
+#
+#   name: water-sensors
+#   from:
+#     mqtt:
+#       url: mqtt://mqtt.home.example:1883
+#       topics: [zigbee2mqtt/Kitchen leak sensor, zigbee2mqtt/Bathroom leak sensor, zigbee2mqtt/Boiler room leak sensor]
+#   to:
+#     topic: water-sensors
+#
+#   name: valve-commands
+#   from:
+#     topic: valve-commands
+#   to:
+#     mqtt:
+#       url: mqtt://mqtt.home.example:1883
+#       topic: "zigbee2mqtt/{key}/set"
+trigger:
+  topic: { name: water-sensors }
+# What a test runs on: a leak sensor's report, as Zigbee2MQTT publishes it.
+sample:
+  water_leak: true
+  battery: 87
+  battery_low: false
+  tamper: false
+  linkquality: 112
+steps:
+  - name: settings
+    set:
+      # Change these to your own: each sensor's Zigbee2MQTT name and the room it is in, the valve's Zigbee2MQTT name,
+      # and the Telegram chat that gets the alerts.
+      sensors: >-
+        {{ [{ sensor: "Kitchen leak sensor", room: "the kitchen, under the sink" },
+        { sensor: "Bathroom leak sensor", room: "the bathroom, behind the washing machine" },
+        { sensor: "Boiler room leak sensor", room: "the boiler room" }] }}
+      valve: '{{ "Main water valve" }}'
+      chat_id: '{{ "-1001234567890" }}'
+  # Reports with no leak reading (a sensor's other messages) are passed over.
+  - where: "{{ Not(IsBlank(value.water_leak)) }}"
+  - name: sensor
+    set:
+      name: '{{ regex_replace(Coalesce(trigger.key, ""), "^zigbee2mqtt/", "") }}'
+  - name: place
+    set:
+      room: >-
+        {{ Coalesce(First(Filter(steps.settings.sensors As s, s.sensor = steps.sensor.name)).room,
+        If(IsBlank(steps.sensor.name), "a room not named in the settings", steps.sensor.name)) }}
+  # One alert per leak: wet is told once, and dry again once.
+  - name: change
+    javascript:
+      state: true
+      code: |
+        const wet = (state && state.wet) || {};
+        const name = steps.sensor.name || "sensor";
+        const now = value.water_leak === true || value.water_leak === "true";
+        const before = wet[name] === true;
+        if (now) wet[name] = true; else delete wet[name];
+        state.wet = wet;
+        return { news: now && !before ? "leak" : (!now && before ? "dry" : "") };
+  - where: '{{ steps.change.news <> "" }}'
+  - name: what
+    if:
+      when: '{{ steps.change.news = "leak" }}'
+      then:
+        - name: close_valve
+          topic:
+            name: valve-commands
+            key: "{{ steps.settings.valve }}"
+            value: '{{ { state: "OFF" } }}'
+        - name: leak_alert
+          telegram:
+            action: send
+            credential: telegram
+            chat_id: "{{ steps.settings.chat_id }}"
+            text: >-
+              {{ "Water leak in " & steps.place.room & "." & Char(10) &
+              "The " & steps.settings.valve & " has been told to close. Check it is closed, and open it again by hand once the leak is fixed." &
+              Char(10) & "Sensor battery: " & Coalesce(value.battery, "?") & "%" & If(value.battery_low = true, " (low - change it soon)", "") }}
+          retry: { attempts: 3, wait: 30s }
+      else:
+        - name: dry_note
+          telegram:
+            action: send
+            credential: telegram
+            chat_id: "{{ steps.settings.chat_id }}"
+            text: '{{ "The sensor in " & steps.place.room & " is dry again. The " & steps.settings.valve & " stays closed until someone opens it." }}'
+          retry: { attempts: 3, wait: 30s }

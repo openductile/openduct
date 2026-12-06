@@ -1,0 +1,83 @@
+format: 2
+name: Keep a record of every step a lead went through, and post it to Slack
+description: >-
+  Each lead from your website form goes through the same steps - checked, matched against leads you have, scored,
+  and handed to a salesperson - and each step adds a line to the lead's own history: what it did, what it found and
+  when. The history is kept with the lead in a data table and posted to Slack with the hand-over, so whoever picks it
+  up sees why it came to them and nobody has to ask "where did this one come from?". A lead that fails a check
+  stops there with its history saying why. Nothing is sent to a model. Needs: a Slack credential called slack, and a
+  leads data table.
+category: Sales
+trigger:
+  webhook: { token: "" }
+# What a test runs on: a lead as the website form sends it.
+sample:
+  email: Ana.Berg@Harbour-Home.example
+  name: Ana Berg
+  company: Harbour Home GmbH
+  employees: 120
+  country: DE
+  message: We need 40 desk lamps for a new office by March, delivered to Hamburg.
+  source: website
+steps:
+  - name: settings
+    set:
+      # Change these to your own: who takes leads from where, and the channel.
+      owners: '{{ { DE: "Lena Fischer", AT: "Lena Fischer", CH: "Lena Fischer", GB: "Sam Okafor" } }}'
+      anyone: '{{ "Sam Okafor" }}'
+      channel: '{{ "#new-leads" }}'
+  - name: checked
+    set:
+      email: '{{ Lower(Trim(Coalesce(email, ""))) }}'
+      ok: '{{ IsMatch(Lower(Trim(Coalesce(email, ""))), "[^@ ]+@[^@ ]+[.][a-z]{2,}") }}'
+      history: '{{ [format_time(Now(), "%H:%M:%S") & " received from " & Coalesce(source, "the form")] }}'
+  - name: valid
+    if:
+      when: "{{ Not(steps.checked.ok) }}"
+      then:
+        - stop: { error: '{{ "Not a lead: the email " & email & " is not an address. History: " & First(steps.checked.history) }}' }
+  - name: known
+    table: { name: leads, action: get, where: { email: "{{ steps.checked.email }}" }, limit: 1 }
+  - name: scored
+    javascript: |
+      // A plain score from what the lead told us: size, a clear need, a date.
+      let score = 20;
+      const why = [];
+      if (Number(value.employees) >= 50) { score += 30; why.push("50+ staff"); }
+      if (/\b\d+\b/.test(value.message || "")) { score += 20; why.push("a quantity"); }
+      if (/(by|before|until)\s+(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec|\d)/i.test(value.message || "")) { score += 20; why.push("a date"); }
+      if (steps.known.length) { score += 10; why.push("known before"); }
+      return { score: Math.min(score, 100), why: why.join(", ") || "nothing stands out" };
+  - name: assigned
+    set:
+      owner: '{{ Coalesce(get(steps.settings.owners, Upper(Coalesce(country, ""))), steps.settings.anyone) }}'
+  - name: history
+    set:
+      lines: >-
+        {{ [First(steps.checked.history),
+        format_time(Now(), "%H:%M:%S") & " email checked",
+        format_time(Now(), "%H:%M:%S") & If(CountRows(steps.known) > 0, " known lead (first seen " & First(steps.known).created_at & ")", " new lead"),
+        format_time(Now(), "%H:%M:%S") & " scored " & steps.scored.score & " (" & steps.scored.why & ")",
+        format_time(Now(), "%H:%M:%S") & " handed to " & steps.assigned.owner & " for " & Upper(Coalesce(country, "?"))] }}
+  - name: kept
+    table:
+      name: leads
+      action: upsert
+      key: email
+      row:
+        email: "{{ steps.checked.email }}"
+        name: "{{ name }}"
+        company: '{{ Coalesce(company, "") }}'
+        score: "{{ steps.scored.score }}"
+        owner: "{{ steps.assigned.owner }}"
+        history: '{{ Concat(steps.history.lines, Value, " > ") }}'
+  - name: posted
+    slack:
+      action: send
+      credential: slack
+      channel: "{{ steps.settings.channel }}"
+      text: >-
+        {{ "*" & name & "* (" & Coalesce(company, "no company") & ") for " & steps.assigned.owner & " - score " &
+        steps.scored.score & Char(10) & "> " & Coalesce(message, "") & Char(10) & Char(10) & "_History:_" & Char(10) &
+        Concat(steps.history.lines, "• " & Value, Char(10)) }}
+    retry: { attempts: 3, wait: 10s }

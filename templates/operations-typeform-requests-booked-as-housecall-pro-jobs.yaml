@@ -1,0 +1,153 @@
+format: 2
+name: Book Housecall Pro jobs from website requests in Typeform
+description: >-
+  For plumbers, cleaners, electricians and other home service firms: each request someone sends through the
+  Typeform on your website becomes a job in Housecall Pro, booked for the day they asked for - nobody retypes the
+  form, and no request waits in an inbox. The customer is found by their email address (or made, with their
+  address, when they are new); an address they have not used before is added to them; the job gets the service they
+  chose as its line, at the price you set for it, and their words and the time of day they prefer as its notes,
+  tagged as a web request. A day already past, or none, leaves the job unscheduled for the office to place. Nothing
+  is sent to a model. Needs: a Typeform credential called typeform (the webhook is added to the form for you) and a
+  Housecall Pro credential called housecall_pro (an API key with full access).
+category: Operations
+trigger:
+  # The form's id is in its address: form.typeform.com/to/<id>.
+  typeform: { when: new_answer, credential: typeform, form_id: HcP12345 }
+# What a test runs on: an answer as Typeform sends it (its form_response).
+sample:
+  form_id: HcP12345
+  token: 7c2e9a1b4d6f8e0a2c4b6d8f0e1a3c5b
+  submitted_at: "2026-12-04T09:12:44Z"
+  definition:
+    fields:
+      - { id: q1, ref: first_name, title: First name, type: short_text }
+      - { id: q2, ref: last_name, title: Last name, type: short_text }
+      - { id: q3, ref: email, title: Email, type: email }
+      - { id: q4, ref: phone, title: Mobile number, type: phone_number }
+      - { id: q5, ref: street, title: Street address, type: short_text }
+      - { id: q6, ref: city, title: City, type: short_text }
+      - { id: q7, ref: state, title: State, type: short_text }
+      - { id: q8, ref: zip, title: ZIP code, type: short_text }
+      - { id: q9, ref: service, title: What do you need, type: multiple_choice }
+      - { id: q10, ref: date, title: Which day suits you, type: date }
+      - { id: q11, ref: time, title: What time of day, type: multiple_choice }
+      - { id: q12, ref: details, title: Tell us more, type: long_text }
+  answers:
+    - { type: text, text: Bo, field: { id: q1, type: short_text, ref: first_name } }
+    - { type: text, text: Jensen, field: { id: q2, type: short_text, ref: last_name } }
+    - { type: email, email: Bo@Jensen-Home.example, field: { id: q3, type: email, ref: email } }
+    - { type: phone_number, phone_number: "+15550100002", field: { id: q4, type: phone_number, ref: phone } }
+    - { type: text, text: 4 Mill Lane, field: { id: q5, type: short_text, ref: street } }
+    - { type: text, text: Harbourton, field: { id: q6, type: short_text, ref: city } }
+    - { type: text, text: CA, field: { id: q7, type: short_text, ref: state } }
+    - { type: text, text: "90001", field: { id: q8, type: short_text, ref: zip } }
+    - { type: choice, choice: { label: Leak or drip }, field: { id: q9, type: multiple_choice, ref: service } }
+    - { type: date, date: "2027-01-12", field: { id: q10, type: date, ref: date } }
+    - { type: choice, choice: { label: Morning }, field: { id: q11, type: multiple_choice, ref: time } }
+    - { type: text, text: "The kitchen tap drips all night. Side gate is open.", field: { id: q12, type: long_text, ref: details } }
+steps:
+  - name: settings
+    set:
+      # Change these to your own: each choice of "What do you need" and the line it puts on the job (its price in
+      # cents; 0 to price it on site), your country, the job's lead source and tags, and your time zone.
+      services: >-
+        {{ { "Leak or drip": { name: "Leak check and repair", unit_price: 12000 },
+             "Blocked drain": { name: "Drain clearing", unit_price: 15000 },
+             "Water heater": { name: "Water heater service", unit_price: 0 } } }}
+      country: '{{ "US" }}'
+      lead_source: '{{ "Website" }}'
+      tags: '{{ ["web request"] }}'
+      timezone: '{{ "America/Los_Angeles" }}'
+  # The answers, by each question's ref in Typeform.
+  - name: form
+    javascript: |
+      const answers = {};
+      for (const a of value.answers || []) {
+        const ref = (a.field || {}).ref || (a.field || {}).id;
+        let v;
+        if (a.type === "choice") v = (a.choice || {}).label || (a.choice || {}).other;
+        else if (a.type === "choices") v = [...((a.choices || {}).labels || []), (a.choices || {}).other].filter(Boolean).join(", ");
+        else v = a[a.type];
+        if (v !== undefined && v !== null && String(v).trim() !== "") answers[ref] = String(v).trim();
+      }
+      const line = (steps.settings.services || {})[answers.service];
+      return {
+        first_name: answers.first_name || "", last_name: answers.last_name || "",
+        email: (answers.email || "").toLowerCase(), phone: answers.phone || "",
+        street: answers.street || "", city: answers.city || "", state: answers.state || "", zip: answers.zip || "",
+        date: /^\d{4}-\d{2}-\d{2}$/.test(answers.date || "") ? answers.date : "",
+        lines: line ? [{ name: line.name, quantity: 1, unit_price: line.unit_price }] : [],
+        notes: ["Requested on the website: " + (answers.service || "(no service chosen)"),
+                answers.time ? "Time of day they prefer: " + answers.time : "",
+                answers.details || ""].filter(Boolean).join("\n"),
+      };
+  - name: found
+    housecall_pro: { action: find_customers, credential: housecall_pro, query: "{{ Coalesce(steps.form.email, steps.form.phone) }}" }
+    retry: { attempts: 3, wait: 30s }
+  # The customer whose email (or mobile number) is the one given, and their address at this street and ZIP code.
+  - name: match
+    javascript: |
+      const f = steps.form;
+      const norm = (s) => String(s || "").toLowerCase().replace(/[^a-z0-9]/g, "");
+      const digits = (s) => String(s || "").replace(/[^0-9]/g, "");
+      const who = (steps.found || []).find((c) => f.email ? String(c.email || "").toLowerCase() === f.email
+        : digits(c.mobile_number) !== "" && digits(c.mobile_number) === digits(f.phone));
+      const where = who ? (who.addresses || []).find((a) => norm(a.street) === norm(f.street) && norm(a.zip) === norm(f.zip)) : null;
+      return { customer_id: who ? who.id : "", address_id: where ? where.id : "" };
+  - name: who
+    if:
+      when: "{{ IsBlank(steps.match.customer_id) }}"
+      then:
+        - name: new_customer
+          housecall_pro:
+            action: add_customer
+            credential: housecall_pro
+            first_name: "{{ steps.form.first_name }}"
+            last_name: "{{ steps.form.last_name }}"
+            email: "{{ steps.form.email }}"
+            mobile_number: "{{ steps.form.phone }}"
+            notify: true
+            lead_source: "{{ steps.settings.lead_source }}"
+            tags: "{{ steps.settings.tags }}"
+            street: "{{ steps.form.street }}"
+            city: "{{ steps.form.city }}"
+            state: "{{ steps.form.state }}"
+            zip: "{{ steps.form.zip }}"
+            country: "{{ steps.settings.country }}"
+          retry: { attempts: 3, wait: 30s }
+      else:
+        - name: new_address
+          if:
+            when: "{{ IsBlank(steps.match.address_id) }}"
+            then:
+              - name: added_address
+                housecall_pro:
+                  action: add_address
+                  credential: housecall_pro
+                  customer_id: "{{ steps.match.customer_id }}"
+                  street: "{{ steps.form.street }}"
+                  city: "{{ steps.form.city }}"
+                  state: "{{ steps.form.state }}"
+                  zip: "{{ steps.form.zip }}"
+                  country: "{{ steps.settings.country }}"
+                retry: { attempts: 3, wait: 30s }
+  - name: ids
+    set:
+      customer_id: "{{ Coalesce(steps.match.customer_id, steps.new_customer.id) }}"
+      address_id: "{{ Coalesce(steps.match.address_id, steps.added_address.id, First(Coalesce(steps.new_customer.addresses, [])).id) }}"
+      # A day still to come, on your clock; otherwise the job is left for the office to place.
+      date: >-
+        {{ If(And(Not(IsBlank(steps.form.date)), steps.form.date >= format_time(Now(), "%Y-%m-%d", steps.settings.timezone)),
+          steps.form.date, Blank()) }}
+  - name: job
+    housecall_pro:
+      action: create_job
+      credential: housecall_pro
+      customer_id: "{{ steps.ids.customer_id }}"
+      address_id: "{{ steps.ids.address_id }}"
+      date: "{{ steps.ids.date }}"
+      line_items: "{{ steps.form.lines }}"
+      tags: "{{ steps.settings.tags }}"
+      lead_source: "{{ steps.settings.lead_source }}"
+      notes: "{{ steps.form.notes }}"
+    retry: { attempts: 3, wait: 30s }

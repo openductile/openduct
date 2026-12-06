@@ -26,9 +26,13 @@ pub(crate) struct StartArgs {
     /// The address people and other systems reach the studio by (https://flows.example.com): the one-time addresses
     /// of runs that wait for a form, an approval or a call start with it. Default: the first --studio-host, or the
     /// studio's own address.
-    // forms-and-resume
     #[arg(long = "studio-url", env = "OPENDUCT_STUDIO_URL")]
     studio_url: Option<String>,
+    /// A desktop a computer step may work, named: office=10.0.0.12:5900 (its VNC address). Repeated or
+    /// comma-separated for several; none by default. Run each as a machine or a container of its own: a model acts
+    /// on it. Every workspace may use every desktop given here.
+    #[arg(long = "desktop", env = "OPENDUCT_DESKTOPS", value_delimiter = ',')]
+    desktops: Vec<String>,
     /// Mark session cookies Secure: the studio is reached over HTTPS, through a proxy that ends TLS.
     #[arg(long, env = "OPENDUCT_STUDIO_SECURE_COOKIES")]
     studio_secure_cookies: bool,
@@ -37,21 +41,154 @@ pub(crate) struct StartArgs {
     /// pipeline can read what sits beside OpenDuct - a cloud's metadata service among it.
     #[arg(long, env = "OPENDUCT_ALLOW_PRIVATE_NETWORK")]
     allow_private_network: bool,
+    /// Send workflows' models the text as it is. By default the values with a recognisable shape in a request to a
+    /// model (e-mail addresses, phone numbers, cards, IBANs, IP addresses, national id numbers, keys, tokens,
+    /// passwords in links) are replaced by numbered placeholders such as `[email 1]` before it leaves, and put back
+    /// in the answer; names, postal addresses, free text and files' contents are not. For an installation whose
+    /// models are its own to see everything (a model on its own machines, say).
+    #[arg(long, env = "OPENDUCT_MODEL_CALLS_UNMASKED")]
+    model_calls_unmasked: bool,
+    /// The DevTools address of a Chrome or Chromium you run for browser steps and agents' browse tools:
+    /// ws://127.0.0.1:9222, or a service's wss:// address. OpenDuct starts no browser itself; without this, a
+    /// browser step says none is set up. Every workspace's workflows may use it.
+    #[arg(long, env = "OPENDUCT_BROWSER")]
+    browser: Option<String>,
     /// A folder of apps of your own (`<dir>/<id>/app.yaml`, see docs/apps.md), beside those OpenDuct comes with.
     #[arg(long, env = "OPENDUCT_APPS_DIR")]
     apps_dir: Option<std::path::PathBuf>,
     /// A folder of this machine workflows' storage steps may read and write, named: invoices=/srv/invoices.
     /// Repeated or comma-separated for several; none by default. Every workspace may use every folder given here, and
-    /// nothing outside them. // storage
+    /// nothing outside them.
     #[arg(long = "files-root", env = "OPENDUCT_FILES_ROOTS", value_delimiter = ',')]
     files_roots: Vec<String>,
+    /// Let workflows' command steps run programs on this machine. Off by default; with it, only the programs named
+    /// by --command run. Every workspace's workflows may run them, as the user OpenDuct runs as.
+    #[arg(long, env = "OPENDUCT_ALLOW_COMMANDS")]
+    allow_commands: bool,
+    /// A program command steps may run, named: df=/bin/df. Repeated or comma-separated for several; a step names
+    /// a program by this name, never by a path. Needs --allow-commands.
+    #[arg(long = "command", env = "OPENDUCT_COMMANDS", value_delimiter = ',')]
+    commands: Vec<String>,
+    /// A shell command steps' scripts may run through: sh=/bin/sh, bash=/bin/bash, powershell=/usr/bin/pwsh. A
+    /// script can do whatever the shell can: none by default. Needs --allow-commands.
+    #[arg(long = "script-shell", env = "OPENDUCT_SCRIPT_SHELLS", value_delimiter = ',')]
+    script_shells: Vec<String>,
+    /// Let an ssh step keep the host key a server shows the first time (and require it from then on). Without it,
+    /// an ssh step reaches only a server whose host key its credential holds.
+    #[arg(long, env = "OPENDUCT_SSH_TRUST_FIRST_USE")]
+    ssh_trust_first_use: bool,
+    /// Let an agent's calls of command and ssh tools run without a person approving each one first.
+    #[arg(long, env = "OPENDUCT_AGENT_COMMANDS_UNAPPROVED")]
+    agent_commands_unapproved: bool,
+    /// What each workflow's history keeps, where the workflow's own keep_runs does not say: for=30d (1h to 366d),
+    /// most=5000 (the newest runs), and for successful, failed and by_hand runs all (whole) or steps (only their
+    /// steps: no values). Repeated or comma-separated. By default every run is kept whole for 14 days.
+    #[arg(long = "keep-runs", env = "OPENDUCT_KEEP_RUNS", value_delimiter = ',')]
+    keep_runs: Vec<String>,
+    /// What the installation keeps of its runs' values: none (Keep nothing: run outlines, configuration and the
+    /// audit log; no inputs, results, set-aside failures, data tables or agents' memories) or all (Keep run data and
+    /// tables, as each workflow says). The admin can change it while OpenDuct runs; that choice wins at the next
+    /// start.
+    #[arg(long = "keep-values", env = "OPENDUCT_KEEP_VALUES", value_parser = keep_values_of)]
+    keep_values: Option<openduct_flow::keep_values::KeepValues>,
+    /// Keeping nothing, how often (in seconds) the records runs are done with are taken from the disk.
+    #[arg(long = "trim-every-secs", env = "OPENDUCT_TRIM_EVERY_SECS", default_value_t = 60, value_parser = clap::value_parser!(u64).range(1..=3600))]
+    trim_every_secs: u64,
+    /// A proxy or load balancer in front of the studio, as its address or a range (10.0.0.0/8); repeated or
+    /// comma-separated. Only from these is a webhook caller's address read from X-Forwarded-For (or Forwarded):
+    /// the right-most address in it that is not one of them. None by default: the connection's address is the
+    /// caller's, and a forwarded header is never believed.
+    #[arg(
+        long = "trusted-proxy",
+        env = "OPENDUCT_TRUSTED_PROXIES",
+        value_delimiter = ','
+    )]
+    trusted_proxies: Vec<String>,
+    /// Failed sign-ins from one address to one webhook, within --webhook-sign-in-window-secs, before that address
+    /// is shut out of it for a cool-off.
+    #[arg(long, env = "OPENDUCT_WEBHOOK_SIGN_IN_FAILURES", default_value_t = 10, value_parser = clap::value_parser!(u32).range(1..=10_000))]
+    webhook_sign_in_failures: u32,
+    #[arg(long, env = "OPENDUCT_WEBHOOK_SIGN_IN_WINDOW_SECS", default_value_t = 60, value_parser = clap::value_parser!(u64).range(1..=86_400))]
+    webhook_sign_in_window_secs: u64,
+    /// The first cool-off, in seconds; each next one for the same address is twice as long, up to an hour (or the
+    /// first, if longer).
+    #[arg(long, env = "OPENDUCT_WEBHOOK_COOL_OFF_SECS", default_value_t = 60, value_parser = clap::value_parser!(u64).range(1..=86_400))]
+    webhook_cool_off_secs: u64,
+    /// A file holding the installation's token: one line, at least 32 characters. A program that sends it
+    /// (Authorization: Bearer <token>) may use the installation's own API - hold and release runs, read usage and
+    /// activity (docs/studio/installation.md). Without it, only the installation's admin, signed in, may.
+    #[arg(long, env = "OPENDUCT_INSTALLATION_TOKEN_FILE")]
+    installation_token_file: Option<std::path::PathBuf>,
+    /// A file holding the setup token: one line, at least 16 characters. The studio's first account - its admin's -
+    /// is made only with it. Without this, a studio that listens on other than this machine's own address
+    /// (127.0.0.1) makes a token at its start and writes it to its output; one on 127.0.0.1 asks for none. The nodes
+    /// of a cluster all write the same token. Not used once an account exists.
+    #[arg(long, env = "OPENDUCT_STUDIO_SETUP_TOKEN_FILE")]
+    studio_setup_token_file: Option<std::path::PathBuf>,
+    /// Steps on this machine's Python and Node.js: which interpreters, and where their packages come from.
+    #[command(flatten)]
+    runtimes: crate::packages_cmd::RuntimeArgs,
+}
+
+fn keep_values_of(text: &str) -> Result<openduct_flow::keep_values::KeepValues, String> {
+    openduct_flow::keep_values::KeepValues::parse(text)
+}
+
+/// What is kept when `--keep-values` does not say.
+fn keep_values_given(
+    given: Option<openduct_flow::keep_values::KeepValues>,
+) -> openduct_flow::keep_values::KeepValues {
+    given.unwrap_or(openduct_flow::keep_values::KeepValues::All)
 }
 
 pub(crate) async fn run(args: StartArgs) -> Result<(), String> {
     serve::init_logging(args.serve.log_format, args.serve.log_files());
+    // Steps on this machine's interpreters, unconfined: never where OpenDuct is started with the installation's token.
+    args.runtimes.check()?;
+    // What the workflows' histories keep, where a workflow does not say.
+    openduct_flow::runs::keep::set_installation(openduct_flow::runs::KeepRuns::from_flags(&args.keep_runs)?)?;
+    // computer use: the desktops given are read before anything starts.
+    let desktops = std::sync::Arc::new(openduct_flow::computer::Desktops::parse(&args.desktops)?);
+    if !desktops.names().is_empty() {
+        tracing::warn!(
+            desktops = desktops.names().join(", "),
+            "desktops computer steps may work"
+        );
+    }
+    if args.model_calls_unmasked {
+        tracing::warn!(
+            "--model-calls-unmasked: workflows' models are sent personal data and secrets as written"
+        );
+    }
     if let Some(dir) = &args.apps_dir {
         let added = openduct_flow::app_files::add_dir(dir)?;
         tracing::info!(apps = added.len(), dir = %dir.display(), "apps of your own added");
+    }
+    // webhook guards: the proxies named are checked before anything starts.
+    let trusted_proxies = args
+        .trusted_proxies
+        .iter()
+        .filter(|p| !p.trim().is_empty())
+        .map(|p| openduct_flow::ip_range::IpRange::parse(p).map_err(|e| format!("--trusted-proxy: {e}")))
+        .collect::<Result<Vec<_>, _>>()?;
+    if !trusted_proxies.is_empty() {
+        let named: Vec<String> = trusted_proxies.iter().map(ToString::to_string).collect();
+        tracing::info!(
+            proxies = named.join(", "),
+            "webhook callers' forwarded addresses are believed from these proxies"
+        );
+    }
+    // browser: the address is read before anything starts.
+    let browser = args
+        .browser
+        .as_deref()
+        .map(openduct_flow::browser::Address::parse)
+        .transpose()?;
+    if let Some(browser) = &browser {
+        tracing::info!(
+            browser = browser.shown(),
+            "the browser workflows' browser steps drive"
+        );
     }
     // storage: the folders allowed are checked before anything starts.
     let files_roots = std::sync::Arc::new(openduct_flow::storage::Roots::parse(&args.files_roots)?);
@@ -61,6 +198,40 @@ pub(crate) async fn run(args: StartArgs) -> Result<(), String> {
             "folders workflows may reach"
         );
     }
+    // command and SSH: what the admin allows is checked before anything starts, and said.
+    let mut commands =
+        openduct_flow::shell::Commands::parse(args.allow_commands, &args.commands, &args.script_shells)?;
+    commands.ssh_trust_first_use = args.ssh_trust_first_use;
+    commands.tools_unapproved = args.agent_commands_unapproved;
+    if commands.enabled() {
+        tracing::warn!(
+            programs = commands.programs().join(", "),
+            script_shells = commands.shells().join(", "),
+            "workflows may run these programs on this machine, as the user OpenDuct runs as"
+        );
+    }
+    // installation: its token is read before anything starts, and never written anywhere.
+    let installation_token = args
+        .installation_token_file
+        .as_deref()
+        .map(openduct_studio::read_installation_token)
+        .transpose()?;
+    if installation_token.is_some() {
+        tracing::info!("the installation's own API takes its token");
+    }
+    let setup_token = args
+        .studio_setup_token_file
+        .as_deref()
+        .map(openduct_studio::read_setup_token)
+        .transpose()?;
+    let setup_token_given = setup_token.is_some();
+    // Steps on this machine's Python and Node.js: found, and kept away from the data folder and every key given.
+    let runtimes = crate::packages_cmd::discover(args.runtimes.settings(
+        (!args.serve.memory).then_some(args.serve.data_dir.as_path()),
+        crate::packages_cmd::private_paths(&args.serve.data_dir),
+    )?)
+    .await;
+    let unconfined = runtimes.unconfined();
     let first_node = args.serve.first_node();
     let (stop, stopping) = watch::channel(false);
     let (ready, broker_ready) = tokio::sync::oneshot::channel();
@@ -99,13 +270,29 @@ pub(crate) async fn run(args: StartArgs) -> Result<(), String> {
         key_dir,
         secure_cookies: args.studio_secure_cookies,
         allow_private_network: args.allow_private_network,
+        model_calls_unmasked: args.model_calls_unmasked,
         cluster_secret,
         log_dir: crate::otel_log::dir(),
         pipelines: pipeline_runner(&reachable(listening).to_string()),
         runs_connector_sources: first_node,
+        desktops, // computer use
         // forms-and-resume
         public_url: args.studio_url,
-        files_roots, // storage
+        browser,                                 // browser
+        files_roots,                             // storage
+        commands: std::sync::Arc::new(commands), // command and SSH
+        // webhook guards
+        trusted_proxies,
+        webhook_sign_ins: openduct_studio::hook_guard::SignInLimits {
+            failures: args.webhook_sign_in_failures,
+            window: std::time::Duration::from_secs(args.webhook_sign_in_window_secs),
+            cool_off: std::time::Duration::from_secs(args.webhook_cool_off_secs),
+        },
+        keep_values: keep_values_given(args.keep_values),
+        trim_every: std::time::Duration::from_secs(args.trim_every_secs),
+        installation_token, // installation
+        runtimes,
+        setup_token,
     })
     .await;
     let studio = match studio {
@@ -126,6 +313,20 @@ pub(crate) async fn run(args: StartArgs) -> Result<(), String> {
     ));
     say(&format!("  Broker:  {listening}   (Kafka clients connect here)"));
     say(&format!("  Data:    {data}"));
+    // A studio other machines reach, with no account yet: its first account needs the token, said here only.
+    match studio.setup_token().await {
+        Some(_) if setup_token_given => {
+            say("  Setup:   the studio's first account needs the setup token (--studio-setup-token-file).");
+        }
+        Some(token) => {
+            say("  Setup:   the studio has no account yet. Its first account needs this token:");
+            say(&format!("  Setup token: {token}"));
+        }
+        None => {}
+    }
+    if unconfined {
+        say(&format!("  Warning: {}", openduct_script::runtimes::UNCONFINED));
+    }
     say("Open the studio in a browser. Stop with Ctrl-C.");
     // The studio stops first, while the broker still answers: its workflows commit how far they got and leave their
     // groups, then the broker stops.

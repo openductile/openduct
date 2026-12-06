@@ -1,5 +1,6 @@
 # Copyright 2026 Ductile AI, Inc
 # SPDX-License-Identifier: Apache-2.0
+format: 2
 app: stripe
 name: Stripe
 category: payments
@@ -19,6 +20,7 @@ error: value.error.message
 actions:
   create_customer:
     label: Create a customer
+    description: A new customer with their email, and their name, phone and a note if given.
     write: true
     method: POST
     path: /customers
@@ -33,25 +35,123 @@ actions:
       name: "{{ input.name }}"
       phone: "{{ input.phone }}"
       description: "{{ input.description }}"
+    output: &customer { id: text, email: text, name: text, phone: text, description: text, created: number, currency: text, balance: number, delinquent: boolean, livemode: boolean, metadata: record }
   find_customers:
     label: Find customers by email
+    description: The customers with this email address (Stripe allows several), up to 100.
     method: GET
     path: /customers
     inputs:
       - { name: email, label: Email, required: true }
     query: { email: "{{ input.email }}", limit: "100" }
     items: value.data
+    output: *customer
+  get_customer:
+    label: Look up a customer
+    description: >-
+      A customer by their id (cus_...), with their email, phone and name; one deleted in Stripe comes back with
+      deleted true and little else.
+    method: GET
+    path: "/customers/{{ input.customer_id }}"
+    inputs:
+      - { name: customer_id, label: "The customer's id (cus_...)", required: true }
+    output: { id: text, email: text, phone: text, name: text, deleted: boolean }
   list_payments:
     label: List payments
+    description: >-
+      Payments (payment intents) with their amount, the amount received and their status, newest first - only one
+      customer's, or those made between two times, if given; every page.
     method: GET
     path: /payment_intents
     inputs:
       - { name: customer, label: "Only this customer's (cus_...)" }
-    query: { limit: "100", customer: "{{ input.customer }}" }
+      - { name: since, label: "Only those made at or after this time (2026-11-30T00:00:00Z)" }
+      - { name: before, label: "Only those made before this time" }
+    query:
+      limit: "100"
+      customer: "{{ input.customer }}"
+      "created[gte]": "{{ If(IsBlank(input.since), Blank(), Text(to_unix(input.since))) }}"
+      "created[lt]": "{{ If(IsBlank(input.before), Blank(), Text(to_unix(input.before))) }}"
     items: value.data
     next: "value.has_more ? {'starting_after': value.data[size(value.data) - 1].id} : null"
+    output:
+      id: text
+      status: text
+      amount: number
+      amount_received: number
+      currency: text
+      created: number
+      customer: text
+      receipt_email: text
+      description: text
+      latest_charge: text
+      payment_method: text
+      canceled_at: number
+      livemode: boolean
+      metadata: record
+  list_balance_transactions:
+    label: List balance transactions
+    description: >-
+      What moved the account's balance between two times - payments, refunds, disputes, Stripe's fees, payouts - each
+      with its amount, fee and net in the smallest unit of its currency (cents), its type and its reporting category;
+      every page.
+    method: GET
+    path: /balance_transactions
+    inputs:
+      - { name: since, label: "Only those at or after this time (2026-11-01T00:00:00Z)" }
+      - { name: before, label: "Only those before this time" }
+      - { name: currency, label: "Only those in this currency (eur, in small letters)" }
+      - { name: type, label: "Only those of this type (charge, payment, refund, stripe_fee, payout ...)" }
+    query:
+      limit: "100"
+      currency: "{{ input.currency }}"
+      type: "{{ input.type }}"
+      "created[gte]": "{{ If(IsBlank(input.since), Blank(), Text(to_unix(input.since))) }}"
+      "created[lt]": "{{ If(IsBlank(input.before), Blank(), Text(to_unix(input.before))) }}"
+    items: value.data
+    next: "value.has_more ? {'starting_after': value.data[size(value.data) - 1].id} : null"
+    output: { id: text, amount: number, fee: number, net: number, currency: text, type: text, reporting_category: text, description: text, created: number, source: text }
+  checkout_line_items:
+    label: A checkout's items
+    description: >-
+      What a Checkout Session sold - each item with its description, quantity, price, and its amounts in the smallest
+      unit of its currency (cents): before discounts, the discount, the tax and the total; every page.
+    method: GET
+    path: "/checkout/sessions/{{ input.session_id }}/line_items"
+    inputs:
+      - { name: session_id, label: "The Checkout Session's id (cs_...)", required: true }
+    query: { limit: "100" }
+    items: value.data
+    next: "value.has_more ? {'starting_after': value.data[size(value.data) - 1].id} : null"
+    output: { id: text, description: text, quantity: number, currency: text, amount_subtotal: number, amount_discount: number, amount_tax: number, amount_total: number, price: record }
+  list_events:
+    label: List events
+    description: >-
+      What happened in the account - of one type, such as customer.subscription.deleted, since a time; each with the
+      object as it was (Stripe keeps events 30 days); every page.
+    method: GET
+    path: /events
+    inputs:
+      - { name: type, label: "Of this type (customer.subscription.deleted; a * for a group: customer.*)", required: true }
+      - { name: since, label: "Only those from this time on (2026-11-30T00:00:00Z)" }
+    query:
+      limit: "100"
+      type: "{{ input.type }}"
+      "created[gte]": "{{ If(IsBlank(input.since), Blank(), Text(to_unix(input.since))) }}"
+    items: value.data
+    next: "value.has_more ? {'starting_after': value.data[size(value.data) - 1].id} : null"
+  get_event:
+    label: Look up an event
+    description: >-
+      One event by its id (evt_...), as Stripe keeps it (30 days): its type, when, and the object as it was. Looking
+      up an event a webhook delivered confirms it came from Stripe.
+    method: GET
+    path: "/events/{{ input.event_id }}"
+    inputs:
+      - { name: event_id, label: "The event's id (evt_...)", required: true }
   refund_payment:
     label: Refund a payment
+    description: Money back on a payment - all of it, or an amount in cents - with the reason if given.
     write: true
     method: POST
     path: /refunds
@@ -64,6 +164,81 @@ actions:
       payment_intent: "{{ input.payment_intent }}"
       amount: "{{ input.amount }}"
       reason: "{{ input.reason }}"
+    output: { id: text, status: text, amount: number, currency: text, created: number, payment_intent: text, charge: text, reason: text }
+  charge_saved_card:
+    label: Charge a saved card
+    description: >-
+      A payment taken at once from a customer's saved card, with no one present (off_session), as a payment intent.
+      The idempotency key makes it safe to try again: Stripe answers a repeat of the same key with the first payment,
+      never a second charge. A card that needs the customer (3-D Secure) or is declined fails with Stripe's words.
+    write: true
+    method: POST
+    path: /payment_intents
+    body: form
+    inputs:
+      - { name: customer, label: "The customer (cus_...)", required: true }
+      - { name: payment_method, label: "Their saved card (pm_...)", required: true }
+      - { name: amount, label: "How much, in cents", kind: number, required: true }
+      - { name: currency, label: "The currency: eur, gbp, usd ...", required: true }
+      - { name: idempotency_key, label: "A key for this charge alone, the same each time it is tried", required: true }
+      - { name: description, label: "What it is for, as Stripe shows it" }
+      - { name: order, label: "Your order number, kept in the payment's metadata" }
+    headers: { Idempotency-Key: "{{ input.idempotency_key }}" }
+    send:
+      customer: "{{ input.customer }}"
+      payment_method: "{{ input.payment_method }}"
+      amount: "{{ input.amount }}"
+      currency: "{{ Lower(input.currency) }}"
+      off_session: "true"
+      confirm: "true"
+      description: "{{ input.description }}"
+      "metadata[order]": "{{ input.order }}"
+    output: { id: text, status: text, amount: number, currency: text }
+  create_invoice:
+    label: Make a draft invoice
+    description: >-
+      A draft invoice for a customer, to be paid by bank transfer or card from the invoice Stripe emails, due so many
+      days after it is sent. It stays a draft - not finalized, not sent - until someone does so in Stripe; add its
+      lines with Add a line to an invoice.
+    write: true
+    method: POST
+    path: /invoices
+    body: form
+    inputs:
+      - { name: customer, label: "The customer (cus_...)", required: true }
+      - { name: days_until_due, label: "Days to pay once it is sent", kind: number, required: true }
+      - { name: description, label: "A note shown on the invoice" }
+      - { name: currency, label: "The currency: eur, gbp, usd ... (the customer's own when not given)" }
+      - { name: reference, label: "Your reference (a deal or an order), kept in the invoice's metadata" }
+    send:
+      customer: "{{ input.customer }}"
+      collection_method: send_invoice
+      days_until_due: "{{ input.days_until_due }}"
+      auto_advance: "false"
+      description: "{{ input.description }}"
+      currency: "{{ If(IsBlank(input.currency), Blank(), Lower(input.currency)) }}"
+      "metadata[reference]": "{{ input.reference }}"
+    output: { id: text, status: text, customer: text, currency: text, amount_due: number, total: number, hosted_invoice_url: text, number: text }
+  add_invoice_item:
+    label: Add a line to an invoice
+    description: "A line on a draft invoice: an amount in cents, its currency and what it is for."
+    write: true
+    method: POST
+    path: /invoiceitems
+    body: form
+    inputs:
+      - { name: customer, label: "The customer (cus_...)", required: true }
+      - { name: invoice, label: "The draft invoice (in_...)", required: true }
+      - { name: amount, label: "How much, in cents", kind: number, required: true }
+      - { name: currency, label: "The currency: eur, gbp, usd ...", required: true }
+      - { name: description, label: "What it is for, as the invoice shows it", required: true }
+    send:
+      customer: "{{ input.customer }}"
+      invoice: "{{ input.invoice }}"
+      amount: "{{ input.amount }}"
+      currency: "{{ Lower(input.currency) }}"
+      description: "{{ input.description }}"
+    output: { id: text, amount: number, currency: text, description: text, invoice: text }
 triggers:
   event:
     label: An event (a payment, a checkout, a subscription, a refund ...)
@@ -83,7 +258,7 @@ triggers:
           body: form
           send:
             url: "{{ input.address }}"
-            "enabled_events[]": "{{ input.events.split(',').map(e, e.trim()) }}"
+            "enabled_events[]": '{{ If(IsBlank(input.events), Blank(), ForAll(Split(input.events, ",") As e, TrimEnds(e))) }}'
             description: "OpenDuct workflow {{ input.workflow }}"
       keep: { webhook_secret: value.secret, webhook_id: value.id }
       unregister:

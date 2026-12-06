@@ -15,7 +15,7 @@
    MQTT, other Kafka clusters, Salesforce, ServiceNow and Snowflake.
 10. [Pipeline examples](../../examples/pipelines): sixteen worked examples, each with input and expected output.
 11. [The studio and workflows](../studio.md): build, try and watch workflows in the browser.
-12. [Apps](../apps.md): the 26 apps, and the kit to build your own.
+12. [Apps](../apps.md): the apps OpenDuct comes with, and the kit to build your own.
 
 Beside the guide:
 
@@ -31,4 +31,5 @@ For the details underneath:
 - [Storage](../storage.md): how data is kept safe on disk.
 - [Protocol](../protocol.md): every Kafka API and version OpenDuct supports.
 - [Deployment](../deployment.md): sizing and limits.
-- [Architecture](../architecture.md): how OpenDuct is built.
+- [Architecture](../architecture.md): how OpenDuct is built, in two diagrams - its parts, and what happens when
+  something fails.

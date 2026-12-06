@@ -43,7 +43,6 @@ fn result(record: &openduct_flow::RunRecord, step: &str) -> Json {
 }
 
 /// What a test run's step would have sent: beside its sample answer (an app's recorded example), or as its result.
-// test runs
 fn sent(record: &openduct_flow::RunRecord, step: &str) -> Json {
     let found = record.steps.iter().find(|s| s.name == step).unwrap();
     match &found.test {
@@ -90,7 +89,10 @@ fn a_workflow_is_read_checked_and_named() {
     assert_eq!(
         w.trigger,
         Trigger::Webhook {
-            token: Some("s3cret".into())
+            token: Some("s3cret".into()),
+            credential: None,
+            allow_from: Vec::new(),
+            stream: None,
         }
     );
     assert_eq!(w.steps.len(), 5);
@@ -156,6 +158,76 @@ fn each_step_reads_what_the_steps_before_it_made() {
     assert_eq!(small.steps.len(), 2, "nothing after the where");
 }
 
+/// The same workflow with every field a formula: no `{{ }}` anywhere, and not one answer different.
+const ORDERS_IN_FORMULAS: &str = r#"
+name: Big orders to the team
+trigger:
+  webhook: { token: s3cret }
+steps:
+  - name: order
+    set:
+      total: "{{ Sum(lines, qty * price) }}"
+      who: "{{ TrimEnds(customer) }}"
+  - where: "{{ steps.order.total > 100 }}"
+  - name: size
+    if:
+      when: "{{ steps.order.total > 500 }}"
+      then:
+        - name: big
+          set: { label: '{{ "big" }}' }
+      else:
+        - name: medium
+          set: { label: '{{ "medium" }}' }
+  - name: tell
+    http:
+      method: POST
+      url: 'https://chat.example.com/hooks/{{ trigger.trigger }}'
+      headers: { x-order: "{{ id }}" }
+      json:
+        text: 'Order {{ id }} from {{ steps.order.who }}: {{ steps.order.total }}'
+        lines: "{{ lines }}"
+  - name: keep
+    topic: { name: big-orders, key: "{{ id }}", value: { id: "{{ id }}", total: "{{ steps.order.total }}" } }
+"#;
+
+#[test]
+fn a_workflow_written_in_formulas_answers_as_the_one_in_braces_does() {
+    let (braces, formulas) = (
+        Workflow::parse(ORDERS).unwrap(),
+        Workflow::parse(ORDERS_IN_FORMULAS).unwrap(),
+    );
+    for order in [
+        r#"{"id": "A-7", "customer": " Ada ", "lines": [{"qty": 3, "price": 70}, {"qty": 1, "price": 9.5}]}"#,
+        r#"{"id": "A-9", "customer": "Cy", "lines": [{"qty": 9, "price": 70}]}"#,
+        r#"{"id": "A-8", "customer": "Bo", "lines": [{"qty": 1, "price": 5}]}"#,
+    ] {
+        let (was, is) = (
+            go(&braces, &event(order), &DryRun::default()),
+            go(&formulas, &event(order), &DryRun::default()),
+        );
+        assert_eq!(was.outcome, is.outcome, "{order}");
+        let steps = |r: &openduct_flow::RunRecord| -> Vec<(String, String)> {
+            r.steps
+                .iter()
+                .map(|s| (s.name.clone(), s.result.to_json()))
+                .collect()
+        };
+        assert_eq!(steps(&was), steps(&is), "{order}");
+    }
+    // And what it sent is what was meant: text joined, a list kept a list.
+    let record = go(
+        &formulas,
+        &event(
+            r#"{"id": "A-7", "customer": " Ada ", "lines": [{"qty": 3, "price": 70}, {"qty": 1, "price": 9.5}]}"#,
+        ),
+        &DryRun::default(),
+    );
+    let sent = result(&record, "tell")["request"].clone();
+    assert_eq!(sent["url"], "https://chat.example.com/hooks/webhook");
+    assert_eq!(sent["body"]["content"]["text"], "Order A-7 from Ada: 219.5");
+    assert_eq!(sent["body"]["content"]["lines"][0]["qty"], 3);
+}
+
 #[test]
 fn lists_are_gone_through_one_item_at_a_time() {
     let w = Workflow::parse(
@@ -174,6 +246,31 @@ fn lists_are_gone_through_one_item_at_a_time() {
     assert_eq!(
         each[1]["line"]["sku"], "b",
         "a where inside a loop skips only its item"
+    );
+}
+
+#[test]
+fn an_item_s_steps_see_only_their_own_answers_not_the_item_before_s() {
+    let w = Workflow::parse(
+        "name: loop\nsteps:\n  - name: each\n    for_each:\n      items: value.items\n      steps:\n        - name: gate\n          \
+         if:\n            when: item != 'b'\n            then:\n              - name: inner\n                set: { v: item }\n        \
+         - name: after\n          set: { seen: steps.inner.v }\n        - where: item == 'a'\n        \
+         - name: last\n          set: { v: item }\n",
+    )
+    .unwrap();
+    let record = go(&w, &event(r#"{"items": ["a", "b", "c"]}"#), &DryRun::default());
+    assert_eq!(record.outcome, Outcome::Done);
+    let each = result(&record, "each");
+    let seen: Vec<&Json> = (0..3).map(|i| &each[i]["after"]["seen"]).collect();
+    assert_eq!(
+        seen,
+        [&serde_json::json!("a"), &Json::Null, &serde_json::json!("c")],
+        "a branch not taken for an item gives nothing, not the item before's answer: {each}"
+    );
+    assert_eq!(each[0]["last"]["v"], "a");
+    assert!(
+        each[1].get("last").is_none() && each[2].get("last").is_none(),
+        "a step a where stopped gives nothing for its item: {each}"
     );
 }
 

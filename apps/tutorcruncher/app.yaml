@@ -1,0 +1,98 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# TutorCruncher: written by hand from the TutorCruncher API reference (https://app.tutorcruncher.com/api/docs/, its
+# OpenAPI description at /api/schema/) and its help article on webhooks
+# (https://help.tutorcruncher.com/en/articles/14182937-webhooks), read 2026-12-04: "Authorization: Token <api_key>",
+# GET /appointments/ (status, start_gte, start_lte, client, contractor, service), /appointments/{id}/, GET /clients/
+# (user__email, status, ...) and /clients/{id}/, pages of up to 100 with a whole next address, and webhooks
+# {events: [{action, verb, timestamp, branch, actor, subject}]} signed in Webhook-Signature (hex HMAC-SHA256 of the
+# body keyed with the integration's private API key). Labels and descriptions are our own words.
+format: 2
+app: tutorcruncher
+name: TutorCruncher
+category: crm
+description: "Lessons and clients in TutorCruncher, the management software for tutoring agencies: lessons with their students, rates and tutors, clients, and its events (a lesson marked complete, a client added) as they happen."
+docs: https://app.tutorcruncher.com/api/docs/
+hosts: [app.tutorcruncher.com]
+base_url: https://app.tutorcruncher.com/api
+sign_in:
+  - id: tutorcruncher
+    label: An integration's API key
+    fields:
+      - { name: api_key, label: "The integration's private API key (System → Settings → Integrations)", secret: true }
+    headers: { Authorization: "Token {{ credential.api_key }}" }
+actions:
+  list_lessons:
+    label: List lessons
+    description: "Lessons by status (planned, awaiting-report, complete, cancelled, ...), by when they start, and by client, tutor or job; each with its start, finish, topic and job; up to 1,000."
+    method: GET
+    path: /appointments/
+    inputs:
+      - { name: status, label: "Only of this status: pending, planned, awaiting-report, complete, cancelled, cancelled-chargeable" }
+      - { name: start_from, label: "Only starting from (such as 2026-12-01, or 2026-12-01T00:00:00+10:00 for local days)" }
+      - { name: start_to, label: "Only starting up to" }
+      - { name: client_id, label: "Only this client's (their id)", kind: number }
+      - { name: tutor_id, label: "Only this tutor's (their id)", kind: number }
+      - { name: job_id, label: "Only this job's (its id)", kind: number }
+    query:
+      status: "{{ input.status }}"
+      start_gte: "{{ input.start_from }}"
+      start_lte: "{{ input.start_to }}"
+      client: "{{ input.client_id }}"
+      contractor: "{{ input.tutor_id }}"
+      service: "{{ input.job_id }}"
+    items: value.results
+    next: "has(value.next) && value.next != null ? value.next : null"
+    max_pages: 10
+    output: { id: number, start: text, finish: text, topic: text, status: text, service: record, url: text }
+  get_lesson:
+    label: Get a lesson
+    description: "One lesson: start, finish, units (hours, or lessons), topic, status, location, each student with their paying client and charge rate (rcras), each tutor with their pay rate (cjas), and the job with its charge type and default rates."
+    method: GET
+    path: "/appointments/{{ input.lesson_id }}/"
+    inputs:
+      - { name: lesson_id, label: "The lesson's id", kind: number, required: true }
+    output: { id: number, start: text, finish: text, units: text, topic: text, status: text, location: record, rcras: list, cjas: list, service: record, extra_attrs: list }
+  find_clients:
+    label: Find clients
+    description: "Clients by email, name or status (prospect, live, dormant); each with their contact details and balance; up to 1,000."
+    method: GET
+    path: /clients/
+    inputs:
+      - { name: email, label: Email }
+      - { name: first_name, label: First name }
+      - { name: last_name, label: Last name }
+      - { name: status, label: "prospect, live or dormant" }
+    query:
+      user__email: "{{ input.email }}"
+      user__first_name: "{{ input.first_name }}"
+      user__last_name: "{{ input.last_name }}"
+      status: "{{ input.status }}"
+    items: value.results
+    next: "has(value.next) && value.next != null ? value.next : null"
+    max_pages: 10
+    output: &client { id: number, first_name: text, last_name: text, email: text, mobile: text, phone: text, street: text, town: text, postcode: text, country: text, status: text, is_taxable: boolean, auto_charge: boolean, available_balance: text, payment_pending: text, url: text }
+  get_client:
+    label: Get a client
+    description: "One client: name, email, phones, address, status, whether tax applies, their balance and what is pending."
+    method: GET
+    path: "/clients/{{ input.client_id }}/"
+    inputs:
+      - { name: client_id, label: "The client's id", kind: number, required: true }
+    output: *client
+triggers:
+  event:
+    label: An event
+    description: "Each event of the kinds the workflow lists (a lesson marked complete unless others are named), signed with the integration's key."
+    inputs:
+      - { name: actions, label: "Which events, joined with commas (MARKED_AN_APPOINTMENT_AS_COMPLETE, CREATED_AN_APPOINTMENT, CREATED_A_CLIENT, ...)" }
+    webhook:
+      setup: >-
+        In TutorCruncher, System → Settings → Integrations: open the integration whose API key is in the credential (or
+        add one) and give this address as its webhook URL. TutorCruncher signs each delivery with that key.
+      signature: { header: webhook-signature, encoding: hex }
+      secret: api_key
+      id: "value.events.map(e, e.action + ':' + string(e.subject.id) + ':' + e.timestamp).join(',')"
+      events: >-
+        value.events.filter(e, (input.actions == null ? ['MARKED_AN_APPOINTMENT_AS_COMPLETE']
+        : input.actions.split(',').map(a, a.trim())).exists(a, a == e.action))

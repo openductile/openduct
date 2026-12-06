@@ -1,0 +1,123 @@
+format: 2
+name: What a list of Shopify stores sells, runs and is short of
+description: >-
+  For anyone selling to online shops: give it a list of stores and, for each, it reads what the store itself
+  publishes - its product list (a Shopify store shows it at /products.json) and its home page - and works out how
+  many products it has, their average price, how much is on sale, what share is out of stock, which tools it runs
+  (reviews, email, support chat, subscriptions, ad pixels, pay-later), the contact addresses its page shows, and one
+  thing worth opening a conversation with. Each store becomes a row in a Google Sheet. No scraper, no proxy and no
+  key: only two pages any visitor can open, asked for once each. List the stores in the first step and press Run.
+  Needs: Google Sheets (sheets).
+category: E-commerce
+trigger: manual
+# What a test runs on: what the run is given (nothing: the stores are in the first step).
+sample: {}
+steps:
+  - name: stores
+    set:
+      # Each store's address, as its visitors type it.
+      list: '{{ ["shop.greenleaf-tea.example", "www.harbor-cycles.example"] }}'
+  - name: read
+    for_each:
+      items: '{{ steps.stores.list }}'
+      steps:
+        - name: products
+          http:
+            url: "https://{{ item }}/products.json?limit=250"
+            headers: { Accept: application/json }
+            # A store that is not on Shopify, or has closed, is not a failure: it shows as "not read".
+            fail_on_status: false
+            timeout: 30s
+            sample:
+              products:
+                - title: Jasmine Pearls 100g
+                  vendor: Greenleaf Tea
+                  product_type: Green tea
+                  variants:
+                    - { title: Default, price: "18.00", compare_at_price: "22.00", available: true }
+                - title: Smoked Lapsang 250g
+                  vendor: Greenleaf Tea
+                  product_type: Black tea
+                  variants:
+                    - { title: Tin, price: "26.00", compare_at_price: null, available: false }
+                    - { title: Refill, price: "21.00", compare_at_price: null, available: false }
+                - title: Cast iron teapot
+                  vendor: Greenleaf Tea
+                  product_type: Teaware
+                  variants:
+                    - { title: Black, price: "64.00", compare_at_price: null, available: true }
+          retry: { attempts: 2, wait: 15s }
+        - name: page
+          http:
+            url: "https://{{ item }}/"
+            headers: { Accept: text/html }
+            response: text
+            fail_on_status: false
+            timeout: 30s
+            sample: |-
+              <html><head><title>Greenleaf Tea</title>
+              <script src="https://static.klaviyo.com/onsite/js/klaviyo.js?company_id=ABC123"></script>
+              <script src="https://staticw2.yotpo.com/widget.js"></script>
+              <script>fbq('init', '000000000000000');</script></head>
+              <body><a href="mailto:hello@greenleaf-tea.example">Write to us</a>
+              <footer>Wholesale: trade@greenleaf-tea.example</footer></body></html>
+          retry: { attempts: 2, wait: 15s }
+  - name: details
+    javascript: |
+      // What a store's page loads tells which tools it runs. Add your own: a name, and a piece of its script's address.
+      const TOOLS = {
+        "Klaviyo (email)": ["klaviyo.com"], "Omnisend (email)": ["omnisend.com"], "Attentive (SMS)": ["attn.tv", "attentive"],
+        "Yotpo (reviews)": ["yotpo.com"], "Judge.me (reviews)": ["judge.me"], "Okendo (reviews)": ["okendo.io"],
+        "Loox (reviews)": ["loox.io"], "Gorgias (support)": ["gorgias."], "Zendesk (support)": ["zdassets.com"],
+        "Recharge (subscriptions)": ["rechargeapps.com", "rechargecdn.com"], "Klarna (pay later)": ["klarna"],
+        "Afterpay (pay later)": ["afterpay"], "Meta pixel": ["fbq("], "TikTok pixel": ["analytics.tiktok.com"],
+        "Google tag": ["googletagmanager.com", "gtag("], "Hotjar": ["hotjar.com"],
+      };
+      const text = v => (typeof v === "string" ? v : "");
+      const rows = steps.stores.list.map((store, i) => {
+        const got = steps.read[i] || {};
+        const products = got.products && got.products.status < 300 && got.products.body
+          ? (got.products.body.products || []) : null;
+        const html = got.page && got.page.status < 300 ? text(got.page.body) : "";
+        const low = html.toLowerCase();
+        const tools = Object.keys(TOOLS).filter(t => TOOLS[t].some(piece => low.includes(piece)));
+        // Addresses the page itself shows, at most five; pictures and scripts are not addresses.
+        const emails = [...new Set((html.match(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g) || [])
+          .map(e => e.toLowerCase()).filter(e => !/\.(png|jpg|jpeg|gif|svg|webp|js|css)$/.test(e)))].slice(0, 5);
+        let count = 0, variants = 0, out = 0, sale = 0, sum = 0;
+        for (const p of products || []) {
+          const vs = p.variants || [];
+          if (!vs.length) continue;
+          count += 1;
+          const prices = vs.map(v => parseFloat(v.price)).filter(n => !isNaN(n));
+          if (prices.length) sum += Math.min(...prices);
+          if (vs.some(v => v.compare_at_price && parseFloat(v.compare_at_price) > parseFloat(v.price))) sale += 1;
+          variants += vs.length;
+          out += vs.filter(v => v.available === false).length;
+        }
+        const pct = (n, of) => (of ? Math.round((n / of) * 100) : 0);
+        const average = count ? Math.round((sum / count) * 100) / 100 : null;
+        const outPct = pct(out, variants), salePct = pct(sale, count);
+        const reviews = tools.some(t => t.includes("reviews")), email = tools.some(t => t.includes("email"));
+        // One thing to open with: the plainest fact that could matter to them.
+        const opener = products === null ? "" :
+          outPct >= 20 ? outPct + "% of what the store lists cannot be bought right now." :
+          !reviews ? "The store shows no product reviews tool." :
+          !email ? "The store runs no email marketing tool we could see." :
+          salePct >= 40 ? salePct + "% of the products are marked down." : "";
+        return [store, products === null ? "not read" : count, average === null ? "" : average, salePct + "%",
+          outPct + "%", tools.join(", "), emails.join(", "), opener];
+      });
+      return { rows, read: rows.filter(r => r[1] !== "not read").length };
+  - name: keep
+    for_each:
+      items: '{{ steps.details.rows }}'
+      steps:
+        - name: row
+          google_sheets:
+            action: add_row
+            credential: sheets
+            spreadsheet_id: your-sheet-id
+            sheet: Stores
+            values: "{{ item }}"
+          retry: { attempts: 3, wait: 30s }

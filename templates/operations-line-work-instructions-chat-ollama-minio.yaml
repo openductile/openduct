@@ -1,0 +1,127 @@
+format: 2
+name: Show work instructions at the line from a tablet question, with the step's picture, on your servers
+description: >-
+  A chat for a production line's tablet. An operator asks about a step - "how tight is the gasket clamp on the
+  pump housing?" - and the line's work instructions are read from your MinIO bucket (Markdown files, one heading a
+  step, each step's picture beside it). The steps closest to the question are picked here, and a model running in
+  Ollama on your own server answers from those steps only, naming the instruction and the step, with a link to the
+  step's picture that works for an hour. Nothing leaves your network. When the instructions do not cover it, it
+  says to ask the line lead rather than guess. Needs: an S3 credential called minio (MinIO's address as its
+  endpoint, path style, and a key that may read the bucket), an AI credential called local_model with Ollama's
+  address (http://<server>:11434/v1), and OpenDuct started with --allow-private-network so it may reach both.
+category: Operations
+trigger:
+  chat:
+    texts:
+      title: Line 3 - work instructions
+      welcome: Ask about any step on this line.
+      placeholder: Which step, what part?
+    origins: []
+    # Set a password of your own for the line's tablets.
+    password: change-this-password
+    history: 4
+    stream: answer
+    limits: { message: 800, per_session: 30, per_address: 120 }
+# What a test runs on: a message as this trigger gives it.
+sample:
+  message: How tight is the gasket clamp on the pump housing?
+  session: a87ff679a2f3e71d9181a67b7542122c
+  history: []
+  person: {}
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the bucket and this line's folder in it, the Ollama model, and how many
+      # instruction files a question reads at most.
+      bucket: '{{ "work-instructions" }}'
+      folder: '{{ "line-3" }}'
+      model: '{{ "llama3.1:8b" }}'
+      files: "{{ 12 }}"
+  - name: question
+    javascript: |
+      const text = String(value.message || "").replace(/[\w.+-]+@[\w-]+(\.[\w-]+)+/g, "[email]").slice(0, 800);
+      const stop = new Set("a an and are as at be by can do does for from has have how i if in is it its my of on or the to we what when where which who will with you your me am our any there this that much many should".split(" "));
+      const words = [...new Set(text.toLowerCase().split(/[^\p{L}\p{N}]+/u).filter((w) => w.length > 2 && !stop.has(w)))];
+      return { text, words };
+  - name: listed
+    storage: { action: list, credential: minio, bucket: "{{ steps.settings.bucket }}", path: "{{ steps.settings.folder }}", pattern: "*.md, *.txt", recursive: true, limit: 200 }
+    retry: { attempts: 2, wait: 5s }
+  - name: read
+    for_each:
+      items: '{{ FirstN(Filter(Coalesce(steps.listed.files, []), kind = "file"), steps.settings.files) }}'
+      steps:
+        - name: file
+          storage: { action: read, credential: minio, bucket: "{{ steps.settings.bucket }}", path: "{{ item.path }}" }
+        - name: content
+          extract_file: { file: '{{ steps.file }}', format: text }
+          on_error: continue
+  # Each instruction cut at its headings (a heading a step); the steps sharing most words with the question kept.
+  - name: steps_found
+    javascript: |
+      const stem = (w) => w.slice(0, 5);
+      const q = new Set(steps.question.words.map(stem));
+      const words = (t) => new Set(t.toLowerCase().split(/[^\p{L}\p{N}]+/u).filter((w) => w.length > 2).map(stem));
+      const files = (steps.listed.files || []).filter((f) => f.kind === "file").slice(0, steps.settings.files);
+      const pieces = [];
+      (steps.read || []).forEach((r, i) => {
+        const f = files[i];
+        const text = String((r.content || {}).text || "");
+        if (!f || !text) return;
+        const dir = f.path.includes("/") ? f.path.slice(0, f.path.lastIndexOf("/") + 1) : "";
+        let title = f.name.replace(/\.(md|txt)$/i, ""), heading = "", cur = [];
+        const flush = () => {
+          const body = cur.join("\n").trim();
+          if (body.length > 20) {
+            // The step's picture: its first image, relative to the instruction's folder.
+            const img = (body.match(/!\[[^\]]*\]\(([^)\s]+)/) || [])[1] || "";
+            const picture = img && !/^https?:/i.test(img) ? (dir + img.replace(/^\.\//, "")).replace(/[^/]+\/\.\.\//g, "") : "";
+            pieces.push({ instruction: title, step: heading, picture, text: body.replace(/!\[[^\]]*\]\([^)]*\)/g, "").slice(0, 1500) });
+          }
+          cur = [];
+        };
+        for (const line of text.split("\n")) {
+          const h = line.match(/^#{1,4}\s+(.+?)\s*$/);
+          if (h && /^#\s/.test(line) && !heading && !cur.join("").trim()) { title = h[1]; continue; }
+          if (h) { flush(); heading = h[1]; }
+          cur.push(line);
+        }
+        flush();
+      });
+      return pieces.map((p) => ({ ...p, score: [...words(p.instruction + " " + p.text)].filter((w) => q.has(w)).length }))
+        .filter((p) => p.score > 0).sort((a, b) => b.score - a.score).slice(0, 4).map((p, i) => ({ n: i + 1, ...p }));
+  - name: answer
+    ai:
+      credential: local_model
+      model: "{{ steps.settings.model }}"
+      system: >-
+        You help an operator on a production line, using only the work instruction steps given, numbered. Answer in
+        one to three short sentences with the exact values the step gives (torques, temperatures, times, parts), and
+        end with the number of the step you used in brackets, like [2]. If the steps do not answer it, say only: The
+        instructions do not cover this - ask the line lead. [none]
+      messages: "{{ value.history }}"
+      prompt: '{{ If(CountRows(steps.steps_found) = 0, "(No step was found.)", Concat(steps.steps_found, "Step " & n & " (" & instruction & If(IsBlank(step), "", " - " & step) & "):" & Char(10) & text, Char(10) & Char(10))) & Char(10) & Char(10) & "Question: " & steps.question.text }}'
+      temperature: 0
+      max_tokens: 300
+    retry: { attempts: 2, wait: 5s }
+  - name: used
+    javascript: |
+      const said = String((steps.answer || {}).text || "").trim();
+      const none = /\[none\]/i.test(said) || !(steps.steps_found || []).length;
+      const n = Number((said.match(/\[(\d+)\]/) || [])[1] || 0);
+      const p = none ? null : (steps.steps_found.find((x) => x.n === n) || null);
+      // The step is named below the answer, so its number in brackets is left out.
+      return { said: said.replace(/\s*\[(\d+|none)\]/gi, "").trim(), none, step: p ? "" + p.instruction + (p.step ? " - " + p.step : "") : "", picture: p ? p.picture : "" };
+  - name: picture
+    if:
+      when: "{{ Not(IsBlank(steps.used.picture)) }}"
+      then:
+        - name: link
+          storage: { action: presign, credential: minio, bucket: "{{ steps.settings.bucket }}", path: "{{ steps.used.picture }}", expires: 1h }
+          on_error: continue
+  - name: respond
+    respond:
+      body:
+        text: >-
+          {{ If(steps.used.none, "The instructions do not cover this - ask the line lead.",
+                steps.used.said & Char(10) & Char(10) & "From: " & steps.used.step &
+                If(IsBlank(steps.link.url), "", Char(10) & "Picture of the step: " & steps.link.url)) }}

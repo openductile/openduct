@@ -1,0 +1,131 @@
+format: 2
+name: Answer from a shared Nextcloud folder with PrivateGPT
+description: >-
+  A chat page for your team, with a password, that answers questions from the documents in a shared Nextcloud folder -
+  policies, price lists, manuals, contracts - with PrivateGPT on your own server, so the documents and the questions
+  never leave it. Each answer ends with the files it came from, each with its link in Nextcloud to open and check. To
+  add a document, or a newer version of one, type "add" and its path in the folder ("add Policies/leave-policy.pdf"):
+  it is read from Nextcloud and given to PrivateGPT, replacing the older one; paths outside the shared folder are
+  refused. The question goes only to PrivateGPT and the model it runs; nothing is sent to an outside model. Needs: a
+  PrivateGPT credential called privategpt (its address), a Nextcloud credential called nextcloud, a basic credential
+  called nextcloud_files with the same Nextcloud user and an app password (to read the files themselves), and - when
+  they are on your local network - OpenDuct started with --allow-private-network.
+category: AI
+trigger:
+  chat:
+    texts:
+      title: Ask our documents
+      welcome: Ask a question about our shared documents - or type "add" and a file's path to add one.
+      placeholder: How far ahead do I ask for leave?
+    origins: []
+    # Set a password of your own: the chat reads your own documents.
+    password: change-this-password
+    history: 10
+    limits: { message: 1000, per_session: 40, per_address: 120 }
+# What a test runs on: a message as this trigger gives it.
+sample:
+  message: How far ahead do I ask for leave?
+  session: 6f1e2d3c4b5a69788796a5b4c3d2e1f0
+  history: []
+  person: {}
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the shared folder (from the top of the Nextcloud user's files), Nextcloud's
+      # address and user, and PrivateGPT's collection for the folder.
+      folder: '{{ "Shared/Office" }}'
+      nextcloud_address: '{{ "https://cloud.office.example" }}'
+      nextcloud_user: '{{ "office-bot" }}'
+      collection: '{{ "office" }}'
+  - name: kind
+    set:
+      path: '{{ If(regex_match(lower(trim(value.message)), "^add [^ ]"), trim(Mid(trim(value.message), 5, 400)), "") }}'
+  - name: adding
+    if:
+      when: '{{ Not(IsBlank(steps.kind.path)) }}'
+      then:
+        - name: full_path
+          set:
+            path: '{{ steps.settings.folder & "/" & regex_replace(steps.kind.path, "^/+", "") }}'
+            allowed: '{{ And(Not(contains(steps.kind.path, "..")), regex_match(steps.kind.path, "[.][A-Za-z0-9]{2,5}$")) }}'
+        - name: refused
+          if:
+            when: "{{ Not(steps.full_path.allowed) }}"
+            then:
+              - name: refuse
+                respond:
+                  body: { text: '{{ "Only a file inside " & steps.settings.folder & " can be added, such as: add Policies/leave-policy.pdf" }}' }
+              - stop: {}
+        - name: download
+          http:
+            method: GET
+            url: >-
+              {{ steps.settings.nextcloud_address & "/remote.php/dav/files/" & EncodeUrl(steps.settings.nextcloud_user) & "/" &
+              Concat(Split(steps.full_path.path, "/"), EncodeUrl(Value), "/") }}
+            credential: nextcloud_files
+            response: file
+            fail_on_status: true
+            # What a test reads instead: the document's text.
+            sample: |-
+              LEAVE POLICY. Annual leave is 26 days a year. Ask your manager at least two weeks ahead, in the team
+              calendar. Up to 5 unused days carry over to the next year, until 31 March.
+          retry: { attempts: 3, wait: 30s }
+        - name: encoded
+          extract_file: { file: "{{ steps.download.body }}", format: base64 }
+        - name: old_version
+          privategpt: { action: delete_document, credential: privategpt, artifact: "{{ steps.full_path.path }}", collection: "{{ steps.settings.collection }}" }
+          on_error: continue
+        - name: added
+          privategpt:
+            action: ingest
+            credential: privategpt
+            artifact: "{{ steps.full_path.path }}"
+            file_base64: "{{ steps.encoded.base64 }}"
+            file_name: "{{ Last(Split(steps.full_path.path, \"/\")) }}"
+            collection: "{{ steps.settings.collection }}"
+          retry: { attempts: 2, wait: 30s }
+        - name: added_reply
+          respond:
+            body: { text: '{{ "Added " & Last(Split(steps.full_path.path, "/")) & " - ask about it now." }}' }
+        - stop: {}
+  - name: passages
+    privategpt: { action: search, credential: privategpt, text: "{{ value.message }}", collection: "{{ steps.settings.collection }}", limit: 4, score_threshold: 0.3 }
+    retry: { attempts: 3, wait: 10s }
+  - name: found
+    set:
+      files: '{{ FirstN(Distinct(ForAll(Coalesce(steps.passages, []) As p, p.artifact)), 3) }}'
+  - name: nothing
+    if:
+      when: "{{ CountRows(steps.found.files) = 0 }}"
+      then:
+        - name: no_answer
+          respond:
+            body: { text: Nothing in the shared documents answers that. Try other words, or add the document that would. }
+        - stop: {}
+  - name: answer
+    privategpt:
+      action: ask
+      credential: privategpt
+      question: "{{ value.message }}"
+      collection: "{{ steps.settings.collection }}"
+      artifacts: "{{ steps.found.files }}"
+    retry: { attempts: 2, wait: 10s }
+  - name: links
+    for_each:
+      items: "{{ steps.found.files }}"
+      steps:
+        - name: in_nextcloud
+          nextcloud: { action: search_files, credential: nextcloud, term: '{{ Last(Split(item, "/")) }}', limit: 5 }
+          on_error: continue
+        - name: link
+          set:
+            file: '{{ Last(Split(item, "/")) }}'
+            url: >-
+              {{ First(ForAll(Filter(Coalesce(steps.in_nextcloud, []), attributes.path = "/" & item) As r, r.resourceUrl)) }}
+  # The formula shapes the answer: the answer, then the files it came from.
+  - name: reply
+    respond:
+      body:
+        text: >-
+          {{ Coalesce(steps.answer.answer, "No answer came back.") & Char(10) & Char(10) & "Sources: " &
+          Concat(steps.links, link.file & If(IsBlank(link.url), "", " (" & link.url & ")"), ", ") }}

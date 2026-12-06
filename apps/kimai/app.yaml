@@ -1,0 +1,78 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Kimai: written by hand from Kimai's documentation (read 2026-12-04): "Start using the Kimai API" (API tokens, the
+# Bearer header, dates as HTML5 local date-times) and "Pagination" (page, size up to 500, the X-Page and
+# X-Total-Pages headers) at https://www.kimai.org/documentation/; the timesheets endpoint's parameters and fields as
+# the API description of each installation (/api/doc) gives them, read in Kimai's source (src/API/TimesheetController.php,
+# src/Entity/Timesheet.php, Project.php, Customer.php). AGPL-3.0; nothing of it is copied here.
+format: 2
+app: kimai
+name: Kimai
+category: productivity
+description: "Time tracking in your own Kimai (or Kimai Cloud): timesheets read by month, customer and project, and marked as exported once billed."
+docs: "https://www.kimai.org/documentation/rest-api.html"
+base_url_field: address
+sign_in:
+  - id: kimai
+    label: "An API token"
+    fields:
+      - { name: address, label: "Your Kimai's address, such as https://time.example.com or https://example.kimai.cloud" }
+      - { name: token, label: "An API token (your profile → API → Create token)", secret: true }
+    headers: { Authorization: "Bearer {{ credential.token }}" }
+# Kimai's refusals: {code, message}, with each field's errors when a form was refused.
+error: "status < 400 ? null : (type(value) == map && has(value.message) ? string(value.message) : null)"
+actions:
+  list_timesheets:
+    label: "List timesheets"
+    description: >-
+      Timesheets started between two times - everyone's, or one customer's or project's - with their project and
+      customer (name, number, company, currency), activity, user, duration in seconds and rate; every page, up to 5,000.
+    method: GET
+    path: /api/timesheets
+    inputs:
+      - { name: begin, label: "Started at or after (2026-11-01T00:00:00, your Kimai's local time)", required: true }
+      - { name: end, label: "Started at or before (2026-11-30T23:59:59)", required: true }
+      - { name: everyone, label: "Everyone's (true; needs the right to see others' timesheets), or the token's user's own", kind: boolean }
+      - { name: customer_id, label: "Only this customer's (its id)", kind: number }
+      - { name: project_id, label: "Only this project's (its id)", kind: number }
+      - { name: billable, label: "Only billable ones (true) or only the others (false); both when not given", kind: boolean }
+      - { name: exported, label: "Only those marked exported (true) or only those not yet (false); both when not given", kind: boolean }
+    query:
+      begin: "{{ input.begin }}"
+      end: "{{ input.end }}"
+      user: '{{ If(Coalesce(input.everyone, false), "all", Blank()) }}'
+      customer: "{{ input.customer_id }}"
+      project: "{{ input.project_id }}"
+      billable: '{{ If(IsBlank(input.billable), Blank(), If(input.billable, "1", "0")) }}'
+      exported: '{{ If(IsBlank(input.exported), Blank(), If(input.exported, "1", "0")) }}'
+      full: "true"
+      size: "500"
+      orderBy: begin
+      order: ASC
+    items: value
+    next: "'x-page' in headers && 'x-total-pages' in headers && int(headers['x-page']) < int(headers['x-total-pages']) ? {'page': string(int(headers['x-page']) + 1)} : null"
+    max_pages: 10
+    output: &timesheet
+      id: number
+      begin: text
+      end: text
+      duration: number
+      description: text
+      rate: number
+      billable: boolean
+      exported: boolean
+      tags: list
+      project: record
+      activity: record
+      user: record
+  toggle_exported:
+    label: "Mark a timesheet exported (or not)"
+    description: >-
+      Switches a timesheet's exported mark, as Kimai's own export does: one not yet exported becomes exported - and
+      locked against changes - and an exported one (with the right to edit those) goes back.
+    write: true
+    method: PATCH
+    path: "/api/timesheets/{{ input.timesheet_id }}/export"
+    inputs:
+      - { name: timesheet_id, label: "The timesheet's id", kind: number, required: true }
+    output: { id: number, exported: boolean, duration: number, rate: number }

@@ -1,0 +1,411 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Apollo: made by `openduct app from-openapi` from Apollo's API description,
+# https://docs.apollo.io/openapi/apollo-rest-api.json, fetched 2026-11-28, then finished by hand. The description
+# names no licence, so every label and description here is in our own words.
+format: 2
+app: apollo
+name: Apollo
+category: crm
+description: 'People and companies found in Apollo''s database, and your own contacts, accounts, deals, tasks and sequences in Apollo: found, added, changed, and contacts put in sequences.'
+docs: https://docs.apollo.io/reference/apollo-api
+hosts: [api.apollo.io]
+base_url: https://api.apollo.io/api/v1
+sign_in:
+- id: apollo
+  label: An API key
+  fields:
+  - {name: api_key, label: The API key, secret: true}
+  headers: {x-api-key: '{{ credential.api_key }}'}
+actions:
+  find_person:
+    label: Find a person's details
+    description: A person's details from Apollo's database - title, company, email - by an email, a LinkedIn address,
+      or a name with a company. It uses credits of your plan.
+    write: true
+    method: POST
+    path: /people/match
+    body: none
+    inputs:
+    - {name: first_name, label: First name}
+    - {name: last_name, label: Last name}
+    - {name: name, label: Full name}
+    - {name: email, label: Email}
+    - {name: organization_name, label: The person's company}
+    - {name: domain, label: 'The company''s domain, such as example.com'}
+    - {name: linkedin_url, label: The person's LinkedIn address}
+    - {name: reveal_personal_emails, label: Also give personal emails (uses more credits), kind: boolean}
+    query: {first_name: '{{ input.first_name }}', last_name: '{{ input.last_name }}', name: '{{ input.name }}', email: '{{ input.email }}', organization_name: '{{ input.organization_name }}', domain: '{{ input.domain }}', linkedin_url: '{{ input.linkedin_url }}', reveal_personal_emails: '{{ input.reveal_personal_emails }}'}
+    output: {id: text, first_name: text, last_name: text, name: text, linkedin_url: text, title: text, email_status: text, photo_url: text, twitter_url: text, github_url: text, facebook_url: text, extrapolated_email_confidence: number}
+    result: value.person
+  find_company:
+    label: Find a company's details
+    description: A company's details from Apollo's database - industry, size, revenue, address - by its domain.
+      It uses credits of your plan.
+    method: GET
+    path: /organizations/enrich
+    inputs:
+    - {name: domain, label: 'The company''s domain, such as example.com (no www)'}
+    query: {domain: '{{ input.domain }}'}
+    output: {id: text, name: text, website_url: text, blog_url: text, angellist_url: text, linkedin_url: text, twitter_url: text, facebook_url: text, primary_phone: record, languages: list, num_languages: number, alexa_ranking: number}
+    result: value.organization
+  search_people:
+    label: Search people in Apollo's database
+    description: 'People in Apollo''s database who fit what is given (a title, a place, a company): one page. It finds people; their emails and phones come from Find a person''s details.'
+    method: POST
+    path: /mixed_people/api_search
+    body: none
+    inputs:
+    - {name: q_keywords, label: Words to look for}
+    - {name: title, label: 'A job title, such as sales manager'}
+    - {name: seniority, label: 'A seniority, such as owner, founder, c_suite, vp, director or manager'}
+    - {name: location, label: 'Where the person lives, such as california or ireland'}
+    - {name: company_domain, label: 'The company''s domain, such as example.com'}
+    - {name: organization_id, label: The company's Apollo id}
+    - {name: employees_range, label: 'Company size, as two numbers with a comma, such as 1,10 or 250,500'}
+    - {name: page, label: Which page (the first when empty), kind: number}
+    - {name: per_page, label: 'How many a page, up to 100', kind: number}
+    query: {q_keywords: '{{ input.q_keywords }}', 'person_titles[]': '{{ input.title }}', 'person_seniorities[]': '{{ input.seniority }}', 'person_locations[]': '{{ input.location }}', 'q_organization_domains_list[]': '{{ input.company_domain }}', 'organization_ids[]': '{{ input.organization_id }}', 'organization_num_employees_ranges[]': '{{ input.employees_range }}', page: '{{ input.page }}', per_page: '{{ input.per_page }}'}
+    result: value.people
+    output: {id: text, first_name: text, last_name_obfuscated: text, title: text, has_email: boolean, organization: record}
+  search_companies:
+    label: Search companies in Apollo's database
+    description: 'Companies in Apollo''s database that fit what is given (a name, a place, a size, a keyword): one page.'
+    method: POST
+    path: /mixed_companies/search
+    body: none
+    inputs:
+    - {name: q_organization_name, label: 'The company''s name, or part of it'}
+    - {name: location, label: 'Where its head office is, such as texas or tokyo'}
+    - {name: employees_range, label: 'Its size, as two numbers with a comma, such as 1,10 or 250,500'}
+    - {name: keyword, label: 'A keyword it is tagged with, such as mining'}
+    - {name: company_domain, label: 'Its domain, such as example.com'}
+    - {name: page, label: Which page (the first when empty), kind: number}
+    - {name: per_page, label: 'How many a page, up to 100', kind: number}
+    query: {q_organization_name: '{{ input.q_organization_name }}', 'organization_locations[]': '{{ input.location }}', 'organization_num_employees_ranges[]': '{{ input.employees_range }}', 'q_organization_keyword_tags[]': '{{ input.keyword }}', 'q_organization_domains_list[]': '{{ input.company_domain }}', page: '{{ input.page }}', per_page: '{{ input.per_page }}'}
+    result: 'has(value.organizations) ? value.organizations : value.accounts'
+    output: {id: text, name: text, website_url: text, linkedin_url: text, primary_domain: text, phone: text, founded_year: number}
+  list_contacts:
+    label: List contacts
+    description: Your contacts, all of them or those that fit words or a stage, sorted if asked; up to 1,000.
+    method: POST
+    path: /contacts/search
+    inputs:
+    - {name: q_keywords, label: 'Words to look for: a name, a title, a company, an email'}
+    - {name: contact_stage_ids, label: Only contacts at these stages (their ids), kind: list}
+    - {name: sort_by_field, label: 'Sort by: contact_last_activity_date, contact_email_last_opened_at, contact_email_last_clicked_at, contact_created_at or contact_updated_at'}
+    - {name: sort_ascending, label: The oldest first, kind: boolean}
+    send: {q_keywords: '{{ input.q_keywords }}', contact_stage_ids: '{{ input.contact_stage_ids }}', sort_by_field: '{{ input.sort_by_field }}', sort_ascending: '{{ input.sort_ascending }}', per_page: 100}
+    output: {contact_roles: list, id: text, first_name: text, last_name: text, name: text, linkedin_url: text, title: text, contact_stage_id: text, owner_id: text, creator_id: text, person_id: text, email_needs_tickling: text}
+    items: value.contacts
+    max_pages: 10
+    next: 'has(value.pagination) && value.pagination.page < value.pagination.total_pages ? {''page'': value.pagination.page + 1} : null'
+    page_in: body
+  get_contact:
+    label: Look up a contact
+    description: One of your contacts, by id.
+    method: GET
+    path: '/contacts/{{ input.contact_id }}'
+    inputs:
+    - {name: contact_id, label: The contact's id, required: true}
+    output: {id: text, first_name: text, last_name: text, name: text, email: text, title: text, organization_name: text, account_id: text, owner_id: text, contact_stage_id: text, linkedin_url: text, phone_numbers: list}
+    result: value.contact
+  create_contact:
+    label: Add a contact
+    description: A new contact of yours, with its company, title, email and phones as given.
+    write: true
+    method: POST
+    path: /contacts
+    inputs:
+    - {name: first_name, label: First name}
+    - {name: last_name, label: Last name}
+    - {name: organization_name, label: Company}
+    - {name: title, label: Job title}
+    - {name: account_id, label: The account's id}
+    - {name: email, label: Email}
+    - {name: website_url, label: The company's website}
+    - {name: label_names, label: Lists to put the contact on (their names), kind: list}
+    - {name: contact_stage_id, label: The stage's id (see List contact stages)}
+    - {name: present_raw_address, label: 'Where the contact is, such as Atlanta, United States'}
+    - {name: direct_phone, label: Direct phone}
+    - {name: corporate_phone, label: Office phone}
+    - {name: mobile_phone, label: Mobile phone}
+    - {name: run_dedupe, label: Do not add one that is there already, kind: boolean}
+    send: {first_name: '{{ input.first_name }}', last_name: '{{ input.last_name }}', organization_name: '{{ input.organization_name }}', title: '{{ input.title }}', account_id: '{{ input.account_id }}', email: '{{ input.email }}', website_url: '{{ input.website_url }}', label_names: '{{ input.label_names }}', contact_stage_id: '{{ input.contact_stage_id }}', present_raw_address: '{{ input.present_raw_address }}', direct_phone: '{{ input.direct_phone }}', corporate_phone: '{{ input.corporate_phone }}', mobile_phone: '{{ input.mobile_phone }}', run_dedupe: '{{ input.run_dedupe }}'}
+    output: {contact_roles: list, id: text, first_name: text, last_name: text, name: text, linkedin_url: text, title: text, contact_stage_id: text, owner_id: text, creator_id: text, person_id: text, email_needs_tickling: text}
+    result: value.contact
+  update_contact:
+    label: Change a contact
+    description: Changes the fields given of a contact; the others stay.
+    write: true
+    method: PATCH
+    path: '/contacts/{{ input.contact_id }}'
+    inputs:
+    - {name: contact_id, label: The contact's id, required: true}
+    - {name: first_name, label: First name}
+    - {name: last_name, label: Last name}
+    - {name: organization_name, label: Company}
+    - {name: title, label: Job title}
+    - {name: account_id, label: The account's id}
+    - {name: email, label: Email}
+    - {name: website_url, label: The company's website}
+    - {name: label_names, label: Lists to put the contact on (their names), kind: list}
+    - {name: contact_stage_id, label: The stage's id (see List contact stages)}
+    - {name: present_raw_address, label: 'Where the contact is, such as Atlanta, United States'}
+    - {name: direct_phone, label: Direct phone}
+    - {name: corporate_phone, label: Office phone}
+    - {name: mobile_phone, label: Mobile phone}
+    send: {first_name: '{{ input.first_name }}', last_name: '{{ input.last_name }}', organization_name: '{{ input.organization_name }}', title: '{{ input.title }}', account_id: '{{ input.account_id }}', email: '{{ input.email }}', website_url: '{{ input.website_url }}', label_names: '{{ input.label_names }}', contact_stage_id: '{{ input.contact_stage_id }}', present_raw_address: '{{ input.present_raw_address }}', direct_phone: '{{ input.direct_phone }}', corporate_phone: '{{ input.corporate_phone }}', mobile_phone: '{{ input.mobile_phone }}'}
+    output: {contact_roles: list, id: text, first_name: text, last_name: text, name: text, linkedin_url: text, title: text, contact_stage_id: text, owner_id: text, creator_id: text, person_id: text, email_needs_tickling: text}
+    result: value.contact
+  list_accounts:
+    label: List accounts
+    description: Your accounts (companies), all of them or those of a name or a stage, sorted if asked; up to 1,000.
+    method: POST
+    path: /accounts/search
+    inputs:
+    - {name: q_organization_name, label: 'The account''s name, or part of it'}
+    - {name: account_stage_ids, label: Only accounts at these stages (their ids), kind: list}
+    - {name: sort_by_field, label: 'Sort by: account_last_activity_date, account_created_at or account_updated_at'}
+    - {name: sort_ascending, label: The oldest first, kind: boolean}
+    send: {q_organization_name: '{{ input.q_organization_name }}', account_stage_ids: '{{ input.account_stage_ids }}', sort_by_field: '{{ input.sort_by_field }}', sort_ascending: '{{ input.sort_ascending }}', per_page: 100}
+    output: {id: text, domain: text, name: text, team_id: text, organization_id: text, account_stage_id: text, source: text, original_source: text, creator_id: text, owner_id: text, created_at: text, phone: text}
+    items: value.accounts
+    max_pages: 10
+    next: 'has(value.pagination) && value.pagination.page < value.pagination.total_pages ? {''page'': value.pagination.page + 1} : null'
+    page_in: body
+  get_account:
+    label: Look up an account
+    description: One of your accounts (companies), by id.
+    method: GET
+    path: '/accounts/{{ input.id }}'
+    inputs:
+    - {name: id, label: The account's id, required: true}
+    result: value.account
+    output: {id: text, name: text, website_url: text, linkedin_url: text, phone: text, owner_id: text, account_stage_id: text, domain: text, created_at: text}
+  create_account:
+    label: Add an account
+    description: A new account (company) of yours.
+    write: true
+    method: POST
+    path: /accounts
+    inputs:
+    - {name: name, label: Name}
+    - {name: domain, label: 'The company''s domain, such as example.com'}
+    - {name: owner_id, label: The owner's id (a user)}
+    - {name: account_stage_id, label: The account stage's id}
+    - {name: phone, label: Phone}
+    - {name: raw_address, label: 'Address, such as Dallas, United States'}
+    send: {name: '{{ input.name }}', domain: '{{ input.domain }}', owner_id: '{{ input.owner_id }}', account_stage_id: '{{ input.account_stage_id }}', phone: '{{ input.phone }}', raw_address: '{{ input.raw_address }}'}
+    output: {id: text, domain: text, name: text, team_id: text, organization_id: text, account_stage_id: text, source: text, original_source: text, creator_id: text, owner_id: text, created_at: text, phone: text}
+    result: value.account
+  update_account:
+    label: Change an account
+    description: Changes the fields given of an account; the others stay.
+    write: true
+    method: PATCH
+    path: '/accounts/{{ input.account_id }}'
+    inputs:
+    - {name: account_id, label: The account's id, required: true}
+    - {name: name, label: Name}
+    - {name: domain, label: 'The company''s domain, such as example.com'}
+    - {name: owner_id, label: The owner's id (a user)}
+    - {name: account_stage_id, label: The account stage's id}
+    - {name: raw_address, label: 'Address, such as Dallas, United States'}
+    - {name: phone, label: Phone}
+    send: {name: '{{ input.name }}', domain: '{{ input.domain }}', owner_id: '{{ input.owner_id }}', account_stage_id: '{{ input.account_stage_id }}', raw_address: '{{ input.raw_address }}', phone: '{{ input.phone }}'}
+    output: {id: text, domain: text, name: text, team_id: text, organization_id: text, account_stage_id: text, source: text, original_source: text, creator_id: text, owner_id: text, created_at: text, phone: text}
+    result: value.account
+  list_deals:
+    label: List deals
+    description: Deals, all of them or those of a name, a stage or an account, the newest first unless asked; up
+      to 1,000.
+    method: GET
+    path: /opportunities/search
+    inputs:
+    - {name: q_opportunity_name, label: 'The deal''s name, or part of it'}
+    - {name: stage_id, label: 'Only deals at this stage (its id: see List deal stages)'}
+    - {name: account_id, label: Only this account's deals (its id)}
+    - {name: opportunity_is_closed, label: Only closed deals (true) or open ones (false), kind: boolean}
+    - {name: sort_by_field, label: 'Sort by: opportunity_created_at, opportunity_updated_at or opportunity_close_date'}
+    - {name: sort_ascending, label: The oldest first, kind: boolean}
+    query: {q_opportunity_name: '{{ input.q_opportunity_name }}', 'opportunity_stage_ids[]': '{{ input.stage_id }}', 'account_ids[]': '{{ input.account_id }}', opportunity_is_closed: '{{ input.opportunity_is_closed }}', sort_by_field: '{{ input.sort_by_field }}', sort_ascending: '{{ input.sort_ascending }}', per_page: '100'}
+    items: value.opportunities
+    next: 'has(value.pagination) && value.pagination.page < value.pagination.total_pages ? {''page'': string(value.pagination.page + 1)} : null'
+    max_pages: 10
+    output: {id: text, team_id: text, owner_id: text, salesforce_owner_id: text, amount: number, closed_date: text, account_id: text, description: text, is_closed: boolean, is_won: boolean, name: text, stage_name: text}
+  get_deal:
+    label: Look up a deal
+    description: One deal, by id.
+    method: GET
+    path: '/opportunities/{{ input.opportunity_id }}'
+    inputs:
+    - {name: opportunity_id, label: The deal's id, required: true}
+    output: {id: text, team_id: text, owner_id: text, salesforce_owner_id: text, amount: number, closed_date: text, account_id: text, description: text, is_closed: boolean, is_won: boolean, name: text, stage_name: text}
+    result: value.opportunity
+  create_deal:
+    label: Add a deal
+    description: A new deal, for an account, with its amount, stage and close date as given.
+    write: true
+    method: POST
+    path: /opportunities
+    inputs:
+    - {name: name, label: Name, required: true}
+    - {name: owner_id, label: The owner's id (a user)}
+    - {name: account_id, label: The account's id}
+    - {name: amount, label: 'Amount, as digits only (no commas or currency sign)'}
+    - {name: opportunity_stage_id, label: The stage's id (see List deal stages)}
+    - {name: closed_date, label: 'Close date, as 2026-12-31'}
+    send: {name: '{{ input.name }}', owner_id: '{{ input.owner_id }}', account_id: '{{ input.account_id }}', amount: '{{ input.amount }}', opportunity_stage_id: '{{ input.opportunity_stage_id }}', closed_date: '{{ input.closed_date }}'}
+    output: {id: text, team_id: text, owner_id: text, salesforce_owner_id: text, amount: number, closed_date: text, account_id: text, description: text, is_closed: boolean, is_won: boolean, name: text, stage_name: text}
+    result: value.opportunity
+  update_deal:
+    label: Change a deal
+    description: Changes the fields given of a deal, such as its stage or amount.
+    write: true
+    method: PATCH
+    path: '/opportunities/{{ input.opportunity_id }}'
+    inputs:
+    - {name: opportunity_id, label: The deal's id, required: true}
+    - {name: owner_id, label: The owner's id (a user)}
+    - {name: name, label: Name}
+    - {name: amount, label: 'Amount, as digits only (no commas or currency sign)'}
+    - {name: opportunity_stage_id, label: The stage's id (see List deal stages)}
+    - {name: closed_date, label: 'Close date, as 2026-12-31'}
+    send: {owner_id: '{{ input.owner_id }}', name: '{{ input.name }}', amount: '{{ input.amount }}', opportunity_stage_id: '{{ input.opportunity_stage_id }}', closed_date: '{{ input.closed_date }}'}
+    output: {id: text, team_id: text, owner_id: text, salesforce_owner_id: text, amount: number, closed_date: text, account_id: text, description: text, is_closed: boolean, is_won: boolean, name: text, stage_name: text}
+    result: value.opportunity
+  list_tasks:
+    label: List tasks
+    description: Your team's tasks, sorted if asked; up to 1,000.
+    method: POST
+    path: /tasks/search
+    body: none
+    inputs:
+    - {name: sort_by_field, label: 'Sort by: task_due_at or task_priority'}
+    query: {sort_by_field: '{{ input.sort_by_field }}', per_page: '100'}
+    output: {emailer_campaign_id: text, id: text, user_id: text, created_at: text, completed_at: text, note: text, skipped_at: text, due_at: text, due_date: text, adherence_status: text, type: text, priority: text}
+    items: value.tasks
+    max_pages: 10
+    next: 'has(value.pagination) && value.pagination.page < value.pagination.total_pages ? {''page'': string(value.pagination.page + 1)} : null'
+  create_task:
+    label: Add a task
+    description: 'A task for a user about a contact: a call, an email or another action, due at a time.'
+    write: true
+    method: POST
+    path: /tasks
+    inputs:
+    - {name: user_id, label: Whose task it is (a user's id), required: true}
+    - {name: contact_id, label: The contact's id, required: true}
+    - {name: type, label: 'What to do: call, outreach_manual_email, linkedin_step_connect, linkedin_step_message, linkedin_step_view_profile, linkedin_step_interact_post or action_item', required: true}
+    - {name: priority, label: 'high, medium or low'}
+    - {name: status, label: 'scheduled (to do), completed or skipped', required: true}
+    - {name: due_at, label: 'Due (such as 2026-12-01T09:00:00Z)', required: true}
+    - {name: title, label: A title}
+    - {name: note, label: A note}
+    send: {user_id: '{{ input.user_id }}', contact_id: '{{ input.contact_id }}', type: '{{ input.type }}', priority: '{{ input.priority }}', status: '{{ input.status }}', due_at: '{{ input.due_at }}', title: '{{ input.title }}', note: '{{ input.note }}'}
+    output: {emailer_campaign_id: text, id: text, user_id: text, created_at: text, completed_at: text, note: text, skipped_at: text, due_at: text, due_date: text, adherence_status: text, type: text, priority: text}
+    result: value.task
+  complete_task:
+    label: Complete a task
+    description: Marks a task done, with a note if given.
+    write: true
+    method: POST
+    path: '/tasks/{{ input.id }}/complete'
+    inputs:
+    - {name: id, label: The task's id, required: true}
+    - {name: note, label: A note}
+    send: {note: '{{ input.note }}'}
+    output: {task: record, contact: record}
+  list_sequences:
+    label: List sequences
+    description: Your sequences, all of them or those of a name, with their ids; up to 1,000.
+    method: POST
+    path: /emailer_campaigns/search
+    body: none
+    inputs:
+    - {name: q_name, label: 'The sequence''s name, or part of it'}
+    query: {q_name: '{{ input.q_name }}', per_page: '100'}
+    output: {id: text, name: text, archived: boolean, created_at: text, emailer_schedule_id: text, max_emails_per_day: text, user_id: text, same_account_reply_policy_cd: text, excluded_account_stage_ids: list, excluded_contact_stage_ids: list, contact_email_event_to_stage_mapping: record, label_ids: list}
+    items: value.emailer_campaigns
+    max_pages: 10
+    next: 'has(value.pagination) && value.pagination.page < value.pagination.total_pages ? {''page'': string(value.pagination.page + 1)} : null'
+  add_contact_to_sequence:
+    label: Add a contact to a sequence
+    description: Puts a contact in a sequence, its emails sent from one of your mailboxes (see List mailboxes).
+    write: true
+    method: POST
+    path: '/emailer_campaigns/{{ input.sequence_id }}/add_contact_ids'
+    body: none
+    inputs:
+    - {name: sequence_id, label: The sequence's id (see List sequences), required: true}
+    - {name: contact_id, label: The contact's id, required: true}
+    - {name: email_account_id, label: The mailbox's id it sends from (see List mailboxes), required: true}
+    - {name: status, label: active (the default) or paused}
+    - {name: user_id, label: Who adds the contact (a user's id; the key's owner when empty)}
+    query: {emailer_campaign_id: '{{ input.sequence_id }}', 'contact_ids[]': '{{ input.contact_id }}', send_email_from_email_account_id: '{{ input.email_account_id }}', status: '{{ input.status }}', user_id: '{{ input.user_id }}'}
+    output: {contacts: list, emailer_campaign: record}
+  list_email_accounts:
+    label: List mailboxes
+    description: 'The mailboxes connected to Apollo, with their ids: a sequence sends from one.'
+    method: GET
+    path: /email_accounts
+    result: value.email_accounts
+    output: {id: text, user_id: text, email: text, type: text, active: boolean, default: boolean}
+  list_users:
+    label: List users
+    description: Your team's users, with their ids (an owner is one of them); every page.
+    method: GET
+    path: /users/search
+    items: value.users
+    next: 'size(value.users) == 0 ? null : {''page'': (page == null ? 1 : int(page[''page''])) + 1}'
+    output: {id: text, team_id: text, first_name: text, last_name: text, title: text, email: text, created_at: text, credit_limit: text, direct_dial_credit_limit: text, export_credit_limit: text, ai_credit_limit: text, salesforce_account: text, deleted: boolean, opt_out_html_template: text, name: text, referral_code: text, password_needs_reset: boolean, salesforce_id: text, default_cockpit_layout: text, default_account_overview_layout_id: text, default_contact_overview_layout_id: text, default_person_overview_layout_id: text, default_organization_overview_layout_id: text, default_opportunity_overview_layout_id: text, default_home_overview_layout_id: text, bridge_calls: boolean, bridge_phone_number: text, bridge_incoming_calls: boolean, bridge_incoming_phone_number: text, current_email_verified: boolean, record_calls: boolean, salesforce_instance_url: text, permission_set_id: text, default_use_local_numbers: boolean, disable_email_linking: text, sync_salesforce_id: text, sync_crm_id: text, zp_contact_id: text, chrome_extension_downloaded: boolean, zp_is_super_analytics_user: text, email_oauth_signin_only: boolean, notification_last_created_at: text, crm_requested_to_integrate: text, has_invited_user: boolean, has_used_enrichment: boolean, has_uploaded_csv: boolean, has_hidden_onboarding: boolean, notification_last_read_at: text, daily_data_request_email: boolean, data_request_emails: boolean, daily_task_email: boolean, free_data_credits_email: boolean, dismiss_new_team_suggestion: boolean, request_email_change_to: text, self_identified_persona: text, territory_is_active: boolean, conversation_is_private: text, show_deals_detail_page_updates_modal: boolean, assistant_setting: record, fields_fully_loaded: boolean}
+  list_contact_stages:
+    label: List contact stages
+    description: The stages a contact can be at, with their ids.
+    method: GET
+    path: /contact_stages
+    result: value.contact_stages
+    output: {id: text, team_id: text, display_name: text, name: text, display_order: number, category: text}
+  list_deal_stages:
+    label: List deal stages
+    description: The stages a deal can be at, with their ids.
+    method: GET
+    path: /opportunity_stages
+    items: value.opportunity_stages
+    output: {id: text, team_id: text, name: text, display_order: number, forecast_category_cd: text, is_won: boolean, is_closed: boolean, probability: number, description: text, salesforce_id: text, is_meeting_set: text, opportunity_pipeline_id: text, is_editable: text, type: text}
+error: 'has(value.error) && type(value.error) == string ? value.error : null'
+triggers:
+  new_contact:
+    label: A new contact
+    description: Each contact added to your Apollo, the newest asked for every few minutes.
+    poll:
+      method: POST
+      path: /contacts/search
+      send: {sort_by_field: contact_created_at, per_page: 100}
+      items: value.contacts
+      newest_first: true
+      id: string(item.id)
+      every: 5m
+  new_account:
+    label: A new account
+    description: Each account (company) added to your Apollo, the newest asked for every few minutes.
+    poll:
+      method: POST
+      path: /accounts/search
+      send: {sort_by_field: account_created_at, per_page: 100}
+      items: value.accounts
+      newest_first: true
+      id: string(item.id)
+      every: 5m
+  new_deal:
+    label: A new deal
+    description: Each deal added, the newest asked for every few minutes.
+    poll:
+      method: GET
+      path: /opportunities/search
+      query: {sort_by_field: opportunity_created_at, per_page: '100'}
+      items: value.opportunities
+      newest_first: true
+      id: string(item.id)
+      every: 5m

@@ -1,0 +1,86 @@
+format: 2
+name: Keep each new video's captions in Qdrant, ready for AI answers
+description: >-
+  Each video your channel makes public has its captions read - the ones you added, or else those YouTube's speech
+  recognition made - cut into passages of about a minute, and kept in a Qdrant collection with the video's title,
+  link, the date and the time in the video each passage starts. A help bot, a search box or "Answer from documents
+  kept in Qdrant" can then answer from everything you have said on camera, and point to the very minute. A video
+  with no captions yet (YouTube makes them a little after upload) is tried again an hour later, and one with none
+  even then is listed in a data table. Needs: a YouTube
+  sign-in called youtube made with "Sign in with Google, with your videos' captions", a Qdrant credential called
+  vectors, and an AI credential called model with an embedding model.
+category: AI
+trigger:
+  youtube: { when: new_video, credential: youtube, channel_id: UCx7Rk2mPq9TzA4bLc0dEfGh }
+# What a test runs on: a video as this trigger gives it.
+sample:
+  id: Qm7xR2vKp4E
+  title: Fitting a new lamp shade in five minutes
+  description: "Chapters:\n0:00 What you need\n1:10 Taking the old one off\n3:05 Fitting the new one"
+  url: https://www.youtube.com/watch?v=Qm7xR2vKp4E
+  published_at: "2026-12-04T09:00:00Z"
+  channel: Harbour Home
+  channel_id: UCx7Rk2mPq9TzA4bLc0dEfGh
+steps:
+  - name: tracks
+    youtube: { action: list_captions, credential: youtube, video_id: "{{ id }}" }
+    retry: { attempts: 3, wait: 30s }
+  - name: pick
+    set:
+      # Your own captions first, then YouTube's speech recognition.
+      track: '{{ Coalesce(First(Filter(Coalesce(steps.tracks, []), kind = "standard")).id, First(Filter(Coalesce(steps.tracks, []), kind = "asr")).id) }}'
+  - name: none_yet
+    if:
+      when: "{{ IsBlank(steps.pick.track) }}"
+      then:
+        - wait: 1h
+        - name: tracks_again
+          youtube: { action: list_captions, credential: youtube, video_id: "{{ id }}" }
+          retry: { attempts: 3, wait: 30s }
+  - name: chosen
+    set:
+      track: >-
+        {{ Coalesce(steps.pick.track, First(Filter(Coalesce(steps.tracks_again, []), kind = "standard")).id,
+        First(Filter(Coalesce(steps.tracks_again, []), kind = "asr")).id) }}
+  - name: has_captions
+    if:
+      when: "{{ IsBlank(steps.chosen.track) }}"
+      then:
+        - table: { name: videos_without_captions, action: insert, row: { video: "{{ id }}", title: "{{ title }}", at: "{{ Now() }}" } }
+        - stop: {}
+  - name: file
+    youtube: { action: download_captions, credential: youtube, caption_id: "{{ steps.chosen.track }}" }
+    retry: { attempts: 3, wait: 30s }
+  - name: srt
+    extract_file: { file: "{{ steps.file }}", format: text }
+  # The captions' lines gathered into passages of about a minute, each with the second it starts at.
+  - name: passages
+    javascript: |
+      const blocks = String(steps.srt.text || "").split(/\r?\n\r?\n/);
+      const secs = (t) => { const m = /(\d+):(\d+):(\d+)/.exec(t || ""); return m ? (+m[1]) * 3600 + (+m[2]) * 60 + (+m[3]) : 0; };
+      const list = []; let cur = null;
+      for (const b of blocks) {
+        const lines = b.split(/\r?\n/).filter((l) => l.trim());
+        const timing = lines.find((l) => l.includes("-->"));
+        if (!timing) continue;
+        const start = secs(timing.split("-->")[0]);
+        const words = lines.slice(lines.indexOf(timing) + 1).join(" ").replace(/<[^>]+>/g, "").trim();
+        if (!words) continue;
+        if (!cur || start - cur.start >= 60) { if (cur) list.push(cur); cur = { start, text: words }; }
+        else cur.text += " " + words;
+      }
+      if (cur) list.push(cur);
+      return { list: list.map((p, i) => ({
+        source: value.id, position: i, text: p.text,
+        metadata: { title: value.title, link: "https://youtu.be/" + value.id + "?t=" + p.start, published: String(value.published_at).slice(0, 10), channel: value.channel, start_seconds: p.start },
+      })) };
+  - name: kept
+    vector_store:
+      action: add
+      store: qdrant
+      credential: vectors
+      collection: video_captions
+      create: true
+      embed_with: model
+      pieces: "{{ steps.passages.list }}"
+    retry: { attempts: 2, wait: 1m }

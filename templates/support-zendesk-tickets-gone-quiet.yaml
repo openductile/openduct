@@ -1,0 +1,57 @@
+format: 2
+name: Zendesk tickets nobody has touched for three days, to Slack
+description: >-
+  Every weekday at 9:00, find the open and pending Zendesk tickets that have had no update for three days or more, and
+  post them to your support channel in Slack - the quietest first, with who holds each and a link. A day with none
+  says so in one line, so the channel knows it ran. Needs: zendesk (a basic credential: your address followed by
+  /token as the user name, an API token as the password), slack.
+category: Support
+trigger:
+  schedule: { every: weekday, at: "09:00", timezone: America/New_York }
+# What a test runs on: an event as this trigger gives it.
+sample:
+  scheduled_at: "2026-11-27T14:00:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: your Zendesk address, and how many days of silence is too many.
+      zendesk: '{{ "https://your-company.zendesk.com" }}'
+      quiet_days: "3"
+  - name: tickets
+    http:
+      url: "{{ steps.settings.zendesk }}/api/v2/search.json"
+      credential: zendesk
+      query:
+        query: "type:ticket status<solved"
+        sort_by: updated_at
+        sort_order: asc
+      sample:
+        results:
+          - { id: 4101, subject: Cannot sign in after the update, status: open, updated_at: "2026-11-20T10:00:00Z", assignee_name: Dana Kim }
+          - { id: 4107, subject: Refund for a double charge, status: pending, updated_at: "2026-11-23T16:30:00Z", assignee_name: Leo Park }
+          - { id: 4112, subject: Where is my order, status: open, updated_at: "2026-11-27T08:10:00Z", assignee_name: Dana Kim }
+    retry: { attempts: 3, wait: 15s }
+  # Quiet: last touched at least that many days before this run.
+  - name: quiet
+    javascript: |
+      const now = Date.parse(value.scheduled_at);
+      const limit = Number(steps.settings.quiet_days);
+      const days = (t) => Math.floor((now - Date.parse(t.updated_at)) / 86400000);
+      const quiet = ((steps.tickets.body && steps.tickets.body.results) || [])
+        .filter((t) => t.updated_at && days(t) >= limit)
+        .sort((a, b) => Date.parse(a.updated_at) - Date.parse(b.updated_at));
+      const lines = quiet.map((t) =>
+        "- <" + steps.settings.zendesk + "/agent/tickets/" + t.id + "|#" + t.id + " " + t.subject + "> - " + days(t) + " days quiet, " +
+        (t.status + ", " + (t.assignee_name || "nobody holds it")));
+      return {
+        count: quiet.length,
+        text: quiet.length === 0
+          ? "No ticket has been quiet for " + limit + " days. Nothing to chase."
+          : quiet.length + " tickets with no update for " + limit + " days or more:\n" + lines.join("\n"),
+      };
+  - name: post
+    slack:
+      credential: slack
+      channel: "#support"
+      text: "{{ steps.quiet.text }}"
+    retry: { attempts: 3, wait: 10s }

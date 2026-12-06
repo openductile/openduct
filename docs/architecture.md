@@ -1,5 +1,91 @@
 # How OpenDuct is built
 
+## The whole picture
+
+![OpenDuct's parts: where events come from and the edge on the left; the broker in the middle with its topics - your
+data, a pipeline's output and its rejected messages, each workflow's trigger events, its run log and CatchErr - and
+the cluster and tiered storage under it; pipelines, workflows, the studio, what it records and where it runs on the
+right](images/architecture/overview.png)
+
+One program holds every part. Events come in from Kafka clients, webhooks, apps, HTTP APIs, databases' changes,
+business systems, schedules and forms - or from machines and sensors at the edge, where a gateway running the same
+program keeps them on local topics while its link is down. Everything lands on a topic first. Pipelines read a topic
+and write another (or another system); workflows read their trigger topic and write each run to their run log, and a
+failed run's record to CatchErr. The studio shows both. In a cluster every node holds a copy of each partition and
+runs the studio; old segments can live in S3.
+
+## What crosses the network
+
+The picture above shows the parts. This one shows where each thing is: what sits in your own network, what OpenDuct
+does itself, and what is reached outside - only when a step calls it.
+
+```mermaid
+flowchart LR
+  subgraph yours["Your network"]
+    direction TB
+    clients["Kafka clients"]
+    data["Databases: MySQL, SQL Server, PostgreSQL, MongoDB"]
+    files["Files: a folder, SFTP, FTP, S3-compatible stores"]
+    devices["Devices: MQTT, Modbus, OPC UA"]
+    local["Models on your machines: Ollama, LM Studio"]
+    tools["Internal APIs, MCP servers, mailboxes"]
+  end
+  subgraph od["OpenDuct: one program"]
+    direction TB
+    triggers["Triggers: webhook, schedule, form, chat, mail, app, topic, table rows, new files"]
+    broker["Broker: topics on disk, written before anything is done with them"]
+    flows["Workflows: steps, formulas, agents, code steps in a process of their own"]
+    mask["Masking: e-mail addresses, numbers and keys of a known shape replaced in requests to a model"]
+    pipes["Pipelines and connectors"]
+    studio["Studio: canvas, runs, credentials kept sealed, audit log"]
+    triggers --> broker --> flows
+    broker --> pipes
+    flows --> mask
+    studio --- flows
+  end
+  subgraph out["Outside, only when a step calls it"]
+    direction TB
+    apps["Online apps"]
+    models["Model providers"]
+  end
+  clients <--> broker
+  data <--> flows
+  data --> pipes
+  files <--> flows
+  devices --> pipes
+  tools <--> flows
+  flows --> apps
+  mask --> models
+  mask --> local
+  browser["A browser"] --> studio
+```
+
+- **Nothing leaves by itself.** OpenDuct reaches an online app or a model provider when a step of a workflow calls
+  it, with the credential that step names. Requests to a model are masked first, to a model on your own machines
+  too, unless the installation turns that off ([what a model is sent](security.md#what-a-model-is-sent)).
+- **Your network is closed until it is opened.** A workflow reaches an address on the machine's own network only
+  when OpenDuct is started with `--allow-private-network`. Commands, a browser and a desktop for computer use are
+  each off until the admin names them ([what OpenDuct does](capabilities.md#on-your-own-network)).
+- **Code steps are kept apart.** The built-in JavaScript and Python run in a process with no files, network or
+  credentials. Steps on the machine's own Python or Node.js run in a process of their own, kept from OpenDuct's
+  files on Linux; elsewhere they need the admin's word ([code steps](studio/code-steps.md)).
+- **Secrets are files or sealed.** Credentials are sealed when they are kept and never shown back; OpenDuct's own
+  secrets are read from files ([deployment](deployment.md#secrets-are-files)).
+
+## When something fails
+
+![What happens when a workflow step fails (stored first, tried again, a 429 waited out, an AI answer checked against
+its schema, then on_error and CatchErr, then run again); why a repeat is safe (stored before it counts, duplicates
+passed by, order by key); and what happens when an outside system is down, for a workflow's step, a pipeline's
+connector, an app trigger or the edge, and when nothing happens at
+all](images/architecture/failures.png)
+
+Each answer in this picture is what the program does today; the pages behind it say more:
+[what a step does when it fails](studio.md#steps), [running workflows](studio.md#running),
+[connectors' delivery](connectors.md#delivery), [the file store](storage.md) and [a cluster](cluster.md).
+
+## The protocol and the store, kept apart
+
 OpenDuct keeps two things apart: speaking the Kafka protocol, and keeping data safe. The broker turns requests
 into calls on a `Store`; a store keeps the log and knows nothing about the network. A new kind of storage is a
 new `Store`, with no change to the protocol side.
@@ -139,6 +225,6 @@ lock for the next process.
   Untrusted bytes are parsed with checked reads that return errors.
 - **Every resource is bounded:** request size, request memory, connections, fetch size, every wait, and partitions
   per topic.
-- **No C of our own.** The broker alone has no C code to build. Pipelines and connectors use one library with C
+- **No C of OpenDuct's own.** The broker alone has no C code to build. Pipelines and connectors use one library with C
   in it, ring (the cryptography for TLS and signing, partly C and assembly), so building them needs a C compiler
   too: one for the board when cross-compiling.

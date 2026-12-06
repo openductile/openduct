@@ -1,0 +1,70 @@
+format: 2
+name: Email Homebox items whose warranty ends this month
+description: >-
+  On the first of each month you get one email listing what you own whose warranty runs out this month, and next
+  month as a look ahead, from your Homebox inventory: "Gas boiler (Heatwell HW-28C, serial HW28C-2411-0042) - Utility
+  room - warranty ends Sun 20 Dec 2026: Two years, parts and labour; bought from Plumbing shop". There is still time to
+  have a fault seen to for free, or to buy an extended warranty. Items with a lifetime warranty, archived items and
+  locations are left out; months with nothing ending send nothing. Each item is read in full from Homebox (its list
+  does not give warranty dates), so a large inventory can be narrowed to a search such as a tag. Nothing is sent to a
+  model. Needs: a Homebox credential called homebox (its address and an API token), and a Gmail credential called
+  gmail.
+category: Operations
+trigger:
+  schedule: { every: month, on: [1], at: "08:00", timezone: Europe/Berlin }
+# What a test runs on: an event as this trigger gives it.
+sample:
+  scheduled_at: "2026-12-01T07:00:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: who gets the email, and a search narrowing the items read (empty for all).
+      to: '{{ "ana@home.example" }}'
+      search: '{{ "" }}'
+  - name: items
+    homebox: { action: list_items, credential: homebox, q: "{{ steps.settings.search }}" }
+    retry: { attempts: 3, wait: 30s }
+  - name: read
+    for_each:
+      items: "{{ filter(coalesce(steps.items, []), i -> And(Not(coalesce(i.entityType.isLocation, false)), Not(coalesce(i.archived, false)))) }}"
+      steps:
+        - name: item
+          homebox: { action: get_item, credential: homebox, item_id: "{{ item.id }}" }
+          retry: { attempts: 3, wait: 30s }
+  - name: months
+    set:
+      this: '{{ format_time(Now(), "%Y-%m") }}'
+      next: '{{ format_time(add_time(parse_time(format_time(Now(), "%Y-%m") & "-15T12:00:00Z"), 30, "days"), "%Y-%m") }}'
+  # Those with a warranty end date this month or next, and no lifetime warranty.
+  - name: ending
+    set:
+      list: >-
+        {{ Sort(filter(map(steps.read, r -> r.item), i -> And(Not(coalesce(i.lifetimeWarranty, false)), Not(IsBlank(i.warrantyExpires)),
+             Not(Left(i.warrantyExpires, 4) = "0001"),
+             Or(format_time(parse_time(i.warrantyExpires), "%Y-%m") = steps.months.this, format_time(parse_time(i.warrantyExpires), "%Y-%m") = steps.months.next))),
+           warrantyExpires) }}
+  - where: "{{ CountRows(steps.ending.list) > 0 }}"
+  - name: lines
+    set:
+      this: >-
+        {{ join(map(filter(steps.ending.list, i -> format_time(parse_time(i.warrantyExpires), "%Y-%m") = steps.months.this),
+             i -> i.name & If(And(IsBlank(i.manufacturer), IsBlank(i.modelNumber), IsBlank(i.serialNumber)), "",
+               " (" & trim(coalesce(i.manufacturer, "") & " " & coalesce(i.modelNumber, "")) & If(IsBlank(i.serialNumber), "", ", serial " & i.serialNumber) & ")") &
+               If(IsBlank(i.location.name), "", " - " & i.location.name) & " - warranty ends " & format_time(parse_time(i.warrantyExpires), "%a %d %b %Y") &
+               If(IsBlank(i.warrantyDetails), "", ": " & i.warrantyDetails) & If(IsBlank(i.purchaseFrom), "", "; bought from " & i.purchaseFrom)), Char(10)) }}
+      next: >-
+        {{ join(map(filter(steps.ending.list, i -> format_time(parse_time(i.warrantyExpires), "%Y-%m") = steps.months.next),
+             i -> i.name & If(IsBlank(i.location.name), "", " - " & i.location.name) & " - warranty ends " & format_time(parse_time(i.warrantyExpires), "%a %d %b %Y")), Char(10)) }}
+  - name: email
+    gmail:
+      action: send_email
+      credential: gmail
+      to: "{{ steps.settings.to }}"
+      subject: >-
+        {{ If(IsBlank(steps.lines.this), "No warranty ends this month; some end next month",
+             With({n: CountRows(filter(steps.ending.list, i -> format_time(parse_time(i.warrantyExpires), "%Y-%m") = steps.months.this))},
+               n & If(n = 1, " warranty ends", " warranties end") & " this month")) }}
+      text: >-
+        {{ "Ending this month:" & Char(10) & If(IsBlank(steps.lines.this), "nothing", steps.lines.this) &
+           If(IsBlank(steps.lines.next), "", Char(10) & Char(10) & "Ending next month:" & Char(10) & steps.lines.next) }}
+    retry: { attempts: 3, wait: 30s }

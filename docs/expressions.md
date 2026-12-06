@@ -127,7 +127,11 @@ Parentheses group: `(a + b) * c`. `+` joins text only to text: `'INV-' + string(
 
 - **An operator or a function given `null` makes the whole answer `null`**, as in SQL: a missing quantity never
   quietly becomes a zero total, and a missing reading gives no temperature rather than an error.
-- `x == null` tells whether a value is null or missing; `has(value.x)` whether a field is there at all.
+- `x == null` tells whether a value is null or missing, and `x != null` whether it is there with a value - however
+  deep the field, and whether or not what holds it is there: `customer.phone == null` is true when there is no phone,
+  and when there is no customer; `lines[9] == null` is true for a list shorter than that. `has(value.x)` tells whether
+  a field is there at all (false when what holds it is not), and `type(x)` is `null_type` for both. These three ask
+  about absence, so they are answered; everywhere else the rule above holds.
 - `where` keeps a message only when its answer is `true`: `null` drops it, like `false`.
 - A value of the wrong kind is still an error, as it is a mistake in the data: `'two' * 2`.
 
@@ -138,6 +142,12 @@ Parentheses group: `(a + b) * c`. `+` joins text only to text: `'INV-' + string(
 | `has(value.cancelled_at)` | `true` |
 | `has(value.discount)` | `false` |
 | `discount == null ? 0 : discount` | `0` |
+| `customer.phone == null` | `true` |
+| `customer.address.city == null` | `true` |
+| `customer.address.city != null` | `false` |
+| `has(customer.address.city)` | `false` |
+| `type(customer.address.city) == null_type` | `true` |
+| `customer.address.city + '!'` | `null` |
 | `[1, null, 2].sum()` | `3` |
 
 ## Working with lists
@@ -158,7 +168,11 @@ A function that goes through a list takes a name for each item and a rule writte
 | `math.least(list)` | the smallest | `math.least(lines.map(l, l.price))` | `3.625` |
 | `value in list` | whether the list has the value | `'gift' in tags` | `true` |
 | `list + list` | one list | `tags + ['new']` | `["gift", "rush", "new"]` |
+| `keys(record)` | its fields' names, in order | `keys(customer)` | `["email", "name"]` |
+| `values(record)` | its fields' values, in the order of their names | `values(customer).map(v, v.trim())` | `["Ada@Example.com", "Ada Lovelace"]` |
+| `record.map(name, value)` | one value per field, the names gone through in order | `customer.map(k, k + ':' + string(size(customer[k])))` | `["email:15", "name:14"]` |
 | `list.join(separator)` | a list of text as one text | `tags.join(', ')` | `"gift, rush"` |
+| `list.flatten()` | its lists' items in their place, one level deep | `[tags, ['new']].flatten()` | `["gift", "rush", "new"]` |
 | `sets.contains(list, other)` | whether the list has every item of the other | `sets.contains(tags, ['rush'])` | `true` |
 | `sets.intersects(list, other)` | whether they share an item | `sets.intersects(tags, ['rush', 'late'])` | `true` |
 
@@ -187,10 +201,16 @@ The name (`l`) is yours to choose. Inside the rule it is the item, and everythin
 | `text.endsWith(suffix)` | whether it ends with | `'report.csv'.endsWith('.csv')` | `true` |
 | `text.matches(pattern)` | whether the pattern matches somewhere in it | `id.matches(r'^[A-Z]-\d+$')` | `true` |
 | `template.format(list)` | each clause filled in turn | `'%s x %d'.format(['box', 3])` | `"box x 3"` |
+| `'%05d'.format([number])` | a whole number filled with zeros to a width | `'INV-%05d'.format([total])` | `"INV-00250"` |
+| `text.padStart(width, fill)` | the text made that wide, filled before it (with spaces when no fill is given) | `'7'.padStart(3, '0')` | `"007"` |
+| `text.padEnd(width, fill)` | the same, filled after it | `'ab'.padEnd(4, '.')` | `"ab.."` |
 | `string(value)` | the value as text | `'INV-' + string(total)` | `"INV-250"` |
 
 Positions and sizes count characters (`'café'` has 4), not bytes. `format`'s clauses are `%s` (any value), `%d` (a
-whole number), `%f` and `%e` (with places: `%.2f`), `%x` (hexadecimal), and `%%` for a percent sign.
+whole number), `%f` and `%e` (with places: `%.2f`), `%x` (hexadecimal), and `%%` for a percent sign. A width before
+the clause fills what it writes up to that many characters - with zeros when the width starts with one (`%05d`,
+`%08.2f`), with spaces otherwise (`%5d`). A record's fields have no order of their own: going through one, and
+`keys` and `values`, take its names in order, the same every time.
 
 ### Patterns
 
@@ -278,6 +298,16 @@ reads the time as UTC; one without a time of day reads midnight.
 | `string(base64.decode(text))` | text out of Base64 | `string(base64.decode('aGk='))` | `"hi"` |
 | `json.decode(text)` | the value JSON text holds: a field that carries JSON | `json.decode('{"a": [1, 2]}').a[1]` | `2` |
 | `sha256(text)` | the SHA-256 digest, as hex: to stand in for personal data | `sha256('abc')` | `"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"` |
+| `json.encode(value)` | the value as JSON text, a record's fields in name order | `json.encode({'ids': [1, 2], 'all': true})` | `"{\"all\":true,\"ids\":[1,2]}"` |
+| `url.encode(text)` | the text safe as one part of an address or one value of its query: all but letters, digits, `-`, `.`, `_` and `~` as `%XX` | `url.encode('a b/c&d')` | `"a%20b%2Fc%26d"` |
+| `uuid()` | a new random identifier (a version 4 UUID) each time it is worked out: what a service asks for to tell one request from another, as `3f2b8c1e-5d47-4a90-b6e1-0c9d2f7a8b13` | `size(uuid())` | `36` |
+| `md5(text)` | the MD5 digest, as hex: a name some services ask for (Mailchimp's subscriber), not a protection | `md5(customer.email.lowerAscii())` | `"3e3417d7ef77d5932a6734b916515ed5"` |
+
+### Records
+
+| Function | Gives | Example | Result |
+|---|---|---|---|
+| `merge(a, b)` | one record of both's fields; a field both have is the second's (a record inside is taken whole) | `merge({'sku': 'a', 'qty': 1}, {'qty': 2})` | `{"qty": 2, "sku": "a"}` |
 
 ## When an expression cannot answer
 
@@ -310,5 +340,7 @@ So that no message and no expression can take over the broker:
 OpenDuct runs CEL's standard functions with its math, sets, encoders and bindings extensions, the text functions of
 its strings extension, and its regex extension. Its own rules, for business data, are where this page says them:
 every number is a decimal (standard CEL keeps whole numbers apart, and `1 + 2.5` would be an error), an operation
-on null gives null, `regex.extract` gives null rather than an optional, and `round`, `sum`, `sha256` and the two
-extra ways of writing `timestamp` are OpenDuct's.
+on null gives null (while `== null`, `!= null`, `has` and `type` answer for what is not there, at any depth),
+`regex.extract` gives null rather than an optional, a record is gone through in the order of its names, widths in
+`format`'s clauses, and `round`, `sum`, `sha256`, `md5`, `json.decode`, `json.encode`, `url.encode`, `merge`, `uuid`, `keys`,
+`values`, `padStart`, `padEnd` and the two extra ways of writing `timestamp` are OpenDuct's.

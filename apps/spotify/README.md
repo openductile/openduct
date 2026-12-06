@@ -17,7 +17,7 @@ More accounts need Spotify's *extended quota mode*, which Spotify grants on requ
 ## Connecting an account
 
 Under Credentials, add a Spotify credential and **Connect**. It asks to read and change playlists and the library,
-read what is played, and control playback.
+read what is played and the artists followed, and control playback.
 
 ## Actions
 
@@ -36,6 +36,10 @@ Spotify URI (`spotify:track:...`) or their ID. Adding, removing and saving take 
 - **Catalogue:** Search the catalogue (`search`, at most 10 of each kind), Get a track (`get_track`), Get an album
   (`get_album`), Get an artist (`get_artist`), List an artist's albums (`list_artist_albums`), List a podcast's
   episodes (`list_show_episodes`).
+- **Following:** List the artists I follow (`list_followed_artists`, every page), and List an artist's latest
+  releases (`list_artist_latest`: the ten newest albums, or singles, in one request). Both added 2026-12-03, tested with
+  recorded exchanges only; following asks for `user-follow-read`, so an account connected before then is connected
+  again to use it.
 
 ## Triggers
 
@@ -64,5 +68,6 @@ and descriptions are our own words.
 
 ## Tested
 
-Recorded exchanges from Spotify's documented requests and answers (`tests/`), with made-up IDs. Not run against a live
-Spotify account.
+Not run against a live account; tested against recorded exchanges.
+
+Recorded exchanges from Spotify's documented requests and answers (`tests/`), with made-up IDs.

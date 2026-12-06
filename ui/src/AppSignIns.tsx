@@ -12,12 +12,15 @@ import { Copy } from "./Trigger";
 function Registration(props: { app: OauthApp; onChanged: () => void }) {
   const [clientId, setClientId] = useState(props.app.client_id ?? "");
   const [secret, setSecret] = useState("");
+  // What else the registration holds (a developer token): typed to set or replace it, left empty to keep it.
+  const [more, setMore] = useState<Record<string, string>>({});
   const [note, setNote] = useState<{ ok: boolean; text: string } | null>(null);
   const save = async () => {
     setNote(null);
     try {
-      await api.registerOauth(props.app.app, clientId, secret);
+      await api.registerOauth(props.app.app, clientId, secret, Object.fromEntries(Object.entries(more).filter(([, v]) => v !== "")));
       setSecret("");
+      setMore({});
       setNote({ ok: true, text: "Kept" });
       props.onChanged();
     } catch (e) {
@@ -50,6 +53,18 @@ function Registration(props: { app: OauthApp; onChanged: () => void }) {
           autoComplete="off"
           onChange={(e) => setSecret(e.target.value)}
         />
+        {(props.app.fields ?? []).map((f) => (
+          <input
+            key={f.name}
+            aria-label={`${props.app.name} ${f.label}`}
+            type={f.secret ? "password" : "text"}
+            placeholder={f.set ? `${f.label}: kept, type a new one to replace it` : f.label}
+            value={more[f.name] ?? ""}
+            spellCheck={false}
+            autoComplete="off"
+            onChange={(e) => setMore({ ...more, [f.name]: e.target.value })}
+          />
+        ))}
         <button disabled={!clientId || (!props.app.registered && !secret)} onClick={save}>
           Keep
         </button>

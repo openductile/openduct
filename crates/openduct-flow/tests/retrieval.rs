@@ -697,6 +697,34 @@ fn values_meant_to_break_the_sql_are_kept_as_text() {
 }
 
 #[test]
+fn a_text_is_split_by_tokens_into_whole_words_each_piece_knowing_its_tokens() {
+    let words: Vec<String> = (0..300).map(|i| format!("word{}", i % 7)).collect();
+    let text = words.join(" ");
+    let flow = "name: t\nsteps:\n  - name: split\n    split_text: { text: \"{{ value.text }}\", source: notes, by: tokens, size: 60, overlap: 10 }\n";
+    let record = runtime().block_on(go(flow, json!({ "text": text }), &DryRun::default()));
+    let r = result(&record, "split");
+    let pieces = r["pieces"].as_array().unwrap();
+    assert!(pieces.len() > 3, "{r}");
+    for p in pieces {
+        let tokens = p["tokens"].as_u64().unwrap();
+        assert!((1..=60).contains(&tokens), "{p}");
+        let said = p["text"].as_str().unwrap();
+        assert!(
+            said.split(' ').all(|w| w.starts_with("word") && w.len() == 5),
+            "whole words: {said}"
+        );
+    }
+    // Each piece begins with the last words of the one before.
+    let first = pieces[0]["text"].as_str().unwrap();
+    let second = pieces[1]["text"].as_str().unwrap();
+    let last_word = first.rsplit(' ').next().unwrap();
+    assert!(
+        second.split(' ').take(10).any(|w| w == last_word),
+        "{first} / {second}"
+    );
+}
+
+#[test]
 fn mistakes_are_said_when_the_workflow_is_read_and_when_it_runs() {
     let read = |steps: &str| {
         Workflow::parse(&format!("name: t\nsteps:\n{steps}"))
@@ -706,7 +734,7 @@ fn mistakes_are_said_when_the_workflow_is_read_and_when_it_runs() {
     for (steps, says) in [
         (
             "  - split_text: { by: words, text: x }",
-            "split_text.by: characters, paragraphs",
+            "split_text.by: characters, paragraphs, sentences, markdown or tokens",
         ),
         (
             "  - split_text: { text: x, documents: value.d }",

@@ -1,0 +1,80 @@
+format: 2
+name: Text Workiz customers a reminder the day before their job
+description: >-
+  Each afternoon at 5, the open jobs scheduled in Workiz for the next day are read, and each customer gets a text from
+  your Twilio number: the day and time, what the job is, the address, and who is coming - "Harbour Gutters: Hi Ana, a
+  reminder that Bo is coming tomorrow, Saturday 5 December at 9:00, for your gutter repair at 12 Harbour Road. To
+  change it, call +15550100000." Fewer no-shows and fewer calls asking when the technician will come. Jobs without a
+  time or without a phone are passed over, and a customer is never texted twice about the same job on the same day,
+  even when the workflow is run again. Numbers written without a country code take yours. Nothing is sent to a model.
+  Needs: a Workiz credential called workiz, and a Twilio credential called twilio.
+category: Operations
+trigger:
+  schedule: { every: day, at: "17:00", timezone: America/Chicago }
+# What a test runs on: an event as this trigger gives it.
+sample:
+  scheduled_at: '2026-12-04T23:00:00Z'
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the business name customers know, your Twilio number, the phone they call to
+      # change a visit, your country's calling code (for numbers written without one), your time zone, and whether
+      # times are written 9:00 AM (true) or 09:00.
+      business: '{{ "Harbour Gutters" }}'
+      from: '{{ "+15550100000" }}'
+      office_phone: '{{ "+15550100000" }}'
+      calling_code: '{{ "+1" }}'
+      zone: '{{ "America/Chicago" }}'
+      clock_12h: "{{ true }}"
+  - name: day
+    set:
+      tomorrow: '{{ format_time(add_time(Now(), 1, "days"), "%Y-%m-%d", steps.settings.zone) }}'
+  - name: jobs
+    workiz:
+      action: list_jobs
+      credential: workiz
+      from: "{{ steps.day.tomorrow }}"
+      to: "{{ steps.day.tomorrow }}"
+      open: true
+    retry: { attempts: 3, wait: 30s }
+  - name: reminders
+    for_each:
+      items: '{{ Filter(Coalesce(steps.jobs, []) As j, And(j.isScheduled = true, Not(IsBlank(j.date)))) }}'
+      steps:
+        - name: text
+          javascript: |
+            const s = steps.settings, job = item || {}, c = job.clientInfo || {}, a = c.addressDetails || {};
+            let n = String(c.primaryPhone || c.secondaryPhone || "").replace(/[\s().-]/g, "");
+            if (n.startsWith("00")) n = "+" + n.slice(2);
+            else if (n && !n.startsWith("+")) n = s.calling_code + n.replace(/^0/, "");
+            const to = /^\+/.test(n) && !/\D/.test(n.slice(1)) && n.length >= 9 && n.length <= 16 ? n : "";
+            const when = String(job.date || "");
+            const d = new Date(when.slice(0, 10) + "T12:00:00Z");
+            const days = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+            const months = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
+            const day = days[d.getUTCDay()] + " " + d.getUTCDate() + " " + months[d.getUTCMonth()];
+            const hh = Number(when.slice(11, 13)), mm = when.slice(14, 16);
+            const time = when.length < 16 ? "" : s.clock_12h ? ((hh % 12) || 12) + ":" + mm + (hh < 12 ? " AM" : " PM") : when.slice(11, 16);
+            const who = ((job.team || [])[0] || {}).name;
+            const first = c.firstName ? "Hi " + c.firstName + ", a" : "A";
+            const what = job.name || (job.jobType || {}).name || "visit";
+            const where = a.address ? " at " + a.address : "";
+            const text = s.business + ": " + first + " reminder that " + (who ? who.split(" ")[0] + " is" : "we are") +
+              " coming tomorrow, " + day + (time ? " at " + time : "") + ", for your " + what.toLowerCase() + where +
+              ". To change it, call " + s.office_phone + ".";
+            return { to, text, key: String(job.id || job.uuid) + " " + when.slice(0, 10) };
+        - name: sent_before
+          table: { name: workiz_reminders, action: get, where: { key: "{{ steps.text.key }}" }, limit: 1 }
+        - name: send
+          if:
+            when: '{{ And(Not(IsBlank(steps.text.to)), CountRows(Coalesce(steps.sent_before, [])) = 0) }}'
+            then:
+              - name: sms
+                twilio: { action: send_sms, credential: twilio, to: "{{ steps.text.to }}", from: "{{ steps.settings.from }}", text: "{{ steps.text.text }}" }
+                retry: { attempts: 3, wait: 30s }
+              - name: noted
+                table:
+                  name: workiz_reminders
+                  action: upsert
+                  key: key
+                  row: { key: "{{ steps.text.key }}", sent_at: "{{ Now() }}" }

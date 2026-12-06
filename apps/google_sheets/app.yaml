@@ -1,5 +1,6 @@
 # Copyright 2026 Ductile AI, Inc
 # SPDX-License-Identifier: Apache-2.0
+format: 2
 app: google_sheets
 name: Google Sheets
 category: files
@@ -29,14 +30,33 @@ actions:
       - { name: sheet, label: "The sheet's name, such as Sheet1", required: true }
       - { name: values, label: "The row's values, in order (as JSON)", required: true, kind: list }
     query: { valueInputOption: USER_ENTERED }
-    send: { values: "{{ [input.values] }}" }
+    send: { values: "{{ If(IsBlank(input.values), Blank(), [input.values]) }}" }
+  add_rows:
+    label: Add rows
+    description: Several rows at the end of a sheet in one request, each a list of its values in order, read as if typed.
+    write: true
+    method: POST
+    path: "/spreadsheets/{{ input.spreadsheet_id }}/values/{{ input.sheet }}:append"
+    inputs:
+      - { name: spreadsheet_id, label: "The spreadsheet's id (in its address)", required: true }
+      - { name: sheet, label: "The sheet's name, such as Sheet1", required: true }
+      - { name: rows, label: "The rows, each a list of its values in order (as JSON)", required: true, kind: list }
+    query: { valueInputOption: USER_ENTERED }
+    send: { values: "{{ input.rows }}" }
   read_rows:
     label: Read rows
+    description: The rows of a range - the first being the header row when the range starts at row 1 - each a list of its cells in order.
     method: GET
     path: "/spreadsheets/{{ input.spreadsheet_id }}/values/{{ input.range }}"
     inputs:
       - { name: spreadsheet_id, label: "The spreadsheet's id (in its address)", required: true }
       - { name: range, label: "Which, such as Sheet1!A1:F100, or Sheet1", required: true }
+      - name: render
+        label: "How values come: FORMATTED_VALUE (as shown, by default), UNFORMATTED_VALUE (numbers as numbers) or FORMULA"
+        description: >-
+          UNFORMATTED_VALUE gives a number as a number - 1250.5, not "£1,250.50" in the sheet's own format - and a date
+          as its serial number (valueRenderOption, read 2026-12-04).
+    query: { valueRenderOption: "{{ input.render }}" }
     result: "value.values == null ? [] : value.values"
   set_rows:
     label: Write over rows
@@ -49,6 +69,17 @@ actions:
       - { name: rows, label: "The rows: a list of lists (as JSON)", required: true, kind: list }
     query: { valueInputOption: USER_ENTERED }
     send: { values: "{{ input.rows }}" }
+  clear_range:
+    label: Clear rows
+    description: Empties the cells of a range - their values only, not their formatting - such as a tab rewritten each time.
+    write: true
+    method: POST
+    path: "/spreadsheets/{{ input.spreadsheet_id }}/values/{{ input.range }}:clear"
+    inputs:
+      - { name: spreadsheet_id, label: "The spreadsheet's id (in its address)", required: true }
+      - { name: range, label: "Which cells, such as Routes!A2:J", required: true }
+    send: {}
+    output: { spreadsheetId: text, clearedRange: text }
 triggers:
   new_row:
     label: A new row

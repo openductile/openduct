@@ -1,0 +1,61 @@
+format: 2
+name: Your Mercury balance and the week's spending by category
+description: >-
+  Every Monday morning your Mercury accounts are read - only read, nothing can move money - and a few lines are added
+  to a Google Sheets tab: the balance of all your accounts together, the money that came in last week, and last
+  week's spending by category (Software, Restaurants, Advertising - your own categories where you set them in
+  Mercury), largest first. Week by week the sheet shows where the money goes, ready for a chart or your bookkeeper.
+  Moves between your own Mercury accounts, and failed or cancelled payments, are left out. Nothing is sent to a model.
+  Needs: a Mercury credential called mercury (a read-only API token) and a Google Sheets credential called
+  google_sheets.
+category: Finance
+trigger:
+  schedule: { every: week, on: [monday], at: "07:00", timezone: America/New_York }
+# What a test runs on: a scheduled run.
+sample:
+  scheduled_at: "2026-12-07T12:00:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the spreadsheet (its id, in its address) and the tab the lines are added to.
+      spreadsheet_id: '{{ "1MercuryWeeklySheetIdFromItsAddress" }}'
+      sheet: '{{ "Weekly money" }}'
+  - name: week
+    set:
+      start: '{{ format_time(add_time(Now(), -7, "days"), "%Y-%m-%d") }}'
+      end: '{{ format_time(add_time(Now(), -1, "days"), "%Y-%m-%d") }}'
+  - name: accounts
+    mercury: { action: list_accounts, credential: mercury }
+    retry: { attempts: 3, wait: 30s }
+  - name: txns
+    mercury: { action: list_transactions, credential: mercury, start: "{{ steps.week.start }}", end: "{{ steps.week.end }}" }
+    retry: { attempts: 3, wait: 30s }
+  - name: counted
+    set:
+      # Money that left or came in: not a move between your own accounts, and not failed, cancelled or blocked.
+      list: >-
+        {{ ForAll(Filter(Coalesce(steps.txns, []) As t, And(t.status in ["sent", "pending"], t.kind <> "internalTransfer",
+        t.kind <> "treasuryTransfer")) As u, { amount: u.amount, category: Coalesce(u.categoryData.name, u.mercuryCategory, "Other") }) }}
+      balance: '{{ Sum(Filter(Coalesce(steps.accounts, []) As a, a.status = "active") As b, Coalesce(b.currentBalance, 0)) }}'
+  - name: totals
+    set:
+      came_in: "{{ Round(Sum(Filter(steps.counted.list As t, t.amount > 0) As i, i.amount), 2) }}"
+      by_category: >-
+        {{ With({ spending: Filter(steps.counted.list As t, t.amount < 0) },
+        Sort(ForAll(Distinct(ForAll(spending As s, s.category)) As c,
+        { category: c, spent: Round(Abs(Sum(Filter(spending As x, x.category = c) As y, y.amount)), 2) }), spent, "desc")) }}
+  - name: lines
+    set:
+      rows: >-
+        {{ Flatten([
+        [[steps.week.start & " to " & steps.week.end, "Balance, all accounts", Round(steps.counted.balance, 2)],
+         [steps.week.start & " to " & steps.week.end, "Money in", steps.totals.came_in]],
+        ForAll(steps.totals.by_category As r, [steps.week.start & " to " & steps.week.end, "Spent: " & r.category, r.spent])]) }}
+  - name: write
+    google_sheets:
+      action: add_rows
+      credential: google_sheets
+      spreadsheet_id: "{{ steps.settings.spreadsheet_id }}"
+      sheet: "{{ steps.settings.sheet }}"
+      rows: "{{ steps.lines.rows }}"
+    retry: { attempts: 3, wait: 30s }

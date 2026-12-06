@@ -37,6 +37,7 @@ and the Instagram API with Instagram Login (graph.instagram.com).
 
 ## Tested
 
+Not run against a live account; tested against recorded exchanges.
+
 Recorded exchanges built from Meta's Graph API, Pages API and Instagram content publishing documentation (`tests/`).
 
-Not run against a live Page or Instagram account.

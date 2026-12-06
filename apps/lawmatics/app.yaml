@@ -1,0 +1,193 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Lawmatics: written by hand from the Lawmatics API documentation, https://docs.lawmatics.com (its published
+# collection "Lawmatics OAuth API v1.23.0", read 2026-12-04): Getting Started With Auth, the Param Guide (fields,
+# page, sort_by and sort_order, filter_by, filter_on and filter_with), Matters (Prospects): GET, POST /v1/prospects,
+# GET, PUT /v1/prospects/{id}, Practice Areas (GET /v1/practice_areas), Notes (POST /v1/notes), the
+# {errors: [{status, title, detail}]} refusals, and Webhooks (X-Lawmatics-Signature: sha256= and the hex HMAC-SHA256
+# of "{timestamp}.{body}", X-Lawmatics-Timestamp in seconds); and Lawmatics' guides "API Authentication: OAuth2
+# Setup" and "Outbound Webhooks" (help.lawmatics.com, read the same day). Labels and descriptions are our own words.
+format: 2
+app: lawmatics
+name: Lawmatics
+category: legal
+description: "Matters (prospects), practice areas and notes in Lawmatics, the client intake and marketing software for law firms."
+docs: https://docs.lawmatics.com
+hosts: [api.lawmatics.com, app.lawmatics.com]
+base_url: https://api.lawmatics.com/v1
+sign_in:
+  - id: lawmatics
+    label: Sign in with Lawmatics
+    oauth2:
+      authorize: https://app.lawmatics.com/oauth/authorize
+      token: https://api.lawmatics.com/oauth/token
+      # Lawmatics has no scopes: an app has the whole account's access. Its tokens do not run out.
+      scopes: []
+    headers: { Authorization: "Bearer {{ credential.access_token }}" }
+  - id: lawmatics_webhook
+    label: "A webhook's signing secret (for its events only)"
+    fields:
+      - { name: webhook_secret, label: "The signing secret shown once when the webhook is made (whsec_...)", secret: true }
+# Lawmatics lists what is wrong in errors[].detail (or title).
+error: >-
+  status < 400 ? null
+  : (has(value.errors) && size(value.errors) > 0
+    ? value.errors.map(e, has(e.detail) && e.detail != null ? e.detail : e.title).join('; ') : null)
+actions:
+  find_matters:
+    label: Find matters
+    description: >-
+      Matters (prospects) with all their fields, newest first unless another order is asked for; all of them, or those
+      whose field matches a value (one filter at a time); up to 500.
+    method: GET
+    path: /prospects
+    inputs:
+      - { name: filter_by, label: "The field to filter on (such as practice_area_id, stage_id, email, status)" }
+      - { name: filter_on, label: "Its value (with % for words that only start or end so)" }
+      - { name: filter_with, label: "How it compares: =, !=, <, <=, >, >=, like, ilike (as Lawmatics' default for the field when empty)" }
+      - { name: sort_by, label: "The field to sort on: id (by default), created_at, updated_at ..." }
+      - { name: sort_order, label: "desc (by default) or asc" }
+    query:
+      fields: all
+      filter_by: "{{ input.filter_by }}"
+      filter_on: "{{ input.filter_on }}"
+      filter_with: "{{ input.filter_with }}"
+      sort_by: "{{ input.sort_by }}"
+      sort_order: "{{ input.sort_order }}"
+    items: value.data
+    next: "has(value.meta) && has(value.meta.total_pages) && value.meta.total_pages > (page == null ? 1 : int(page.page)) ? {'page': string((page == null ? 1 : int(page.page)) + 1)} : null"
+    max_pages: 20
+    output: &matter { id: text, type: text, attributes: record, relationships: record }
+  get_matter:
+    label: Look up a matter
+    description: "One matter with all its fields: the person's name and contact details, case title and description, status, value, custom fields, and its practice area, stage and source (their ids)."
+    method: GET
+    path: "/prospects/{{ input.matter_id }}"
+    inputs:
+      - { name: matter_id, label: "The matter's id", required: true }
+    query: { fields: all }
+    result: value.data
+    output: *matter
+  create_matter:
+    label: Add a matter
+    description: >-
+      A new matter for a new contact (first name, last name, email address and phone number) or an existing one (its
+      id), with its case title and description, practice area, stage, owner, tags and a first note.
+    write: true
+    method: POST
+    path: /prospects
+    inputs:
+      - { name: contact_id, label: "An existing contact (its id); a new one is made from the name and details when empty" }
+      - { name: first_name, label: "First name (a new contact)" }
+      - { name: last_name, label: "Last name (a new contact)" }
+      - { name: email, label: Email address }
+      - { name: phone, label: Phone number }
+      - { name: case_title, label: "Case title (such as Ruiz v. Ruiz)" }
+      - { name: case_blurb, label: "What the matter is about" }
+      - { name: practice_area_id, label: "The practice area (its id)" }
+      - { name: stage_id, label: "The pipeline stage (its id)" }
+      - { name: source_id, label: "The marketing source (its id)" }
+      - { name: owned_by_id, label: "Its owner (a user's id)" }
+      - { name: tags, label: "Tags, by name", kind: list }
+      - { name: note_title, label: "A first note's title" }
+      - { name: note, label: "A first note" }
+    send:
+      contact_id: "{{ input.contact_id }}"
+      first_name: "{{ input.first_name }}"
+      last_name: "{{ input.last_name }}"
+      email: "{{ input.email }}"
+      phone: "{{ input.phone }}"
+      case_title: "{{ input.case_title }}"
+      case_blurb: "{{ input.case_blurb }}"
+      practice_area_id: "{{ input.practice_area_id }}"
+      stage_id: "{{ input.stage_id }}"
+      source_id: "{{ input.source_id }}"
+      owned_by_id: "{{ input.owned_by_id }}"
+      tags: "{{ input.tags }}"
+      notes: '{{ If(IsBlank(input.note), Blank(), [{ name: Coalesce(input.note_title, "Note"), body: input.note }]) }}'
+    result: value.data
+    output: *matter
+  update_matter:
+    label: Update a matter
+    description: "A matter's case title or description, practice area, stage, owner, lead attorney or tags (which replace those it had), with a note when given."
+    write: true
+    method: PUT
+    path: "/prospects/{{ input.matter_id }}"
+    inputs:
+      - { name: matter_id, label: "The matter's id", required: true }
+      - { name: case_title, label: Case title }
+      - { name: case_blurb, label: "What the matter is about" }
+      - { name: practice_area_id, label: "The practice area (its id)" }
+      - { name: stage_id, label: "The pipeline stage (its id)" }
+      - { name: owned_by_id, label: "Its owner (a user's id)" }
+      - { name: lead_attorney_id, label: "The lead attorney (a user's id)" }
+      - { name: tags, label: "Tags, by name (they replace the matter's tags)", kind: list }
+      - { name: note_title, label: "A note's title" }
+      - { name: note, label: "A note to add" }
+    send:
+      case_title: "{{ input.case_title }}"
+      case_blurb: "{{ input.case_blurb }}"
+      practice_area_id: "{{ input.practice_area_id }}"
+      stage_id: "{{ input.stage_id }}"
+      owned_by_id: "{{ input.owned_by_id }}"
+      lead_attorney_id: "{{ input.lead_attorney_id }}"
+      tags: "{{ input.tags }}"
+      notes: '{{ If(IsBlank(input.note), Blank(), [{ name: Coalesce(input.note_title, "Note"), body: input.note }]) }}'
+    result: value.data
+    output: *matter
+  list_practice_areas:
+    label: List practice areas
+    description: "The firm's practice areas: each one's id and name."
+    method: GET
+    path: /practice_areas
+    items: value.data
+    next: "has(value.meta) && has(value.meta.total_pages) && value.meta.total_pages > (page == null ? 1 : int(page.page)) ? {'page': string((page == null ? 1 : int(page.page)) + 1)} : null"
+    max_pages: 10
+    output: { id: text, type: text, attributes: record }
+  add_note:
+    label: Add a note
+    description: "A note with a title on a matter, a contact or a company."
+    write: true
+    method: POST
+    path: /notes
+    inputs:
+      - { name: notable_id, label: "The matter's (or contact's, or company's) id", required: true }
+      - { name: notable_type, label: "Prospect (a matter, by default), Contact or Company" }
+      - { name: name, label: "Title", required: true }
+      - { name: body, label: "The note", required: true }
+    send:
+      name: "{{ input.name }}"
+      body: "{{ input.body }}"
+      notable_type: '{{ Coalesce(input.notable_type, "Prospect") }}'
+      notable_id: "{{ input.notable_id }}"
+    result: value.data
+    output: { id: text, type: text, attributes: record }
+triggers:
+  new_matter:
+    label: A new matter
+    description: "Each matter added - from an intake form, a call or by hand - asked for every few minutes, newest first."
+    poll:
+      method: GET
+      path: /prospects
+      query: { fields: all, sort_by: created_at, sort_order: desc }
+      items: value.data
+      next: "has(value.meta) && has(value.meta.total_pages) && value.meta.total_pages > (page == null ? 1 : int(page.page)) ? {'page': string((page == null ? 1 : int(page.page)) + 1)} : null"
+      newest_first: true
+      id: string(item.id)
+      every: 5m
+  matter_event:
+    label: An event Lawmatics sends
+    description: >-
+      Each event a Lawmatics webhook sends - a matter converted (hired), and the others Lawmatics lists for its
+      webhooks - signed with the webhook's secret. The event carries ids: look the matter up for the rest.
+    inputs:
+      - { name: events, label: "Which events, with commas (such as matter.converted)", required: true }
+    webhook:
+      setup: >-
+        In Lawmatics, Settings - Webhooks - Add New Webhook: a name, this address as the endpoint URL and the events
+        you want. Copy the signing secret it shows once (whsec_...) into a Lawmatics webhook credential. Webhooks are
+        on Lawmatics' Premium plan.
+      signature: { header: x-lawmatics-signature, prefix: "sha256=", time_header: x-lawmatics-timestamp, signed: "{time}.{body}", encoding: hex, tolerance: 5m }
+      secret: webhook_secret
+      id: value.event_id
+      only: "value.event_type in input.events.split(',').map(e, e.trim())"

@@ -1,0 +1,177 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Instagram: written by hand from Meta's Instagram Platform documentation (read 2026-12-04, Graph API v27.0): the
+# Instagram API with Unified Login - Get started, Authentication and access tokens, Permissions; Comment Moderation
+# (GET /<IG_MEDIA_ID>/comments, POST /<IG_COMMENT_ID>/replies, POST and DELETE /<IG_COMMENT_ID>, the comments
+# webhook for Facebook Login for Business); Private Replies (POST /<IG_ID>/messages with recipient.comment_id);
+# the IG Comment reference (its fields, ?hide=, DELETE); Messaging API (recipient.id, text of 1000 bytes at most, the messaging window); Webhooks - Set up (hub.verify_token,
+# X-Hub-Signature-256, POST /<INSTAGRAM_ACCOUNT_ID>/subscribed_apps), Fields and Examples (the messaging payload).
+# Labels are our own words.
+format: 2
+app: instagram
+name: Instagram
+category: social
+description: "An Instagram professional account's comments and direct messages: each new comment and message as it comes, replies in public or in private, direct messages back, and comments hidden or removed."
+docs: https://developers.facebook.com/docs/instagram-platform
+hosts: [graph.facebook.com]
+# Graph API v27.0 (the Instagram API with Unified Login is on graph.facebook.com), or the version the credential names.
+base_url: 'https://graph.facebook.com/{{ If(And(Not(IsBlank(credential.api_version)), IsMatch(credential.api_version, "^v[0-9]+\.[0-9]$", "Contains")), credential.api_version, "v27.0") }}'
+sign_in:
+  - id: instagram
+    label: "A system user's access token (the Instagram API with Unified Login)"
+    fields:
+      - { name: access_token, label: "The access token made for your Instagram professional account (App Dashboard, API setup with Unified login, Generate token)", secret: true }
+      - { name: instagram_account_id, label: "The Instagram professional account's id (from /me/assigned_instagram_accounts)" }
+      - { name: app_secret, label: "Your Meta app's secret (App settings, Basic), to check that what comes in is from Meta", secret: true, optional: true }
+      - { name: verify_token, label: "A verify token of your own, given to the app's webhook settings too", secret: true, optional: true }
+      - { name: api_version, label: "The Graph API version, such as v27.0 (v27.0 when empty)", optional: true }
+    headers: { Authorization: "Bearer {{ credential.access_token }}" }
+error: "type(value) == map && has(value.error) && type(value.error) == map && has(value.error.message) ? value.error.message : (status >= 400 ? 'Meta refused it' : null)"
+default_action: send_message
+actions:
+  send_message:
+    label: Send a direct message
+    description: >-
+      A text (1000 bytes at most) to someone who wrote to the account, within the messaging window their last message
+      opened (24 hours for most). Gives the message's id.
+    write: true
+    method: POST
+    path: "/{{ credential.instagram_account_id }}/messages"
+    inputs:
+      - { name: recipient_id, label: "Who to (their Instagram-scoped id: sender_id of a new message)", required: true }
+      - &text { name: text, label: "The message", required: true }
+      - { name: reply_to, label: "The id of a message in the chat this one answers (shown as a reply)" }
+    send:
+      recipient: { id: "{{ input.recipient_id }}" }
+      message: { text: "{{ input.text }}" }
+      reply_to: '{{ If(IsBlank(input.reply_to), Blank(), { mid: input.reply_to }) }}'
+    output: { recipient_id: text, message_id: text }
+  send_private_reply:
+    label: Answer a comment in private
+    description: >-
+      A direct message to the person who wrote a comment, linked to the post: one only, within 7 days of the comment
+      (during the broadcast for a live one). They may write back, which opens the messaging window.
+    write: true
+    method: POST
+    path: "/{{ credential.instagram_account_id }}/messages"
+    inputs:
+      - &comment { name: comment_id, label: "The comment's id", required: true }
+      - *text
+    send:
+      recipient: { comment_id: "{{ input.comment_id }}" }
+      message: { text: "{{ input.text }}" }
+    output: { recipient_id: text, message_id: text }
+  reply_to_comment:
+    label: Answer a comment in public
+    description: A reply under a comment, from the account. Gives the reply's id.
+    write: true
+    method: POST
+    path: "/{{ input.comment_id }}/replies"
+    inputs:
+      - *comment
+      - { name: message, label: "The reply", required: true }
+    send: { message: "{{ input.message }}" }
+    output: { id: text }
+  hide_comment:
+    label: Hide or show a comment
+    description: A comment hidden from everyone but its writer (or shown again).
+    write: true
+    method: POST
+    path: "/{{ input.comment_id }}"
+    inputs:
+      - *comment
+      - { name: hide, label: "Hide it (true) or show it again (false); true when empty", kind: boolean }
+    query: { hide: '{{ If(Coalesce(input.hide, true), "true", "false") }}' }
+    output: { success: boolean }
+  delete_comment:
+    label: Remove a comment
+    description: A comment on the account's post removed for good.
+    write: true
+    method: DELETE
+    path: "/{{ input.comment_id }}"
+    inputs: [*comment]
+    output: { success: boolean }
+  list_comments:
+    label: List a post's comments
+    description: The comments on a post, reel or ad, every page, each with its id, text, writer's username and time.
+    method: GET
+    path: "/{{ input.media_id }}/comments"
+    inputs:
+      - { name: media_id, label: "The post's id (media_id of a new comment)", required: true }
+    query: { fields: "id,text,timestamp,username,like_count,hidden", limit: "50" }
+    items: "has(value.data) ? value.data : []"
+    next: "has(value.paging) && has(value.paging.next) && has(value.paging.cursors) ? {'after': value.paging.cursors.after} : null"
+    max_pages: 20
+    output: { id: text, text: text, timestamp: text, username: text, like_count: number, hidden: boolean }
+  subscribe_account:
+    label: Send the account's comments and messages to the app
+    description: >-
+      Subscribes the Instagram account to your Meta app's webhook fields, so Meta sends its new comments and messages
+      (once per account, after the app's webhook settings are done).
+    write: true
+    method: POST
+    path: "/{{ credential.instagram_account_id }}/subscribed_apps"
+    body: form
+    inputs:
+      - { name: fields, label: "The fields, as in the app's webhook settings (comments,messages when empty)" }
+    send: { subscribed_fields: '{{ Coalesce(input.fields, "comments,messages") }}' }
+    output: { success: boolean }
+triggers:
+  new_comment:
+    label: A new comment
+    description: >-
+      Each comment on the account's posts and reels (and replies to comments), as Meta sends it, signed with the
+      app's secret: its id and text, who wrote it and on which post.
+    webhook:
+      confirm: { token: "query['hub.verify_token']", field: verify_token, answer: "query['hub.challenge']" }
+      signature: { header: x-hub-signature-256, prefix: "sha256=" }
+      secret: app_secret
+      only: "has(value.object) && value.object == 'instagram'"
+      # The comments of a delivery's first ten accounts (one business's accounts each come in an entry of their own).
+      events: >-
+        cel.bind(per, value.entry.map(e, has(e.changes) ? e.changes.filter(c, c.field == 'comments').map(c, {
+            'comment_id': has(c.value.comment_id) ? c.value.comment_id : (has(c.value.id) ? c.value.id : null),
+            'text': has(c.value.text) ? c.value.text : '',
+            'from_id': has(c.value.from) && has(c.value.from.id) ? c.value.from.id : null,
+            'username': has(c.value.from) && has(c.value.from.username) ? c.value.from.username : null,
+            'media_id': has(c.value.media) && has(c.value.media.id) ? c.value.media.id : null,
+            'media_product_type': has(c.value.media) && has(c.value.media.media_product_type) ? c.value.media.media_product_type : null,
+            'parent_id': has(c.value.parent_id) ? c.value.parent_id : null,
+            'account_id': string(e.id)}) : []),
+          (size(per) > 0 ? per[0] : []) + (size(per) > 1 ? per[1] : []) + (size(per) > 2 ? per[2] : []) + (size(per) > 3 ? per[3] : [])
+          + (size(per) > 4 ? per[4] : []) + (size(per) > 5 ? per[5] : []) + (size(per) > 6 ? per[6] : []) + (size(per) > 7 ? per[7] : [])
+          + (size(per) > 8 ? per[8] : []) + (size(per) > 9 ? per[9] : []))
+      id: item.comment_id
+      setup: >-
+        In your Meta app (Use cases, Manage messaging & content on Instagram, API setup with Unified login, Configure
+        webhooks): give the workflow's address as the callback URL and the credential's verify token, and subscribe
+        to comments. Then run Send the account's comments and messages to the app once.
+  new_message:
+    label: A new direct message
+    description: >-
+      Each direct message someone sends the account, as Meta sends it, signed with the app's secret: its id, text,
+      attachments and who sent it. The account's own messages, and messages unsent, start no run.
+    webhook:
+      confirm: { token: "query['hub.verify_token']", field: verify_token, answer: "query['hub.challenge']" }
+      signature: { header: x-hub-signature-256, prefix: "sha256=" }
+      secret: app_secret
+      only: "has(value.object) && value.object == 'instagram'"
+      events: >-
+        cel.bind(per, value.entry.map(e, has(e.messaging) ? e.messaging.filter(m, has(m.message) && has(m.message.mid)
+            && !(has(m.message.is_echo) && m.message.is_echo) && !(has(m.message.is_deleted) && m.message.is_deleted)).map(m, {
+            'message_id': m.message.mid,
+            'text': has(m.message.text) ? m.message.text : '',
+            'sender_id': m.sender.id, 'recipient_id': m.recipient.id,
+            'timestamp': has(m.timestamp) ? m.timestamp : null,
+            'attachments': has(m.message.attachments) ? m.message.attachments : [],
+            'reply_to': has(m.message.reply_to) ? m.message.reply_to : null,
+            'is_self': has(m.message.is_self) && m.message.is_self,
+            'account_id': string(e.id)}) : []),
+          (size(per) > 0 ? per[0] : []) + (size(per) > 1 ? per[1] : []) + (size(per) > 2 ? per[2] : []) + (size(per) > 3 ? per[3] : [])
+          + (size(per) > 4 ? per[4] : []) + (size(per) > 5 ? per[5] : []) + (size(per) > 6 ? per[6] : []) + (size(per) > 7 ? per[7] : [])
+          + (size(per) > 8 ? per[8] : []) + (size(per) > 9 ? per[9] : []))
+      id: item.message_id
+      setup: >-
+        In your Meta app (Use cases, Manage messaging & content on Instagram, API setup with Unified login, Configure
+        webhooks): give the workflow's address as the callback URL and the credential's verify token, and subscribe
+        to messages. Then run Send the account's comments and messages to the app once.

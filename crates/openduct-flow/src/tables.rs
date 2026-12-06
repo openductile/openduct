@@ -210,7 +210,7 @@ pub trait Tables: Send + Sync + std::fmt::Debug {
     fn state<'a>(&'a self, workflow: &'a str) -> Pending<'a, Arc<Record>>;
     /// Changes workflow `workflow`'s state as `plan` says, with its turn held; answers the plan's result.
     fn change_state<'a>(&'a self, workflow: &'a str, plan: StatePlan<'a>) -> Pending<'a, Value>;
-    /// Whether there is a table called `name`: a test run uses an empty stand-in for one not made yet. // test runs
+    /// Whether there is a table called `name`: a test run uses an empty stand-in for one not made yet.
     fn has<'a>(&'a self, name: &'a str) -> Pending<'a, bool> {
         Box::pin(async move { Ok(self.read(name).await.is_ok()) })
     }

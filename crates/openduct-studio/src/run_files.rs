@@ -252,6 +252,21 @@ async fn download(state: &State, call: &Call) -> Answer {
         Err(e) => return problem(StatusCode::NOT_FOUND, &format!("no such file: {e}")),
     };
     let name = asked.get("name").and_then(Value::as_str).unwrap_or("file");
+    let mut response = Response::new(Full::new(Bytes::from(bytes)));
+    let headers = response.headers_mut();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/octet-stream"),
+    );
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    if let Some(v) = disposition(name, false) {
+        headers.insert(header::CONTENT_DISPOSITION, v);
+    }
+    response
+}
+
+/// `Content-Disposition` for a file called `name`: saved as a download, or shown where it is opened (`inline`).
+fn disposition(name: &str, inline: bool) -> Option<HeaderValue> {
     let plain: String = name
         .chars()
         .map(|c| {
@@ -274,17 +289,57 @@ async fn download(state: &State, call: &Call) -> Answer {
             }
         })
         .collect();
+    let how = if inline { "inline" } else { "attachment" };
+    HeaderValue::from_str(&format!(
+        "{how}; filename=\"{plain}\"; filename*=UTF-8''{encoded}"
+    ))
+    .ok()
+}
+
+/// A webhook's answer of a run's file (`{file, name, type, size}`, as a respond step gives it): its bytes, read from
+/// where the workspace keeps its runs' files and checked to be the ones it names, with its type and name. A page or
+/// a picture that could run scripts (HTML, SVG, XML), shown where it is opened, is kept from running anything (a
+/// sandbox), unless the step says otherwise.
+pub(crate) async fn answer_with(
+    state: &State,
+    workspace: &str,
+    file: &Value,
+    inline: bool,
+) -> Result<Answer, String> {
+    let reference = file["file"].as_str().unwrap_or_default();
+    let Some((Some(place), sha256)) = openduct_flow::files::parse_reference(reference) else {
+        return Err("it was not kept (a test run's files are not)".to_owned());
+    };
+    let store = Store::new(Arc::clone(&state.shared), workspace);
+    let bytes = store.load_bytes(&place).await?;
+    if !openduct_flow::files::matches(&bytes, &sha256) {
+        return Err("it is not the one kept".to_owned());
+    }
     let mut response = Response::new(Full::new(Bytes::from(bytes)));
     let headers = response.headers_mut();
-    headers.insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static("application/octet-stream"),
-    );
+    let media_type = file["type"]
+        .as_str()
+        .and_then(|t| HeaderValue::from_str(t).ok())
+        .unwrap_or_else(|| HeaderValue::from_static("application/octet-stream"));
+    headers.insert(header::CONTENT_TYPE, media_type);
     headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    if let Ok(v) = HeaderValue::from_str(&format!(
-        "attachment; filename=\"{plain}\"; filename*=UTF-8''{encoded}"
-    )) {
+    let scripted = ["html", "svg", "xml", "javascript"].iter().any(|t| {
+        file["type"]
+            .as_str()
+            .unwrap_or_default()
+            .to_ascii_lowercase()
+            .contains(t)
+    });
+    if inline && scripted {
+        headers.insert(
+            header::CONTENT_SECURITY_POLICY,
+            HeaderValue::from_static(
+                "sandbox; default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'",
+            ),
+        );
+    }
+    if let Some(v) = disposition(file["name"].as_str().unwrap_or("file"), inline) {
         headers.insert(header::CONTENT_DISPOSITION, v);
     }
-    response
+    Ok(response)
 }

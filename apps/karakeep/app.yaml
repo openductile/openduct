@@ -1,0 +1,105 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Karakeep: written by hand from its OpenAPI description, packages/open-api/karakeep-openapi-spec.json in
+# github.com/karakeep-app/karakeep (read 2026-12-04; also at https://docs.karakeep.app/api: {address}/api/v1, a
+# bearer API key, POST /bookmarks {type: link, url, title, note} answered with the bookmark - 200 with the one there
+# when the address is saved already, 201 when new -, POST /bookmarks/{id}/tags {tags: [{tagName}]} making tags not
+# there yet, GET /bookmarks/check-url, GET /bookmarks and /bookmarks/search as {bookmarks, nextCursor}, GET /lists, PUT
+# /lists/{id}/bookmarks/{bookmarkId}, refusals as {code, message}). Labels and descriptions are our own words.
+format: 2
+app: karakeep
+name: Karakeep
+category: productivity
+description: "Your Karakeep bookmarks: a link saved with its title, note and tags (a tag made when it is new), put on a list, found by an address or a search, and the newest listed with their tags, summary and the page's own title."
+docs: https://docs.karakeep.app/api
+base_url_field: address
+sign_in:
+  - id: karakeep_api_key
+    label: An API key
+    fields:
+      - { name: address, label: "Your Karakeep's address with /api/v1, such as https://karakeep.example.com/api/v1" }
+      - { name: api_key, label: "The API key (User Settings → API Keys)", secret: true }
+    headers: { Authorization: "Bearer {{ credential.api_key }}" }
+error: "status >= 400 && type(value) == map && has(value.message) ? string(value.message) : (status >= 400 && type(value) == string && size(value) > 0 && size(value) < 500 ? value : null)"
+actions:
+  save_link:
+    label: Save a link
+    description: "Saves a web address as a bookmark, with a title and a note if given; Karakeep then reads the page. An address saved already gives the bookmark it has, with saved_before true."
+    write: true
+    method: POST
+    path: /bookmarks
+    inputs:
+      - { name: url, label: The address, required: true }
+      - { name: title, label: "A title (the page's own when empty)" }
+      - { name: note, label: A note }
+      - { name: favourite, label: A favourite, kind: boolean }
+    send: { type: link, url: "{{ input.url }}", title: "{{ input.title }}", note: "{{ input.note }}", favourited: "{{ input.favourite }}", source: api }
+    result: "type(value) == map && has(value.id) ? {'id': value.id, 'title': has(value.title) ? value.title : null, 'note': has(value.note) ? value.note : null, 'createdAt': has(value.createdAt) ? value.createdAt : null, 'tags': has(value.tags) ? value.tags : [], 'content': has(value.content) ? value.content : null, 'saved_before': status == 200} : value"
+    output: { id: text, title: text, note: text, createdAt: text, tags: list, content: record, saved_before: boolean }
+  add_tags:
+    label: Tag a bookmark
+    description: "Puts tags on a bookmark by their names; a tag not there yet is made."
+    write: true
+    method: POST
+    path: "/bookmarks/{{ input.bookmark_id }}/tags"
+    inputs:
+      - { name: bookmark_id, label: "The bookmark's id", required: true }
+      - { name: tags, label: "The tags' names", kind: list, required: true }
+    send: { tags: "{{ ForAll(input.tags As t, { tagName: t }) }}" }
+    result: "{'attached': type(value) == map && has(value.attached) ? value.attached : []}"
+    output: { attached: list }
+  add_to_list:
+    label: Put a bookmark on a list
+    description: "Adds a bookmark to one of your lists (a list you made by hand, not a smart one)."
+    write: true
+    method: PUT
+    path: "/lists/{{ input.list_id }}/bookmarks/{{ input.bookmark_id }}"
+    inputs:
+      - { name: list_id, label: "The list's id", required: true }
+      - { name: bookmark_id, label: "The bookmark's id", required: true }
+    result: "{'done': status < 300}"
+    output: { done: boolean }
+  find_by_url:
+    label: Find a bookmark by its address
+    description: "Whether an address is saved already - ignoring a #part and a / at its end - and its bookmark's id (null when it is not)."
+    method: GET
+    path: /bookmarks/check-url
+    query: { url: "{{ input.url }}" }
+    inputs:
+      - { name: url, label: The address, required: true }
+    result: "{'bookmarkId': type(value) == map && has(value.bookmarkId) ? value.bookmarkId : null}"
+    output: { bookmarkId: text }
+  list_bookmarks:
+    label: List bookmarks
+    description: "Bookmarks, newest first unless said: each with its id, when saved, title, whether archived or a favourite, note, summary, tags, and what was saved (the address, the page's title, description and author)."
+    method: GET
+    path: /bookmarks
+    query: { archived: "{{ input.archived }}", favourited: "{{ input.favourites }}", sortOrder: "{{ input.order }}", limit: "{{ Coalesce(input.limit, 50) }}" }
+    inputs:
+      - { name: archived, label: "Only archived (true) or not archived (false)", kind: boolean }
+      - { name: favourites, label: "Only favourites", kind: boolean }
+      - { name: order, label: "desc (newest first, the default) or asc" }
+      - { name: limit, label: "How many a page (50 when empty)", kind: number }
+    items: "type(value) == map && has(value.bookmarks) ? value.bookmarks : []"
+    next: "type(value) == map && has(value.nextCursor) && value.nextCursor != null ? {'cursor': value.nextCursor} : null"
+    max_pages: 10
+    output: { id: text, createdAt: text, title: text, archived: boolean, favourited: boolean, note: text, summary: text, tags: list, content: record }
+  search:
+    label: Search bookmarks
+    description: "Bookmarks whose title, page, description or note has the words - or, with semantic, the meaning - best first."
+    method: GET
+    path: /bookmarks/search
+    query: { q: "{{ input.query }}", searchMode: "{{ input.mode }}", limit: "{{ Coalesce(input.limit, 20) }}" }
+    inputs:
+      - { name: query, label: The words, required: true }
+      - { name: mode, label: "fts (the words, the default), semantic or hybrid" }
+      - { name: limit, label: "How many (20 when empty)", kind: number }
+    items: "type(value) == map && has(value.bookmarks) ? value.bookmarks : []"
+    output: { id: text, createdAt: text, title: text, archived: boolean, favourited: boolean, note: text, summary: text, tags: list, content: record }
+  list_lists:
+    label: List the lists
+    description: "Your lists and those shared with you: each with its id, name, icon, the list it is in, and whether it is made by hand or smart."
+    method: GET
+    path: /lists
+    items: "type(value) == map && has(value.lists) ? value.lists : []"
+    output: { id: text, name: text, icon: text, parentId: text, type: text, public: boolean }

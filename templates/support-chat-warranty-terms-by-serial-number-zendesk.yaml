@@ -1,0 +1,134 @@
+format: 2
+name: Give support agents a product's warranty status and terms from its serial number, from Zendesk
+description: >-
+  A chat for your support agents, with a password. An agent gives a serial number and the customer's question -
+  "SN-48213-K: the motor stopped, is it covered?" - and the product's registration is found in your Zendesk custom
+  object (its model and purchase date). Whether it is still under warranty, until when, and how many days are
+  left is worked out here from the purchase date and the model's warranty period - never by a model. The help
+  centre's warranty articles for that model are read, and a model answers the question from them only - what is
+  covered, what is not, how to claim - citing each article with its link. The model is given the model, the dates
+  and the question, with email addresses and phone numbers taken out; never the customer. Needs: a Zendesk
+  credential called zendesk (custom objects and help centre), and an AI credential called model.
+category: Support
+trigger:
+  chat:
+    texts:
+      title: Warranty check
+      welcome: Give the serial number and what the customer asks.
+      placeholder: SN-48213-K - is a stopped motor covered?
+    origins: []
+    # Set a password of your own for your agents.
+    password: change-this-password
+    history: 4
+    stream: answer
+    limits: { message: 800, per_session: 40, per_address: 120 }
+# What a test runs on: a message as this trigger gives it.
+sample:
+  message: "SN-48213-K: the motor stopped after heavy rain, is it covered?"
+  session: 8f14e45fceea167a5a36dedd4bea2543
+  history: []
+  person: {}
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the custom object registrations are kept in and its fields (serial, model,
+      # purchase date), what a serial number looks like, each model's warranty in days, and the days for any other.
+      object: '{{ "product_registration" }}'
+      serial_field: '{{ "serial" }}'
+      model_field: '{{ "model" }}'
+      date_field: '{{ "purchase_date" }}'
+      serial: '{{ "SN-\d{5}-[A-Z]" }}'
+      warranty: '{{ { "HX-200": 730, "HX-500": 1095 } }}'
+      other_models: "{{ 365 }}"
+  # The serial number: in the message, or else the last one given in this chat.
+  - name: asked
+    javascript: |
+      const re = new RegExp(steps.settings.serial, "g");
+      const now = (String(value.message).toUpperCase().match(re) || [])[0];
+      const before = (value.history || []).map((m) => String(m.content || "")).reverse().map((t) => (t.toUpperCase().match(re) || [])[0]).find(Boolean);
+      const q = String(value.message).replace(re, " ").replace(/^\W+/, "").trim()
+        .replace(/[\w.+-]+@[\w-]+(\.[\w-]+)+/g, "[email]").replace(/\+\d[\d\s().\/-]{7,}\d|\(\d{3}\)\s?\d{3}[\s.-]\d{4}|\b0\d{2,4}[\s\/-]\d{3,4}[\s-]?\d{0,5}\b|\b\d{3}[\s.-]\d{3}[\s.-]\d{4}\b/g, "[phone]");
+      return { serial: now || before || "", question: q.slice(0, 800) };
+  - name: need_serial
+    if:
+      when: "{{ IsBlank(steps.asked.serial) }}"
+      then:
+        - name: which
+          respond:
+            body: { text: "Which product? Give its serial number with the question, as: SN-48213-K - is a stopped motor covered?" }
+        - stop: {}
+  - name: registrations
+    zendesk: { action: search_records, credential: zendesk, object: "{{ steps.settings.object }}", query: "{{ steps.asked.serial }}" }
+    retry: { attempts: 2, wait: 10s }
+  - name: record
+    javascript: |
+      const s = steps.settings;
+      const r = (steps.registrations || []).find((x) => String((x.custom_object_fields || {})[s.serial_field] || x.name || "").toUpperCase() === steps.asked.serial);
+      if (!r) return { found: false };
+      const f = r.custom_object_fields || {};
+      const model = String(f[s.model_field] || ""), bought = String(f[s.date_field] || "").slice(0, 10);
+      const days = Number(s.warranty[model] || s.other_models);
+      const ends = /^\d{4}-\d{2}-\d{2}$/.test(bought) ? new Date(Date.parse(bought) + days * 86400000).toISOString().slice(0, 10) : "";
+      return { found: true, model, bought, days, ends };
+  - name: registered
+    if:
+      when: "{{ Or(Not(steps.record.found), IsBlank(steps.record.ends)) }}"
+      then:
+        - name: unknown
+          respond:
+            body: { text: '{{ If(steps.record.found, steps.asked.serial & " is registered without a purchase date - check the receipt.", steps.asked.serial & " is not registered. Ask the customer for the receipt to check the purchase date.") }}' }
+        - stop: {}
+  # Worked out here: the days since purchase against the model's warranty.
+  - name: status
+    set:
+      since: '{{ diff_time(Now(), parse_time(steps.record.bought, "%Y-%m-%d"), "days") }}'
+      in_warranty: '{{ diff_time(Now(), parse_time(steps.record.bought, "%Y-%m-%d"), "days") <= steps.record.days }}'
+      days_left: '{{ Max(0, steps.record.days - diff_time(Now(), parse_time(steps.record.bought, "%Y-%m-%d"), "days")) }}'
+  - name: terms
+    zendesk: { action: search_articles, credential: zendesk, query: '{{ steps.record.model & " warranty" }}', limit: 5 }
+    retry: { attempts: 2, wait: 10s }
+  # The warranty articles that name the model (or the general one), cut into paragraphs; the closest six kept.
+  - name: passages
+    javascript: |
+      const model = steps.record.model.toLowerCase();
+      const arts = (steps.terms || []).filter((a) => /warrant|guarantee/i.test(a.title + " " + a.body));
+      const ofModel = arts.filter((a) => (a.title + " " + a.body).toLowerCase().includes(model));
+      const use = (ofModel.length ? ofModel : arts).slice(0, 3);
+      const stop = new Set("a an and are as at be by can could do does for from has have how i if in is it its my of on or the to we what when where which who will with you your me am our any there this that customer says".split(" "));
+      const stem = (w) => (w.length > 4 ? w.replace(/(ings|ing|ions|ion|ments|ment|ed|es|e|s|ly)$/, "") : w).slice(0, 5);
+      const words = (t) => new Set(String(t).toLowerCase().split(/[^\p{L}\p{N}]+/u).filter((w) => w.length > 2 && !stop.has(w)).map(stem));
+      const q = words(steps.asked.question + " covered claim");
+      const out = [];
+      use.forEach((a) => {
+        const text = String(a.body || "").replace(/<\/(p|li|h[1-6]|tr)>/gi, "\n\n").replace(/<br\s*\/?>/gi, "\n").replace(/<[^>]+>/g, " ").replace(/&nbsp;/g, " ").replace(/&amp;/g, "&").replace(/[ \t]+/g, " ");
+        text.split(/\n\s*\n/).map((p) => p.trim()).filter((p) => p.length > 30).forEach((p) => out.push({ title: a.title, url: a.html_url, text: p.slice(0, 900) }));
+      });
+      return out.map((p) => ({ ...p, score: [...words(p.text)].filter((w) => q.has(w)).length })).sort((a, b) => b.score - a.score).slice(0, 6).map((p, i) => ({ n: i + 1, ...p }));
+  - name: answer
+    ai:
+      credential: model
+      system: >-
+        You help a support agent with a warranty question, using only the warranty terms given, numbered, and the
+        product's warranty status (worked out already - do not work it out again). Say plainly whether what the
+        customer describes is covered, what is not, and how to claim; end each point with the passage numbers it
+        rests on in brackets, like [2]. If the terms do not say, say so and end with [none].
+      prompt: >-
+        {{ "Product: " & steps.record.model & ". Bought " & steps.record.bought & ". Warranty " & steps.record.days & " days, " &
+           If(steps.status.in_warranty, "in force until " & steps.record.ends, "ended on " & steps.record.ends) & "." & Char(10) & Char(10) &
+           If(CountRows(steps.passages) = 0, "(No warranty terms were found.)", Concat(steps.passages, "Passage " & n & " (" & title & "):" & Char(10) & text, Char(10) & Char(10))) &
+           Char(10) & Char(10) & "Question: " & steps.asked.question }}
+      temperature: 0
+      max_tokens: 600
+    retry: { attempts: 2, wait: 10s }
+  - name: reply
+    javascript: |
+      const r = steps.record, st = steps.status;
+      const head = steps.asked.serial + " - " + r.model + ", bought " + r.bought + ": " + (st.in_warranty ? "under warranty until " + r.ends + " (" + st.days_left + " days left)." : "out of warranty since " + r.ends + " (" + r.days + "-day warranty).");
+      const said = String((steps.answer || {}).text || "").trim();
+      if (!steps.passages.length || /\[none\]/i.test(said)) return { text: head + "\n\n" + (said.replace(/\s*\[none\]/gi, "").trim() || "The help centre has no warranty terms for " + r.model + ".") };
+      const used = [...new Set([...said.matchAll(/\[(\d+)\]/g)].map((x) => Number(x[1])))];
+      const links = [...new Map(steps.passages.filter((p) => used.includes(p.n)).map((p) => [p.url, p.title + ": " + p.url])).values()];
+      return { text: head + "\n\n" + said + (links.length ? "\n\n" + links.join("\n") : "") };
+  - name: respond
+    respond:
+      body: { text: "{{ steps.reply.text }}" }

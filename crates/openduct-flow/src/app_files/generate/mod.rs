@@ -269,6 +269,8 @@ pub fn from_openapi(text: &str, options: &Options) -> Result<Generated, String> 
         if d.is_empty() { format!("{name}'s API.") } else { d }
     };
     let mut app = Map::new();
+    // Its fields are written with formulas in their braces (emit.rs).
+    app.insert("format".to_owned(), json!(2));
     app.insert("app".to_owned(), json!(options.id));
     app.insert("name".to_owned(), json!(name));
     app.insert(
@@ -457,8 +459,9 @@ fn readme(
         }
     }
     out.push_str(&format!(
-        "\n## Tested\n\nRecorded exchanges made from the API description's schemas (`tests/`): what each request must \
-         send, and an answer that fits. Not run against a live {name} account.\n\n```sh\nopenduct app check apps/{id}\n\
+        "\n## Tested\n\nNot run against a live account; tested against recorded exchanges.\n\nRecorded exchanges made \
+         from the API description's schemas (`tests/`): what each request must send, and an answer that fits.\n\n\
+         ```sh\nopenduct app check apps/{id}\n\
          openduct app test apps/{id}\n```\n"
     ));
     out

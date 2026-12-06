@@ -1,0 +1,102 @@
+format: 2
+name: Back up a PostgreSQL database to MinIO every night and keep 14 days
+description: >-
+  Every night at 02:00 the database is dumped with pg_dump (its compressed custom format, which pg_restore reads),
+  uploaded to a MinIO bucket - or any S3-compatible store - under the day's date, and backups older than 14 days are
+  deleted from the bucket. The team's Slack channel gets the size and the result; a backup that fails says so there
+  instead, with pg_dump's own words. The dump is written on this machine's disk and sent from there, so a database of
+  any size fits. Needs: OpenDuct started with --allow-commands --command pg_dump=<its path> --command aws=<the AWS
+  CLI's path> --files-root backups=<a folder with room for one dump>; a postgres credential called db (its user may
+  only read), an s3 credential called minio (its endpoint, access key and secret key), and a Slack credential called
+  slack.
+category: Engineering
+trigger:
+  schedule: { every: day, at: "02:00", timezone: Europe/Berlin }
+# What a test runs on: an event as this trigger gives it.
+sample:
+  scheduled_at: "2026-12-03T01:00:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own.
+      host: '{{ "db.internal" }}'
+      port: '{{ "5432" }}'
+      database: '{{ "shop" }}'
+      bucket: '{{ "backups" }}'
+      endpoint: '{{ "https://minio.internal:9000" }}'
+      channel: '{{ "#ops" }}'
+      keep_days: "{{ 14 }}"
+  - name: names
+    set:
+      file: '{{ steps.settings.database & "-" & format_time(scheduled_at, "%Y-%m-%d") & ".dump" }}'
+      key: '{{ "postgres/" & steps.settings.database & "/" & steps.settings.database & "-" & format_time(scheduled_at, "%Y-%m-%d") & ".dump" }}'
+  - name: dump
+    command:
+      program: pg_dump
+      args:
+        - "--format=custom"
+        - "--compress=6"
+        - "--no-owner"
+        - "--host={{ steps.settings.host }}"
+        - "--port={{ steps.settings.port }}"
+        - "--dbname={{ steps.settings.database }}"
+        - "--file={{ steps.names.file }}"
+      secrets: { PGUSER: db.username, PGPASSWORD: db.password }
+      root: backups
+      timeout: 10m
+      fail_on_exit: false
+      sample: { exit_code: 0, stdout: "", stderr: "", ms: 48210 }
+  - name: dumped
+    if:
+      when: "{{ steps.dump.exit_code <> 0 }}"
+      then:
+        - name: dump_failed
+          slack:
+            action: send
+            credential: slack
+            channel: "{{ steps.settings.channel }}"
+            text: '{{ ":x: The backup of " & steps.settings.database & " failed: " & Left(Coalesce(steps.dump.stderr, "pg_dump gave no reason"), 1500) }}'
+          retry: { attempts: 3, wait: 30s }
+        - name: stop
+          stop: { error: '{{ "pg_dump ended with " & steps.dump.exit_code }}' }
+  - name: size
+    storage: { action: list, root: backups, path: "", pattern: "{{ steps.names.file }}" }
+  - name: upload
+    command:
+      program: aws
+      args: ["s3", "cp", "{{ steps.names.file }}", '{{ "s3://" & steps.settings.bucket & "/" & steps.names.key }}', "--endpoint-url", "{{ steps.settings.endpoint }}", "--only-show-errors"]
+      secrets: { AWS_ACCESS_KEY_ID: minio.access_key, AWS_SECRET_ACCESS_KEY: minio.secret_key }
+      env: { AWS_DEFAULT_REGION: us-east-1 }
+      root: backups
+      timeout: 10m
+      sample: { exit_code: 0, stdout: "", stderr: "", ms: 9310 }
+    retry: { attempts: 3, wait: 1m }
+  # Sent: the copy on this machine is let go.
+  - name: tidy
+    storage: { action: delete, root: backups, path: "{{ steps.names.file }}" }
+  - name: kept
+    storage:
+      action: list
+      credential: minio
+      bucket: "{{ steps.settings.bucket }}"
+      path: '{{ "postgres/" & steps.settings.database }}'
+      pattern: "*.dump"
+    retry: { attempts: 3, wait: 30s }
+  - name: expired
+    for_each:
+      items: '{{ Filter(steps.kept.files, And(kind = "file", diff_time(scheduled_at, modified, "days") > steps.settings.keep_days)) }}'
+      steps:
+        - name: remove
+          storage: { action: delete, credential: minio, bucket: "{{ steps.settings.bucket }}", path: "{{ item.path }}" }
+          retry: { attempts: 3, wait: 30s }
+  - name: report
+    slack:
+      action: send
+      credential: slack
+      channel: "{{ steps.settings.channel }}"
+      text: >-
+        {{ ":white_check_mark: " & steps.settings.database & " backed up: " & steps.names.key & ", " &
+        Text(Coalesce(First(steps.size.files).size, 0) / 1048576, "#,##0.0") & " MB in " &
+        Round(steps.dump.ms / 1000, 0) & " s. " & CountRows(steps.expired) & " backup(s) older than " &
+        steps.settings.keep_days & " days deleted; " & (CountRows(Filter(steps.kept.files, kind = "file")) - CountRows(steps.expired)) & " kept." }}
+    retry: { attempts: 3, wait: 30s }

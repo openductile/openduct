@@ -1,0 +1,80 @@
+format: 2
+name: What Hacker News says about your topics, each evening in Slack
+description: >-
+  Every weekday at 6 pm the stories of the last day on Hacker News that are about your topics - your product's
+  field, your competitors' kind of product, the tools you use - and that people voted up are gathered, the five most
+  discussed read with their comments, and a model writes for each what the story is and what the people commenting
+  think of it, in three lines: where they agree, where they push back, anything worth acting on. One message goes to
+  Slack with the stories and their links, so the team keeps up without reading every thread. Only the stories' and
+  comments' text goes to the model, never who wrote them. Needs: a Hacker News credential called hn (it holds
+  nothing: the data is open), an AI credential called model, and a Slack credential called slack.
+category: AI
+trigger:
+  schedule: { every: weekday, at: "18:00", timezone: Europe/London }
+sample:
+  scheduled_at: "2026-12-04T18:00:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own.
+      topics: '{{ ["workflow automation", "self-hosted", "Postgres", "LLM agents"] }}'
+      min_points: "{{ 50 }}"
+      channel: '{{ "#market-watch" }}'
+  - name: found
+    for_each:
+      items: "{{ steps.settings.topics }}"
+      steps:
+        - name: stories
+          hacker_news:
+            action: search
+            query: "{{ item }}"
+            tags: story
+            credential: hn
+            since: "{{ to_unix(Now()) - 86400 }}"
+            min_points: "{{ steps.settings.min_points }}"
+            hits_per_page: 20
+          retry: { attempts: 3, wait: 30s }
+          on_error: continue
+  - name: top
+    set:
+      # Each story once, whatever number of topics it matches; the five most discussed.
+      stories: >-
+        {{ FirstN(Sort(Distinct(Flatten(ForAll(steps.found As f, Coalesce(f.stories, []))), Value), num_comments, "desc"), 5) }}
+  - where: "{{ CountRows(steps.top.stories) > 0 }}"
+  - name: each
+    for_each:
+      items: "{{ steps.top.stories }}"
+      steps:
+        - name: thread
+          hacker_news: { action: get_story_with_comments, credential: hn, id: "{{ item.objectID }}" }
+          retry: { attempts: 3, wait: 30s }
+        - name: comments
+          javascript: |
+            // The comments' text only, the first 40, without who wrote them.
+            const out = [];
+            const walk = (list) => { for (const c of list || []) { if (out.length >= 40) return; if (c.text) out.push(c.text.replace(/<[^>]+>/g, " ").slice(0, 600)); walk(c.children); } };
+            walk((steps.thread || {}).children);
+            return { text: out.map((t) => "- " + t).join("\n") };
+        - name: gist
+          ai:
+            credential: model
+            system: >-
+              You tell a busy team what a Hacker News story is and what the people commenting on it think, in three
+              short lines: what it is; where the comments agree and where they push back; anything worth acting on.
+              Only what the text says; no names.
+            prompt: '{{ "Story: " & item.title & Char(10) & "Address: " & Coalesce(item.url, "") & Char(10) & "Comments:" & Char(10) & steps.comments.text }}'
+            max_tokens: 300
+          retry: { attempts: 2, wait: 30s }
+        - name: line
+          set:
+            text: >-
+              {{ "*" & item.title & "* - " & Text(item.points) & " points, " & Text(item.num_comments) & " comments" & Char(10) &
+              "https://news.ycombinator.com/item?id=" & item.objectID & Char(10) & steps.gist.text }}
+  - name: posted
+    slack:
+      action: send
+      credential: slack
+      channel: "{{ steps.settings.channel }}"
+      text: >-
+        {{ ":newspaper: *Hacker News today on your topics*" & Char(10) & Concat(ForAll(steps.each As e, e.line.text), Value, Char(10) & Char(10)) }}
+    retry: { attempts: 3, wait: 15s }

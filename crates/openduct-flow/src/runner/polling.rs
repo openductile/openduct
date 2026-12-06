@@ -58,6 +58,11 @@ pub(super) fn turn(id: &str) -> Arc<tokio::sync::Mutex<()>> {
 
 /// What the polls before saw: the last such record in the schedule's partition (none: no poll has kept one).
 pub(super) async fn last_seen(client: &mut Routed, topic: &str) -> Result<Option<Seen>, String> {
+    Ok(last_seen_at(client, topic).await?.map(|(_, seen)| seen))
+}
+
+/// Where the last record of what the polls saw is in the schedule's partition, and what it says.
+pub(crate) async fn last_seen_at(client: &mut Routed, topic: &str) -> Result<Option<(i64, Seen)>, String> {
     let end = client
         .list_offset(topic, SCHEDULE_PARTITION, LATEST)
         .await
@@ -85,8 +90,13 @@ pub(super) async fn last_seen(client: &mut Routed, topic: &str) -> Result<Option
     }
 }
 
-/// The last record of what was seen from `from` up to `end`.
-async fn seen_between(client: &mut Routed, topic: &str, from: i64, end: i64) -> Result<Option<Seen>, String> {
+/// The last record of what was seen from `from` up to `end`, and where it is.
+async fn seen_between(
+    client: &mut Routed,
+    topic: &str,
+    from: i64,
+    end: i64,
+) -> Result<Option<(i64, Seen)>, String> {
     let mut at = from;
     let mut found = None;
     while at < end {
@@ -118,7 +128,7 @@ async fn seen_between(client: &mut Routed, topic: &str, from: i64, end: i64) -> 
                         .and_then(|v| serde_json::from_slice::<Json>(v).ok())
                         .and_then(|j| serde_json::from_value::<Seen>(j.get("seen")?.clone()).ok())
                 {
-                    found = Some(seen);
+                    found = Some((record.offset, seen));
                 }
             }
         }
@@ -239,10 +249,11 @@ async fn poll_once(
                 pending: true,
                 ..Seen::default()
             });
-            if seen.failing.as_deref() != Some(error.chars().take(500).collect::<String>().as_str()) {
+            let said = crate::keep_values::failing(&error);
+            if seen.failing.as_deref() != Some(said.as_str()) {
                 say_failed(shared, topics, workflow, slot, &error, started).await;
             }
-            seen.failing = Some(error.chars().take(500).collect());
+            seen.failing = Some(said);
             seen.slot = slot;
             vec![seen_record(&seen)]
         }
@@ -276,10 +287,15 @@ async fn say_failed(
     });
     let message = Outgoing {
         key: Some(Bytes::from(id.into_bytes())),
-        value: Some(Bytes::from(history.to_string().into_bytes())),
+        value: Some(Bytes::from(
+            crate::keep_values::in_history(history).to_string().into_bytes(),
+        )),
         headers: Vec::new(),
     };
-    if let Err(e) = shared.produce(&topics.runs, 0, vec![message]).await {
-        tracing::warn!(workflow = workflow.id, error = %e, "a failed poll could not be kept in the history");
+    match shared.produce(&topics.runs, 0, vec![message]).await {
+        Ok(_) => crate::usage::written(topics.id()),
+        Err(e) => {
+            tracing::warn!(workflow = workflow.id, error = %e, "a failed poll could not be kept in the history");
+        }
     }
 }

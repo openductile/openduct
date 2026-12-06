@@ -1,0 +1,513 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# CircleCI: made with `openduct app from-openapi` from https://circleci.com/api/v2/openapi.json (fetched 2026-11-28, MIT),
+# then finished by hand; the webhook triggers from https://circleci.com/docs/guides/integration/outbound-webhooks/.
+format: 2
+app: circleci
+name: CircleCI
+category: developer
+description: "Pipelines on CircleCI - started, followed, cancelled and run again - with their workflows, jobs, schedules and environment variables."
+docs: "https://circleci.com/docs/api/v2/"
+hosts: [circleci.com]
+base_url: "https://circleci.com/api/v2"
+sign_in:
+  - id: circleci
+    label: "A personal API token"
+    fields: [{ name: api_key, label: "Your personal API token (User Settings > Personal API Tokens)", secret: true }]
+    headers: { Circle-Token: '{{ credential.api_key }}' }
+actions:
+  list_contexts:
+    label: "List contexts"
+    description: "List all contexts for an owner."
+    method: GET
+    path: "/context"
+    inputs:
+      - { name: owner_id, label: "The unique ID of the owner of the context" }
+      - { name: owner_slug, label: "A string that represents an organization" }
+      - { name: owner_type, label: "The type of the owner" }
+    query:
+      owner-id: '{{ input.owner_id }}'
+      owner-slug: '{{ input.owner_slug }}'
+      owner-type: '{{ input.owner_type }}'
+    items: value.items
+    next: "value.next_page_token == null || value.next_page_token == '' ? null : {'page-token': value.next_page_token}"
+    output: { id: text, name: text, created_at: text }
+  list_pipelines:
+    label: "List an organization's pipelines"
+    description: "Returns all pipelines for the most recently built projects (max 250) you follow in an organization."
+    method: GET
+    path: "/pipeline"
+    inputs:
+      - { name: org_slug, label: "Org slug in the form vcs-slug/org-name" }
+      - { name: mine, label: "Only include entries created by your user", kind: boolean }
+    query: { org-slug: '{{ input.org_slug }}', mine: '{{ input.mine }}' }
+    items: value.items
+    next: "value.next_page_token == null || value.next_page_token == '' ? null : {'page-token': value.next_page_token}"
+    output:
+      id: text
+      errors: list
+      project_slug: text
+      updated_at: text
+      number: number
+      trigger_parameters: record
+      state: text
+      created_at: text
+      warnings: list
+      trigger: record
+      vcs: record
+  list_flaky_tests:
+    label: "List a project's flaky tests"
+    description: "Get a list of flaky tests for a given project."
+    method: GET
+    path: '/insights/{{ input.project_slug }}/flaky-tests'
+    inputs:
+      - { name: project_slug, label: "Project slug in the form vcs-slug/org-name/repo-name", required: true }
+    items: "value['flaky-tests']"
+    output:
+      time-wasted: number
+      workflow-created-at: text
+      workflow-id: text
+      classname: text
+      pipeline-number: number
+      workflow-name: text
+      test-name: text
+      job-name: text
+      job-number: number
+      times-flaked: number
+      source: text
+      file: text
+  list_env_vars:
+    label: "List a project's environment variables"
+    description: "A project's environment variables; each value is masked but for its last four characters."
+    method: GET
+    path: '/project/{{ input.project_slug }}/envvar'
+    inputs:
+      - { name: project_slug, label: "Project slug in the form vcs-slug/org-name/repo-name", required: true }
+    items: value.items
+    output: { name: text, value: text, created-at: text }
+  list_project_pipelines:
+    label: "List a project's pipelines"
+    description: "Returns all pipelines for this project."
+    method: GET
+    path: '/project/{{ input.project_slug }}/pipeline'
+    inputs:
+      - { name: project_slug, label: "Project slug in the form vcs-slug/org-name/repo-name", required: true }
+      - { name: branch, label: "The name of a vcs branch" }
+    query: { branch: '{{ input.branch }}' }
+    items: value.items
+    next: "value.next_page_token == null || value.next_page_token == '' ? null : {'page-token': value.next_page_token}"
+    output:
+      id: text
+      errors: list
+      project_slug: text
+      updated_at: text
+      number: number
+      trigger_parameters: record
+      state: text
+      created_at: text
+      warnings: list
+      trigger: record
+      vcs: record
+  list_my_pipelines:
+    label: "List my pipelines in a project"
+    description: "Returns a sequence of all pipelines for this project triggered by the user."
+    method: GET
+    path: '/project/{{ input.project_slug }}/pipeline/mine'
+    inputs:
+      - { name: project_slug, label: "Project slug in the form vcs-slug/org-name/repo-name", required: true }
+    items: value.items
+    next: "value.next_page_token == null || value.next_page_token == '' ? null : {'page-token': value.next_page_token}"
+    output:
+      id: text
+      errors: list
+      project_slug: text
+      updated_at: text
+      number: number
+      trigger_parameters: record
+      state: text
+      created_at: text
+      warnings: list
+      trigger: record
+      vcs: record
+  list_schedules:
+    label: "List a project's schedules"
+    description: "The schedules that start a project's pipelines (not on CircleCI Server)."
+    method: GET
+    path: '/project/{{ input.project_slug }}/schedule'
+    inputs:
+      - { name: project_slug, label: "Project slug in the form vcs-slug/org-name/repo-name", required: true }
+    items: value.items
+    next: "value.next_page_token == null || value.next_page_token == '' ? null : {'page-token': value.next_page_token}"
+    output:
+      id: text
+      timetable: record
+      updated-at: text
+      name: text
+      created-at: text
+      project-slug: text
+      parameters: record
+      actor: record
+      description: text
+  list_pipeline_workflows:
+    label: "List a pipeline's workflows"
+    description: "Returns a paginated list of workflows by pipeline ID."
+    method: GET
+    path: '/pipeline/{{ input.pipeline_id }}/workflow'
+    inputs: [{ name: pipeline_id, label: "The unique ID of the pipeline", required: true }]
+    items: value.items
+    next: "value.next_page_token == null || value.next_page_token == '' ? null : {'page-token': value.next_page_token}"
+    output:
+      pipeline_id: text
+      canceled_by: text
+      id: text
+      auto_rerun_number: number
+      name: text
+      project_slug: text
+      errored_by: text
+      tag: text
+      status: text
+      started_by: text
+      max_auto_reruns: number
+      pipeline_number: number
+      created_at: text
+      stopped_at: text
+  list_workflow_jobs:
+    label: "List a workflow's jobs"
+    description: "Returns a sequence of jobs for a workflow."
+    method: GET
+    path: '/workflow/{{ input.id }}/job'
+    inputs: [{ name: id, label: "The unique ID of the workflow", required: true }]
+    items: value.items
+    output:
+      canceled_by: text
+      dependencies: list
+      job_number: number
+      id: text
+      started_at: text
+      name: text
+      approved_by: text
+      project_slug: text
+      status: text
+      type: text
+      requires: record
+      stopped_at: text
+      approval_request_id: text
+  get_project:
+    label: "Get a project"
+    description: "Retrieves a project by project slug."
+    method: GET
+    path: '/project/{{ input.project_slug }}'
+    inputs:
+      - { name: project_slug, label: "Project slug in the form vcs-slug/org-name/repo-name", required: true }
+    output:
+      slug: text
+      name: text
+      id: text
+      organization_name: text
+      organization_slug: text
+      organization_id: text
+      vcs_info: record
+  create_env_var:
+    label: "Add an environment variable"
+    description: "Creates a new environment variable."
+    write: true
+    method: POST
+    path: '/project/{{ input.project_slug }}/envvar'
+    inputs:
+      - { name: project_slug, label: "Project slug in the form vcs-slug/org-name/repo-name", required: true }
+      - { name: name, label: "The name of the environment variable", required: true }
+      - { name: value, label: "The value of the environment variable", required: true }
+    send: { name: '{{ input.name }}', value: '{{ input.value }}' }
+    output: { name: text, value: text, created-at: text }
+  trigger_pipeline:
+    label: "Start a pipeline"
+    description: "Starts a new pipeline on a project, on a branch or a tag, with pipeline parameters if given. CircleCI now recommends Start a pipeline from a pipeline definition."
+    write: true
+    method: POST
+    path: '/project/{{ input.project_slug }}/pipeline'
+    inputs:
+      - { name: project_slug, label: "Project slug in the form vcs-slug/org-name/repo-name", required: true }
+      - { name: branch, label: "The branch where the pipeline ran" }
+      - { name: tag, label: "The tag used by the pipeline" }
+      - { name: parameters, label: "An object containing pipeline parameters and their values", kind: record }
+    send: { branch: '{{ input.branch }}', tag: '{{ input.tag }}', parameters: '{{ input.parameters }}' }
+    output: { id: text, state: text, number: number, created_at: text }
+  create_schedule:
+    label: "Create a schedule"
+    description: "Makes a schedule that starts a project's pipeline at the times its timetable says (not on CircleCI Server)."
+    write: true
+    method: POST
+    path: '/project/{{ input.project_slug }}/schedule'
+    inputs:
+      - { name: project_slug, label: "Project slug in the form vcs-slug/org-name/repo-name", required: true }
+      - { name: name, label: "Name of the schedule", required: true }
+      - name: timetable
+        label: "Timetable that specifies when a schedule triggers"
+        required: true
+        kind: record
+      - { name: attribution_actor, label: "The attribution-actor of the scheduled pipeline", required: true }
+      - name: parameters
+        label: "Pipeline parameters represented as key-value pairs"
+        required: true
+        kind: record
+      - { name: description, label: "Description of the schedule" }
+    send:
+      name: '{{ input.name }}'
+      timetable: '{{ input.timetable }}'
+      attribution-actor: '{{ input.attribution_actor }}'
+      parameters: '{{ input.parameters }}'
+      description: '{{ input.description }}'
+    output:
+      id: text
+      timetable: record
+      updated-at: text
+      name: text
+      created-at: text
+      project-slug: text
+      parameters: record
+      actor: record
+      description: text
+  get_pipeline:
+    label: "Get a pipeline"
+    description: "Returns a pipeline by the pipeline ID."
+    method: GET
+    path: '/pipeline/{{ input.pipeline_id }}'
+    inputs: [{ name: pipeline_id, label: "The unique ID of the pipeline", required: true }]
+    output:
+      id: text
+      errors: list
+      project_slug: text
+      updated_at: text
+      number: number
+      trigger_parameters: record
+      state: text
+      created_at: text
+      warnings: list
+      trigger: record
+      vcs: record
+  get_workflow_runs:
+    label: "Get a workflow's recent runs"
+    description: "The recent runs of one workflow of a project, of a branch or all, with each run's status, duration and credits."
+    method: GET
+    path: '/insights/{{ input.project_slug }}/workflows/{{ input.workflow_name }}'
+    inputs:
+      - { name: project_slug, label: "Project slug in the form vcs-slug/org-name/repo-name", required: true }
+      - { name: workflow_name, label: "The name of the workflow", required: true }
+      - { name: all_branches, label: "Whether to retrieve data for all branches combined", kind: boolean }
+      - { name: branch, label: "The name of a vcs branch" }
+      - { name: page_token, label: "A token to retrieve the next page of results" }
+      - { name: start_date, label: "Include only executions that started at or after this date" }
+      - { name: end_date, label: "Include only executions that started before this date" }
+    query:
+      all-branches: '{{ input.all_branches }}'
+      branch: '{{ input.branch }}'
+      page-token: '{{ input.page_token }}'
+      start-date: '{{ input.start_date }}'
+      end-date: '{{ input.end_date }}'
+    output: { items: list, next_page_token: text }
+  get_pipeline_by_number:
+    label: "Get a pipeline by its number"
+    description: "Returns a pipeline by the pipeline number."
+    method: GET
+    path: '/project/{{ input.project_slug }}/pipeline/{{ input.pipeline_number }}'
+    inputs:
+      - { name: project_slug, label: "Project slug in the form vcs-slug/org-name/repo-name", required: true }
+      - { name: pipeline_number, label: "The number of the pipeline", required: true }
+    output:
+      id: text
+      errors: list
+      project_slug: text
+      updated_at: text
+      number: number
+      trigger_parameters: record
+      state: text
+      created_at: text
+      warnings: list
+      trigger: record
+      vcs: record
+  get_workflow:
+    label: "Get a workflow"
+    description: "Returns summary fields of a workflow by ID."
+    method: GET
+    path: '/workflow/{{ input.id }}'
+    inputs: [{ name: id, label: "The unique ID of the workflow", required: true }]
+    output:
+      pipeline_id: text
+      canceled_by: text
+      id: text
+      auto_rerun_number: number
+      name: text
+      project_slug: text
+      errored_by: text
+      tag: text
+      status: text
+      started_by: text
+      max_auto_reruns: number
+      pipeline_number: number
+      created_at: text
+      stopped_at: text
+  get_job:
+    label: "Get a job"
+    description: "One job by its id, with its status and when it started and stopped (not on CircleCI Server)."
+    method: GET
+    path: '/jobs/{{ input.job_id }}'
+    inputs: [{ name: job_id, label: "An opaque identifier of a job", required: true }]
+    output:
+      id: text
+      name: text
+      job_number: number
+      type: text
+      status: text
+      project_id: text
+      pipeline_id: text
+      workflow_id: text
+      started_at: text
+      stopped_at: text
+  approve_job:
+    label: "Approve a waiting job"
+    description: "Approves a pending approval job in a workflow."
+    write: true
+    method: POST
+    path: '/workflow/{{ input.id }}/approve/{{ input.approval_request_id }}'
+    body: none
+    inputs:
+      - { name: id, label: "The unique ID of the workflow", required: true }
+      - { name: approval_request_id, label: "The ID of the job being approved", required: true }
+    output: { message: text }
+  get_current_user:
+    label: "Get the signed-in user"
+    description: "The account the token belongs to."
+    method: GET
+    path: "/me"
+    output: { avatar_url: text, id: text, login: text, name: text }
+  cancel_job:
+    label: "Cancel a job"
+    description: "Stops a job of a project, by its job number."
+    write: true
+    method: POST
+    path: '/project/{{ input.project_slug }}/job/{{ input.job_number }}/cancel'
+    body: none
+    inputs:
+      - { name: project_slug, label: "Project slug in the form vcs-slug/org-name/repo-name", required: true }
+      - { name: job_number, label: "The number of the job", required: true }
+    output: { message: text }
+  cancel_workflow:
+    label: "Cancel a workflow"
+    description: "Cancels a running workflow."
+    write: true
+    method: POST
+    path: '/workflow/{{ input.id }}/cancel'
+    body: none
+    inputs: [{ name: id, label: "The unique ID of the workflow", required: true }]
+    output: { message: text }
+  rerun_workflow:
+    label: "Run a workflow again"
+    description: "Reruns a workflow."
+    write: true
+    method: POST
+    path: '/workflow/{{ input.id }}/rerun'
+    inputs:
+      - { name: id, label: "The unique ID of the workflow", required: true }
+      - name: enable_ssh
+        label: "Whether to enable SSH access for the triggering user on the newly-rerun job"
+        kind: boolean
+      - { name: from_failed, label: "Whether to rerun the workflow from the failed job", kind: boolean }
+      - { name: jobs, label: "A list of job IDs to rerun", kind: list }
+      - name: sparse_tree
+        label: "Run again with sparse trees (for workflows with separate parts)"
+        kind: boolean
+        description: "Completes rerun using sparse trees logic, an optimization for workflows that have disconnected subgraphs."
+    send:
+      enable_ssh: '{{ input.enable_ssh }}'
+      from_failed: '{{ input.from_failed }}'
+      jobs: '{{ input.jobs }}'
+      sparse_tree: '{{ input.sparse_tree }}'
+    output: { workflow_id: text }
+  run_pipeline:
+    label: "Start a pipeline from a pipeline definition"
+    description: "Starts a new pipeline of one pipeline definition of a project - CircleCI's recommended way, for every kind of project but GitLab (not on CircleCI Server)."
+    write: true
+    method: POST
+    path: '/project/{{ input.provider }}/{{ input.organization }}/{{ input.project }}/pipeline/run'
+    inputs:
+      - name: provider
+        label: "The project slug's first part (gh, bb, circleci ...)"
+        required: true
+        description: "The first segment of the slash-separated project slug, as shown in Project Settings > Overview."
+      - name: organization
+        label: "The project slug's second part: the organization"
+        required: true
+        description: "The second segment of the slash-separated project slug, as shown in Project Settings > Overview."
+      - name: project
+        label: "The project slug's third part: the project"
+        required: true
+        description: "The third segment of the slash-separated project slug, as shown in Project Settings > Overview."
+      - { name: definition_id, label: "The unique id for the pipeline definition" }
+      - { name: config, label: "Where the configuration is read from: branch or tag", kind: record }
+      - { name: checkout, label: "What is checked out: branch or tag", kind: record }
+      - { name: parameters, label: "An object containing pipeline parameters and their values", kind: record }
+    send:
+      definition_id: '{{ input.definition_id }}'
+      config: '{{ input.config }}'
+      checkout: '{{ input.checkout }}'
+      parameters: '{{ input.parameters }}'
+    output: { message: text }
+  delete_env_var:
+    label: "Remove an environment variable"
+    description: "Removes one environment variable from a project, by its name."
+    write: true
+    method: DELETE
+    path: '/project/{{ input.project_slug }}/envvar/{{ input.name }}'
+    inputs:
+      - { name: project_slug, label: "Project slug in the form vcs-slug/org-name/repo-name", required: true }
+      - { name: name, label: "The name of the environment variable", required: true }
+    output: { message: text }
+triggers:
+  workflow_completed:
+    label: A workflow ended
+    description: "Each workflow of a project that ends - passed, failed, cancelled - as CircleCI sends it, signed. Turning the workflow on asks CircleCI to send them, and turning it off stops it."
+    inputs:
+      - { name: project_id, label: "The project's id (Get a project gives it)", required: true }
+      - { name: status, label: "Only those that ended so, with commas: success, failed, error, canceled, unauthorized (all if not given)" }
+    webhook:
+      signature: { header: circleci-signature, pairs: { signature: v1 }, encoding: hex }
+      secret: webhook_secret
+      id: value.id
+      only: "value.type == 'workflow-completed' && (input.status == null || input.status.split(',').map(s, s.trim()).exists(s, s == value.workflow.status))"
+      register:
+        - method: POST
+          path: /webhook
+          send:
+            name: 'OpenDuct {{ input.workflow }}'
+            events: [workflow-completed]
+            url: '{{ input.address }}'
+            verify-tls: '{{ true }}'
+            signing-secret: '{{ input.secret }}'
+            scope: { id: '{{ input.project_id }}', type: project }
+      keep: { webhook_secret: input.secret, webhook_id: value.id }
+      unregister:
+        - { method: DELETE, path: '/webhook/{{ input.registered.webhook_id }}' }
+  job_completed:
+    label: A job ended
+    description: "Each job of a project that ends - passed, failed, cancelled - as CircleCI sends it, signed. Turning the workflow on asks CircleCI to send them, and turning it off stops it."
+    inputs:
+      - { name: project_id, label: "The project's id (Get a project gives it)", required: true }
+      - { name: status, label: "Only those that ended so, with commas: success, failed, canceled, unauthorized (all if not given)" }
+    webhook:
+      signature: { header: circleci-signature, pairs: { signature: v1 }, encoding: hex }
+      secret: webhook_secret
+      id: value.id
+      only: "value.type == 'job-completed' && (input.status == null || input.status.split(',').map(s, s.trim()).exists(s, s == value.job.status))"
+      register:
+        - method: POST
+          path: /webhook
+          send:
+            name: 'OpenDuct {{ input.workflow }}'
+            events: [job-completed]
+            url: '{{ input.address }}'
+            verify-tls: '{{ true }}'
+            signing-secret: '{{ input.secret }}'
+            scope: { id: '{{ input.project_id }}', type: project }
+      keep: { webhook_secret: input.secret, webhook_id: value.id }
+      unregister:
+        - { method: DELETE, path: '/webhook/{{ input.registered.webhook_id }}' }

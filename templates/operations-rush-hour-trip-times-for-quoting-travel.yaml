@@ -1,0 +1,73 @@
+format: 2
+name: How long each trip takes at rush hour, for quoting travel time
+description: >-
+  Each Monday at 6 in the morning, the trips listed in your Google Sheet - from your yard or office to the places you
+  quote for often, one a row - are given to Google Maps for the next working day's rush hour, in the traffic expected
+  then. Beside each trip the sheet gets the minutes it takes at rush hour, the minutes without traffic, the travel
+  charge (rush-hour minutes rounded up to the quarter hour, at your rate) and the day it was checked. Quotes carry a
+  travel time that matches the road, and a list that is a week old at most. Rows without both places are left blank.
+  Nothing is sent to a model. Needs: a Google Sheets credential called google_sheets, and a Google Maps credential
+  called google_maps.
+category: Operations
+trigger:
+  schedule: { every: week, on: [monday], at: "06:00", timezone: America/Chicago }
+# What a test runs on: an event as this trigger gives it.
+sample:
+  scheduled_at: '2026-12-07T12:00:00Z'
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the spreadsheet (its id, in its address) and the sheet whose columns A and B hold
+      # each trip's start and end from row 2 (C to F are written), the rush hour, the charge for each quarter hour
+      # of travel, and your time zone.
+      spreadsheet_id: '{{ "1TripsSheetId" }}'
+      sheet: '{{ "Trips" }}'
+      rush_hour: '{{ "08:00" }}'
+      quarter_hour_rate: "{{ 18.75 }}"
+      zone: '{{ "America/Chicago" }}'
+  - name: when
+    set:
+      day: '{{ format_time(add_time(Now(), Switch(Value(format_time(Now(), "%u", steps.settings.zone)), 5, 3, 6, 2, 1), "days"), "%Y-%m-%d", steps.settings.zone) }}'
+  - name: leave
+    set:
+      at: '{{ format_time(parse_time(steps.when.day & " " & steps.settings.rush_hour, "%Y-%m-%d %H:%M", steps.settings.zone), "%Y-%m-%dT%H:%M:%SZ", "UTC") }}'
+  - name: rows
+    google_sheets: { action: read_rows, credential: google_sheets, spreadsheet_id: "{{ steps.settings.spreadsheet_id }}", range: '{{ steps.settings.sheet & "!A2:B200" }}' }
+    retry: { attempts: 3, wait: 30s }
+  - where: "{{ CountRows(Coalesce(steps.rows, [])) > 0 }}"
+  - name: trips
+    for_each:
+      items: "{{ steps.rows }}"
+      steps:
+        - name: places
+          set:
+            from: '{{ Trim(Coalesce(Index(item, 1), "")) }}'
+            to: '{{ If(CountRows(item) < 2, "", Trim(Coalesce(Index(item, 2), ""))) }}'
+        - name: timed
+          if:
+            when: '{{ And(Not(IsBlank(steps.places.from)), Not(IsBlank(steps.places.to))) }}'
+            then:
+              - name: drive
+                google_maps:
+                  action: route
+                  credential: google_maps
+                  origin: "{{ steps.places.from }}"
+                  destination: "{{ steps.places.to }}"
+                  traffic: TRAFFIC_AWARE
+                  departure_time: "{{ steps.leave.at }}"
+                on_error: continue
+                retry: { attempts: 3, wait: 30s }
+        - name: line
+          set:
+            cells: >-
+              {{ If(IsBlank(steps.drive.duration_minutes), ["", "", "", ""],
+                [steps.drive.duration_minutes, Coalesce(steps.drive.without_traffic_minutes, ""),
+                 Text(Int((steps.drive.duration_minutes + 14) / 15) * steps.settings.quarter_hour_rate, "0.00"), steps.when.day]) }}
+  - name: written
+    google_sheets:
+      action: set_rows
+      credential: google_sheets
+      spreadsheet_id: "{{ steps.settings.spreadsheet_id }}"
+      range: '{{ steps.settings.sheet & "!C2:F" & (CountRows(steps.trips) + 1) }}'
+      rows: "{{ ForAll(steps.trips As t, t.line.cells) }}"
+    retry: { attempts: 3, wait: 30s }

@@ -5,6 +5,19 @@ use std::io::Write;
 
 use super::*;
 
+/// The text and the page count, as an `extract` step gives them.
+fn text(bytes: &[u8]) -> Result<(String, usize), String> {
+    let pages = pages(bytes, false)?;
+    Ok((joined(&pages), pages.len()))
+}
+
+#[test]
+fn pages_are_joined_by_a_blank_line_and_an_empty_one_is_left_out() {
+    let pages = ["one".to_owned(), String::new(), "two\nlines".to_owned()];
+    assert_eq!(joined(&pages), "one\n\ntwo\nlines");
+    assert_eq!(joined(&[String::new(), "only".to_owned()]), "only");
+}
+
 /// A PDF printed by an operating system's own PDF writer: one page, a TrueType font in MacRoman, a line per `Tm`.
 const PRINTED: &[u8] = include_bytes!("../../../tests/fixtures/invoice.pdf");
 
@@ -131,4 +144,128 @@ fn protected_damaged_and_hostile_pdfs_are_refused_not_followed() {
         "<< /Root 1 0 R >>",
     );
     assert!(text(&looped).is_err());
+}
+
+#[test]
+fn a_tables_columns_are_kept_apart_by_tabs_when_asked_for() {
+    // A heading, a table placed cell by cell (`Tm`), a row moved along by `Td` and by a wide `TJ` gap, and a
+    // sentence whose words are placed one by one, close together.
+    let content = b"BT /F1 11 Tf 1 0 0 1 72 760 Tm (Revenue by region) Tj \
+                    1 0 0 1 72 742 Tm (Region) Tj 1 0 0 1 260 742 Tm (2025) Tj 1 0 0 1 360 742 Tm (2026) Tj \
+                    1 0 0 1 72 724 Tm (North) Tj 188 0 Td (1,240) Tj 100 0 Td (1,410) Tj \
+                    0 -18 Td [(South) -9000 (980) -5000 (1,105)] TJ \
+                    1 0 0 1 72 680 Tm (Export) Tj 1 0 0 1 108 680 Tm (grew) Tj 1 0 0 1 135 680 Tm (fastest.) Tj ET";
+    let objects = [
+        (1, "<< /Type /Catalog /Pages 2 0 R >>", None),
+        (2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>", None),
+        (
+            3,
+            "<< /Type /Page /Parent 2 0 R /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>",
+            None,
+        ),
+        (4, "<< /Length LEN >>", Some(content.to_vec())),
+        (5, "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>", None),
+    ];
+    let bytes = pdf(&objects, "<< /Root 1 0 R /Size 6 >>");
+    assert_eq!(
+        pages(&bytes, true).unwrap(),
+        [
+            "Revenue by region\nRegion\t2025\t2026\nNorth\t1,240\t1,410\nSouth\t980\t1,105\nExport grew fastest."
+        ]
+    );
+    // Not asked for, the cells are a space apart, as before.
+    assert_eq!(
+        pages(&bytes, false).unwrap(),
+        ["Revenue by region\nRegion 2025 2026\nNorth 1,240 1,410\nSouth 980 1,105\nExport grew fastest."]
+    );
+}
+
+/// One page of `content`, in Helvetica as F1.
+fn page_of(content: &[u8]) -> Vec<u8> {
+    let objects = [
+        (1, "<< /Type /Catalog /Pages 2 0 R >>", None),
+        (2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>", None),
+        (
+            3,
+            "<< /Type /Page /Parent 2 0 R /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>",
+            None,
+        ),
+        (4, "<< /Length LEN >>", Some(content.to_vec())),
+        (5, "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>", None),
+    ];
+    pdf(&objects, "<< /Root 1 0 R /Size 6 >>")
+}
+
+#[test]
+fn text_placed_by_moving_the_page_under_it_reads_line_by_line() {
+    // As a Mac writes a PDF: each line and each cell drawn where `cm` moves the page to, the text matrix the same.
+    let content = b"q 1 0 0 1 5 702 cm BT 18 0 0 18 0 0 Tm /F1 1 Tf [(Annual) 0.2 ( report)] TJ ET Q \
+                    q 1 0 0 1 5 671 cm BT 12 0 0 12 0 0 Tm /F1 1 Tf (Revenue grew.) Tj ET Q \
+                    q 1 0 0 1 5 640 cm BT 12 0 0 12 0 0 Tm /F1 1 Tf (Region) Tj ET Q \
+                    q 1 0 0 1 200 640 cm BT 12 0 0 12 0 0 Tm /F1 1 Tf (2026) Tj ET Q \
+                    q 1 0 0 1 5 620 cm BT /F1 12 Tf (No text matrix) Tj ET Q \
+                    BT /F1 1 Tf 11 0 0 11 72 600 Tm (Name) Tj 10 0 Td (Total) Tj 0 -1.4 Td (Ana) Tj 10 0 Td (40) Tj ET";
+    let bytes = page_of(content);
+    assert_eq!(
+        pages(&bytes, false).unwrap(),
+        ["Annual report\nRevenue grew.\nRegion 2026\nNo text matrix\nName Total\nAna 40"]
+    );
+    assert_eq!(
+        pages(&bytes, true).unwrap(),
+        ["Annual report\nRevenue grew.\nRegion\t2026\nNo text matrix\nName\tTotal\nAna\t40"]
+    );
+}
+
+#[test]
+fn saved_states_past_the_limit_are_counted_and_put_back() {
+    let mut content = "q ".repeat(100);
+    content.push_str("1 0 0 1 0 -100 cm BT /F1 12 Tf 1 0 0 1 72 700 Tm (low) Tj ET ");
+    content.push_str(&"Q ".repeat(100));
+    content.push_str("BT /F1 12 Tf 1 0 0 1 200 600 Tm (back) Tj ET");
+    // Put back by every Q, the second string is on the line the first is on (700 - 100 = 600).
+    assert_eq!(pages(&page_of(content.as_bytes()), false).unwrap(), ["low back"]);
+}
+
+#[test]
+fn a_fonts_own_widths_say_where_a_string_ends() {
+    // Narrow glyphs, in a simple font and a composite one: they end well before the next cell.
+    let widths = format!("[{}]", vec!["250"; 95].join(" "));
+    let content = b"BT /F1 10 Tf 1 0 0 1 72 700 Tm (iiiiiiiiiiiiiiiiiiii) Tj 1 0 0 1 150 700 Tm (next) Tj ET \
+                    BT /F2 10 Tf 1 0 0 1 72 680 Tm <000100020003000100020003000100020003000100020003> Tj 1 0 0 1 150 680 Tm <0003> Tj ET";
+    let cmap = b"/CIDInit /ProcSet findresource begin 1 begincodespacerange <0000> <FFFF> endcodespacerange \
+                 1 beginbfrange <0001> <0003> <0069> endbfrange end";
+    let simple = format!(
+        "<< /Type /Font /Subtype /TrueType /BaseFont /Narrow /FirstChar 32 /LastChar 126 /Widths {widths} >>"
+    );
+    let objects = [
+        (1, "<< /Type /Catalog /Pages 2 0 R >>".to_owned(), None),
+        (2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_owned(), None),
+        (
+            3,
+            "<< /Type /Page /Parent 2 0 R /Contents 4 0 R /Resources << /Font << /F1 5 0 R /F2 6 0 R >> >> >>"
+                .to_owned(),
+            None,
+        ),
+        (4, "<< /Length LEN >>".to_owned(), Some(content.to_vec())),
+        (5, simple, None),
+        (
+            6,
+            "<< /Type /Font /Subtype /Type0 /BaseFont /N /Encoding /Identity-H /DescendantFonts [7 0 R] /ToUnicode 8 0 R >>"
+                .to_owned(),
+            None,
+        ),
+        (7, "<< /Type /Font /Subtype /CIDFontType2 /DW 1000 /W 9 0 R >>".to_owned(), None),
+        (8, "<< /Length LEN >>".to_owned(), Some(cmap.to_vec())),
+        (9, "[1 [250 250] 3 3 250]".to_owned(), None),
+    ];
+    let objects: Vec<(u32, &str, Option<Vec<u8>>)> = objects
+        .iter()
+        .map(|(n, d, s)| (*n, d.as_str(), s.clone()))
+        .collect();
+    let bytes = pdf(&objects, "<< /Root 1 0 R /Size 10 >>");
+    // Guessed, both strings would end past 150, where the next cell starts.
+    assert_eq!(
+        pages(&bytes, true).unwrap(),
+        ["iiiiiiiiiiiiiiiiiiii\tnext\nijkijkijkijk\tk"]
+    );
 }

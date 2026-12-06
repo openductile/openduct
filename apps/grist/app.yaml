@@ -1,0 +1,198 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Grist: written by hand from Grist's own API description, api/grist.yml of https://github.com/gristlabs/grist-help
+# at commit 4c97ae10672eb938db2da421cde09247a7b3d58c (OpenAPI 3.0; the repository's LICENSE.txt is its own text, so
+# every label and description here is in our own words), and its API reference, https://support.getgrist.com/api/.
+format: 2
+app: grist
+name: Grist
+category: database
+description: "Rows of Grist tables - read, added, changed and removed - a document's tables and columns, and SQL over a document."
+docs: "https://support.getgrist.com/api/"
+hosts: [docs.getgrist.com]
+base_url: "https://docs.getgrist.com"
+base_url_field: address
+sign_in:
+  - id: grist
+    label: "An API key"
+    fields:
+      - { name: api_key, label: "The API key (Grist, your picture, Profile Settings, API)", secret: true }
+      - name: address
+        label: "Your team site's or your own Grist's address, such as https://example.getgrist.com (personal documents when empty)"
+        optional: true
+    headers: { Authorization: 'Bearer {{ credential.api_key }}' }
+error: "status < 400 || !has(value.error) ? null : string(value.error)"
+default_action: add_record
+actions:
+  list_records:
+    label: "List a table's rows"
+    description: "The rows of a table, each with its id and its cells by column; only those with some values, in an order, or the first few, if asked."
+    method: GET
+    path: '/api/docs/{{ input.doc_id }}/tables/{{ input.table_id }}/records'
+    inputs:
+      - &doc_id { name: doc_id, label: "The document's id (Grist, Settings, Document ID)", required: true }
+      - &table_id { name: table_id, label: "The table's id (its name as formulas write it, such as Orders)", required: true }
+      - { name: filter, label: 'Only rows whose columns hold one of some values, as JSON text such as {"Status": ["Open", "Late"]}' }
+      - { name: sort, label: "In what order: column ids separated by commas, a - before one for the largest first" }
+      - { name: limit, label: "At most this many rows", kind: number }
+      - { name: hidden, label: "With the hidden columns too", kind: boolean }
+    query:
+      filter: '{{ input.filter }}'
+      sort: '{{ input.sort }}'
+      limit: '{{ input.limit }}'
+      hidden: '{{ input.hidden }}'
+    items: value.records
+    output: &row { id: number, fields: record }
+  add_record:
+    label: "Add a row"
+    description: "A new row in a table, its cells given by their columns."
+    write: true
+    method: POST
+    path: '/api/docs/{{ input.doc_id }}/tables/{{ input.table_id }}/records'
+    inputs:
+      - *doc_id
+      - *table_id
+      - { name: fields, label: "The row's cells, by column id, as a record (such as Name: Ann, Status: Open)", required: true, kind: record }
+    send: { records: [{ fields: '{{ input.fields }}' }] }
+    result: value.records[0]
+    output: { id: number }
+  add_records:
+    label: "Add many rows"
+    description: "Several new rows in a table at once; gives their ids."
+    write: true
+    method: POST
+    path: '/api/docs/{{ input.doc_id }}/tables/{{ input.table_id }}/records'
+    inputs:
+      - *doc_id
+      - *table_id
+      - { name: rows, label: "The rows: a list of records of cells by column id, such as [{Name: Ann}, {Name: Bo}]", required: true, kind: list }
+    send: { records: '{{ If(IsBlank(input.rows), Blank(), ForAll(input.rows As r, { fields: r })) }}' }
+    items: value.records
+    output: { id: number }
+  update_record:
+    label: "Change a row"
+    description: "Some cells of a row given new values; the others stay as they are."
+    write: true
+    method: PATCH
+    path: '/api/docs/{{ input.doc_id }}/tables/{{ input.table_id }}/records'
+    inputs:
+      - *doc_id
+      - *table_id
+      - { name: row_id, label: "The row's id", required: true, kind: number }
+      - { name: fields, label: "The cells' new values, by column id, as a record", required: true, kind: record }
+    send: { records: [{ id: '{{ input.row_id }}', fields: '{{ input.fields }}' }] }
+    result: "{'updated': true}"
+    output: &updated { updated: boolean }
+  update_records:
+    label: "Change many rows"
+    description: "Several rows changed at once, each by its id."
+    write: true
+    method: PATCH
+    path: '/api/docs/{{ input.doc_id }}/tables/{{ input.table_id }}/records'
+    inputs:
+      - *doc_id
+      - *table_id
+      - { name: rows, label: "The rows: a list such as [{id: 4, fields: {Status: Done}}]", required: true, kind: list }
+    send: { records: '{{ input.rows }}' }
+    result: "{'updated': true}"
+    output: *updated
+  upsert_record:
+    label: "Add or change a row"
+    description: "Finds the row whose columns hold some values and changes it; when there is none, adds one with both."
+    write: true
+    method: PUT
+    path: '/api/docs/{{ input.doc_id }}/tables/{{ input.table_id }}/records'
+    inputs:
+      - *doc_id
+      - *table_id
+      - { name: require, label: "What tells the row: cells by column id, as a record (such as Email: ann@example.com)", required: true, kind: record }
+      - { name: fields, label: "The other cells to set, by column id, as a record", kind: record }
+      - { name: onmany, label: "When several rows match: first (by default), none or all" }
+      - { name: noadd, label: "Never add a row", kind: boolean }
+      - { name: noupdate, label: "Never change a row", kind: boolean }
+    query: { onmany: '{{ input.onmany }}', noadd: '{{ input.noadd }}', noupdate: '{{ input.noupdate }}' }
+    send: { records: [{ require: '{{ input.require }}', fields: '{{ If(And(Not(IsMissing(input.fields)), (input.fields <> Blank())), input.fields, {  }) }}' }] }
+    result: "{'updated': true}"
+    output: *updated
+  delete_records:
+    label: "Delete rows"
+    description: "Rows removed from a table, by their ids."
+    write: true
+    method: POST
+    path: '/api/docs/{{ input.doc_id }}/tables/{{ input.table_id }}/records/delete'
+    inputs:
+      - *doc_id
+      - *table_id
+      - { name: row_ids, label: "The rows' ids, as a list such as [4, 7]", required: true, kind: list }
+    send: '{{ input.row_ids }}'
+    result: "{'deleted': true}"
+    output: { deleted: boolean }
+  run_sql:
+    label: "Ask a document with SQL"
+    description: "Runs one SQL SELECT over a document's tables and gives the rows it finds."
+    write: true
+    method: POST
+    path: '/api/docs/{{ input.doc_id }}/sql'
+    inputs:
+      - *doc_id
+      - { name: sql, label: "The SELECT, such as select * from Orders where Total > ?", required: true }
+      - { name: args, label: "The values for its ? marks, in order, as a list", kind: list }
+      - { name: timeout, label: "Give up after this many milliseconds (at most 1000)", kind: number }
+    send: { sql: '{{ input.sql }}', args: '{{ input.args }}', timeout: '{{ input.timeout }}' }
+    items: "value.records.map(r, r.fields)"
+  list_tables:
+    label: "List tables"
+    description: "The tables of a document, with their ids."
+    method: GET
+    path: '/api/docs/{{ input.doc_id }}/tables'
+    inputs: [*doc_id]
+    items: value.tables
+    output: { id: text, fields: record }
+  list_columns:
+    label: "List a table's columns"
+    description: "The columns of a table: each one's id, label and kind."
+    method: GET
+    path: '/api/docs/{{ input.doc_id }}/tables/{{ input.table_id }}/columns'
+    inputs:
+      - *doc_id
+      - *table_id
+      - { name: hidden, label: "With the hidden columns too", kind: boolean }
+    query: { hidden: '{{ input.hidden }}' }
+    items: value.columns
+    output: { id: text, fields: record }
+  get_doc:
+    label: "Look up a document"
+    description: "A document's name, the workspace it is in, and what the key may do with it."
+    method: GET
+    path: '/api/docs/{{ input.doc_id }}'
+    inputs: [*doc_id]
+    output: { id: text, name: text, access: text, isPinned: boolean, urlId: text, workspace: record }
+  list_orgs:
+    label: "List team sites"
+    description: "The team sites (and the personal one) the key can reach, with their ids and addresses."
+    method: GET
+    path: /api/orgs
+    items: value
+    output: { id: number, name: text, domain: text, owner: record, access: text, createdAt: text, updatedAt: text }
+  list_workspaces:
+    label: "List workspaces and documents"
+    description: "The workspaces of a team site, each with its documents and their ids."
+    method: GET
+    path: '/api/orgs/{{ input.org_id }}/workspaces'
+    inputs:
+      - { name: org_id, label: "The team site: its id, its name in the address, or current for the one of the address", required: true }
+    items: value
+    output: { id: number, name: text, access: text, docs: list, orgDomain: text }
+triggers:
+  new_record:
+    label: "A new row"
+    description: "Each row added to a table, asked for every few minutes."
+    inputs: [*doc_id, *table_id]
+    poll:
+      method: GET
+      path: '/api/docs/{{ input.doc_id }}/tables/{{ input.table_id }}/records'
+      query: { sort: "-id", limit: "200" }
+      items: value.records
+      newest_first: true
+      id: "string(item.id)"
+      every: 5m

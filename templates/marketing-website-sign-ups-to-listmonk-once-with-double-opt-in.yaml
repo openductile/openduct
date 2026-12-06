@@ -1,0 +1,91 @@
+format: 2
+name: Add website sign-ups to a listmonk list once, with double opt-in
+description: >-
+  A sign-up form for your newsletter: each address is added once to your listmonk list, and listmonk emails the
+  person a link to confirm before anything is sent to them (the list's double opt-in). The address is compared in
+  lower case without spaces, so "Ana@Shop.example " and "ana@shop.example" are the same person: someone already
+  confirmed, or still to confirm, is not added or emailed again, and someone blocked stays blocked. A subscriber
+  who left the list, or is on your other lists only, is put back on it to confirm again. Nothing is sent to a
+  model. Needs: a listmonk credential called listmonk (its address and an API user's name and token, with
+  permission to manage subscribers), and a list in listmonk set to double opt-in.
+category: Marketing
+trigger:
+  form:
+    title: Get our newsletter
+    fields:
+      - { name: email, label: Your email address, type: email, required: true, max_length: 200 }
+      - { name: name, label: Your first name, type: text, max_length: 100 }
+      - { name: consent, label: "I agree to receive the newsletter and can leave at any time", type: checkbox, required: true }
+    thanks: Thank you - please confirm with the link in the email that is on its way.
+# What a test runs on: an answer as the form gives it.
+sample:
+  email: " Ana@Shop.example "
+  name: Ana
+  consent: true
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the list's id in listmonk (a double opt-in list), and the attribute saying where
+      # the sign-up came from.
+      list_id: "{{ 1 }}"
+      source: '{{ "website" }}'
+  # The key that spots repeats: the address in lower case, without spaces around it.
+  - name: key
+    set:
+      email: "{{ Lower(Trim(value.email)) }}"
+  - where: '{{ And(Coalesce(value.consent, false), regex_match(steps.key.email, "^[^@ ]+@[^@ ]+[.][^@ ]+")) }}'
+  - name: found
+    listmonk: { action: find_subscribers, credential: listmonk, email: "{{ steps.key.email }}" }
+    retry: { attempts: 3, wait: 30s }
+  - name: known
+    set:
+      subscriber: "{{ First(steps.found) }}"
+  - name: on_list
+    set:
+      subscription: "{{ First(Filter(Coalesce(steps.known.subscriber.lists, []) As l, l.id = steps.settings.list_id)) }}"
+  - name: what
+    set:
+      # new: add them; again: they left the list or are not on it; nothing: on it already, or blocked.
+      do: >-
+        {{ If(IsBlank(steps.known.subscriber), "new",
+        If(steps.known.subscriber.status = "blocklisted", "nothing",
+        If(Or(IsBlank(steps.on_list.subscription), steps.on_list.subscription.subscription_status = "unsubscribed"), "again", "nothing"))) }}
+  - name: act
+    switch:
+      cases:
+        - label: new
+          when: '{{ steps.what.do = "new" }}'
+          steps:
+            - name: added
+              listmonk:
+                action: add_subscriber
+                credential: listmonk
+                email: "{{ steps.key.email }}"
+                name: '{{ If(IsBlank(Trim(Coalesce(value.name, ""))), regex_replace(steps.key.email, "@.*", ""), Trim(value.name)) }}'
+                lists: "{{ [steps.settings.list_id] }}"
+                attribs: "{{ { source: steps.settings.source, signed_up: Now() } }}"
+                preconfirm: false
+              retry: { attempts: 3, wait: 30s }
+              # The same address sent twice at once: listmonk refuses the second (E-mail already exists), and that is fine.
+              on_error: continue
+        - label: again
+          when: '{{ steps.what.do = "again" }}'
+          steps:
+            - name: put_back
+              listmonk:
+                action: change_lists
+                credential: listmonk
+                subscriber_ids: "{{ [steps.known.subscriber.id] }}"
+                change: add
+                list_ids: "{{ [steps.settings.list_id] }}"
+                status: unconfirmed
+              retry: { attempts: 3, wait: 30s }
+            - name: confirm_email
+              listmonk: { action: send_optin, credential: listmonk, subscriber_id: "{{ steps.known.subscriber.id }}" }
+              retry: { attempts: 3, wait: 30s }
+      default:
+        - stop: {}
+  - name: result
+    set:
+      email: "{{ steps.key.email }}"
+      done: "{{ steps.what.do }}"

@@ -1,0 +1,86 @@
+format: 2
+name: Email each lawyer their unbilled Clio time every Friday
+description: >-
+  Every Friday at 2:00 pm each lawyer gets one email with the time they recorded in Clio that has not been billed yet:
+  the hours and value in all, then matter by matter - its number and description, the hours, the value and the
+  oldest entry's date - with the oldest first, so time that has waited longest gets onto a bill before month end.
+  Time already on a draft bill is shown apart. The billing team gets a summary of every lawyer's totals. Lawyers with
+  no unbilled time hear nothing. Entries from the last six months are counted unless you change it. Nothing is sent
+  to a model. Needs: a Clio sign-in called clio (its app with Activities and Users read permissions) and a Gmail
+  credential called gmail.
+category: Legal
+trigger:
+  schedule: { every: week, on: [friday], at: "14:00", timezone: America/New_York }
+# What a test runs on: the time the schedule was due.
+sample:
+  scheduled_at: "2026-12-04T19:00:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own.
+      billing_email: '{{ "billing@lawfirm.example" }}'
+      currency: '{{ "USD " }}'
+      # How far back to look, in days.
+      days_back: "{{ 183 }}"
+  - name: entries
+    clio:
+      action: find_activities
+      credential: clio
+      status: unbilled
+      type: TimeEntry
+      start_date: '{{ format_time(add_time(Now(), 0 - steps.settings.days_back, "days"), "%Y-%m-%d") }}'
+    retry: { attempts: 3, wait: 30s }
+  # One summary per lawyer: their totals, and each matter's hours, value and oldest entry.
+  - name: by_lawyer
+    javascript: |
+      const people = {};
+      (steps.entries || []).forEach((a) => {
+        if (!a.user || !a.user.email || a.billed || a.non_billable) return;
+        const p = people[a.user.id] || (people[a.user.id] = { name: a.user.name || "", email: a.user.email, hours: 0, total: 0, draft_hours: 0, matters: {} });
+        const h = Number(a.rounded_quantity_in_hours != null ? a.rounded_quantity_in_hours : a.quantity_in_hours) || 0;
+        const t = Number(a.total) || 0;
+        p.hours += h; p.total += t;
+        if (a.on_bill) { p.draft_hours += h; return; }
+        const m = a.matter || {};
+        const key = m.id || "none";
+        const row = p.matters[key] || (p.matters[key] = { number: m.display_number || "No matter", about: m.description || "", hours: 0, total: 0, oldest: a.date });
+        row.hours += h; row.total += t;
+        if (a.date && (!row.oldest || a.date < row.oldest)) row.oldest = a.date;
+      });
+      const r2 = (n) => Math.round(n * 100) / 100;
+      return { lawyers: Object.keys(people).map((k) => {
+        const p = people[k];
+        const matters = Object.keys(p.matters).map((m) => p.matters[m])
+          .map((m) => ({ number: m.number, about: m.about, hours: r2(m.hours), total: r2(m.total), oldest: m.oldest }))
+          .sort((a, b) => (a.oldest < b.oldest ? -1 : a.oldest > b.oldest ? 1 : 0));
+        return { name: p.name, email: p.email, hours: r2(p.hours), total: r2(p.total), draft_hours: r2(p.draft_hours), matters: matters };
+      }).filter((p) => p.hours > 0) };
+  - where: "{{ CountRows(steps.by_lawyer.lawyers) > 0 }}"
+  - name: each_lawyer
+    for_each:
+      items: "{{ steps.by_lawyer.lawyers }}"
+      steps:
+        - name: to_lawyer
+          gmail:
+            action: send_email
+            credential: gmail
+            to: "{{ item.email }}"
+            subject: '{{ "Your unbilled time: " & item.hours & " h, " & steps.settings.currency & fixed(item.total, 2) }}'
+            text: >-
+              {{ "Hi " & First(Split(item.name, " ")) & "," & Char(10) & Char(10) &
+              "This is your time in Clio not billed yet: " & item.hours & " hours, " & steps.settings.currency & fixed(item.total, 2) & "." & Char(10) &
+              If(item.draft_hours > 0, item.draft_hours & " of those hours are on draft bills already." & Char(10), "") & Char(10) &
+              If(CountRows(item.matters) = 0, "", "Not on a bill yet, oldest first:" & Char(10) &
+              Concat(item.matters As m, "- " & m.number & If(IsBlank(m.about), "", " (" & m.about & ")") & ": " & m.hours & " h, " &
+                steps.settings.currency & fixed(m.total, 2) & ", since " & m.oldest, Char(10))) }}
+          retry: { attempts: 3, wait: 30s }
+  - name: to_billing
+    gmail:
+      action: send_email
+      credential: gmail
+      to: "{{ steps.settings.billing_email }}"
+      subject: '{{ "Unbilled time this Friday: " & round(Sum(steps.by_lawyer.lawyers As p, p.hours), 2) & " h across " & CountRows(steps.by_lawyer.lawyers) & " lawyer" & If(CountRows(steps.by_lawyer.lawyers) = 1, "", "s") }}'
+      text: >-
+        {{ Concat(Sort(steps.by_lawyer.lawyers As p, p.total, "desc") As p, p.name & ": " & p.hours & " h, " & steps.settings.currency & fixed(p.total, 2) &
+        If(p.draft_hours > 0, " (" & p.draft_hours & " h on draft bills)", "") & ", " & CountRows(p.matters) & " matter" & If(CountRows(p.matters) = 1, "", "s") & " not on a bill", Char(10)) }}
+    retry: { attempts: 3, wait: 30s }

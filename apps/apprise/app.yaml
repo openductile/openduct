@@ -1,0 +1,73 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Apprise: written by hand from the Apprise API's OpenAPI description, swagger.yaml in github.com/caronc/apprise-api
+# (version 2.2.0, read 2026-12-04: POST /notify/{key} {body, title, type, format, tag} through a saved configuration,
+# POST /notify {urls, body ...} without one, GET /json/urls/{key} with privacy and tag as {tags, urls: [{url, tags}]},
+# answers in JSON as {error, details} with Accept: application/json, Basic Auth when APPRISE_AUTH_REQUIRED is set) and
+# its README (tag expressions: a comma is OR, a space AND; 424 when a notification could not be sent or no tag
+# matched). Labels and descriptions are our own words.
+format: 2
+app: apprise
+name: Apprise
+category: communication
+description: "Your Apprise API server: one message sent at once to every channel saved under a configuration - or only those of chosen tags - from e-mail and Telegram to ntfy, Pushover, Slack, Discord, Matrix and a hundred more; or to addresses given with the message; and the channels a configuration holds."
+docs: https://github.com/caronc/apprise-api#api-details
+base_url_field: address
+sign_in:
+  - id: apprise_open
+    label: "The server's address (no sign-in)"
+    fields:
+      - { name: address, label: "Your Apprise API's address, such as http://apprise.lan:8000" }
+    headers: { Accept: application/json }
+  - id: apprise_basic
+    label: "The server's address, user name and password (APPRISE_AUTH_REQUIRED=yes)"
+    fields:
+      - { name: address, label: "Your Apprise API's address, such as https://apprise.example.com" }
+      - { name: username, label: "The user name (APPRISE_USER, or the configuration's own login)" }
+      - { name: password, label: The password, secret: true }
+    basic: { username: "{{ credential.username }}", password: "{{ credential.password }}" }
+    headers: { Accept: application/json }
+error: "status >= 400 && type(value) == map && has(value.error) && value.error != null ? string(value.error) : (status >= 400 && type(value) == string && size(value) > 0 && size(value) < 500 ? value : null)"
+actions:
+  notify:
+    label: Send to a configuration's channels
+    description: "Sends one message to every channel saved under a configuration (its key, apprise when empty), or only to those whose tags match: a comma for OR (email, telegram), a space for AND (devops urgent)."
+    write: true
+    method: POST
+    path: "/notify/{{ Coalesce(input.key, \"apprise\") }}"
+    inputs:
+      - { name: body, label: The message, required: true }
+      - { name: title, label: A title }
+      - { name: type, label: "info (the default), success, warning or failure" }
+      - { name: tag, label: "Only the channels of these tags: a comma for OR, a space for AND (all when empty)" }
+      - { name: format, label: "text, markdown or html (as it is when empty)" }
+      - { name: key, label: "The configuration's key (apprise when empty)" }
+    send: { body: "{{ input.body }}", title: "{{ input.title }}", type: "{{ input.type }}", tag: "{{ input.tag }}", format: "{{ input.format }}" }
+    result: "{'sent': status < 300, 'log': type(value) == map && has(value.details) && value.details != null ? value.details.map(d, size(d) > 2 ? d[2] : '') : []}"
+    output: { sent: boolean, log: list }
+  notify_urls:
+    label: Send to addresses given
+    description: "Sends one message to the Apprise addresses given with it - mailtos://, tgram://, ntfys://, pover:// ... - without a saved configuration."
+    write: true
+    method: POST
+    path: /notify
+    inputs:
+      - { name: urls, label: "The Apprise addresses, such as tgram://bottoken/chatid", kind: list, required: true }
+      - { name: body, label: The message, required: true }
+      - { name: title, label: A title }
+      - { name: type, label: "info (the default), success, warning or failure" }
+      - { name: format, label: "text, markdown or html (as it is when empty)" }
+    send: { urls: "{{ input.urls }}", body: "{{ input.body }}", title: "{{ input.title }}", type: "{{ input.type }}", format: "{{ input.format }}" }
+    result: "{'sent': status < 300, 'log': type(value) == map && has(value.details) && value.details != null ? value.details.map(d, size(d) > 2 ? d[2] : '') : []}"
+    output: { sent: boolean, log: list }
+  list_channels:
+    label: "A configuration's channels"
+    description: "The channels saved under a configuration, each address with its secrets hidden and its tags - all, or those whose tags match."
+    method: GET
+    path: "/json/urls/{{ Coalesce(input.key, \"apprise\") }}"
+    query: { privacy: "1", tag: "{{ input.tag }}" }
+    inputs:
+      - { name: key, label: "The configuration's key (apprise when empty)" }
+      - { name: tag, label: "Only the channels of these tags" }
+    items: "type(value) == map && has(value.urls) && value.urls != null ? value.urls : []"
+    output: { url: text, tags: list }

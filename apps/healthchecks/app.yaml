@@ -1,0 +1,124 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Healthchecks: written by hand from Healthchecks.io's documentation (read 2026-12-04): the Management API
+# (https://healthchecks.io/docs/api/ - X-Api-Key, GET/POST /api/v3/checks/, GET /api/v3/checks/<uuid>, POST
+# /api/v3/checks/<uuid>/pause and /resume, the fields of a check, read-only keys), the Pinging API
+# (https://healthchecks.io/docs/http_api/ - https://hc-ping.com/<uuid>[/start|/fail|/log|/<exit status>] or
+# <ping key>/<slug>, rid, the body kept as the ping's log, answered "OK", "OK (not found)" or "OK (rate limited)"), and
+# the self-hosted configuration (https://healthchecks.io/docs/self_hosted_configuration/ - pings at SITE_ROOT + /ping/).
+format: 2
+app: healthchecks
+name: Healthchecks
+category: engineering
+description: "Cron job monitoring with Healthchecks.io or your own Healthchecks: a job's start, success, failure or exit status pinged with its log, and the checks listed, read, made and paused."
+docs: https://healthchecks.io/docs/api/
+hosts: [healthchecks.io, hc-ping.com]
+base_url: https://healthchecks.io
+base_url_field: address
+sign_in:
+  - id: healthchecks
+    label: "Healthchecks.io: a project's API key"
+    fields:
+      - { name: api_key, label: "The project's API key (Project Settings → API Access; a read-only one lists and reads only)", secret: true, optional: true }
+    headers: { X-Api-Key: "{{ credential.api_key }}" }
+  - id: healthchecks_self_hosted
+    label: "Your own Healthchecks: its address and an API key"
+    fields:
+      - { name: address, label: "Your Healthchecks' address (its SITE_ROOT), such as https://hc.example.com" }
+      - { name: api_key, label: "The project's API key (Project Settings → API Access)", secret: true, optional: true }
+    headers: { X-Api-Key: "{{ credential.api_key }}" }
+# A ping to a check that is not there is answered 200 "OK (not found)"; refusals are told by their status.
+error: >-
+  type(value) == string && value.startsWith('OK (not found)') ? 'Healthchecks has no check at that address'
+  : (status >= 400 && type(value) == string && size(value) < 200 ? value : null)
+actions:
+  ping:
+    label: Ping a check
+    description: "Tells Healthchecks a job started, succeeded, failed, ended with an exit status, or just logs a line - with the job's output kept as the ping's log (up to 100 kB). Healthchecks alerts when a success does not come in time."
+    write: true
+    method: POST
+    path: "/ping/{{ input.check }}{{ If(IsBlank(input.signal), \"\", \"/\" & input.signal) }}"
+    by:
+      healthchecks:
+        url: "https://hc-ping.com/{{ input.check }}{{ If(IsBlank(input.signal), \"\", \"/\" & input.signal) }}"
+    body: raw
+    headers: { Content-Type: "text/plain; charset=utf-8" }
+    inputs:
+      - { name: check, label: "The check's uuid, or the project's ping key and the check's slug as key/slug", required: true }
+      - { name: signal, label: "Empty for success, or start, fail, log, or an exit status (0 is success, 1-255 failure)" }
+      - { name: log, label: "Text kept with the ping, such as the job's output" }
+      - { name: rid, label: "A run id (a uuid) to match a start with its end" }
+    query: { rid: "{{ input.rid }}" }
+    send: "{{ input.log }}"
+    result: "{'ok': value == 'OK', 'answer': value}"
+    output: { ok: boolean, answer: text }
+  list_checks:
+    label: List checks
+    description: "The project's checks - by slug or tags - each with its status (new, up, grace, down, paused), last and next ping, number of pings, timeout or schedule, and its ping address."
+    method: GET
+    path: /api/v3/checks/
+    inputs:
+      - { name: slug, label: "Only the checks with this slug" }
+      - { name: tag, label: "Only the checks with this tag" }
+    query: { slug: "{{ input.slug }}", tag: "{{ input.tag }}" }
+    items: value.checks
+    output: &check { uuid: text, name: text, slug: text, tags: text, desc: text, status: text, started: boolean, last_ping: text, next_ping: text, n_pings: number, timeout: number, grace: number, schedule: text, tz: text, ping_url: text }
+  get_check:
+    label: Get a check
+    description: "One check by its uuid: its status, last and next ping, timeout or schedule, grace time and ping address."
+    method: GET
+    path: "/api/v3/checks/{{ input.uuid }}"
+    inputs:
+      - { name: uuid, label: "The check's uuid", required: true }
+    output: *check
+  create_check:
+    label: Make a check
+    description: "A new check - every so many seconds, or on a cron schedule in a time zone - with its grace time, tags and alerts; or the one already there with the same name or slug, changed."
+    write: true
+    method: POST
+    path: /api/v3/checks/
+    inputs:
+      - { name: name, label: Name, required: true }
+      - { name: slug, label: "A slug (a-z, 0-9, - and _), to ping it by name" }
+      - { name: tags, label: "Tags, separated by spaces" }
+      - { name: desc, label: Description }
+      - { name: timeout, label: "Expected every so many seconds (60 to 31,536,000; a day when empty)", kind: number }
+      - { name: schedule, label: "Or a cron expression, such as 0 2 * * * (used instead of the timeout)" }
+      - { name: tz, label: "The schedule's time zone, such as Europe/Berlin (UTC when empty)" }
+      - { name: grace, label: "Grace time in seconds before it alerts (an hour when empty)", kind: number }
+      - { name: channels, label: "Alerts: * for every integration, or their names or ids separated by commas" }
+      - { name: unique, label: "Change the check already there with the same name, slug, tags, timeout or grace instead of making a new one (such as [\"name\"])", kind: list }
+    send:
+      name: "{{ input.name }}"
+      slug: "{{ input.slug }}"
+      tags: "{{ input.tags }}"
+      desc: "{{ input.desc }}"
+      timeout: "{{ input.timeout }}"
+      schedule: "{{ input.schedule }}"
+      tz: "{{ input.tz }}"
+      grace: "{{ input.grace }}"
+      channels: "{{ input.channels }}"
+      unique: "{{ input.unique }}"
+    output: *check
+  pause_check:
+    label: Pause or resume a check
+    description: "Pauses a check - no alerts until it is pinged again, or until resumed when it resumes only by hand - or resumes it."
+    write: true
+    method: POST
+    path: "/api/v3/checks/{{ input.uuid }}/{{ Coalesce(input.to, \"pause\") }}"
+    inputs:
+      - { name: uuid, label: "The check's uuid", required: true }
+      - { name: to, label: "pause or resume (pause when empty)" }
+    output: *check
+triggers:
+  check_status_changed:
+    label: "A check's status changed"
+    description: "Each check whose status changed since the poll before - down, up again, in its grace time, paused - with its name, tags, last ping and ping address."
+    inputs:
+      - { name: tag, label: "Only the checks with this tag" }
+    poll:
+      action: list_checks
+      input: { tag: "{{ input.tag }}" }
+      id: item.uuid
+      version: item.status
+      every: 5m

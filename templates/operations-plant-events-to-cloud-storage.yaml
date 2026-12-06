@@ -1,0 +1,41 @@
+format: 2
+name: Send plant events to cloud storage in order, holding them while the link is down
+description: >-
+  For plants and sites with an unreliable uplink: a pipeline brings events from the local MQTT broker into the
+  plant-events topic, which keeps them on this machine. Alarms, batches and downtime are each written to S3-compatible
+  storage (AWS S3, MinIO, R2, Wasabi) as one JSON file named by site and event id - so a repeat writes the same file
+  again, never a second one. While the link is down the write is retried for an hour, and a run that still fails waits
+  in Failed runs to run again; events of one site stay in order. Needs: a pipeline from your MQTT broker into the
+  plant-events topic, keyed by site (see the MQTT connector), and an S3 credential called cloud.
+category: Operations
+trigger:
+  # Events keyed by site: one site's events are written in the order they happened.
+  topic: { name: plant-events }
+# What a test runs on: an event as the pipeline writes it.
+sample:
+  site: hamburg-2
+  id: evt-000418
+  kind: downtime
+  line: Packing 3
+  reason: Film roll change
+  minutes: 14
+  at: "2026-12-03T07:31:12Z"
+steps:
+  # Only what the cloud needs; readings and heartbeats stay on the site.
+  - where: '{{ Or(kind = "alarm", kind = "batch", kind = "downtime") }}'
+  - name: file
+    set:
+      # The event's key across every site: the same event is always the same file.
+      key: '{{ site & ":" & id }}'
+      path: '{{ "plant-events/" & site & "/" & Text(DateValue(at), "yyyy-MM-dd") & "/" & id & ".json" }}'
+  - name: json
+    convert: { format: json, data: '{{ merge(value, { key: steps.file.key }) }}', name: '{{ id & ".json" }}' }
+  - name: write
+    storage:
+      action: write
+      credential: cloud
+      path: "{{ steps.file.path }}"
+      file: "{{ steps.json }}"
+      overwrite: true
+    # Ten tries six minutes apart: an hour of a dropped link before the run waits in Failed runs.
+    retry: { attempts: 10, wait: 6m }

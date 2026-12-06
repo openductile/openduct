@@ -1,0 +1,100 @@
+format: 2
+name: Plan next week's deliveries in Google Sheets - grouped by day, time window and area into van routes
+description: >-
+  Every Friday afternoon, next week's open orders in your Google Sheet are grouped by delivery day, time window and
+  area (by postcode, with your own areas or the postcode's first part), and split into van routes that keep to a
+  van's stops and parcels. The proposed routes are written to a Routes tab, one row a stop, with an Accept column for
+  the dispatcher to mark or change before the week starts. Stops are listed in postcode order within a route - a
+  start, not turn-by-turn directions. It is all worked out here, with no model. Needs: a Google Sheets credential
+  called sheets.
+category: Operations
+trigger:
+  schedule: { every: week, on: [friday], at: "13:00", timezone: Europe/London }
+# What a test runs on: an event as this trigger gives it.
+sample:
+  scheduled_at: "2026-12-04T13:00:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the spreadsheet; its Orders tab's columns - order, customer, address, postcode,
+      # delivery date (2026-12-07), time window (08:00-12:00), parcels, status; the tab routes are written to; your
+      # areas by postcode start (leave the list empty to use each postcode's first part); and what a van takes.
+      spreadsheet: '{{ "1AbCdEfGhIjKlMnOpQrStUvWxYz0123456789abcdef" }}'
+      orders: '{{ "Orders!A2:H" }}'
+      routes_tab: '{{ "Routes" }}'
+      areas: '{{ [ { area: "Leeds North", starts: ["LS6", "LS7", "LS16", "LS17"] }, { area: "Leeds Centre", starts: ["LS1", "LS2", "LS9"] }, { area: "Bradford", starts: ["BD"] } ] }}'
+      van_stops: "{{ 18 }}"
+      van_parcels: "{{ 60 }}"
+  - name: orders
+    google_sheets: { action: read_rows, credential: sheets, spreadsheet_id: "{{ steps.settings.spreadsheet }}", range: "{{ steps.settings.orders }}" }
+    retry: { attempts: 3, wait: 30s }
+  - name: plan
+    javascript: |
+      const s = steps.settings;
+      // Next week: the Monday after the run, to the Sunday after it.
+      const run = new Date(value.scheduled_at);
+      const monday = new Date(Date.UTC(run.getUTCFullYear(), run.getUTCMonth(), run.getUTCDate() + ((8 - run.getUTCDay()) % 7 || 7)));
+      const day = (d) => new Date(monday.getTime() + d * 86400000).toISOString().slice(0, 10);
+      const from = day(0), to = day(6);
+      const names = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+      // A postcode's first part: before the space, or a UK postcode written without one less its last three.
+      const outward = (pc) => {
+        const p = pc.toUpperCase().trim();
+        if (p.includes(" ")) return p.split(/\s+/)[0];
+        return /^[A-Z]{1,2}\d/.test(p) && p.length >= 5 ? p.slice(0, -3) : p;
+      };
+      // LS1 is LS1 (or LS1A), not LS16; BD is BD and a number; a number start (531) is the start of a number postcode.
+      const starts = (out, t) => {
+        if (/^\d+$/.test(out)) return out.startsWith(t);
+        if (/\d$/.test(t)) return out === t || (out.startsWith(t) && /^[A-Z]$/.test(out.slice(t.length)));
+        return out.startsWith(t) && /^\d/.test(out.slice(t.length));
+      };
+      const areaOf = (pc) => {
+        const out = outward(pc);
+        const a = s.areas.find((x) => x.starts.some((t) => starts(out, String(t).toUpperCase().replace(/\s+/g, ""))));
+        return a ? a.area : (/^\d+$/.test(out) ? out.slice(0, 2) + "..." : out);
+      };
+      const open = (steps.orders || []).map((r) => ({
+        order: String(r[0] || "").trim(), customer: String(r[1] || ""), address: String(r[2] || ""), postcode: String(r[3] || "").trim(),
+        date: String(r[4] || "").slice(0, 10), window: String(r[5] || "").trim() || "Any time", parcels: Math.max(1, Number(r[6]) || 1), status: String(r[7] || ""),
+      })).filter((o) => o.order && o.postcode && o.date >= from && o.date <= to && !/deliver|cancel|collect/i.test(o.status));
+      const groups = new Map();
+      for (const o of open) {
+        const key = [o.date, o.window, areaOf(o.postcode)].join("|");
+        if (!groups.has(key)) groups.set(key, []);
+        groups.get(key).push(o);
+      }
+      const rows = [["Date", "Window", "Area", "Route", "Stop", "Order", "Customer", "Address", "Postcode", "Parcels", "Accept"]];
+      let routes = 0;
+      const too_big = [];
+      for (const key of [...groups.keys()].sort()) {
+        const [date, window, area] = key.split("|");
+        const stops = groups.get(key).sort((a, b) => a.postcode.localeCompare(b.postcode));
+        let van = [], load = 0, n = 0;
+        const flush = () => {
+          if (!van.length) return;
+          n++; routes++;
+          const label = names[new Date(date).getUTCDay()] + " " + date.slice(8) + "/" + date.slice(5, 7) + " " + window + " " + area + " - van " + n;
+          van.forEach((o, i) => rows.push([date, window, area, label, i + 1, o.order, o.customer, o.address, o.postcode, o.parcels, ""]));
+          van = []; load = 0;
+        };
+        for (const o of stops) {
+          if (o.parcels > Number(s.van_parcels)) too_big.push(o.order);
+          if (van.length && (van.length >= Number(s.van_stops) || load + o.parcels > Number(s.van_parcels))) flush();
+          van.push(o); load += o.parcels;
+        }
+        flush();
+      }
+      if (too_big.length) rows.push(["", "", "", "Orders with more parcels than a van takes: " + too_big.join(", ")]);
+      return { from, to, rows, stops: rows.length - 1, routes, too_big };
+  - name: clear
+    google_sheets: { action: clear_range, credential: sheets, spreadsheet_id: "{{ steps.settings.spreadsheet }}", range: '{{ steps.settings.routes_tab & "!A1:K" }}' }
+    retry: { attempts: 3, wait: 30s }
+  - name: write
+    google_sheets:
+      action: set_rows
+      credential: sheets
+      spreadsheet_id: "{{ steps.settings.spreadsheet }}"
+      range: '{{ steps.settings.routes_tab & "!A1" }}'
+      rows: "{{ steps.plan.rows }}"
+    retry: { attempts: 3, wait: 30s }

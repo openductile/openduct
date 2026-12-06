@@ -1,0 +1,73 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Mem0 Platform: written by hand from Mem0's API reference (https://docs.mem0.ai/api-reference, read 2026-12-04):
+# Add Memories (v3), Search Memories (v3) and Delete Memories. Labels and descriptions are our own words.
+format: 2
+app: mem0
+name: Mem0
+category: ai
+description: "Memories kept for each user of an assistant in Mem0's platform: added, searched by meaning, and forgotten."
+docs: https://docs.mem0.ai/api-reference
+hosts: [api.mem0.ai]
+base_url: https://api.mem0.ai
+sign_in:
+  - id: mem0
+    label: A Mem0 API key
+    fields:
+      - { name: api_key, label: "The API key (Mem0's dashboard - API Keys)", secret: true }
+    headers: { Authorization: "Token {{ credential.api_key }}", Accept: application/json }
+error: "has(value.details) && has(value.details.message) ? value.details.message : (has(value.detail) ? string(value.detail) : null)"
+actions:
+  add_memories:
+    label: Add memories
+    description: >-
+      Memories for a user (or an agent) from messages. Kept as they are, one for each message, when infer is false -
+      the answer then says what was added; read by Mem0's own model when infer is true (the default), which works
+      in the background, the answer saying only that it is under way.
+    write: true
+    method: POST
+    path: /v3/memories/add/
+    inputs:
+      - { name: messages, label: "The messages, each with its role and content", kind: list, required: true }
+      - { name: user_id, label: "The user they are about (your own id for the user)" }
+      - { name: agent_id, label: "Or the agent they are about" }
+      - { name: infer, label: "Let Mem0's model pick out what to remember (true when empty)", kind: boolean }
+      - { name: metadata, label: "Your own labels for them (such as topic: preferences)", kind: record }
+      - { name: expiration_date, label: "Forgotten after this day (such as 2027-06-30)" }
+    send:
+      messages: "{{ input.messages }}"
+      user_id: "{{ input.user_id }}"
+      agent_id: "{{ input.agent_id }}"
+      infer: "{{ input.infer }}"
+      metadata: "{{ input.metadata }}"
+      expiration_date: "{{ input.expiration_date }}"
+    output: { message: text, results: list, event_id: text, status: text }
+  search_memories:
+    label: Search memories
+    description: "A user's memories closest in meaning to the words given, the closest first, each with its score."
+    method: POST
+    path: /v3/memories/search/
+    inputs:
+      - { name: query, label: "What to look for, in plain words", required: true }
+      - { name: user_id, label: "The user (your own id for them)", required: true }
+      - { name: top_k, label: "How many at most (10 when empty)", kind: number }
+      - { name: threshold, label: "How close at least, 0 to 1 (0.1 when empty)", kind: number }
+    send:
+      query: "{{ input.query }}"
+      filters: { user_id: "{{ input.user_id }}" }
+      top_k: "{{ input.top_k }}"
+      threshold: "{{ input.threshold }}"
+    items: "has(value.results) ? value.results : []"
+    output: { id: text, memory: text, user_id: text, metadata: record, categories: list, score: number, created_at: text, updated_at: text }
+  forget_user:
+    label: "Forget a user's memories"
+    description: >-
+      Deletes every memory kept for one user - for a person who asks to be forgotten. Mem0 does it in the background.
+      A user id of * (every user) is never sent.
+    write: true
+    method: DELETE
+    path: /v1/memories/
+    inputs:
+      - { name: user_id, label: "The user (your own id for them)", required: true }
+    query: { user_id: "{{ If(Trim(input.user_id) = \"*\", Blank(), input.user_id) }}" }
+    output: { message: text, event_id: text }

@@ -1,0 +1,93 @@
+format: 2
+name: Open a Chatwoot conversation for each WhatsApp message
+description: >-
+  Each message a customer sends to your WhatsApp Business number lands in Chatwoot, in an API inbox your team already
+  works in: the customer is found by phone number - or added as a contact with their WhatsApp name - their open
+  conversation in that inbox gets the message, and when there is none a new conversation is opened. Pictures, voice
+  notes and documents arrive as a line saying what was sent, with its caption. Answers your team writes in Chatwoot
+  are not sent back to WhatsApp by this workflow. Nothing is sent to a model. Needs: a WhatsApp credential called
+  whatsapp (the number's webhook pointed at this workflow) and a Chatwoot credential called chatwoot (the account's
+  id and an access token, and your Chatwoot's address when it is your own).
+category: Support
+trigger:
+  whatsapp: { when: new_message, credential: whatsapp }
+# What a test runs on: a message as the trigger gives it.
+sample:
+  from: "4915100000000"
+  name: Ana
+  phone_number_id: "109876543210"
+  message:
+    id: wamid.HBgNNDkxNTEwMDAwMDAwMFUCABIYFjNFQjBDNUE
+    from: "4915100000000"
+    timestamp: "1796380000"
+    type: text
+    text: { body: "Hello, can I still change the size of my order 1042?" }
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the Chatwoot API inbox the messages go to (its id, in its address under
+      # Settings → Inboxes).
+      inbox_id: "{{ 3 }}"
+  # The WhatsApp message in Chatwoot's terms: who (their number as the source id), what, and where.
+  - name: incoming
+    set:
+      source_id: "{{ from }}"
+      phone: '{{ "+" & from }}'
+      content: >-
+        {{ If(value.message.type = "text", value.message.text.body,
+        "(" & value.message.type & " sent on WhatsApp)" &
+        If(IsBlank(get(Coalesce(get(value.message, value.message.type), {}), "caption")), "", ": " & get(get(value.message, value.message.type), "caption"))) }}
+      inbox: "{{ steps.settings.inbox_id }}"
+  - name: found
+    chatwoot: { action: search_contacts, credential: chatwoot, query: "{{ steps.incoming.phone }}" }
+    retry: { attempts: 3, wait: 30s }
+  - name: known
+    set:
+      contact: "{{ First(Filter(steps.found As c, c.phone_number = steps.incoming.phone)) }}"
+  - name: add
+    if:
+      when: "{{ IsBlank(steps.known.contact) }}"
+      then:
+        - name: added
+          chatwoot:
+            action: create_contact
+            credential: chatwoot
+            inbox_id: "{{ steps.incoming.inbox }}"
+            name: '{{ Coalesce(name, steps.incoming.phone) }}'
+            phone_number: "{{ steps.incoming.phone }}"
+          retry: { attempts: 3, wait: 30s }
+  - name: contact
+    set:
+      id: "{{ Coalesce(steps.known.contact.id, steps.added.id) }}"
+      # The contact's id in this inbox, when they have been in it before.
+      source_id: >-
+        {{ Coalesce(steps.added.source_id,
+        First(Filter(Coalesce(steps.known.contact.contact_inboxes, []) As ci, ci.inbox.id = steps.incoming.inbox)).source_id,
+        steps.incoming.source_id) }}
+  - name: theirs
+    chatwoot: { action: list_contact_conversations, credential: chatwoot, contact_id: "{{ steps.contact.id }}" }
+    retry: { attempts: 3, wait: 30s }
+  - name: open
+    set:
+      conversation: '{{ First(Filter(steps.theirs As cv, And(cv.inbox_id = steps.incoming.inbox, cv.status <> "resolved"))) }}'
+  - name: start
+    if:
+      when: "{{ IsBlank(steps.open.conversation) }}"
+      then:
+        - name: started
+          chatwoot:
+            action: create_conversation
+            credential: chatwoot
+            inbox_id: "{{ steps.incoming.inbox }}"
+            contact_id: "{{ steps.contact.id }}"
+            source_id: "{{ steps.contact.source_id }}"
+            status: open
+          retry: { attempts: 3, wait: 30s }
+  - name: added_message
+    chatwoot:
+      action: create_message
+      credential: chatwoot
+      conversation_id: "{{ Coalesce(steps.open.conversation.id, steps.started.id) }}"
+      content: "{{ steps.incoming.content }}"
+      message_type: incoming
+    retry: { attempts: 3, wait: 30s }

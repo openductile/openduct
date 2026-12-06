@@ -1,0 +1,79 @@
+format: 2
+name: Bridge your team's Matrix room and a Zulip topic, messages both ways
+description: >-
+  Every minute the new messages of a Matrix room are posted to a Zulip topic, and the new messages of that topic to
+  the Matrix room, each with who wrote it, in the order they were written - so a team half on Matrix and half on
+  Zulip (or you and a partner on the other) talk in one conversation. The bridge's own accounts are left out on
+  both sides, so nothing goes round in a loop, and each message is posted once even if a run is repeated. Both can
+  run on your own servers. Nothing is sent to a model. Needs: a Matrix credential called matrix and a Zulip
+  credential called zulip, each the bridge's own account, in the room and subscribed to the channel.
+category: Productivity
+trigger:
+  schedule: { every: 1m }
+sample:
+  scheduled_at: "2026-12-04T09:15:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own.
+      room: '{{ "!abc123:example.org" }}'
+      matrix_bridge: '{{ "@bridge:example.org" }}'
+      channel: '{{ "partners" }}'
+      topic: '{{ "Harbour Works" }}'
+      zulip_bridge: '{{ "bridge-bot@zulip.example.com" }}'
+  - name: since
+    javascript:
+      state: true
+      code: |
+        return { matrix_ts: (state && state.matrix_ts) || Date.now() - 60000, matrix_ids: (state && state.matrix_ids) || [], zulip_id: (state && state.zulip_id) || 0 };
+  # Matrix -> Zulip
+  - name: from_matrix
+    matrix: { action: get_messages, credential: matrix, room_id: "{{ steps.settings.room }}", limit: 100, messages_only: true }
+    retry: { attempts: 3, wait: 15s }
+  - name: matrix_new
+    set:
+      list: >-
+        {{ Sort(Filter(Coalesce(steps.from_matrix.chunk, []), And(origin_server_ts >= steps.since.matrix_ts, Not(event_id in steps.since.matrix_ids),
+        sender <> steps.settings.matrix_bridge, Not(IsBlank(content.body)))), origin_server_ts, SortOrder.Ascending) }}
+  - name: to_zulip
+    for_each:
+      items: "{{ steps.matrix_new.list }}"
+      steps:
+        - zulip:
+            action: send_message
+            credential: zulip
+            channel: "{{ steps.settings.channel }}"
+            topic: "{{ steps.settings.topic }}"
+            content: '{{ "**" & regex_replace(item.sender, "^@([^:]+):.*$", "$1") & "** (Matrix): " & item.content.body }}'
+          retry: { attempts: 3, wait: 10s }
+  # Zulip -> Matrix
+  - name: from_zulip
+    zulip: { action: list_messages, credential: zulip, channel: "{{ steps.settings.channel }}", topic: "{{ steps.settings.topic }}", num_before: 100, anchor: newest }
+    retry: { attempts: 3, wait: 15s }
+  - name: zulip_new
+    set:
+      list: >-
+        {{ Filter(Coalesce(steps.from_zulip, []), And(id > steps.since.zulip_id, sender_email <> steps.settings.zulip_bridge,
+        Or(steps.since.zulip_id > 0, timestamp * 1000 >= steps.since.matrix_ts))) }}
+  - name: to_matrix
+    for_each:
+      items: "{{ steps.zulip_new.list }}"
+      steps:
+        - matrix:
+            action: send_message
+            credential: matrix
+            room_id: "{{ steps.settings.room }}"
+            text: '{{ item.sender_full_name & " (Zulip): " & item.content }}'
+            # The same message always has the same id, so a repeated run cannot post it twice.
+            transaction_id: '{{ "zulip-" & Text(item.id) }}'
+          retry: { attempts: 3, wait: 10s }
+  - name: remember
+    javascript:
+      state: true
+      code: |
+        const m = steps.matrix_new.list || [];
+        if (m.length) { const last = m[m.length - 1].origin_server_ts; state.matrix_ts = last; state.matrix_ids = m.filter((x) => x.origin_server_ts === last).map((x) => x.event_id); }
+        else if (!state.matrix_ts) state.matrix_ts = steps.since.matrix_ts;
+        const z = (steps.from_zulip || []).map((x) => x.id);
+        if (z.length) state.zulip_id = Math.max(state.zulip_id || 0, ...z);
+        return { to_zulip: m.length, to_matrix: (steps.zulip_new.list || []).length };

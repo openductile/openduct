@@ -1,3 +1,4 @@
+format: 2
 name: A new lead, checked against your customers first
 description: >-
   When your site's contact form posts a lead to this workflow (with its token), your MySQL shop database is asked
@@ -18,25 +19,25 @@ sample:
 steps:
   - name: who
     set:
-      email: value.email.trim().lowerAscii()
-  - where: steps.who.email.matches('^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$')
+      email: '{{ Lower(TrimEnds(value.email)) }}'
+  - where: '{{ IsMatch(steps.who.email, "^[^@\s]+@[^@\s]+\.[^@\s]+$", "Contains") }}'
   - name: customer
     mysql:
       credential: shop_db
       sql: >-
         SELECT c.id, c.name, c.account_manager_email, COUNT(o.id) AS orders, MAX(o.created_at) AS last_order
         FROM customers c LEFT JOIN orders o ON o.customer_id = c.id
-        WHERE c.email = ? GROUP BY c.id, c.name, c.account_manager_email LIMIT 1
-      params: [steps.who.email]
+        WHERE c.email = :email GROUP BY c.id, c.name, c.account_manager_email LIMIT 1
+      params: { email: '{{ steps.who.email }}' }
       read_only: true
   - name: route
     if:
-      when: steps.customer.count > 0
+      when: '{{ steps.customer.count > 0 }}'
       then:
         - name: to_manager
           email:
             credential: mail
-            to: "{{ steps.customer.rows[0].account_manager_email != null ? steps.customer.rows[0].account_manager_email : 'sales@example.com' }}"
+            to: '{{ If((steps.customer.rows[0].account_manager_email <> Blank()), steps.customer.rows[0].account_manager_email, "sales@example.com") }}'
             reply_to: "{{ steps.who.email }}"
             subject: "Your customer {{ steps.customer.rows[0].name }} wrote through the site"
             text: >-
@@ -50,9 +51,9 @@ steps:
           mysql:
             credential: shop_db
             sql: >-
-              INSERT INTO leads (email, name, company, message, created_at) VALUES (?, ?, ?, ?, UTC_TIMESTAMP())
+              INSERT INTO leads (email, name, company, message, created_at) VALUES (:email, :name, :company, :message, UTC_TIMESTAMP())
               ON DUPLICATE KEY UPDATE message = VALUES(message), created_at = VALUES(created_at)
-            params: [steps.who.email, value.name, value.company, value.message]
+            params: { email: '{{ steps.who.email }}', name: '{{ value.name }}', company: '{{ value.company }}', message: '{{ value.message }}' }
         - name: welcome
           email:
             credential: mail

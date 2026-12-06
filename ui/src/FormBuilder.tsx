@@ -7,6 +7,7 @@
 
 import { useEffect, useState } from "react";
 import { api, type WaitingRun } from "./api";
+import { AskVia } from "./AskVia";
 import "./forms.css";
 
 export type FormField = {
@@ -44,12 +45,13 @@ function asName(text: string): string {
   return /^[A-Za-z]/.test(cleaned) ? cleaned : `f_${cleaned}`.slice(0, 64);
 }
 
-/** Choices as written in one box: `S, M, L` - or a `{{ }}` that works them out from the run. */
+/** Choices as written in one box: `S, M, L` - or a formula (`{{ steps.sizes.list }}`) that works them out from the run. */
 function optionsText(options: FormField["options"]): string {
   return Array.isArray(options) ? options.join(", ") : options ?? "";
 }
 
 function optionsOf(text: string): string[] | string | undefined {
+  // A formula is worked out when the run gets there.
   if (text.includes("{{")) return text;
   const list = text
     .split(",")
@@ -152,7 +154,7 @@ export function FormFields(props: { fields: FormField[]; onChange: (f: FormField
               {type !== "file" && (
                 <input
                   aria-label="Filled in with"
-                  placeholder={props.stepForm ? "Filled in with: {{ value.email }}" : "Filled in with (optional)"}
+                  placeholder={props.stepForm ? 'Filled in with: {{ value.email }}' : "Filled in with (optional)"}
                   value={f.default ?? ""}
                   onChange={(e) => put(i, { default: e.target.value })}
                 />
@@ -330,6 +332,15 @@ function Timeout(props: { fields: Fields; set: (k: string, v: unknown) => void }
   );
 }
 
+/** What the approvers box holds as the step has it: a formula as it is, addresses apart by commas as a list. */
+export function approversOf(text: string | undefined): string | string[] | undefined {
+  const given = (text ?? "").trim();
+  if (!given) return undefined;
+  if (given.includes("{{")) return given;
+  const each = given.split(",").map((a) => a.trim()).filter(Boolean);
+  return each.length ? each : undefined;
+}
+
 /** A form step's or an approval's settings. */
 export function FormStepBody(props: { kind: "form" | "approval"; fields: Fields; setBody: (v: unknown) => void }) {
   const f = props.fields;
@@ -341,7 +352,7 @@ export function FormStepBody(props: { kind: "form" | "approval"; fields: Fields;
   const approval = props.kind === "approval";
   return (
     <div className="form-builder">
-      <Line label="Title" value={f.title} placeholder={approval ? "Refund {{ value.amount }}?" : "A few details"} onChange={(v) => set("title", v)} />
+      <Line label="Title" value={f.title} placeholder={approval ? 'Refund {{ value.amount }}?' : "A few details"} onChange={(v) => set("title", v)} />
       <Line label="Description" value={f.description} long onChange={(v) => set("description", v)} />
       {approval && (
         <div className="ff-pair">
@@ -352,15 +363,24 @@ export function FormStepBody(props: { kind: "form" | "approval"; fields: Fields;
           </label>
         </div>
       )}
+      {approval && (
+        <Line
+          label="Only these people may answer (signed in to the studio)"
+          value={Array.isArray(f.approvers) ? f.approvers.join(", ") : f.approvers}
+          placeholder="Anyone with the link - or lead@example.com, {{ settings.approvers }}"
+          onChange={(v) => set("approvers", approversOf(v))}
+        />
+      )}
       <FormFields fields={fieldsOf(f)} onChange={(x) => set("fields", x.length ? x : undefined)} stepForm />
       <AfterSending settings={f} set={set} />
+      <AskVia via={f.via} approval={approval} onChange={(v) => set("via", v)} />
       <Timeout fields={f} set={set} />
       <p className="hint">
         The run waits here. Its form's one-time address is <code>{"{{ links.<this step> }}"}</code>: send it in a step before this one (an e-mail, a
         message). Its answers are <code>steps.&lt;this step&gt;.&lt;field&gt;</code>
         {approval ? (
           <>
-            , and <code>.approved</code>, <code>.decision</code>, <code>.comment</code>
+            , and <code>.approved</code>, <code>.decision</code>, <code>.comment</code>, <code>.answered_by</code> (who pressed the button, when signed in)
           </>
         ) : null}
         ; <code>.timed_out</code> says no answer came. A test run or a preview does not wait: it takes a sample answer.
@@ -396,7 +416,7 @@ export function WaitBody(props: { body: unknown; setBody: (v: unknown) => void }
   };
   const choose = (m: WaitMode) => {
     if (m === mode) return;
-    props.setBody(m === "while" ? "10s" : m === "until" ? { until: "value.at" } : { webhook: true, timeout: "1d" });
+    props.setBody(m === "while" ? "10s" : m === "until" ? { until: "{{ value.at }}" } : { webhook: true, timeout: "1d" });
   };
   const forText = typeof props.body === "string" ? props.body : String(f.for ?? "");
   return (
@@ -423,8 +443,8 @@ export function WaitBody(props: { body: unknown; setBody: (v: unknown) => void }
       {mode === "until" && (
         <>
           <label className="ff-line">
-            <span>Until (an expression)</span>
-            <input className="code" spellCheck={false} value={String(f.until ?? "")} placeholder="value.deliver_at" onChange={(e) => props.setBody({ until: e.target.value })} />
+            <span>Until (a formula)</span>
+            <input className="code" spellCheck={false} value={String(f.until ?? "")} placeholder="{{ value.deliver_at }}" onChange={(e) => props.setBody({ until: e.target.value })} />
           </label>
           <p className="hint">A time as 2026-12-01T09:00:00Z, a day as 2026-12-01, or milliseconds since 1970. A time already past goes on at once.</p>
         </>

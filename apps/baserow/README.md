@@ -52,9 +52,11 @@ A field is given by its name: `Name: Ann`, `Paid: true`, `Due: 2026-12-01`; a si
 
 ## Tested
 
+Not run against a live account; tested against recorded exchanges.
+
 Recorded exchanges built from Baserow's API description (`tests/`): what each request sends, answers of the documented
-shape (two pages followed by Baserow's next address, a Baserow of one's own), refusals in Baserow's words, the poll,
-and webhook deliveries with the right token, a wrong one, and another event. Not run against a live Baserow.
+shape (two pages followed by Baserow's next address, a Baserow of one's own), refusals in Baserow's words, the poll, and
+webhook deliveries with the right token, a wrong one, and another event.
 
 ```sh
 openduct app check apps/baserow --bar 80

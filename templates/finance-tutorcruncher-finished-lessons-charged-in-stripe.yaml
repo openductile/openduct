@@ -1,0 +1,122 @@
+format: 2
+name: Charge in Stripe for each lesson marked complete in TutorCruncher
+description: >-
+  For tutoring agencies that take payments with Stripe: the moment a tutor marks a lesson complete in TutorCruncher,
+  each student who attended is charged to the client who pays for them - the lesson's hours times their hourly rate,
+  or the fixed price for lessons charged one by one. A client with a saved card in Stripe is charged at once (never
+  twice for the same lesson, even when it is tried again); a client without one gets a draft invoice in Stripe, for you
+  to check and send. A client new to Stripe is added there by their email address. Students marked as missed are not
+  charged, and a card that is declined is listed in the run for you to follow up. Nothing is sent to a model. Needs: a
+  TutorCruncher credential called tutorcruncher (an integration's private key; the trigger adds its webhook when the
+  workflow is turned on) and a Stripe credential called stripe.
+category: Finance
+trigger:
+  tutorcruncher: { when: event, credential: tutorcruncher, actions: MARKED_AN_APPOINTMENT_AS_COMPLETE }
+# What a test runs on: an event as TutorCruncher sends it.
+sample:
+  action: MARKED_AN_APPOINTMENT_AS_COMPLETE
+  verb: Marked a Lesson as complete
+  timestamp: "2026-12-03T17:35:02.118Z"
+  branch: 590
+  actor: { name: Cy Mora, id: 2201 }
+  subject:
+    model: Appointment
+    url: https://app.tutorcruncher.com/api/appointments/88123/
+    id: 88123
+    start: "2026-12-03T16:00:00Z"
+    finish: "2026-12-03T17:30:00Z"
+    topic: GCSE maths - quadratics
+    status: complete
+steps:
+  - name: settings
+    set:
+      # Change these to your own.
+      currency: '{{ "gbp" }}'
+      # Days a client without a saved card has to pay the invoice, once you send it.
+      days_to_pay: "{{ 7 }}"
+  - where: '{{ And(value.subject.model = "Appointment", Not(IsBlank(value.subject.id))) }}'
+  - name: lesson
+    tutorcruncher: { action: get_lesson, credential: tutorcruncher, lesson_id: "{{ value.subject.id }}" }
+    retry: { attempts: 3, wait: 30s }
+  - where: '{{ steps.lesson.status = "complete" }}'
+  - name: each_student
+    for_each:
+      items: '{{ Filter(Coalesce(steps.lesson.rcras, []) As r, And(r.status = "attended", Value(Coalesce(r.charge_rate, "0")) > 0)) }}'
+      steps:
+        - name: client
+          tutorcruncher: { action: get_client, credential: tutorcruncher, client_id: "{{ item.paying_client }}" }
+          retry: { attempts: 3, wait: 30s }
+        - name: charge
+          set:
+            email: '{{ Lower(Trim(Coalesce(steps.client.email, ""))) }}'
+            cents: >-
+              {{ round(If(Lower(Coalesce(steps.lesson.service.dft_charge_type, "hourly")) = "hourly",
+              Value(Coalesce(steps.lesson.units, "0")) * Value(item.charge_rate), Value(item.charge_rate)) * 100, 0) }}
+            what: >-
+              {{ Coalesce(steps.lesson.topic, steps.lesson.service.name, "Lesson") & " for " & item.recipient_name & ", " &
+              format_time(parse_time(steps.lesson.start), "%d %b %Y") &
+              If(Lower(Coalesce(steps.lesson.service.dft_charge_type, "hourly")) = "hourly",
+              " (" & Value(Coalesce(steps.lesson.units, "0")) & " h at " & item.charge_rate & ")", "") }}
+            key: '{{ "tc-lesson-" & steps.lesson.id & "-" & item.id }}'
+        - name: billable
+          if:
+            when: "{{ And(Not(IsBlank(steps.charge.email)), steps.charge.cents > 0) }}"
+            then:
+              - name: in_stripe
+                stripe: { action: find_customers, credential: stripe, email: "{{ steps.charge.email }}" }
+                retry: { attempts: 3, wait: 30s }
+              - name: is_new
+                if:
+                  when: "{{ CountRows(Coalesce(steps.in_stripe, [])) = 0 }}"
+                  then:
+                    - name: added
+                      stripe:
+                        action: create_customer
+                        credential: stripe
+                        email: "{{ steps.charge.email }}"
+                        name: '{{ Trim(Coalesce(steps.client.first_name, "") & " " & Coalesce(steps.client.last_name, "")) }}'
+                        description: '{{ "TutorCruncher client " & steps.client.id }}'
+                      retry: { attempts: 3, wait: 30s }
+              - name: payer
+                set:
+                  id: "{{ Coalesce(First(Coalesce(steps.in_stripe, [])).id, steps.added.id) }}"
+                  card: "{{ First(Coalesce(steps.in_stripe, [])).invoice_settings.default_payment_method }}"
+              - name: how
+                if:
+                  when: "{{ Not(IsBlank(steps.payer.card)) }}"
+                  then:
+                    - name: card_charge
+                      stripe:
+                        action: charge_saved_card
+                        credential: stripe
+                        customer: "{{ steps.payer.id }}"
+                        payment_method: "{{ steps.payer.card }}"
+                        amount: "{{ steps.charge.cents }}"
+                        currency: "{{ steps.settings.currency }}"
+                        idempotency_key: "{{ steps.charge.key }}"
+                        description: "{{ steps.charge.what }}"
+                        order: "{{ steps.charge.key }}"
+                      retry: { attempts: 3, wait: 30s }
+                      # A declined card is kept in the run for follow-up; the other students are still charged.
+                      on_error: continue
+                  else:
+                    - name: draft
+                      stripe:
+                        action: create_invoice
+                        credential: stripe
+                        customer: "{{ steps.payer.id }}"
+                        days_until_due: "{{ steps.settings.days_to_pay }}"
+                        currency: "{{ steps.settings.currency }}"
+                        description: "{{ steps.charge.what }}"
+                        reference: "{{ steps.charge.key }}"
+                      retry: { attempts: 3, wait: 30s }
+                    - name: draft_line
+                      stripe:
+                        action: add_invoice_item
+                        credential: stripe
+                        customer: "{{ steps.payer.id }}"
+                        invoice: "{{ steps.draft.id }}"
+                        amount: "{{ steps.charge.cents }}"
+                        currency: "{{ steps.settings.currency }}"
+                        description: "{{ steps.charge.what }}"
+                      retry: { attempts: 3, wait: 30s }

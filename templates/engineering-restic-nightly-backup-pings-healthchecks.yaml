@@ -1,0 +1,75 @@
+format: 2
+name: Run the nightly Restic backup and tell Healthchecks how it went
+description: >-
+  Every night restic backs up the folders you list to your repository (a NAS over SFTP, S3, B2, MinIO or a rest
+  server), and Healthchecks hears about it: a start ping when it begins, then success - with the snapshot's id, the new
+  and changed files, the data added and how long it took as the ping's log - or failure with restic's exit code and
+  its own error words (wrong password, repository locked, some files unreadable). Healthchecks alerts you by email,
+  SMS or chat when a night fails, and also when no ping comes at all because the machine was off, which a script that
+  only reports failures never can. The run carries on to the ping even when restic fails, so every night is
+  reported. Nothing is sent to a model. Needs: restic on the OpenDuct machine and OpenDuct started with
+  --allow-commands --command restic=<restic's path>, a bearer credential called restic holding the repository's
+  password as its token, and a Healthchecks credential called healthchecks (a check made with a daily schedule; its
+  uuid below).
+category: Engineering
+trigger:
+  schedule: { every: day, at: "02:30", timezone: Europe/Berlin }
+# What a test runs on: an event as this trigger gives it.
+sample:
+  scheduled_at: "2026-12-04T01:30:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the repository, the folders backed up, the tag the snapshots get, and the
+      # Healthchecks check's uuid (or ping key/slug).
+      repository: '{{ "sftp:backup@nas.home.example:/srv/restic/shop" }}'
+      paths: '{{ ["/srv/shop", "/etc"] }}'
+      tag: '{{ "nightly" }}'
+      check: '{{ "5bf66975-d4c7-4bf5-bcc8-b8d8a82ea278" }}'
+  - name: run_id
+    set:
+      rid: "{{ uuid() }}"
+  - name: started
+    healthchecks: { action: ping, credential: healthchecks, check: "{{ steps.settings.check }}", signal: start, rid: "{{ steps.run_id.rid }}" }
+    retry: { attempts: 3, wait: 30s }
+    on_error: continue
+  - name: backup
+    command:
+      program: restic
+      args: '{{ Flatten([["backup", "--json", "--tag", steps.settings.tag], steps.settings.paths]) }}'
+      env: { RESTIC_REPOSITORY: "{{ steps.settings.repository }}" }
+      secrets: { RESTIC_PASSWORD: restic.token }
+      timeout: 10m
+      fail_on_exit: false
+      sample:
+        exit_code: 0
+        stdout: |
+          {"message_type":"summary","files_new":12,"files_changed":3,"files_unmodified":20412,"dirs_new":1,"dirs_changed":4,"dirs_unmodified":1880,"data_blobs":19,"tree_blobs":6,"data_added":50537420,"data_added_packed":21455112,"total_files_processed":20427,"total_bytes_processed":7319146202,"total_duration":41.7,"snapshot_id":"4f2a9c1e7b3d5a6f8e9c0b1a2d3e4f5a6b7c8d9e0f1a2b3c4d5e6f7a8b9c0d1e"}
+        stderr: ""
+        ms: 42110
+  # Restic's own judgement: 0 is success, anything else a failure (3: some files could not be read).
+  - name: result
+    set:
+      summary: >-
+        {{ find(map(filter(split(coalesce(steps.backup.stdout, ""), Char(10)), l -> starts_with(trim(l), "{")), l -> parse_json(trim(l))),
+           o -> o.message_type = "summary") }}
+      outcome: '{{ If(steps.backup.exit_code = 0, "success", "fail") }}'
+  - name: report
+    set:
+      log: >-
+        {{ If(IsBlank(steps.result.summary), "",
+             "Snapshot " & Left(coalesce(steps.result.summary.snapshot_id, "not made"), 8) & ": " &
+             steps.result.summary.files_new & " new and " & steps.result.summary.files_changed & " changed files, " &
+             fixed(steps.result.summary.data_added / 1048576, 1) & " MiB added, in " & fixed(steps.result.summary.total_duration, 0) & " s." & Char(10)) &
+           If(steps.result.outcome = "success", "",
+             "restic ended with exit code " & steps.backup.exit_code & ": " & Right(coalesce(steps.backup.stderr, ""), 3000)) }}
+  - name: finished
+    healthchecks:
+      action: ping
+      credential: healthchecks
+      check: "{{ steps.settings.check }}"
+      # 0 is success; any other exit code tells Healthchecks it failed.
+      signal: "{{ Text(steps.backup.exit_code) }}"
+      log: "{{ steps.report.log }}"
+      rid: "{{ steps.run_id.rid }}"
+    retry: { attempts: 3, wait: 30s }

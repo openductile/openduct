@@ -11,7 +11,17 @@ into a Notion credential, then open each database it should reach and **⋯ → 
 
 - **Find pages and databases** (`search`): by words in the title, with each one's id; every page.
 - **Read a database's pages** (`query_database`): optionally those a filter holds for; every page.
-- **Add a page to a database** (`add_page`): its properties in Notion's own form.
+- **Add a page to a database** (`add_page`): its properties in Notion's own form, and what it says (`content`: up to
+  100 of Notion's blocks; content added 2026-12-03, recorded exchanges only).
+- **Read a page's properties** (`get_page`): by its id, as they are now - a property of more than 25 items (text
+  pieces, people, relations) gives its first 25. Tested with recorded exchanges only (added 2026-12-04).
+- **Read a page's text** (`read_page_text`): what a page says, block by block - paragraphs, headings, list items,
+  to-dos, quotes, callouts, toggles and code - each with its type and its text without styling; what sits inside a
+  block (a toggle's contents, sub-items) is not read. From Notion's
+  [Retrieve block children](https://developers.notion.com/reference/get-block-children), read 2026-12-04; the
+  integration needs the read content capability. Tested with recorded exchanges only (added 2026-12-04).
+- **Change a page's properties** (`update_page`): only those given; `archived: true` moves it to Notion's trash,
+  where it can be restored. Tested with recorded exchanges only (added 2026-12-03).
 
 ## Triggers
 
@@ -20,8 +30,9 @@ into a Notion credential, then open each database it should reach and **⋯ → 
 
 ## Tested
 
+Run against a live test account on 2026-11-16 (a Notion workspace): Find pages and databases worked. The two database
+actions and the triggers are tested against recorded exchanges only.
+
 Recorded exchanges from Notion's documented requests and answers (`tests/`).
 
-Run against a Notion workspace on 2026-11-16: Find pages and databases worked. The test integration was given no database, so the two database actions were not tried live.
-
-Triggers are tested with recorded exchanges and signed deliveries (`tests/trigger_*.yaml`), signatures made as the app documents them; none was run against a live account.
+Triggers are tested with recorded exchanges and signed deliveries (`tests/trigger_*.yaml`), signatures made as the app documents them.

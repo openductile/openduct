@@ -64,8 +64,8 @@ CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc \
   cargo build --release --target aarch64-unknown-linux-gnu -p openduct
 ```
 
-For a device that only needs the broker, leave pipelines out: `--no-default-features` gives an 11 MB binary that
-idles in about 9 MiB of memory, against 26 MB and 11 MiB with pipelines and connectors.
+For a device that only needs the broker, leave pipelines out: `--no-default-features` gives a 14 MB binary that
+idles in about 10.5 MiB of memory, against 30 MB and 13 MiB with pipelines and connectors.
 
 On a small device:
 

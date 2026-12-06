@@ -1,0 +1,91 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Monica: written by hand from Monica's API documentation (https://my.monicahq.com/docs/api, read 2026-12-04):
+# introduction, authentication-guide (an API key as Authorization: Bearer), pagination (page, per_page 1-100, meta
+# {page, per_page, total}), errors ({message} and {message, errors} for 422), vaults-index (GET /api/v1/vaults),
+# contacts-index (GET /api/v1/vaults/{vault}/contacts: filter, query, sort, direction, page, per_page; each contact
+# {type, id, attributes {..., age, next_birthday_on}, links}), contacts-show and contacts-create (POST, 201, {data}).
+# The same API is in Monica's own code from 6.0 (routes/api.php in monicahq/monica).
+format: 2
+app: monica
+name: Monica
+category: crm
+description: "Monica, the personal CRM for friends and family: your vaults, the people in them with their next birthday and age, one person read, and people added."
+docs: https://my.monicahq.com/docs/api/introduction
+hosts: [my.monicahq.com]
+base_url: https://my.monicahq.com
+# A Monica of your own (6.0 or later), given in the credential, takes the place of my.monicahq.com.
+base_url_field: address
+sign_in:
+  - id: monica
+    label: An API key
+    fields:
+      - { name: token, label: "An API key (Settings → Security → API keys)", secret: true }
+      - { name: address, label: "Your own Monica's address, such as https://monica.example.com (my.monicahq.com when empty)", optional: true }
+    headers: { Authorization: "Bearer {{ credential.token }}", Accept: application/json }
+# Monica refuses with {message}, and a 422 with {message, errors: {field: [...]}}.
+error: "status >= 400 && type(value) == map && has(value.message) ? value.message : null"
+actions:
+  list_vaults:
+    label: List vaults
+    description: "Your vaults - each with its id, slug, name, how many people it holds and whether it is the default - for the vault the other actions ask for."
+    method: GET
+    path: /api/v1/vaults
+    query: { per_page: "100" }
+    items: "value.data.map(v, {'id': v.id, 'slug': v.attributes.slug, 'name': v.attributes.name, 'contact_count': v.attributes.contact_count, 'is_default': v.attributes.is_default})"
+    next: "value.meta.page * value.meta.per_page < value.meta.total ? {'page': string(value.meta.page + 1)} : null"
+    max_pages: 5
+    output: { id: text, slug: text, name: text, contact_count: number, is_default: boolean }
+  list_contacts:
+    label: List people
+    description: "The people in a vault - by name, favourites only, or matching a search - each with their name, nickname, age, next birthday (YYYY-MM-DD) and link; every page, up to 2,000."
+    method: GET
+    path: "/api/v1/vaults/{{ input.vault }}/contacts"
+    inputs:
+      - &vault { name: vault, label: "The vault: its slug or id (the default vault's is in its address)", required: true }
+      - { name: query, label: "Only those whose name or nickname matches" }
+      - { name: filter, label: "all (by default) or favourites" }
+      - { name: sort, label: "name (by default), nickname, last-spoke, added or last-viewed" }
+    query: { query: "{{ input.query }}", filter: "{{ input.filter }}", sort: "{{ input.sort }}", per_page: "100" }
+    items: &person >-
+      value.data.map(c, {'id': c.id, 'slug': c.attributes.slug, 'name': c.attributes.name,
+      'first_name': c.attributes.first_name, 'last_name': c.attributes.last_name, 'nickname': c.attributes.nickname,
+      'age': c.attributes.age, 'next_birthday_on': c.attributes.next_birthday_on, 'is_favourite': c.attributes.is_favourite,
+      'link': c.links.web})
+    next: "value.meta.page * value.meta.per_page < value.meta.total ? {'page': string(value.meta.page + 1)} : null"
+    max_pages: 20
+    output: &person_out { id: text, slug: text, name: text, first_name: text, last_name: text, nickname: text, age: number, next_birthday_on: text, is_favourite: boolean, link: text }
+  get_contact:
+    label: Get a person
+    description: "One person by their id or slug: name, nickname, age, next birthday and link."
+    method: GET
+    path: "/api/v1/vaults/{{ input.vault }}/contacts/{{ input.contact }}"
+    inputs:
+      - *vault
+      - { name: contact, label: "The person's id (or slug)", required: true }
+    result: &one >-
+      {'id': value.data.id, 'slug': value.data.attributes.slug, 'name': value.data.attributes.name,
+      'first_name': value.data.attributes.first_name, 'last_name': value.data.attributes.last_name,
+      'nickname': value.data.attributes.nickname, 'age': value.data.attributes.age,
+      'next_birthday_on': value.data.attributes.next_birthday_on, 'is_favourite': value.data.attributes.is_favourite,
+      'link': value.data.links.web}
+    output: *person_out
+  create_contact:
+    label: Add a person
+    description: "A new person in a vault: first name (the only one needed), last name, nickname, and a favourite or not; gives their id and link."
+    write: true
+    method: POST
+    path: "/api/v1/vaults/{{ input.vault }}/contacts"
+    inputs:
+      - *vault
+      - { name: first_name, label: First name, required: true }
+      - { name: last_name, label: Last name }
+      - { name: nickname, label: "What they are called" }
+      - { name: is_favourite, label: "A favourite", kind: boolean }
+    send:
+      first_name: "{{ input.first_name }}"
+      last_name: "{{ input.last_name }}"
+      nickname: "{{ input.nickname }}"
+      is_favourite: "{{ input.is_favourite }}"
+    result: *one
+    output: *person_out

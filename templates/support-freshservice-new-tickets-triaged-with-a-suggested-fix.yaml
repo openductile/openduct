@@ -1,0 +1,120 @@
+format: 2
+name: Triage new Freshservice tickets and suggest the fix from solved ones
+description: >-
+  Each new IT ticket in Freshservice gets a category and a priority - urgent when it reads like an outage - and the
+  agent it is assigned to finds a private note waiting: the three most similar tickets solved in the last 90 days, how
+  each was fixed, and a suggested first step for this one. Your service desk stops starting from zero on the VPN,
+  printer and password tickets it has solved a hundred times. Categories come only from your own list, and a ticket
+  already categorised keeps its category. To the model go the ticket's subject and text, the subjects of solved
+  tickets and the agents' notes on the closest ones, with email addresses and phone numbers hidden - nothing about who
+  raised them. Needs: a Freshservice credential called freshservice, an AI credential called model, and a Workflow
+  Automator rule (Ticket is raised) whose Trigger Webhook action posts {"ticket_id": "{{ticket.id}}"} to this
+  workflow's address with the header "Authorization: Bearer <this workflow's token>".
+category: Support
+trigger:
+  webhook: { token: "" }
+# What a test runs on: what the Workflow Automator sends.
+sample:
+  ticket_id: "#INC-506"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: your categories, and how far back solved tickets are looked at.
+      categories: '{{ ["Hardware", "Software", "Network", "Office Applications", "Other"] }}'
+      days_back: "{{ 90 }}"
+  - name: ticket
+    freshservice: { action: get_ticket, credential: freshservice, ticket_id: '{{ Value(regex_replace(Text(ticket_id), "[^0-9]", "")) }}' }
+    retry: { attempts: 3, wait: 30s }
+  - name: solved
+    freshservice:
+      action: filter_tickets
+      credential: freshservice
+      query: >-
+        {{ "(status:4 OR status:5) AND updated_at:>'" & format_time(add_time(Now(), 0 - steps.settings.days_back, "days"), "%Y-%m-%d") & "'" }}
+    retry: { attempts: 3, wait: 30s }
+  # Email addresses and phone numbers are hidden before the model reads anything.
+  - name: masked
+    set:
+      ticket: >-
+        {{ regex_replace(regex_replace(Coalesce(steps.ticket.subject, "") & Char(10) & Left(Coalesce(steps.ticket.description_text, ""), 3000),
+        "[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+[.][A-Za-z]{2,}", "[email]"), "[+]?[0-9][0-9 ()/-]{8,}[0-9]", "[phone]") }}
+      solved: >-
+        {{ regex_replace(regex_replace(Concat(FirstN(Filter(Coalesce(steps.solved, []) As s, s.id <> steps.ticket.id), 200) As s,
+        s.id & ": " & Coalesce(s.subject, "") & If(IsBlank(s.category), "", " (" & s.category & ")"), Char(10)),
+        "[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+[.][A-Za-z]{2,}", "[email]"), "[+][0-9][0-9 ()/-]{7,}[0-9]", "[phone]") }}
+  - name: triage
+    ai:
+      credential: model
+      system: >-
+        You triage IT service desk tickets. Choose the category from the list only. Priority: 4 for an outage
+        (something down for many people), 3 for one person who cannot work, 2 for something slow or partly broken, 1
+        for a question or a wish. From the solved tickets listed, pick up to three numbers of the most similar ones,
+        only if they are really alike.
+      prompt: >-
+        {{ "Categories: " & Concat(steps.settings.categories, Value, ", ") & Char(10) & Char(10) & "New ticket:" & Char(10) &
+        steps.masked.ticket & Char(10) & Char(10) & "Solved tickets (number: subject):" & Char(10) & steps.masked.solved }}
+      schema:
+        type: object
+        properties:
+          category: { type: string }
+          priority: { type: integer, minimum: 1, maximum: 4 }
+          similar: { type: array, items: { type: integer }, maxItems: 3 }
+        required: [category, priority, similar]
+      max_tokens: 200
+    retry: { attempts: 2, wait: 15s }
+  - name: picked
+    set:
+      category: '{{ If(steps.triage.json.category in steps.settings.categories, steps.triage.json.category, Blank()) }}'
+      priority: "{{ If(And(steps.triage.json.priority >= 1, steps.triage.json.priority <= 4), steps.triage.json.priority, Blank()) }}"
+      similar: "{{ FirstN(Filter(Coalesce(steps.triage.json.similar, []), Value in ForAll(Coalesce(steps.solved, []) As s, s.id)), 3) }}"
+  - name: set_fields
+    if:
+      when: "{{ Or(And(IsBlank(steps.ticket.category), Not(IsBlank(steps.picked.category))), Not(IsBlank(steps.picked.priority))) }}"
+      then:
+        - name: updated
+          freshservice:
+            action: update_ticket
+            credential: freshservice
+            ticket_id: "{{ steps.ticket.id }}"
+            category: "{{ If(IsBlank(steps.ticket.category), steps.picked.category, Blank()) }}"
+            priority: "{{ steps.picked.priority }}"
+          retry: { attempts: 3, wait: 30s }
+          # A field the service desk refuses (a required sub-category, say) does not stop the note.
+          on_error: continue
+  - name: how_fixed
+    for_each:
+      items: "{{ steps.picked.similar }}"
+      steps:
+        - name: conversations
+          freshservice: { action: list_conversations, credential: freshservice, ticket_id: "{{ item }}" }
+          retry: { attempts: 3, wait: 30s }
+        - name: fix
+          set:
+            ticket: "{{ item }}"
+            subject: "{{ First(Filter(Coalesce(steps.solved, []) As s, s.id = item)).subject }}"
+            # The agents' own words, last ones first: how it was solved.
+            notes: >-
+              {{ regex_replace(regex_replace(Left(Concat(LastN(Filter(Coalesce(steps.conversations, []) As c, Not(Coalesce(c.incoming, false))), 3) As c,
+              Coalesce(c.body_text, ""), " / "), 1200), "[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+[.][A-Za-z]{2,}", "[email]"),
+              "[+]?[0-9][0-9 ()/-]{8,}[0-9]", "[phone]") }}
+  - where: "{{ CountRows(steps.picked.similar) > 0 }}"
+  - name: suggestion
+    ai:
+      credential: model
+      system: >-
+        You help an IT agent with a new ticket. From how the similar tickets were solved, suggest in at most three
+        short sentences the first thing to try. Say so plainly when the solved tickets do not help.
+      prompt: >-
+        {{ "New ticket:" & Char(10) & steps.masked.ticket & Char(10) & Char(10) & "Solved tickets and how:" & Char(10) &
+        Concat(steps.how_fixed As h, "#" & h.fix.ticket & " " & h.fix.subject & ": " & h.fix.notes, Char(10)) }}
+      max_tokens: 250
+    retry: { attempts: 2, wait: 15s }
+  - name: note
+    freshservice:
+      action: add_note
+      credential: freshservice
+      ticket_id: "{{ steps.ticket.id }}"
+      body: >-
+        {{ "<div><b>Suggested first step</b> (from similar solved tickets): " & htmlencode(Coalesce(steps.suggestion.text, "")) & "</div><div>Similar: " &
+        Concat(steps.how_fixed As h, "#" & h.fix.ticket & " " & htmlencode(Coalesce(h.fix.subject, "")), ", ") & "</div>" }}
+    retry: { attempts: 3, wait: 30s }

@@ -1,0 +1,116 @@
+format: 2
+name: Qualify new Intercom chat visitors and send the good ones a Calendly booking link
+description: >-
+  When a visitor (a lead, not a signed-in customer) writes in Intercom's Messenger, an agent answers in the chat and
+  asks your qualifying questions one at a time, remembering the conversation. When the answers fit, it sends a
+  one-time Calendly link to book a call; when they do not, it thanks them, points to your resources, and tags the
+  contact for nurture. After that it stays out of the conversation, and your team sees everything. It reads the
+  visitor's messages with email addresses and phone numbers taken out. Needs: an Intercom credential called
+  intercom (with the app's client secret as its webhook secret), a Calendly credential called calendly, and an AI
+  credential called model.
+category: Sales
+trigger:
+  intercom: { when: new_message, credential: intercom }
+# What a test runs on: a message as the trigger gives it.
+sample:
+  topic: conversation.user.created
+  conversation_id: "1295"
+  contact_id: 6650a1
+  text: "<p>Hi, do you plan delivery routes for a fleet of vans? We have about 40.</p>"
+  at: 1764752400
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the teammate the bot writes as, who fits, the questions, the Calendly event type,
+      # the nurture tag, and where people who do not fit can read more.
+      admin_id: '{{ "991" }}'
+      fits: '{{ "Delivery or service companies with at least 10 vehicles, in Europe or North America, planning routes by hand." }}'
+      questions: >-
+        {{ ["How many vehicles do you run?", "How do you plan routes today?", "Where do you operate?", "When would you like to have it running?"] }}
+      event_type: '{{ "https://api.calendly.com/event_types/AAAAAAAAAAAAAAAA" }}'
+      nurture_tag: '{{ "81" }}'
+      resources: '{{ "https://www.harbourworks.example/guides" }}'
+  - name: contact
+    intercom: { action: get_contact, credential: intercom, contact_id: "{{ contact_id }}" }
+    retry: { attempts: 3, wait: 10s }
+  # Leads only; and once a conversation is decided, the team has it.
+  - name: decided
+    javascript:
+      state: true
+      code: |
+        const done = (state && state.done) || [];
+        return { done, with_this: [...done, value.conversation_id].slice(-2000),
+                 skip: steps.contact.role !== "lead" || done.includes(value.conversation_id) };
+  - where: "{{ Not(steps.decided.skip) }}"
+  - name: said
+    javascript: |
+      return String(value.text || "").replace(/<br\s*\/?>|<\/p>/gi, "\n").replace(/<[^>]+>/g, " ").replace(/&nbsp;/g, " ").replace(/&amp;/g, "&")
+        .replace(/[\w.+-]+@[\w-]+(\.[\w-]+)+/g, "[email]").replace(/\+?\d[\d\s().-]{7,}\d/g, "[phone]").replace(/\s+/g, " ").trim().slice(0, 2000);
+  - name: agent
+    agent:
+      credential: model
+      instructions: >-
+        {{ "You answer new visitors in a company's website chat, briefly and warmly. Find out whether they fit: " &
+           steps.settings.fits & " Ask these questions, one at a time, in your own words, skipping any already answered: " &
+           Concat(steps.settings.questions, Value, " | ") & " Answer their questions about the product only in general
+           terms; never quote prices, discounts or dates. When you know enough, decide: qualified (they fit), not_fit, or
+           keep asking. Never ask for an email or phone number." }}
+      input: "{{ steps.said }}"
+      memory: { key: "{{ conversation_id }}", window: 16, forget_after: 7d }
+      output:
+        schema:
+          type: object
+          properties:
+            reply: { type: string, maxLength: 600 }
+            status: { type: string, enum: [asking, qualified, not_fit] }
+            reason: { type: string, maxLength: 200 }
+          required: [reply, status]
+      max_turns: 2
+    retry: { attempts: 2, wait: 10s }
+  - name: outcome
+    set:
+      status: '{{ Coalesce(steps.agent.json.status, "asking") }}'
+      reply: '{{ Coalesce(steps.agent.json.reply, "Thanks for your message - someone from the team will answer shortly.") }}'
+  - name: next
+    if:
+      when: '{{ steps.outcome.status = "qualified" }}'
+      then:
+        - name: link
+          calendly: { action: create_link, credential: calendly, event_type: "{{ steps.settings.event_type }}" }
+          retry: { attempts: 3, wait: 10s }
+        - name: book
+          intercom:
+            action: reply_to_conversation
+            credential: intercom
+            conversation_id: "{{ conversation_id }}"
+            admin_id: "{{ steps.settings.admin_id }}"
+            body: '{{ steps.outcome.reply & "<br><br>Choose a time for a call here: " & steps.link.booking_url }}'
+        - name: note_qualified
+          intercom: { action: reply_to_conversation, credential: intercom, conversation_id: "{{ conversation_id }}", admin_id: "{{ steps.settings.admin_id }}", note: true, body: '{{ "Qualified by the chat agent: " & Coalesce(steps.agent.json.reason, "") & ". A booking link was sent." }}' }
+      else:
+        - name: other
+          if:
+            when: '{{ steps.outcome.status = "not_fit" }}'
+            then:
+              - name: thanks
+                intercom:
+                  action: reply_to_conversation
+                  credential: intercom
+                  conversation_id: "{{ conversation_id }}"
+                  admin_id: "{{ steps.settings.admin_id }}"
+                  body: '{{ steps.outcome.reply & "<br><br>You may find these useful: " & steps.settings.resources }}'
+              - name: nurture
+                intercom: { action: tag_contact, credential: intercom, contact_id: "{{ contact_id }}", tag_id: "{{ steps.settings.nurture_tag }}" }
+              - name: note_not_fit
+                intercom: { action: reply_to_conversation, credential: intercom, conversation_id: "{{ conversation_id }}", admin_id: "{{ steps.settings.admin_id }}", note: true, body: '{{ "Not a fit, says the chat agent: " & Coalesce(steps.agent.json.reason, "") & ". Tagged for nurture." }}' }
+            else:
+              - name: ask
+                intercom:
+                  action: reply_to_conversation
+                  credential: intercom
+                  conversation_id: "{{ conversation_id }}"
+                  admin_id: "{{ steps.settings.admin_id }}"
+                  body: "{{ steps.outcome.reply }}"
+  - name: remember
+    state:
+      set: { done: '{{ If(steps.outcome.status = "asking", steps.decided.done, steps.decided.with_this) }}' }

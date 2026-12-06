@@ -1,0 +1,155 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Jotform: written by hand from Jotform's API documentation (https://api.jotform.com/docs/, read 2026-12-04): API
+# endpoints (api, eu-api and hipaa-api.jotform.com), authentication (the APIKEY header), the response shape
+# (responseCode, message, content, resultSet) and GET /user/forms, GET /form/{id}/questions, GET
+# /form/{id}/submissions (offset, limit up to 1000, filter with gt/lt/ne, orderby), GET /submission/{id}, GET and
+# POST /form/{id}/webhooks (webhookURL) and DELETE /form/{id}/webhooks/{whid}. Labels are our own words.
+format: 2
+app: jotform
+name: Jotform
+category: forms
+description: "Jotform forms and their submissions: each new submission, read with every answer by its question; forms, questions and the webhooks a form posts to."
+docs: https://api.jotform.com/docs/
+hosts: [api.jotform.com, eu-api.jotform.com, hipaa-api.jotform.com]
+base_url: 'https://{{ If(Lower(Coalesce(credential.region, "")) = "eu", "eu-api", If(Lower(Coalesce(credential.region, "")) = "hipaa", "hipaa-api", "api")) }}.jotform.com'
+sign_in:
+  - id: jotform
+    label: An API key
+    fields:
+      - { name: api_key, label: "An API key (My Account, API, Create New Key)", secret: true }
+      - { name: region, label: "eu for an account kept in the EU, hipaa for a HIPAA account (empty for the others)", optional: true }
+    headers: { APIKEY: "{{ credential.api_key }}" }
+# Jotform gives answers, questions and webhooks as records keyed by number: they are listed in that number's order
+# (the digits list below makes 0 to 99; numbers of three digits follow). Jotform's refusals: the status, and {responseCode, message, content: ""}.
+error: "status >= 400 && type(value) == map && has(value.message) && value.message != '' ? value.message : (status >= 400 ? 'Jotform refused it' : null)"
+default_action: list_submissions
+actions:
+  list_submissions:
+    label: List a form's submissions
+    description: >-
+      A form's submissions, every page, each with every answer as a list - its question's id, name and label, its
+      type and the answer as text. Only those after a time or since a submission, if you say; or by a filter of
+      Jotform's own, such as {"status:ne":"DELETED"}.
+    method: GET
+    path: "/form/{{ input.form_id }}/submissions"
+    inputs:
+      - &form { name: form_id, label: "The form's id (the number in its address)", required: true }
+      - { name: after, label: "Only those sent after this time, in the account's time zone (2026-12-01 00:00:00)" }
+      - { name: filter, label: "Or a filter of Jotform's own, such as {\"id:gt\":\"237955080346633702\"}" }
+      - { name: orderby, label: "Ordered by id, created_at, status, new, flag or updated_at" }
+    query:
+      limit: "1000"
+      filter: '{{ If(Not(IsBlank(input.filter)), input.filter, If(IsBlank(input.after), Blank(), "{""created_at:gt"":""" & input.after & """}")) }}'
+      orderby: "{{ input.orderby }}"
+    items: &submissions >-
+      has(value.content) && type(value.content) == list ? value.content.map(s, {
+        'id': s.id, 'form_id': has(s.form_id) ? s.form_id : null, 'created_at': has(s.created_at) ? s.created_at : null,
+        'updated_at': has(s.updated_at) ? s.updated_at : null, 'status': has(s.status) ? s.status : null,
+        'new': 'new' in s ? s['new'] == '1' : null,
+        'answers': has(s.answers) && type(s.answers) == map ? (['0','1','2','3','4','5','6','7','8','9'].map(a, ['0','1','2','3','4','5','6','7','8','9'].map(b, a + b).join(',')).join(',').split(',').map(p, string(int(p))).filter(q, q in s.answers) + s.answers.map(k, k).filter(k, size(k) > 2)).map(k, {
+          'id': k, 'name': has(s.answers[k].name) ? s.answers[k].name : null, 'label': has(s.answers[k].text) ? s.answers[k].text : null,
+          'type': has(s.answers[k].type) ? s.answers[k].type : null,
+          'value': has(s.answers[k].prettyFormat) ? string(s.answers[k].prettyFormat)
+            : (!has(s.answers[k].answer) ? null : (type(s.answers[k].answer) == string ? s.answers[k].answer
+            : (type(s.answers[k].answer) == list ? s.answers[k].answer.join(', ') : null)))}) : []}) : []
+    next: "has(value.resultSet) && value.resultSet.count >= value.resultSet.limit && value.resultSet.limit > 0 ? {'offset': string(value.resultSet.offset + value.resultSet.limit)} : null"
+    max_pages: 20
+    output: { id: text, form_id: text, created_at: text, updated_at: text, status: text, new: boolean, answers: list }
+  get_submission:
+    label: Read a submission
+    description: A submission with every answer as a list - its question's id, name and label, its type and the answer as text - and the raw answers Jotform gave.
+    method: GET
+    path: "/submission/{{ input.submission_id }}"
+    inputs:
+      - { name: submission_id, label: "The submission's id", required: true }
+    result: >-
+      {'id': value.content.id, 'form_id': has(value.content.form_id) ? value.content.form_id : null,
+       'created_at': has(value.content.created_at) ? value.content.created_at : null,
+       'updated_at': has(value.content.updated_at) ? value.content.updated_at : null,
+       'status': has(value.content.status) ? value.content.status : null,
+       'answers': has(value.content.answers) && type(value.content.answers) == map ? (['0','1','2','3','4','5','6','7','8','9'].map(a, ['0','1','2','3','4','5','6','7','8','9'].map(b, a + b).join(',')).join(',').split(',').map(p, string(int(p))).filter(q, q in value.content.answers) + value.content.answers.map(k, k).filter(k, size(k) > 2)).map(k, {
+          'id': k, 'name': has(value.content.answers[k].name) ? value.content.answers[k].name : null, 'label': has(value.content.answers[k].text) ? value.content.answers[k].text : null,
+          'type': has(value.content.answers[k].type) ? value.content.answers[k].type : null,
+          'value': has(value.content.answers[k].prettyFormat) ? string(value.content.answers[k].prettyFormat)
+            : (!has(value.content.answers[k].answer) ? null : (type(value.content.answers[k].answer) == string ? value.content.answers[k].answer
+            : (type(value.content.answers[k].answer) == list ? value.content.answers[k].answer.join(', ') : null)))}) : [],
+       'raw_answers': has(value.content.answers) ? value.content.answers : {}}
+    output: { id: text, form_id: text, created_at: text, updated_at: text, status: text, answers: list, raw_answers: record }
+  list_forms:
+    label: List forms
+    description: The account's forms, each with its id, title, status, address and how many submissions it has (and has unread).
+    method: GET
+    path: /user/forms
+    inputs:
+      - { name: filter, label: "A filter of Jotform's own, such as {\"status\":\"ENABLED\"}" }
+    query: { limit: "1000", filter: "{{ input.filter }}" }
+    items: "has(value.content) && type(value.content) == list ? value.content : []"
+    next: "has(value.resultSet) && value.resultSet.count >= value.resultSet.limit && value.resultSet.limit > 0 ? {'offset': string(value.resultSet.offset + value.resultSet.limit)} : null"
+    max_pages: 10
+    output: { id: text, title: text, status: text, url: text, count: text, new: text, created_at: text, updated_at: text, last_submission: text }
+  list_questions:
+    label: List a form's questions
+    description: The form's questions in order, each with its id, name, label and type - what a submission's answers are keyed by.
+    method: GET
+    path: "/form/{{ input.form_id }}/questions"
+    inputs: [*form]
+    items: >-
+      has(value.content) && type(value.content) == map ? (['0','1','2','3','4','5','6','7','8','9'].map(a, ['0','1','2','3','4','5','6','7','8','9'].map(b, a + b).join(',')).join(',').split(',').map(p, string(int(p))).filter(q, q in value.content) + value.content.map(k, k).filter(k, size(k) > 2)).map(k, {
+        'id': k, 'name': has(value.content[k].name) ? value.content[k].name : null,
+        'label': has(value.content[k].text) ? value.content[k].text : null,
+        'type': has(value.content[k].type) ? value.content[k].type : null,
+        'order': has(value.content[k].order) ? int(value.content[k].order) : null,
+        'required': has(value.content[k].required) ? value.content[k].required == 'Yes' : null}) : []
+    output: { id: text, name: text, label: text, type: text, order: number, required: boolean }
+  list_webhooks:
+    label: List a form's webhooks
+    description: The addresses the form posts each new submission to, with each one's id.
+    method: GET
+    path: "/form/{{ input.form_id }}/webhooks"
+    inputs: [*form]
+    items: "has(value.content) && type(value.content) == map ? (['0','1','2','3','4','5','6','7','8','9'].map(a, ['0','1','2','3','4','5','6','7','8','9'].map(b, a + b).join(',')).join(',').split(',').map(p, string(int(p))).filter(q, q in value.content) + value.content.map(k, k).filter(k, size(k) > 2)).map(k, {'id': k, 'url': value.content[k]}) : []"
+    output: { id: text, url: text }
+  add_webhook:
+    label: Add a webhook to a form
+    description: An address the form posts each new submission to (form fields formID, submissionID and rawRequest, the answers as JSON). Jotform does not sign what it posts.
+    write: true
+    method: POST
+    path: "/form/{{ input.form_id }}/webhooks"
+    body: form
+    inputs:
+      - *form
+      - { name: url, label: "The address to post to", required: true }
+    send: { webhookURL: "{{ input.url }}" }
+    items: "has(value.content) && type(value.content) == map ? (['0','1','2','3','4','5','6','7','8','9'].map(a, ['0','1','2','3','4','5','6','7','8','9'].map(b, a + b).join(',')).join(',').split(',').map(p, string(int(p))).filter(q, q in value.content) + value.content.map(k, k).filter(k, size(k) > 2)).map(k, {'id': k, 'url': value.content[k]}) : []"
+    output: { id: text, url: text }
+  delete_webhook:
+    label: Remove a webhook from a form
+    write: true
+    method: DELETE
+    path: "/form/{{ input.form_id }}/webhooks/{{ input.webhook_id }}"
+    description: An address taken off the form, by its id (List a form's webhooks); the form's other webhooks stay.
+    inputs:
+      - *form
+      - { name: webhook_id, label: "The webhook's id", required: true }
+    items: "has(value.content) && type(value.content) == map ? (['0','1','2','3','4','5','6','7','8','9'].map(a, ['0','1','2','3','4','5','6','7','8','9'].map(b, a + b).join(',')).join(',').split(',').map(p, string(int(p))).filter(q, q in value.content) + value.content.map(k, k).filter(k, size(k) > 2)).map(k, {'id': k, 'url': value.content[k]}) : []"
+    output: { id: text, url: text }
+triggers:
+  new_submission:
+    label: A new submission
+    description: >-
+      Each new submission of a form, with every answer by its question, checked for every few minutes. The first check
+      notes what is there and runs nothing.
+    inputs:
+      - *form
+    poll:
+      method: GET
+      path: "/form/{{ input.form_id }}/submissions"
+      # The last two days' submissions (created_at is in the account's time zone), every page; those seen are not run again.
+      query:
+        limit: "1000"
+        filter: '{{ If(IsBlank(input.now), Blank(), "{""created_at:gt"":""" & format_time(add_time(input.now, -2, "days"), "%Y-%m-%d %H:%M:%S") & """}") }}'
+      items: *submissions
+      next: "has(value.resultSet) && value.resultSet.count >= value.resultSet.limit && value.resultSet.limit > 0 ? {'offset': string(value.resultSet.offset + value.resultSet.limit)} : null"
+      id: item.id
+      every: 5m

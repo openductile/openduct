@@ -1,0 +1,77 @@
+format: 2
+name: Start a CrewAI crew from a request and file its report in Notion
+description: >-
+  A request - from a form, your intranet or another tool - starts your research crew on CrewAI with its topic and
+  market. The crew runs on CrewAI for as long as it needs; when it has finished it calls back, and its report is
+  filed as a page in your Notion database, titled "Report - " and the day, with the topic, who asked, and the
+  crew's whole output laid out as headings, lists and paragraphs. A crew that fails, or has not finished within
+  three hours, is filed too, saying so, so no request goes missing. The request's topic and market go to the crew,
+  whose agents use the models you set for them on CrewAI - not who asked. Needs: a CrewAI credential called crewai
+  (the deployed crew's address and token), and a Notion credential called notion (an integration the database is
+  shared with, which has the properties Name, Topic, Requested by and Status).
+category: AI
+trigger:
+  # Left empty here: each workflow made from the template is given a token of its own.
+  webhook: { token: "" }
+# What a test runs on: a request as your form sends it.
+sample:
+  topic: Oat milk for cafes
+  market: Germany
+  requested_by: Ana Berg
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the Notion database's id (in its address).
+      database_id: '{{ "8a1c3e5f7b9d4f2a8c6e0b1d3f5a7c9e" }}'
+  - where: '{{ Not(IsBlank(Trim(Coalesce(value.topic, "")))) }}'
+  # The crew starts, and calls the step below when it has finished.
+  - name: started
+    crewai:
+      action: kickoff
+      credential: crewai
+      # The crew's own inputs, by the names it has (The crew's inputs lists them).
+      inputs: '{{ { topic: Trim(value.topic), market: Coalesce(value.market, "") } }}'
+      crew_webhook_url: "{{ links.finished }}"
+    retry: { attempts: 3, wait: 30s }
+  - name: finished
+    wait: { webhook: true, timeout: 3h, on_timeout: continue }
+  - name: run
+    crewai: { action: get_status, credential: crewai, kickoff_id: "{{ steps.started.kickoff_id }}" }
+    retry: { attempts: 3, wait: 30s }
+  - name: outcome
+    set:
+      status: '{{ If(steps.run.status = "completed", "Done", If(steps.run.state = "FAILED", "Failed", "Not finished")) }}'
+      title: '{{ "Report - " & format_time(Now(), "%d %b %Y") }}'
+  # The crew's output (Markdown) as Notion blocks: headings, list items and paragraphs, at most 100.
+  - name: blocks
+    javascript: |
+      const rt = (t) => [{ type: "text", text: { content: String(t).slice(0, 2000) } }];
+      const block = (type, t) => ({ object: "block", type, [type]: { rich_text: rt(t) } });
+      let text = "";
+      if (steps.outcome.status === "Done") text = String(((steps.run || {}).result || {}).output || "The crew gave no output.");
+      else if (steps.outcome.status === "Failed") text = "The crew failed: " + String((steps.run || {}).status || "no reason given");
+      else text = "The crew had not finished after three hours. Its run is " + steps.started.kickoff_id + " - look it up on CrewAI.";
+      const out = [];
+      for (const raw of text.split("\n")) {
+        const line = raw.trimEnd();
+        if (!line.trim()) continue;
+        let m;
+        if ((m = line.match(/^(#{1,3})\s+(.*)$/))) out.push(block("heading_" + m[1].length, m[2]));
+        else if ((m = line.match(/^\s*[-*+]\s+(.*)$/))) out.push(block("bulleted_list_item", m[1]));
+        else if ((m = line.match(/^\s*\d+[.)]\s+(.*)$/))) out.push(block("numbered_list_item", m[1]));
+        else for (let i = 0; i < line.length; i += 2000) out.push(block("paragraph", line.slice(i, i + 2000)));
+      }
+      if (out.length > 100) { out.length = 99; out.push(block("paragraph", "(The rest of the report is on CrewAI, run " + steps.started.kickoff_id + ".)")); }
+      return { list: out };
+  - name: page
+    notion:
+      action: add_page
+      credential: notion
+      database_id: "{{ steps.settings.database_id }}"
+      properties: >-
+        {{ { Name: { title: [ { text: { content: steps.outcome.title } } ] },
+             Topic: { rich_text: [ { text: { content: Left(Trim(value.topic) & If(IsBlank(value.market), "", " - " & value.market), 1900) } } ] },
+             'Requested by': { rich_text: [ { text: { content: Left(Coalesce(value.requested_by, ""), 200) } } ] },
+             Status: { select: { name: steps.outcome.status } } } }}
+      content: "{{ steps.blocks.list }}"
+    retry: { attempts: 3, wait: 30s }

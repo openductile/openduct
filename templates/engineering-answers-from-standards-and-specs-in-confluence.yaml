@@ -1,0 +1,108 @@
+format: 2
+name: Answer engineering questions from standards and specs
+description: >-
+  A chat for your engineers that answers from your standards and internal specifications kept in Confluence, quoting
+  the clause it rests on and the document's revision - "WS-104 4.2 Bolt torque, rev C: 45 Nm for M10 ..." - so the
+  answer can be checked and cited in a drawing or a report. The question's main words are searched across the
+  specification spaces; the best pages are read, cut into their numbered sections at the headings, and the sections
+  sharing most words with the question are given to a model, which answers from them alone and names the clause
+  and revision of each. The revision is the one in the page's title ("Rev C") or, without one, the page's Confluence
+  version. When no section answers it, it says so. Only the question (email addresses and phone numbers hidden) and
+  the sections' text go to the model. Needs: a Confluence credential called confluence, and an AI credential called
+  model.
+category: Engineering
+trigger:
+  chat:
+    texts: { title: Standards and specs, welcome: "Ask about a standard, a spec or a tolerance.", placeholder: "e.g. torque for M10 flange bolts" }
+    history: 4
+# What a test runs on: a message as the chat gives it.
+sample:
+  message: What torque do we use for M10 bolts on the pump flanges, and do they need thread locker?
+  session: 9a1b2c3d-4e5f-4a6b-8c7d-0e1f2a3b4c5d
+  history: []
+  person: {}
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the spaces your standards and specs are in, how many documents and sections an
+      # answer reads.
+      spaces: '{{ ["STD", "SPEC"] }}'
+      pages: "{{ 4 }}"
+      sections: "{{ 6 }}"
+  - name: question
+    set:
+      text: >-
+        {{ Left(regex_replace(regex_replace(value.message, "[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+[.][A-Za-z]{2,}", "[email]"),
+        "[+]?[0-9][0-9 ()/-]{7,}[0-9]", "[phone]"), 1500) }}
+  - name: words
+    set:
+      list: >-
+        {{ FirstN(Distinct(Filter(Split(Trim(regex_replace(Lower(steps.question.text), "[^\p{L}\p{N}]+", " ")), " "),
+        And(Len(Value) > 1, Not(Value in ["the", "and", "what", "how", "for", "with", "this", "that", "does", "from", "have", "our", "use", "need", "they", "not", "can", "when", "are", "was", "which", "on", "of", "to", "do", "we", "in", "is", "it", "a"])))), 8) }}
+  - where: "{{ CountRows(steps.words.list) > 0 }}"
+  - name: found
+    confluence:
+      action: search
+      credential: confluence
+      cql: >-
+        {{ "space in (" & Concat(steps.settings.spaces, """" & Value & """", ", ") & ") AND type = page AND (" &
+        Concat(steps.words.list, "text ~ """ & Value & """", " OR ") & ")" }}
+      limit: "{{ steps.settings.pages }}"
+    retry: { attempts: 3, wait: 10s }
+  - name: read
+    for_each:
+      items: "{{ FirstN(Coalesce(steps.found, []), steps.settings.pages) }}"
+      steps:
+        - name: page
+          confluence: { action: get_page, credential: confluence, page_id: "{{ item.id }}" }
+          retry: { attempts: 3, wait: 10s }
+  # Each document cut at its headings into sections ("4.2 Bolt torque"), the ones sharing most words with the question kept.
+  - name: clauses
+    javascript: |
+      const text = (h) => String(h || "").replace(/<li[^>]*>/g, "\n- ").replace(/<(br|\/p|\/div|\/tr|\/td|\/th)[^>]*>/g, "\n")
+        .replace(/<[^>]+>/g, " ").replace(/&nbsp;/g, " ").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"')
+        .replace(/&amp;/g, "&").replace(/[ \t]+/g, " ").replace(/\n\s*\n+/g, "\n").trim();
+      const words = steps.words.list;
+      const out = [];
+      for (const r of steps.read || []) {
+        const p = r.page || {};
+        if (!p.id) continue;
+        const rev = (p.title.match(/\b[Rr]ev(?:ision)?\.?\s*([A-Z0-9][A-Z0-9.]*)\b/) || [])[1] || ("v" + ((p.version || {}).number || 1));
+        const standard = p.title.replace(/[\s,-]*\b[Rr]ev(?:ision)?\.?\s*[A-Z0-9][A-Z0-9.]*\b/, "").trim();
+        const url = ((p._links || {}).base || "") + ((p._links || {}).webui || "");
+        const parts = String(((p.body || {}).storage || {}).value || "").split(/(?=<h[1-4][^>]*>)/);
+        for (const part of parts) {
+          const head = (part.match(/^<h[1-4][^>]*>([\s\S]*?)<\/h[1-4]>/) || [])[1];
+          const heading = head ? text(head) : "";
+          const body = text(head ? part.slice(part.indexOf(">", part.indexOf("</h")) + 1) : part);
+          if (body.length < 20) continue;
+          const clause = (heading.match(/^(\d+(?:\.\d+)*)/) || [])[1] || heading.slice(0, 60) || "(no heading)";
+          const low = (heading + " " + body).toLowerCase();
+          out.push({ standard, clause, title: heading.replace(/^\d+(?:\.\d+)*\.?\s*/, ""), revision: rev, url, text: body.slice(0, 2500),
+            score: words.filter((w) => low.includes(w)).length });
+        }
+      }
+      return out.filter((c) => c.score > 0).sort((a, b) => b.score - a.score).slice(0, steps.settings.sections)
+        .map((c, i) => ({ n: i + 1, standard: c.standard, clause: c.clause, title: c.title, revision: c.revision, url: c.url, text: c.text }));
+  - name: answer
+    ai:
+      credential: model
+      system: >-
+        You answer an engineer's question from the clauses of standards and specifications given, numbered, each with
+        its document, clause number and revision. Answer only from them, exactly - values, units and tolerances as
+        written - and after each statement put the clause's number in brackets, like [2]. If two clauses disagree, say
+        so. If none answers the question, say plainly that the documents searched do not cover it; never answer from
+        general knowledge.
+      messages: "{{ value.history }}"
+      prompt: >-
+        {{ "Question: " & steps.question.text & Char(10) & Char(10) &
+        If(CountRows(steps.clauses) = 0, "No clause was found for it.",
+        Concat(steps.clauses, "Clause [" & n & "] " & standard & " " & clause & " " & title & " (rev " & revision & "):" & Char(10) & text, Char(10) & Char(10))) }}
+      temperature: 0
+      max_tokens: 700
+    retry: { attempts: 2, wait: 10s }
+  - name: reply
+    set:
+      text: >-
+        {{ steps.answer.text & If(CountRows(steps.clauses) = 0, "", Char(10) & Char(10) & "Clauses:" & Char(10) &
+        Concat(steps.clauses As c, "[" & c.n & "] " & c.standard & " " & c.clause & " " & c.title & " rev " & c.revision & " - " & c.url, Char(10))) }}

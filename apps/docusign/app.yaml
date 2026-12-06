@@ -1,0 +1,142 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# DocuSign: written by hand from DocuSign's eSignature REST API v2.1 reference and its platform pages
+# (https://developers.docusign.com, read 2026-12-04): Authorization Code Grant, User Info, Envelopes, EnvelopeRecipients,
+# EnvelopeDocuments, EnvelopeFormData, and Connect's JSON SIM messages and HMAC. Labels and descriptions are our own words.
+format: 2
+app: docusign
+name: DocuSign
+category: documents
+description: "Envelopes sent for signature in DocuSign: their status, signers, filled-in fields and signed documents, and Connect's events."
+docs: https://developers.docusign.com/docs/esign-rest-api/reference/
+hosts: ["*.docusign.net"]
+# The account's own address: from the sign-in's user info (its default account's base_uri and account_id).
+base_url: "https://{{ credential.server }}/restapi/v2.1/accounts/{{ credential.account_id }}"
+sign_in:
+  - id: docusign
+    label: Sign in with DocuSign
+    oauth2:
+      authorize: https://account.docusign.com/oauth/auth
+      token: https://account.docusign.com/oauth/token
+      scopes: [signature, extended]
+      client_auth: basic
+      after_connect:
+        url: https://account.docusign.com/oauth/userinfo
+        keep:
+          account_id: "value.accounts.filter(a, a.is_default)[0].account_id"
+          server: "value.accounts.filter(a, a.is_default)[0].base_uri.split('/')[2]"
+    headers: { Authorization: "Bearer {{ credential.access_token }}" }
+  - id: docusign_developer
+    label: Sign in with DocuSign (a developer account)
+    oauth2:
+      authorize: https://account-d.docusign.com/oauth/auth
+      token: https://account-d.docusign.com/oauth/token
+      scopes: [signature, extended]
+      client_auth: basic
+      after_connect:
+        url: https://account-d.docusign.com/oauth/userinfo
+        keep:
+          account_id: "value.accounts.filter(a, a.is_default)[0].account_id"
+          server: "value.accounts.filter(a, a.is_default)[0].base_uri.split('/')[2]"
+    headers: { Authorization: "Bearer {{ credential.access_token }}" }
+  - id: docusign_connect
+    label: "Connect's HMAC key (for its events only)"
+    fields:
+      - { name: hmac_key, label: "The HMAC key (Settings - Connect - Connect Keys)", secret: true }
+error: "has(value.message) ? value.message + (has(value.errorCode) ? ' (' + value.errorCode + ')' : '') : null"
+actions:
+  get_envelope:
+    label: Look up an envelope
+    description: "An envelope's status (created, sent, delivered, completed, declined, voided), subject, sender and times, with its signers and documents."
+    method: GET
+    path: "/envelopes/{{ input.envelope_id }}"
+    inputs:
+      - { name: envelope_id, label: "The envelope's id", required: true }
+    query: { include: "recipients,documents" }
+    output: &envelope
+      envelopeId: text
+      status: text
+      emailSubject: text
+      emailBlurb: text
+      createdDateTime: text
+      sentDateTime: text
+      deliveredDateTime: text
+      completedDateTime: text
+      declinedDateTime: text
+      voidedDateTime: text
+      voidedReason: text
+      statusChangedDateTime: text
+      sender: record
+      recipients: record
+      envelopeDocuments: list
+  list_envelopes:
+    label: List envelopes
+    description: "The account's envelopes changed since a time, of some statuses or by words in their subject; up to 1,000."
+    method: GET
+    path: /envelopes
+    inputs:
+      - { name: from_date, label: "Changed since (such as 2026-11-01T00:00:00Z)", required: true }
+      - { name: to_date, label: "Changed until (now by default)" }
+      - { name: status, label: "Only these statuses, with commas: created, sent, delivered, completed, declined, voided" }
+      - { name: search_text, label: "Only those with these words in the subject, sender or recipients" }
+    query:
+      from_date: "{{ input.from_date }}"
+      to_date: "{{ input.to_date }}"
+      status: "{{ input.status }}"
+      search_text: "{{ input.search_text }}"
+      count: "100"
+    items: "has(value.envelopes) && value.envelopes != null ? value.envelopes : []"
+    next: "has(value.nextUri) && value.nextUri != null && value.nextUri != '' ? {'start_position': int(value.endPosition) + 1} : null"
+    max_pages: 10
+    output: *envelope
+  list_recipients:
+    label: "List an envelope's recipients"
+    description: "Who signs, approves or gets a copy - each one's name, email, status, and when they signed or declined."
+    method: GET
+    path: "/envelopes/{{ input.envelope_id }}/recipients"
+    inputs:
+      - { name: envelope_id, label: "The envelope's id", required: true }
+    output: { signers: list, carbonCopies: list, certifiedDeliveries: list, inPersonSigners: list, recipientCount: text, currentRoutingOrder: text }
+  get_form_data:
+    label: "Get the fields filled in on an envelope"
+    description: "What each signer wrote in the documents' fields (names, addresses, dates, check boxes), by the fields' names. Needs the account's setting that lets senders download form data."
+    method: GET
+    path: "/envelopes/{{ input.envelope_id }}/form_data"
+    inputs:
+      - { name: envelope_id, label: "The envelope's id", required: true }
+    output: { envelopeId: text, status: text, emailSubject: text, sentDateTime: text, formData: list, recipientFormData: list }
+  list_documents:
+    label: "List an envelope's documents"
+    description: "The documents in an envelope - their ids, names and page counts."
+    method: GET
+    path: "/envelopes/{{ input.envelope_id }}/documents"
+    inputs:
+      - { name: envelope_id, label: "The envelope's id", required: true }
+    output: { envelopeId: text, envelopeDocuments: list }
+  download_document:
+    label: Download a document
+    description: "One document of an envelope as a PDF, or all of them as one PDF (combined), with the certificate of completion when asked; kept by the run as a file."
+    method: GET
+    path: "/envelopes/{{ input.envelope_id }}/documents/{{ If(IsBlank(input.document_id), \"combined\", input.document_id) }}"
+    inputs:
+      - { name: envelope_id, label: "The envelope's id", required: true }
+      - { name: document_id, label: "The document's id (all of them as one PDF when empty)" }
+      - { name: certificate, label: "Add the certificate of completion (all documents only)", kind: boolean }
+    query: { certificate: "{{ If(input.certificate = true, \"true\", Blank()) }}" }
+    response: file
+    output: { name: text, type: text, size: number }
+triggers:
+  envelope_event:
+    label: An envelope event
+    description: "Each event Connect sends for the account's envelopes - sent, delivered, completed, declined, voided - as JSON, signed with an HMAC key."
+    inputs:
+      - { name: events, label: "Which events, with commas (such as envelope-completed)", required: true }
+    webhook:
+      setup: >-
+        In DocuSign's Settings - Connect, add a custom configuration: this address as its URL, the data format REST
+        v2.1 (JSON, sent individually), the envelope events you want, and Include HMAC signature on. Make a key under
+        Connect Keys and put it in a DocuSign credential's HMAC key.
+      signature: { header: x-docusign-signature-1, encoding: base64 }
+      secret: hmac_key
+      id: "value.data.envelopeId + '/' + value.event + '/' + value.generatedDateTime"
+      only: "value.event in input.events.split(',').map(e, e.trim())"

@@ -49,7 +49,8 @@ The searches give at most 10 pages of 30, as Freshdesk does.
 
 ## Tested
 
-Recorded exchanges from Freshdesk's documented requests and answers (`tests/`), with made-up data. Not run against a
-live Freshdesk account.
+Not run against a live account; tested against recorded exchanges.
 
-Triggers are tested with recorded exchanges (`tests/trigger_*.yaml`); none was run against a live account.
+Recorded exchanges from Freshdesk's documented requests and answers (`tests/`), with made-up data.
+
+Triggers are tested with recorded exchanges (`tests/trigger_*.yaml`).

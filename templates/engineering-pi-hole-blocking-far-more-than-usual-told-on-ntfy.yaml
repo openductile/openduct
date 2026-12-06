@@ -1,0 +1,59 @@
+format: 2
+name: Tell you when Pi-hole blocks far more than usual
+description: >-
+  Every evening the workflow compares what Pi-hole blocked in the last 24 hours with the daily average of the seven
+  days before. When it blocked more than twice the usual - often a device on the network that has started calling
+  home, tracking or worse, or a new app full of ads - a push notification on ntfy says how many against the usual,
+  the share of all queries blocked, and the five domains blocked most today, so you can look at the device asking for
+  them. A quiet day sends nothing, and so does a day with too few blocks to matter. Nothing is sent to a model. Needs:
+  a Pi-hole credential called pihole (its address and an app password; Pi-hole v6) and an ntfy credential called ntfy.
+category: Engineering
+trigger:
+  schedule: { every: day, at: "20:00", timezone: Europe/London }
+# What a test runs on: the time the schedule was due.
+sample:
+  scheduled_at: "2026-12-04T20:00:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the ntfy topic, how many times the usual counts as far more, and the fewest
+      # blocks worth a notification.
+      topic: '{{ "home-network" }}'
+      times_usual: '{{ 2 }}'
+      at_least: '{{ 500 }}'
+  - name: window
+    set:
+      now: '{{ to_unix(Now()) }}'
+      day_ago: '{{ to_unix(add_time(Now(), -1, "days")) }}'
+      week_before: '{{ to_unix(add_time(Now(), -8, "days")) }}'
+  - name: today
+    pihole: { action: summary_between, credential: pihole, from: "{{ steps.window.day_ago }}", until: "{{ steps.window.now }}" }
+    retry: { attempts: 3, wait: 30s }
+  - name: last7
+    pihole: { action: summary_between, credential: pihole, from: "{{ steps.window.week_before }}", until: "{{ steps.window.day_ago }}" }
+    retry: { attempts: 3, wait: 30s }
+  - name: compare
+    set:
+      blocked_today: '{{ Coalesce(steps.today.sum_blocked, 0) }}'
+      usual: '{{ Round(Coalesce(steps.last7.sum_blocked, 0) / 7, 0) }}'
+  - where: >-
+      {{ And(steps.compare.usual > 0, steps.compare.blocked_today >= steps.settings.at_least,
+      steps.compare.blocked_today > steps.settings.times_usual * steps.compare.usual) }}
+  - name: top
+    pihole: { action: top_domains, credential: pihole, blocked: true, count: 5 }
+    retry: { attempts: 3, wait: 30s }
+    on_error: continue
+  - name: tell
+    ntfy:
+      action: send
+      credential: ntfy
+      topic: "{{ steps.settings.topic }}"
+      title: '{{ "Pi-hole blocked " & Round(steps.compare.blocked_today / steps.compare.usual, 1) & " times the usual today" }}'
+      message: >-
+        {{ Text(steps.compare.blocked_today, "#,##0") & " blocked in the last 24 hours, against " & Text(steps.compare.usual, "#,##0") &
+        " a day the week before (" & Round(Coalesce(steps.today.percent_blocked, 0), 1) & "% of all queries)." &
+        If(CountRows(Coalesce(steps.top.domains, [])) = 0, "",
+        Char(10) & "Blocked most: " & Concat(steps.top.domains, domain & " (" & count & ")", ", ")) }}
+      priority: 4
+      tags: [warning]
+    retry: { attempts: 3, wait: 30s }

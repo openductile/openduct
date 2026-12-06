@@ -1,0 +1,86 @@
+format: 2
+name: Order tomorrow's visits by drive time with Google Maps
+description: >-
+  Each weekday evening at 6, tomorrow's visits in your Google Calendar - the events with an address - are given to
+  Google Maps, which puts them in the order that drives least, from your yard and back, in the traffic expected when
+  you leave. A short "Route for tomorrow" event is added to the calendar at your leaving time: the visits in that
+  order with each drive's minutes, the total driving time, a note when the booked times run in another order, and a
+  link that opens the whole route in Google Maps on the phone. The crew starts the day with the shortest round, and
+  the office sees the evening before when a visit should be moved. Days with fewer than two visits are passed over.
+  Nothing is sent to a model. Needs: a Google Calendar credential called calendar, and a Google Maps credential
+  called google_maps.
+category: Operations
+trigger:
+  schedule: { every: weekday, at: "18:00", timezone: America/Chicago }
+# What a test runs on: an event as this trigger gives it.
+sample:
+  scheduled_at: '2026-12-04T00:00:00Z'
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the calendar the visits are in (primary for your own, or its id), the address the
+      # day starts and ends at, the time the crew leaves, and your time zone.
+      calendar_id: '{{ "primary" }}'
+      base: '{{ "4 Quay Street, Springfield, IL 62704" }}'
+      leave_at: '{{ "07:30" }}'
+      zone: '{{ "America/Chicago" }}'
+  - name: day
+    set:
+      date: '{{ format_time(add_time(Now(), 1, "days"), "%Y-%m-%d", steps.settings.zone) }}'
+  - name: times
+    set:
+      from: '{{ format_time(parse_time(steps.day.date & " 00:00", "%Y-%m-%d %H:%M", steps.settings.zone), "%Y-%m-%dT%H:%M:%SZ", "UTC") }}'
+      to: '{{ format_time(add_time(parse_time(steps.day.date & " 00:00", "%Y-%m-%d %H:%M", steps.settings.zone), 1, "days"), "%Y-%m-%dT%H:%M:%SZ", "UTC") }}'
+      leave: '{{ parse_time(steps.day.date & " " & steps.settings.leave_at, "%Y-%m-%d %H:%M", steps.settings.zone) }}'
+  - name: events
+    google_calendar: { action: list_events, credential: calendar, calendar_id: "{{ steps.settings.calendar_id }}", from: "{{ steps.times.from }}", to: "{{ steps.times.to }}" }
+    retry: { attempts: 3, wait: 30s }
+  - name: visits
+    set:
+      list: >-
+        {{ ForAll(FirstN(Filter(Coalesce(steps.events, []) As e,
+            And(Not(IsBlank(e.location)), Not(IsBlank(e.start.dateTime)), Not(StartsWith(Coalesce(e.summary, ""), "Route for tomorrow")))), 25) As e,
+          { title: Coalesce(e.summary, "Visit"), location: e.location,
+            at: format_time(parse_time(e.start.dateTime), "%-I:%M %p", steps.settings.zone) }) }}
+  - where: "{{ CountRows(steps.visits.list) >= 2 }}"
+  - name: route
+    google_maps:
+      action: route
+      credential: google_maps
+      origin: "{{ steps.settings.base }}"
+      destination: "{{ steps.settings.base }}"
+      stops: "{{ ForAll(steps.visits.list As v, v.location) }}"
+      best_order: true
+      traffic: TRAFFIC_AWARE
+      departure_time: '{{ format_time(steps.times.leave, "%Y-%m-%dT%H:%M:%SZ", "UTC") }}'
+    retry: { attempts: 3, wait: 30s }
+  # The visits in the order that drives least, each with the drive to it, and the link to the whole route.
+  - name: plan
+    javascript: |
+      const visits = steps.visits.list, r = steps.route || {}, legs = r.legs || [];
+      const order = (r.stop_order && r.stop_order.length === visits.length) ? r.stop_order : visits.map((v, i) => i);
+      const lines = order.map((i, n) => (n + 1) + ". " + visits[i].at + " " + visits[i].title + " - " + visits[i].location +
+        (legs[n] ? " (" + legs[n].duration_minutes + " min drive)" : ""));
+      const back = legs[order.length] ? "Back to the yard: " + legs[order.length].duration_minutes + " min" : "";
+      const moved = order.some((i, n) => i !== n);
+      const min = Number(r.duration_minutes) || 0;
+      const total = (min >= 60 ? Math.floor(min / 60) + " h " : "") + (min % 60) + " min";
+      const enc = (s) => encodeURIComponent(String(s));
+      const link = "https://www.google.com/maps/dir/?api=1&travelmode=driving&origin=" + enc(steps.settings.base) +
+        "&destination=" + enc(steps.settings.base) + "&waypoints=" + order.map((i) => enc(visits[i].location)).join("%7C");
+      return {
+        title: "Route for tomorrow: " + visits.length + " visits, " + total + " driving",
+        text: lines.join("\n") + (back ? "\n" + back : "") + "\n\n" +
+          (moved ? "The booked times run in another order: the list above drives least.\n\n" : "") +
+          "Open the route in Google Maps: " + link,
+      };
+  - name: route_event
+    google_calendar:
+      action: add_event
+      credential: calendar
+      calendar_id: "{{ steps.settings.calendar_id }}"
+      title: "{{ steps.plan.title }}"
+      start: '{{ format_time(steps.times.leave, "%Y-%m-%dT%H:%M:%S%:z", steps.settings.zone) }}'
+      end: '{{ format_time(add_time(steps.times.leave, 15, "minutes"), "%Y-%m-%dT%H:%M:%S%:z", steps.settings.zone) }}'
+      description: "{{ steps.plan.text }}"
+    retry: { attempts: 3, wait: 30s }

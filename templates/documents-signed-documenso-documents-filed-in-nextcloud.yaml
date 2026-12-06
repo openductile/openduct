@@ -1,0 +1,63 @@
+format: 2
+name: File each signed Documenso document in Nextcloud
+description: >-
+  When everyone has signed a document in Documenso, its signed PDF is saved in your Nextcloud, in the folder you
+  choose, named by the month it was signed and its title - "Signed/2026-12 Lease - Flat 2B Lindenstr 4.pdf" - so
+  every signed contract is kept with your other files without downloading it by hand. A document made of several
+  files gets one PDF for each, with the file's name added. The folder must be there already; a file of the same
+  name is replaced. Nothing is sent to a model. Needs: a Documenso credential called documenso (an API key, the
+  webhook's secret, and your Documenso's address when it is your own; its webhook sends Document Completed to this
+  workflow) and a Nextcloud credential called nextcloud (its address, a user name and an app password).
+category: Documents
+trigger:
+  documenso: { when: document_event, credential: documenso }
+# What a test runs on: an event as Documenso's webhook sends it.
+sample:
+  event: DOCUMENT_COMPLETED
+  payload:
+    id: 118
+    envelopeId: envelope_k3Rt9xQp2mLc81Za
+    externalId: null
+    title: "Lease - Flat 2B, Lindenstr. 4"
+    status: COMPLETED
+    createdAt: "2026-12-01T09:00:00.000Z"
+    updatedAt: "2026-12-03T17:40:00.000Z"
+    completedAt: "2026-12-03T17:40:00.000Z"
+    teamId: 4
+    recipients:
+      - { id: 81, email: ana@flat.example, name: Ana Lima, role: SIGNER, signingStatus: SIGNED, signedAt: "2026-12-03T17:40:00.000Z" }
+  createdAt: "2026-12-03T17:40:01.000Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the Nextcloud folder the PDFs go in (from the top of your files; it must be there),
+      # and your time zone, for the month.
+      folder: '{{ "Signed" }}'
+      time_zone: '{{ "Europe/Berlin" }}'
+  - where: '{{ value.event = "DOCUMENT_COMPLETED" }}'
+  - name: document
+    documenso: { action: get_envelope, credential: documenso, envelope_id: "{{ value.payload.envelopeId }}" }
+    retry: { attempts: 3, wait: 30s }
+  # "2026-12 Lease - Flat 2B Lindenstr 4": the month signed and the title, without characters a file name should not hold.
+  - name: name
+    set:
+      text: >-
+        {{ format_time(Coalesce(steps.document.completedAt, value.payload.completedAt, Now()), "%Y-%m", steps.settings.time_zone) & " " &
+        Left(Trim(regex_replace(regex_replace(Coalesce(steps.document.title, value.payload.title, "Document"), "[^A-Za-z0-9 -]", ""), " +", " ")), 120) }}
+      several: "{{ CountRows(Coalesce(steps.document.envelopeItems, [])) > 1 }}"
+  - name: filed
+    for_each:
+      items: "{{ Coalesce(steps.document.envelopeItems, []) }}"
+      steps:
+        - name: pdf
+          documenso: { action: download_item, credential: documenso, item_id: "{{ item.id }}", version: signed }
+          retry: { attempts: 3, wait: 30s }
+        - name: saved
+          nextcloud:
+            action: upload_file
+            credential: nextcloud
+            path: >-
+              {{ steps.settings.folder & "/" & steps.name.text &
+              If(steps.name.several, " - " & Trim(regex_replace(regex_replace(item.title, "(?i)[.]pdf", ""), "[^A-Za-z0-9 -]", "")), "") & ".pdf" }}
+            file: "{{ steps.pdf }}"
+          retry: { attempts: 3, wait: 30s }

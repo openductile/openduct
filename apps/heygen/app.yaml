@@ -1,0 +1,135 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# HeyGen: written by hand from its API reference (v3), https://developers.heygen.com/docs - the create-video,
+# get-video, list-videos, list-avatar-looks, list-audio-voices, webhooks, webhook-events and webhook-retries pages,
+# with their OpenAPI (/openapi/external-api.json) - read 2026-12-04: an API key in the X-Api-Key header;
+# POST /v3/videos {type: avatar, avatar_id, script, voice_id, title, aspect_ratio, resolution, folder_id,
+# callback_url, callback_id} answered {data: {video_id, status}}; GET /v3/videos/{id} answered {data: {id, title,
+# status pending|processing|completed|failed, video_url, thumbnail_url, gif_url, captioned_video_url, subtitle_url,
+# duration, failure_code, failure_message, video_page_url}}; GET /v3/videos, /v3/avatars/looks and
+# /v3/models/audio/voices paged with limit and token, answered {data, has_more, next_token}; refusals as
+# {error: {code, message, param}}. Webhook endpoints: POST /v3/webhooks/endpoints {url, events} answered
+# {data: {endpoint_id, secret, ...}}, DELETE /v3/webhooks/endpoints/{id}; each delivery {event_type, event_data}
+# signed in the `signature` header, hex HMAC-SHA256 of the raw body, its event id in x-heygen-event-id. Labels and
+# descriptions are our own words.
+format: 2
+app: heygen
+name: HeyGen
+category: marketing
+description: "HeyGen's AI avatars speak a script on video: a video made from a script, its progress and download links read, your videos, avatars and voices listed, and a trigger for each video finished."
+docs: https://developers.heygen.com/docs
+hosts: [api.heygen.com]
+base_url: https://api.heygen.com
+sign_in:
+  - id: heygen_api_key
+    label: An API key
+    fields:
+      - { name: api_key, label: "An API key (HeyGen → Settings → API)", secret: true }
+    headers: { X-Api-Key: "{{ credential.api_key }}" }
+# HeyGen refuses with {"error": {"code": "...", "message": "...", "param": "..."}}.
+error: >-
+  status < 400 ? null
+  : (type(value) == map && has(value.error) && type(value.error) == map && has(value.error.message)
+      ? string(value.error.message) + (has(value.error.param) && value.error.param != null ? ' (' + string(value.error.param) + ')' : '')
+    : (type(value) == map && has(value.message) ? string(value.message) : null))
+actions:
+  create_video:
+    label: Make a video
+    description: "An avatar speaks a script on video - in the avatar's own voice or another; it renders in a few minutes, and the video is then read with Get a video (or the trigger fires). Uses your plan's API credits."
+    write: true
+    method: POST
+    path: /v3/videos
+    inputs:
+      - { name: avatar_id, label: "The avatar look's id (from List avatars)", required: true }
+      - { name: script, label: "What the avatar says", required: true }
+      - { name: voice_id, label: "A voice's id (the avatar's own voice by default)" }
+      - { name: title, label: "The video's title" }
+      - { name: aspect_ratio, label: "16:9 (the default), 9:16, 1:1, 4:5, 5:4 or auto" }
+      - { name: resolution, label: "720p (the default), 1080p or 4k" }
+      - { name: folder_id, label: "A folder's id to put it in" }
+      - { name: captions, label: "Make a subtitle file too", kind: boolean }
+      - { name: callback_url, label: "An address HeyGen calls when it is done (not signed)" }
+      - { name: callback_id, label: "Your own reference, given back with it" }
+    send:
+      type: avatar
+      avatar_id: "{{ input.avatar_id }}"
+      script: "{{ input.script }}"
+      voice_id: "{{ input.voice_id }}"
+      title: "{{ input.title }}"
+      aspect_ratio: "{{ input.aspect_ratio }}"
+      resolution: "{{ input.resolution }}"
+      folder_id: "{{ input.folder_id }}"
+      caption: '{{ If(input.captions = true, {file_format: "srt"}, Blank()) }}'
+      callback_url: "{{ input.callback_url }}"
+      callback_id: "{{ input.callback_id }}"
+    result: value.data
+    output: { video_id: text, status: text, resolution: text, resolution_note: text }
+  get_video:
+    label: Get a video
+    description: "A video's progress (pending, processing, completed or failed) and, once done, its download link, thumbnail, subtitles and length; the download link lasts a limited time, so save the file soon."
+    method: GET
+    path: "/v3/videos/{{ input.video_id }}"
+    inputs:
+      - { name: video_id, label: "The video's id", required: true }
+    result: value.data
+    output: &video { id: text, title: text, status: text, created_at: number, completed_at: number, video_url: text, thumbnail_url: text, gif_url: text, captioned_video_url: text, subtitle_url: text, duration: number, folder_id: text, failure_code: text, failure_message: text, video_page_url: text }
+  list_videos:
+    label: List videos
+    description: "Your videos, the newest first, by title or folder, each with its progress and links (up to 500)."
+    method: GET
+    path: /v3/videos
+    inputs:
+      - { name: title, label: "A title containing this" }
+      - { name: folder_id, label: "Only this folder" }
+    query: { title: "{{ input.title }}", folder_id: "{{ input.folder_id }}", limit: "100" }
+    items: value.data
+    next: "has(value.has_more) && value.has_more && has(value.next_token) && value.next_token != null ? {'token': value.next_token} : null"
+    max_pages: 5
+    output: *video
+  list_avatar_looks:
+    label: List avatars
+    description: "The avatar looks a video can use - HeyGen's own, or your workspace's - each with its id, picture, default voice and orientation."
+    method: GET
+    path: /v3/avatars/looks
+    inputs:
+      - { name: ownership, label: "public (HeyGen's) or private (yours); all by default" }
+      - { name: avatar_type, label: "studio_avatar, digital_twin or photo_avatar" }
+    query: { ownership: "{{ input.ownership }}", avatar_type: "{{ input.avatar_type }}", limit: "50" }
+    items: value.data
+    next: "has(value.has_more) && value.has_more && has(value.next_token) && value.next_token != null ? {'token': value.next_token} : null"
+    max_pages: 6
+    output: { id: text, name: text, avatar_type: text, group_id: text, preview_image_url: text, preview_video_url: text, gender: text, tags: list, default_voice_id: text, supported_api_engines: list, preferred_orientation: text, status: text }
+  list_voices:
+    label: List voices
+    description: "Voices to speak a script in - your workspace's, or HeyGen's own by language - each with its id and a sample to listen to."
+    method: GET
+    path: /v3/models/audio/voices
+    inputs:
+      - { name: type, label: "private (yours, the default) or public (HeyGen's)" }
+      - { name: language, label: "HeyGen's voices in this language (en, de, es ...)" }
+      - { name: gender, label: "male or female" }
+      - { name: query, label: "Words in the voice's name" }
+    query: { type: "{{ input.type }}", language: "{{ input.language }}", gender: "{{ input.gender }}", query: "{{ input.query }}", limit: "50" }
+    items: value.data
+    next: "has(value.has_more) && value.has_more && has(value.next_token) && value.next_token != null ? {'token': value.next_token} : null"
+    max_pages: 4
+    output: { voice_id: text, name: text, language: text, locale: text, gender: text, status: text, preview_audio_url: text, tags: list }
+triggers:
+  video_done:
+    label: A video finished
+    description: "Each avatar video that finished rendering - or failed - as HeyGen sends it: its kind (avatar_video.success or avatar_video.fail) and the video's id, download link, page and your own reference."
+    webhook:
+      signature: { header: signature, encoding: hex }
+      secret: webhook_secret
+      id: "headers['x-heygen-event-id']"
+      only: "has(value.event_type) && value.event_type in ['avatar_video.success', 'avatar_video.fail']"
+      event: value
+      register:
+        - method: POST
+          path: /v3/webhooks/endpoints
+          send:
+            url: "{{ input.address }}"
+            events: [avatar_video.success, avatar_video.fail]
+      keep: { webhook_secret: value.data.secret, webhook_id: value.data.endpoint_id }
+      unregister:
+        - { method: DELETE, path: "/v3/webhooks/endpoints/{{ input.registered.webhook_id }}" }

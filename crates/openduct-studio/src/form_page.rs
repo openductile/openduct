@@ -106,6 +106,8 @@ pub(crate) struct Filled<'a> {
     pub problems: &'a [(String, String)],
     /// Whether the page asks for the form's password.
     pub password: bool,
+    /// An approval's choice made already (`approve`, `reject`), from a messenger's button: only its button is shown.
+    pub choice: Option<&'a str>,
 }
 
 /// A form's page.
@@ -163,8 +165,29 @@ pub(crate) fn form_page(form: &Form, filled: &Filled<'_>) -> String {
              autocomplete=\"current-password\"></div>"
         );
     }
+    // Who answers: only those it names, signed in - said, never who they are.
+    if form.approval.as_ref().is_some_and(|a| !a.approvers.is_empty()) {
+        body.push_str(
+            "<p class=\"help\">Only the people this approval names may answer it, signed in to the studio in this \
+             browser: <a href=\"/\" target=\"_blank\" rel=\"noopener\">sign in</a> first if you have not.</p>",
+        );
+    }
     body.push_str("<div class=\"actions\">");
     match &form.approval {
+        // send and wait in a messenger: a button pressed there opens the page with its choice, sent with one press.
+        Some(approval) if matches!(filled.choice, Some("approve" | "reject")) => {
+            let (value, label) = if filled.choice == Some("approve") {
+                ("approve", &approval.approve)
+            } else {
+                ("reject", &approval.reject)
+            };
+            let _ = write!(
+                body,
+                "<button type=\"submit\" name=\"_decision\" value=\"{value}\" class=\"{value}\">{}</button>\
+                 <a href=\"?\" class=\"help\">Choose again</a>",
+                escape(label)
+            );
+        }
         Some(approval) => {
             let _ = write!(
                 body,
@@ -179,6 +202,12 @@ pub(crate) fn form_page(form: &Form, filled: &Filled<'_>) -> String {
         }
     }
     body.push_str("</div></form>");
+    // Keep nothing: said where it is sent.
+    if !openduct_flow::keep_values::keeps() {
+        body.push_str(
+            "<p class=\"help\">What you send here is used once and not kept: this service keeps no record values.</p>",
+        );
+    }
     page(&form.title, &body, "")
 }
 
@@ -411,6 +440,33 @@ mod tests {
     }
 
     #[test]
+    fn a_choice_made_in_a_messenger_shows_its_button_alone() {
+        let mut approval = form();
+        approval.approval = Some(openduct_flow::forms::Approval {
+            approve: "Yes".to_owned(),
+            reject: "No".to_owned(),
+            comment: true,
+            approvers: Vec::new(),
+        });
+        let shown = |choice| {
+            form_page(
+                &approval,
+                &Filled {
+                    token: "t",
+                    choice,
+                    ..Filled::default()
+                },
+            )
+        };
+        let chosen = shown(Some("reject"));
+        assert!(chosen.contains("value=\"reject\"") && !chosen.contains("value=\"approve\""));
+        assert!(chosen.contains("Choose again") && chosen.contains("name=\"_comment\""));
+        let both = shown(None);
+        assert!(both.contains("value=\"reject\"") && both.contains("value=\"approve\""));
+        assert_eq!(shown(Some("maybe")), both, "only approve or reject is a choice");
+    }
+
+    #[test]
     fn nothing_typed_becomes_markup() {
         let values = vec![("who".to_owned(), "\"><script>x</script>".to_owned())];
         let problems = vec![("who".to_owned(), "<bad>".to_owned())];
@@ -421,6 +477,7 @@ mod tests {
                 values: &values,
                 problems: &problems,
                 password: false,
+                choice: None,
             },
         );
         assert!(!page.contains("<script>"), "{page}");

@@ -49,8 +49,9 @@ Each action names the business by its account's id and its location's id - the n
 
 ## Tested
 
-Recorded exchanges built from Google's documented requests and answers (`tests/`), with made-up reviews. Not run
-against a live Business Profile.
+Not run against a live account; tested against recorded exchanges.
+
+Recorded exchanges built from Google's documented requests and answers (`tests/`), with made-up reviews.
 
 ```sh
 openduct app check apps/google_business_profile

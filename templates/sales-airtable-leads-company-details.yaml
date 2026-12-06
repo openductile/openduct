@@ -1,3 +1,4 @@
+format: 2
 name: Fill in company details for Airtable leads
 description: >-
   Press Run to go through the leads in your Airtable base that have a website but no company details yet: each
@@ -19,18 +20,17 @@ steps:
     retry: { attempts: 3, wait: 10s }
   - name: each
     for_each:
-      items: steps.leads
+      items: '{{ steps.leads }}'
       steps:
         # example.com from https://www.example.com/about: the part a lookup needs.
         - name: site
           set:
             domain: >-
-              has(item.fields.Website) && item.fields.Website != null
-              ? regex.replace(regex.replace(item.fields.Website.trim().lowerAscii(), r'^https?://(www\.)?', ''), r'[/?#].*$', '')
-              : null
+              {{ If(item.fields.Website <> Blank(), RegexReplace(RegexReplace(Lower(TrimEnds(item.fields.Website)),
+              "^https?://(www\.)?", ""), "[/?#].*$", ""), Blank()) }}
         - name: lookup
           if:
-            when: steps.site.domain != null && steps.site.domain != ''
+            when: '{{ And(steps.site.domain <> Blank(), steps.site.domain <> "") }}'
             then:
               - name: company
                 http:
@@ -52,7 +52,7 @@ steps:
                 on_error: continue
               - name: fill
                 if:
-                  when: has(steps.company.body) && has(steps.company.body.data) && steps.company.body.data != null
+                  when: '{{ steps.company.body.data <> Blank() }}'
                   then:
                     - name: update
                       airtable:
@@ -66,8 +66,8 @@ steps:
                           Industry: "{{ steps.company.body.data.industry }}"
                           Size: "{{ steps.company.body.data.headcount }}"
                           Country: "{{ steps.company.body.data.country }}"
-                          Contacts found: "{{ size(steps.company.body.data.emails) }}"
+                          Contacts found: "{{ Len(steps.company.body.data.emails) }}"
                       retry: { attempts: 3, wait: 10s }
   - name: done
     set:
-      leads_looked_at: size(steps.leads)
+      leads_looked_at: '{{ Len(steps.leads) }}'

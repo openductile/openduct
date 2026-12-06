@@ -43,10 +43,10 @@ describe("files between steps", () => {
     for (const kind of ["extract_file", "convert", "file_details"]) {
       expect(KINDS.some((k) => k.kind === kind)).toBe(true);
     }
-    expect(fresh("extract_file", new Set())).toEqual({ name: "extract_file_1", extract_file: { file: "value.upload" } });
+    expect(fresh("extract_file", new Set())).toEqual({ name: "extract_file_1", extract_file: { file: "{{ value.upload }}" } });
     expect(fresh("convert", new Set(["convert_1"]))).toEqual({
       name: "convert_2",
-      convert: { format: "csv", rows: "value.items", name: "items.csv" },
+      convert: { format: "csv", rows: "{{ value.items }}", name: "items.csv" },
     });
     expect(summaryOf("extract_file", { extract_file: { file: "steps.get.body", format: "pdf" } })).toBe("pdf from steps.get.body");
     expect(summaryOf("convert", { convert: { format: "xlsx", name: "orders.xlsx" } })).toBe("xlsx file orders.xlsx");
@@ -56,9 +56,18 @@ describe("files between steps", () => {
     let last: Record<string, unknown> = {};
     render(<Card start={fresh("convert", new Set())} seen={(s) => (last = s)} />);
     fireEvent.change(screen.getByDisplayValue("csv"), { target: { value: "text" } });
-    expect(last.convert).toEqual({ format: "text", text: "value.items", name: "items.csv" });
+    expect(last.convert).toEqual({ format: "text", text: "{{ value.items }}", name: "items.csv" });
     fireEvent.change(screen.getByDisplayValue("text"), { target: { value: "xlsx" } });
-    expect(last.convert).toEqual({ format: "xlsx", rows: "value.items", name: "items.csv" });
+    expect(last.convert).toEqual({ format: "xlsx", rows: "{{ value.items }}", name: "items.csv" });
+    fireEvent.change(screen.getByDisplayValue("xlsx"), { target: { value: "rtf" } });
+    expect(last.convert).toEqual({ format: "rtf", text: "{{ value.items }}", name: "items.csv" });
+    fireEvent.change(screen.getByDisplayValue("rtf"), { target: { value: "ics" } });
+    expect(last.convert).toEqual({ format: "ics", rows: "{{ value.items }}", name: "items.csv" });
+    expect(screen.getByText("Events")).toBeTruthy();
+    expect(screen.queryByText("Columns")).toBeNull();
+    fireEvent.change(screen.getByDisplayValue("ics"), { target: { value: "ods" } });
+    expect(last.convert).toEqual({ format: "ods", rows: "{{ value.items }}", name: "items.csv" });
+    expect(screen.getByText("Sheet")).toBeTruthy();
   });
 
   it("an HTTP step sends a file or a form with files, and says what its answer is made", () => {

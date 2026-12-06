@@ -1,0 +1,186 @@
+format: 2
+name: Onboard a new AI platform safely - a security checklist checked by AI, researched, approved in Slack
+description: >-
+  For teams adding AI platforms one at a time - a coding agent, a research tool, a marketing agent - that must each
+  pass the same security checklist before touching real work. Whoever proposes one fills in a form: what it will do,
+  the most sensitive data it will see, how it signs in, the permissions it asks for, where it keeps data and for how
+  long, whether it can be switched off at once, and its daily budget. Perplexity researches the vendor's security
+  record with sources - certifications, whether it trains on customers' data, where data is kept, incidents - and a
+  model checks every item of your checklist against the form and the research: pass, fail or unknown, with a note,
+  and a verdict. The security lead approves or rejects in Slack - only the people you name, signed in to the studio,
+  may - and who decided is kept. Approved, the platform's agent identity is added to
+  the agent_registry table as active with its budget - so the approval gateway, the audit log and the spend watch
+  know it from then on - and the checklist is kept as a page in Notion. Needs: a Perplexity sign-in called
+  perplexity, an AI credential called model, a Slack credential called slack, a Notion sign-in called notion with a
+  database for reviews (a title property called Name), and data tables agent_registry (columns agent, name, status,
+  daily_budget_usd, owner, stopped_reason) and agent_audit (columns at, agent, kind, action, target, risk, decision,
+  decided_by, comment, detail, tokens, cost_usd).
+category: AI
+trigger:
+  form:
+    title: A new AI platform
+    description: Every AI platform passes this checklist before any of its agents touches real work.
+    fields:
+      - { name: platform, label: The platform's name, type: text, required: true, max_length: 80 }
+      - { name: vendor_site, label: The vendor's website, type: text, required: true, max_length: 200 }
+      - { name: agent_id, label: "The identity its agents will sign in as (the subject of their tokens)", type: text, required: true, max_length: 120 }
+      - { name: purpose, label: What it will do for us, type: long_text, required: true, max_length: 2000 }
+      - { name: data, label: The most sensitive data it will see, type: dropdown, required: true, options: [None, Our own internal data, Clients' data, Credentials or secrets] }
+      - { name: sign_in, label: How it signs in, type: dropdown, required: true, options: [Single sign-on with MFA, Its own accounts with MFA, An API key only, A shared account] }
+      - { name: access, label: The permissions it asks for, type: long_text, required: true, max_length: 2000 }
+      - { name: region, label: "Where it keeps our data (country or region)", type: text, max_length: 80 }
+      - { name: retention, label: "How long it keeps our data, and whether it trains on it", type: text, max_length: 300 }
+      - { name: can_stop, label: "Can we switch it off at once (its key or identity revoked)", type: dropdown, required: true, options: ["Yes", "No", Not sure] }
+      - { name: daily_budget_usd, label: Its daily budget in US dollars, type: number, required: true }
+      - { name: owner, label: Who looks after it here, type: email, required: true }
+# What a test runs on: a form answer for a coding agent.
+sample:
+  platform: CodeCrew Agent
+  vendor_site: https://codecrew.example.com
+  agent_id: codecrew-staging
+  purpose: Writes and fixes code in our internal tools repositories and opens pull requests for review.
+  data: Our own internal data
+  sign_in: An API key only
+  access: Read and write to three repositories; no production secrets; no deploy rights.
+  region: United States
+  retention: Code kept 30 days; the vendor says it does not train on customer code.
+  can_stop: "Yes"
+  daily_budget_usd: 25
+  owner: platform-lead@example.com
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the checklist, where reviews are asked, and the Notion database they are kept in.
+      checklist: >-
+        {{ ["Each agent signs in with an identity of its own, from our identity provider",
+            "People reach it only with single sign-on and MFA",
+            "It asks for the least permissions its work needs",
+            "Its keys live in our secrets vault, never in prompts, code or chat",
+            "Clients' data stays in the region the contract names",
+            "The vendor does not train on our data, and deletes it when asked",
+            "Its actions reach our audit log",
+            "It can be switched off at once",
+            "It has a daily budget",
+            "The vendor holds a current SOC 2 Type II or ISO 27001 report",
+            "No serious security incident at the vendor in the last two years is left unexplained",
+            "Its sensitive actions wait for a person's approval"] }}
+      channel: '{{ "#security-reviews" }}'
+      mention: '{{ "<@U0123ABCD>" }}'
+      approvers: '{{ "security-lead@example.com" }}'
+      reviews_database: '{{ "your-notion-database-id" }}'
+  - name: research
+    perplexity:
+      action: research
+      credential: perplexity
+      question: >-
+        {{ "The security record of " & platform & " (" & vendor_site & "): current SOC 2 or ISO 27001 reports, whether it
+        trains on customers' data and how long it keeps it, where data is stored, single sign-on and audit logs, and
+        security incidents or breaches in the last two years." }}
+      instructions: For a security review. Plain facts with dates; say plainly what you could not find.
+      effort: low
+    retry: { attempts: 2, wait: 30s }
+    on_error: continue
+  # The form's answers and the research only - not who proposed it.
+  - name: review
+    ai:
+      credential: model
+      prompt: >-
+        {{ "Check a new AI platform against each item of our checklist, from the form and the research only. For each
+        item: pass, fail or unknown (unknown when neither says), with a short note. Then a verdict: ready, ready only
+        with conditions (list them), or not ready." & Char(10) & Char(10) &
+        "Checklist:" & Char(10) & Concat(steps.settings.checklist, "- " & Value, Char(10)) & Char(10) & Char(10) &
+        "Form: platform " & platform & "; purpose: " & purpose & "; most sensitive data: " & data & "; sign-in: " &
+        sign_in & "; permissions: " & access & "; data region: " & Coalesce(region, "not given") & "; retention: " &
+        Coalesce(retention, "not given") & "; can be switched off at once: " & can_stop & "; daily budget: " &
+        daily_budget_usd & " USD." & Char(10) & Char(10) &
+        "Research:" & Char(10) & Coalesce(steps.research.answer, "No research could be done.") }}
+      schema:
+        type: object
+        properties:
+          items:
+            type: array
+            items:
+              type: object
+              properties:
+                check: { type: string }
+                result: { enum: [pass, fail, unknown] }
+                note: { type: string, maxLength: 300 }
+              required: [check, result, note]
+          verdict: { enum: [ready, ready_with_conditions, not_ready] }
+          conditions: { type: array, items: { type: string, maxLength: 200 } }
+          summary: { type: string, maxLength: 400 }
+        required: [items, verdict, conditions, summary]
+      max_tokens: 3000
+    retry: { attempts: 2, wait: 20s }
+  - name: counted
+    set:
+      failed: '{{ Concat(Filter(Coalesce(steps.review.json.items, []), result = "fail"), check, "; ") }}'
+      unknown: '{{ CountRows(Filter(Coalesce(steps.review.json.items, []), result = "unknown")) }}'
+  - name: decide
+    approval:
+      title: '{{ "Let " & platform & " work for us? The review says: " & Substitute(Coalesce(steps.review.json.verdict, "not reviewed"), "_", " ") }}'
+      description: >-
+        {{ Coalesce(steps.review.json.summary, "") & Char(10) &
+        "Failed: " & If(IsBlank(steps.counted.failed), "none", steps.counted.failed) & Char(10) &
+        "Unknown: " & steps.counted.unknown & Char(10) &
+        "Conditions: " & If(CountRows(Coalesce(steps.review.json.conditions, [])) = 0, "none", Concat(steps.review.json.conditions, Value, "; ")) & Char(10) &
+        "Sources: " & CountRows(Coalesce(steps.research.sources, [])) }}
+      comment: true
+      approvers: "{{ steps.settings.approvers }}"
+      via:
+        app: slack
+        credential: slack
+        to: "{{ steps.settings.channel }}"
+        text: >-
+          {{ steps.settings.mention & " " & platform & " asks to be let in - the review says " &
+          Substitute(Coalesce(steps.review.json.verdict, "not reviewed"), "_", " ") & ". Failed: " &
+          If(IsBlank(steps.counted.failed), "none", steps.counted.failed) }}
+      timeout: 3d
+      on_timeout: continue
+  - name: registered
+    if:
+      when: "{{ steps.decide.approved }}"
+      then:
+        - name: added
+          table:
+            name: agent_registry
+            action: upsert
+            key: agent
+            row: { agent: "{{ agent_id }}", name: "{{ platform }}", status: active, daily_budget_usd: "{{ daily_budget_usd }}", owner: "{{ owner }}" }
+  - name: logged
+    table:
+      name: agent_audit
+      action: insert
+      row:
+        at: "{{ Now() }}"
+        agent: "{{ agent_id }}"
+        kind: onboarding
+        action: '{{ "let " & platform & " in" }}'
+        risk: '{{ Coalesce(steps.review.json.verdict, "not reviewed") }}'
+        decision: "{{ steps.decide.decision }}"
+        decided_by: "{{ steps.decide.answered_by }}"
+        comment: "{{ steps.decide.comment }}"
+  - name: blocks
+    javascript: |
+      const r = (steps.review && steps.review.json) || {};
+      const mark = { pass: "PASS", fail: "FAIL", unknown: "UNKNOWN" };
+      const lines = ["Verdict: " + String(r.verdict || "not reviewed").replace(/_/g, " ") + ". Decision: " + steps.decide.decision +
+        (steps.decide.answered_by ? " by " + steps.decide.answered_by : "") + ".",
+        String(r.summary || "")];
+      for (const i of (Array.isArray(r.items) ? r.items : [])) lines.push((mark[i.result] || "?") + " - " + i.check + ": " + i.note);
+      for (const c of (Array.isArray(r.conditions) ? r.conditions : [])) lines.push("Condition: " + c);
+      for (const s of (Array.isArray(steps.research.sources) ? steps.research.sources : [])) lines.push("[web:" + s.id + "] " + s.title + " - " + s.url);
+      return {
+        list: lines.filter(l => l.trim() !== "").slice(0, 100).map(l => ({
+          object: "block", type: "paragraph",
+          paragraph: { rich_text: [{ type: "text", text: { content: l.slice(0, 1900) } }] },
+        })),
+      };
+  - name: kept
+    notion:
+      action: add_page
+      credential: notion
+      database_id: "{{ steps.settings.reviews_database }}"
+      properties: { Name: { title: [{ text: { content: '{{ platform & " - security review " & format_time(Now(), "%Y-%m-%d") }}' } }] } }
+      content: "{{ steps.blocks.list }}"
+    retry: { attempts: 3, wait: 30s }

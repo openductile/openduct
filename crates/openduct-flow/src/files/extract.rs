@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! What an `extract` step reads from a file: rows from CSV and spreadsheets (the first row naming the columns), a
-//! value from JSON, text from a text file, a web page or a PDF, Base64 from anything.
+//! value from JSON, text from a text file, a web page, a PDF, a Word or an RTF document, a calendar's events, Base64
+//! from anything.
 
 use base64::Engine as _;
 use openduct_expr::{Record, Value};
@@ -154,10 +155,15 @@ pub(super) struct Asked<'a> {
     pub(super) sheet: Option<&'a str>,
     pub(super) header: bool,
     pub(super) delimiter: u8,
+    /// A PDF's text page by page as well (`page_texts`).
+    pub(super) by_page: bool,
+    /// A tab between a PDF table's columns, where the text leaves a wide gap.
+    pub(super) columns: bool,
 }
 
 /// What an `extract` step gives: `{rows, count, columns}` for a table (with `sheet` and `sheets` for a spreadsheet),
-/// `{data}` for JSON, `{text}` for text (with `title` for a web page, `pages` for a PDF), `{base64}` for Base64.
+/// `{data}` for JSON, `{text}` for text (with `title` for a web page or a Word document, `pages` for a PDF - and
+/// `page_texts`, each page's text, when asked), `{events, count, calendar}` for a calendar, `{base64}` for Base64.
 pub(super) fn extract(file: &FileData, asked: &Asked<'_>) -> Result<Value, String> {
     let table = |grid: Grid| {
         let (rows, columns) = records(grid.rows, asked.header);
@@ -187,6 +193,13 @@ pub(super) fn extract(file: &FileData, asked: &Asked<'_>) -> Result<Value, Strin
         }
         Format::Xlsx => table(super::xlsx::read(&file.bytes, asked.sheet)?),
         Format::Xls => table(super::xls::read(&file.bytes, asked.sheet)?),
+        Format::Ods => table(super::ods::read(&file.bytes, asked.sheet)?),
+        Format::Docx => {
+            let (text, title) = super::docx::read(&file.bytes)?;
+            Value::from_json(&json!({ "text": text, "title": title }))
+        }
+        Format::Rtf => Value::from_json(&json!({ "text": super::rtf::read(&file.bytes)? })),
+        Format::Ics => Value::from_json(&super::ics::read(text_of(file)?)?),
         Format::Json => {
             let text = text_of(file)?;
             let data = match serde_json::from_str::<serde_json::Value>(text) {
@@ -213,8 +226,12 @@ pub(super) fn extract(file: &FileData, asked: &Asked<'_>) -> Result<Value, Strin
             Value::from_json(&json!({ "text": text, "title": title }))
         }
         Format::Pdf => {
-            let (text, pages) = super::pdf::text(&file.bytes)?;
-            Value::from_json(&json!({ "text": text, "pages": pages }))
+            let pages = super::pdf::pages(&file.bytes, asked.columns)?;
+            let mut out = json!({ "text": super::pdf::joined(&pages), "pages": pages.len() });
+            if let (true, Some(fields)) = (asked.by_page, out.as_object_mut()) {
+                fields.insert("page_texts".to_owned(), json!(pages));
+            }
+            Value::from_json(&out)
         }
         Format::Base64 => Value::from_json(&json!({
             "base64": base64::engine::general_purpose::STANDARD.encode(file.bytes.as_slice()),

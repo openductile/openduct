@@ -19,6 +19,104 @@ pub(super) struct Font {
     map: HashMap<u32, String>,
     /// Codes that no map names, read through the encoding: `None` for a composite font.
     simple: Option<[char; 256]>,
+    /// How wide its glyphs are, when the font says.
+    widths: Option<Widths>,
+}
+
+/// How wide a font's glyphs are, in thousandths of its size: from its `Widths` (a simple font) or its descendant's
+/// `W` (a composite font whose codes are its glyphs' ids, `Identity-H`).
+#[derive(Debug, Default, Clone)]
+struct Widths {
+    /// Runs of codes from a first one, each code's width in turn.
+    runs: Vec<(u32, Vec<f64>)>,
+    /// Ranges of codes of one width.
+    ranges: Vec<(u32, u32, f64)>,
+    /// The width of a code none of them names.
+    default: Option<f64>,
+}
+
+/// The width taken for a code a font gives none for, in thousandths of its size.
+const GUESSED_WIDTH: f64 = 550.0;
+
+impl Widths {
+    fn of(&self, code: u32) -> f64 {
+        for (first, list) in &self.runs {
+            if let Some(w) = code
+                .checked_sub(*first)
+                .and_then(|i| usize::try_from(i).ok())
+                .and_then(|i| list.get(i))
+            {
+                return *w;
+            }
+        }
+        self.ranges
+            .iter()
+            .find(|(low, high, _)| (*low..=*high).contains(&code))
+            .map(|(_, _, w)| *w)
+            .or(self.default)
+            .unwrap_or(GUESSED_WIDTH)
+    }
+
+    /// A simple font's: `FirstChar` and `Widths`, and its descriptor's `MissingWidth`.
+    fn simple(dict: &Object) -> Option<Self> {
+        let Some(Object::Array(list)) = dict.get(b"Widths") else {
+            return None;
+        };
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // a code, 0 to 255
+        let first = dict
+            .get(b"FirstChar")
+            .and_then(Object::number)
+            .unwrap_or(0.0)
+            .clamp(0.0, 255.0) as u32;
+        let list = list
+            .iter()
+            .take(256)
+            .map(|w| w.number().unwrap_or(GUESSED_WIDTH))
+            .collect();
+        let default = dict
+            .get(b"FontDescriptor")
+            .and_then(|d| d.get(b"MissingWidth"))
+            .and_then(Object::number);
+        Some(Self {
+            runs: vec![(first, list)],
+            ranges: Vec::new(),
+            default,
+        })
+    }
+
+    /// A composite font's descendant's: `W` (`c [w1 w2 ...]` and `first last w`) and `DW`.
+    fn composite(descendant: &Object) -> Self {
+        let mut out = Self {
+            default: Some(descendant.get(b"DW").and_then(Object::number).unwrap_or(1000.0)),
+            ..Self::default()
+        };
+        let Some(Object::Array(items)) = descendant.get(b"W") else {
+            return out;
+        };
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // glyph ids, kept to 16 bits
+        let id = |o: &Object| o.number().map(|n| n.clamp(0.0, 65535.0) as u32);
+        let mut kept = 0usize;
+        let mut at = 0;
+        while at < items.len() && kept < MAX_CODES {
+            match (items.get(at).and_then(id), items.get(at + 1), items.get(at + 2)) {
+                (Some(first), Some(Object::Array(list)), _) => {
+                    let list: Vec<f64> = list.iter().map(|w| w.number().unwrap_or(GUESSED_WIDTH)).collect();
+                    kept += list.len();
+                    out.runs.push((first, list));
+                    at += 2;
+                }
+                (Some(low), Some(high), Some(w)) => {
+                    if let (Some(high), Some(w)) = (id(high), w.number()) {
+                        out.ranges.push((low, high, w));
+                    }
+                    kept += 1;
+                    at += 3;
+                }
+                _ => break,
+            }
+        }
+        out
+    }
 }
 
 impl Font {
@@ -28,6 +126,16 @@ impl Font {
             simple: Some(win_ansi()),
             ..Self::default()
         }
+    }
+
+    /// How wide a string is in this font, in thousandths of its size - when the font gives its widths.
+    pub(super) fn width(&self, bytes: &[u8]) -> Option<f64> {
+        let widths = self.widths.as_ref()?;
+        Some(if self.wide {
+            bytes.chunks(2).map(|pair| widths.of(code(pair))).sum()
+        } else {
+            bytes.iter().map(|b| widths.of(u32::from(*b))).sum()
+        })
     }
 
     /// The text of a string shown in this font.
@@ -334,6 +442,12 @@ pub(super) fn font(dict: &Object, stream: &mut dyn FnMut(&Object) -> Option<Vec<
             }
         }
         out.simple = Some(table);
+        out.widths = Widths::simple(dict);
+    } else if dict.get(b"Encoding").and_then(Object::name) == Some(b"Identity-H")
+        && let Some(Object::Array(descendants)) = dict.get(b"DescendantFonts")
+        && let Some(descendant) = descendants.first()
+    {
+        out.widths = Some(Widths::composite(descendant));
     }
     if let Some(cmap) = dict.get(b"ToUnicode").and_then(stream) {
         to_unicode(&cmap, &mut out);

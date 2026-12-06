@@ -1,0 +1,63 @@
+format: 2
+name: Send a YouTube link to a Telegram bot and get the video summed up
+description: >-
+  Send your Telegram bot any YouTube link - a watch link, a youtu.be link or a Short - and it answers in a few
+  seconds with what the video is about: a two-line gist, the main points, its length and its chapters, written by a
+  model from what the maker wrote (the title, description and chapters; the model does not watch it). Only the people
+  you list may use the bot, so it does not spend your model's budget on strangers; any other message gets a short
+  "send me a YouTube link". Needs: a Telegram credential called telegram (a bot from @BotFather), a YouTube sign-in
+  called youtube, and an AI credential called model.
+category: AI
+trigger:
+  telegram: { when: new_message, credential: telegram }
+# What a test runs on: a message as Telegram gives it.
+sample:
+  message_id: 913
+  date: 1796461200
+  chat: { id: 50123456, type: private }
+  from: { id: 50123456, is_bot: false, first_name: Ines }
+  text: "worth watching? https://youtu.be/Qm7xR2vKp4E?si=a1b2c3"
+steps:
+  - name: settings
+    set:
+      # Change this to your own: the Telegram user ids allowed (send /start to @userinfobot to see yours).
+      allowed: "{{ [50123456] }}"
+  - where: "{{ from.id in steps.settings.allowed }}"
+  - name: link
+    set:
+      video: '{{ regex_extract(Coalesce(text, ""), "(?:v=|youtu[.]be/|shorts/|live/)([A-Za-z0-9_-]{11})", 1) }}'
+  - name: no_link
+    if:
+      when: "{{ IsBlank(steps.link.video) }}"
+      then:
+        - telegram: { action: send, credential: telegram, chat_id: "{{ chat.id }}", text: Send me a YouTube link and I will tell you what the video is about. }
+        - stop: {}
+  - name: video
+    youtube: { action: get_video, credential: youtube, video_id: "{{ steps.link.video }}" }
+    retry: { attempts: 3, wait: 10s }
+  - name: found
+    if:
+      when: "{{ IsBlank(steps.video) }}"
+      then:
+        - telegram: { action: send, credential: telegram, chat_id: "{{ chat.id }}", text: "I cannot find that video: it may be private or taken down." }
+        - stop: {}
+  - name: summary
+    ai:
+      credential: model
+      system: >-
+        You tell someone what a YouTube video is about, from its title and description only: a two-line gist, then
+        the main points as three to five short bullets, then its chapters as they are written, if it has any. Plain
+        text, no headings. Say nothing the text does not say; if it says too little, say so in one line.
+      prompt: '{{ "Title: " & steps.video.snippet.title & Char(10) & "Channel: " & steps.video.snippet.channelTitle & Char(10) & "Description:" & Char(10) & Left(steps.video.snippet.description, 6000) }}'
+      max_tokens: 600
+    retry: { attempts: 2, wait: 15s }
+  - name: answered
+    telegram:
+      action: send
+      credential: telegram
+      chat_id: "{{ chat.id }}"
+      text: >-
+        {{ steps.video.snippet.title & If(IsBlank(steps.video.contentDetails.duration), "",
+        " (" & Trim(Lower(regex_replace(Mid(steps.video.contentDetails.duration, 3, 20), "([HMS])", "$1 "))) & ")") &
+        Char(10) & Char(10) & steps.summary.text }}
+    retry: { attempts: 3, wait: 10s }

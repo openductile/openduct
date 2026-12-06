@@ -1,3 +1,4 @@
+format: 2
 name: Tech news on your topics, by meaning, to Telegram
 description: >-
   Every two hours, reads the newest Hacker News stories, keeps those closest in meaning to the topics you describe
@@ -15,8 +16,10 @@ steps:
   - name: interests
     set:
       # Say what you care about, in your own words.
-      topics: "'Postgres and database internals, event streaming and Kafka, Rust in production, running AI models cheaply'"
-      since: int(timestamp(value.scheduled_at)) - 7200
+      topics: >-
+        {{
+        "Postgres and database internals, event streaming and Kafka, Rust in production, running AI models cheaply" }}
+      since: '{{ Value(DateTimeValue(value.scheduled_at)) - 7200 }}'
   - name: stories
     http:
       url: https://hn.algolia.com/api/v1/search_by_date
@@ -30,11 +33,11 @@ steps:
           - { objectID: "46120020", title: "A hand-made mechanical keyboard from walnut", url: "https://makers.example.org/walnut", points: 18, num_comments: 4 }
           - { objectID: "46120035", title: "We moved our queue workers from Go to Rust", url: "https://eng.example.net/rust-workers", points: 27, num_comments: 9 }
     retry: { attempts: 3, wait: 1m }
-  - where: has(steps.stories.body.hits) && size(steps.stories.body.hits) > 0
+  - where: '{{ And(Not(IsMissing(steps.stories.body.hits)), Len(steps.stories.body.hits) > 0) }}'
   - name: vectors
     embed:
       credential: model
-      input: "{{ [steps.interests.topics] + steps.stories.body.hits.map(h, h.title) }}"
+      input: "{{ [steps.interests.topics] + ForAll(steps.stories.body.hits As h, h.title) }}"
     retry: { attempts: 2, wait: 30s }
   - name: sent_before
     table: { name: hn_sent, action: get, sort: -created_at, limit: 1000 }
@@ -55,7 +58,7 @@ steps:
         .map((h, i) => ({
           id: String(h.objectID),
           title: h.title,
-          url: h.url || `https://news.ycombinator.com/item?id=${h.objectID}`,
+          url: h.url || "https://news.ycombinator.com/item?id=" + h.objectID,
           points: h.points || 0,
           score: topics && vectors[i + 1] ? cosine(topics, vectors[i + 1]) : null,
         }))
@@ -65,11 +68,11 @@ steps:
       return {
         count: ranked.length,
         rows: ranked.map(s => ({ story_id: s.id, title: s.title })),
-        text: ranked.map((s, i) => `${i + 1}. ${s.title} (${s.points} points)\n${s.url}`).join("\n\n"),
+        text: ranked.map((s, i) => (i + 1) + ". " + s.title + " (" + s.points + " points)\n" + s.url).join("\n\n"),
       };
-  - where: steps.pick.count > 0
+  - where: '{{ steps.pick.count > 0 }}'
   - name: remember
-    table: { name: hn_sent, action: insert, rows: steps.pick.rows }
+    table: { name: hn_sent, action: insert, rows: '{{ steps.pick.rows }}' }
   - name: send
     telegram:
       action: send

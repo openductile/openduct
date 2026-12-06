@@ -2,28 +2,32 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // What starts a workflow, in its own window: the five kinds as tiles with their symbols, then each one's few
-// settings - a webhook's address and token, each copied with one click, and a ready `curl` to try it; a schedule's
+// settings - a webhook's address and token (or the credential its callers sign in with), each copied with one click, and a ready `curl` to try it; a schedule's
 // interval or set times (./Schedule.tsx); a topic and where to read it from; another workflow whose failures start
 // this one.
 
-import { useState } from "react";
+import { useContext, useState } from "react";
 import type { Definition, WorkflowRecord } from "./api";
+import { CredentialPicker, CredentialsContext } from "./Steps"; // webhook sign-ins
+import { WebhookAddresses, WebhookRefusals, addressesOf } from "./WebhookGuards"; // webhook guards
+import { WebhookStream } from "./WebhookStream"; // a webhook's answer as it is written
 import { Icon } from "./flow/Icon";
 import { Schedule } from "./Schedule"; // cron-schedules
 import { WorkflowPicker } from "./StepsMore";
 import { ToolOffer } from "./ToolOffer"; // MCP
-import { ChatTrigger } from "./ChatTrigger"; // chat trigger (G8)
+import { ChatTrigger } from "./ChatTrigger"; // chat trigger
+import { RunSettings } from "./RunSettings"; // where failed runs go, what runs keep and show, time saved
 
 // forms-and-resume
 import { FormTriggerSettings } from "./FormBuilder";
 
-import { AppTrigger, newAppTrigger } from "./TriggerApps"; // G3 app triggers
+import { AppTrigger, newAppTrigger } from "./TriggerApps"; // app triggers
 import { DATABASE_TRIGGERS, DatabaseTrigger, newDatabaseTrigger } from "./StepsDatabases"; // sql databases
 import { StorageTrigger } from "./StepsStorage"; // storage
 import { FeedTrigger } from "./StepsWeb"; // web
 import { MailboxTrigger } from "./StepsMailbox"; // messaging
 
-export type TriggerKind = "webhook" | "schedule" | "topic" | "manual" | "failed" | "chat" | "form" | "app" | "database" | "storage" | "redis" | "feed" | "mailbox"; // chat trigger (G8), forms-and-resume, G3 app triggers, sql databases, storage, web
+export type TriggerKind = "webhook" | "schedule" | "topic" | "manual" | "failed" | "chat" | "form" | "app" | "database" | "storage" | "redis" | "feed" | "mailbox"; // chat trigger, forms-and-resume, app triggers, sql databases, storage, web
 
 
 const KINDS: { kind: TriggerKind; label: string; hint: string }[] = [
@@ -32,10 +36,10 @@ const KINDS: { kind: TriggerKind; label: string; hint: string }[] = [
   { kind: "topic", label: "Topic", hint: "Each message of a topic" },
   { kind: "manual", label: "By hand", hint: "Someone presses Run" },
   { kind: "failed", label: "When one fails", hint: "Another workflow's failed runs" },
-  { kind: "chat", label: "Chat", hint: "Someone writes in its chat" }, // chat trigger (G8)
+  { kind: "chat", label: "Chat", hint: "Someone writes in its chat" }, // chat trigger
   // forms-and-resume
   { kind: "form", label: "Form", hint: "Someone fills in a form" },
-  { kind: "app", label: "An app", hint: "Something new in an app: an email, a row, an order" }, // G3 app triggers
+  { kind: "app", label: "An app", hint: "Something new in an app: an email, a row, an order" }, // app triggers
   { kind: "database", label: "A database", hint: "A new or changed row of a table" }, // sql databases
   { kind: "storage", label: "New files", hint: "A new file in a folder: on an SFTP or FTP server, in S3, Azure, Google Cloud, Dropbox, Box, OneDrive or Google Drive, or here" }, // storage, storage places
   { kind: "redis", label: "Redis", hint: "A message published on a Redis channel" }, // storage
@@ -103,12 +107,12 @@ export function Copy(props: { text: string; label: string }) {
 
 export function TriggerSettings(props: { definition: Definition; record: WorkflowRecord; onChange: (d: Definition) => void }) {
   const { kind: written, settings } = triggerOf(props.definition.trigger);
-  // G3 app triggers: a trigger named after an app is that app's own.
+  // app triggers: a trigger named after an app is that app's own.
   const kind: TriggerKind = DATABASE_TRIGGERS.includes(written) ? "database" : KINDS.some((k) => k.kind === written && k.kind !== "app") ? written : "app"; // sql databases
   const set = (k: TriggerKind, s: Record<string, unknown>) => props.onChange({ ...props.definition, trigger: { [k]: s } });
   const choose = (k: TriggerKind) =>
     k !== kind &&
-    // forms-and-resume: a form starts with one field. G3 app triggers: an app's trigger starts from its first.
+    // forms-and-resume: a form starts with one field. app triggers: an app's trigger starts from its first.
     (k === "app"
       ? props.onChange({ ...props.definition, trigger: newAppTrigger() })
       : k === "database" // sql databases
@@ -131,8 +135,15 @@ export function TriggerSettings(props: { definition: Definition; record: Workflo
         <Webhook
           record={props.record}
           token={typeof settings.token === "string" ? settings.token : ""}
+          credential={typeof settings.credential === "string" ? settings.credential : undefined}
           sample={props.definition.sample}
-          onToken={(t) => set("webhook", t ? { token: t } : {})}
+          allowFrom={Array.isArray(settings.allow_from) ? settings.allow_from.map(String) : typeof settings.allow_from === "string" ? addressesOf(settings.allow_from) : []}
+          onToken={(t) => set("webhook", webhookSettings(settings, { token: t || undefined, credential: undefined }))}
+          onCredential={(c) => set("webhook", webhookSettings(settings, { credential: c, token: undefined }))}
+          onAllowFrom={(list) => set("webhook", webhookSettings(settings, { allow_from: list.length ? list : undefined }))} // webhook guards
+          steps={props.definition.steps}
+          stream={settings.stream}
+          onStream={(stream) => set("webhook", webhookSettings(settings, { stream }))} // a webhook's answer as it is written
         />
       )}
       {/* cron-schedules: every so often, or at set times in a time zone */}
@@ -176,10 +187,29 @@ export function TriggerSettings(props: { definition: Definition; record: Workflo
       {kind === "database" && <DatabaseTrigger kind={written} settings={settings} onChange={(t) => props.onChange({ ...props.definition, trigger: t })} />} {/* sql databases */}
       {kind === "failed" && (
         <div className="tg-section">
-          <WorkflowPicker label="Workflow" value={String(settings.workflow ?? "")} except={props.record.id} onChange={(v) => set("failed", { workflow: v })} />
+          <div className="tg-segments" role="radiogroup" aria-label="Whose failed runs">
+            {[
+              ["sent", "Those sent here"],
+              ["one", "One workflow's"],
+            ].map(([value, label]) => {
+              const here = (settings.workflow === undefined) === (value === "sent");
+              return (
+                <button key={value} type="button" role="radio" aria-checked={here} className={here ? "here" : ""} onClick={() => set("failed", value === "sent" ? {} : { workflow: "" })}>
+                  {label}
+                </button>
+              );
+            })}
+          </div>
+          {settings.workflow !== undefined && (
+            <WorkflowPicker label="Workflow" value={String(settings.workflow ?? "")} except={props.record.id} onChange={(v) => set("failed", { workflow: v })} />
+          )}
           <p className="tg-note">
-            <Symbol d={SYMBOLS.info} /> It runs for each record that workflow sends to CatchErr, from when this one is on: <code>value</code> is the record, <code>trigger.error</code>{" "}
-            why its run failed, <code>trigger.run</code> which run.
+            <Symbol d={SYMBOLS.info} />{" "}
+            {settings.workflow === undefined
+              ? "It runs for each failed run of every workflow that sends its failed runs here (When a run fails, in that workflow's settings). "
+              : "It runs for each record that workflow sends to CatchErr, from when this one is on. "}
+            <code>value</code> is the record, <code>trigger.error</code> why its run failed, <code>trigger.step</code> where, <code>trigger.name</code> in which workflow,{" "}
+            <code>trigger.run</code> which run.
           </p>
         </div>
       )}
@@ -190,6 +220,9 @@ export function TriggerSettings(props: { definition: Definition; record: Workflo
       {kind === "mailbox" && <MailboxTrigger settings={settings} onChange={(s) => set("mailbox", s)} />}
       {kind === "chat" && <ChatTrigger definition={props.definition} record={props.record} settings={settings} onChange={(s) => set("chat", s)} />}
       <RunsAtOnce definition={props.definition} onChange={props.onChange} />
+      <ExpectedRuns definition={props.definition} scheduled={kind === "schedule"} onChange={props.onChange} />
+      <Timeout definition={props.definition} onChange={props.onChange} />
+      <RunSettings definition={props.definition} record={props.record} onChange={props.onChange} /> {/* what its runs keep, show and save */}
       <ToolOffer definition={props.definition} onChange={props.onChange} /> {/* MCP */}
     </div>
   );
@@ -226,14 +259,125 @@ function RunsAtOnce(props: { definition: Definition; onChange: (d: Definition) =
   );
 }
 
-function Webhook(props: { record: WorkflowRecord; token: string; sample?: unknown; onToken: (t: string) => void }) {
+const EXPECTED: [string, string][] = [
+  ["", "Off"],
+  ["1h", "1 hour"],
+  ["6h", "6 hours"],
+  ["1d", "1 day"],
+  ["7d", "7 days"],
+];
+
+/** The longest a workflow goes between runs: a longer silence is told, as a failed run is. */
+function ExpectedRuns(props: { definition: Definition; scheduled: boolean; onChange: (d: Definition) => void }) {
+  const now = props.definition.expect_run_every ?? "";
+  const set = (every: string) => {
+    const next = { ...props.definition };
+    if (every === "") delete next.expect_run_every;
+    else next.expect_run_every = every;
+    props.onChange(next);
+  };
+  // One written by hand in the workflow's file (`12h`) is shown beside the usual ones.
+  const choices = EXPECTED.some(([every]) => every === now) ? EXPECTED : [...EXPECTED, [now, now] as [string, string]];
+  return (
+    <div className="tg-section">
+      <div className="tg-field">
+        <span className="tg-name">Tell me if it has not run for</span>
+        <div className="tg-chips" role="radiogroup" aria-label="Tell me if it has not run for">
+          {choices.map(([every, label]) => (
+            <button key={every} type="button" role="radio" aria-checked={now === every} className={now === every ? "here" : ""} onClick={() => set(every)}>
+              {label}
+            </button>
+          ))}
+        </div>
+      </div>
+      <p className="tg-note">
+        <Symbol d={SYMBOLS.info} />{" "}
+        {props.scheduled
+          ? "A scheduled run that does not start is told already. Choose a time to be told of a longer silence too."
+          : now === ""
+            ? "A run that fails says so. A workflow that stops being started says nothing - choose how long a silence is too long, and the workspace's alerts will say."
+            : "A silence longer than this is an alert on the dashboard and in the workspace's messengers."}
+      </p>
+    </div>
+  );
+}
+
+const TIMEOUTS: [string, string][] = [
+  ["", "3 hours"],
+  ["1m", "1 minute"],
+  ["10m", "10 minutes"],
+  ["1h", "1 hour"],
+];
+
+/** How long a run may take before it is stopped and fails: 3 hours, the most any run takes, unless it says. */
+function Timeout(props: { definition: Definition; onChange: (d: Definition) => void }) {
+  const now = props.definition.timeout ?? "";
+  const set = (timeout: string) => {
+    const next = { ...props.definition };
+    if (timeout === "") delete next.timeout;
+    else next.timeout = timeout;
+    props.onChange(next);
+  };
+  // One written by hand in the workflow's file (`90s`) is shown beside the usual ones.
+  const choices = TIMEOUTS.some(([t]) => t === now) ? TIMEOUTS : [...TIMEOUTS, [now, now] as [string, string]];
+  return (
+    <div className="tg-section">
+      <div className="tg-field">
+        <span className="tg-name">Stop a run after</span>
+        <div className="tg-chips" role="radiogroup" aria-label="Stop a run after">
+          {choices.map(([t, label]) => (
+            <button key={t} type="button" role="radio" aria-checked={now === t} className={now === t ? "here" : ""} onClick={() => set(t)}>
+              {label}
+            </button>
+          ))}
+        </div>
+      </div>
+      <p className="tg-note">
+        <Symbol d={SYMBOLS.info} /> A run that takes longer is stopped where it is and fails, as any failed run does. Time spent waiting for a form, an approval or a time
+        is not counted.
+      </p>
+    </div>
+  );
+}
+
+/** A webhook's settings with `changes` made: what is undefined left out. */
+function webhookSettings(settings: Record<string, unknown>, changes: Record<string, unknown>): Record<string, unknown> {
+  return Object.fromEntries(Object.entries({ ...settings, ...changes }).filter(([, v]) => v !== undefined));
+}
+
+/** How a caller signs in with each kind of credential, as curl sends it. */
+const SIGN_IN_CURL: Record<string, string> = {
+  basic: "-u '<user name>:<password>'",
+  bearer: "-H 'authorization: Bearer <token>'",
+  jwt: "-H 'authorization: Bearer <JWT>'",
+};
+
+function Webhook(props: {
+  record: WorkflowRecord;
+  token: string;
+  /** The credential callers sign in with; undefined when they send a token. */
+  credential?: string;
+  sample?: unknown;
+  /** The addresses and ranges it takes calls from; none: anywhere. */
+  allowFrom: string[];
+  onToken: (t: string) => void;
+  onCredential: (c: string | undefined) => void;
+  onAllowFrom: (list: string[]) => void;
+  /** The workflow's steps, and the trigger's `stream`: an AI or agent step's words sent as they are written. */
+  steps: unknown;
+  stream: unknown;
+  onStream: (stream: unknown) => void;
+}) {
   const [shown, setShown] = useState(false);
+  const signIn = props.credential !== undefined;
+  const kind = useContext(CredentialsContext).find((c) => c.name === props.credential)?.kind ?? "";
+  const header = kind === "header" ? "-H '<its header>: <its value>'" : (SIGN_IN_CURL[kind] ?? "");
   // A webhook's own address, made at random - not the workflow's id. A new webhook gets one when it is saved.
   const address = props.record.hook ? `${location.origin}${props.record.hook}` : "";
   // The workflow's own sample, as the shell takes it inside single quotes.
   const body = JSON.stringify(props.sample ?? { id: "A-100", total: 120 }).replace(/'/g, "'\\''");
   const curl = address
-    ? `curl -X POST ${address} \\\n  -H 'content-type: application/json'${props.token ? ` \\\n  -H 'x-openduct-token: ${props.token}'` : ""} \\\n  -d '${body}'`
+    ? `curl -X POST ${address} \\\n  -H 'content-type: application/json'${signIn ? (header ? ` \\\n  ${header}` : "") : props.token ? ` \\\n  -H 'x-openduct-token: ${props.token}'` : ""} \\\n  -d '${body}'`
     : "";
   return (
     <div className="tg-section">
@@ -251,6 +395,22 @@ function Webhook(props: { record: WorkflowRecord; token: string; sample?: unknow
           </p>
         )}
       </div>
+      <div className="tg-field">
+        <span className="tg-name">Callers</span>
+        <select aria-label="Callers sign in with" value={signIn ? "credential" : "token"} onChange={(e) => props.onCredential(e.target.value === "credential" ? "" : undefined)}>
+          <option value="token">send a token</option>
+          <option value="credential">sign in: a user name and password, a JWT, a key in a header</option>
+        </select>
+      </div>
+      {signIn ? (
+        <div className="tg-field">
+          <CredentialPicker kind="webhook" value={props.credential ?? ""} onChange={(v) => props.onCredential(v)} />
+          <p className="tg-hint">
+            User and password: HTTP basic. Bearer token: Authorization: Bearer. Secret header: its header and value. JWT: Authorization: Bearer, checked with its secret or its issuer's key; its
+            claims are the run's trigger.jwt.
+          </p>
+        </div>
+      ) : (
       <div className="tg-field">
         <span className="tg-name">
           Token <span className="tg-optional">optional</span>
@@ -279,6 +439,10 @@ function Webhook(props: { record: WorkflowRecord; token: string; sample?: unknow
         </div>
         <p className="tg-hint">Callers send it as the x-openduct-token header, a bearer token, or ?token=.</p>
       </div>
+      )}
+      <WebhookAddresses value={props.allowFrom} onChange={props.onAllowFrom} /> {/* webhook guards */}
+      <WebhookStream steps={props.steps} value={props.stream} onChange={props.onStream} />
+      {props.record.hook && <WebhookRefusals workflow={props.record.id} />}
       {curl && (
         <div className="tg-field">
           <span className="tg-name">Try it from a terminal</span>

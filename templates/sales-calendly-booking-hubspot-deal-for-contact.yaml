@@ -1,0 +1,90 @@
+format: 2
+name: Open a HubSpot deal for each Calendly booking, linked to the person who booked
+description: >-
+  Each time someone books a call with you in Calendly - a discovery call, a demo, whichever kinds you choose - they
+  are added to HubSpot as a contact (or found, by their email address), and a deal is opened for them at the stage
+  you choose, linked to the contact, expected to close a set number of days after the call. A note on the deal says
+  when the call is, where (the meeting link) and what they answered on the booking form. When they already have an
+  open deal - a second call, or one moved to another time - no new deal is opened: the note goes on the open one.
+  Nothing is sent to a model. Needs: a Calendly credential called calendly (the webhook is added for you), and a
+  HubSpot credential called hubspot (a private app with crm.objects.contacts.write, crm.objects.deals.read and
+  crm.objects.deals.write).
+category: Sales
+trigger:
+  calendly: { when: new_booking, credential: calendly }
+# What a test runs on: a booking as Calendly sends it (the fields used).
+sample:
+  event: invitee.created
+  invitee:
+    uri: https://api.calendly.com/scheduled_events/GBGBDCAADAEDCRZ2/invitees/AAAAAAAAAAAAAAAA
+    email: Ann.Berg@harbourworks.example
+    name: Ann Berg
+    first_name: Ann
+    last_name: Berg
+    timezone: Europe/London
+    old_invitee: null
+    questions_and_answers:
+      - { question: Company, answer: Harbourworks, position: 0 }
+      - { question: "What would you like to talk about?", answer: Moving our three shops onto one stock system., position: 1 }
+    scheduled_event:
+      name: Discovery call
+      start_time: "2026-12-08T14:00:00.000000Z"
+      end_time: "2026-12-08T14:30:00.000000Z"
+      location: { type: google_conference, join_url: "https://meet.google.com/abc-defg-hij" }
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the kinds of call that open a deal (their names in Calendly; all when empty), the
+      # deal's pipeline and stage (their internal names in HubSpot), and how many days after the call it should close.
+      calls: '{{ ["Discovery call", "Demo"] }}'
+      pipeline: '{{ "default" }}'
+      stage: '{{ "appointmentscheduled" }}'
+      close_in_days: "{{ 30 }}"
+  - name: booking
+    set:
+      email: '{{ Lower(Trim(Coalesce(invitee.email, ""))) }}'
+      call: '{{ Coalesce(invitee.scheduled_event.name, "Call") }}'
+      company: '{{ Coalesce(First(Filter(Coalesce(invitee.questions_and_answers, []), IsMatch(Lower(question), ".*(company|organi[sz]ation|business).*"))).answer, "") }}'
+  - where: '{{ And(Not(IsBlank(steps.booking.email)), Or(CountRows(steps.settings.calls) = 0, CountRows(Filter(steps.settings.calls, Lower(Value) = Lower(steps.booking.call))) > 0)) }}'
+  - name: contact
+    hubspot:
+      action: upsert_contact
+      credential: hubspot
+      email: "{{ steps.booking.email }}"
+      firstname: '{{ Coalesce(invitee.first_name, First(Split(Coalesce(invitee.name, ""), " "))) }}'
+      lastname: '{{ Coalesce(invitee.last_name, "") }}'
+      company: "{{ steps.booking.company }}"
+    retry: { attempts: 3, wait: 30s }
+  - name: deals
+    hubspot: { action: search_deals, credential: hubspot, filters: '{{ [ { propertyName: "associations.contact", operator: "EQ", value: Text(steps.contact.id) } ] }}' }
+    retry: { attempts: 3, wait: 30s }
+  - name: open
+    set:
+      deal: '{{ First(Filter(Coalesce(steps.deals, []), Not(Or(properties.dealstage = "closedwon", properties.dealstage = "closedlost")))) }}'
+  - name: is_new
+    if:
+      when: "{{ IsBlank(steps.open.deal.id) }}"
+      then:
+        - name: opened
+          hubspot:
+            action: create_deal
+            credential: hubspot
+            dealname: '{{ Coalesce(invitee.name, steps.booking.email) & If(IsBlank(steps.booking.company), "", " (" & steps.booking.company & ")") & " - " & steps.booking.call }}'
+            pipeline: "{{ steps.settings.pipeline }}"
+            dealstage: "{{ steps.settings.stage }}"
+            closedate: '{{ format_time(add_time(DateTimeValue(invitee.scheduled_event.start_time), steps.settings.close_in_days, "days"), "%Y-%m-%d") }}'
+            contact_id: "{{ steps.contact.id }}"
+          retry: { attempts: 3, wait: 30s }
+  # The note: when and where the call is, and the answers on the booking form - written here, not by a model.
+  - name: note
+    javascript: |
+      const i = value.invitee || {}, e = i.scheduled_event || {}, loc = e.location || {};
+      const esc = (t) => String(t || "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+      const when = String(e.start_time || "").slice(0, 16).replace("T", " ") + " UTC";
+      const where = loc.join_url || loc.location || loc.type || "";
+      const qa = (i.questions_and_answers || []).filter((q) => q.answer).map((q) => "<li><b>" + esc(q.question) + "</b>: " + esc(q.answer) + "</li>").join("");
+      const head = i.old_invitee ? "Call moved" : steps.open.deal && steps.open.deal.id ? "Another call booked" : "Call booked";
+      return { body: "<p><b>" + head + ": " + esc(e.name || "Call") + "</b>, " + esc(when) + (where ? " - " + esc(where) : "") + (i.timezone ? " (they are in " + esc(i.timezone) + ")" : "") + "</p>" + (qa ? "<ul>" + qa + "</ul>" : "") };
+  - name: noted
+    hubspot: { action: add_note, credential: hubspot, deal_id: '{{ Coalesce(steps.open.deal.id, steps.opened.id) }}', body: "{{ steps.note.body }}" }
+    retry: { attempts: 3, wait: 30s }

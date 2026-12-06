@@ -1,0 +1,197 @@
+format: 2
+name: An AI receptionist's calls booked as Housecall Pro jobs, with the day texted to the customer
+description: >-
+  Your Vapi voice assistant answers every call to your business number, day or night, in plain words: it asks what is
+  wrong and where, and which day suits. When the call ends, this workflow takes what it gathered and books it. A leak, a
+  burst pipe, a flood, no water or no heat is an emergency: the on-call technician gets a text at once with the caller's
+  number, address and what is wrong, a job is opened for today, and the caller is told by text that the technician
+  will call back. Anything else is booked as a job on the first day from the one the caller asked for that still has
+  room (fewer jobs than your daily limit; Sundays left out) - as an all-day booking, since Housecall Pro takes the day
+  and your office sets the time - and the caller gets a text with that day. A caller already in Housecall Pro is found
+  by phone number; a new one is added with their address. A call with no name or address is left for the office:
+  nothing is booked. Nothing is sent to a model by the workflow: the conversation is your Vapi assistant's. Needs: a
+  Vapi credential called vapi (with the secret of the HMAC credential the assistant's server address uses; see the
+  trigger), a Housecall Pro credential called housecall_pro, a Twilio credential called twilio; and in Vapi, an
+  assistant whose analysis plan gathers first_name, last_name, street, city, state, zip, problem and preferred_day
+  (YYYY-MM-DD) as structured data.
+category: Operations
+trigger:
+  vapi: { when: call_ended, credential: vapi }
+# What a test runs on: an end-of-call report as Vapi sends it.
+sample:
+  type: end-of-call-report
+  timestamp: 1764875140000
+  endedReason: customer-ended-call
+  startedAt: "2026-12-04T19:02:12.000Z"
+  endedAt: "2026-12-04T19:05:40.000Z"
+  call: { id: 9c8b7a6f-5e4d-4c3b-8a2f-1e0d9c8b7a6f, type: inboundPhoneCall }
+  customer: { number: "+1 (555) 010-0002" }
+  analysis:
+    summary: The caller's kitchen tap drips all night and the cupboard under the sink is damp. They would like a visit on Monday.
+    structuredData:
+      first_name: Bo
+      last_name: Jensen
+      street: 4 Mill Lane
+      city: Harbourton
+      state: CA
+      zip: "90001"
+      problem: Kitchen tap dripping, damp cupboard under the sink
+      preferred_day: "2026-12-07"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: your time zone and country, how many jobs a day you take, your Twilio number, the
+      # on-call technician's mobile, and the jobs' lead source and tags.
+      business_zone: '{{ "America/Los_Angeles" }}'
+      country: '{{ "US" }}'
+      jobs_per_day: '{{ 6 }}'
+      twilio_number: '{{ "+15550100001" }}'
+      on_call_number: '{{ "+15550100009" }}'
+      lead_source: '{{ "Phone (AI receptionist)" }}'
+      business_name: '{{ "Bo''s Plumbing" }}'
+  # What the assistant gathered, and the formula that sorts the call.
+  - name: call
+    set:
+      data: '{{ Coalesce(value.analysis.structuredData, {}) }}'
+      summary: '{{ Coalesce(value.analysis.summary, "") }}'
+      from: '{{ regex_replace(Coalesce(value.customer.number, ""), "[^0-9+]", "") }}'
+      said: '{{ Lower(Coalesce(value.analysis.summary, "") & " " & Coalesce(value.analysis.structuredData.problem, "")) }}'
+  - name: sorted
+    set:
+      job_type: >-
+        {{ If(IsMatch(steps.call.said, ".*(leak|burst|flood|no water).*"), "emergency plumbing",
+        If(IsMatch(steps.call.said, ".*(no heat|no hot water|furnace|boiler).*"), "heating", "service call")) }}
+      urgent: '{{ IsMatch(steps.call.said, ".*(leak|burst|flood|no water|no heat).*") }}'
+  - where: '{{ And(Not(IsBlank(steps.call.from)), Not(IsBlank(steps.call.data.first_name)), Not(IsBlank(steps.call.data.street)), Not(IsBlank(steps.call.data.zip))) }}'
+  - name: found
+    housecall_pro: { action: find_customers, credential: housecall_pro, query: '{{ Right(steps.call.from, 10) }}' }
+    retry: { attempts: 3, wait: 30s }
+  - name: match
+    set:
+      customer: >-
+        {{ First(Filter(Coalesce(steps.found, []) As c,
+        Right(regex_replace(Coalesce(c.mobile_number, c.home_number, ""), "[^0-9]", ""), 10) = Right(regex_replace(steps.call.from, "[^0-9]", ""), 10))) }}
+  - name: place
+    set:
+      address_id: >-
+        {{ Coalesce(First(Filter(Coalesce(steps.match.customer.addresses, []) As a,
+        regex_replace(Lower(Coalesce(a.zip, "")), "[^a-z0-9]", "") = regex_replace(Lower(steps.call.data.zip), "[^a-z0-9]", ""))).id, "") }}
+  - name: who
+    if:
+      when: '{{ IsBlank(steps.match.customer.id) }}'
+      then:
+        - name: new_customer
+          housecall_pro:
+            action: add_customer
+            credential: housecall_pro
+            first_name: '{{ steps.call.data.first_name }}'
+            last_name: '{{ steps.call.data.last_name }}'
+            mobile_number: '{{ steps.call.from }}'
+            notify: true
+            lead_source: '{{ steps.settings.lead_source }}'
+            street: '{{ steps.call.data.street }}'
+            city: '{{ steps.call.data.city }}'
+            state: '{{ steps.call.data.state }}'
+            zip: '{{ steps.call.data.zip }}'
+            country: '{{ steps.settings.country }}'
+          retry: { attempts: 3, wait: 30s }
+      else:
+        - name: new_address
+          if:
+            when: '{{ IsBlank(steps.place.address_id) }}'
+            then:
+              - name: added_address
+                housecall_pro:
+                  action: add_address
+                  credential: housecall_pro
+                  customer_id: '{{ steps.match.customer.id }}'
+                  street: '{{ steps.call.data.street }}'
+                  city: '{{ steps.call.data.city }}'
+                  state: '{{ steps.call.data.state }}'
+                  zip: '{{ steps.call.data.zip }}'
+                  country: '{{ steps.settings.country }}'
+                retry: { attempts: 3, wait: 30s }
+  - name: ids
+    set:
+      customer_id: '{{ Coalesce(steps.match.customer.id, steps.new_customer.id) }}'
+      address_id: '{{ Coalesce(steps.place.address_id, steps.added_address.id, First(Coalesce(steps.new_customer.addresses, [])).id) }}'
+      today: '{{ format_time(Now(), "%Y-%m-%d", steps.settings.business_zone) }}'
+  - name: urgent
+    if:
+      when: '{{ steps.sorted.urgent }}'
+      then:
+        - name: tech_texted
+          twilio:
+            action: send_sms
+            credential: twilio
+            from: '{{ steps.settings.twilio_number }}'
+            to: '{{ steps.settings.on_call_number }}'
+            text: >-
+              {{ "EMERGENCY call: " & steps.call.data.first_name & " " & Coalesce(steps.call.data.last_name, "") & ", " &
+              steps.call.from & ", " & steps.call.data.street & ", " & Coalesce(steps.call.data.city, "") & ". " &
+              Left(Coalesce(steps.call.data.problem, steps.call.summary), 300) }}
+          retry: { attempts: 3, wait: 15s }
+        - name: emergency_job
+          housecall_pro:
+            action: create_job
+            credential: housecall_pro
+            customer_id: '{{ steps.ids.customer_id }}'
+            address_id: '{{ steps.ids.address_id }}'
+            date: '{{ steps.ids.today }}'
+            tags: '{{ ["emergency", "ai receptionist"] }}'
+            lead_source: '{{ steps.settings.lead_source }}'
+            notes: '{{ "Emergency, from the phone: " & Coalesce(steps.call.data.problem, "") & Char(10) & steps.call.summary }}'
+          retry: { attempts: 3, wait: 30s }
+        - name: caller_told_emergency
+          twilio:
+            action: send_sms
+            credential: twilio
+            from: '{{ steps.settings.twilio_number }}'
+            to: '{{ steps.call.from }}'
+            text: '{{ steps.settings.business_name & ": our on-call technician has your details and will call you back shortly." }}'
+          retry: { attempts: 3, wait: 15s }
+      else:
+        # The days from the one asked for (or tomorrow), Sundays left out, and how full each is.
+        - name: days
+          set:
+            first: >-
+              {{ If(And(Not(IsBlank(steps.call.data.preferred_day)), Coalesce(steps.call.data.preferred_day, "") > steps.ids.today),
+              steps.call.data.preferred_day, format_time(add_time(Now(), 1, "days"), "%Y-%m-%d", steps.settings.business_zone)) }}
+        - name: booked_jobs
+          housecall_pro:
+            action: list_jobs
+            credential: housecall_pro
+            starts_from: '{{ format_time(parse_time(steps.days.first & " 00:00", "%Y-%m-%d %H:%M", steps.settings.business_zone)) }}'
+            starts_until: '{{ format_time(add_time(parse_time(steps.days.first & " 00:00", "%Y-%m-%d %H:%M", steps.settings.business_zone), 10, "days")) }}'
+          retry: { attempts: 3, wait: 30s }
+        - name: slot
+          set:
+            day: >-
+              {{ With({taken: ForAll(Filter(Coalesce(steps.booked_jobs, []) As j, Not(IsBlank(j.schedule.scheduled_start))) As k,
+              format_time(k.schedule.scheduled_start, "%Y-%m-%d", steps.settings.business_zone))},
+              First(Filter(ForAll(Sequence(10) As n, add_time(parse_time(steps.days.first & " 12:00", "%Y-%m-%d %H:%M", steps.settings.business_zone), n - 1, "days")) As d,
+              And(weekday(d, steps.settings.business_zone) <> 1,
+              CountRows(Filter(taken As t, t = format_time(d, "%Y-%m-%d", steps.settings.business_zone))) < steps.settings.jobs_per_day)))) }}
+        - name: job
+          housecall_pro:
+            action: create_job
+            credential: housecall_pro
+            customer_id: '{{ steps.ids.customer_id }}'
+            address_id: '{{ steps.ids.address_id }}'
+            date: '{{ If(IsBlank(steps.slot.day), Blank(), format_time(steps.slot.day, "%Y-%m-%d", steps.settings.business_zone)) }}'
+            tags: '{{ [steps.sorted.job_type, "ai receptionist"] }}'
+            lead_source: '{{ steps.settings.lead_source }}'
+            notes: '{{ "From the phone: " & Coalesce(steps.call.data.problem, "") & Char(10) & steps.call.summary }}'
+          retry: { attempts: 3, wait: 30s }
+        - name: caller_told
+          twilio:
+            action: send_sms
+            credential: twilio
+            from: '{{ steps.settings.twilio_number }}'
+            to: '{{ steps.call.from }}'
+            text: >-
+              {{ steps.settings.business_name & ": you are booked for " &
+              If(IsBlank(steps.slot.day), "a visit - we will call you to agree the day",
+              format_time(steps.slot.day, "%A %d %B", steps.settings.business_zone) & " - the office will confirm the time") &
+              ". Call us to change it." }}
+          retry: { attempts: 3, wait: 15s }

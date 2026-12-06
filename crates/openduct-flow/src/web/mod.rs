@@ -40,6 +40,8 @@ use crate::run::Effects;
 use crate::template::Template;
 
 pub use fetch::Net;
+/// HTML of no page written as Markdown: for the markdown step.
+pub(crate) use page::html_to_markdown;
 pub use trigger::FeedTrigger;
 
 /// The User-Agent a web step sends, unless it names another.

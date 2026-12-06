@@ -27,6 +27,8 @@ Written by hand, in our own words, from Nextcloud's own OpenAPI descriptions and
 - **List shares** (`list_shares`), **Look up a share** (`get_share`), **Change a share** (`update_share`) and **Stop
   sharing** (`delete_share`).
 - **Read a text file** (`read_file`): a `.txt`, `.csv`, `.md` or `.json` file's contents, as text.
+- **Save a file** (`upload_file`): a run's file (or text) at a path in your files, in a folder that is there
+  already; a file of the same name is replaced. Tested with a recorded exchange only (added 2026-12-04).
 - **Remove a file or folder** (`delete_file`): to the trash.
 - **Search files** (`search_files`): files whose names match.
 - **Users**: **Add a user** (`create_user`; without a password Nextcloud emails them to set one), **Look up a user**
@@ -38,15 +40,16 @@ Written by hand, in our own words, from Nextcloud's own OpenAPI descriptions and
 
 ## Triggers
 
+- **A new share** (`new_share`), asked every 5 minutes: each share the signed-in user makes, with what is
+  shared, with whom and its link. Tested with a recorded exchange only (added 2026-12-03).
 - **A new message in Talk** (`new_talk_message`): each message posted to a conversation (not its own notices, such as
   someone joining), the latest 100 asked for every 5 minutes. The first poll notes what is there and runs nothing.
 
 ## Not done
 
-- **Uploading a file, making a folder, moving and copying, and listing a folder**: they are WebDAV requests -
-  `PUT` with the file's own bytes as the body, and the `MKCOL`, `MOVE`, `COPY` and `PROPFIND` methods - and the app kit
-  sends JSON or form bodies only, with GET, POST, PUT, PATCH and DELETE. Reading a file other than text (a PDF, an
-  image) needs the same: an answer kept as a file.
+- **Making a folder, moving and copying, and listing a folder**: they are WebDAV's `MKCOL`, `MOVE`, `COPY` and
+  `PROPFIND` methods, and the app kit sends GET, POST, PUT, PATCH and DELETE only. Reading a file other than text (a
+  PDF, an image) is not done either.
 - A trigger for new files: Nextcloud tells of them through WebDAV searches or its webhook listeners (an admin's
   setting), not through a list the app kit can poll.
 - Signing in at the Nextcloud (its OAuth 2.0): the sign-in page is each Nextcloud's own, and the app kit takes only a
@@ -55,9 +58,11 @@ Written by hand, in our own words, from Nextcloud's own OpenAPI descriptions and
 
 ## Tested
 
+Not run against a live account; tested against recorded exchanges.
+
 Recorded exchanges written from the API descriptions with made-up people and files (`tests/`): every action, a share
 with a person, a text file read, a file moved to the trash, a path that is not there refused (404, in Nextcloud's
-words), and the Talk trigger leaving out the conversation's notices. Not run against a live Nextcloud.
+words), and the Talk trigger leaving out the conversation's notices.
 
 ```sh
 openduct app check apps/nextcloud --bar 80

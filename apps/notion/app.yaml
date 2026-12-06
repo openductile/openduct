@@ -1,5 +1,6 @@
 # Copyright 2026 Ductile AI, Inc
 # SPDX-License-Identifier: Apache-2.0
+format: 2
 app: notion
 name: Notion
 category: productivity
@@ -27,13 +28,14 @@ actions:
       - { name: only, label: "page or database (both when empty)" }
     send:
       query: "{{ input.query }}"
-      filter: "{{ input.only == null ? null : {'property': 'object', 'value': input.only} }}"
+      filter: '{{ If((input.only = Blank()), Blank(), If(IsBlank(input.only), Blank(), { property: "object", value: input.only })) }}'
       page_size: 100
     items: value.results
     next: "value.has_more ? {'start_cursor': value.next_cursor} : null"
     page_in: body
   query_database:
     label: Read a database's pages
+    description: A database's pages - or those a filter holds for - each with its id, address and properties; every page.
     method: POST
     path: "/databases/{{ input.database_id }}/query"
     inputs:
@@ -43,17 +45,66 @@ actions:
     items: value.results
     next: "value.has_more ? {'start_cursor': value.next_cursor} : null"
     page_in: body
+    output: { id: text, url: text, properties: record, last_edited_time: text }
   add_page:
     label: Add a page to a database
+    description: >-
+      A new page in a database, with its properties in Notion's form and, if given, what it says (up to 100 blocks);
+      gives the page, with its id and address.
     write: true
     method: POST
     path: /pages
     inputs:
       - { name: database_id, label: "The database's id", required: true }
       - { name: properties, label: "Its properties (Notion's form, as JSON)", required: true, kind: record }
+      - { name: content, label: "What the page says: Notion's blocks, at most 100 (as JSON)", kind: list }
     send:
       parent: { database_id: "{{ input.database_id }}" }
       properties: "{{ input.properties }}"
+      children: "{{ input.content }}"
+    output: { id: text, url: text, properties: record, created_time: text }
+  get_page:
+    label: Read a page's properties
+    description: >-
+      A page by its id - its properties in Notion's form, with their values as they are now, and whether it is in the
+      trash. A property holding more than 25 items (text pieces, people, relations) gives its first 25.
+    method: GET
+    path: "/pages/{{ input.page_id }}"
+    inputs:
+      - { name: page_id, label: "The page's id", required: true }
+    output: { id: text, properties: record, url: text, archived: boolean, last_edited_time: text }
+  read_page_text:
+    label: Read a page's text
+    description: >-
+      What a page says, block by block in order - paragraphs, headings, list items, to-dos, quotes, callouts, toggles
+      and code - each with its type and its text without styling. Only the page's own blocks are read: what sits
+      inside one (a toggle's contents, a list item's sub-items) is not. Every page of blocks.
+    method: GET
+    path: "/blocks/{{ input.page_id }}/children"
+    query: { page_size: "100" }
+    inputs:
+      - { name: page_id, label: "The page's id", required: true }
+    items: >-
+      has(value.results) ? value.results.filter(b, has(b.type) && b.type in ['paragraph', 'heading_1', 'heading_2',
+        'heading_3', 'bulleted_list_item', 'numbered_list_item', 'to_do', 'quote', 'callout', 'toggle', 'code'])
+        .map(b, {'id': b.id, 'type': b.type, 'text': b[b.type].rich_text.map(r, r.plain_text).join('')}) : []
+    next: "value.has_more ? {'start_cursor': value.next_cursor} : null"
+    output: { id: text, type: text, text: text }
+  update_page:
+    label: Change a page's properties
+    description: >-
+      Sets the properties given of a database's page (Notion's form) and leaves the rest as they are; archived: true
+      moves the page to Notion's trash, where it can be restored.
+    write: true
+    method: PATCH
+    path: "/pages/{{ input.page_id }}"
+    inputs:
+      - { name: page_id, label: "The page's id", required: true }
+      - { name: properties, label: "The properties to set (Notion's form, as JSON)", kind: record }
+      - { name: archived, label: "Move it to the trash (true) or bring it back (false)", kind: boolean }
+    send:
+      properties: "{{ input.properties }}"
+      archived: "{{ input.archived }}"
 triggers:
   new_item:
     label: A new item in a database

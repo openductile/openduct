@@ -1,0 +1,73 @@
+format: 2
+name: Turn Formbricks survey answers into Google Sheets rows
+description: >-
+  Each time someone finishes one of your Formbricks surveys, their answers are added to a Google Sheet, one row per
+  question: when, the survey's name, the response's id, the question as it was asked ("What brought you in
+  today?") and the answer - several choices joined with commas - so every survey lands in the same five columns and
+  can be filtered and counted. Choose which surveys go to the sheet in the trigger, or let every one of them.
+  Nothing is sent to a model. Needs: a Formbricks credential called formbricks (an API key with write access to the
+  workspace, and your Formbricks' address when it is your own) and a Google Sheets credential called sheets, with a
+  sheet whose first row reads Submitted, Survey, Response, Question, Answer.
+category: Data
+trigger:
+  # Change these to your own: the workspace's id, and the surveys whose answers go to the sheet (their ids, separated
+  # by commas; every survey when left out).
+  formbricks: { when: response, credential: formbricks, workspace_id: clygwxsbh01v5aga1sdien2th, survey_ids: clzgw1k4i0001mny1unf8eggn }
+# What a test runs on: a response as Formbricks' webhook sends it.
+sample:
+  event: responseFinished
+  webhookId: wh_01
+  data:
+    id: clvd9x1aa0001
+    surveyId: clzgw1k4i0001mny1unf8eggn
+    finished: true
+    createdAt: "2026-12-04T09:00:00.000Z"
+    updatedAt: "2026-12-04T09:01:30.000Z"
+    data:
+      ovpy6va1hab7fl12n913zua0: A birthday cake
+      hnsovcdmxtcbly6tig1az3qc: 5
+      source: newsletter
+    meta: { country: DE }
+    survey: { title: After your visit, type: link, status: inProgress }
+    tags: []
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the spreadsheet's id (in its address) and the sheet's name. The workspace and
+      # the surveys are chosen in the trigger.
+      spreadsheet_id: '{{ "1AbCdEfGhIjKlMnOpQrStUvWxYz0123456789abcdefg" }}'
+      sheet: '{{ "Answers" }}'
+  - where: "{{ Coalesce(value.data.finished, true) }}"
+  # The survey's questions, for the words each was asked in.
+  - name: survey
+    formbricks: { action: get_survey, credential: formbricks, survey_id: "{{ value.data.surveyId }}" }
+    retry: { attempts: 3, wait: 30s }
+  # One {question, answer} for each answer given, in the order the survey asks them.
+  - name: given
+    set:
+      ids: "{{ Filter(keys(Coalesce(value.data.data, {})) As k, Not(IsBlank(get(value.data.data, k)))) }}"
+  # The survey's questions first, in its order; then anything else it carried (a hidden field, under its own name).
+  - name: asked
+    set:
+      list: >-
+        {{ With({ questions: Coalesce(steps.survey.questions, []), ids: steps.given.ids }, Flatten([
+        ForAll(Filter(questions As q, q.id in ids) As q, { question: Coalesce(q.headline.default, q.id), raw: get(value.data.data, q.id) }),
+        ForAll(Filter(ids As k, Not(k in ForAll(questions As q2, q2.id))) As k, { question: k, raw: get(value.data.data, k) })])) }}
+  # Several choices joined with commas; an answer with parts (an address, a matrix) as its JSON text.
+  - name: answers
+    set:
+      list: >-
+        {{ ForAll(steps.asked.list As r, { question: r.question,
+        answer: If(istable(r.raw), Concat(r.raw As x, If(isrecord(x), to_json(x), x), ", "), If(isrecord(r.raw), to_json(r.raw), r.raw)) }) }}
+  - where: "{{ CountRows(steps.answers.list) > 0 }}"
+  - name: rows
+    google_sheets:
+      action: add_rows
+      credential: sheets
+      spreadsheet_id: "{{ steps.settings.spreadsheet_id }}"
+      sheet: "{{ steps.settings.sheet }}"
+      rows: >-
+        {{ ForAll(steps.answers.list As r,
+        [format_time(Coalesce(value.data.updatedAt, value.data.createdAt), "%Y-%m-%d %H:%M"),
+        Coalesce(value.data.survey.title, steps.survey.name), value.data.id, r.question, r.answer]) }}
+    retry: { attempts: 3, wait: 30s }

@@ -1,3 +1,4 @@
+format: 2
 name: Latest package version, as a tool for AI coding assistants
 description: >-
   For developers who work with an AI assistant: turn this on and make a token on the Settings page, and any assistant
@@ -27,9 +28,7 @@ steps:
       method: GET
       # npm writes a scoped package's slash as %2F; PyPI answers for any spelling of the name.
       url: >-
-        {{ value.ecosystem == 'npm'
-          ? 'https://registry.npmjs.org/' + value.name.trim().replace('/', '%2F') + '/latest'
-          : 'https://pypi.org/pypi/' + value.name.trim() + '/json' }}
+        {{ If((value.ecosystem = "npm"), (("https://registry.npmjs.org/" & Substitute(TrimEnds(value.name), "/", "%2F")) & "/latest"), (("https://pypi.org/pypi/" & TrimEnds(value.name)) & "/json")) }}
       timeout: 15s
       sample:
         name: express
@@ -41,13 +40,13 @@ steps:
     on_error: continue
   - name: known
     if:
-      when: "!has(steps.registry.status) || steps.registry.status != 200"
+      when: '{{ Or(IsMissing(steps.registry.status), steps.registry.status <> 200) }}'
       then:
         - stop: { error: "no {{ value.ecosystem }} package called {{ value.name }}" }
   - name: package
     set:
       # npm answers with the version itself; PyPI with info about the project.
-      info: "value.ecosystem == 'npm' ? steps.registry.body : steps.registry.body.info"
+      info: '{{ If(value.ecosystem = "npm", steps.registry.body, steps.registry.body.info) }}'
   - name: advisories
     http:
       method: POST
@@ -55,8 +54,8 @@ steps:
       json:
         version: "{{ steps.package.info.version }}"
         package:
-          name: "{{ value.name.trim() }}"
-          ecosystem: "{{ value.ecosystem == 'npm' ? 'npm' : 'PyPI' }}"
+          name: "{{ TrimEnds(value.name) }}"
+          ecosystem: '{{ If((value.ecosystem = "npm"), "npm", "PyPI") }}'
       timeout: 15s
       sample:
         vulns: []
@@ -64,11 +63,13 @@ steps:
     on_error: continue
   - name: answer
     set:
-      name: value.name.trim()
-      ecosystem: value.ecosystem
-      latest: steps.package.info.version
-      summary: "value.ecosystem == 'npm' ? steps.package.info.description : steps.package.info.summary"
-      license: steps.package.info.license
-      home_page: "value.ecosystem == 'npm' ? steps.package.info.homepage : steps.package.info.home_page"
-      advisories: "has(steps.advisories.body) && has(steps.advisories.body.vulns) ? steps.advisories.body.vulns.map(v, v.id) : []"
-      advisories_checked: has(steps.advisories.status) && steps.advisories.status == 200
+      name: '{{ TrimEnds(value.name) }}'
+      ecosystem: '{{ value.ecosystem }}'
+      latest: '{{ steps.package.info.version }}'
+      summary: '{{ If(value.ecosystem = "npm", steps.package.info.description, steps.package.info.summary) }}'
+      license: '{{ steps.package.info.license }}'
+      home_page: '{{ If(value.ecosystem = "npm", steps.package.info.homepage, steps.package.info.home_page) }}'
+      advisories: >-
+        {{ If(And(Not(IsMissing(steps.advisories.body)), Not(IsMissing(steps.advisories.body.vulns))),
+        ForAll(steps.advisories.body.vulns As v, v.id), []) }}
+      advisories_checked: '{{ And(Not(IsMissing(steps.advisories.status)), steps.advisories.status = 200) }}'

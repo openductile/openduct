@@ -1,0 +1,362 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+#
+# Written by hand from Fireflies.ai's own API reference (https://docs.fireflies.ai, read 2026-11-28). The API is
+# GraphQL: every action is a POST to /graphql with a query and its variables.
+format: 2
+app: fireflies
+name: Fireflies.ai
+category: meetings
+description: Meeting transcripts and summaries from Fireflies.ai - found, read, asked about and shared - and its notetaker sent to meetings and recordings.
+docs: https://docs.fireflies.ai
+hosts: [api.fireflies.ai]
+base_url: https://api.fireflies.ai
+sign_in:
+  - id: fireflies
+    label: An API key
+    fields:
+      - { name: api_key, label: "The API key (Integrations, Fireflies API, at app.fireflies.ai)", secret: true }
+      - { name: webhook_secret, label: "The webhook's Signing Secret, for the trigger (the Webhooks V2 page)", secret: true, optional: true }
+    headers: { Authorization: 'Bearer {{ credential.api_key }}' }
+error: "has(value.errors) && value.errors != null && size(value.errors) > 0 ? value.errors[0].message : null"
+actions:
+  list_transcripts:
+    label: List meetings
+    description: >-
+      Your meetings' transcripts, the newest first, with each one's title, time, people, links and summary - found
+      by a word, a time span, a host, a participant or a channel. Up to 500.
+    method: POST
+    path: /graphql
+    page_in: body
+    inputs:
+      - { name: keyword, label: "Only meetings with this word" }
+      - { name: scope, label: "Where the word is looked for: title (by default), sentences or all" }
+      - { name: from_date, label: "Held after this time (2026-11-01T00:00:00.000Z)" }
+      - { name: to_date, label: "Held before this time" }
+      - { name: host_email, label: "Hosted by the person with this email" }
+      - { name: participants, label: "With any of these people (emails, separated by commas)" }
+      - { name: organizers, label: "Organized by any of these people (emails, separated by commas)" }
+      - { name: channel_id, label: "In this channel (its id)" }
+      - { name: mine, label: "Only meetings I organized", kind: boolean }
+    send:
+      query: "query($keyword: String, $scope: String, $fromDate: DateTime, $toDate: DateTime, $hostEmail: String, $participants: [String!], $organizers: [String!], $channelId: String, $mine: Boolean, $skip: Int) { transcripts(keyword: $keyword, scope: $scope, fromDate: $fromDate, toDate: $toDate, host_email: $hostEmail, participants: $participants, organizers: $organizers, channel_id: $channelId, mine: $mine, limit: 50, skip: $skip) { id title date dateString duration privacy host_email organizer_email participants transcript_url audio_url video_url meeting_link calendar_id speakers { id name } summary { overview short_summary action_items keywords } } }"
+      variables:
+        keyword: '{{ input.keyword }}'
+        scope: '{{ input.scope }}'
+        fromDate: '{{ input.from_date }}'
+        toDate: '{{ input.to_date }}'
+        hostEmail: '{{ input.host_email }}'
+        participants: '{{ If(And(Not(IsMissing(input.participants)), (input.participants <> Blank())), If(IsBlank(input.participants), Blank(), ForAll(Split(input.participants, ",") As e, TrimEnds(e))), Blank()) }}'
+        organizers: '{{ If(And(Not(IsMissing(input.organizers)), (input.organizers <> Blank())), If(IsBlank(input.organizers), Blank(), ForAll(Split(input.organizers, ",") As e, TrimEnds(e))), Blank()) }}'
+        channelId: '{{ input.channel_id }}'
+        mine: '{{ input.mine }}'
+        skip: '{{ page.extensions.skip }}'
+    items: value.data.transcripts
+    next: "size(value.data.transcripts) == 50 ? {'extensions': {'skip': (page == null ? 0 : int(page.extensions.skip)) + 50}} : null"
+    max_pages: 10
+    output: &transcript_brief { id: text, title: text, date: number, dateString: text, duration: number, privacy: text, host_email: text, organizer_email: text, participants: list, transcript_url: text, audio_url: text, video_url: text, meeting_link: text, calendar_id: text, speakers: list, summary: record }
+  get_transcript:
+    label: Get a meeting
+    description: One meeting with its people, links, attendance and whole summary - overview, action items, outline, keywords, topics.
+    method: POST
+    path: /graphql
+    inputs: &meeting_id
+      - { name: transcript_id, label: "The meeting's id (from List meetings, or the trigger's meeting_id)", required: true }
+    send:
+      query: "query($id: String!) { transcript(id: $id) { id title date dateString duration privacy host_email organizer_email participants fireflies_users transcript_url audio_url video_url meeting_link calendar_id is_live speakers { id name } meeting_attendees { displayName email name } meeting_attendance { name join_time leave_time } summary { keywords action_items outline shorthand_bullet overview bullet_gist gist short_summary short_overview meeting_type topics_discussed } meeting_info { fred_joined silent_meeting summary_status } channels { id } } }"
+      variables: { id: '{{ input.transcript_id }}' }
+    result: value.data.transcript
+    output: { id: text, title: text, date: number, dateString: text, duration: number, privacy: text, host_email: text, organizer_email: text, participants: list, fireflies_users: list, transcript_url: text, audio_url: text, video_url: text, meeting_link: text, calendar_id: text, is_live: boolean, speakers: list, meeting_attendees: list, meeting_attendance: list, summary: record, meeting_info: record, channels: list }
+  get_transcript_text:
+    label: Get what was said in a meeting
+    description: Every sentence of a meeting's transcript, in order, with who said it and when (in seconds).
+    method: POST
+    path: /graphql
+    inputs: *meeting_id
+    send:
+      query: "query($id: String!) { transcript(id: $id) { id title sentences { index speaker_name speaker_id text raw_text start_time end_time } } }"
+      variables: { id: '{{ input.transcript_id }}' }
+    result: value.data.transcript
+    output: { id: text, title: text, sentences: list }
+  upload_audio:
+    label: Transcribe a recording from a web address
+    description: >-
+      Hands Fireflies an audio or video file at a public web address (mp3, mp4, wav, m4a, ogg) to transcribe. It is
+      queued; the meeting appears in List meetings when done (or the trigger says so, with your reference).
+    write: true
+    method: POST
+    path: /graphql
+    inputs:
+      - { name: url, label: "The file's web address (https, public)", required: true }
+      - { name: title, label: "A title for the meeting" }
+      - { name: language, label: "The language spoken, as a code (es, de, fr ...)" }
+      - { name: attendees, label: "Who was there: a list of {displayName, email, phoneNumber}", kind: list }
+      - { name: reference_id, label: "An id of your own, given back in the trigger's event" }
+      - { name: save_video, label: "Keep the video too", kind: boolean }
+      - { name: meeting_date, label: "When the meeting was held (2026-11-27T10:00:00Z)" }
+    send:
+      query: "mutation($input: AudioUploadInput) { uploadAudio(input: $input) { success title message } }"
+      variables:
+        input:
+          url: '{{ input.url }}'
+          title: '{{ input.title }}'
+          custom_language: '{{ input.language }}'
+          attendees: '{{ input.attendees }}'
+          client_reference_id: '{{ input.reference_id }}'
+          save_video: '{{ input.save_video }}'
+          meeting_date: '{{ input.meeting_date }}'
+    result: value.data.uploadAudio
+    output: { success: boolean, title: text, message: text }
+  add_to_live_meeting:
+    label: Send the notetaker to a meeting
+    description: Sends the Fireflies notetaker into a meeting that is going on now (or about to start), by its link.
+    write: true
+    method: POST
+    path: /graphql
+    inputs:
+      - { name: meeting_link, label: "The meeting's link (Google Meet, Zoom, Teams ...)", required: true }
+      - { name: title, label: "A title for the meeting" }
+      - { name: meeting_password, label: "The meeting's password, if it has one" }
+      - { name: duration, label: "How many minutes it should stay (60 by default)", kind: number }
+      - { name: language, label: "The language spoken, as a code (es, de, fr ...)" }
+    send:
+      query: "mutation($meetingLink: String!, $title: String, $password: String, $duration: Int, $language: String) { addToLiveMeeting(meeting_link: $meetingLink, title: $title, meeting_password: $password, duration: $duration, language: $language) { success } }"
+      variables: { meetingLink: '{{ input.meeting_link }}', title: '{{ input.title }}', password: '{{ input.meeting_password }}', duration: '{{ input.duration }}', language: '{{ input.language }}' }
+    result: value.data.addToLiveMeeting
+    output: { success: boolean }
+  list_active_meetings:
+    label: List meetings going on now
+    description: The meetings the notetaker is in now, active or paused - your own, or (for an admin) a teammate's.
+    method: POST
+    path: /graphql
+    inputs:
+      - { name: email, label: "A teammate's email (admins only; yours when left out)" }
+    send:
+      query: "query($email: String) { active_meetings(input: { email: $email }) { id title organizer_email meeting_link start_time end_time privacy state } }"
+      variables: { email: '{{ input.email }}' }
+    result: value.data.active_meetings
+    output: { id: text, title: text, organizer_email: text, meeting_link: text, start_time: text, end_time: text, privacy: text, state: text }
+  update_title:
+    label: Rename a meeting
+    description: Gives a meeting a new title.
+    write: true
+    method: POST
+    path: /graphql
+    inputs:
+      - { name: transcript_id, label: "The meeting's id", required: true }
+      - { name: title, label: "The new title", required: true }
+    send:
+      query: "mutation($input: UpdateMeetingTitleInput!) { updateMeetingTitle(input: $input) { title } }"
+      variables: { input: { id: '{{ input.transcript_id }}', title: '{{ input.title }}' } }
+    result: value.data.updateMeetingTitle
+    output: { title: text }
+  update_privacy:
+    label: Change who can see a meeting
+    description: Sets who can open a meeting - only its owner, its participants, teammates, or anyone with the link.
+    write: true
+    method: POST
+    path: /graphql
+    inputs:
+      - { name: transcript_id, label: "The meeting's id", required: true }
+      - { name: privacy, label: "link, owner, participants, teammatesandparticipants or teammates", required: true }
+    send:
+      query: "mutation($input: UpdateMeetingPrivacyInput!) { updateMeetingPrivacy(input: $input) { id title privacy } }"
+      variables: { input: { id: '{{ input.transcript_id }}', privacy: '{{ input.privacy }}' } }
+    result: value.data.updateMeetingPrivacy
+    output: { id: text, title: text, privacy: text }
+  share_meeting:
+    label: Share a meeting by email
+    description: Lets people outside your team open a meeting's transcript, by their email addresses, for good or for some days.
+    write: true
+    method: POST
+    path: /graphql
+    inputs:
+      - { name: transcript_id, label: "The meeting's id", required: true }
+      - { name: emails, label: "Who to share it with (emails, separated by commas; at most 50)", required: true }
+      - { name: expiry_days, label: "For how many days: 7, 14 or 30 (for good when left out)", kind: number }
+    send:
+      query: "mutation($input: ShareMeetingInput!) { shareMeeting(input: $input) { success message } }"
+      variables:
+        input:
+          meeting_id: '{{ input.transcript_id }}'
+          emails: '{{ If(IsBlank(input.emails), Blank(), ForAll(Split(input.emails, ",") As e, TrimEnds(e))) }}'
+          expiry_days: '{{ input.expiry_days }}'
+    result: value.data.shareMeeting
+    output: { success: boolean, message: text }
+  delete_transcript:
+    label: Delete a meeting
+    description: Removes a meeting's transcript for good; the answer is what it was.
+    write: true
+    method: POST
+    path: /graphql
+    inputs: *meeting_id
+    send:
+      query: "mutation($id: String!) { deleteTranscript(id: $id) { id title host_email organizer_email fireflies_users participants date transcript_url audio_url duration } }"
+      variables: { id: '{{ input.transcript_id }}' }
+    result: value.data.deleteTranscript
+    output: { id: text, title: text, host_email: text, organizer_email: text, fireflies_users: list, participants: list, date: number, transcript_url: text, audio_url: text, duration: number }
+  ask_fred:
+    label: Ask about your meetings
+    description: >-
+      Asks Fireflies' assistant (AskFred) a question about one meeting or about all that fit - what was decided,
+      the action items, what a customer said - and gives its answer, with the thread's id for follow-up questions.
+    write: true
+    method: POST
+    path: /graphql
+    timeout: 120
+    inputs:
+      - { name: question, label: "The question", required: true }
+      - { name: transcript_id, label: "About this meeting only (its id)" }
+      - { name: from_time, label: "About meetings after this time (2026-11-01T00:00:00Z)" }
+      - { name: to_time, label: "About meetings before this time" }
+      - { name: participants, label: "About meetings with these people (emails, separated by commas)" }
+      - { name: channel_ids, label: "About meetings in these channels (ids, separated by commas)" }
+      - { name: language, label: "The language to answer in, as a code (en, es, de ...)" }
+    send:
+      query: "mutation($input: CreateAskFredThreadInput!) { createAskFredThread(input: $input) { message { id thread_id query answer suggested_queries status created_at } } }"
+      variables:
+        input:
+          query: '{{ input.question }}'
+          transcript_id: '{{ input.transcript_id }}'
+          response_language: '{{ input.language }}'
+          filters:
+            start_time: '{{ input.from_time }}'
+            end_time: '{{ input.to_time }}'
+            participants: '{{ If(And(Not(IsMissing(input.participants)), (input.participants <> Blank())), If(IsBlank(input.participants), Blank(), ForAll(Split(input.participants, ",") As e, TrimEnds(e))), Blank()) }}'
+            channel_ids: '{{ If(And(Not(IsMissing(input.channel_ids)), (input.channel_ids <> Blank())), If(IsBlank(input.channel_ids), Blank(), ForAll(Split(input.channel_ids, ",") As c, TrimEnds(c))), Blank()) }}'
+    result: value.data.createAskFredThread.message
+    output: &fred_message { id: text, thread_id: text, query: text, answer: text, suggested_queries: list, status: text, created_at: text }
+  ask_fred_again:
+    label: Ask a follow-up question
+    description: Asks one more question in an AskFred thread, which remembers what was asked before.
+    write: true
+    method: POST
+    path: /graphql
+    timeout: 120
+    inputs:
+      - { name: thread_id, label: "The thread's id (from Ask about your meetings)", required: true }
+      - { name: question, label: "The question", required: true }
+      - { name: language, label: "The language to answer in, as a code (en, es, de ...)" }
+    send:
+      query: "mutation($input: ContinueAskFredThreadInput!) { continueAskFredThread(input: $input) { message { id thread_id query answer suggested_queries status created_at } } }"
+      variables: { input: { thread_id: '{{ input.thread_id }}', query: '{{ input.question }}', response_language: '{{ input.language }}' } }
+    result: value.data.continueAskFredThread.message
+    output: *fred_message
+  list_askfred_threads:
+    label: List AskFred threads
+    description: Your AskFred conversations, each with its first question and the meeting it is about.
+    method: POST
+    path: /graphql
+    inputs:
+      - { name: transcript_id, label: "Only those about this meeting" }
+    send:
+      query: "query($transcriptId: String) { askfred_threads(transcript_id: $transcriptId) { id title transcript_id user_id created_at } }"
+      variables: { transcriptId: '{{ input.transcript_id }}' }
+    result: value.data.askfred_threads
+    output: { id: text, title: text, transcript_id: text, user_id: text, created_at: text }
+  get_askfred_thread:
+    label: Get an AskFred thread
+    description: One AskFred conversation with every question and answer in it.
+    method: POST
+    path: /graphql
+    inputs:
+      - { name: thread_id, label: "The thread's id", required: true }
+    send:
+      query: "query($id: String!) { askfred_thread(id: $id) { id title transcript_id user_id created_at messages { id thread_id query answer suggested_queries status created_at updated_at } } }"
+      variables: { id: '{{ input.thread_id }}' }
+    result: value.data.askfred_thread
+    output: { id: text, title: text, transcript_id: text, user_id: text, created_at: text, messages: list }
+  create_bite:
+    label: Cut a clip from a meeting
+    description: Makes a soundbite (a short clip) of a meeting from one second to another; it is ready a little later.
+    write: true
+    method: POST
+    path: /graphql
+    inputs:
+      - { name: transcript_id, label: "The meeting's id", required: true }
+      - { name: start_time, label: "Where it starts, in seconds", required: true, kind: number }
+      - { name: end_time, label: "Where it ends, in seconds", required: true, kind: number }
+      - { name: name, label: "A name for the clip" }
+      - { name: summary, label: "What it is about" }
+      - { name: media_type, label: "audio or video" }
+    send:
+      query: "mutation($transcriptId: ID!, $startTime: Float!, $endTime: Float!, $name: String, $summary: String, $mediaType: String) { createBite(transcript_id: $transcriptId, start_time: $startTime, end_time: $endTime, name: $name, summary: $summary, media_type: $mediaType) { id name status summary } }"
+      variables: { transcriptId: '{{ input.transcript_id }}', startTime: '{{ input.start_time }}', endTime: '{{ input.end_time }}', name: '{{ input.name }}', summary: '{{ input.summary }}', mediaType: '{{ input.media_type }}' }
+    result: value.data.createBite
+    output: { id: text, name: text, status: text, summary: text }
+  list_bites:
+    label: List clips
+    description: The soundbites you made, or those of one meeting or of your team, with their summaries and times.
+    method: POST
+    path: /graphql
+    inputs:
+      - { name: transcript_id, label: "Only clips of this meeting" }
+      - { name: my_team, label: "My team's clips, not only mine", kind: boolean }
+      - { name: limit, label: "How many at most (50 at most)", kind: number }
+    send:
+      query: "query($mine: Boolean, $transcriptId: ID, $myTeam: Boolean, $limit: Int) { bites(mine: $mine, transcript_id: $transcriptId, my_team: $myTeam, limit: $limit) { id name transcript_id user_id status summary start_time end_time media_type created_at } }"
+      variables:
+        mine: '{{ If(And(Not(IsMissing(input.my_team)), (input.my_team = true)), Blank(), If(And(Not(IsMissing(input.transcript_id)), (input.transcript_id <> Blank())), Blank(), true)) }}'
+        transcriptId: '{{ input.transcript_id }}'
+        myTeam: '{{ input.my_team }}'
+        limit: '{{ input.limit }}'
+    result: value.data.bites
+    output: { id: text, name: text, transcript_id: text, user_id: text, status: text, summary: text, start_time: number, end_time: number, media_type: text, created_at: text }
+  get_user:
+    label: Get a person
+    description: A teammate's name, email, how many meetings and minutes they have, and their integrations - yourself when no id is given.
+    method: POST
+    path: /graphql
+    inputs:
+      - { name: user_id, label: "The person's id (from List people); yourself when left out" }
+    send:
+      query: "query($id: String) { user(id: $id) { user_id email name num_transcripts recent_meeting minutes_consumed is_admin integrations } }"
+      variables: { id: '{{ input.user_id }}' }
+    result: value.data.user
+    output: &user { user_id: text, email: text, name: text, num_transcripts: number, recent_meeting: text, minutes_consumed: number, is_admin: boolean, integrations: list }
+  list_users:
+    label: List people
+    description: Everyone in your Fireflies team, with their ids and emails.
+    method: POST
+    path: /graphql
+    send:
+      query: "query { users { user_id email name num_transcripts recent_meeting minutes_consumed is_admin integrations } }"
+    result: value.data.users
+    output: *user
+  list_channels:
+    label: List channels
+    description: Your team's channels (the folders meetings are kept in), with their ids and members.
+    method: POST
+    path: /graphql
+    send:
+      query: "query { channels { id title is_private created_by created_at updated_at members { user_id email name } } }"
+    result: value.data.channels
+    output: { id: text, title: text, is_private: boolean, created_by: text, created_at: text, updated_at: text, members: list }
+  list_contacts:
+    label: List contacts
+    description: The people you have met with, each with their email and the day of the last meeting.
+    method: POST
+    path: /graphql
+    send:
+      query: "query { contacts { email name picture last_meeting_date } }"
+    result: value.data.contacts
+    output: { email: text, name: text, picture: text, last_meeting_date: text }
+triggers:
+  meeting_event:
+    label: A meeting was transcribed or summarized
+    description: >-
+      Each event Fireflies' webhook sends for a meeting you own - its transcript is ready (meeting.transcribed), its
+      summary is ready (meeting.summarized), the notetaker joined (meeting.bot_joined) - signed with the webhook's
+      Signing Secret. The run gets the event and the meeting's id; Get a meeting reads the rest.
+    inputs:
+      - { name: events, label: "Only these events, separated by commas (meeting.summarized); all when left out" }
+    webhook:
+      signature: { header: x-hub-signature, prefix: "sha256=", signed: "{body}", encoding: hex }
+      secret: webhook_secret
+      id: "value.meeting_id + ':' + value.event + (has(value.reprocessed_at) ? ':' + string(value.reprocessed_at) : '')"
+      only: "!has(input.events) || input.events == null || input.events == '' || value.event in input.events.split(',').map(e, e.trim())"
+      event: value
+      setup: >-
+        In Fireflies, open the Webhooks V2 page (app.fireflies.ai/integrations/api/webhook): give this address as
+        the Webhook URL, enter a Signing Secret of your own and copy it into the credential, pick the events, and
+        save.

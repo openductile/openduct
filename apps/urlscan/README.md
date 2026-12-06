@@ -49,8 +49,9 @@ Started with `openduct app from-openapi`, finished by hand.
 
 ## Tested
 
-Recorded exchanges (`tests/`) made from the API description, with made-up values. Not run against a live urlscan.io
-account.
+Not run against a live account; tested against recorded exchanges.
+
+Recorded exchanges (`tests/`) made from the API description, with made-up values.io account.
 
 ```sh
 openduct app check apps/urlscan --bar 80

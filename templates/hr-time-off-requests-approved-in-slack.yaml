@@ -1,0 +1,134 @@
+format: 2
+name: Time-off requests sent to the manager in Slack, decided, and put on the calendar
+description: >-
+  Every ten minutes BambooHR is asked for time-off requests still waiting. One request not handled before is taken
+  per run: the employee's manager gets a Slack message with the dates and a one-time link, and the run waits up to
+  five days for approve or reject. The decision is written back to BambooHR; approved days go on the team's Google
+  Calendar, and the employee is told in Slack either way. No answer in time leaves the request waiting in BambooHR,
+  and says so. Which requests were sent on is kept in the time_off_asked data table. Make the table once, under
+  Tables: time_off_asked, with the columns request_id, employee and asked_on (text). Needs: bamboohr, slack (a bot
+  token that may read users by e-mail), calendar (google_calendar).
+category: HR
+trigger:
+  schedule: { every: 10m }
+# What a test runs on: an event as this trigger gives it.
+sample:
+  scheduled_at: '2026-11-27T14:10:00Z'
+steps:
+  - name: today
+    datetime: { value: '{{ value.scheduled_at }}', timezone: America/New_York, format: "%Y-%m-%d" }
+  - name: horizon
+    datetime: { value: '{{ value.scheduled_at }}', add: 365d, timezone: America/New_York, format: "%Y-%m-%d" }
+  # Your zone's offset, as -05:00, for the calendar entry's times.
+  - name: zone
+    datetime: { value: '{{ value.scheduled_at }}', timezone: America/New_York, format: "%:z" }
+  - name: waiting
+    bamboohr:
+      action: list_time_off_requests
+      credential: bamboohr
+      start: '{{ steps.today.formatted }}'
+      end: '{{ steps.horizon.formatted }}'
+      status: requested
+    retry: { attempts: 3, wait: 30s }
+  - name: asked
+    table: { name: time_off_asked, action: get, limit: 10000 }
+  # One request a run, the oldest first: each waits for its own manager without holding the others up.
+  - name: next
+    list:
+      items: '{{ steps.waiting }}'
+      filter: '{{ Not(Text(item.id) exactin ForAll(steps.asked As a, a.request_id)) }}'
+      sort: '{{ item.created }}'
+      limit: 1
+  - where: '{{ Len(steps.next) > 0 }}'
+  - name: request
+    set:
+      id: '{{ Text(steps.next[0].id) }}'
+      employee: '{{ steps.next[0].name }}'
+      employee_id: '{{ Text(steps.next[0].employeeId) }}'
+      start: '{{ steps.next[0].start }}'
+      end: '{{ steps.next[0].end }}'
+      kind: '{{ steps.next[0].type.name }}'
+      days: '{{ (Text(steps.next[0].amount.amount) & " ") & steps.next[0].amount.unit }}'
+      note: '{{ If(steps.next[0].notes.employee <> Blank(), steps.next[0].notes.employee, "") }}'
+  - name: claim
+    table:
+      name: time_off_asked
+      action: insert
+      row: { request_id: '{{ steps.request.id }}', employee: '{{ steps.request.employee }}', asked_on: '{{ steps.today.formatted }}' }
+  # The employee's own e-mail and their manager's, as BambooHR holds them.
+  - name: employee
+    bamboohr:
+      action: get_employee
+      credential: bamboohr
+      employee_id: '{{ steps.request.employee_id }}'
+      fields: firstName,lastName,workEmail,supervisorEmail
+    retry: { attempts: 3, wait: 15s }
+  - name: manager
+    slack:
+      action: find_user_by_email
+      credential: slack
+      # Someone with no manager on record: requests go to the HR lead instead.
+      email: '{{ If(And(And(Not(IsMissing(steps.employee.supervisorEmail)), (steps.employee.supervisorEmail <> Blank())), (steps.employee.supervisorEmail <> "")), steps.employee.supervisorEmail, "hr-lead@example.com") }}'
+    retry: { attempts: 3, wait: 10s }
+  - name: ask
+    slack:
+      action: send
+      credential: slack
+      channel: '{{ steps.manager.id }}'
+      text: '{{ steps.request.employee }} asks for {{ steps.request.days }} of {{ steps.request.kind }}, {{ steps.request.start }} to {{ steps.request.end }}.{{ If((steps.request.note = ""), "", (" Note: " & steps.request.note)) }} Approve or reject here (the link works once): {{ links.decide }}'
+    retry: { attempts: 3, wait: 10s }
+  - name: decide
+    approval:
+      title: '{{ steps.request.kind }} for {{ steps.request.employee }}, {{ steps.request.start }} to {{ steps.request.end }}?'
+      description: '{{ steps.request.days }}. {{ steps.request.note }}'
+      comment: true
+      approve: Approve
+      reject: Deny
+      timeout: 5d
+      on_timeout: continue
+  - name: recorded
+    if:
+      when: '{{ steps.decide.decision <> "timed_out" }}'
+      then:
+        - name: write_back
+          bamboohr:
+            action: set_time_off_status
+            credential: bamboohr
+            request_id: '{{ steps.request.id }}'
+            status: '{{ If(steps.decide.approved, "approved", "denied") }}'
+            note: '{{ steps.decide.comment }}'
+          retry: { attempts: 3, wait: 15s }
+  - name: on_calendar
+    if:
+      when: '{{ steps.decide.approved }}'
+      then:
+        - name: entry
+          google_calendar:
+            action: add_event
+            credential: calendar
+            # The team calendar's id.
+            calendar_id: your-team-calendar-id
+            title: 'Out: {{ steps.request.employee }} ({{ steps.request.kind }})'
+            start: '{{ steps.request.start }}T00:00:00{{ steps.zone.formatted }}'
+            end: '{{ steps.request.end }}T23:59:00{{ steps.zone.formatted }}'
+            description: 'Approved in Slack. {{ steps.decide.comment }}'
+          retry: { attempts: 3, wait: 15s }
+  - name: employee_in_slack
+    slack:
+      action: find_user_by_email
+      credential: slack
+      email: '{{ steps.employee.workEmail }}'
+    retry: { attempts: 2, wait: 10s }
+    on_error: continue
+  - name: tell
+    if:
+      when: '{{ Not(IsMissing(steps.employee_in_slack.id)) }}'
+      then:
+        - name: answer
+          slack:
+            action: send
+            credential: slack
+            channel: '{{ steps.employee_in_slack.id }}'
+            text: >-
+              Your {{ steps.request.kind }} from {{ steps.request.start }} to {{ steps.request.end }} {{ If((steps.decide.decision = "timed_out"), "has had no answer yet: it is still waiting in BambooHR.", If(steps.decide.approved, "is approved, and on the team calendar.", "was not approved.")) }} {{ steps.decide.comment }}
+          retry: { attempts: 3, wait: 10s }

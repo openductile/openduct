@@ -1,0 +1,96 @@
+format: 2
+name: Match the bank's payments to your open invoices, and list what does not match
+description: >-
+  Each morning, take the newest export from your bank (a CSV dropped in the bank folder, with the columns date,
+  reference, payer and amount) and match its payments to your open invoices in a Google Sheet: first by an invoice
+  number found in the reference, then by the same amount from the same payer. Matched invoices are marked paid in the
+  sheet with the day. What could not be matched - a payment with no invoice, a part payment, an invoice still open -
+  is posted to your finance channel in Slack for a person to look at, never guessed. The file is moved to done. Needs:
+  a Google Sheets sign-in called sheets (columns A to E: number, customer, amount, status, paid on), slack.
+category: Finance
+trigger:
+  storage: { root: bank, folder: exports, pattern: "*.csv", every: 10m }
+# What a test runs on: an event as this trigger gives it.
+sample:
+  name: payments-2026-11-27.csv
+  path: exports/payments-2026-11-27.csv
+  kind: file
+  size: 512
+  modified: "2026-11-27T06:00:00Z"
+  change: new
+steps:
+  - name: settings
+    set:
+      spreadsheet: '{{ "your-spreadsheet-id" }}'
+  - name: file
+    storage: { action: read, root: bank, path: "{{ value.path }}" }
+  - name: payments
+    extract_file: { file: '{{ steps.file }}', format: csv }
+  - name: invoices
+    google_sheets:
+      credential: sheets
+      action: read_rows
+      spreadsheet_id: "{{ steps.settings.spreadsheet }}"
+      range: Invoices!A2:E
+    retry: { attempts: 3, wait: 10s }
+  # Matching, strictest rule first. A payment is used once; an invoice is matched once.
+  - name: matched
+    javascript: |
+      const norm = (s) => String(s || "").toLowerCase().replace(/[^a-z0-9]/g, "");
+      const cents = (v) => Math.round(Number(String(v).replace(/[^0-9.-]/g, "")) * 100);
+      const open = (steps.invoices || [])
+        .map((r, i) => ({ row: i + 2, number: String(r[0] || "").trim(), customer: String(r[1] || "").trim(), amount: cents(r[2]), status: String(r[3] || "").trim() }))
+        .filter((inv) => inv.number && !/^paid/i.test(inv.status));
+      const pays = ((steps.payments && steps.payments.rows) || [])
+        .map((p) => ({ date: p.date, reference: String(p.reference || ""), payer: String(p.payer || ""), amount: cents(p.amount) }))
+        .filter((p) => Number.isFinite(p.amount) && p.amount > 0);
+      const pairs = [], odd = [];
+      for (const p of pays) {
+        // 1. the invoice's number written in the reference
+        let inv = open.find((o) => !o.taken && norm(p.reference).includes(norm(o.number)));
+        let rule = "number in the reference";
+        // 2. the same amount from the same payer, when there is exactly one such invoice
+        if (!inv) {
+          const same = open.filter((o) => !o.taken && o.amount === p.amount && norm(o.customer) && norm(p.payer).includes(norm(o.customer)));
+          if (same.length === 1) { inv = same[0]; rule = "same amount, same payer"; }
+          // More than one fits: a person chooses, the workflow does not.
+          if (same.length > 1) {
+            odd.push("more than one invoice fits: " + p.payer + ", " + (p.amount / 100).toFixed(2) + " could be " + same.map((o) => o.number).join(" or "));
+            continue;
+          }
+        }
+        if (!inv) { odd.push("payment with no invoice: " + p.payer + ", " + (p.amount / 100).toFixed(2) + ", \"" + p.reference + "\""); continue; }
+        if (inv.amount !== p.amount) {
+          odd.push("amount differs: invoice " + inv.number + " is " + (inv.amount / 100).toFixed(2) + ", " + p.payer + " paid " + (p.amount / 100).toFixed(2));
+          continue;
+        }
+        inv.taken = true;
+        pairs.push({ row: inv.row, number: inv.number, date: p.date, rule });
+      }
+      const still = open.filter((o) => !o.taken).length;
+      return { pairs, odd, still, payments: pays.length };
+  - name: mark_paid
+    for_each:
+      items: '{{ steps.matched.pairs }}'
+      steps:
+        - name: mark
+          google_sheets:
+            credential: sheets
+            action: set_rows
+            spreadsheet_id: "{{ steps.settings.spreadsheet }}"
+            range: "Invoices!D{{ item.row }}:E{{ item.row }}"
+            rows: "[['Paid', item.date]]"
+          retry: { attempts: 3, wait: 10s }
+  - name: report
+    javascript: |
+      const m = steps.matched;
+      const head = value.name + ": " + m.pairs.length + " of " + m.payments + " payments matched and marked paid; " + m.still + " invoices still open.";
+      return m.odd.length === 0 ? head : head + "\nFor a person to look at (" + m.odd.length + "):\n" + m.odd.map((l) => "- " + l).join("\n");
+  - name: tell_finance
+    slack:
+      credential: slack
+      channel: "#finance"
+      text: "{{ steps.report }}"
+    retry: { attempts: 3, wait: 10s }
+  - name: done
+    storage: { action: move, root: bank, path: "{{ value.path }}", to: "done/{{ value.name }}", overwrite: true }

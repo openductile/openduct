@@ -1,0 +1,105 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Visualping: written by hand from its API reference, the one Visualping's help centre links to as its API docs
+# (https://help.visualping.io/en/articles/4442433 → https://github.com/webmonitoring/visualping-api-skill/blob/develop/reference/api-reference.md,
+# read 2026-12-04): API keys sent as Authorization: Bearer; GET https://account.api.visualping.io/describe-user
+# (userId, workspaces [{id, name}], organisation); GET /v2/jobs/{jobId} (workspaceId; url, description, mode, active,
+# interval, last_run, next_run, history, changes [{created, PercentDifference, diff, htmlDiffUrl, englishSummary}]);
+# POST /v2/jobs/report-page (workspaceId, scope.comboId = -workspaceId, includeErrors, level "allChecks"; answered
+# {count, items}: jobId, description, url, screenshotLogId, screenshotLogCreated, changeDetectionLevel, aiOutput,
+# matchedKeywords, errorMessage, newest first, 100 a page); POST /v2/jobs/launch (jobId or jobIds, workspaceId,
+# restartSchedule, dryRun - always sent; answered {neededCredits, userCredits, enoughCredits}).
+format: 2
+app: visualping
+name: Visualping
+category: productivity
+description: "The pages you watch with Visualping: what changed and Visualping's own summary of it, each page's settings and history, a check run at once, and a run for each change found."
+docs: https://github.com/webmonitoring/visualping-api-skill/blob/develop/reference/api-reference.md
+hosts: [job.api.visualping.io, account.api.visualping.io]
+base_url: https://job.api.visualping.io
+sign_in:
+  - id: visualping
+    label: An API key
+    fields:
+      - { name: api_key, label: "The API key (Settings → Developer → Create API Key; an admin's)", secret: true }
+    headers: { Authorization: "Bearer {{ credential.api_key }}" }
+# The reference names the refusals (AUTHENTICATION_FAILED, THROTTLED, REQUEST_VALIDATION_ERRORS) but not their body:
+# a message, an error or a short text is passed on.
+error: >-
+  status < 400 ? null
+  : (type(value) == map && has(value.message) ? string(value.message)
+    : (type(value) == map && has(value.error) ? string(value.error)
+      : (type(value) == string && size(value) > 0 && size(value) < 300 ? value : null)))
+actions:
+  get_account:
+    label: Your account and workspaces
+    description: "Who the key belongs to, and the workspaces it reaches - each one's id (which the other actions ask for), name and time zone."
+    method: GET
+    path: /describe-user
+    by:
+      visualping: { url: "https://account.api.visualping.io/describe-user" }
+    output: { userId: number, timeZone: text, workspaces: list, organisation: record }
+  list_changes:
+    label: Recent checks and changes
+    description: "The latest checks of every page watched in a workspace, newest first (up to 100): the page, when it was checked, how big the change was (important, regular, minor or none), Visualping's summary of what changed, the keywords it matched, and the error when a check failed."
+    method: POST
+    path: /v2/jobs/report-page
+    inputs:
+      - &workspace { name: workspace_id, label: "The workspace's id (from Your account and workspaces)", kind: number, required: true }
+      - { name: include_errors, label: "With the checks that failed", kind: boolean }
+    send:
+      workspaceId: "{{ input.workspace_id }}"
+      scope: { comboId: "{{ 0 - input.workspace_id }}" }
+      includeErrors: "{{ If(input.include_errors = true, true, false) }}"
+      level: allChecks
+    items: value.items
+    output: { jobId: number, description: text, url: text, screenshotLogId: number, screenshotLogCreated: text, changeDetectionLevel: text, notificationSent: boolean, aiOutput: record, matchedKeywords: list, errorMessage: text, errorLabel: text }
+  get_job:
+    label: Get a watched page
+    description: "One watched page: its address, name, how often it is checked, when it was checked last and will be next, and its history of checks and changes - each change's size in percent, Visualping's summary and the address of the page showing the difference."
+    method: GET
+    path: "/v2/jobs/{{ input.job_id }}"
+    inputs:
+      - { name: job_id, label: "The job's id (the watched page's)", kind: number, required: true }
+      - { name: workspace_id, label: "The workspace's id (for a business account)", kind: number }
+    query: { workspaceId: "{{ input.workspace_id }}" }
+    output: { id: text, url: text, description: text, mode: text, active: boolean, interval: number, last_run: text, next_run: text, error_count: number, history: list, changes: list, labelIds: list }
+  run_now:
+    label: Check pages now
+    description: "A check of one page, several, or every active page of a workspace, at once - or, with try only, how many credits it would take."
+    write: true
+    method: POST
+    path: /v2/jobs/launch
+    inputs:
+      - { name: workspace_id, label: "The workspace's id (for a business account)", kind: number }
+      - { name: job_id, label: "One job's id" }
+      - { name: job_ids, label: "Or several jobs' ids", kind: list }
+      - { name: restart_schedule, label: "Count the next checks from now", kind: boolean }
+      - { name: try_only, label: "Only say how many credits it takes, check nothing", kind: boolean }
+    send:
+      workspaceId: "{{ input.workspace_id }}"
+      jobId: "{{ If(IsBlank(input.job_id), Blank(), Value(input.job_id)) }}"
+      jobIds: "{{ input.job_ids }}"
+      restartSchedule: "{{ If(input.restart_schedule = true, true, false) }}"
+      dryRun: "{{ If(input.try_only = true, true, false) }}"
+    output: { neededCredits: number, userCredits: number, enoughCredits: boolean }
+triggers:
+  new_change:
+    label: A change on a watched page
+    description: >-
+      Each change Visualping finds on a page you watch in a workspace - important or regular; minor ones, checks with
+      no change and first checks are left out - asked for every few minutes: the page, when, how big, Visualping's
+      summary of what changed and the keywords it matched.
+    inputs:
+      - *workspace
+    poll:
+      method: POST
+      path: /v2/jobs/report-page
+      send:
+        workspaceId: "{{ input.workspace_id }}"
+        scope: { comboId: "{{ 0 - input.workspace_id }}" }
+        includeErrors: false
+        level: allChecks
+      items: "value.items.filter(i, has(i.changeDetectionLevel) && (i.changeDetectionLevel == 'important' || i.changeDetectionLevel == 'regular'))"
+      id: string(item.screenshotLogId)
+      every: 15m

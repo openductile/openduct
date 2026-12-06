@@ -1,0 +1,120 @@
+format: 2
+name: Email a weekly digest of new research papers on your topics, each in plain words
+description: >-
+  Every Monday the papers submitted to arXiv in the past week on your subjects are found (arXiv's public API, no
+  key), those that mention your topics most are kept, and a model says in two plain sentences what each found and
+  why it may matter to you - from its abstract. The digest is emailed to you, each paper with its authors, its
+  arXiv number and links to the abstract and the PDF. Reply to the digest with a question to have it answered from
+  the papers themselves, with "Answer questions you reply to your research digest with". A paper is never sent
+  twice. Needs: a Gmail credential called gmail, and an AI credential called model.
+category: AI
+trigger:
+  schedule: { every: week, on: [monday], at: "07:00", timezone: Europe/London }
+# What a test runs on: an event as this trigger gives it.
+sample:
+  scheduled_at: "2026-12-07T07:00:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: who gets the digest, the arXiv search, the topics a paper must mention (the more
+      # it mentions, the higher it comes), at most how many papers, and what you work on (for "why it matters").
+      to: '{{ "research@harbourworks.example" }}'
+      search: '{{ "abs:retrieval AND abs:augmented AND (cat:cs.CL OR cat:cs.IR)" }}'
+      topics: '{{ ["evaluation", "grounded", "citation", "hallucination", "reranking"] }}'
+      most: "{{ 8 }}"
+      about: '{{ "We build assistants that answer customers from a company''s own documents." }}'
+  - name: feed
+    http:
+      url: https://export.arxiv.org/api/query
+      query: { search_query: "{{ steps.settings.search }}", sortBy: submittedDate, sortOrder: descending, max_results: "100" }
+      response: text
+      timeout: 1m
+      fail_on_status: true
+      # What a test reads instead: arXiv's answer, in Atom.
+      sample: |-
+        <feed xmlns="http://www.w3.org/2005/Atom">
+        <entry><id>http://arxiv.org/abs/2612.01234v1</id><published>2026-12-03T17:59:01Z</published>
+        <title>Grounded Answers with Fewer Passages: Reranking for
+          Retrieval-Augmented Generation</title>
+        <summary>We show that reranking retrieved passages before generation cuts hallucination by a third on three
+        support benchmarks while halving the passages given to the model. Our evaluation uses citation accuracy.</summary>
+        <author><name>A. Researcher</name></author><author><name>B. Scientist</name></author></entry>
+        <entry><id>http://arxiv.org/abs/2612.00999v2</id><published>2026-12-01T09:00:00Z</published>
+        <title>A Survey of Retrieval-Augmented Models</title>
+        <summary>A survey of retrieval-augmented language models.</summary>
+        <author><name>C. Author</name></author></entry>
+        </feed>
+    retry: { attempts: 3, wait: 1m }
+  # The week's papers not sent before, those mentioning the topics most first.
+  - name: papers
+    javascript:
+      state: true
+      code: |
+        const seen = new Set((state && state.seen) || []);
+        const since = new Date(Date.parse(value.scheduled_at) - 8 * 86400000).toISOString();
+        const tag = (e, t) => ((e.match(new RegExp("<" + t + "[^>]*>([\\s\\S]*?)</" + t + ">")) || [])[1] || "");
+        const clean = (s) => s.replace(/<[^>]+>/g, " ").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&amp;/g, "&").replace(/\s+/g, " ").trim();
+        const topics = steps.settings.topics.map((t) => String(t).toLowerCase());
+        const all = [...String(steps.feed.body || "").matchAll(/<entry>([\s\S]*?)<\/entry>/g)].map((m) => {
+          const e = m[1];
+          const id = tag(e, "id").replace(/^https?:\/\/arxiv\.org\/abs\//, "").replace(/v\d+$/, "").trim();
+          const title = clean(tag(e, "title")), abstract = clean(tag(e, "summary"));
+          const text = (title + " " + abstract).toLowerCase();
+          return { id, title, abstract: abstract.slice(0, 2500), published: tag(e, "published"),
+            authors: [...e.matchAll(/<name>([\s\S]*?)<\/name>/g)].map((a) => clean(a[1])),
+            hits: topics.filter((t) => text.includes(t)).length };
+        });
+        const list = all.filter((p) => p.id && !seen.has(p.id) && p.published >= since && p.hits > 0)
+          .sort((a, b) => b.hits - a.hits || b.published.localeCompare(a.published)).slice(0, steps.settings.most)
+          .map((p, i) => ({ n: i + 1, ...p }));
+        return { list, seen: [...seen] };
+  - where: "{{ CountRows(steps.papers.list) > 0 }}"
+  # The model reads the titles and abstracts only - not the authors' names.
+  - name: plain
+    ai:
+      credential: model
+      system: >-
+        You explain research papers to busy practitioners, from their abstracts only. For each paper, by its
+        number: what it found, in one plain sentence without jargon, and why it may matter to the reader, in one
+        sentence. Never add results the abstract does not state.
+      prompt: '{{ "About the reader: " & steps.settings.about & Char(10) & Char(10) & Concat(steps.papers.list, "Paper " & n & ": " & title & Char(10) & abstract, Char(10) & Char(10)) }}'
+      schema:
+        type: object
+        properties:
+          papers:
+            type: array
+            items:
+              type: object
+              properties:
+                n: { type: integer }
+                found: { type: string, maxLength: 300 }
+                matters: { type: string, maxLength: 300 }
+              required: [n, found]
+        required: [papers]
+      temperature: 0.2
+      max_tokens: 2000
+    retry: { attempts: 2, wait: 30s }
+  - name: digest
+    javascript: |
+      const said = new Map((((steps.plain || {}).json || {}).papers || []).map((p) => [Number(p.n), p]));
+      const day = value.scheduled_at.slice(0, 10);
+      const blocks = steps.papers.list.map((p) => {
+        const s = said.get(p.n) || {};
+        const who = p.authors.length > 3 ? p.authors.slice(0, 3).join(", ") + " and others" : p.authors.join(", ");
+        return ["[" + p.n + "] " + p.title, who, s.found || (p.abstract.length > 300 ? p.abstract.slice(0, 300) + "..." : p.abstract), s.matters ? "Why it may matter: " + s.matters : "",
+          "arXiv:" + p.id + " - https://arxiv.org/abs/" + p.id + " - PDF: https://arxiv.org/pdf/" + p.id].filter(Boolean).join("\n");
+      });
+      return {
+        subject: "Research digest - " + day,
+        text: blocks.length + " new paper" + (blocks.length === 1 ? "" : "s") + " on your topics this week.\n\n" + blocks.join("\n\n") +
+          "\n\nWhat each found was summed up by a model from its abstract (the abstract itself where it gave nothing). Reply with a question - about one paper ([2]) or all of them - to have it answered from the papers themselves.",
+      };
+  - name: send
+    gmail: { action: send_email, credential: gmail, to: "{{ steps.settings.to }}", subject: "{{ steps.digest.subject }}", text: "{{ steps.digest.text }}" }
+    retry: { attempts: 3, wait: 30s }
+  - name: seen_now
+    javascript: |
+      return [...steps.papers.seen, ...steps.papers.list.map((p) => p.id)].slice(-3000);
+  - name: remember
+    state:
+      set: { seen: "{{ steps.seen_now }}" }

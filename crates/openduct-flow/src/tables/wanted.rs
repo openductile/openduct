@@ -182,7 +182,7 @@ fn kind_of_value(v: &Value) -> ColumnType {
 }
 
 /// Each step of `steps`, and of their branches, loops, categories and agents' tools, handed to `each`.
-fn walk(steps: &[Step], depth: usize, each: &mut dyn FnMut(&Step)) {
+pub(crate) fn walk(steps: &[Step], depth: usize, each: &mut dyn FnMut(&Step)) {
     if depth > MAX_DEPTH {
         return;
     }
@@ -207,8 +207,10 @@ fn walk(steps: &[Step], depth: usize, each: &mut dyn FnMut(&Step)) {
             }
             Kind::Agent(agent) => {
                 for tool in &agent.tools {
-                    let crate::agent::ToolKind::Step { step, .. } = &tool.does;
-                    walk(std::slice::from_ref(step.as_ref()), depth + 1, each);
+                    // browser: the browse tool is no step
+                    if let crate::agent::ToolKind::Step { step, .. } = &tool.does {
+                        walk(std::slice::from_ref(step.as_ref()), depth + 1, each);
+                    }
                 }
             }
             _ => {}
@@ -236,6 +238,7 @@ mod tests {
     fn the_tables_and_files_a_workflow_uses_come_with_the_columns_its_steps_give() {
         let w = Workflow::parse(
             r#"
+format: 2
 name: Leads
 trigger: manual
 steps:
@@ -246,7 +249,7 @@ steps:
       when: value.score > 5
       then:
         - name: mark
-          table: { name: leads, action: update, where: { email: "{{ value.email }}" }, set: { name: "x", seen: "{{ timestamp('2026-11-27T09:00:00Z') }}", tags: [a] } }
+          table: { name: leads, action: update, where: { email: "{{ value.email }}" }, set: { name: "x", seen: "{{ DateTimeValue(\"2026-11-27T09:00:00Z\") }}", tags: [a] } }
       else:
         - name: rate
           lookup: { file: /rates.csv, where: { code: "{{ value.code }}" } }

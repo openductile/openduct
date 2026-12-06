@@ -1,0 +1,94 @@
+format: 2
+name: Social posts from your plan in Google Sheets, scheduled in Metricool at the time set
+description: >-
+  Plan your posts in a Google Sheet - when, on which networks, what it says and a picture - and each hour the new rows
+  are put into your Metricool calendar, to go out by themselves at the time you set, in your time zone. Each row is
+  marked once it is in Metricool, with the post's number there, so it is never scheduled twice and you can see what
+  is waiting; a row whose time has already passed is marked instead of being posted late, and one Metricool refuses
+  is marked with the reason. Change or cancel a scheduled post in Metricool itself. Up to 20 rows an hour. Nothing is
+  sent to a model. Needs: a Metricool credential called metricool (its API is part of the Advanced and Custom plans)
+  and a Google Sheets sign-in called sheets. The sheet holds, from row 2: A when (2026-12-10 10:00, the column
+  formatted as plain text), B the networks (instagram, facebook), C the text, D a picture's public address (or
+  nothing), and E is filled in.
+category: Marketing
+trigger:
+  schedule: { every: 1h }
+sample:
+  scheduled_at: "2026-12-04T09:00:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the spreadsheet (its id is in its address), its sheet, and the time zone the times
+      # in column A are in.
+      spreadsheet: '{{ "your-spreadsheet-id" }}'
+      sheet: '{{ "Social plan" }}'
+      timezone: '{{ "Europe/Madrid" }}'
+  - name: plan
+    google_sheets:
+      action: read_rows
+      credential: sheets
+      spreadsheet_id: "{{ steps.settings.spreadsheet }}"
+      range: '{{ steps.settings.sheet & "!A2:E" }}'
+    retry: { attempts: 3, wait: 30s }
+  - name: wanted
+    javascript:
+      code: |
+        // The rows with a time, networks and text, not yet marked: their row number in the sheet (the list starts at
+        // row 2), the time as 2026-12-10 10:00, the networks as a list.
+        const rows = steps.plan || [];
+        const out = [];
+        rows.forEach((r, i) => {
+          const at = String(r[0] || "").trim().replace("T", " ");
+          const networks = String(r[1] || "").split(/[,;]/).map(n => n.trim().toLowerCase()).filter(n => n);
+          const text = String(r[2] || "").trim();
+          const picture = String(r[3] || "").trim();
+          const mark = String(r[4] || "").trim();
+          if (mark || !text || !networks.length) return;
+          if (!/^\d{4}-\d{2}-\d{2} \d{1,2}:\d{2}/.test(at)) return;
+          const [day, time] = at.split(" ");
+          const hm = time.split(":");
+          out.push({ row: i + 2, at: day + " " + hm[0].padStart(2, "0") + ":" + hm[1], networks: networks, text: text,
+                     media: picture ? [picture] : [] });
+        });
+        return out.slice(0, 20);
+  - name: each_row
+    for_each:
+      items: "{{ steps.wanted }}"
+      steps:
+        - name: minutes_ahead
+          set:
+            left: '{{ diff_time(parse_time(item.at, "%Y-%m-%d %H:%M", steps.settings.timezone), Now(), "minutes") }}'
+        - name: still_ahead
+          if:
+            when: "{{ steps.minutes_ahead.left >= 5 }}"
+            then:
+              - name: scheduled
+                metricool:
+                  action: create_post
+                  credential: metricool
+                  text: "{{ item.text }}"
+                  networks: "{{ item.networks }}"
+                  at: '{{ Substitute(item.at, " ", "T") & ":00" }}'
+                  timezone: "{{ steps.settings.timezone }}"
+                  media: "{{ If(CountRows(item.media) > 0, item.media, Blank()) }}"
+                retry: { attempts: 3, wait: 30s }
+                on_error: continue
+              - name: marked
+                google_sheets:
+                  action: set_rows
+                  credential: sheets
+                  spreadsheet_id: "{{ steps.settings.spreadsheet }}"
+                  range: '{{ steps.settings.sheet & "!E" & item.row }}'
+                  rows: >-
+                    {{ [[If(IsBlank(steps.scheduled.error), "In Metricool: post " & steps.scheduled.id,
+                         "Refused: " & Left(steps.scheduled.error, 200))]] }}
+                retry: { attempts: 3, wait: 30s }
+            else:
+              - name: marked_late
+                google_sheets:
+                  action: set_rows
+                  credential: sheets
+                  spreadsheet_id: "{{ steps.settings.spreadsheet }}"
+                  range: '{{ steps.settings.sheet & "!E" & item.row }}'
+                  rows: '{{ [["Not scheduled: the time had passed"]] }}'
+                retry: { attempts: 3, wait: 30s }

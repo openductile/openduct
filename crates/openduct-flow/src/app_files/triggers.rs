@@ -24,8 +24,8 @@ pub const POLL_EVERY: Duration = Duration::from_secs(300);
 pub const POLL_LEAST: Duration = Duration::from_secs(60);
 pub const POLL_MOST: Duration = Duration::from_secs(86_400);
 /// How old a signed delivery may be, unless the trigger says; and the most it may say.
-const TOLERANCE: Duration = Duration::from_secs(300);
-const MOST_TOLERANCE: Duration = Duration::from_secs(3600);
+pub(super) const TOLERANCE: Duration = Duration::from_secs(300);
+pub(super) const MOST_TOLERANCE: Duration = Duration::from_secs(3600);
 /// The most requests registering (or unregistering) a webhook makes.
 const MOST_REGISTER: usize = 3;
 /// Names a trigger's requests read in `input` beside its settings: no input may take them.
@@ -63,7 +63,7 @@ struct TriggerFile {
 #[serde(deny_unknown_fields)]
 struct HookFile {
     #[serde(default)]
-    signature: Option<SignatureFile>,
+    signature: Option<super::signature_def::SignatureFile>,
     secret: SecretNames,
     #[serde(default)]
     id: Option<String>,
@@ -104,40 +104,6 @@ struct HookFile {
 enum SecretNames {
     One(String),
     Many(Vec<String>),
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct SignatureFile {
-    #[serde(default)] // messaging: a secret carried in the body comes in no header
-    header: String,
-    #[serde(default)]
-    algorithm: Option<String>,
-    #[serde(default)]
-    encoding: Option<String>,
-    #[serde(default)]
-    prefix: String,
-    #[serde(default)]
-    pairs: Option<PairsFile>,
-    #[serde(default)]
-    time_header: Option<String>,
-    #[serde(default)]
-    time_unit: Option<String>,
-    #[serde(default)]
-    signed: Option<String>,
-    #[serde(default)]
-    tolerance: Option<String>,
-    /// messaging: where in the body the secret is, for `algorithm: body_token`.
-    #[serde(default)]
-    token: Option<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct PairsFile {
-    signature: String,
-    #[serde(default)]
-    time: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -276,6 +242,29 @@ pub struct Signature {
     pub tolerance: Duration,
     /// messaging: for `body_token`, what in the body must equal the secret (text, or a list of texts, each).
     pub token: Option<Compiled>,
+    /// Where in the body the signature is, when it comes there and not in a header.
+    pub in_body: Option<Compiled>,
+    /// What `{field:...}` parts of what is signed read from the body, by their place in this list.
+    pub fields: Vec<Compiled>,
+    /// The header holds several signatures with this between them (a secret being changed, a scheme's versions):
+    /// each written as the trigger's are is tried, and one must match. With `pairs`, what is between the names and
+    /// values (a comma unless it says).
+    pub separator: Option<char>,
+    /// How the secret is written, when the key is not its text but the bytes it stands for.
+    pub secret_encoding: SecretEncoding,
+    /// What comes before the secret's bytes as written (`whsec_`): taken off when it is there.
+    pub secret_prefix: String,
+}
+
+/// How a signing secret is written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SecretEncoding {
+    /// The key is the secret's own text.
+    Text,
+    /// The secret is hex: the key is the bytes it stands for (Close's).
+    Hex,
+    /// The secret is Base64: the key is the bytes it stands for (Standard Webhooks' `whsec_...`).
+    Base64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -289,6 +278,20 @@ pub enum Algorithm {
     Ed25519,
     /// messaging: the body carries the secret itself, where `token` says (Microsoft Graph's `clientState`).
     BodyToken,
+    HmacSha512,
+    /// ECDSA on P-256 with SHA-256, checked with the public key the secret field holds (SendGrid's).
+    EcdsaP256,
+    /// RSA with SHA-256 or SHA-1, checked with the public key the secret field holds.
+    RsaSha256,
+    RsaSha1,
+    /// The header is a token signed with the secret (a JWT, HS256).
+    JwtHs256,
+    /// HMAC with MD5 (Patreon's).
+    HmacMd5,
+    /// A digest - SHA-1 or SHA-256 - of what is signed, the secret among it (Cloudinary's: the body, the time, the
+    /// API secret).
+    Sha1,
+    Sha256,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -308,6 +311,18 @@ pub enum Signed {
     /// The whole address the delivery was sent to.
     Address,
     Method,
+    /// Another header's value (a nonce, an id the app signs with the body; Standard Webhooks' `webhook-id`).
+    Header(String),
+    /// A value of the body's, by its place in [`Signature::fields`].
+    Field(usize),
+    /// A value of the address's query, decoded (Mercado Pago's `data.id`).
+    Query(String),
+    /// A form's fields, sorted by name, each name then its decoded value with nothing between (Mandrill's, Twilio's).
+    Form,
+    /// The body written as Base64 (Follow Up Boss signs that).
+    BodyBase64,
+    /// The secret itself, in a digest that is no HMAC (Cloudinary's).
+    Secret,
 }
 
 impl TriggerDef {
@@ -352,11 +367,11 @@ fn expression(source: &str, at: &str) -> Result<Compiled, String> {
     openduct_expr::compile("cel", source).map_err(|e| format!("{at}: {e}"))
 }
 
-fn optional(source: Option<&String>, at: &str) -> Result<Option<Compiled>, String> {
+pub(super) fn optional(source: Option<&String>, at: &str) -> Result<Option<Compiled>, String> {
     source.map(|s| expression(s, at)).transpose()
 }
 
-fn duration_of(text: &str, at: &str, least: Duration, most: Duration) -> Result<Duration, String> {
+pub(super) fn duration_of(text: &str, at: &str, least: Duration, most: Duration) -> Result<Duration, String> {
     crate::model::duration(text)
         .filter(|d| *d >= least && *d <= most)
         .ok_or_else(|| format!("{at}: {text:?} is not a time from {least:?} to {most:?}, as 5m or 1h"))
@@ -368,6 +383,7 @@ pub(super) fn read(
     at: &dyn Fn(&str) -> String,
     sign_ins: &[super::definition::SignIn],
     actions: &[(String, Action)],
+    format: crate::template::Format,
 ) -> Result<Vec<(String, TriggerDef)>, String> {
     if files.len() > MOST_TRIGGERS {
         return Err(at(&format!("triggers: at most {MOST_TRIGGERS}")));
@@ -390,13 +406,21 @@ pub(super) fn read(
             ));
         }
         let how = match (file.poll, file.webhook) {
-            (Some(p), None) => How::Poll(poll(&p, &format!("{here}.poll"), &file.label, &ids, actions)?),
+            (Some(p), None) => How::Poll(poll(
+                &p,
+                &format!("{here}.poll"),
+                &file.label,
+                &ids,
+                actions,
+                format,
+            )?),
             (None, Some(h)) => How::Webhook(Box::new(hook(
                 h,
                 &format!("{here}.webhook"),
                 &file.label,
                 sign_ins,
                 actions,
+                format,
             )?)),
             _ => return Err(format!("{here}: either poll or webhook")),
         };
@@ -421,15 +445,26 @@ fn request(
     label: &str,
     sign_ins: &[String],
     actions: &[(String, Action)],
+    format: crate::template::Format,
 ) -> Result<Request, String> {
     let input = match json.get("input") {
         None | Some(Json::Null) => Vec::new(),
         Some(Json::Object(fields)) => fields
             .iter()
-            .map(|(k, v)| Ok((k.clone(), super::definition::tree(v, &format!("{at}.input.{k}"))?)))
+            .map(|(k, v)| {
+                Ok((
+                    k.clone(),
+                    super::definition::tree(v, &format!("{at}.input.{k}"), format)?,
+                ))
+            })
             .collect::<Result<_, String>>()?,
         Some(_) => return Err(format!("{at}.input: names and their templates")),
     };
+    // What a trigger's request is given: `input` (its settings and the names beside them), and each of those names.
+    let may: Vec<&str> = std::iter::once("input").chain(RESERVED.iter().copied()).collect();
+    for (k, t) in &input {
+        super::reads::tree(t, &format!("{at}.input.{k}"), &may)?;
+    }
     let uses = match json.get("action") {
         Some(name) => {
             let name = name
@@ -454,6 +489,7 @@ fn request(
                 &Json::Object(own),
                 at,
                 sign_ins,
+                format,
             )?))
         }
     };
@@ -477,6 +513,7 @@ fn poll(
     label: &str,
     sign_ins: &[String],
     actions: &[(String, Action)],
+    format: crate::template::Format,
 ) -> Result<Poll, String> {
     let text = |k: &str| -> Result<Option<String>, String> {
         match json.get(k) {
@@ -491,7 +528,7 @@ fn poll(
         .filter(|(k, _)| !POLL_FIELDS.contains(&k.as_str()))
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
-    let list = request(&listing, at, label, sign_ins, actions)?;
+    let list = request(&listing, at, label, sign_ins, actions, format)?;
     if list.action(actions).is_none_or(|a| a.items.is_none()) {
         return Err(format!(
             "{at}: polls a list: an action with items (the records of a page)"
@@ -501,7 +538,7 @@ fn poll(
     let each = match json.get("each") {
         None | Some(Json::Null) => None,
         Some(Json::Object(e)) => {
-            let r = request(e, &format!("{at}.each"), label, sign_ins, actions)?;
+            let r = request(e, &format!("{at}.each"), label, sign_ins, actions, format)?;
             if r.action(actions).is_some_and(|a| a.items.is_some()) {
                 return Err(format!("{at}.each: reads one item, not a list"));
             }
@@ -519,11 +556,17 @@ fn poll(
         Some(e) => duration_of(&e, &format!("{at}.every"), POLL_LEAST, POLL_MOST)?,
         None => POLL_EVERY,
     };
+    let cursor = optional(text("cursor")?.as_ref(), &format!("{at}.cursor"))?;
+    super::reads::only(
+        cursor.as_ref(),
+        &format!("{at}.cursor"),
+        &["items", "cursor", "input"],
+    )?;
     Ok(Poll {
         list,
         id: expression(&id, &format!("{at}.id"))?,
         version: optional(text("version")?.as_ref(), &format!("{at}.version"))?,
-        cursor: optional(text("cursor")?.as_ref(), &format!("{at}.cursor"))?,
+        cursor,
         newest_first,
         header_row,
         each,
@@ -538,6 +581,7 @@ fn hook(
     label: &str,
     sign_ins: &[super::definition::SignIn],
     actions: &[(String, Action)],
+    format: crate::template::Format,
 ) -> Result<Hook, String> {
     let ids: Vec<String> = sign_ins.iter().map(|s| s.id.clone()).collect();
     let requests = |list: &[Map<String, Json>], what: &str| -> Result<Vec<Request>, String> {
@@ -546,7 +590,7 @@ fn hook(
         }
         list.iter()
             .enumerate()
-            .map(|(i, r)| request(r, &format!("{at}.{what}[{i}]"), label, &ids, actions))
+            .map(|(i, r)| request(r, &format!("{at}.{what}[{i}]"), label, &ids, actions, format))
             .collect()
     };
     let register = requests(&h.register, "register")?;
@@ -621,7 +665,7 @@ fn hook(
         None => None,
     };
     Ok(Hook {
-        signature: signature_of(signature, &format!("{at}.signature"))?,
+        signature: super::signature_def::signature_of(signature, &format!("{at}.signature"))?,
         secret,
         id: optional(h.id.as_ref(), &format!("{at}.id"))?,
         only: optional(h.only.as_ref(), &format!("{at}.only"))?,
@@ -645,151 +689,4 @@ fn hook(
         renew,                                                         // messaging
         renew_every,                                                   // messaging
     })
-}
-
-fn header_name(name: &str, at: &str) -> Result<String, String> {
-    let lower = name.trim().to_ascii_lowercase();
-    if lower.is_empty() || lower.len() > 100 || !lower.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
-    {
-        return Err(format!("{at}: {name:?} is not a header's name"));
-    }
-    Ok(lower)
-}
-
-fn signature_of(s: SignatureFile, at: &str) -> Result<Signature, String> {
-    let algorithm = match s.algorithm.as_deref() {
-        None | Some("hmac_sha256") => Algorithm::HmacSha256,
-        Some("hmac_sha1") => Algorithm::HmacSha1,
-        Some("token") => Algorithm::Token,
-        Some("ed25519") => Algorithm::Ed25519,      // messaging
-        Some("body_token") => Algorithm::BodyToken, // messaging
-        Some(other) => {
-            return Err(format!(
-                "{at}.algorithm: hmac_sha256, hmac_sha1, ed25519, token or body_token, not {other:?}"
-            ));
-        }
-    };
-    // messaging: a secret in the body is found by an expression, and comes in no header.
-    let token = optional(s.token.as_ref(), &format!("{at}.token"))?;
-    if (algorithm == Algorithm::BodyToken) != token.is_some() {
-        return Err(format!(
-            "{at}.token: where the body carries the secret, for body_token (and only for it)"
-        ));
-    }
-    if algorithm == Algorithm::BodyToken {
-        if !s.header.is_empty() || s.pairs.is_some() || s.time_header.is_some() || s.signed.is_some() {
-            return Err(format!("{at}: a body_token signature is the token alone"));
-        }
-        return Ok(Signature {
-            header: String::new(),
-            algorithm,
-            base64: false,
-            prefix: String::new(),
-            pairs: None,
-            time_header: None,
-            time_unit: TimeUnit::Seconds,
-            signed: Vec::new(),
-            tolerance: TOLERANCE,
-            token,
-        });
-    }
-    let base64 = match s.encoding.as_deref() {
-        None | Some("hex") => false,
-        Some("base64") => true,
-        Some(other) => return Err(format!("{at}.encoding: hex or base64, not {other:?}")),
-    };
-    let time_unit = match s.time_unit.as_deref() {
-        None | Some("seconds") => TimeUnit::Seconds,
-        Some("milliseconds") => TimeUnit::Milliseconds,
-        Some("text") => TimeUnit::Text,
-        Some(other) => {
-            return Err(format!(
-                "{at}.time_unit: seconds, milliseconds or text, not {other:?}"
-            ));
-        }
-    };
-    let pairs = s.pairs.map(|p| (p.signature, p.time));
-    let has_time = s.time_header.is_some() || pairs.as_ref().is_some_and(|(_, t)| t.is_some());
-    let signed = signed_parts(s.signed.as_deref().unwrap_or("{body}"), &format!("{at}.signed"))?;
-    if signed.contains(&Signed::Time) && !has_time {
-        return Err(format!("{at}.signed: names {{time}}, and no header gives one"));
-    }
-    if algorithm == Algorithm::Token && (pairs.is_some() || has_time || s.signed.is_some()) {
-        return Err(format!("{at}: a token signature is the header alone"));
-    }
-    Ok(Signature {
-        header: header_name(&s.header, &format!("{at}.header"))?,
-        algorithm,
-        base64,
-        prefix: s.prefix,
-        pairs,
-        time_header: s
-            .time_header
-            .map(|t| header_name(&t, &format!("{at}.time_header")))
-            .transpose()?,
-        time_unit,
-        signed,
-        tolerance: match s.tolerance {
-            Some(t) => duration_of(
-                &t,
-                &format!("{at}.tolerance"),
-                Duration::from_secs(1),
-                MOST_TOLERANCE,
-            )?,
-            None => TOLERANCE,
-        },
-        token: None, // messaging
-    })
-}
-
-/// `{time}.{body}` as its parts: text, and the delivery's body, time, address and method.
-fn signed_parts(source: &str, at: &str) -> Result<Vec<Signed>, String> {
-    let mut parts = Vec::new();
-    let mut rest = source;
-    while let Some(open) = rest.find('{') {
-        if open > 0 {
-            parts.push(Signed::Text(rest.get(..open).unwrap_or_default().to_owned()));
-        }
-        let after = rest.get(open + 1..).unwrap_or_default();
-        let close = after
-            .find('}')
-            .ok_or_else(|| format!("{at}: a {{ with no }} after it"))?;
-        parts.push(match after.get(..close).unwrap_or_default() {
-            "body" => Signed::Body,
-            "time" => Signed::Time,
-            "address" => Signed::Address,
-            "method" => Signed::Method,
-            other => return Err(format!("{at}: {{{other}}} is not body, time, address or method")),
-        });
-        rest = after.get(close + 1..).unwrap_or_default();
-    }
-    if !rest.is_empty() {
-        parts.push(Signed::Text(rest.to_owned()));
-    }
-    Ok(parts)
-}
-
-#[cfg(test)]
-mod tests {
-    #![allow(clippy::unwrap_used)]
-    use super::*;
-
-    #[test]
-    fn what_is_signed_reads_into_its_parts() {
-        assert_eq!(
-            signed_parts("v0:{time}:{body}", "s").unwrap(),
-            [
-                Signed::Text("v0:".into()),
-                Signed::Time,
-                Signed::Text(":".into()),
-                Signed::Body
-            ]
-        );
-        assert_eq!(
-            signed_parts("{address}{body}", "s").unwrap(),
-            [Signed::Address, Signed::Body]
-        );
-        assert!(signed_parts("{bodyy}", "s").unwrap_err().contains("not body"));
-        assert!(signed_parts("{body", "s").unwrap_err().contains("no }"));
-    }
 }

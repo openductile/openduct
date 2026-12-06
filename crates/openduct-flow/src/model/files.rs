@@ -57,6 +57,9 @@ fn media_type(s: &Map<String, Json>, at: &str) -> Result<Option<String>, String>
     Ok(Some(cleaned))
 }
 
+/// The formats a file is written in.
+const WRITTEN: &str = "csv, json, xlsx, xls, ods, text, html, rtf, ics or base64";
+
 impl Reader {
     pub(super) fn file_step(&self, kind: &str, body: &Json, at: &str) -> Result<Kind, String> {
         match kind {
@@ -68,7 +71,19 @@ impl Reader {
 
     fn extract(&self, body: &Json, at: &str) -> Result<Kind, String> {
         let s = settings(body, at)?;
-        only(s, at, &["file", "format", "sheet", "header", "delimiter"])?;
+        only(
+            s,
+            at,
+            &[
+                "file",
+                "format",
+                "sheet",
+                "header",
+                "delimiter",
+                "by_page",
+                "columns",
+            ],
+        )?;
         let file = self.expression(
             s.get("file")
                 .ok_or_else(|| format!("{at}.file: the file to read, as steps.download.body"))?,
@@ -77,7 +92,9 @@ impl Reader {
         let format = match text(s.get("format")) {
             None | Some("auto") => None,
             Some(f) => Some(Format::parse(f).ok_or_else(|| {
-                format!("{at}.format: auto, csv, json, xlsx, xls, text, html, pdf or base64 - not {f:?}")
+                format!(
+                    "{at}.format: auto, csv, json, xlsx, xls, ods, text, html, pdf, docx, rtf, ics or base64 - not {f:?}"
+                )
             })?),
         };
         Ok(Kind::Extract(Extract {
@@ -89,6 +106,16 @@ impl Reader {
                 .transpose()?,
             header: flag(s, "header", at)?,
             delimiter: delimiter(s, at)?,
+            by_page: match s.get("by_page") {
+                None | Some(Json::Null) => false,
+                Some(Json::Bool(b)) => *b,
+                Some(_) => return Err(format!("{at}.by_page: true or false")),
+            },
+            columns: match s.get("columns") {
+                None | Some(Json::Null) => false,
+                Some(Json::Bool(b)) => *b,
+                Some(_) => return Err(format!("{at}.columns: true or false")),
+            },
         }))
     }
 
@@ -111,15 +138,14 @@ impl Reader {
                 "header",
             ],
         )?;
-        let format = text(s.get("format"))
-            .ok_or_else(|| format!("{at}.format: csv, json, xlsx, text, html or base64"))?;
+        let format = text(s.get("format")).ok_or_else(|| format!("{at}.format: {WRITTEN}"))?;
         let format = Format::parse(format)
-            .filter(|f| !matches!(f, Format::Xls | Format::Pdf))
-            .ok_or_else(|| format!("{at}.format: csv, json, xlsx, text, html or base64 - not {format:?}"))?;
+            .filter(|f| !matches!(f, Format::Pdf | Format::Docx))
+            .ok_or_else(|| format!("{at}.format: {WRITTEN} - not {format:?}"))?;
         let wanted: &[&str] = match format {
-            Format::Csv | Format::Xlsx => &["rows"],
+            Format::Csv | Format::Xlsx | Format::Xls | Format::Ods | Format::Ics => &["rows"],
             Format::Json => &["data", "rows"],
-            Format::Text | Format::Html => &["text"],
+            Format::Text | Format::Html | Format::Rtf => &["text"],
             _ => &["base64"],
         };
         let given: Vec<&str> = ["rows", "data", "text", "base64"]

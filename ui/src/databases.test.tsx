@@ -23,9 +23,39 @@ const record: WorkflowRecord = { id: "w1", name: "Orders", active: false, versio
 afterEach(cleanup);
 
 describe("the SQL steps", () => {
-  it("start with SQL in each database's own placeholders", () => {
-    expect(fresh("mysql", new Set())).toEqual({ name: "mysql_1", mysql: { credential: "", sql: "SELECT * FROM orders WHERE id = ?", params: ["value.id"] } });
-    expect((fresh("sqlserver", new Set()).sqlserver as { sql: string }).sql).toBe("SELECT * FROM orders WHERE id = @p1");
+  it("start with a value by name, the same in every database", () => {
+    expect(fresh("mysql", new Set())).toEqual({ name: "mysql_1", mysql: { credential: "", sql: "SELECT * FROM orders WHERE id = :id", params: { id: "{{ value.id }}" } } , retry: { attempts: 3, wait: "5s" } });
+    expect((fresh("sqlserver", new Set()).sqlserver as { sql: string }).sql).toBe("SELECT * FROM orders WHERE id = :id");
+    expect((fresh("postgres", new Set()).postgres as { params: unknown }).params).toEqual({ id: "{{ value.id }}" });
+  });
+
+  it("write values by name: a formula for each, a name changed when its field is left, never two of one name", () => {
+    const changed = card({ name: "q", postgres: { credential: "", sql: "SELECT * FROM t WHERE a = :id AND b = :day", params: { id: "{{ value.id }}", day: "{{ value.day }}" } } });
+    const params = () => (changed.at(-1)!.postgres as Record<string, unknown>).params;
+    fireEvent.change(screen.getByLabelText(":day"), { target: { value: "{{ Today() }}" } });
+    expect(params()).toEqual({ id: "{{ value.id }}", day: "{{ Today() }}" });
+    const names = screen.getAllByLabelText("Name") as HTMLInputElement[];
+    names[1]!.value = ":when";
+    fireEvent.blur(names[1]!);
+    expect(params()).toEqual({ id: "{{ value.id }}", when: "{{ value.day }}" });
+    cleanup();
+    const again = card({ name: "q", postgres: { credential: "", sql: "SELECT :a, :b", params: { a: "{{ 1 }}", b: "{{ 2 }}" } } });
+    const second = (screen.getAllByLabelText("Name") as HTMLInputElement[])[1]!;
+    second.value = "a";
+    fireEvent.blur(second);
+    expect(again).toEqual([]);
+    expect(second.value).toBe("b");
+    fireEvent.click(screen.getByText("Add a value"));
+    expect((again.at(-1)!.postgres as Record<string, unknown>).params).toEqual({ a: "{{ 1 }}", b: "{{ 2 }}", value3: "{{ value. }}" });
+    fireEvent.click(screen.getByLabelText("Remove :a"));
+    expect((again.at(-1)!.postgres as Record<string, unknown>).params).toEqual({ b: "{{ 2 }}" });
+  });
+
+  it("keep a step written with values by place as it is", () => {
+    const changed = card({ name: "q", postgres: { credential: "", sql: "SELECT $1", params: ["{{ 1 }}"] } });
+    expect(screen.getByText(/values go in as \$1/)).toBeTruthy();
+    fireEvent.change(screen.getByLabelText("$1"), { target: { value: "{{ 2 }}" } });
+    expect((changed.at(-1)!.postgres as Record<string, unknown>).params).toEqual(["{{ 2 }}"]);
   });
 
   it("write read only, several statements in a transaction, and the limits as the engine reads them", () => {
@@ -37,7 +67,7 @@ describe("the SQL steps", () => {
     const several = changed.at(-1)!.mysql as Record<string, unknown>;
     expect(several.transaction).toBe(true);
     expect(several.sql).toBeUndefined();
-    expect(several.statements).toEqual([{ sql: "SELECT * FROM orders WHERE id = ?", params: ["value.id"] }, { sql: "" }]);
+    expect(several.statements).toEqual([{ sql: "SELECT * FROM orders WHERE id = :id", params: { id: "{{ value.id }}" } }, { sql: "" }]);
     cleanup();
     const changed2 = card({ name: "q", sqlserver: { credential: "", sql: "SELECT 1" } });
     fireEvent.change(screen.getByPlaceholderText("1000"), { target: { value: "50" } });

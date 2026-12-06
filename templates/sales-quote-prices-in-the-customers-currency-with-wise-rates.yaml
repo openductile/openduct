@@ -1,0 +1,107 @@
+format: 2
+name: Price each quote in the customer's own currency with Wise's rate of the day
+description: >-
+  Your price list stays in one currency in Google Sheets; your quote form, shop or CRM sends each new quote here
+  with the customer's currency and what they want. Every line is priced from the sheet and turned into the
+  customer's currency at Wise's rate of the moment, with a small margin you set for the rate moving before they pay,
+  and rounded to cents. The answer comes straight back - lines, unit prices, total, the rate used and its time - for
+  the quote document, and every line is kept in a Quotes sheet, so a price can always be traced to its rate. A
+  quote naming a product that is not in the price list is refused, saying which. Nothing is sent to a model.
+  Needs: a Wise credential called wise (a read-only API token), and a Google Sheets credential called sheets, with a
+  Prices sheet (SKU, Name, Price) and a Quotes sheet for the lines.
+category: Sales
+trigger:
+  # Left empty here: each workflow made from the template is given a token of its own.
+  webhook: { token: "" }
+# What a test runs on: a quote as your quote form sends it.
+sample:
+  quote: Q-2026-0142
+  customer: { name: Bo Foods Ltd, currency: USD }
+  lines:
+    - { sku: HB-CROISS-48, qty: 10 }
+    - { sku: HB-SOUR-12, qty: 4 }
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the spreadsheet's id (in its address), your price list's currency, and the margin
+      # added for the rate moving (0.02 is 2%).
+      spreadsheet_id: '{{ "1BxiMVs0XRA5nFMdKvBdBZjgmUUqptlbs74OgvE2upms" }}'
+      base: '{{ "EUR" }}'
+      margin: "{{ 0.02 }}"
+  - name: asked
+    set:
+      currency: '{{ Upper(Trim(Coalesce(value.customer.currency, ""))) }}'
+      lines: '{{ Filter(Coalesce(value.lines, []) As l, And(Not(IsBlank(l.sku)), Coalesce(Value(Text(l.qty)), 0) > 0)) }}'
+  - name: valid
+    if:
+      when: '{{ Or(Not(IsMatch(steps.asked.currency, "^[A-Z]{3}$")), CountRows(steps.asked.lines) = 0) }}'
+      then:
+        - respond: { status: 422, body: { ok: false, reason: "a quote needs the customer's currency (as USD) and at least one line with a sku and a quantity" } }
+        - stop: {}
+  - name: price_rows
+    google_sheets: { action: read_rows, credential: sheets, spreadsheet_id: "{{ steps.settings.spreadsheet_id }}", range: "Prices!A2:C" }
+    retry: { attempts: 3, wait: 30s }
+  # Each line with its product's name and price from the sheet (the Price read as a number).
+  - name: priced
+    set:
+      lines: >-
+        {{ ForAll(steps.asked.lines As l, {
+        sku: Upper(Trim(l.sku)), qty: Value(Text(l.qty)),
+        row: First(Filter(Coalesce(steps.price_rows, []) As p, And(CountRows(p) >= 3, Upper(Trim(Text(First(p)))) = Upper(Trim(l.sku))))) }) }}
+  - name: unknown
+    set:
+      skus: "{{ ForAll(Filter(steps.priced.lines As x, IsBlank(x.row)) As u, u.sku) }}"
+  - name: known
+    if:
+      when: "{{ CountRows(steps.unknown.skus) > 0 }}"
+      then:
+        - respond: { status: 422, body: { ok: false, reason: not in the price list, skus: "{{ steps.unknown.skus }}" } }
+        - stop: {}
+  - name: exchange
+    if:
+      when: "{{ steps.asked.currency <> steps.settings.base }}"
+      then:
+        - name: fx
+          wise: { action: get_rates, credential: wise, source: "{{ steps.settings.base }}", target: "{{ steps.asked.currency }}" }
+          retry: { attempts: 3, wait: 30s }
+  - name: rate
+    set:
+      value: '{{ If(steps.asked.currency = steps.settings.base, 1, First(Coalesce(steps.fx, [])).rate) }}'
+      time: '{{ If(steps.asked.currency = steps.settings.base, Text(Now()), First(Coalesce(steps.fx, [])).time) }}'
+  - name: rate_known
+    if:
+      when: "{{ IsBlank(steps.rate.value) }}"
+      then:
+        - respond: { status: 502, body: { ok: false, reason: "Wise gave no rate for this currency", currency: "{{ steps.asked.currency }}" } }
+        - stop: {}
+  - name: quoted
+    set:
+      lines: >-
+        {{ ForAll(steps.priced.lines As x, {
+        sku: x.sku, name: Text(Index(x.row, 2)), qty: x.qty,
+        unit_price: round(Coalesce(Value(regex_replace(Text(Index(x.row, 3)), "[^0-9.-]", "")), 0) * steps.rate.value * If(steps.asked.currency = steps.settings.base, 1, 1 + steps.settings.margin), 2) }) }}
+  - name: totals
+    set:
+      lines: "{{ ForAll(steps.quoted.lines As q, Patch(q, { total: round(q.unit_price * q.qty, 2) })) }}"
+      total: "{{ round(Sum(steps.quoted.lines As q, round(q.unit_price * q.qty, 2)), 2) }}"
+  - name: kept
+    google_sheets:
+      action: add_rows
+      credential: sheets
+      spreadsheet_id: "{{ steps.settings.spreadsheet_id }}"
+      sheet: Quotes
+      # Quote, day, customer, SKU, name, quantity, unit price, line total, currency, rate, the rate's time.
+      rows: >-
+        {{ ForAll(steps.totals.lines As t, [Coalesce(value.quote, ""), format_time(Now(), "%Y-%m-%d"), Coalesce(value.customer.name, ""),
+        t.sku, t.name, t.qty, t.unit_price, t.total, steps.asked.currency, steps.rate.value, steps.rate.time]) }}
+    retry: { attempts: 3, wait: 30s }
+  - respond:
+      status: 200
+      body:
+        ok: true
+        quote: '{{ Coalesce(value.quote, "") }}'
+        currency: "{{ steps.asked.currency }}"
+        rate: "{{ steps.rate.value }}"
+        rate_time: "{{ steps.rate.time }}"
+        lines: "{{ steps.totals.lines }}"
+        total: "{{ steps.totals.total }}"

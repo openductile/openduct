@@ -1,0 +1,52 @@
+format: 2
+name: Keep one customer list from Shopify, WooCommerce and Stripe in one shape
+description: >-
+  Each new Shopify customer is written to your customers table in one shape - email, name, country, phone, where they
+  came from and when - added or updated by email, so the same person met in another store or in Stripe stays one row.
+  The mapping reads Shopify's, WooCommerce's and Stripe's own field names alike: make two copies of this workflow, one
+  starting on WooCommerce's new order and one on Stripe's customer.created, and all three fill the same list without
+  another mapping. Nothing is sent to a model. Needs: a Shopify credential called shopify (read_customers, and the
+  app's secret); for the copies, a WooCommerce credential and a Stripe credential.
+category: Data
+trigger:
+  shopify: { when: new_customer, credential: shopify }
+# What a test runs on: a customer as Shopify sends it.
+sample:
+  id: 207119551
+  email: "  Ana.Berg@Example.com "
+  first_name: ana
+  last_name: BERG
+  phone: "+49 40 555 0182"
+  created_at: "2026-12-03T09:12:00+01:00"
+  default_address: { country_code: de, city: Hamburg }
+steps:
+  - name: customer
+    set:
+      # Shopify: email, first_name, last_name, default_address. WooCommerce (an order): billing.
+      # Stripe (an event): data.object's email, name, phone and address.
+      email: '{{ Lower(Trim(Coalesce(email, billing.email, data.object.email, ""))) }}'
+      name: >-
+        {{ Proper(Trim(Coalesce(data.object.name, Trim(Coalesce(first_name, billing.first_name, "") & " " &
+        Coalesce(last_name, billing.last_name, ""))))) }}
+      country: '{{ Upper(Coalesce(default_address.country_code, billing.country, data.object.address.country, "")) }}'
+      phone: '{{ regex_replace(Coalesce(phone, billing.phone, data.object.phone, ""), "[^0-9+]", "") }}'
+      source: >-
+        {{ If(Not(IsBlank(data.object.id)), "stripe", If(Not(IsBlank(billing)), "woocommerce", "shopify")) }}
+      source_id: "{{ Text(Coalesce(data.object.id, customer_id, id)) }}"
+      first_seen: >-
+        {{ Coalesce(created_at, date_created, If(IsBlank(data.object.created), Blank(), from_unix(data.object.created)),
+        Now()) }}
+  - where: '{{ contains(steps.customer.email, "@") }}'
+  - name: kept
+    table:
+      name: customers
+      action: upsert
+      key: email
+      row:
+        email: "{{ steps.customer.email }}"
+        name: "{{ steps.customer.name }}"
+        country: "{{ steps.customer.country }}"
+        phone: "{{ steps.customer.phone }}"
+        last_source: "{{ steps.customer.source }}"
+        last_source_id: "{{ steps.customer.source_id }}"
+        first_seen: "{{ steps.customer.first_seen }}"

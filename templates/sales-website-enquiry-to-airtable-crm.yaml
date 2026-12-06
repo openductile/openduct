@@ -1,3 +1,4 @@
+format: 2
 name: Website enquiries into your Airtable CRM, without duplicates
 description: >-
   Your site's contact form posts each enquiry to this workflow's webhook ({"name", "email", "company", "message",
@@ -33,11 +34,11 @@ steps:
       return { ok: problems.length === 0, problems, name, email, company, message, page: text(value.page) };
   - name: refuse
     if:
-      when: "!steps.tidy.ok"
+      when: '{{ Not(steps.tidy.ok) }}'
       then:
         - respond:
             status: 422
-            body: { ok: false, error: "{{ 'Please give ' + steps.tidy.problems.join(', ') + '.' }}" }
+            body: { ok: false, error: '{{ ("Please give " & Concat(steps.tidy.problems, Value, ", ")) & "." }}' }
         - stop: {}
   # The e-mail was checked above: it holds no quote that could change the formula.
   - name: known
@@ -50,7 +51,7 @@ steps:
     retry: { attempts: 3, wait: 10s }
   - name: save
     if:
-      when: size(steps.known) > 0
+      when: '{{ Len(steps.known) > 0 }}'
       then:
         - name: updated
           airtable:
@@ -62,7 +63,7 @@ steps:
             fields:
               Last enquiry: "{{ steps.tidy.message }}"
               Last page: "{{ steps.tidy.page }}"
-              Enquiries: "{{ (has(steps.known[0].fields.Enquiries) ? double(steps.known[0].fields.Enquiries) : 1.0) + 1.0 }}"
+              Enquiries: "{{ If(Not(IsMissing(steps.known[0].fields.Enquiries)), Value(steps.known[0].fields.Enquiries), 1) + 1 }}"
           retry: { attempts: 3, wait: 10s }
       else:
         - name: added
@@ -85,5 +86,5 @@ steps:
       status: 200
       body:
         ok: true
-        contact: "{{ size(steps.known) > 0 ? steps.known[0].id : steps.added.id }}"
-        new: "{{ size(steps.known) == 0 }}"
+        contact: "{{ If((Len(steps.known) > 0), steps.known[0].id, steps.added.id) }}"
+        new: "{{ Len(steps.known) = 0 }}"

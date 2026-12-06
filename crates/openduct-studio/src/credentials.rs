@@ -58,11 +58,14 @@ impl Vault {
 
     /// `fields` sealed, bound to `bound` (the credential's workspace, environment and name).
     pub(crate) fn seal(&self, bound: &str, fields: &BTreeMap<String, String>) -> Result<String, String> {
+        self.seal_bytes(bound, serde_json::to_vec(fields).map_err(|e| e.to_string())?)
+    }
+
+    fn seal_bytes(&self, bound: &str, mut data: Vec<u8>) -> Result<String, String> {
         let mut nonce = [0u8; 12];
         SystemRandom::new()
             .fill(&mut nonce)
             .map_err(|_| "the system gave no random bytes")?;
-        let mut data = serde_json::to_vec(fields).map_err(|e| e.to_string())?;
         self.key
             .seal_in_place_append_tag(
                 Nonce::assume_unique_for_key(nonce),
@@ -76,6 +79,10 @@ impl Vault {
     }
 
     pub(crate) fn open(&self, bound: &str, sealed: &str) -> Option<BTreeMap<String, String>> {
+        serde_json::from_slice(&self.open_bytes(bound, sealed)?).ok()
+    }
+
+    fn open_bytes(&self, bound: &str, sealed: &str) -> Option<Vec<u8>> {
         let bytes = B64.decode(sealed.strip_prefix("v1:")?).ok()?;
         let (nonce, data) = bytes.split_at_checked(12)?;
         let nonce = Nonce::try_assume_unique_for_key(nonce).ok()?;
@@ -84,7 +91,7 @@ impl Vault {
             .key
             .open_in_place(nonce, Aad::from(bound.as_bytes()), &mut data)
             .ok()?;
-        serde_json::from_slice(plain).ok()
+        Some(plain.to_vec())
     }
 
     /// Opens every credential kept, for runs; one that cannot be opened (sealed under another key) is left out.
@@ -230,8 +237,20 @@ async fn kinds(state: &State, call: &Call) -> Answer {
                     .as_ref()
                     .is_some_and(|o| o.grant == openduct_flow::app_files::Grant::AuthorizationCode)
             });
-            let fields: Vec<Value> = if connect { Vec::new() } else { fields };
-            let registered = connect && app.is_some_and(|(a, _)| registration(&state.vault, &a.id).is_some());
+            // What a sign-in at a service of one's own asks first (its address, the client registered there) is
+            // typed in before Connect; such a client needs no registration of the install's.
+            let fields: Vec<Value> = match app {
+                Some((_, s)) if connect => fields
+                    .into_iter()
+                    .filter(|f| s.asked.iter().any(|a| f["name"] == a.as_str()))
+                    .collect(),
+                _ => fields,
+            };
+            let registered = connect
+                && app.is_some_and(|(a, s)| {
+                    s.oauth2.as_ref().is_some_and(|o| o.own_client)
+                        || registration(&state.vault, &a.id).is_some()
+                });
             json!({
                 "kind": k.kind, "label": k.label, "fields": fields,
                 "app": app.map(|(a, _)| a.id.clone()), "connect": connect, "registered": registered,
@@ -310,7 +329,7 @@ async fn list(state: &State, call: &Call) -> Answer {
 }
 
 /// The fields a request sends, checked against the kind's: known names, values of text, the required ones there.
-fn fields_of(
+pub(crate) fn fields_of(
     kind: &str,
     body: &Value,
     old: Option<&BTreeMap<String, String>>,
@@ -487,6 +506,18 @@ async fn delete(state: &State, call: &Call, name: &str) -> Answer {
     }
     state.vault.refresh(&state.model).await;
     json(StatusCode::OK, &json!({ "deleted": name }))
+}
+
+// Keep nothing: a waiting run's values are sealed with the credentials' key, bound to their record (and to being a
+// waiting run's, so nothing sealed for one opens as the other).
+impl openduct_flow::waits::Seal for Vault {
+    fn seal(&self, bound: &str, plain: &[u8]) -> Result<String, String> {
+        self.seal_bytes(&format!("waits:{bound}"), plain.to_vec())
+    }
+
+    fn open(&self, bound: &str, sealed: &str) -> Option<Vec<u8>> {
+        self.open_bytes(&format!("waits:{bound}"), sealed)
+    }
 }
 
 #[cfg(test)]

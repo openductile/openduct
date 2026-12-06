@@ -1,0 +1,137 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# RentCast: written by hand from RentCast's API documentation, https://developers.rentcast.io (read 2026-12-04):
+# Getting Started (the X-Api-Key header), Pagination (limit up to 500, offset), Response Codes ({status, error,
+# message}; 404 when nothing matches), Search Queries, and the references for GET /properties, /avm/value,
+# /avm/rent/long-term, /listings/sale, /listings/rental/long-term and /markets, with their schemas. Labels and
+# descriptions are our own words.
+format: 2
+app: rentcast
+name: RentCast
+category: data
+description: "US property records, value and rent estimates with comparables, sale and rental listings, and zip code market statistics from RentCast."
+docs: https://developers.rentcast.io/reference/introduction
+hosts: [api.rentcast.io]
+base_url: https://api.rentcast.io/v1
+sign_in:
+  - id: rentcast
+    label: An API key
+    fields:
+      - { name: api_key, label: "The API key (RentCast's API dashboard, app.rentcast.io/app/api)", secret: true }
+    headers: { X-Api-Key: "{{ credential.api_key }}", Accept: application/json }
+error: "status < 400 ? null : (has(value.message) ? value.message : null)"
+actions:
+  find_properties:
+    label: Find property records
+    description: >-
+      Public record data on properties - owner-occupied or not, bedrooms, size, year built, last sale, tax assessments -
+      by full address, or in a city, state or zip code; up to 2,000. RentCast refuses a search that finds nothing (404).
+    method: GET
+    path: /properties
+    inputs:
+      - { name: address, label: "Full address: Street, City, State, Zip" }
+      - { name: city, label: "City (as written, capitals and all)" }
+      - { name: state, label: "State, two letters (such as TX)" }
+      - { name: zip_code, label: "Zip code" }
+      - { name: property_type, label: "Single Family, Condo, Townhouse, Manufactured, Multi-Family, Apartment or Land" }
+      - { name: bedrooms, label: "Bedrooms (a number, or a range such as 3:5)" }
+      - { name: sale_date_range, label: "Sold in the last so many days (such as 30)" }
+    query:
+      address: "{{ input.address }}"
+      city: "{{ input.city }}"
+      state: "{{ input.state }}"
+      zipCode: "{{ input.zip_code }}"
+      propertyType: "{{ input.property_type }}"
+      bedrooms: "{{ input.bedrooms }}"
+      saleDateRange: "{{ input.sale_date_range }}"
+      limit: "500"
+    items: value
+    next: "size(value) < 500 ? null : {'offset': string((page == null ? 0 : int(page.offset)) + 500)}"
+    max_pages: 4
+    output: { id: text, formattedAddress: text, addressLine1: text, city: text, state: text, zipCode: text, county: text, latitude: number, longitude: number, propertyType: text, bedrooms: number, bathrooms: number, squareFootage: number, lotSize: number, yearBuilt: number, lastSaleDate: text, lastSalePrice: number, ownerOccupied: boolean, owner: record, taxAssessments: record, propertyTaxes: record, features: record, history: record }
+  value_estimate:
+    label: Estimate a home's value
+    description: >-
+      What a property is worth now, with a low and high range and the comparable sales and listings it rests on, by
+      full address; the more of bedrooms, bathrooms and size given, the closer the comparables.
+    method: GET
+    path: /avm/value
+    inputs: &avm_inputs
+      - { name: address, label: "Full address: Street, City, State, Zip", required: true }
+      - { name: property_type, label: "Single Family, Condo, Townhouse, Manufactured, Multi-Family or Apartment" }
+      - { name: bedrooms, label: "Bedrooms (0 for a studio)", kind: number }
+      - { name: bathrooms, label: Bathrooms, kind: number }
+      - { name: square_footage, label: "Living area, in square feet", kind: number }
+      - { name: comp_count, label: "How many comparables, 5 to 25 (15 when empty)", kind: number }
+      - { name: max_radius, label: "Comparables at most so many miles away", kind: number }
+      - { name: days_old, label: "Comparables seen on the market at most so many days ago", kind: number }
+    query: &avm_query
+      address: "{{ input.address }}"
+      propertyType: "{{ input.property_type }}"
+      bedrooms: "{{ input.bedrooms }}"
+      bathrooms: "{{ input.bathrooms }}"
+      squareFootage: "{{ input.square_footage }}"
+      compCount: "{{ input.comp_count }}"
+      maxRadius: "{{ input.max_radius }}"
+      daysOld: "{{ input.days_old }}"
+    output: { price: number, priceRangeLow: number, priceRangeHigh: number, subjectProperty: record, comparables: list }
+  rent_estimate:
+    label: Estimate a home's rent
+    description: "What a property would rent for long-term, with a low and high range and the comparable rentals it rests on, by full address."
+    method: GET
+    path: /avm/rent/long-term
+    inputs: *avm_inputs
+    query: *avm_query
+    output: { rent: number, rentRangeLow: number, rentRangeHigh: number, subjectProperty: record, comparables: list }
+  find_listings:
+    label: Find listings
+    description: >-
+      Homes listed for sale, or for long-term rent, by full address (and a radius) or in a city, state or zip code,
+      by status, price, bedrooms and days on the market; up to 2,000. RentCast refuses a search that finds nothing
+      (404).
+    method: GET
+    path: '{{ If(Lower(Coalesce(input.kind, "sale")) = "rental", "/listings/rental/long-term", "/listings/sale") }}'
+    inputs:
+      - { name: kind, label: "sale (by default) or rental" }
+      - { name: address, label: "Full address: Street, City, State, Zip" }
+      - { name: radius, label: "Miles around the address (up to 100)", kind: number }
+      - { name: city, label: "City (as written, capitals and all)" }
+      - { name: state, label: "State, two letters (such as TX)" }
+      - { name: zip_code, label: "Zip code" }
+      - { name: status, label: "Active (on the market) or Inactive" }
+      - { name: property_type, label: "Single Family, Condo, Townhouse, Manufactured, Multi-Family, Apartment or Land" }
+      - { name: bedrooms, label: "Bedrooms (a number, or a range such as 3:5)" }
+      - { name: price, label: "Price or rent (a number, or a range such as 300000:450000)" }
+      - { name: days_old, label: "Listed in the last so many days (such as 7, or a range such as 1:7)" }
+    query:
+      address: "{{ input.address }}"
+      radius: "{{ input.radius }}"
+      city: "{{ input.city }}"
+      state: "{{ input.state }}"
+      zipCode: "{{ input.zip_code }}"
+      status: "{{ input.status }}"
+      propertyType: "{{ input.property_type }}"
+      bedrooms: "{{ input.bedrooms }}"
+      price: "{{ input.price }}"
+      daysOld: "{{ input.days_old }}"
+      limit: "500"
+    items: value
+    next: "size(value) < 500 ? null : {'offset': string((page == null ? 0 : int(page.offset)) + 500)}"
+    max_pages: 4
+    output: { id: text, formattedAddress: text, addressLine1: text, city: text, state: text, zipCode: text, latitude: number, longitude: number, propertyType: text, bedrooms: number, bathrooms: number, squareFootage: number, lotSize: number, yearBuilt: number, status: text, price: number, listingType: text, listedDate: text, removedDate: text, lastSeenDate: text, daysOnMarket: number, mlsName: text, mlsNumber: text, listingAgent: record, listingOffice: record, history: record }
+  market_statistics:
+    label: Market statistics for a zip code
+    description: >-
+      A zip code's sale and rental market now - average and median price or rent, price per square foot, days on the
+      market, new and total listings, by property type and bedrooms - and month by month for the months asked for.
+    method: GET
+    path: /markets
+    inputs:
+      - { name: zip_code, label: "Zip code", required: true }
+      - { name: data_type, label: "All (by default), Sale or Rental" }
+      - { name: history_range, label: "How many months of history (12 when empty)", kind: number }
+    query:
+      zipCode: "{{ input.zip_code }}"
+      dataType: "{{ input.data_type }}"
+      historyRange: "{{ input.history_range }}"
+    output: { id: text, zipCode: text, saleData: record, rentalData: record }

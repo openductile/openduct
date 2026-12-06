@@ -1,3 +1,4 @@
+format: 2
 name: After a sales call, a recap and a follow-up email to approve
 description: >-
   For salespeople who record their calls with AssemblyAI: when a call's transcript is ready, AssemblyAI calls this
@@ -19,10 +20,10 @@ steps:
   - name: settings
     set:
       # Change these to your own.
-      spreadsheet: "'your-spreadsheet-id'"
-      rep: "'rep@example.com'"
-      company: "'Your Company'"
-  - where: value.status == 'completed'
+      spreadsheet: '{{ "your-spreadsheet-id" }}'
+      rep: '{{ "rep@example.com" }}'
+      company: '{{ "Your Company" }}'
+  - where: '{{ value.status = "completed" }}'
   - name: transcript
     http:
       method: GET
@@ -47,7 +48,7 @@ steps:
         what the customer needs, the next steps (who does what), and a short, friendly follow-up email to the
         customer that thanks them, confirms what was agreed and lists what we will send. Only what was said. Answer as
         JSON.
-      prompt: "{{ steps.transcript.body.text.substring(0, math.least(size(steps.transcript.body.text), 60000)) }}"
+      prompt: "{{ Mid(steps.transcript.body.text, 1, Min(Len(steps.transcript.body.text), 60000) - 0) }}"
       schema:
         type: object
         properties:
@@ -60,11 +61,12 @@ steps:
       max_tokens: 1200
   - name: written
     set:
-      recap: "steps.recap.json.recap != null ? steps.recap.json.recap : steps.recap.text"
-      next_steps: "steps.recap.json.next_steps != null ? steps.recap.json.next_steps.join('; ') : ''"
-      subject: "steps.recap.json.subject != null ? steps.recap.json.subject : 'Thank you for your time'"
-      follow_up: "steps.recap.json.follow_up != null ? steps.recap.json.follow_up : ''"
-      minutes: "round(double(steps.transcript.body.audio_duration) / 60.0, 0)"
+      recap: '{{ If(steps.recap.json.recap <> Blank(), steps.recap.json.recap, steps.recap.text) }}'
+      next_steps: >-
+        {{ If(steps.recap.json.next_steps <> Blank(), Concat(steps.recap.json.next_steps, Value, "; "), "") }}
+      subject: '{{ If(steps.recap.json.subject <> Blank(), steps.recap.json.subject, "Thank you for your time") }}'
+      follow_up: '{{ If(steps.recap.json.follow_up <> Blank(), steps.recap.json.follow_up, "") }}'
+      minutes: '{{ Round(Value(steps.transcript.body.audio_duration) / 60, 0) }}'
   - name: today
     datetime: {}
   - name: log
@@ -103,7 +105,7 @@ steps:
       on_timeout: continue
   - name: send
     if:
-      when: "!steps.follow_up.timed_out"
+      when: '{{ Not(steps.follow_up.timed_out) }}'
       then:
         - name: to_customer
           gmail:

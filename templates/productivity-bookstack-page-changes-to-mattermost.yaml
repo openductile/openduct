@@ -1,0 +1,56 @@
+format: 2
+name: Post BookStack page changes to the team chat in Mattermost
+description: >-
+  When someone adds or changes a page in your BookStack wiki, the team's Mattermost channel gets a short post - "Bo
+  updated 'Closing the shop'" - with what they wrote about the change and a link to the page, so everyone knows the
+  handbook moved on without checking it. New pages say "added". You can keep it to the books that matter to the
+  team. Nothing is sent to a model. Needs: a BookStack credential called bookstack (its address, an API token, and
+  a webhook token: BookStack's webhook for Page Create and Page Update points at this workflow's address followed by
+  ?token= and that token) and a Mattermost credential called mattermost (a bot's token, or an incoming webhook).
+category: Productivity
+trigger:
+  bookstack: { when: page_changed, credential: bookstack }
+# What a test runs on: an event as BookStack's webhook sends it.
+sample:
+  event: page_update
+  text: Bo updated page "Closing the shop"
+  triggered_at: "2026-12-04T09:05:00.000000Z"
+  triggered_by: { id: 2, name: Bo, slug: bo }
+  triggered_by_profile_url: https://wiki.example.com/user/bo
+  webhook_id: 1
+  webhook_name: Team chat
+  url: https://wiki.example.com/books/shop-handbook/page/closing-the-shop
+  related_item:
+    id: 58
+    book_id: 3
+    chapter_id: 0
+    name: Closing the shop
+    slug: closing-the-shop
+    draft: false
+    revision_count: 2
+    updated_at: "2026-12-04T09:05:00.000000Z"
+    current_revision: { id: 301, page_id: 58, name: Closing the shop, created_by: 2, slug: closing-the-shop, book_slug: shop-handbook, changelog: Oven added to the checklist, revision_number: 2 }
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the Mattermost channel's id (with a bot's token; a webhook posts to its own), and
+      # the books whose pages are posted (their ids; every book when empty).
+      channel_id: '{{ "w8kq3zr1jbg7xn5ycp2dh4tmfa" }}'
+      books: "{{ [] }}"
+  - where: '{{ Or(CountRows(steps.settings.books) = 0, value.related_item.book_id in steps.settings.books) }}'
+  - name: change
+    set:
+      # "Bo updated 'Closing the shop'", with the change's note when one was written.
+      line: >-
+        {{ Coalesce(value.triggered_by.name, "Someone") & If(value.event = "page_create", " added '", " updated '") &
+        value.related_item.name & "'" }}
+      note: "{{ Coalesce(value.related_item.current_revision.changelog, \"\") }}"
+  - name: posted
+    mattermost:
+      action: post_message
+      credential: mattermost
+      channel_id: "{{ steps.settings.channel_id }}"
+      message: >-
+        {{ ":memo: " & steps.change.line & If(steps.change.note = "", "", ": " & steps.change.note) & Char(10) &
+        "[Open the page](" & value.url & ")" }}
+    retry: { attempts: 3, wait: 30s }

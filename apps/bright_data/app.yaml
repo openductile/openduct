@@ -1,0 +1,208 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Bright Data, written by hand from the API descriptions its reference pages carry (docs.brightdata.com/api-reference,
+# read 2026-11-28): Web Unlocker and SERP (POST /request), the Scraper API (scrape, trigger, progress, snapshot,
+# cancel, snapshots) and the dataset list.
+format: 2
+app: bright_data
+name: Bright Data
+category: data
+description: Public web data through Bright Data - a public web page fetched, a search engine's results as data, and records from its ready-made scrapers of well-known sites.
+docs: "https://docs.brightdata.com/api-reference/authentication"
+hosts: [api.brightdata.com]
+base_url: "https://api.brightdata.com"
+sign_in:
+  - id: bright_data
+    label: "An API key"
+    fields:
+      - { name: api_key, label: "The API key (Bright Data, Account settings, API keys)", secret: true }
+      - { name: unlocker_zone, label: "Your Web Unlocker zone's name, such as web_unlocker1 (to fetch pages)", optional: true }
+      - { name: serp_zone, label: "Your SERP API zone's name, such as serp_api1 (for search results)", optional: true }
+    headers: { Authorization: 'Bearer {{ credential.api_key }}' }
+# A refusal is a line of text, or a record whose error says it.
+error: >-
+  status >= 400
+  ? (type(value) == string ? value
+    : (type(value) == map && has(value.error) && type(value.error) == string ? value.error
+      : (type(value) == map && has(value.validation_errors) ? 'validation errors: ' + string(value.validation_errors) : null)))
+  : null
+default_action: unlock_page
+actions:
+  unlock_page:
+    label: "Fetch a web page"
+    description: "A public web page fetched through Bright Data's Web Unlocker: the page's status, headers and content - as HTML, or as Markdown if asked."
+    method: POST
+    path: /request
+    timeout: 120
+    inputs:
+      - { name: url, label: "The page's full address, with https://", required: true }
+      - { name: zone, label: "The Web Unlocker zone's name (the credential's when empty)" }
+      - { name: country, label: "Fetch it from this country, as a two-letter code such as us" }
+      - { name: data_format, label: "markdown for the page as Markdown (HTML when empty)" }
+      - { name: render, label: "Open it in a browser first, for a page its scripts fill in (slower)", kind: boolean }
+    send:
+      zone: '{{ If(And(And(Not(IsMissing(input.zone)), (input.zone <> Blank())), (input.zone <> "")), input.zone, If(And(Not(IsMissing(credential.unlocker_zone)), (credential.unlocker_zone <> "")), credential.unlocker_zone, Blank())) }}'
+      url: '{{ input.url }}'
+      format: json
+      country: '{{ input.country }}'
+      data_format: '{{ input.data_format }}'
+      render: '{{ If(And(Not(IsMissing(input.render)), (input.render = true)), "true", Blank()) }}'
+    output: { status_code: number, headers: record, body: text }
+  search_engine_results:
+    label: "Get a search engine's results"
+    description: "The results page of Google, Bing, Yandex or DuckDuckGo for a search, as data: the results with their place, title, address and description, and the page's other parts (questions people ask, related searches, places)."
+    method: POST
+    path: /request
+    timeout: 120
+    inputs:
+      - { name: url, label: "The search's address, such as https://www.google.com/search?q=pizza&hl=en&gl=us", required: true }
+      - { name: zone, label: "The SERP API zone's name (the credential's when empty)" }
+      - { name: country, label: "Search from this country, as a two-letter code such as us" }
+    send:
+      zone: '{{ If(And(And(Not(IsMissing(input.zone)), (input.zone <> Blank())), (input.zone <> "")), input.zone, If(And(Not(IsMissing(credential.serp_zone)), (credential.serp_zone <> "")), credential.serp_zone, Blank())) }}'
+      url: '{{ input.url }}'
+      format: json
+      country: '{{ input.country }}'
+    output: { general: record, input: record, organic: list, knowledge: record, people_also_ask: list, related: list, pagination: record, snack_pack: list, snack_pack_map: record, perspectives: list, overview: record }
+  scrape:
+    label: "Scrape with a ready-made scraper"
+    description: "Records from one of Bright Data's ready-made scrapers (a LinkedIn profile, an Amazon product, an Instagram account ...) for the pages or names given, in one step. Work that takes over a minute carries on at Bright Data: the step then gives its snapshot_id and no records."
+    method: POST
+    path: /datasets/v3/scrape
+    timeout: 120
+    inputs:
+      - { name: dataset_id, label: "The scraper's dataset id, such as gd_l1vikfnt1wgvvqz95w (from List the datasets, or the scraper's page)", required: true }
+      - { name: input, label: "What to scrape, as a list of records the scraper asks for, such as [{\"url\": \"https://...\"}]", kind: list, required: true }
+      - { name: limit_per_input, label: "At most this many records for each one", kind: number }
+      - { name: custom_output_fields, label: "Only these fields, with | between them, such as url|about.updated_on" }
+      - { name: include_errors, label: "Also say what went wrong with each one", kind: boolean }
+      - { name: type, label: "discover_new to find records by a search, a category or a name, not by address" }
+      - { name: discover_by, label: "With discover_new, what to find them by, as the scraper names it, such as keyword" }
+    query:
+      dataset_id: '{{ input.dataset_id }}'
+      format: json
+      custom_output_fields: '{{ input.custom_output_fields }}'
+      include_errors: '{{ input.include_errors }}'
+      type: '{{ input.type }}'
+      discover_by: '{{ input.discover_by }}'
+    send: { input: '{{ input.input }}', limit_per_input: '{{ input.limit_per_input }}' }
+    result: >-
+      type(value) == list ? {'records': value, 'snapshot_id': null, 'message': null}
+      : {'records': [], 'snapshot_id': type(value) == map && has(value.snapshot_id) ? value.snapshot_id : null,
+         'message': type(value) == map && has(value.message) ? value.message : null}
+    output: { records: list, snapshot_id: text, message: text }
+  start_collection:
+    label: "Start a collection"
+    description: "Starts one of Bright Data's scrapers on many pages or names at once and gives the collection's snapshot_id, to follow and download when it is ready - or Bright Data sends the records to a web address when done."
+    write: true
+    method: POST
+    path: /datasets/v3/trigger
+    inputs:
+      - { name: dataset_id, label: "The scraper's dataset id, such as gd_l1vikfnt1wgvvqz95w", required: true }
+      - { name: input, label: "What to scrape, as a list of records the scraper asks for, such as [{\"url\": \"https://...\"}]", kind: list, required: true }
+      - { name: limit_per_input, label: "At most this many records for each one", kind: number }
+      - { name: limit_multiple_results, label: "At most this many records in all", kind: number }
+      - { name: custom_output_fields, label: "Only these fields, with | between them" }
+      - { name: include_errors, label: "Also say what went wrong with each one", kind: boolean }
+      - { name: type, label: "discover_new to find records by a search, a category or a name, not by address" }
+      - { name: discover_by, label: "With discover_new, what to find them by, as the scraper names it, such as keyword" }
+      - { name: endpoint, label: "Send the records to this web address when done (a workflow's webhook address)" }
+      - { name: auth_header, label: "The Authorization header to send to that address" }
+      - { name: format, label: "How to send them there: json, ndjson, jsonl or csv" }
+      - { name: uncompressed_webhook, label: "Send them there not compressed", kind: boolean }
+      - { name: notify, label: "Tell the address when the collection is done", kind: boolean }
+    query:
+      dataset_id: '{{ input.dataset_id }}'
+      custom_output_fields: '{{ input.custom_output_fields }}'
+      include_errors: '{{ input.include_errors }}'
+      type: '{{ input.type }}'
+      discover_by: '{{ input.discover_by }}'
+      limit_multiple_results: '{{ input.limit_multiple_results }}'
+      endpoint: '{{ input.endpoint }}'
+      auth_header: '{{ input.auth_header }}'
+      format: '{{ input.format }}'
+      uncompressed_webhook: '{{ input.uncompressed_webhook }}'
+      notify: '{{ input.notify }}'
+    send: { input: '{{ input.input }}', limit_per_input: '{{ input.limit_per_input }}' }
+    output: { snapshot_id: text }
+  get_collection_progress:
+    label: "Check a collection"
+    description: "Where a collection stands: starting, running, ready, failed or canceled - and, when it failed, why."
+    method: GET
+    path: '/datasets/v3/progress/{{ input.snapshot_id }}'
+    inputs:
+      - { name: snapshot_id, label: "The collection's snapshot id, which starting it gave", required: true }
+    output: { snapshot_id: text, dataset_id: text, status: text, error_message: text }
+  download_collection:
+    label: "Download a collection's records"
+    description: "The records of a collection that is ready, each a record of its own. One that is not ready yet fails the step in Bright Data's words, to try again later."
+    method: GET
+    path: '/datasets/v3/snapshot/{{ input.snapshot_id }}'
+    timeout: 120
+    inputs:
+      - { name: snapshot_id, label: "The collection's snapshot id", required: true }
+      - { name: batch_size, label: "For a very large one: in parts of this many records (1,000 or more)", kind: number }
+      - { name: part, label: "With parts, which part (1 is the first)", kind: number }
+    query: { format: json, batch_size: '{{ input.batch_size }}', part: '{{ input.part }}' }
+    # 202 means not ready yet: the answer is a status and a message, not the records.
+    error: >-
+      status == 202 ? (type(value) == map && has(value.message) ? value.message : 'Snapshot is not ready yet')
+      : (status >= 400
+        ? (type(value) == string ? value
+          : (type(value) == map && has(value.error) && type(value.error) == string ? value.error
+            : (type(value) == map && has(value.validation_errors) ? 'validation errors: ' + string(value.validation_errors) : null)))
+        : null)
+    items: "type(value) == list ? value : []"
+    output: { url: text, input: record, timestamp: text, error: text, error_code: text }
+  cancel_collection:
+    label: "Cancel a collection"
+    description: "Stops a collection that is still running."
+    write: true
+    method: POST
+    path: '/datasets/v3/snapshot/{{ input.snapshot_id }}/cancel'
+    body: none
+    inputs:
+      - { name: snapshot_id, label: "The collection's snapshot id", required: true }
+    result: "{'cancelled': status < 300, 'answer': value}"
+    output: { cancelled: boolean, answer: text }
+  list_collections:
+    label: "List a scraper's collections"
+    description: "The collections started for one scraper, each with its id, when it was asked for, its status and how many records it has."
+    method: GET
+    path: /datasets/v3/snapshots
+    inputs:
+      - { name: dataset_id, label: "The scraper's dataset id", required: true }
+      - { name: status, label: "Only those that are: starting, running, ready, failed or canceled" }
+      - { name: from_date, label: "Only those asked for after this date, as yyyy-mm-dd" }
+      - { name: to_date, label: "Only those asked for before this date, as yyyy-mm-dd" }
+      - { name: limit, label: "At most this many (1,000 when empty, up to 5,000)", kind: number }
+      - { name: skip, label: "Skip this many", kind: number }
+    query:
+      dataset_id: '{{ input.dataset_id }}'
+      status: '{{ input.status }}'
+      from_date: '{{ input.from_date }}'
+      to_date: '{{ input.to_date }}'
+      limit: '{{ input.limit }}'
+      skip: '{{ input.skip }}'
+    items: "type(value) == list ? value : []"
+    output: { id: text, created: text, status: text, dataset_id: text, dataset_size: number, trigger: record }
+  list_datasets:
+    label: "List the datasets"
+    description: "Bright Data's datasets, each with its id (what a scraper is asked by), name and size."
+    method: GET
+    path: /datasets/list
+    items: "type(value) == list ? value : []"
+    output: { id: text, name: text, size: number }
+triggers:
+  collection_ready:
+    label: A collection is ready
+    description: >-
+      Each collection of a scraper that has become ready to download, looked for every 5 minutes: to download and use
+      the records of a collection another step, or Bright Data's own schedule, started.
+    inputs:
+      - { name: dataset_id, label: "The scraper's dataset id", required: true }
+    poll:
+      action: list_collections
+      input: { dataset_id: '{{ input.dataset_id }}', status: ready }
+      id: item.id
+      every: 5m

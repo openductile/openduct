@@ -1,0 +1,65 @@
+format: 2
+name: PDFs turned into clean Markdown with Docling, then kept in Qdrant for answers
+description: >-
+  Each PDF, Word or PowerPoint file dropped in a folder of your S3 bucket (or any store with S3's API) is read by
+  your own Docling server - tables, headings and scanned pages (with OCR) kept - and comes out as clean Markdown. The
+  Markdown is cut at its sections ("## " headings), each section into passages of about 1,200 characters that keep
+  their headings, and kept in a Qdrant collection with the file's name, so "Answer from documents kept in Qdrant"
+  answers from it, quoting the section. A file dropped again replaces its old passages. The file goes only to your
+  Docling server; the passages' text goes to the embedding model to make their vectors. Needs: an S3 credential
+  called docs_s3, a Docling credential called docling, a Qdrant credential called vectors, and an AI credential
+  called model with an embedding model.
+category: AI
+trigger:
+  storage:
+    credential: docs_s3
+    folder: to-index
+    pattern: "*.pdf, *.docx, *.pptx"
+    every: 5m
+# What a test runs on: a file as the trigger gives it.
+sample:
+  name: lease-4b.pdf
+  path: to-index/lease-4b.pdf
+  kind: file
+  size: 284113
+  modified: "2026-12-04T09:20:00Z"
+  change: new
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the scanned pages' languages. The passages are kept in the collection
+      # documents - change it in the step that names it.
+      ocr_languages: '{{ ["en"] }}'
+  - name: file
+    storage: { action: read, credential: docs_s3, path: "{{ value.path }}" }
+    retry: { attempts: 3, wait: 30s }
+  - name: bytes
+    extract_file: { file: "{{ steps.file }}", format: base64 }
+  - name: converted
+    docling:
+      action: convert_file
+      credential: docling
+      base64: "{{ steps.bytes.base64 }}"
+      filename: "{{ value.name }}"
+      ocr_languages: "{{ steps.settings.ocr_languages }}"
+    retry: { attempts: 2, wait: 1m }
+  - where: "{{ Len(Coalesce(steps.converted.markdown, \"\")) > 0 }}"
+  # One document for each section of the Markdown, cut at its "## " headings.
+  - name: sections
+    set:
+      list: >-
+        {{ ForAll(Filter(Split(steps.converted.markdown, Char(10) & "## ") As p, Len(Trim(p)) > 0) As s,
+        {text: If(starts_with(s, "#"), s, "## " & s), source: value.path,
+        metadata: {file: value.name, section: regex_replace(First(Split(s, Char(10))), "^#+ *", "")}}) }}
+  - name: passages
+    split_text: { documents: "{{ steps.sections.list }}", by: markdown, size: 1200, overlap: 120 }
+  - name: kept
+    vector_store:
+      action: add
+      store: qdrant
+      credential: vectors
+      collection: documents
+      create: true
+      embed_with: model
+      pieces: "{{ steps.passages.pieces }}"
+    retry: { attempts: 3, wait: 30s }

@@ -56,8 +56,10 @@ made in Mautic by hand works too: give its secret in the credential.
 
 ## Tested
 
+Not run against a live account; tested against recorded exchanges.
+
 Recorded exchanges built from Mautic's documented requests and answers (`tests/`), with deliveries signed as its
-documentation says, and made-up people on reserved domains. Not run against a live Mautic site.
+documentation says, and made-up people on reserved domains.
 
 ```sh
 openduct app check apps/mautic

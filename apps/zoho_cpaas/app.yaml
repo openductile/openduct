@@ -1,0 +1,405 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Zoho CPaaS, the name Zoho ZeptoMail has now ("ZeptoMail is now Zoho CPaaS", https://www.zoho.com/zeptomail/ on
+# 2026-11-28): hosts, paths and fields from Zoho's API description,
+# https://www.zoho.com/sites/zweb/json/api/cpaas/oas.json (Zoho CPaaS 1.1.0, OpenAPI 3.0; fetched 2026-11-28), linked
+# from https://www.zoho.com/cpaas/help/api/api-home.html. It states no licence, so the labels and descriptions here
+# are our own words. Written by hand.
+format: 2
+app: zoho_cpaas
+name: Zoho CPaaS
+category: email
+description: Transactional email with Zoho CPaaS (formerly Zoho ZeptoMail) - and its text, WhatsApp and voice messages - with the logs of what was sent.
+docs: https://www.zoho.com/cpaas/help/api/api-home.html
+hosts: [cpaas.zoho.com]
+base_url: https://cpaas.zoho.com/v1.1
+sign_in:
+  - id: zoho_cpaas
+    label: An agent's API key (for sending)
+    fields:
+      - { name: api_key, label: "The agent's API key (Agents, the agent, SMTP/API, API Setup), without the words Zoho-enczapikey", secret: true }
+    headers: { Authorization: 'Zoho-enczapikey {{ credential.api_key }}' }
+  - id: zoho_cpaas_oauth
+    label: Sign in with Zoho (for logs, templates and suppressions)
+    oauth2:
+      authorize: https://accounts.zoho.com/oauth/v2/auth
+      token: https://accounts.zoho.com/oauth/v2/token
+      scopes: ["Zeptomail.email.READ,Zeptomail.MailTemplates.READ,Zeptomail.Suppressions.ALL,Zeptomail.MailAgents.READ,Zeptomail.Domains.READ"]
+      extra: { access_type: offline, prompt: consent }
+    headers: { Authorization: 'Zoho-oauthtoken {{ credential.access_token }}' }
+# The email actions refuse with {data: {error_code, message}}, the others with {error: {code, message}}.
+error: >-
+  status < 400 || type(value) != map ? null :
+  (has(value.error) && type(value.error) == map && has(value.error.message) ? value.error.message :
+  (has(value.data) && type(value.data) == map && has(value.data.message) ? value.data.message :
+  (has(value.message) ? string(value.message) : null)))
+default_action: send_email
+actions:
+  send_email:
+    label: Send an email
+    description: One transactional email - a receipt, a code, a notice - to one address or several, with copies. Needs an agent's API key.
+    write: true
+    method: POST
+    path: /email
+    inputs:
+      - { name: from_address, label: "From (an address on a domain verified for the agent)", required: true }
+      - { name: from_name, label: "The sender's name" }
+      - { name: to, label: "To (one email, or several with commas)", required: true }
+      - { name: cc, label: "Copy to (emails, with commas)" }
+      - { name: bcc, label: "Blind copy to (emails, with commas)" }
+      - { name: subject, label: Subject, required: true }
+      - { name: htmlbody, label: "The email in HTML" }
+      - { name: textbody, label: "The email in plain text" }
+      - { name: reply_to, label: "Reply to (an email)" }
+      - { name: client_reference, label: "A reference of your own, to find it in the logs, such as order-12345" }
+      - { name: track_opens, label: "Note when it is opened", kind: boolean }
+      - { name: track_clicks, label: "Note when its links are clicked", kind: boolean }
+      - { name: mime_headers, label: "Headers of your own (as JSON), such as {\"X-Order\": \"T-1001\"}", kind: record }
+    send:
+      from: { address: '{{ input.from_address }}', name: '{{ input.from_name }}' }
+      to: '{{ If(IsBlank(input.to), Blank(), ForAll(Split(input.to, ",") As e, { email_address: { address: TrimEnds(e) } })) }}'
+      cc: '{{ If(IsBlank(input.cc), Blank(), ForAll(Split(input.cc, ",") As e, { email_address: { address: TrimEnds(e) } })) }}'
+      bcc: '{{ If(IsBlank(input.bcc), Blank(), ForAll(Split(input.bcc, ",") As e, { email_address: { address: TrimEnds(e) } })) }}'
+      subject: '{{ input.subject }}'
+      htmlbody: '{{ input.htmlbody }}'
+      textbody: '{{ input.textbody }}'
+      reply_to: '{{ If(IsBlank(input.reply_to), Blank(), [{ address: input.reply_to }]) }}'
+      client_reference: '{{ input.client_reference }}'
+      track_opens: '{{ input.track_opens }}'
+      track_clicks: '{{ input.track_clicks }}'
+      mime_headers: '{{ input.mime_headers }}'
+    output: &accepted { data: list, message: text, request_id: text }
+  send_template_email:
+    label: Send an email from a template
+    description: One transactional email made from a template kept in Zoho CPaaS, with values for its merge fields. Needs an agent's API key.
+    write: true
+    method: POST
+    path: /email/template
+    inputs:
+      - { name: template_key, label: "The template's key (or its alias, below)" }
+      - { name: template_alias, label: "The template's alias" }
+      - { name: from_address, label: "From (an address on a domain verified for the agent)", required: true }
+      - { name: from_name, label: "The sender's name" }
+      - { name: to, label: "To (one email, or several with commas)", required: true }
+      - { name: cc, label: "Copy to (emails, with commas)" }
+      - { name: bcc, label: "Blind copy to (emails, with commas)" }
+      - { name: merge_info, label: "Values for the template's merge fields (as JSON), such as {\"name\": \"Ann\", \"order\": \"T-1001\"}", kind: record }
+      - { name: reply_to, label: "Reply to (an email)" }
+      - { name: client_reference, label: "A reference of your own, to find it in the logs" }
+      - { name: track_opens, label: "Note when it is opened", kind: boolean }
+      - { name: track_clicks, label: "Note when its links are clicked", kind: boolean }
+    send:
+      template_key: '{{ input.template_key }}'
+      template_alias: '{{ input.template_alias }}'
+      from: { address: '{{ input.from_address }}', name: '{{ input.from_name }}' }
+      to: '{{ If(IsBlank(input.to), Blank(), ForAll(Split(input.to, ",") As e, { email_address: { address: TrimEnds(e) } })) }}'
+      cc: '{{ If(IsBlank(input.cc), Blank(), ForAll(Split(input.cc, ",") As e, { email_address: { address: TrimEnds(e) } })) }}'
+      bcc: '{{ If(IsBlank(input.bcc), Blank(), ForAll(Split(input.bcc, ",") As e, { email_address: { address: TrimEnds(e) } })) }}'
+      merge_info: '{{ input.merge_info }}'
+      reply_to: '{{ If(IsBlank(input.reply_to), Blank(), [{ address: input.reply_to }]) }}'
+      client_reference: '{{ input.client_reference }}'
+      track_opens: '{{ input.track_opens }}'
+      track_clicks: '{{ input.track_clicks }}'
+    output: *accepted
+  send_batch_template_emails:
+    label: Send a template to many, each with their own values
+    description: The same template sent to many people at once, each as an email of their own with their own merge values. Needs an agent's API key.
+    write: true
+    method: POST
+    path: /email/template/batch
+    inputs:
+      - { name: template_key, label: "The template's key (or its alias, below)" }
+      - { name: template_alias, label: "The template's alias" }
+      - { name: from_address, label: "From (an address on a domain verified for the agent)", required: true }
+      - { name: from_name, label: "The sender's name" }
+      - name: to
+        label: "The recipients (as JSON), such as [{\"email_address\": {\"address\": \"ann@example.com\", \"name\": \"Ann\"}, \"merge_info\": {\"order\": \"T-1001\"}}]"
+        kind: list
+        required: true
+      - { name: reply_to, label: "Reply to (an email)" }
+      - { name: track_opens, label: "Note when they are opened", kind: boolean }
+      - { name: track_clicks, label: "Note when their links are clicked", kind: boolean }
+    send:
+      template_key: '{{ input.template_key }}'
+      template_alias: '{{ input.template_alias }}'
+      from: { address: '{{ input.from_address }}', name: '{{ input.from_name }}' }
+      to: '{{ input.to }}'
+      reply_to: '{{ If(IsBlank(input.reply_to), Blank(), [{ address: input.reply_to }]) }}'
+      track_opens: '{{ input.track_opens }}'
+      track_clicks: '{{ input.track_clicks }}'
+    output: *accepted
+  list_email_logs:
+    label: List sent emails
+    description: The emails sent in the last 60 days - all, or those to someone, with some subject or reference, or that bounced or failed. Needs a sign-in with Zoho.
+    method: GET
+    path: /email
+    inputs:
+      - { name: recipient, label: "Only to this email (as To, Cc or Bcc)" }
+      - { name: from, label: "Only from this address" }
+      - { name: subject, label: "Only with this subject" }
+      - { name: client_reference, label: "Only with this reference of your own" }
+      - { name: request_id, label: "Only of this request (the id the sending action gave)" }
+      - { name: mailagent_key, label: "Only of this agent (its key)" }
+      - { name: date_from, label: "Only since (as dd/MM/yyyy, hh:mm a - such as 01/11/2026, 09:00 AM)" }
+      - { name: date_to, label: "Only until (as dd/MM/yyyy, hh:mm a)" }
+      - { name: is_delivered, label: "Only the delivered ones", kind: boolean }
+      - { name: is_hb, label: "Only those that bounced for good", kind: boolean }
+      - { name: is_sb, label: "Only those that bounced for now", kind: boolean }
+      - { name: is_mailfailure, label: "Only those that failed", kind: boolean }
+    query:
+      recipient: '{{ input.recipient }}'
+      from: '{{ input.from }}'
+      subject: '{{ input.subject }}'
+      client_reference: '{{ input.client_reference }}'
+      request_id: '{{ input.request_id }}'
+      mailagent_key: '{{ input.mailagent_key }}'
+      date_from: '{{ input.date_from }}'
+      date_to: '{{ input.date_to }}'
+      is_delivered: '{{ input.is_delivered }}'
+      is_hb: '{{ input.is_hb }}'
+      is_sb: '{{ input.is_sb }}'
+      is_mailfailure: '{{ input.is_mailfailure }}'
+      limit: "25"
+    items: value.data
+    next: &next "size(value.data) < 25 ? null : {'offset': (page == null ? 0 : int(page['offset'])) + size(value.data)}"
+    max_pages: 20
+    output: { email_reference: text, sent_time: text, subject: text, from: text, to: text, request_id: text, mailagent_key: text, status: text }
+  get_email:
+    label: Look up a sent email
+    description: One sent email by its reference, with its status and when it was opened and clicked. Needs a sign-in with Zoho.
+    method: GET
+    path: '/email/email-reference/{{ input.email_reference }}'
+    inputs: [{ name: email_reference, label: "The email's reference (from List sent emails)", required: true }]
+    result: value.data
+    output: { email_reference: text, sent_time: text, client_reference: text, opened_time: text, clicked_time: text, subject: text, from: text, to: text, request_id: text, mailagent_key: text, status: text }
+  list_templates:
+    label: List email templates
+    description: An agent's email templates, with the key and alias the sending actions take. Needs a sign-in with Zoho.
+    method: GET
+    path: '/mailagents/{{ input.mailagent_alias }}/templates'
+    inputs: [{ name: mailagent_alias, label: "The agent's alias", required: true }]
+    query: { limit: "25" }
+    items: value.data
+    next: *next
+    output: { template_key: text, template_name: text, template_alias: text, subject: text, created_time: text }
+  get_template:
+    label: Look up an email template
+    description: One email template with its subject and HTML. Needs a sign-in with Zoho.
+    method: GET
+    path: '/mailagents/{{ input.mailagent_alias }}/templates/{{ input.template_key }}'
+    inputs:
+      - { name: mailagent_alias, label: "The agent's alias", required: true }
+      - { name: template_key, label: "The template's key", required: true }
+    result: value.data
+    output: { template_key: text, template_name: text, template_alias: text, subject: text, htmlbody: text }
+  list_suppressions:
+    label: List suppressions
+    description: The email addresses, or the domains, that emails are not sent to. Needs a sign-in with Zoho.
+    method: GET
+    path: '/suppressions/{{ If(And(Not(IsMissing(input.type)), (input.type <> Blank())), input.type, "email") }}'
+    inputs:
+      - { name: type, label: "Which: email (when empty) or domain" }
+      - { name: search_value, label: "Only this address or domain" }
+      - { name: mailagent_key, label: "Only of this agent (its key)" }
+      - { name: date_from, label: "Only added since (dd/MM/yyyy)" }
+      - { name: date_to, label: "Only added until (dd/MM/yyyy)" }
+    query:
+      search_value: '{{ input.search_value }}'
+      mailagent_key: '{{ input.mailagent_key }}'
+      date_from: '{{ input.date_from }}'
+      date_to: '{{ input.date_to }}'
+      limit: "25"
+    items: value.data
+    next: *next
+    max_pages: 20
+    output: { value: text, action: text, description: text, created_time: text }
+  add_suppressions:
+    label: Add suppressions
+    description: Email addresses, or whole domains, that emails must not be sent to - refused outright, quietly dropped, or sent without tracking. Needs a sign-in with Zoho.
+    write: true
+    method: POST
+    path: '/suppressions/{{ If(And(Not(IsMissing(input.type)), (input.type <> Blank())), input.type, "email") }}'
+    inputs:
+      - { name: values, label: "The addresses or domains (a list)", kind: list, required: true }
+      - { name: type, label: "What they are: email (when empty) or domain" }
+      - { name: handling, label: "What to do with mail to them: reject, suppress (when empty) or suppress_tracking" }
+      - { name: description, label: "Why (a note for yourself)" }
+      - { name: mailagent_keys, label: "Only for these agents (a list of their keys)", kind: list }
+    send:
+      values: '{{ input.values }}'
+      action: '{{ If(And(Not(IsMissing(input.handling)), (input.handling <> Blank())), input.handling, "suppress") }}'
+      description: '{{ input.description }}'
+      mailagent_keys: '{{ input.mailagent_keys }}'
+    output: &did { message: text, status: text }
+  remove_suppressions:
+    label: Remove suppressions
+    description: Email addresses, or domains, taken off the suppression list, so emails reach them again. Needs a sign-in with Zoho.
+    write: true
+    method: DELETE
+    path: '/suppressions/{{ If(And(Not(IsMissing(input.type)), (input.type <> Blank())), input.type, "email") }}'
+    inputs:
+      - { name: values, label: "The addresses or domains (a list)", kind: list, required: true }
+      - { name: type, label: "What they are: email (when empty) or domain" }
+    send: { values: '{{ input.values }}' }
+    output: *did
+  list_agents:
+    label: List agents
+    description: The account's agents - the senders each kind of mail goes through - with their keys. Needs a sign-in with Zoho.
+    method: GET
+    path: /mailagents
+    items: value.data
+    output: { mailagent_key: text, mailagent_name: text, description: text, status: text, created_time: text }
+  list_domains:
+    label: List sending domains
+    description: The domains added to the account, with whether each is verified and its SPF and DKIM records are in order. Needs a sign-in with Zoho.
+    method: GET
+    path: /domains
+    items: value.data
+    output: { domain_key: text, domain_name: text, sub_domain_prefix: text, is_verified: boolean, spf_status: text, dkim_status: text, created_time: text }
+  send_sms:
+    label: Send a text message
+    description: One text message to one mobile number, from a template approved for the sender, with values for its fields. Needs an agent's API key.
+    write: true
+    method: POST
+    path: /sms
+    inputs:
+      - { name: sender_key, label: "The sender's key", required: true }
+      - { name: to, label: "To (a mobile number with its country code)", required: true }
+      - { name: template_key, label: "The text template's key (or its alias, below)" }
+      - { name: template_alias, label: "The text template's alias" }
+      - { name: merge_info, label: "Values for the template's fields (as JSON), such as {\"code\": \"482910\"}", kind: record }
+      - { name: client_reference, label: "A reference of your own, to find it in the logs" }
+    send:
+      sender_key: '{{ input.sender_key }}'
+      to: '{{ If(IsBlank(input.to), Blank(), [{ mobile_no: input.to }]) }}'
+      template_key: '{{ input.template_key }}'
+      template_alias: '{{ input.template_alias }}'
+      merge_info: '{{ input.merge_info }}'
+      client_reference: '{{ input.client_reference }}'
+    result: value.data
+    output: &queued { code: text, message_id: text, message: text, request_id: text }
+  list_sms_logs:
+    label: List sent text messages
+    description: The agent's text messages, newest first - all, or those to a number, of a status, or with a reference of your own. Needs an agent's API key.
+    method: GET
+    path: /sms/logs
+    inputs: &log_inputs
+      - { name: recipient, label: "Only to this number (with its country code)" }
+      - { name: status, label: "Only of this status, such as delivered, sent, undelivered or failed" }
+      - { name: client_reference, label: "Only with this reference of your own" }
+      - { name: request_id, label: "Only of this request (the id the sending action gave)" }
+      - { name: date_from, label: "Only since (ISO 8601 with offset, such as 2026-11-01T00:00:00+00:00)" }
+      - { name: date_to, label: "Only until (ISO 8601 with offset)" }
+    query: &log_query
+      recipient: '{{ input.recipient }}'
+      status: '{{ input.status }}'
+      client_reference: '{{ input.client_reference }}'
+      request_id: '{{ input.request_id }}'
+      date_from: '{{ input.date_from }}'
+      date_to: '{{ input.date_to }}'
+      limit: "25"
+    items: value.data
+    next: *next
+    max_pages: 20
+    output: { message_id: text, request_id: text, client_reference: text, template_key: text, sender_key: text, sender_name: text, agent_id: text, to: text, status: text, process_state: text, chunks: text, request_time: text }
+  get_sms:
+    label: Look up a text message
+    description: One text message by its id, with its text, its status and what happened to it. Needs an agent's API key.
+    method: GET
+    path: '/sms/logs/{{ input.message_id }}'
+    inputs: [{ name: message_id, label: "The message's id", required: true }]
+    result: value.data
+    output: { message_id: text, request_id: text, client_reference: text, template_key: text, template_name: text, sender_key: text, sender_name: text, to: text, status: text, process_state: text, request_time: text, content: record, events: list, error_msg: text }
+  send_whatsapp:
+    label: Send a WhatsApp message
+    description: One WhatsApp message to one number, from an approved WhatsApp template, with values for its fields. Needs an agent's API key.
+    write: true
+    method: POST
+    path: /whatsapp
+    inputs:
+      - { name: from, label: "From (the agent's WhatsApp number, with its country code)", required: true }
+      - { name: to, label: "To (a number with its country code)", required: true }
+      - { name: template_key, label: "The WhatsApp template's key (or its alias, below)" }
+      - { name: template_alias, label: "The WhatsApp template's alias" }
+      - { name: merge_info, label: "Values for the template's fields (as JSON)", kind: record }
+      - { name: client_reference, label: "A reference of your own, to find it in the logs" }
+    send:
+      from: '{{ input.from }}'
+      to: '{{ input.to }}'
+      template_key: '{{ input.template_key }}'
+      template_alias: '{{ input.template_alias }}'
+      merge_info: '{{ input.merge_info }}'
+      client_reference: '{{ input.client_reference }}'
+    result: value.data
+    output: *queued
+  list_whatsapp_logs:
+    label: List sent WhatsApp messages
+    description: The agent's WhatsApp messages - all, or those to a number, of a status, or with a reference of your own. Needs an agent's API key.
+    method: GET
+    path: /whatsapp/logs
+    inputs: *log_inputs
+    query: *log_query
+    items: value.data
+    next: *next
+    max_pages: 20
+    output: { message_id: text, request_id: text, client_reference: text, template_key: text, agent_id: text, channel_name: text, from: text, to: text, status: text, process_state: text, request_time: text }
+  get_whatsapp_message:
+    label: Look up a WhatsApp message
+    description: One WhatsApp message by its id, with its text, its status and what happened to it. Needs an agent's API key.
+    method: GET
+    path: '/whatsapp/logs/{{ input.message_id }}'
+    inputs: [{ name: message_id, label: "The message's id", required: true }]
+    result: value.data
+    output: { message_id: text, request_id: text, client_reference: text, template_key: text, template_name: text, from: text, to: text, status: text, process_state: text, request_time: text, content: record, events: list, error_msg: text }
+  place_voice_call:
+    label: Place a voice call
+    description: A call to one number that reads out a message - words given here, or a voice template's. Needs an agent's API key.
+    write: true
+    method: POST
+    path: /voice
+    inputs:
+      - { name: from, label: "From (the agent's voice number, with its country code)", required: true }
+      - { name: to, label: "To (a number with its country code)", required: true }
+      - { name: message_content, label: "The words to read out (or a template, below)" }
+      - { name: template_key, label: "A voice template's key" }
+      - { name: template_alias, label: "Or a voice template's alias" }
+      - { name: merge_info, label: "Values for the template's fields (as JSON)", kind: record }
+      - { name: language, label: "The language it is read in" }
+      - { name: voice_gender, label: "The voice: male or female" }
+      - { name: client_reference, label: "A reference of your own, to find it in the logs" }
+    send:
+      from: '{{ input.from }}'
+      to: '{{ input.to }}'
+      message_content: '{{ input.message_content }}'
+      template_key: '{{ input.template_key }}'
+      template_alias: '{{ input.template_alias }}'
+      merge_info: '{{ input.merge_info }}'
+      language: '{{ input.language }}'
+      voice_gender: '{{ input.voice_gender }}'
+      client_reference: '{{ input.client_reference }}'
+    result: value.data
+    output: *queued
+  list_voice_logs:
+    label: List voice calls
+    description: The agent's voice calls - all, or those to a number, of a status (answered, rejected, unanswered, failed), or with a reference of your own. Needs an agent's API key.
+    method: GET
+    path: /voice/logs
+    inputs:
+      - { name: to, label: "Only to this number (with its country code)" }
+      - { name: status, label: "Only: INITIATED, ANSWERED, CALL_REJECTED, CALL_UNANSWERED, CALL_FAILED or PROCESS_FAILED" }
+      - { name: client_reference, label: "Only with this reference of your own" }
+      - { name: request_id, label: "Only of this request (the id the calling action gave)" }
+      - { name: date_from, label: "Only since (ISO 8601 with offset)" }
+      - { name: date_to, label: "Only until (ISO 8601 with offset)" }
+    query:
+      to: '{{ input.to }}'
+      status: '{{ input.status }}'
+      client_reference: '{{ input.client_reference }}'
+      request_id: '{{ input.request_id }}'
+      date_from: '{{ input.date_from }}'
+      date_to: '{{ input.date_to }}'
+      limit: "25"
+    items: value.data
+    next: *next
+    max_pages: 20
+    output: { message_id: text, request_id: text, client_reference: text, template_key: text, from: text, to: text, status: text, process_state: text, language: text, voice_gender: text, request_time: text, start_time: text, answered_time: text, end_time: text }

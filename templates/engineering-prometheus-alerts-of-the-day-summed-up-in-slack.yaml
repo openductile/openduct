@@ -1,0 +1,88 @@
+format: 2
+name: The day's Prometheus alerts, grouped by service and summed up in Slack
+description: >-
+  Every evening Prometheus is asked which alerts were firing at any time in the last 24 hours, and for about how long
+  (from its ALERTS series). They are grouped by service - "checkout x4, search x1" - and a model writes a short note
+  on what repeated, what lasted longest and what is worth a look tomorrow, which is posted to your team's Slack
+  channel with the list beneath it. A quiet day gets a one-line "no alerts". Only the alerts' names, services,
+  severities, summaries and how long they fired go to the model. Needs: OpenDuct allowed to reach your Prometheus
+  (--allow-private-network when it is on your own network), an AI credential called model, and a Slack credential
+  called slack.
+category: Engineering
+trigger:
+  schedule: { every: day, at: "18:00", timezone: Europe/Berlin }
+sample:
+  scheduled_at: "2026-12-04T17:00:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own.
+      prometheus: '{{ "http://prometheus.internal:9090" }}'
+      # The label your alerts name their service with (job when they have none), and how often rules are evaluated.
+      service_label: '{{ "service" }}'
+      evaluation_minutes: "{{ 1 }}"
+      channel: '{{ "#ops" }}'
+  - name: fired
+    http:
+      url: '{{ steps.settings.prometheus & "/api/v1/query" }}'
+      query:
+        query: 'count_over_time(ALERTS{alertstate="firing"}[24h])'
+        time: "{{ to_unix(scheduled_at) }}"
+      timeout: 30s
+      fail_on_status: true
+      sample:
+        status: success
+        data:
+          resultType: vector
+          result:
+            - { metric: { alertname: HighErrorRate, alertstate: firing, job: api, service: checkout, severity: critical }, value: [1796490000, "38"] }
+            - { metric: { alertname: HighLatency, alertstate: firing, job: api, service: checkout, severity: warning, instance: "api-2:8080" }, value: [1796490000, "12"] }
+            - { metric: { alertname: HighLatency, alertstate: firing, job: api, service: checkout, severity: warning, instance: "api-1:8080" }, value: [1796490000, "9"] }
+            - { metric: { alertname: DiskFillingUp, alertstate: firing, job: node, instance: "db-1:9100", severity: warning }, value: [1796490000, "240"] }
+    retry: { attempts: 3, wait: 1m }
+  - name: alerts
+    set:
+      list: >-
+        {{ ForAll(Coalesce(steps.fired.body.data.result, []) As r,
+        { name: r.metric.alertname, severity: Coalesce(r.metric.severity, ""),
+          service: Coalesce(get(r.metric, steps.settings.service_label), r.metric.job, "other"),
+          minutes: Value(Last(r.value)) * steps.settings.evaluation_minutes }) }}
+  - name: groups
+    set:
+      list: >-
+        {{ Sort(ForAll(Distinct(ForAll(steps.alerts.list As a, a.service)) As s,
+        { service: s, count: CountRows(Filter(steps.alerts.list As a, a.service = s)),
+          minutes: Sum(Filter(steps.alerts.list As a, a.service = s) As a, a.minutes) }), count, "desc") }}
+  - name: line
+    set:
+      text: '{{ Concat(steps.groups.list As g, g.service & " x" & g.count, ", ") }}'
+      detail: >-
+        {{ Concat(Sort(steps.alerts.list, minutes, "desc") As a,
+        "- " & a.service & ": " & a.name & If(IsBlank(a.severity), "", " (" & a.severity & ")") & ", about " & a.minutes & " min firing", Char(10)) }}
+  - name: quiet
+    if:
+      when: "{{ CountRows(steps.alerts.list) = 0 }}"
+      then:
+        - name: no_alerts
+          slack: { action: send, credential: slack, channel: "{{ steps.settings.channel }}", text: ":white_check_mark: No Prometheus alerts fired in the last 24 hours." }
+          retry: { attempts: 3, wait: 30s }
+        - stop: {}
+  - name: note
+    ai:
+      credential: model
+      system: >-
+        You write the end-of-day alert note for an operations team, in at most five short lines of plain text: what
+        repeated, what lasted longest, anything critical, and what is worth a look tomorrow. Only from the list given;
+        say nothing it does not show. No greeting.
+      prompt: '{{ "Alerts by service: " & steps.line.text & Char(10) & steps.line.detail }}'
+      max_tokens: 400
+    retry: { attempts: 2, wait: 30s }
+    on_error: continue
+  - name: posted
+    slack:
+      action: send
+      credential: slack
+      channel: "{{ steps.settings.channel }}"
+      text: >-
+        {{ ":rotating_light: *Alerts today*: " & steps.line.text & Char(10) & Coalesce(steps.note.text, "") & Char(10) & Char(10) & steps.line.detail }}
+    retry: { attempts: 3, wait: 30s }

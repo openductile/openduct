@@ -1,0 +1,52 @@
+format: 2
+name: Give each alert level its own Slack channel
+description: >-
+  Your monitoring (Grafana, Uptime Kuma, Prometheus Alertmanager, a cron job) posts each alert here; it goes to the
+  Slack channel for its level - #alerts-critical, #alerts-warning, #alerts-info - so the critical channel stays quiet
+  enough that people keep its notifications on. A critical alert also says @here; the same alert repeated within 15
+  minutes is held back with a count, and a resolved one is posted in green to the same channel. An unknown level is
+  treated as a warning. Nothing is sent to a model. Needs: a Slack credential called slack (chat:write, in the three
+  channels); give your monitoring this workflow's address and its token.
+category: Engineering
+trigger:
+  webhook: { token: "" }
+# What a test runs on: an alert as your monitoring sends it.
+sample:
+  severity: CRITICAL
+  status: firing
+  title: Disk 92% full on db-1
+  service: orders-db
+  detail: /var/lib/postgresql at 92% (threshold 90%)
+  link: https://grafana.example.com/d/disk?var-host=db-1
+steps:
+  - name: alert
+    set:
+      level: '{{ If(Or(Lower(severity) = "critical", Lower(severity) = "info", Lower(severity) = "warning"), Lower(severity), "warning") }}'
+      key: '{{ Lower(Coalesce(service, "") & ":" & Coalesce(title, "")) }}'
+      resolved: '{{ Lower(Coalesce(status, "")) = "resolved" }}'
+  - name: seen
+    javascript:
+      state: true
+      code: |
+        // When each alert was last posted, and how many repeats were held since.
+        const last = (state && state.last) || {}, now = Date.now(), k = steps.alert.key;
+        const was = last[k];
+        const quiet = !steps.alert.resolved && was && now - was.at < 15 * 60000;
+        if (quiet) was.held += 1; else last[k] = { at: now, held: 0 };
+        if (steps.alert.resolved) delete last[k];
+        for (const [key, v] of Object.entries(last)) if (now - v.at > 24 * 3600000) delete last[key];
+        state.last = last;
+        return { post: !quiet, held_before: was && !quiet ? was.held : 0 };
+  - where: "{{ steps.seen.post }}"
+  - name: posted
+    slack:
+      action: send
+      credential: slack
+      channel: '{{ "#alerts-" & steps.alert.level }}'
+      text: >-
+        {{ If(steps.alert.resolved, ":large_green_circle: Resolved: ", If(steps.alert.level = "critical",
+        "<!here> :red_circle: ", If(steps.alert.level = "warning", ":large_orange_circle: ", ":large_blue_circle: "))) &
+        "*" & title & "*" & If(IsBlank(service), "", " (" & service & ")") & Char(10) & Coalesce(detail, "") &
+        If(steps.seen.held_before > 0, Char(10) & "_" & steps.seen.held_before & " repeats were held back._", "") &
+        If(IsBlank(link), "", Char(10) & link) }}
+    retry: { attempts: 3, wait: 10s }

@@ -1,0 +1,45 @@
+format: 2
+name: Copy new Immich photos to a second location in MinIO
+description: >-
+  Every photo that arrives in your Immich - from the phone app, the web or a library - gets a second copy in a MinIO
+  bucket (or Amazon S3, Backblaze B2, Wasabi or any store that speaks S3), filed by the month it was taken:
+  "photos/2026/12/IMG_2041_6f1c2b8e.HEIC". The start of Immich's own id is added to each name, so two phones'
+  IMG_2041 never replace each other. Immich is asked every 15 minutes for
+  what is new. A run holds files of at most 10 MiB, so videos and larger files (most RAW photos) are not copied; keep
+  Immich's own backup for those. Nothing is sent to a model. Needs: an Immich credential called immich (its address
+  and an API key with asset.read and asset.download), and an s3 credential called minio (its endpoint, access key,
+  secret key and bucket).
+category: Data
+trigger:
+  immich: { when: new_asset, credential: immich, type: IMAGE }
+# What a test runs on: a photo as Immich's search gives it.
+sample:
+  id: 6f1c2b8e-4d3a-4f5b-9c7d-1e2f3a4b5c6d
+  type: IMAGE
+  originalFileName: IMG_2041.HEIC
+  originalMimeType: image/heic
+  fileCreatedAt: "2026-12-03T16:42:10.000Z"
+  localDateTime: "2026-12-03T17:42:10.000Z"
+  createdAt: "2026-12-03T18:01:55.120Z"
+  exifInfo: { fileSizeInByte: 2841203, make: Apple, model: iPhone 15 }
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the folder inside the bucket the copies go to.
+      folder: '{{ "photos" }}'
+  # A run holds files of at most 10 MiB.
+  - where: "{{ coalesce(value.exifInfo.fileSizeInByte, 0) <= 10485760 }}"
+  - name: place
+    set:
+      # Filed by the month it was taken (the camera's own date and time), with the start of Immich's id in the name.
+      path: >-
+        {{ steps.settings.folder & "/" & format_time(parse_time(coalesce(value.localDateTime, value.fileCreatedAt)), "%Y/%m") & "/" &
+           regex_replace(value.originalFileName, "[.][^.]*\z", "") & "_" & Left(value.id, 8) &
+           coalesce(regex_extract(value.originalFileName, "[.][^.]*\z", 0), "") }}
+  - name: original
+    immich: { action: download_original, credential: immich, asset_id: "{{ value.id }}" }
+    retry: { attempts: 3, wait: 30s }
+  - name: copied
+    # The same photo copied again (a poll repeated) replaces its own copy.
+    storage: { action: write, credential: minio, path: "{{ steps.place.path }}", file: "{{ steps.original }}", overwrite: true }
+    retry: { attempts: 3, wait: 30s }

@@ -1,0 +1,80 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# ArchiveBox: written by hand from its REST API (v1), as its source defines it and every install shows it at
+# /api/v1/docs - archivebox/api/v1_api.py, v1_cli.py, v1_core.py and auth.py in github.com/ArchiveBox/ArchiveBox at
+# v0.9.77, read 2026-12-04: an API token in the X-ArchiveBox-API-Key header (or as a bearer token, or api_key=);
+# POST /api/v1/cli/add {urls, tag, depth, update, ...} answered {success, errors, result: {crawl_id, num_snapshots,
+# snapshot_ids, queued_urls}}; GET /api/v1/core/snapshots (filters url, tag, title, search, status,
+# created_at__gte; limit up to 500 and offset) answered {count, total_items, total_pages, page, limit, offset,
+# num_items, items}; GET /api/v1/core/snapshot/{id}; refusals as {detail} or {succeeded: false, message, errors}.
+# The project marks its REST API as alpha. Labels and descriptions are our own words.
+format: 2
+app: archivebox
+name: ArchiveBox
+category: productivity
+description: "Your own ArchiveBox web archive: pages saved whole (with a tag), and the saved copies found and read, each with the address of its copy."
+docs: https://docs.archivebox.io/
+base_url_field: address
+sign_in:
+  - id: archivebox_api_token
+    label: An API token
+    fields:
+      - { name: address, label: "Your ArchiveBox's address with /api/v1, such as https://archive.example.com/api/v1" }
+      - { name: token, label: "An API token (ArchiveBox's admin, API Tokens → Add)", secret: true }
+    headers: { X-ArchiveBox-API-Key: "{{ credential.token }}" }
+# ArchiveBox refuses with {"detail": "..."}, or {"succeeded": false, "message": "...", "errors": [...]}.
+error: >-
+  status < 400 ? null
+  : (type(value) == map && has(value.detail) ? string(value.detail)
+    : (type(value) == map && has(value.message) ? string(value.message)
+      : (type(value) == string && size(value) > 0 && size(value) < 500 ? value : null)))
+actions:
+  save_pages:
+    label: Save pages
+    description: "Web addresses saved whole in the archive (in the background), with a tag; gives the new copies' ids, to read later."
+    write: true
+    method: POST
+    path: /cli/add
+    inputs:
+      - { name: urls, label: "The addresses", required: true, kind: list }
+      - { name: tag, label: "Tags, separated by commas" }
+      - { name: depth, label: "How far to follow links from each page: 0 (the page alone, the default) or 1", kind: number }
+      - { name: update, label: "Save again an address saved before", kind: boolean }
+    send:
+      urls: "{{ input.urls }}"
+      tag: "{{ input.tag }}"
+      depth: "{{ input.depth }}"
+      update: "{{ input.update }}"
+    result: value.result
+    output: { crawl_id: text, num_snapshots: number, snapshot_ids: list, queued_urls: list }
+  find_snapshots:
+    label: Find saved pages
+    description: "Saved pages by address, tag, title or a search of their text, each with its status and where its copy is."
+    method: GET
+    path: /core/snapshots
+    inputs:
+      - { name: url, label: "This address exactly" }
+      - { name: tag, label: "This tag" }
+      - { name: title, label: "A title containing this" }
+      - { name: search, label: "Words to search for" }
+      - { name: since, label: "Saved on or after (2026-12-01T00:00:00Z)" }
+    query:
+      url: "{{ input.url }}"
+      tag: "{{ input.tag }}"
+      title: "{{ input.title }}"
+      search: "{{ input.search }}"
+      created_at__gte: "{{ input.since }}"
+      limit: "100"
+    items: value.items
+    next: "(page == null ? 0 : int(page.offset)) + size(value.items) < value.total_items ? {'offset': string((page == null ? 0 : int(page.offset)) + 100)} : null"
+    max_pages: 5
+    output: &snapshot { id: text, url: text, title: text, status: text, tags: list, timestamp: text, archive_path: text, created_at: text, downloaded_at: text, archive_size: number, num_archiveresults: number }
+  get_snapshot:
+    label: Get a saved page
+    description: "One saved page by its id: address, title, status (queued, started, sealed) and where its copy is."
+    method: GET
+    path: "/core/snapshot/{{ input.snapshot_id }}"
+    inputs:
+      - { name: snapshot_id, label: "The saved page's id", required: true }
+    query: { with_archiveresults: "false" }
+    output: *snapshot

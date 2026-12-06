@@ -1,0 +1,129 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Joplin: written by hand from the Joplin Data API reference, https://joplinapp.org/help/api/references/rest_api
+# (its source, readme/api/references/rest_api.md in github.com/laurent22/joplin, read 2026-12-04): the Web Clipper
+# service on the desktop app's machine (port 41184 by default), a token as the token query parameter on every call,
+# GET /search?query= (notes; type=folder for notebooks), GET /notes and /folders/:id/notes, GET /notes/:id,
+# POST /notes, PUT /notes/:id, fields=, order_by / order_dir, limit (at most 100) and page, answers as
+# {items, has_more}, times in milliseconds, and refusals as {error}. Labels and descriptions are our own words.
+format: 2
+app: joplin
+name: Joplin
+category: productivity
+description: "Your Joplin notes, through the desktop app's own Data API: found by a search, listed (a notebook's or all, the last changed first), read, written and changed."
+docs: https://joplinapp.org/help/api/references/rest_api
+base_url_field: address
+sign_in:
+  - id: joplin_token
+    label: The Web Clipper token
+    fields:
+      - { name: address, label: "Where Joplin's Web Clipper service answers, such as http://localhost:41184" }
+      - { name: token, label: "The token (Joplin, Tools → Options → Web Clipper → Advanced options)", secret: true }
+    query: { token: "{{ credential.token }}" }
+# Joplin refuses with {"error": "..."}.
+error: "status >= 400 && type(value) == map && has(value.error) ? string(value.error) : (status >= 400 && type(value) == string && size(value) > 0 && size(value) < 500 ? value : null)"
+actions:
+  search_notes:
+    label: Search notes
+    description: "Notes that match a search in Joplin's own syntax (words, \"a phrase\", tag:, notebook:, created:), the best first, with their text in Markdown."
+    method: GET
+    path: /search
+    inputs:
+      - { name: query, label: "What to look for, such as invoice tag:clients", required: true }
+      - { name: limit, label: "How many a page (at most 100; 20 by default)", kind: number }
+    query:
+      query: "{{ input.query }}"
+      fields: id,parent_id,title,body,updated_time,source_url
+      limit: '{{ If(IsBlank(input.limit), "20", Text(input.limit)) }}'
+    items: value.items
+    next: "has(value.has_more) && value.has_more ? {'page': string((page == null ? 1 : int(page.page)) + 1)} : null"
+    max_pages: 3
+    output: &note { id: text, parent_id: text, title: text, body: text, updated_time: number, source_url: text }
+  find_notebooks:
+    label: Find notebooks
+    description: "Notebooks by their name, * for any characters (rec* finds Recipes) - with each one's id, for listing its notes or writing in it."
+    method: GET
+    path: /search
+    inputs:
+      - { name: name, label: "The notebook's name, * for any characters (* for all)", required: true }
+    query: { query: "{{ input.name }}", type: folder, fields: "id,parent_id,title", limit: "100" }
+    items: value.items
+    next: "has(value.has_more) && value.has_more ? {'page': string((page == null ? 1 : int(page.page)) + 1)} : null"
+    max_pages: 5
+    output: { id: text, parent_id: text, title: text }
+  list_notes:
+    label: List notes
+    description: "A notebook's notes, or every note, the last changed first, with their text in Markdown - up to 200; trash and conflicts left out."
+    method: GET
+    path: '{{ If(IsBlank(input.notebook_id), "/notes", "/folders/" & input.notebook_id & "/notes") }}'
+    inputs:
+      - { name: notebook_id, label: "Only this notebook's notes (its id)" }
+    query: { fields: "id,parent_id,title,body,updated_time,source_url", order_by: updated_time, order_dir: DESC, limit: "50" }
+    items: value.items
+    next: "has(value.has_more) && value.has_more ? {'page': string((page == null ? 1 : int(page.page)) + 1)} : null"
+    max_pages: 4
+    output: *note
+  get_note:
+    label: Get a note
+    description: "One note: its title, text in Markdown, notebook, where it came from and when it was last changed."
+    method: GET
+    path: "/notes/{{ input.note_id }}"
+    inputs:
+      - { name: note_id, label: "The note's id", required: true }
+    query: { fields: "id,parent_id,title,body,created_time,updated_time,source_url,author,is_todo,todo_due,todo_completed" }
+    output: { id: text, parent_id: text, title: text, body: text, created_time: number, updated_time: number, source_url: text, author: text, is_todo: number, todo_due: number, todo_completed: number }
+  create_note:
+    label: Write a note
+    description: "A new note in a notebook (the default one when none is named): its title and text in Markdown, or a to-do with a due time."
+    write: true
+    method: POST
+    path: /notes
+    inputs:
+      - { name: title, label: Title, required: true }
+      - { name: body, label: "The text, in Markdown" }
+      - { name: notebook_id, label: "The notebook it goes in (its id)" }
+      - { name: source_url, label: "The address it comes from" }
+      - { name: is_todo, label: "A to-do", kind: boolean }
+      - { name: todo_due, label: "When the to-do is due, in milliseconds since 1970", kind: number }
+    send:
+      title: "{{ input.title }}"
+      body: "{{ input.body }}"
+      parent_id: "{{ input.notebook_id }}"
+      source_url: "{{ input.source_url }}"
+      is_todo: '{{ If(IsBlank(input.is_todo), Blank(), If(input.is_todo, 1, 0)) }}'
+      todo_due: "{{ input.todo_due }}"
+    output: { id: text, parent_id: text, title: text, body: text, created_time: number, updated_time: number }
+  update_note:
+    label: Change a note
+    description: "A note's title, text, notebook or to-do state changed; what is not given stays as it is."
+    write: true
+    method: PUT
+    path: "/notes/{{ input.note_id }}"
+    inputs:
+      - { name: note_id, label: "The note's id", required: true }
+      - { name: title, label: Title }
+      - { name: body, label: "The text, in Markdown (it takes the place of the text there)" }
+      - { name: notebook_id, label: "Move it to this notebook (its id)" }
+      - { name: todo_completed, label: "Done at this time, in milliseconds since 1970 (0: not done)", kind: number }
+    send:
+      title: "{{ input.title }}"
+      body: "{{ input.body }}"
+      parent_id: "{{ input.notebook_id }}"
+      todo_completed: "{{ input.todo_completed }}"
+    output: { id: text, parent_id: text, title: text, body: text, updated_time: number }
+triggers:
+  changed_note:
+    label: A note written or changed
+    description: "Each note written or changed in Joplin (in one notebook, or any), asked for every few minutes, with its text."
+    inputs:
+      - { name: notebook_id, label: "Only this notebook's notes (its id)" }
+    poll:
+      method: GET
+      path: '{{ If(IsBlank(input.notebook_id), "/notes", "/folders/" & input.notebook_id & "/notes") }}'
+      query: { fields: "id,parent_id,title,body,updated_time,source_url", order_by: updated_time, order_dir: DESC, limit: "50" }
+      items: value.items
+      next: "has(value.has_more) && value.has_more && (page == null ? 1 : int(page.page)) < 4 ? {'page': string((page == null ? 1 : int(page.page)) + 1)} : null"
+      newest_first: true
+      id: item.id
+      version: string(int(item.updated_time))
+      every: 5m

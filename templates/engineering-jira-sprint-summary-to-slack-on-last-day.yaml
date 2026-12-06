@@ -1,0 +1,73 @@
+format: 2
+name: Post a Jira sprint summary to Slack on the sprint's last day
+description: >-
+  On the last afternoon of each sprint, your board's sprint is summed up in Slack: its goal, how many issues are done
+  out of how many (and story points, if you use them), and what is not done yet, by person - so the team walks into
+  the review knowing what carries over. Days follow your time zone. Nothing is sent to a model. Needs: a Jira
+  credential called jira (an email and an API token of someone who may see the board), and a Slack credential called
+  slack (a bot in the channel).
+category: Engineering
+trigger:
+  schedule: { cron: "0 15 * * 1-5", timezone: Europe/London }
+# What a test runs on: the time the run was due.
+sample:
+  scheduled_at: "2026-12-05T15:00:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the board (the number in its address), your time zone (as the trigger's), the
+      # story points field (its id, such as customfield_10016; none when empty) and the channel.
+      board: '{{ "12" }}'
+      zone: '{{ "Europe/London" }}'
+      points: '{{ "customfield_10016" }}'
+      channel: '{{ "#team-shop" }}'
+      site: '{{ "https://harbourworks.atlassian.net" }}'
+  - name: sprints
+    jira: { action: list_sprints, credential: jira, board_id: "{{ steps.settings.board }}" }
+    retry: { attempts: 3, wait: 1m }
+  - name: today
+    set:
+      day: '{{ format_time(scheduled_at, "%Y-%m-%d", steps.settings.zone) }}'
+  - name: ending
+    set:
+      list: '{{ Filter(Coalesce(steps.sprints, []), And(Not(IsBlank(endDate)), format_time(endDate, "%Y-%m-%d", steps.settings.zone) = steps.today.day)) }}'
+  - name: summed
+    for_each:
+      items: "{{ steps.ending.list }}"
+      steps:
+        - name: issues
+          jira:
+            action: find_issues
+            credential: jira
+            jql: '{{ "sprint = " & item.id & " ORDER BY assignee" }}'
+            fields: '{{ "summary,status,assignee" & If(IsBlank(steps.settings.points), "", "," & steps.settings.points) }}'
+          retry: { attempts: 3, wait: 1m }
+        - name: message
+          javascript: |
+            const s = steps.settings, sprint = item;
+            const pts = (i) => (s.points ? Number((i.fields || {})[s.points]) || 0 : 0);
+            const done = (i) => (((i.fields || {}).status || {}).statusCategory || {}).key === "done";
+            const all = steps.issues || [];
+            const finished = all.filter(done), open = all.filter((i) => !done(i));
+            const sum = (l) => l.reduce((t, i) => t + pts(i), 0);
+            const n = (x) => (Number.isInteger(x) ? String(x) : x.toFixed(1));
+            const by = {};
+            for (const i of open) {
+              const who = ((i.fields || {}).assignee || {}).displayName || "Unassigned";
+              (by[who] = by[who] || []).push("<" + s.site + "/browse/" + i.key + "|" + i.key + "> " + String((i.fields || {}).summary || "").slice(0, 80) + " (" + (((i.fields || {}).status || {}).name || "?") + ")");
+            }
+            const people = Object.keys(by).sort((a, b) => by[b].length - by[a].length);
+            const lines = [];
+            let shown = 0;
+            for (const p of people) {
+              if (shown >= 15) break;
+              lines.push("*" + p + "*");
+              for (const l of by[p]) { if (shown++ < 15) lines.push("- " + l); }
+            }
+            const more = open.length > 15 ? "\n…and " + (open.length - 15) + " more" : "";
+            const points = s.points && sum(all) > 0 ? " - " + n(sum(finished)) + " of " + n(sum(all)) + " points" : "";
+            const head = "*" + sprint.name + " ends today*" + (sprint.goal ? "\nGoal: " + sprint.goal : "") + "\nDone: " + finished.length + " of " + all.length + " issues" + points;
+            return { text: open.length ? head + "\n\nNot done yet:\n" + lines.join("\n") + more : head + "\nEverything is done." };
+        - name: posted
+          slack: { action: send, credential: slack, channel: "{{ steps.settings.channel }}", text: "{{ steps.message.text }}" }
+          retry: { attempts: 3, wait: 1m }

@@ -1,0 +1,123 @@
+format: 2
+name: Answer security questionnaires from your library of approved answers in Google Sheets
+description: >-
+  Upload a customer's security questionnaire (a spreadsheet or CSV with a column of questions) on a form. Each
+  question is matched here to the closest entries in your library of approved answers in Google Sheets, and a model
+  picks the approved answer that fits - changing its wording only to fit the question - or says none does. The
+  drafted answers go to a tab of the library spreadsheet, each with the library entry it came from and how sure
+  the model is; low-confidence ones and those with no approved answer are marked to check. Nothing is answered that
+  the library does not say. Needs: a Google Sheets credential called sheets, and an AI credential called model.
+category: Sales
+trigger:
+  form:
+    title: Draft answers to a security questionnaire
+    description: Upload the questionnaire - an Excel file or CSV with one question a row. The drafts appear in the Questionnaire answers tab in a few minutes.
+    fields:
+      - { name: questionnaire, label: The questionnaire, type: file, accept: ".xlsx,.csv", required: true }
+      - { name: column, label: "The questions' column (its heading; the one holding Question when empty)", type: text, max_length: 60 }
+      - { name: customer, label: Which customer it is for, type: text, required: true, max_length: 120 }
+    thanks: Thank you - the drafted answers will be in the Questionnaire answers tab shortly.
+# What a test runs on: an answer as the form gives it (the questionnaire is a small CSV, in Base64).
+sample:
+  customer: Nordfrakt AS
+  column: ""
+  questionnaire:
+    name: nordfrakt-security.csv
+    type: text/csv
+    size: 159
+    base64: SUQsUXVlc3Rpb24sQW5zd2VyClExLERvIHlvdSBlbmNyeXB0IGN1c3RvbWVyIGRhdGEgYXQgcmVzdD8sClEyLElzIG11bHRpLWZhY3RvciBhdXRoZW50aWNhdGlvbiByZXF1aXJlZCBmb3Igc3RhZmY/LApRMyxEbyB5b3UgaG9sZCBhIFNPQyAyIFR5cGUgSUkgcmVwb3J0PywK
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the library spreadsheet, its tab of approved answers (question, answer, owner,
+      # last reviewed - from row 2), the tab drafts are written to, and how sure an answer must be not to be marked.
+      spreadsheet: '{{ "1AbCdEfGhIjKlMnOpQrStUvWxYz0123456789abcdef" }}'
+      library: '{{ "Approved answers!A2:D" }}'
+      answers_tab: '{{ "Questionnaire answers" }}'
+      sure: "{{ 0.75 }}"
+  - name: file
+    convert: { format: base64, base64: '{{ value.questionnaire.base64 }}', name: "{{ value.questionnaire.name }}" }
+  - name: sheet
+    extract_file: { file: '{{ steps.file }}' }
+  - name: library
+    google_sheets: { action: read_rows, credential: sheets, spreadsheet_id: "{{ steps.settings.spreadsheet }}", range: "{{ steps.settings.library }}" }
+    retry: { attempts: 3, wait: 30s }
+  # Each question's three closest approved entries, by the words they share.
+  - name: matched
+    javascript: |
+      const cols = steps.sheet.columns || [];
+      const want = String(value.column || "").trim().toLowerCase();
+      const col = cols.find((c) => String(c).toLowerCase() === want) || cols.find((c) => /question/i.test(c)) || cols[0];
+      const qs = (steps.sheet.rows || []).map((r) => String(r[col] || "").trim()).filter((q) => q.length > 5).slice(0, 300);
+      const lib = (steps.library || []).map((r, i) => ({ id: i + 1, q: String(r[0] || ""), a: String(r[1] || ""), owner: String(r[2] || ""), reviewed: String(r[3] || "") })).filter((e) => e.a);
+      const stop = new Set("a an and are as at be by can do does for from has have how i if in is it its my of on or the to we what when where which who will with you your our any there this that these those all".split(" "));
+      const words = (t) => new Set(t.toLowerCase().split(/[^\p{L}\p{N}]+/u).filter((w) => w.length > 2 && !stop.has(w)).map((w) => w.slice(0, 5)));
+      const libw = lib.map((e) => words(e.q + " " + e.a));
+      const items = qs.map((q, i) => {
+        const w = words(q);
+        const near = lib.map((e, j) => ({ e, s: [...w].filter((x) => libw[j].has(x)).length / Math.max(1, w.size) }))
+          .filter((x) => x.s > 0).sort((a, b) => b.s - a.s).slice(0, 3).map((x) => ({ id: x.e.id, q: x.e.q.slice(0, 300), a: x.e.a.slice(0, 1200) }));
+        return { n: i + 1, q: q.slice(0, 500), near };
+      });
+      // Groups of 20 questions a model call.
+      const groups = [];
+      for (let i = 0; i < items.length; i += 20) groups.push(items.slice(i, i + 20));
+      return { col, groups, count: items.length, library: lib.length };
+  - where: "{{ steps.matched.count > 0 }}"
+  - name: drafted
+    for_each:
+      items: "{{ steps.matched.groups }}"
+      steps:
+        - name: pick
+          ai:
+            credential: model
+            system: >-
+              You fill in a customer's security questionnaire using only the company's approved answers. For each
+              question, by its number, pick the approved entry (by its id) whose answer truly answers it, and give
+              the answer - the approved wording, changed only so it reads as an answer to this question; never add
+              a claim, number or certification it does not state. Say how sure you are (0 to 1). If none answers
+              it, give entry 0 and no answer.
+            prompt: >-
+              {{ Concat(item, "Question " & n & ": " & q & Char(10) &
+                 If(CountRows(near) = 0, "  (no approved entries are close)", Concat(near, "  Entry " & id & " - " & q & Char(10) & "    Approved answer: " & a, Char(10))), Char(10) & Char(10)) }}
+            schema:
+              type: object
+              properties:
+                answers:
+                  type: array
+                  items:
+                    type: object
+                    properties:
+                      n: { type: integer }
+                      entry: { type: integer }
+                      answer: { type: string, maxLength: 1500 }
+                      sure: { type: number, minimum: 0, maximum: 1 }
+                    required: [n, entry, sure]
+              required: [answers]
+            temperature: 0
+            max_tokens: 6000
+          retry: { attempts: 2, wait: 30s }
+  # Each answer kept only when its entry was one of the question's own close entries; the rest are marked to check.
+  - name: rows
+    javascript: |
+      const s = steps.settings;
+      const out = [["#", "Question", "Drafted answer", "From approved entry", "Sure", "Check"]];
+      (steps.drafted || []).forEach((d, g) => {
+        const by = new Map(((((d.pick || {}).json) || {}).answers || []).map((a) => [Number(a.n), a]));
+        for (const it of steps.matched.groups[g]) {
+          const a = by.get(it.n) || {};
+          const entry = it.near.find((e) => e.id === Number(a.entry));
+          const ok = !!entry && String(a.answer || "").trim().length > 0;
+          const sure = ok ? Math.round(Number(a.sure || 0) * 100) / 100 : 0;
+          out.push([it.n, it.q, ok ? String(a.answer).trim() : "", ok ? entry.id + ": " + entry.q : "none fits", sure, ok && sure >= s.sure ? "" : "CHECK"]);
+        }
+      });
+      const marked = out.slice(1).filter((r) => r[5]).length;
+      out.push([], ["", "For " + value.customer + " (" + value.questionnaire.name + "): " + (out.length - 1) + " questions, " + marked + " to check. Drafted by a model from the approved answers only."]);
+      return out;
+  - name: clear
+    google_sheets: { action: clear_range, credential: sheets, spreadsheet_id: "{{ steps.settings.spreadsheet }}", range: '{{ steps.settings.answers_tab & "!A1:F" }}' }
+    retry: { attempts: 3, wait: 30s }
+  - name: write
+    google_sheets: { action: set_rows, credential: sheets, spreadsheet_id: "{{ steps.settings.spreadsheet }}", range: '{{ steps.settings.answers_tab & "!A1" }}', rows: "{{ steps.rows }}" }
+    retry: { attempts: 3, wait: 30s }

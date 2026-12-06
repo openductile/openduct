@@ -1,0 +1,96 @@
+format: 2
+name: Cold email replies from Instantly sorted into interested and not
+description: >-
+  Every 30 minutes the new replies to your Instantly campaigns are sorted. Clear ones are sorted by rule: an
+  out-of-office answer, or "unsubscribe" and "remove me". A model reads the rest and marks each interested, not now,
+  not interested or wrong person. Instantly is told each lead's interest, so its sequences stop or go on as they
+  should. Interested people become a HubSpot contact with a deal and the reply as a note, for a salesperson to answer
+  the same day. Only the reply's text goes to the model, with email addresses and phone numbers in it masked, never
+  who wrote it. Needs: an Instantly credential called instantly, an AI credential called model, and a HubSpot
+  credential called hubspot.
+category: AI
+trigger:
+  schedule: { every: 30m }
+sample:
+  scheduled_at: "2026-12-04T09:30:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the deal's stage in HubSpot for a new interested lead.
+      deal_stage: '{{ "appointmentscheduled" }}'
+  - name: since
+    javascript:
+      state: true
+      code: |
+        const from = (state && state.since) || new Date(Date.now() - 3600000).toISOString();
+        state.since = new Date().toISOString();
+        return { from };
+  - name: replies
+    instantly: { action: list_emails, credential: instantly, email_type: received, min_timestamp_created: "{{ steps.since.from }}", latest_of_thread: true }
+    retry: { attempts: 3, wait: 1m }
+  - name: each
+    for_each:
+      items: "{{ FirstN(Filter(Coalesce(steps.replies, []), Not(IsBlank(lead))), 50) }}"
+      steps:
+        - name: text
+          set:
+            body: '{{ Left(Coalesce(item.body.text, item.content_preview, ""), 3000) }}'
+        - name: rule
+          set:
+            says: >-
+              {{ If(Text(Coalesce(item.is_auto_reply, 0)) in ["1", "true"], "out of office",
+              If(Not(IsBlank(regex_extract(Lower(steps.text.body), "unsubscribe|remove me|take me off|stop emailing", 0))), "not interested", "")) }}
+        - name: read
+          if:
+            when: "{{ IsBlank(steps.rule.says) }}"
+            then:
+              - name: sorted
+                ai:
+                  credential: model
+                  system: >-
+                    You sort a reply to a cold sales email. interested: wants to talk, asks for prices, a demo or more
+                    details; not now: maybe later, busy, no budget this quarter; not interested: no, or rude; wrong person:
+                    not their job, or they name someone else; out of office: an automatic absence reply.
+                  prompt: '{{ regex_replace(regex_replace(steps.text.body, "[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+", "(email)"), "[+]?[0-9][0-9 ()-]{7,}[0-9]", "(phone)") }}'
+                  schema:
+                    type: object
+                    properties: { interest: { type: string, enum: [interested, not now, not interested, wrong person, out of office] } }
+                    required: [interest]
+                  max_tokens: 50
+                retry: { attempts: 2, wait: 30s }
+        - name: interest
+          set:
+            is: '{{ If(IsBlank(steps.rule.says), Coalesce(steps.sorted.json.interest, "not now"), steps.rule.says) }}'
+        - name: told
+          if:
+            when: '{{ steps.interest.is <> "not now" }}'
+            then:
+              - instantly:
+                  action: update_lead_interest_status
+                  credential: instantly
+                  lead_email: "{{ item.lead }}"
+                  campaign_id: "{{ item.campaign_id }}"
+                  interest_value: '{{ Switch(steps.interest.is, "interested", 1, "not interested", -1, "wrong person", -2, 0) }}'
+                retry: { attempts: 3, wait: 30s }
+        - name: to_sales
+          if:
+            when: '{{ steps.interest.is = "interested" }}'
+            then:
+              - name: contact
+                hubspot: { action: upsert_contact, credential: hubspot, email: "{{ Lower(item.lead) }}" }
+                retry: { attempts: 3, wait: 30s }
+              - name: deal
+                hubspot:
+                  action: create_deal
+                  credential: hubspot
+                  dealname: '{{ Proper(First(Split(Last(Split(Lower(item.lead), "@")), "."))) & " - replied to cold email" }}'
+                  dealstage: "{{ steps.settings.deal_stage }}"
+                  contact_id: "{{ steps.contact.id }}"
+                retry: { attempts: 3, wait: 30s }
+              - name: reply_note
+                hubspot:
+                  action: add_contact_note
+                  credential: hubspot
+                  contact_id: "{{ steps.contact.id }}"
+                  body: '{{ "Replied to the cold email (" & Coalesce(item.subject, "") & "):" & Char(10) & steps.text.body }}'
+                retry: { attempts: 3, wait: 30s }

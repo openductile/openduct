@@ -1,0 +1,83 @@
+format: 2
+name: Post to LinkedIn from a content plan in Google Sheets, each on its day and time
+description: >-
+  Plan a week (or a month) of LinkedIn posts in a Google Sheet - a row for each: the day, the time, the text, and a
+  link with its title if the post shares an article. Every half hour the plan is read, each post whose time has come
+  is published, as you or as your company page, and its row is marked Posted with a link to the post, so the sheet
+  shows what is out. A post more than two days late - the job was off, say - is marked Skipped instead, and a row
+  whose day cannot be read says so. Nothing is sent to a model. Needs: a Google Sheets credential called
+  google_sheets, and a LinkedIn sign-in called linkedin (as a page's admin, to post as the page).
+category: Marketing
+trigger:
+  schedule: { cron: "*/30 * * * *", timezone: Europe/London }
+# What a test runs on: the time the run was due.
+sample:
+  scheduled_at: "2026-12-07T09:00:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the spreadsheet (its id, in its address) and tab, your time zone (as the trigger's),
+      # the time for rows that give none, and a company page's organization id to post as (yourself when empty).
+      # The tab's columns, from A, with a header row: Day (2026-12-07), Time (09:00), Text, Link, Link title, Status,
+      # Post - leave Status and Post empty; they are written here. Format the Day column as plain text.
+      spreadsheet: '{{ "1ContentPlanSheetId" }}'
+      tab: '{{ "Plan" }}'
+      zone: '{{ "Europe/London" }}'
+      default_time: '{{ "09:00" }}'
+      page: '{{ "" }}'
+  - name: clock
+    set:
+      now: '{{ format_time(scheduled_at, "%Y-%m-%d %H:%M", steps.settings.zone) }}'
+      late: '{{ format_time(add_time(scheduled_at, -2, "days"), "%Y-%m-%d %H:%M", steps.settings.zone) }}'
+  - name: plan
+    google_sheets: { action: read_rows, credential: google_sheets, spreadsheet_id: "{{ steps.settings.spreadsheet }}", range: '{{ steps.settings.tab & "!A1:G1000" }}' }
+    retry: { attempts: 3, wait: 1m }
+  - name: due
+    javascript: |
+      const s = steps.settings, c = steps.clock;
+      const tab = s.tab;
+      const at = (row) => tab + "!F" + row + ":G" + row;
+      const post = [], mark = [];
+      (steps.plan || []).forEach((r, i) => {
+        if (i === 0) return; // the header row
+        const [day, time, text, link, title, status] = (r || []).map((x) => String(x ?? "").trim());
+        if (!text || status) return;
+        const row = i + 1;
+        const d = day.match(/^(\d{4})-(\d{1,2})-(\d{1,2})$/);
+        const t = (time || s.default_time).match(/^(\d{1,2})[:.](\d{2})$/);
+        if (!d || !t) { mark.push({ range: at(row), values: [["Check the " + (!d ? "day: write it as 2026-12-07" : "time: write it as 09:00"), ""]] }); return; }
+        const p = (n) => String(n).padStart(2, "0");
+        const when = d[1] + "-" + p(d[2]) + "-" + p(d[3]) + " " + p(t[1]) + ":" + t[2];
+        if (when > c.now) return;
+        if (when < c.late) { mark.push({ range: at(row), values: [["Skipped: more than two days late (due " + when + ")", ""]] }); return; }
+        post.push({ row, range: at(row), when, text: text.slice(0, 3000), link, title: title || link });
+      });
+      post.sort((a, b) => (a.when < b.when ? -1 : 1));
+      return { post: post.slice(0, 3), mark };
+  - name: marked
+    for_each:
+      items: "{{ steps.due.mark }}"
+      steps:
+        - name: note
+          google_sheets: { action: set_rows, credential: google_sheets, spreadsheet_id: "{{ steps.settings.spreadsheet }}", range: "{{ item.range }}", rows: "{{ item.values }}" }
+          retry: { attempts: 3, wait: 1m }
+  - name: published
+    for_each:
+      items: "{{ steps.due.post }}"
+      steps:
+        - name: posted
+          linkedin:
+            action: post
+            credential: linkedin
+            text: "{{ item.text }}"
+            organization_id: '{{ If(IsBlank(steps.settings.page), Blank(), steps.settings.page) }}'
+            link: '{{ If(IsBlank(item.link), Blank(), item.link) }}'
+            link_title: '{{ If(IsBlank(item.link), Blank(), item.title) }}'
+        - name: done
+          google_sheets:
+            action: set_rows
+            credential: google_sheets
+            spreadsheet_id: "{{ steps.settings.spreadsheet }}"
+            range: "{{ item.range }}"
+            rows: '{{ [[ "Posted " & steps.clock.now, "https://www.linkedin.com/feed/update/" & steps.posted.id ]] }}'
+          retry: { attempts: 5, wait: 1m }

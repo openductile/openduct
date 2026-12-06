@@ -1,0 +1,143 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Cloudbeds: written by hand from Cloudbeds' developer documentation, https://developers.cloudbeds.com (read
+# 2026-12-04): Quickstart Guide - API Authentication for self-service API users (an API key in x-api-key), Property
+# and Group Account API Access, the PMS API v1.3 reference at https://api.cloudbeds.com/api/v1.3/ - getReservations
+# (filters, pageNumber, pageSize up to 100, count and total), getReservation, putReservation and postReservationNote
+# (form bodies, success and message), postWebhook and deleteWebhook - and the Webhooks guide (events
+# reservation/created, status_changed, dates_changed, ...; deliveries carry the auth header given on subscribing,
+# Cloudbeds does not sign them). Labels and descriptions are our own words.
+format: 2
+app: cloudbeds
+name: Cloudbeds
+category: hospitality
+description: "Reservations in Cloudbeds, the hotel and hostel software: found by arrival, departure, booking date or status, read with their rooms and balance, checked in or out, noted - and an event as reservations are made or changed."
+docs: https://developers.cloudbeds.com/reference/about-pms-api
+hosts: [api.cloudbeds.com]
+base_url: https://api.cloudbeds.com/api/v1.3
+sign_in:
+  - id: cloudbeds
+    label: "A property API key"
+    fields:
+      - { name: api_key, label: "The API key (Cloudbeds: Apps & Marketplace → API Credentials, starts cbat_)", secret: true }
+      - { name: webhook_secret, label: "Kept for webhooks (filled in when a workflow is turned on)", secret: true, optional: true }
+    headers: { x-api-key: "{{ credential.api_key }}" }
+error: >-
+  type(value) == map && has(value.success) && value.success == false
+  ? (has(value.message) && value.message != null ? string(value.message) : 'Cloudbeds refused the request') : null
+actions:
+  list_reservations:
+    label: Find reservations
+    description: "Reservations arriving or leaving between two dates, booked or changed since a time, of a status or a guest's name - each with its guest, dates, rooms, adults and children, balance and source; up to 1,000."
+    method: GET
+    path: /getReservations
+    inputs:
+      - { name: check_in_from, label: "Arriving on or after (such as 2026-12-05)" }
+      - { name: check_in_to, label: "Arriving on or before" }
+      - { name: check_out_from, label: "Leaving on or after" }
+      - { name: check_out_to, label: "Leaving on or before" }
+      - { name: status, label: "Of this status: not_confirmed, confirmed, canceled, checked_in, checked_out or no_show" }
+      - { name: booked_from, label: "Booked on or after (such as 2026-12-01 00:00:00)" }
+      - { name: changed_since, label: "Changed on or after (such as 2026-12-01 00:00:00)" }
+      - { name: first_name, label: "The main guest's first name" }
+      - { name: last_name, label: "The main guest's last name" }
+      - { name: property_id, label: "Of these properties, with commas (the key's own when empty)" }
+      - { name: with_guests, label: "With each guest's details", kind: boolean }
+    query:
+      checkInFrom: "{{ input.check_in_from }}"
+      checkInTo: "{{ input.check_in_to }}"
+      checkOutFrom: "{{ input.check_out_from }}"
+      checkOutTo: "{{ input.check_out_to }}"
+      status: "{{ input.status }}"
+      resultsFrom: "{{ input.booked_from }}"
+      modifiedFrom: "{{ input.changed_since }}"
+      firstName: "{{ input.first_name }}"
+      lastName: "{{ input.last_name }}"
+      propertyID: "{{ input.property_id }}"
+      includeGuestsDetails: "{{ If(input.with_guests = true, \"true\", Blank()) }}"
+      pageSize: "100"
+    items: value.data
+    next: >-
+      type(value.data) == list && size(value.data) == 100
+      && (!has(value.total) || (page == null ? 1 : int(page.pageNumber)) * 100 < int(value.total))
+      ? {'pageNumber': string((page == null ? 1 : int(page.pageNumber)) + 1)} : null
+    max_pages: 10
+    output: { propertyID: text, reservationID: text, status: text, guestID: text, guestName: text, startDate: text, endDate: text, adults: text, children: text, balance: number, sourceName: text, dateCreated: text, dateModified: text, rooms: list, guestList: record }
+  get_reservation:
+    label: Get a reservation
+    description: "One reservation: the main guest's name and email, its dates, estimated arrival time, status, source, total and balance, and its assigned and unassigned rooms."
+    method: GET
+    path: /getReservation
+    inputs:
+      - &reservation_id { name: reservation_id, label: "The reservation's id", required: true }
+      - &property_id { name: property_id, label: "Its property's id (the key's own when empty)" }
+    query: { reservationID: "{{ input.reservation_id }}", propertyID: "{{ input.property_id }}" }
+    result: value.data
+    output: { propertyID: text, reservationID: text, guestName: text, guestEmail: text, status: text, startDate: text, endDate: text, estimatedArrivalTime: text, source: text, total: number, balance: number, assigned: list, unassigned: list, dateCreated: text }
+  update_reservation:
+    label: Change a reservation
+    description: "A reservation's status (checked in, checked out, canceled, ...), estimated arrival time or check-out date - only what is given."
+    write: true
+    method: PUT
+    path: /putReservation
+    body: form
+    inputs:
+      - *reservation_id
+      - *property_id
+      - { name: status, label: "Its new status: confirmed, not_confirmed, canceled, checked_in, checked_out or no_show" }
+      - { name: arrival_time, label: "Estimated arrival time (24-hour, such as 21:30)" }
+      - { name: check_out, label: "A new check-out date for the whole reservation (such as 2026-12-08)" }
+    send:
+      reservationID: "{{ input.reservation_id }}"
+      propertyID: "{{ input.property_id }}"
+      status: "{{ input.status }}"
+      estimatedArrivalTime: "{{ input.arrival_time }}"
+      checkoutDate: "{{ input.check_out }}"
+    result: value.data
+    output: { reservationID: text, status: text, startDate: text, endDate: text, estimatedArrivalTime: text }
+  add_note:
+    label: Add a note to a reservation
+    description: "A note on a reservation, as the front desk sees it."
+    write: true
+    method: POST
+    path: /postReservationNote
+    body: form
+    inputs:
+      - *reservation_id
+      - *property_id
+      - { name: note, label: The note, required: true }
+    send:
+      reservationID: "{{ input.reservation_id }}"
+      propertyID: "{{ input.property_id }}"
+      reservationNote: "{{ input.note }}"
+    output: { success: boolean, reservationNoteID: text }
+triggers:
+  reservation_event:
+    label: A reservation made or changed
+    description: >-
+      Each reservation Cloudbeds says was made (or, as chosen, had its status, dates or room changed, or was deleted) -
+      its id, property and what happened. Turning the workflow on subscribes it with a secret header of its own;
+      turning it off removes the subscription.
+    inputs:
+      - { name: event, label: "What: created (when empty), status_changed, dates_changed, accommodation_changed, notes_changed or deleted" }
+      - { name: property_id, label: "For this property (the key's own when empty)" }
+    webhook:
+      # Cloudbeds does not sign deliveries: the header it was given on subscribing is what is checked.
+      signature: { header: x-openduct-token, algorithm: token }
+      secret: webhook_secret
+      id: "value.event + '|' + string(has(value.reservationID) ? value.reservationID : value.reservationId) + '|' + string(value.timestamp)"
+      only: "has(value.event) && value.event == 'reservation/' + (input.event == null || input.event == '' ? 'created' : input.event)"
+      register:
+        - method: POST
+          path: /postWebhook
+          body: form
+          send:
+            object: reservation
+            action: "{{ If(IsBlank(input.event), \"created\", input.event) }}"
+            endpointUrl: "{{ input.address }}"
+            propertyID: "{{ input.property_id }}"
+            authHeaderName: X-OpenDuct-Token
+            authHeaderValue: "{{ input.secret }}"
+      keep: { webhook_secret: input.secret, webhook_id: string(value.data.subscriptionID) }
+      unregister:
+        - { method: DELETE, path: /deleteWebhook, query: { subscriptionID: "{{ input.registered.webhook_id }}" } }

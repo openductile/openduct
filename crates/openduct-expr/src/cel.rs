@@ -34,7 +34,7 @@ use cel::common::types::CelDouble;
 use cel::{Context, Env, ExecutionError, Interrupt, RuntimeOptions};
 use openduct_value::Value;
 
-use crate::{Compiled, Env as Message, Expression, Language, convert, functions, guard, patterns};
+use crate::{Compiled, Env as Message, Expression, Language, absent, convert, functions, guard, patterns};
 
 /// The deepest an expression's tree may be once parsed: a backstop behind [`crate::guard`], whose limits make trees of
 /// up to about 260 levels (a chain of 256 operators). Measured on `cel` 0.16 (2026-11-16): a release build on a 2 MiB
@@ -44,8 +44,11 @@ pub const MAX_DEPTH: usize = 320;
 pub const MAX_LOOPS: usize = 3;
 /// The most steps through lists one evaluation may take, all its lists together.
 pub const MAX_ITERATIONS: u64 = 100_000;
-/// How long one evaluation may take.
-pub const TIME_LIMIT: Duration = Duration::from_millis(100);
+/// How long one evaluation may take: 100 ms in the release build people run. A debug build - the tests' - works an
+/// expression out many times slower: a template's hundred arrivals made into lines took 60 ms in one on a laptop and
+/// over 100 on a busy two-core test machine. It gets ten times as long, so a test fails on what an expression does,
+/// not on the build it runs in; a runaway expression is still stopped, after a second.
+pub const TIME_LIMIT: Duration = Duration::from_millis(if cfg!(debug_assertions) { 1_000 } else { 100 });
 /// The largest answer, in bytes as JSON.
 pub const MAX_ANSWER: usize = 1024 * 1024;
 
@@ -131,7 +134,11 @@ fn root() -> &'static Context<'static, 'static> {
     static ROOT: OnceLock<Context<'static, 'static>> = OnceLock::new();
     ROOT.get_or_init(|| {
         let mut ctx = Context::with_env(Arc::clone(environment()));
-        if let Err(e) = functions::add(&mut ctx).and_then(|()| patterns::add(&mut ctx)) {
+        if let Err(e) = functions::add(&mut ctx)
+            .and_then(|()| patterns::add(&mut ctx))
+            .and_then(|()| crate::formula::helpers::add(&mut ctx))
+            .and_then(|()| absent::add(&mut ctx))
+        {
             debug_assert!(false, "a function did not register: {e}");
         }
         ctx.set_interrupt(&THREAD_DEADLINE);
@@ -141,6 +148,8 @@ fn root() -> &'static Context<'static, 'static> {
 
 fn exists(name: &str) -> bool {
     functions::ADDED.contains(&name)
+        || crate::formula::helpers::exists(name)
+        || absent::ADDED.contains(&name)
         || patterns::ADDED.contains(&name)
         || environment().function(name).is_some()
 }
@@ -152,13 +161,29 @@ impl Language for Cel {
 
     fn compile(&self, source: &str) -> Result<Compiled, String> {
         guard::check(source)?;
+        compile_cel(source, source)
+    }
+}
+
+/// Compiles a formula: read as one, and worked out as the CEL it is written into.
+pub(crate) fn formula(source: &str) -> Result<Compiled, String> {
+    let written = crate::formula::to_cel::translate(source).map_err(|e| e.to_string())?;
+    compile_cel(source, &written)
+}
+
+/// Compiles `written` (CEL), to be shown as `source`: the expression as the person wrote it.
+fn compile_cel(source: &str, written: &str) -> Result<Compiled, String> {
+    {
         let mut expr = environment()
             .parser()
-            .parse(source)
-            .map_err(|e| syntax_error(source, &e))?;
+            .parse(written)
+            .map_err(|e| syntax_error(written, &e))?;
         let spaces = check_tree(&expr)?;
         let mut next_id = u64::MAX / 2;
+        // Questions about what a message does not have are answered for what they ask (see `absent`).
+        absent::rewrite(&mut expr, &mut next_id);
         as_decimals(&mut expr, &mut next_id);
+        null_tests(&mut expr, &mut next_id);
         // A name the message does not have is null - unless it names a type (`double`) or functions (`math`).
         let variables = expr
             .references()
@@ -171,10 +196,15 @@ impl Language for Cel {
                 )
             })
             .collect();
+        let mut direct = Vec::new();
+        let mut fallback = Vec::new();
+        idents(&expr, false, &mut direct, &mut fallback);
+        fallback.retain(|n| !direct.contains(n));
         Ok(Arc::new(CelExpression {
             source: source.to_owned(),
             expr,
             variables,
+            row_fields: fallback,
         }))
     }
 }
@@ -186,11 +216,72 @@ struct CelExpression {
     /// The names it reads - only these are converted for each message - and whether one the message does not have is
     /// null.
     variables: Vec<(String, bool)>,
+    /// Names read only where a formula's rule reads a row's field by its name, as that field when the row has one
+    /// (`f` in `With({ f: 1 }, f + 1)`): not names of the message, so not among those it says it reads.
+    row_fields: Vec<String>,
+}
+
+/// The names `node` reads: `direct` where it reads them, `fallback` where it reads one only when a formula's row has
+/// no field of that name (the third value of `fx_field`). The tree is bounded in depth.
+fn idents(node: &IdedExpr, in_fallback: bool, direct: &mut Vec<String>, fallback: &mut Vec<String>) {
+    let mut walk = |e: &IdedExpr| idents(e, false, direct, fallback);
+    match &node.expr {
+        Expr::Ident(name) => {
+            let list = if in_fallback { fallback } else { direct };
+            if !list.contains(name) {
+                list.push(name.clone());
+            }
+        }
+        Expr::Call(call) if call.func_name == "fx_field" && call.target.is_none() && call.args.len() == 3 => {
+            if let [row, _, or] = call.args.as_slice() {
+                walk(row);
+                let read_or = matches!(&or.expr, Expr::Ident(_))
+                    || matches!(&or.expr, Expr::Call(c) if c.func_name == "fx_field");
+                idents(or, read_or, direct, fallback);
+            }
+        }
+        Expr::Call(call) => {
+            if let Some(target) = &call.target {
+                walk(target);
+            }
+            call.args.iter().for_each(walk);
+        }
+        Expr::Comprehension(c) => {
+            for e in [&c.iter_range, &c.accu_init, &c.loop_cond, &c.loop_step, &c.result] {
+                walk(e);
+            }
+        }
+        Expr::List(list) => list.elements.iter().for_each(walk),
+        Expr::Map(map) => map.entries.iter().for_each(|e| match &e.expr {
+            EntryExpr::MapEntry(m) => {
+                walk(&m.key);
+                walk(&m.value);
+            }
+            EntryExpr::StructField(f) => walk(&f.value),
+        }),
+        Expr::Struct(s) => s.entries.iter().for_each(|e| match &e.expr {
+            EntryExpr::MapEntry(m) => {
+                walk(&m.key);
+                walk(&m.value);
+            }
+            EntryExpr::StructField(f) => walk(&f.value),
+        }),
+        Expr::Select(select) => walk(&select.operand),
+        Expr::Literal(_) | Expr::Unspecified => {}
+    }
 }
 
 impl Expression for CelExpression {
     fn source(&self) -> &str {
         &self.source
+    }
+
+    fn names(&self) -> Vec<String> {
+        self.variables
+            .iter()
+            .filter(|(n, named)| *named && !self.row_fields.contains(n))
+            .map(|(n, _)| n.clone())
+            .collect()
     }
 
     fn evaluate(&self, env: &Message<'_>) -> Result<Value, String> {
@@ -326,9 +417,12 @@ fn describe(e: &ExecutionError) -> String {
         {
             format!("{function}: given text that is not a number")
         }
-        // `/` and `%` are OpenDuct's functions under the operators' signs: the message alone says it.
+        // `/`, `%` and a field read beside `== null` are OpenDuct's functions under the operators' signs: the
+        // message alone says it.
         ExecutionError::FunctionError { function, message }
-            if function == functions::DIVIDE || function == functions::REMAINDER =>
+            if function == functions::DIVIDE
+                || function == functions::REMAINDER
+                || function == functions::FIELD_OR_NULL =>
         {
             message.clone()
         }
@@ -495,6 +589,102 @@ fn as_decimals(node: &mut IdedExpr, next_id: &mut u64) {
         Expr::Select(select) => as_decimals(&mut select.operand, next_id),
         Expr::Ident(_) | Expr::Literal(_) | Expr::Unspecified => {}
     }
+}
+
+/// Makes `x.y == null`, `x['y'] != null` and `x[9] == null` answer for a field or an item that is not there: on the
+/// side compared with null, each field read becomes one that gives null for what is missing
+/// ([`functions::FIELD_OR_NULL`]), and each item read by its place one that gives null past the list's end. Everywhere else a
+/// missing field still ends the expression as null, as rule 2 says.
+fn null_tests(node: &mut IdedExpr, next_id: &mut u64) {
+    match &mut node.expr {
+        Expr::Call(call) => {
+            if let Some(target) = &mut call.target {
+                null_tests(target, next_id);
+            }
+            for arg in &mut call.args {
+                null_tests(arg, next_id);
+            }
+            if matches!(call.func_name.as_str(), "_==_" | "_!=_")
+                && let [left, right] = call.args.as_mut_slice()
+            {
+                let is_null = |e: &IdedExpr| matches!(e.expr, Expr::Literal(LiteralValue::Null));
+                if is_null(right) {
+                    reads_or_null(left, next_id);
+                } else if is_null(left) {
+                    reads_or_null(right, next_id);
+                }
+            }
+        }
+        Expr::Comprehension(c) => {
+            for e in [
+                &mut c.iter_range,
+                &mut c.accu_init,
+                &mut c.loop_cond,
+                &mut c.loop_step,
+                &mut c.result,
+            ] {
+                null_tests(e, next_id);
+            }
+        }
+        Expr::List(list) => list.elements.iter_mut().for_each(|e| null_tests(e, next_id)),
+        Expr::Map(map) => map.entries.iter_mut().for_each(|e| match &mut e.expr {
+            EntryExpr::MapEntry(m) => null_tests(&mut m.value, next_id),
+            EntryExpr::StructField(f) => null_tests(&mut f.value, next_id),
+        }),
+        Expr::Struct(s) => s.entries.iter_mut().for_each(|e| match &mut e.expr {
+            EntryExpr::MapEntry(m) => null_tests(&mut m.value, next_id),
+            EntryExpr::StructField(f) => null_tests(&mut f.value, next_id),
+        }),
+        Expr::Select(select) => null_tests(&mut select.operand, next_id),
+        Expr::Ident(_) | Expr::Literal(_) | Expr::Unspecified => {}
+    }
+}
+
+/// A chain of field reads (`a.b.c`, `a['b'].c`), each made to give null for a field that is not there, and of items
+/// read by their place (`a.lines[9]`), null for one the list does not have. It ends at the first thing that is not a
+/// read - a name, a call - which is left as it is.
+fn reads_or_null(node: &mut IdedExpr, next_id: &mut u64) {
+    let (mut from, name) = match &mut node.expr {
+        // `has(a.b)` is a test, not a read.
+        Expr::Select(select) if !select.test => (std::mem::take(&mut *select.operand), select.field.clone()),
+        Expr::Call(call) if call.func_name == "_[_]" && call.target.is_none() => {
+            let [from, key] = call.args.as_mut_slice() else {
+                return;
+            };
+            let Expr::Literal(LiteralValue::String(key)) = &key.expr else {
+                // An item by its place: null when the list is shorter.
+                reads_or_null(from, next_id);
+                *next_id += 1;
+                let args = std::mem::take(&mut call.args);
+                *node = IdedExpr {
+                    id: *next_id,
+                    expr: Expr::Call(CallExpr {
+                        func_name: absent::ITEM.to_owned(),
+                        target: None,
+                        args,
+                    }),
+                };
+                return;
+            };
+            let key = key.inner().to_owned();
+            (std::mem::take(from), key)
+        }
+        _ => return,
+    };
+    reads_or_null(&mut from, next_id);
+    *next_id += 2;
+    let field = IdedExpr {
+        id: *next_id - 1,
+        expr: Expr::Literal(LiteralValue::String(name.into())),
+    };
+    *node = IdedExpr {
+        id: *next_id,
+        expr: Expr::Call(CallExpr {
+            func_name: functions::FIELD_OR_NULL.to_owned(),
+            target: None,
+            args: vec![from, field],
+        }),
+    };
 }
 
 fn entry_decimals(entry: &mut EntryExpr, next_id: &mut u64) {

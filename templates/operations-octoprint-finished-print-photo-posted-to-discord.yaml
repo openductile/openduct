@@ -1,0 +1,70 @@
+format: 2
+name: Post a photo to Discord when an OctoPrint print finishes
+description: >-
+  When OctoPrint finishes a print, a photo from the printer's webcam is posted to a Discord channel with one line -
+  "bracket_v2.gcode finished in 143 min on the Prusa in the workshop" - so whoever is waiting for the part sees it is
+  ready, and how it came out, without walking to the printer. When the webcam does not answer within 15 seconds the
+  line is posted without a photo. Nothing is sent to a model. Needs: a header credential called discord_bot holding
+  Authorization with the value "Bot " and your Discord bot's token (the bot must be in the channel and allowed to send
+  messages and attach files), your webcam's snapshot address in the settings (OctoPi's is
+  http://<your printer>/webcam/?action=snapshot; when it is on your local network, OpenDuct started with
+  --allow-private-network), and an event subscription for PrintDone in OctoPrint's config.yaml that calls this
+  workflow's address with curl, with its token in the x-openduct-token header, sending event={__eventname},
+  file={name} and seconds={time} (see the OctoPrint app's README).
+category: Operations
+trigger:
+  webhook: { token: "" }
+# What a test runs on: a PrintDone event as OctoPrint's event subscription sends it, as form fields.
+sample:
+  event: PrintDone
+  file: bracket_v2.gcode
+  seconds: "8604.2"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the Discord channel's id, the webcam's snapshot address, and the printer's name.
+      channel_id: '{{ "1180000000000000001" }}'
+      snapshot_url: '{{ "http://octopi.home.example/webcam/?action=snapshot" }}'
+      printer: '{{ "the Prusa in the workshop" }}'
+  - where: '{{ value.event = "PrintDone" }}'
+  - name: job
+    set:
+      file: '{{ Coalesce(value.file, "The print") }}'
+      time: '{{ If(IsNumeric(value.seconds), Value(value.seconds), Blank()) }}'
+  - name: line
+    set:
+      text: >-
+        {{ Concatenate(steps.job.file, " finished", If(IsBlank(steps.job.time), "", " in " & Round(steps.job.time / 60, 0) & " min"),
+        " on ", steps.settings.printer) }}
+  - name: photo
+    http:
+      url: "{{ steps.settings.snapshot_url }}"
+      response: file
+      timeout: 15s
+      fail_on_status: true
+    on_error: continue
+  - name: post
+    if:
+      when: '{{ Not(IsBlank(steps.photo.body)) }}'
+      then:
+        - name: with_photo
+          http:
+            method: POST
+            url: "https://discord.com/api/v10/channels/{{ steps.settings.channel_id }}/messages"
+            credential: discord_bot
+            multipart:
+              payload_json: '{{ JSON({ content: steps.line.text }) }}'
+              "files[0]": { file: '{{ steps.photo.body }}', name: print.jpg }
+            fail_on_status: true
+            sample: { id: "1180000000000000099", channel_id: "1180000000000000001" }
+          retry: { attempts: 3, wait: 30s }
+      else:
+        - name: without_photo
+          http:
+            method: POST
+            url: "https://discord.com/api/v10/channels/{{ steps.settings.channel_id }}/messages"
+            credential: discord_bot
+            json: { content: "{{ steps.line.text }}" }
+            fail_on_status: true
+            sample: { id: "1180000000000000098", channel_id: "1180000000000000001" }
+          retry: { attempts: 3, wait: 30s }

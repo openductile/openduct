@@ -1,0 +1,64 @@
+format: 2
+name: Every service on your Homepage dashboard checked, with a summary on your phone at 8
+description: >-
+  For a home lab or a small office running its own services - the ones on your Homepage dashboard, such as Nextcloud,
+  Jellyfin, Vaultwarden or the router: every morning at 8 each one is opened, and one ntfy notification sums it up -
+  how many answer, and which do not (and what they answered, or that they could not be reached within 15 seconds). A
+  morning with everything up sends a quiet "all up" note, so a missing note means the check itself needs a look.
+  Homepage has no API to list its services, so the list is copied into the settings below from its services.yaml
+  (each one's name and href, or its siteMonitor address). Nothing is sent to a model. Needs: an ntfy credential
+  called ntfy, and the workflows running where they can reach the services.
+category: Operations
+trigger:
+  schedule: { every: day, at: "08:00", timezone: Europe/Berlin }
+# What a test runs on: an event as this trigger gives it.
+sample:
+  scheduled_at: "2026-12-04T07:00:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the services from Homepage's services.yaml, and your ntfy topic.
+      services: >-
+        {{ [
+          { name: "Nextcloud", address: "https://cloud.home.example/status.php" },
+          { name: "Jellyfin", address: "https://media.home.example/health" },
+          { name: "Vaultwarden", address: "https://vault.home.example/alive" },
+          { name: "Router", address: "http://192.168.1.1/" }
+        ] }}
+      topic: '{{ "home-lab-morning" }}'
+  - name: checks
+    for_each:
+      items: "{{ steps.settings.services }}"
+      steps:
+        - name: opened
+          http:
+            url: "{{ item.address }}"
+            timeout: 15s
+            fail_on_status: false
+            # What a test reads instead of the page.
+            sample: "OK"
+          on_error: continue
+          retry: { attempts: 2, wait: 20s }
+        - name: result
+          set:
+            name: "{{ item.name }}"
+            up: '{{ And(IsBlank(steps.opened.error), Coalesce(steps.opened.status, 0) >= 200, Coalesce(steps.opened.status, 0) < 400) }}'
+            said: '{{ If(Not(IsBlank(steps.opened.error)), "could not be reached", "answered " & Text(steps.opened.status)) }}'
+  - name: summary
+    set:
+      up: '{{ CountRows(Filter(ForAll(steps.checks As c, c.result), up)) }}'
+      down: '{{ Filter(ForAll(steps.checks As c, c.result), Not(up)) }}'
+  - name: told
+    ntfy:
+      action: send
+      credential: ntfy
+      topic: "{{ steps.settings.topic }}"
+      title: >-
+        {{ If(CountRows(steps.summary.down) = 0, "All " & steps.summary.up & " services up",
+        CountRows(steps.summary.down) & " of " & CountRows(steps.settings.services) & " services down") }}
+      message: >-
+        {{ If(CountRows(steps.summary.down) = 0, "Every service answered this morning.",
+        "Down: " & Concat(steps.summary.down, name & " (" & said & ")", ", ") & ".") }}
+      priority: '{{ If(CountRows(steps.summary.down) = 0, 2, 4) }}'
+      tags: '{{ If(CountRows(steps.summary.down) = 0, ["white_check_mark"], ["warning"]) }}'
+    retry: { attempts: 3, wait: 30s }

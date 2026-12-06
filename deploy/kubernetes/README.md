@@ -19,6 +19,16 @@ Before you apply it, set three things in `openduct.yaml`:
 Then put an ingress with TLS in front of the `openduct-studio` service. Webhooks are sent to the same address:
 `https://<your host>/hooks/...`.
 
+The first visit makes the installation's admin, and asks for the setup token: every node writes the same one to its
+output at its start.
+
+```sh
+kubectl logs openduct-0 | grep 'Setup token'
+```
+
+Make that account straight after applying the manifest
+([the first account](../../docs/security.md#the-first-account)).
+
 ## What it sets up
 
 - **The cluster secret:** in the `openduct-cluster` secret, the same for every node. The nodes prove to each other
@@ -55,8 +65,15 @@ Then put an ingress with TLS in front of the `openduct-studio` service. Webhooks
 2. Lower `replicas`. A StatefulSet always takes out its highest-numbered node.
 3. Remove that node's entry from `OPENDUCT_BROKERS`.
 
-## Kafka clients beyond the cluster
+## The broker's port, and Kafka clients beyond the cluster
 
-The manifest speaks plain Kafka inside the cluster's network (`OPENDUCT_ALLOW_INSECURE`). For clients beyond it,
-turn on TLS and sign-in ([docs/security.md](../../docs/security.md)), and give each node an address those clients
-can reach as its `OPENDUCT_ADVERTISE`.
+The manifest starts the broker with `OPENDUCT_ALLOW_INSECURE=true`: its Kafka port has no TLS, no sign-in and no
+access rules, and whoever reaches it can read and write every topic, the studio's own records among them. The
+manifest's `NetworkPolicy` lets only OpenDuct's own pods reach that port and the replication port - where the
+cluster's network plugin enforces network policies. Check that yours does, and read
+[what the setting leaves open](../../docs/security.md#the-insecure-setting-in-the-chart-and-the-manifest) before
+this runs anything that matters.
+
+For Kafka clients in other pods, add them to the policy's `from`. For clients beyond the cluster, turn on TLS,
+sign-in and access rules ([docs/security.md](../../docs/security.md)), drop `OPENDUCT_ALLOW_INSECURE`, and give
+each node an address those clients can reach as its `OPENDUCT_ADVERTISE`.

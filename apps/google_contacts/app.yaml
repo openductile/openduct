@@ -3,6 +3,7 @@
 # Google Contacts, through Google's People API: written by hand from Google's discovery document,
 # https://people.googleapis.com/$discovery/rest?version=v1 (revision 20261122, fetched 2026-11-27), and its reference
 # pages (CC BY 4.0). Labels and descriptions are our own words.
+format: 2
 app: google_contacts
 name: Google Contacts
 category: crm
@@ -45,7 +46,7 @@ actions:
     label: Look up a contact
     description: One contact, with its etag, which changing it needs.
     method: GET
-    path: "/{{ input.contact.startsWith('people/') ? input.contact : 'people/' + input.contact }}"
+    path: '/{{ If(IsBlank(input.contact), Blank(), If(StartsWith(input.contact, "people/"), input.contact, If(IsBlank(input.contact), Blank(), "people/" & input.contact))) }}'
     inputs:
       - { name: contact, label: "The contact (people/... or its id)", required: true }
     query: { personFields: "names,emailAddresses,phoneNumbers,organizations,addresses,birthdays,biographies,urls,memberships,metadata" }
@@ -67,11 +68,11 @@ actions:
       - { name: notes, label: Notes }
     query: { personFields: "names,emailAddresses,phoneNumbers,organizations,addresses,birthdays,biographies,urls,memberships,metadata" }
     send:
-      names: "{{ has(input.given_name) || has(input.family_name) ? [{'givenName': has(input.given_name) ? input.given_name : null, 'familyName': has(input.family_name) ? input.family_name : null}] : null }}"
-      emailAddresses: "{{ has(input.email) && input.email != null ? [{'value': input.email}] : null }}"
-      phoneNumbers: "{{ has(input.phone) && input.phone != null ? [{'value': input.phone}] : null }}"
-      organizations: "{{ has(input.company) || has(input.job_title) ? [{'name': has(input.company) ? input.company : null, 'title': has(input.job_title) ? input.job_title : null}] : null }}"
-      biographies: "{{ has(input.notes) && input.notes != null ? [{'value': input.notes, 'contentType': 'TEXT_PLAIN'}] : null }}"
+      names: "{{ If(Or(Not(IsMissing(input.given_name)), Not(IsMissing(input.family_name))), [{ givenName: If(Not(IsMissing(input.given_name)), input.given_name, Blank()), familyName: If(Not(IsMissing(input.family_name)), input.family_name, Blank()) }], Blank()) }}"
+      emailAddresses: "{{ If(And(Not(IsMissing(input.email)), (input.email <> Blank())), If(IsBlank(input.email), Blank(), [{ value: input.email }]), Blank()) }}"
+      phoneNumbers: "{{ If(And(Not(IsMissing(input.phone)), (input.phone <> Blank())), If(IsBlank(input.phone), Blank(), [{ value: input.phone }]), Blank()) }}"
+      organizations: "{{ If(Or(Not(IsMissing(input.company)), Not(IsMissing(input.job_title))), [{ name: If(Not(IsMissing(input.company)), input.company, Blank()), title: If(Not(IsMissing(input.job_title)), input.job_title, Blank()) }], Blank()) }}"
+      biographies: '{{ If(And(Not(IsMissing(input.notes)), (input.notes <> Blank())), If(IsBlank(input.notes), Blank(), [{ value: input.notes, contentType: "TEXT_PLAIN" }]), Blank()) }}'
     result: "{'resource_name': value.resourceName, 'etag': value.etag, 'name': has(value.names) && has(value.names[0].displayName) ? value.names[0].displayName : '', 'given_name': has(value.names) && has(value.names[0].givenName) ? value.names[0].givenName : '', 'family_name': has(value.names) && has(value.names[0].familyName) ? value.names[0].familyName : '', 'email': has(value.emailAddresses) ? value.emailAddresses[0].value : '', 'emails': has(value.emailAddresses) ? value.emailAddresses.map(e, e.value) : [], 'phone': has(value.phoneNumbers) ? value.phoneNumbers[0].value : '', 'phones': has(value.phoneNumbers) ? value.phoneNumbers.map(e, e.value) : [], 'company': has(value.organizations) && has(value.organizations[0].name) ? value.organizations[0].name : '', 'job_title': has(value.organizations) && has(value.organizations[0].title) ? value.organizations[0].title : '', 'notes': has(value.biographies) ? value.biographies[0].value : '', 'groups': has(value.memberships) ? value.memberships.filter(m, has(m.contactGroupMembership)).map(m, m.contactGroupMembership.contactGroupResourceName) : [], 'person': value}"
     output: { resource_name: text, etag: text, name: text, given_name: text, family_name: text, email: text, emails: list, phone: text, phones: list, company: text, job_title: text, notes: text, groups: list, person: record }
   update_contact:
@@ -79,7 +80,7 @@ actions:
     description: The fields given replace the contact's own; the others stay as they are. Google asks for the etag Look up a contact gave, so a change made meanwhile is not lost.
     write: true
     method: PATCH
-    path: "/{{ input.contact.startsWith('people/') ? input.contact : 'people/' + input.contact }}:updateContact"
+    path: '/{{ If(IsBlank(input.contact), Blank(), If(StartsWith(input.contact, "people/"), input.contact, If(IsBlank(input.contact), Blank(), "people/" & input.contact))) }}:updateContact'
     inputs:
       - { name: contact, label: "The contact (people/... or its id)", required: true }
       - { name: etag, label: "Its etag, from Look up a contact", required: true }
@@ -92,17 +93,15 @@ actions:
       - { name: notes, label: Notes }
     query:
       updatePersonFields: >-
-        {{ [has(input.given_name) || has(input.family_name) ? 'names' : '', has(input.email) ? 'emailAddresses' : '',
-        has(input.phone) ? 'phoneNumbers' : '', has(input.company) || has(input.job_title) ? 'organizations' : '',
-        has(input.notes) ? 'biographies' : ''].filter(f, f != '').join(',') }}
+        {{ Concat(Filter([If(Or(Not(IsMissing(input.given_name)), Not(IsMissing(input.family_name))), "names", ""), If(Not(IsMissing(input.email)), "emailAddresses", ""), If(Not(IsMissing(input.phone)), "phoneNumbers", ""), If(Or(Not(IsMissing(input.company)), Not(IsMissing(input.job_title))), "organizations", ""), If(Not(IsMissing(input.notes)), "biographies", "")] As f, (f <> "")), Value, ",") }}
       personFields: "names,emailAddresses,phoneNumbers,organizations,addresses,birthdays,biographies,urls,memberships,metadata"
     send:
       etag: "{{ input.etag }}"
-      names: "{{ has(input.given_name) || has(input.family_name) ? [{'givenName': has(input.given_name) ? input.given_name : null, 'familyName': has(input.family_name) ? input.family_name : null}] : null }}"
-      emailAddresses: "{{ has(input.email) && input.email != null ? [{'value': input.email}] : null }}"
-      phoneNumbers: "{{ has(input.phone) && input.phone != null ? [{'value': input.phone}] : null }}"
-      organizations: "{{ has(input.company) || has(input.job_title) ? [{'name': has(input.company) ? input.company : null, 'title': has(input.job_title) ? input.job_title : null}] : null }}"
-      biographies: "{{ has(input.notes) && input.notes != null ? [{'value': input.notes, 'contentType': 'TEXT_PLAIN'}] : null }}"
+      names: "{{ If(Or(Not(IsMissing(input.given_name)), Not(IsMissing(input.family_name))), [{ givenName: If(Not(IsMissing(input.given_name)), input.given_name, Blank()), familyName: If(Not(IsMissing(input.family_name)), input.family_name, Blank()) }], Blank()) }}"
+      emailAddresses: "{{ If(And(Not(IsMissing(input.email)), (input.email <> Blank())), If(IsBlank(input.email), Blank(), [{ value: input.email }]), Blank()) }}"
+      phoneNumbers: "{{ If(And(Not(IsMissing(input.phone)), (input.phone <> Blank())), If(IsBlank(input.phone), Blank(), [{ value: input.phone }]), Blank()) }}"
+      organizations: "{{ If(Or(Not(IsMissing(input.company)), Not(IsMissing(input.job_title))), [{ name: If(Not(IsMissing(input.company)), input.company, Blank()), title: If(Not(IsMissing(input.job_title)), input.job_title, Blank()) }], Blank()) }}"
+      biographies: '{{ If(And(Not(IsMissing(input.notes)), (input.notes <> Blank())), If(IsBlank(input.notes), Blank(), [{ value: input.notes, contentType: "TEXT_PLAIN" }]), Blank()) }}'
     result: "{'resource_name': value.resourceName, 'etag': value.etag, 'name': has(value.names) && has(value.names[0].displayName) ? value.names[0].displayName : '', 'given_name': has(value.names) && has(value.names[0].givenName) ? value.names[0].givenName : '', 'family_name': has(value.names) && has(value.names[0].familyName) ? value.names[0].familyName : '', 'email': has(value.emailAddresses) ? value.emailAddresses[0].value : '', 'emails': has(value.emailAddresses) ? value.emailAddresses.map(e, e.value) : [], 'phone': has(value.phoneNumbers) ? value.phoneNumbers[0].value : '', 'phones': has(value.phoneNumbers) ? value.phoneNumbers.map(e, e.value) : [], 'company': has(value.organizations) && has(value.organizations[0].name) ? value.organizations[0].name : '', 'job_title': has(value.organizations) && has(value.organizations[0].title) ? value.organizations[0].title : '', 'notes': has(value.biographies) ? value.biographies[0].value : '', 'groups': has(value.memberships) ? value.memberships.filter(m, has(m.contactGroupMembership)).map(m, m.contactGroupMembership.contactGroupResourceName) : [], 'person': value}"
     output: { resource_name: text, etag: text, name: text, given_name: text, family_name: text, email: text, emails: list, phone: text, phones: list, company: text, job_title: text, notes: text, groups: list, person: record }
   delete_contact:
@@ -110,7 +109,7 @@ actions:
     description: A contact removed from the account.
     write: true
     method: DELETE
-    path: "/{{ input.contact.startsWith('people/') ? input.contact : 'people/' + input.contact }}:deleteContact"
+    path: '/{{ If(IsBlank(input.contact), Blank(), If(StartsWith(input.contact, "people/"), input.contact, If(IsBlank(input.contact), Blank(), "people/" & input.contact))) }}:deleteContact'
     inputs:
       - { name: contact, label: "The contact (people/... or its id)", required: true }
     result: "{'deleted': true}"
@@ -139,7 +138,7 @@ actions:
     description: Contacts given a group's label (or starred, with contactGroups/starred).
     write: true
     method: POST
-    path: "/{{ input.group.startsWith('contactGroups/') ? input.group : 'contactGroups/' + input.group }}/members:modify"
+    path: '/{{ If(IsBlank(input.group), Blank(), If(StartsWith(input.group, "contactGroups/"), input.group, If(IsBlank(input.group), Blank(), "contactGroups/" & input.group))) }}/members:modify'
     inputs:
       - { name: group, label: "The group (contactGroups/... or its id)", required: true }
       - { name: contacts, label: "The contacts (people/...)", required: true, kind: list }
@@ -150,7 +149,7 @@ actions:
     description: Contacts no longer under a group's label.
     write: true
     method: POST
-    path: "/{{ input.group.startsWith('contactGroups/') ? input.group : 'contactGroups/' + input.group }}/members:modify"
+    path: '/{{ If(IsBlank(input.group), Blank(), If(StartsWith(input.group, "contactGroups/"), input.group, If(IsBlank(input.group), Blank(), "contactGroups/" & input.group))) }}/members:modify'
     inputs:
       - { name: group, label: "The group (contactGroups/... or its id)", required: true }
       - { name: contacts, label: "The contacts (people/...)", required: true, kind: list }

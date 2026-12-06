@@ -1,0 +1,56 @@
+format: 2
+name: Swap nightly price and stock files with a supplier by SFTP, and load their prices
+description: >-
+  Every night your supplier's new price files are fetched from their SFTP server, their comment lines (starting #)
+  and blank lines dropped, and every price loaded into PostgreSQL - added, or updated by SKU - with the file it came
+  from; each file loaded is moved to done/ on their side. In return, your stock levels are written to their incoming/
+  folder as a CSV of SKU and quantity, so they can plan what you will reorder. A file that cannot be read is left
+  where it is and the run says which. Nothing is sent to a model. Needs: an SFTP credential called supplier_sftp, and
+  a PostgreSQL credential called shop_db with supplier_prices (sku unique) and stock tables.
+category: Operations
+trigger:
+  schedule: { every: day, at: "02:15", timezone: Europe/Berlin }
+sample:
+  scheduled_at: "2026-12-04T01:15:00Z"
+steps:
+  - name: files
+    storage: { action: list, credential: supplier_sftp, path: outgoing, pattern: "prices-*.csv" }
+    retry: { attempts: 3, wait: 1m }
+  - name: loaded
+    for_each:
+      items: '{{ Filter(steps.files.files, kind = "file") }}'
+      steps:
+        - name: file
+          storage: { action: read, credential: supplier_sftp, path: "{{ item.path }}" }
+        - name: content
+          extract_file: { file: "{{ steps.file }}", format: text }
+        - name: rows
+          javascript: |
+            // Comment and blank lines out; the first line left names the columns (sku;price;currency or with commas).
+            const lines = String(steps.content.text || "").split(/\r?\n/).filter((l) => l.trim() && !l.trim().startsWith("#"));
+            const sep = (lines[0] || "").includes(";") ? ";" : ",";
+            const head = (lines[0] || "").split(sep).map((h) => h.trim().toLowerCase());
+            const at = (n) => head.indexOf(n);
+            return { prices: lines.slice(1).map((l) => l.split(sep)).map((c) => ({
+              sku: String(c[at("sku")] || "").trim().toUpperCase(),
+              price: Number(String(c[at("price")] || "").replace(",", ".")),
+              currency: String(c[at("currency")] || "EUR").trim().toUpperCase(),
+            })).filter((p) => p.sku && p.price >= 0) };
+        - name: saved
+          postgres:
+            credential: shop_db
+            sql: >-
+              INSERT INTO supplier_prices (sku, price, currency, file, loaded_at)
+              SELECT p.sku, p.price, p.currency, :file, now() FROM jsonb_to_recordset(:prices::jsonb) AS p(sku text, price numeric, currency text)
+              ON CONFLICT (sku) DO UPDATE SET price = EXCLUDED.price, currency = EXCLUDED.currency, file = EXCLUDED.file, loaded_at = now()
+            params: { file: "{{ item.name }}", prices: "{{ to_json(steps.rows.prices) }}" }
+          retry: { attempts: 3, wait: 1m }
+        - name: done
+          storage: { action: move, credential: supplier_sftp, path: "{{ item.path }}", to: '{{ "done/" & item.name }}' }
+  - name: stock
+    postgres: { credential: shop_db, sql: "SELECT sku, qty FROM stock ORDER BY sku", read_only: true }
+  - name: stock_file
+    convert: { format: csv, rows: "{{ steps.stock.rows }}", name: '{{ "stock-" & format_time(Now(), "%Y-%m-%d") & ".csv" }}' }
+  - name: sent
+    storage: { action: write, credential: supplier_sftp, path: '{{ "incoming/" & steps.stock_file.name }}', file: "{{ steps.stock_file }}", overwrite: true }
+    retry: { attempts: 3, wait: 1m }

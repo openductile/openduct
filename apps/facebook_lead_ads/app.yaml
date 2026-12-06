@@ -1,0 +1,115 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Facebook Lead Ads: written by hand from Meta's Marketing API documentation (read 2026-12-04, Graph API v27.0):
+# Lead Ads - Retrieving Leads (updated 2026-05-21: GET /{lead_id}, GET /{form_id}/leads and /{ad_id}/leads with
+# fields and filtering on time_created, the leadgen webhook), Meta Webhooks for Lead Ads (updated 2026-05-21: the
+# page object's leadgen field, POST /{page_id}/subscribed_apps?subscribed_fields=leadgen, the permissions), Lead Ads
+# (App Review), Graph API Access Levels, Webhooks Getting Started (hub.verify_token, X-Hub-Signature-256) and the
+# Ad Leads reference (error codes). Labels and descriptions are our own words.
+format: 2
+app: facebook_lead_ads
+name: Facebook Lead Ads
+category: marketing
+description: "The leads your Facebook and Instagram lead ads collect: each new one as it comes in, read with every answer, and the leads of a form or an ad."
+docs: https://developers.facebook.com/docs/marketing-api/guides/lead-ads/retrieving
+hosts: [graph.facebook.com]
+# Graph API v27.0, or the version the credential names.
+base_url: 'https://graph.facebook.com/{{ If(And(Not(IsBlank(credential.api_version)), IsMatch(credential.api_version, "^v[0-9]+\.[0-9]$", "Contains")), credential.api_version, "v27.0") }}'
+sign_in:
+  - id: facebook_lead_ads
+    label: "A Page access token (from your business's system user)"
+    fields:
+      - { name: access_token, label: "The Page's access token, from a system user of your business with the Page and the app", secret: true }
+      - { name: app_secret, label: "Your Meta app's secret (App settings, Basic), to check that new leads come from Meta", secret: true, optional: true }
+      - { name: verify_token, label: "A verify token of your own, given to the app's webhook settings too", secret: true, optional: true }
+      - { name: api_version, label: "The Graph API version, such as v27.0 (v27.0 when empty)", optional: true }
+    headers: { Authorization: "Bearer {{ credential.access_token }}" }
+error: "type(value) == map && has(value.error) && type(value.error) == map && has(value.error.message) ? value.error.message : (status >= 400 ? 'Meta refused it' : null)"
+default_action: get_lead
+actions:
+  get_lead:
+    label: Read a lead
+    description: >-
+      A lead with every answer: as a list of name and value, and - when the form keeps Meta's own field names - its
+      email, phone number and names by themselves. With the form, the ad and when it was sent.
+    method: GET
+    path: "/{{ input.lead_id }}"
+    inputs:
+      - { name: lead_id, label: "The lead's id (leadgen_id in a new lead)", required: true }
+    query: { fields: "created_time,id,ad_id,form_id,field_data" }
+    result: >-
+      cel.bind(fd, has(value.field_data) ? value.field_data : [],
+        {'id': value.id, 'created_time': has(value.created_time) ? value.created_time : null,
+         'ad_id': has(value.ad_id) ? value.ad_id : null, 'form_id': has(value.form_id) ? value.form_id : null,
+         'answers': fd.map(f, {'name': f.name, 'value': has(f.values) ? f.values.join(', ') : ''}),
+         'email': fd.exists(f, f.name == 'email') ? fd.filter(f, f.name == 'email')[0].values.join(', ') : null,
+         'phone_number': fd.exists(f, f.name == 'phone_number') ? fd.filter(f, f.name == 'phone_number')[0].values.join(', ') : null,
+         'full_name': fd.exists(f, f.name == 'full_name') ? fd.filter(f, f.name == 'full_name')[0].values.join(', ') : null,
+         'first_name': fd.exists(f, f.name == 'first_name') ? fd.filter(f, f.name == 'first_name')[0].values.join(', ') : null,
+         'last_name': fd.exists(f, f.name == 'last_name') ? fd.filter(f, f.name == 'last_name')[0].values.join(', ') : null,
+         'field_data': fd})
+    output: { id: text, created_time: text, ad_id: text, form_id: text, answers: list, email: text, phone_number: text, full_name: text, first_name: text, last_name: text, field_data: list }
+  list_leads:
+    label: List the leads of a form or an ad
+    description: >-
+      The leads a lead form (or one ad) collected, every page, each with its answers as Read a lead gives them; only
+      those after a time, if you say. A form used by many ads holds the leads of them all.
+    method: GET
+    path: "/{{ Coalesce(input.form_id, input.ad_id) }}/leads"
+    inputs:
+      - { name: form_id, label: "The lead form's id" }
+      - { name: ad_id, label: "Or the ad's id" }
+      - { name: after, label: "Only leads sent after this time (such as 2026-12-01T00:00:00Z)" }
+    query:
+      fields: "created_time,id,ad_id,form_id,field_data"
+      limit: "100"
+      filtering: '{{ If(IsBlank(input.after), Blank(), to_json([{ field: "time_created", operator: "GREATER_THAN", value: to_unix(input.after) }])) }}'
+    items: >-
+      has(value.data) ? value.data.map(l, cel.bind(fd, has(l.field_data) ? l.field_data : [],
+        {'id': l.id, 'created_time': has(l.created_time) ? l.created_time : null,
+         'ad_id': has(l.ad_id) ? l.ad_id : null, 'form_id': has(l.form_id) ? l.form_id : null,
+         'answers': fd.map(f, {'name': f.name, 'value': has(f.values) ? f.values.join(', ') : ''}),
+         'email': fd.exists(f, f.name == 'email') ? fd.filter(f, f.name == 'email')[0].values.join(', ') : null,
+         'phone_number': fd.exists(f, f.name == 'phone_number') ? fd.filter(f, f.name == 'phone_number')[0].values.join(', ') : null,
+         'full_name': fd.exists(f, f.name == 'full_name') ? fd.filter(f, f.name == 'full_name')[0].values.join(', ') : null})) : []
+    next: "has(value.paging) && has(value.paging.next) && has(value.paging.cursors) ? {'after': value.paging.cursors.after} : null"
+    max_pages: 50
+    output: { id: text, created_time: text, ad_id: text, form_id: text, answers: list, email: text, phone_number: text, full_name: text }
+  install_on_page:
+    label: Send a Page's new leads to the app
+    description: >-
+      Installs your Meta app on the Page for its leadgen news, so Meta sends each new lead to the app's webhook
+      (once per Page; the credential's token must be the Page's own).
+    write: true
+    method: POST
+    path: "/{{ input.page_id }}/subscribed_apps"
+    inputs:
+      - { name: page_id, label: "The Page's id", required: true }
+    query: { subscribed_fields: leadgen }
+    output: { success: boolean }
+triggers:
+  new_lead:
+    label: A new lead
+    description: >-
+      Each lead a lead form on the Page collects, as Meta sends it - its id, the form, the ad and the Page - signed
+      with the app's secret. Read a lead gives its answers.
+    webhook:
+      confirm: { token: "query['hub.verify_token']", field: verify_token, answer: "query['hub.challenge']" }
+      signature: { header: x-hub-signature-256, prefix: "sha256=" }
+      secret: app_secret
+      # A delivery holds the Pages' news in entry[], each with its changes; the leadgen ones are the leads (the
+      # first ten Pages of one delivery: one business's Pages come one to an entry).
+      events: >-
+        cel.bind(per, value.entry.map(e, has(e.changes) ? e.changes.filter(c, c.field == 'leadgen').map(c, {
+            'leadgen_id': string(c.value.leadgen_id), 'page_id': has(c.value.page_id) ? string(c.value.page_id) : string(e.id),
+            'form_id': has(c.value.form_id) ? string(c.value.form_id) : null, 'ad_id': has(c.value.ad_id) ? string(c.value.ad_id) : null,
+            'adgroup_id': has(c.value.adgroup_id) ? string(c.value.adgroup_id) : null,
+            'created_time': has(c.value.created_time) ? c.value.created_time : null}) : []),
+          (size(per) > 0 ? per[0] : []) + (size(per) > 1 ? per[1] : []) + (size(per) > 2 ? per[2] : []) + (size(per) > 3 ? per[3] : [])
+          + (size(per) > 4 ? per[4] : []) + (size(per) > 5 ? per[5] : []) + (size(per) > 6 ? per[6] : []) + (size(per) > 7 ? per[7] : [])
+          + (size(per) > 8 ? per[8] : []) + (size(per) > 9 ? per[9] : []))
+      id: item.leadgen_id
+      setup: >-
+        In your Meta app's Webhooks settings, choose Page, give the workflow's address as the callback URL and the
+        credential's verify token, and subscribe to the leadgen field. Then install the app on the Page once (Send a
+        Page's new leads to the app).

@@ -1,0 +1,127 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Firebase Realtime Database: written by hand from Google's REST reference for it
+# (https://firebase.google.com/docs/reference/rest/database), its guides on signing in, reading and saving
+# (https://firebase.google.com/docs/database/rest/auth, /retrieve-data, /save-data) and on database addresses
+# (https://firebase.google.com/docs/database/locations) - CC BY 4.0, last updated 2026-11-18, read 2026-11-28.
+format: 2
+app: firebase_realtime_database
+name: Firebase Realtime Database
+category: database
+description: Data in a Firebase Realtime Database, read, queried, written, pushed, changed and removed by its path.
+docs: "https://firebase.google.com/docs/reference/rest/database"
+# Each database has an address of its own, given with each step: no request goes to the base address.
+hosts: ["*.firebaseio.com", "*.firebasedatabase.app", firebaseio.com]
+base_url: "https://firebaseio.com"
+sign_in:
+  - id: firebase_realtime_database
+    label: Sign in with Google
+    oauth2:
+      authorize: https://accounts.google.com/o/oauth2/v2/auth
+      token: https://oauth2.googleapis.com/token
+      scopes: [https://www.googleapis.com/auth/userinfo.email, https://www.googleapis.com/auth/firebase.database]
+      extra: { access_type: offline, prompt: consent }
+    headers:
+      Authorization: 'Bearer {{ credential.access_token }}'
+default_action: push_data
+actions:
+  get_data:
+    label: "Read a path"
+    description: "What is kept at a path of the database: a value, or a record of what is under it. Only its keys, when asked for the shallow answer."
+    method: GET
+    path: '/{{ input.path }}.json'
+    by: { firebase_realtime_database: { url: '{{ input.database }}/{{ input.path }}.json' } }
+    inputs:
+      - &database { name: database, label: "The database's address, such as https://shop-default-rtdb.firebaseio.com (or https://shop.europe-west1.firebasedatabase.app)", required: true }
+      - &path { name: path, label: "The path, such as users/ann/name (no slash at either end)", required: true }
+      - { name: shallow, label: "Only the keys under it (each with true), not what they hold", kind: boolean }
+    query: { shallow: '{{ input.shallow }}' }
+    result: "{'value': value}"
+    output: &value { value: record }
+  query_children:
+    label: "Query a path's children"
+    description: "The children of a path in the order of a child key, their own key or their value, between two values, equal to one, or only the first or last so many; each with its key, in no particular order."
+    method: GET
+    path: '/{{ input.path }}.json'
+    by: { firebase_realtime_database: { url: '{{ input.database }}/{{ input.path }}.json' } }
+    inputs:
+      - *database
+      - *path
+      - { name: order_by, label: "In the order of: a child key such as height (or dimensions/height), $key or $value", required: true }
+      - { name: equal_to, label: "Only those equal to this, written as JSON: 3, or \"ann\" in quotes" }
+      - { name: start_at, label: "From this on, written as JSON: 3, or \"a\" in quotes" }
+      - { name: end_at, label: "Up to this, written as JSON: 9, or \"m\" in quotes" }
+      - { name: limit_to_first, label: "Only the first so many", kind: number }
+      - { name: limit_to_last, label: "Only the last so many", kind: number }
+    query:
+      orderBy: '{{ If(IsBlank(input.order_by), Blank(), ("""" & input.order_by) & """") }}'
+      equalTo: '{{ input.equal_to }}'
+      startAt: '{{ input.start_at }}'
+      endAt: '{{ input.end_at }}'
+      limitToFirst: '{{ input.limit_to_first }}'
+      limitToLast: '{{ input.limit_to_last }}'
+    items: "type(value) == map ? value.map(k, {'key': k, 'value': value[k]}) : []"
+    output: { key: text, value: record }
+  set_data:
+    label: "Write a path"
+    description: "Puts a value or a record at a path, in place of whatever was there."
+    write: true
+    method: PUT
+    path: '/{{ input.path }}.json'
+    by: { firebase_realtime_database: { url: '{{ input.database }}/{{ input.path }}.json' } }
+    inputs:
+      - *database
+      - *path
+      - { name: data, label: "What to put there: a record (such as first: Ann, last: Example), a text, a number or true/false", required: true }
+    send: '{{ input.data }}'
+    result: "{'value': value}"
+    output: *value
+  push_data:
+    label: "Add a child to a path"
+    description: "Adds a new child under a path with a key Firebase makes, as a list is added to; gives the key."
+    write: true
+    method: POST
+    path: '/{{ input.path }}.json'
+    by: { firebase_realtime_database: { url: '{{ input.database }}/{{ input.path }}.json' } }
+    inputs:
+      - *database
+      - *path
+      - { name: data, label: "The child: a record, such as user_id: ann, text: Ahoy!", required: true, kind: record }
+    send: '{{ input.data }}'
+    output: { name: text }
+  update_data:
+    label: "Change some children of a path"
+    description: "Writes the children named, and leaves the others at the path as they are."
+    write: true
+    method: PATCH
+    path: '/{{ input.path }}.json'
+    by: { firebase_realtime_database: { url: '{{ input.database }}/{{ input.path }}.json' } }
+    inputs:
+      - *database
+      - *path
+      - { name: data, label: "The children to write, as a record (such as last: Jones)", required: true, kind: record }
+    send: '{{ input.data }}'
+    result: "{'value': value}"
+    output: *value
+  delete_data:
+    label: "Remove a path"
+    description: "Removes what is kept at a path, with everything under it."
+    write: true
+    method: DELETE
+    path: '/{{ input.path }}.json'
+    by: { firebase_realtime_database: { url: '{{ input.database }}/{{ input.path }}.json' } }
+    inputs: [*database, *path]
+    result: "{'deleted': true}"
+    output: { deleted: boolean }
+triggers:
+  new_child:
+    label: "A new child under a path"
+    description: "Each child added under a path - an item pushed to a list - asked for every few minutes."
+    inputs:
+      - { name: database, label: "The database's address, such as https://shop-default-rtdb.firebaseio.com", required: true }
+      - { name: path, label: "The path, such as orders (no slash at either end)", required: true }
+    poll:
+      action: query_children
+      input: { database: '{{ input.database }}', path: '{{ input.path }}', order_by: "$key", limit_to_last: 100 }
+      id: item.key
+      every: 5m

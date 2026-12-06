@@ -3,7 +3,7 @@
 
 //! OpenDuct's own log, kept on disk as OpenTelemetry log records: OTLP JSON Lines, each line one
 //! `ExportLogsServiceRequest` holding one record - the form OpenTelemetry's file exporter writes and the Collector's
-//! `otlpjsonfile` receiver reads. A file a day (UTC), `openduct-YYYY-MM-DD.jsonl`, in the log directory; the oldest
+//! `otlp_json_file` receiver reads. A file a day (UTC), `openduct-YYYY-MM-DD.jsonl`, in the log directory; the oldest
 //! go once more than the days kept are there. A thread of its own writes them, so logging never waits on the disk:
 //! when it falls more than [`QUEUE`] records behind, records are dropped (and the next one written says how many).
 
@@ -78,6 +78,75 @@ impl OtlpFile {
             resource: Arc::new(resource),
         })
     }
+}
+
+/// The directory, inside the log's, that runs' traces are kept in.
+#[cfg(feature = "studio")]
+pub(crate) const TRACES: &str = "traces";
+
+/// Keeps each workflow run as an OpenTelemetry trace: OTLP JSON Lines in `<log directory>/traces`, a file a day,
+/// each line one `ExportTraceServiceRequest` holding one run - written and pruned as the log's own files are, by a
+/// thread of its own, so a run never waits on the disk.
+#[cfg(feature = "studio")]
+pub(crate) fn keep_traces(files: &LogFiles) {
+    let dir = files.dir.join(TRACES);
+    if let Err(e) = std::fs::create_dir_all(&dir) {
+        eprintln!("openduct: cannot keep traces in {}: {e}", dir.display());
+        return;
+    }
+    let (queue, waiting) = sync_channel::<String>(QUEUE);
+    let dropped = Arc::new(AtomicU64::new(0));
+    let (lost, keep) = (Arc::clone(&dropped), files.keep_days);
+    let spawned = std::thread::Builder::new()
+        .name("openduct-traces".to_owned())
+        .spawn(move || write_all(&dir, keep, &waiting, &lost));
+    if let Err(e) = spawned {
+        eprintln!("openduct: cannot start the traces' writer: {e}");
+        return;
+    }
+    let resource = json!({ "attributes": [
+        attribute("service.name", &json!({ "stringValue": "openduct" })),
+        attribute("service.version", &json!({ "stringValue": env!("CARGO_PKG_VERSION") })),
+        attribute("service.instance.id", &json!({ "stringValue": files.instance })),
+    ] });
+    openduct_flow::traces::keep_in(resource, move |line| {
+        if queue.try_send(line).is_err() {
+            let lost = dropped.fetch_add(1, Ordering::Relaxed) + 1;
+            // Said now and then, not for each: the disk is behind.
+            if lost.is_power_of_two() {
+                tracing::warn!(lost, "traces are being dropped: the disk is behind");
+            }
+        }
+    });
+}
+
+/// Keeps each workflow run's lineage as OpenLineage events: one event a line in `<log directory>/lineage`, a file
+/// a day - written and pruned as the log's own files are.
+#[cfg(feature = "studio")]
+pub(crate) fn keep_lineage(files: &LogFiles) {
+    let dir = files.dir.join("lineage");
+    if let Err(e) = std::fs::create_dir_all(&dir) {
+        eprintln!("openduct: cannot keep lineage in {}: {e}", dir.display());
+        return;
+    }
+    let (queue, waiting) = sync_channel::<String>(QUEUE);
+    let dropped = Arc::new(AtomicU64::new(0));
+    let (lost, keep) = (Arc::clone(&dropped), files.keep_days);
+    let spawned = std::thread::Builder::new()
+        .name("openduct-lineage".to_owned())
+        .spawn(move || write_all(&dir, keep, &waiting, &lost));
+    if let Err(e) = spawned {
+        eprintln!("openduct: cannot start the lineage's writer: {e}");
+        return;
+    }
+    openduct_flow::lineage::keep_in("openduct", move |line| {
+        if queue.try_send(line).is_err() {
+            let lost = dropped.fetch_add(1, Ordering::Relaxed) + 1;
+            if lost.is_power_of_two() {
+                tracing::warn!(lost, "lineage events are being dropped: the disk is behind");
+            }
+        }
+    });
 }
 
 fn attribute(key: &str, value: &Json) -> Json {

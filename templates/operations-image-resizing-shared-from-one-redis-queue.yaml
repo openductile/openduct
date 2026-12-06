@@ -1,0 +1,59 @@
+format: 2
+name: Share image resizing across several machines from one Redis queue
+description: >-
+  Your site or app pushes each uploaded image onto one Redis list (resize:jobs) - its id, its path in the shared
+  images folder and the widths wanted. This workflow is a worker: every 30 seconds it takes up to ten jobs from the
+  list, one at a time, and makes each width as a WebP with libvips, beside the original. Run it on as many machines as
+  the work needs: Redis gives each job to exactly one of them, so a busy afternoon is shared, a machine that stops
+  only leaves its jobs for the others, and adding one needs no change. Each job done goes to resize:done for your app
+  to pick up, and one that could not be resized to resize:failed with the reason. Nothing is sent to a model. Needs: a Redis credential called queue; and, on each machine, OpenDuct
+  started with --allow-commands, --command vipsthumbnail=/usr/bin/vipsthumbnail and --files-root images=<the shared
+  images folder>.
+category: Operations
+trigger:
+  schedule: { every: 30s }
+sample:
+  scheduled_at: "2026-12-04T09:15:00Z"
+steps:
+  - name: worked
+    for_each:
+      items: "{{ Sequence(10) }}"
+      steps:
+        - name: job
+          redis: { action: pop, credential: queue, key: "resize:jobs" }
+          retry: { attempts: 3, wait: 5s }
+        - name: has_job
+          if:
+            when: "{{ steps.job.found }}"
+            then:
+              - name: sizes
+                for_each:
+                  items: "{{ Coalesce(steps.job.value.widths, [320, 800, 1600]) }}"
+                  steps:
+                    # 800x: 800 pixels wide, as tall as the picture needs; %s is the original's name.
+                    - name: resized
+                      command:
+                        program: vipsthumbnail
+                        root: images
+                        args:
+                          - "{{ steps.job.value.path }}"
+                          - "--size"
+                          - '{{ Text(item) & "x" }}'
+                          - "-o"
+                          - '{{ "%s-" & Text(item) & ".webp[Q=82,strip]" }}'
+                        timeout: 2m
+                        sample: { exit_code: 0, stdout: "", stderr: "" }
+                      on_error: continue
+              - name: outcome
+                set:
+                  failed: "{{ Filter(steps.sizes, Not(IsBlank(resized.error))) }}"
+              # A job that did not resize goes to resize:failed with the reason, never back into the queue for ever.
+              - name: told
+                redis:
+                  action: push
+                  credential: queue
+                  key: '{{ If(CountRows(steps.outcome.failed) = 0, "resize:done", "resize:failed") }}'
+                  value: >-
+                    {{ { id: steps.job.value.id, path: steps.job.value.path, widths: Coalesce(steps.job.value.widths, [320, 800, 1600]),
+                    error: If(CountRows(steps.outcome.failed) = 0, Blank(), First(steps.outcome.failed).resized.error), at: Now() } }}
+                retry: { attempts: 3, wait: 5s }

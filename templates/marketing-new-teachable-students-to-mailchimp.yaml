@@ -1,0 +1,54 @@
+format: 2
+name: Add new Teachable students to a Mailchimp audience
+description: >-
+  Each time someone enrols in one of your Teachable courses - bought it, got it free or was added by hand - they are
+  added to your Mailchimp audience with their first and last name, so your newsletter and course announcements
+  reach every student without exporting lists. Only the fields Mailchimp needs are passed on: email, first name and
+  last name. Students who told Teachable they want no marketing emails are left out, and by default Mailchimp sends
+  the new contact a confirmation email first (set confirm to false to add them as subscribed when your school's
+  sign-up already asks). A student already in the audience is left as they are. Nothing is sent to a model. Needs: a
+  Teachable credential called teachable (its webhook token, with a Teachable webhook for Enrollment.created pointed
+  at this workflow), and a Mailchimp credential called mailchimp.
+category: Marketing
+trigger:
+  teachable: { when: school_event, credential: teachable, events: Enrollment.created }
+# What a test runs on: one event of a Teachable webhook's delivery.
+sample:
+  type: Enrollment.created
+  id: 98001
+  created: "2026-12-04T09:30:05+00:00"
+  object:
+    id: 66001
+    user_id: 880011
+    course_id: 2101
+    enrolled_at: "2026-12-04T09:30:01Z"
+    user: { id: 880011, name: Ana Example, email: ana@mail.example, unsubscribe_from_marketing_emails: false }
+    course: { id: 2101, name: Sourdough at home }
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the Mailchimp audience's id (Audience → Settings → Audience name and defaults), and
+      # whether Mailchimp asks each new contact to confirm first.
+      audience_id: '{{ "a1b2c3d4e5" }}'
+      confirm: "{{ true }}"
+  - where: '{{ And(value.type = "Enrollment.created", coalesce(value.object.user.email, "") <> "", Not(coalesce(value.object.user.unsubscribe_from_marketing_emails, false))) }}'
+  # Only what Mailchimp needs.
+  - name: student
+    set:
+      email: "{{ lower(trim(value.object.user.email)) }}"
+      first_name: '{{ First(Split(trim(coalesce(value.object.user.name, "")), " ")) }}'
+      last_name: >-
+        {{ trim(Mid(trim(coalesce(value.object.user.name, "")),
+           Len(First(Split(trim(coalesce(value.object.user.name, "")), " "))) + 1, 200)) }}
+  - name: contact
+    mailchimp:
+      action: add_contact
+      credential: mailchimp
+      list_id: "{{ steps.settings.audience_id }}"
+      email: "{{ steps.student.email }}"
+      status: '{{ If(steps.settings.confirm, "pending", "subscribed") }}'
+      first_name: "{{ steps.student.first_name }}"
+      last_name: "{{ steps.student.last_name }}"
+    retry: { attempts: 3, wait: 30s }
+    # Mailchimp refuses a contact already in the audience: that student is left as they are.
+    on_error: continue

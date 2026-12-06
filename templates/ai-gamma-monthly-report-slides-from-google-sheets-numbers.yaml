@@ -1,0 +1,132 @@
+format: 2
+name: Monthly report slides drafted in Gamma from your numbers
+description: >-
+  On the first of each month, last month's figures are read from your Google Sheet - revenue, orders, new
+  customers and costs, one row a month - and set beside the month before and the same month last year. An AI agent
+  writes the month's story from them, slide by slide: what went well, what did not, why it matters and what to do
+  next, in plain words. Gamma then drafts the deck from that story (in your theme, with a PDF copy), and you get an
+  email with the link to the deck, ready for you to check and edit before you share it. Only the monthly totals go
+  to the model and to Gamma: no names, customers or emails. Needs: a Google Sheets credential called google_sheets,
+  an AI credential called model, a Gamma credential called gamma (an API key; drafts spend Gamma credits), and a
+  Gmail credential called gmail. The sheet's columns, from A: Month (such as 2026-11), Revenue, Orders, New
+  customers, Costs.
+category: AI
+trigger:
+  schedule: { every: month, on: [1], at: "07:00", timezone: Europe/London }
+# What a test runs on: an event as this trigger gives it.
+sample:
+  scheduled_at: "2026-12-01T07:00:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own.
+      # The sheet and its range, your currency, your Gamma theme (List themes gives its id; empty for Gamma's), and
+      # who gets the deck.
+      spreadsheet_id: '{{ "1aBcExampleSheetId0000000000000000000000000" }}'
+      range: '{{ "Monthly!A1:E200" }}'
+      business: '{{ "Harbour Home" }}'
+      currency: '{{ "GBP" }}'
+      theme_id: '{{ "" }}'
+      to: '{{ "ana@harbourhome.example" }}'
+  - name: sheet
+    google_sheets: { action: read_rows, credential: google_sheets, spreadsheet_id: "{{ steps.settings.spreadsheet_id }}", range: "{{ steps.settings.range }}" }
+    retry: { attempts: 3, wait: 30s }
+  - name: months
+    set:
+      rows: >-
+        {{ ForAll(Filter(Coalesce(steps.sheet, []) As r, regex_match(Text(Coalesce(Index(r, 1), "")), "^[0-9]{4}-[0-9]{2}")) As r,
+           { month: Left(Text(Index(r, 1)), 7), revenue: Value(Coalesce(Index(r, 2), "0")), orders: Value(Coalesce(Index(r, 3), "0")),
+             new_customers: Value(Coalesce(Index(r, 4), "0")), costs: Value(Coalesce(Index(r, 5), "0")) }) }}
+      # Last month, the month before it, and the same month a year earlier, as 2026-11.
+      last: '{{ format_time(add_time(parse_time(format_time(parse_time(value.scheduled_at), "%Y-%m-01"), "%Y-%m-%d"), -1, "days"), "%Y-%m") }}'
+  - name: around
+    set:
+      before: '{{ format_time(add_time(parse_time(steps.months.last & "-01", "%Y-%m-%d"), -1, "days"), "%Y-%m") }}'
+      year_ago: '{{ Text(Value(Left(steps.months.last, 4)) - 1) & Right(steps.months.last, 3) }}'
+  - name: figures
+    set:
+      this: "{{ First(Filter(steps.months.rows As m, m.month = steps.months.last)) }}"
+      prev: "{{ First(Filter(steps.months.rows As m, m.month = steps.around.before)) }}"
+      year: "{{ First(Filter(steps.months.rows As m, m.month = steps.around.year_ago)) }}"
+      trend: '{{ Concat(LastN(Filter(steps.months.rows As m, m.month <= steps.months.last), 12), month & ": " & Text(revenue, "#,##0"), "; ") }}'
+  - where: "{{ Not(IsBlank(steps.figures.this)) }}"
+  - name: label
+    set:
+      month: '{{ format_time(parse_time(steps.months.last & "-01", "%Y-%m-%d"), "%B %Y") }}'
+  # Only the monthly totals go to the model.
+  - name: story
+    agent:
+      credential: model
+      instructions: >-
+        You write a small business's monthly report as a slide-by-slide story for its owners: 6 to 8 slides. Open with
+        the month in one sentence, then revenue, orders and the average order, new customers, costs and what is left,
+        the trend over the year, and close with three things to do next month. Use the figures exactly as given,
+        compare with the month before and the same month last year when given, and say plainly why a change matters.
+        Short sentences, no jargon, nothing made up.
+      input: >-
+        {{ "Business: " & steps.settings.business & ". Month: " & steps.label.month & ". Currency: " & steps.settings.currency & "." & Char(10) &
+           "This month: revenue " & Text(steps.figures.this.revenue, "#,##0") & ", orders " & steps.figures.this.orders &
+           ", new customers " & steps.figures.this.new_customers & ", costs " & Text(steps.figures.this.costs, "#,##0") & "." & Char(10) &
+           If(IsBlank(steps.figures.prev), "No figures for the month before.", "Month before: revenue " & Text(steps.figures.prev.revenue, "#,##0") &
+             ", orders " & steps.figures.prev.orders & ", new customers " & steps.figures.prev.new_customers & ", costs " & Text(steps.figures.prev.costs, "#,##0") & ".") & Char(10) &
+           If(IsBlank(steps.figures.year), "No figures for the same month last year.", "Same month last year: revenue " & Text(steps.figures.year.revenue, "#,##0") &
+             ", orders " & steps.figures.year.orders & ", new customers " & steps.figures.year.new_customers & ", costs " & Text(steps.figures.year.costs, "#,##0") & ".") & Char(10) &
+           "Revenue by month: " & steps.figures.trend }}
+      output:
+        schema:
+          type: object
+          properties:
+            title: { type: string }
+            slides: { type: array, items: { type: object, properties: { heading: { type: string }, text: { type: string } }, required: [heading, text] } }
+          required: [title, slides]
+      max_turns: 2
+  - name: brief
+    set:
+      text: >-
+        {{ If(CountRows(Coalesce(steps.story.json.slides, [])) = 0, steps.story.text,
+           Concat(steps.story.json.slides, "# " & heading & Char(10) & text, Char(10) & Char(10))) }}
+  - name: deck
+    gamma:
+      action: create_generation
+      credential: gamma
+      prompt: "{{ steps.brief.text }}"
+      format: presentation
+      num_cards: "{{ Max(CountRows(Coalesce(steps.story.json.slides, [])), 6) }}"
+      title: '{{ Coalesce(steps.story.json.title, steps.settings.business & " - " & steps.label.month) }}'
+      instructions: One card for each slide heading given; keep every figure exactly as written; a simple chart where figures compare.
+      theme_id: '{{ If(Or(IsBlank(steps.settings.theme_id), steps.settings.theme_id = ""), Blank(), steps.settings.theme_id) }}'
+      export_as: pdf
+    retry: { attempts: 3, wait: 30s }
+  - name: drafting
+    wait: { until: '{{ Text(add_time(Now(), 4, "minutes")) }}' }
+  - name: draft
+    gamma: { action: get_generation, credential: gamma, generation_id: "{{ steps.deck.generationId }}" }
+    retry: { attempts: 3, wait: 30s }
+  - name: still_drafting
+    if:
+      when: '{{ steps.draft.status = "pending" }}'
+      then:
+        - name: more_time
+          wait: { until: '{{ Text(add_time(Now(), 10, "minutes")) }}' }
+        - name: draft_later
+          gamma: { action: get_generation, credential: gamma, generation_id: "{{ steps.deck.generationId }}" }
+          retry: { attempts: 3, wait: 30s }
+  - name: result
+    set:
+      done: "{{ Coalesce(steps.draft_later, steps.draft) }}"
+  - name: email
+    gmail:
+      action: send_email
+      credential: gmail
+      to: "{{ steps.settings.to }}"
+      subject: '{{ "Your " & steps.label.month & " report deck is drafted" }}'
+      text: >-
+        {{ If(steps.result.done.status = "completed",
+             "The " & steps.label.month & " report is drafted in Gamma, ready for you to check and edit:" & Char(10) & steps.result.done.gamma.gammaUrl &
+             If(IsBlank(steps.result.done.exportUrl), "", Char(10) & Char(10) & "A PDF copy (the link works for a while): " & steps.result.done.exportUrl) &
+             Char(10) & Char(10) & Coalesce(steps.result.done.result.summary, ""),
+             If(steps.result.done.status = "failed",
+               "Gamma could not draft the " & steps.label.month & " report: " & Coalesce(steps.result.done.error.message, "no reason given") & ".",
+               "Gamma is still drafting the " & steps.label.month & " report; it will be in your Gamma workspace shortly.")) &
+           Char(10) & Char(10) & "The story it was drafted from:" & Char(10) & Char(10) & steps.brief.text }}
+    retry: { attempts: 3, wait: 30s }

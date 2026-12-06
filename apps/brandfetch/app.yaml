@@ -1,0 +1,174 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Brandfetch, written by hand from the API descriptions its reference pages carry (docs.brandfetch.com/reference,
+# OpenAPI 3.0.1 on each page, read 2026-11-28): the Brand API, its batch, the Brand Context API, the Brand Search
+# API, the Transaction API and the viewer.
+format: 2
+app: brandfetch
+name: Brandfetch
+category: data
+description: A company's brand from Brandfetch - its logos, colors, fonts and company details by domain, ticker or ISIN, a written summary of what it does, a search by name, and the merchant behind a card transaction.
+docs: "https://docs.brandfetch.com/reference/brand-api"
+hosts: [api.brandfetch.io]
+base_url: "https://api.brandfetch.io"
+sign_in:
+  - id: brandfetch
+    label: "An API key (brands, summaries and transactions)"
+    fields:
+      - { name: api_key, label: "The API key (Brandfetch developer dashboard)", secret: true }
+    headers: { Authorization: 'Bearer {{ credential.api_key }}' }
+  - id: brandfetch_client
+    label: "A client ID (only the search by name)"
+    fields:
+      - { name: client_id, label: "The client ID (Brandfetch developer dashboard)" }
+    query: { c: '{{ credential.client_id }}' }
+# A refusal says what in message and names its reason in error (brand_not_found, quota_exceeded ...).
+error: >-
+  status >= 400 && type(value) == map && has(value.message)
+  ? value.message + (has(value.error) && type(value.error) == string ? ' (' + value.error + ')' : '')
+  : null
+default_action: get_brand
+actions:
+  get_brand:
+    label: "Get a brand"
+    description: "A company's brand from its domain, website address, email address, stock ticker, ISIN, crypto symbol or Brandfetch id: name, description, logos, colors, fonts, images, links and company details."
+    method: GET
+    path: '/v2/brands/{{ input.identifier }}'
+    timeout: 60
+    inputs:
+      - { name: identifier, label: "A domain (example.com), a website or email address on it, a ticker, an ISIN, a crypto symbol or a brand id", required: true }
+      - &palette { name: palette, label: "Also the brand's full color palette", kind: boolean }
+      - &typography { name: typography, label: "Also each font's foundry and type styles", kind: boolean }
+      - &cached { name: cached_only, label: "Only a brand Brandfetch already holds (free when it does not)", kind: boolean }
+      - &nsfw { name: allow_nsfw, label: "Also brands marked as adult content", kind: boolean }
+    query: &brand_query
+      palette: '{{ input.palette }}'
+      typography: '{{ input.typography }}'
+      cachedOnly: '{{ input.cached_only }}'
+      allowNsfw: '{{ input.allow_nsfw }}'
+    output: &brand_output
+      id: text
+      name: text
+      domain: text
+      claimed: boolean
+      description: text
+      longDescription: text
+      links: list
+      logo: text
+      symbol: text
+      icon: text
+      banner: text
+      logos: list
+      colors: list
+      fonts: list
+      images: list
+      qualityScore: number
+      company: record
+      isNsfw: boolean
+      urn: text
+      screenshot: text
+      palette: record
+  get_brand_by_domain:
+    label: "Get a brand by its domain"
+    description: "A company's brand from its domain only, never read as a ticker or a symbol of the same letters."
+    method: GET
+    path: '/v2/brands/domain/{{ input.domain }}'
+    timeout: 60
+    inputs:
+      - { name: domain, label: "The domain, such as example.com", required: true }
+      - *palette
+      - *typography
+      - *cached
+      - *nsfw
+    query: *brand_query
+    output: *brand_output
+  get_brand_by_ticker:
+    label: "Get a brand by its stock ticker"
+    description: "A listed company's or fund's brand from its stock or ETF ticker."
+    method: GET
+    path: '/v2/brands/ticker/{{ input.ticker }}'
+    timeout: 60
+    inputs:
+      - { name: ticker, label: "The ticker, such as NKE or QQQ", required: true }
+      - *palette
+      - *typography
+      - *cached
+      - *nsfw
+    query: *brand_query
+    output: *brand_output
+  get_brand_by_isin:
+    label: "Get a brand by its ISIN"
+    description: "A listed company's brand from its ISIN, the 12-character securities number."
+    method: GET
+    path: '/v2/brands/isin/{{ input.isin }}'
+    timeout: 60
+    inputs:
+      - { name: isin, label: "The ISIN, such as US6541061031", required: true }
+      - *palette
+      - *typography
+      - *cached
+      - *nsfw
+    query: *brand_query
+    output: *brand_output
+  get_brands:
+    label: "Get many brands at once"
+    description: "Up to 100 brands in one request: one result for each identifier, in the order sent, with the brand or why there is none. A brand found uses one credit; the others are free."
+    method: POST
+    path: /v2/brands/batch
+    timeout: 120
+    inputs:
+      - { name: identifiers, label: "Up to 100 domains, website or email addresses, tickers or ISINs, as a list - or records such as {\"type\": \"ticker\", \"value\": \"NKE\"}", kind: list, required: true }
+      - *palette
+      - *typography
+      - *cached
+      - *nsfw
+    send:
+      identifiers: '{{ input.identifiers }}'
+      palette: '{{ input.palette }}'
+      typography: '{{ input.typography }}'
+      cachedOnly: '{{ input.cached_only }}'
+      allowNsfw: '{{ input.allow_nsfw }}'
+    items: "has(value.results) ? value.results : []"
+    output: { identifier: text, status: number, brand: record, code: text, message: text }
+  get_brand_context:
+    label: "Get what a company does"
+    description: "A written summary of a company from its domain: its tagline, mission and description, what it offers and to whom, how it sounds and looks, and who it competes with - ready for an AI step."
+    method: GET
+    path: '/v2/context/{{ input.domain }}'
+    timeout: 120
+    inputs:
+      - { name: domain, label: "The domain, or a website or email address on it", required: true }
+      - *cached
+    query: { cachedOnly: '{{ input.cached_only }}' }
+    output: { meta: record, identity: record, positioning: record, brand: record, competition: record }
+  search_brands:
+    label: "Search brands by name"
+    description: "Brands whose name matches what was typed, each with its domain, icon and Brandfetch id: to turn a company's name into its domain. Needs a credential of the client ID kind; Brandfetch asks that these results are not stored."
+    method: GET
+    path: '/v2/search/{{ input.name }}'
+    inputs:
+      - { name: name, label: "The company's name, or its start", required: true }
+    items: "type(value) == list ? value : []"
+    output: { name: text, domain: text, icon: text, claimed: boolean, brandId: text }
+  identify_transaction:
+    label: "Identify a transaction's merchant"
+    description: "The brand of the merchant behind the text of a card or bank transaction, such as STARBUCKS 1523 OMAHA NE: its name, domain, logos, colors and company details."
+    method: POST
+    path: /v2/brands/transaction
+    timeout: 60
+    inputs:
+      - { name: transaction_label, label: "The transaction's text, as the statement shows it", required: true }
+      - { name: country_code, label: "The country it took place in, as a two-letter code such as US", required: true }
+    send: { transactionLabel: '{{ input.transaction_label }}', countryCode: '{{ input.country_code }}' }
+    output: *brand_output
+  check_key:
+    label: "Check the API key"
+    description: "Which key the credential holds, the organization it belongs to, and how many credits it has used of its quota."
+    method: GET
+    path: /v2/viewer
+    # A person's own session answers with their email: the step gives only the key's own details.
+    result: >-
+      {'type': has(value.type) ? value.type : null, 'id': has(value.id) ? value.id : null,
+       'name': has(value.name) ? value.name : null, 'createdAt': has(value.createdAt) ? value.createdAt : null,
+       'usage': has(value.usage) ? value.usage : null, 'organization': has(value.organization) ? value.organization : null}
+    output: { type: text, id: text, name: text, createdAt: text, usage: record, organization: record }

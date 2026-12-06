@@ -1,0 +1,83 @@
+format: 2
+name: Warn on ntfy when a machine's last Restic backup is more than a day old
+description: >-
+  Every morning the Restic repository is asked for each machine's latest snapshot, and your phone gets an ntfy
+  warning only when something is wrong: "office-pc: last backup 3 days ago (Tue 01 Dec 01:30 UTC)", or "shop-server: no
+  backup at all" for a machine you listed that has never backed up. Machines backed up within the hours you allow
+  (26 by default, so a slow night is not an alarm) pass quietly. A repository that cannot be read - wrong password,
+  locked, unreachable - is a warning too, with restic's own words. Only the snapshots' times and machine names are
+  read; nothing is sent to a model. Needs: restic on the OpenDuct machine and OpenDuct started with --allow-commands
+  --command restic=<restic's path>, a bearer credential called restic holding the repository's password as its
+  token, and an ntfy credential called ntfy.
+category: Engineering
+trigger:
+  schedule: { every: day, at: "08:00", timezone: Europe/Berlin }
+# What a test runs on: an event as this trigger gives it.
+sample:
+  scheduled_at: "2026-12-04T07:00:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the repository, the machines that must back up (their host names, as restic
+      # records them), how many hours old the newest snapshot may be, and the ntfy topic.
+      repository: '{{ "sftp:backup@nas.home.example:/srv/restic/office" }}'
+      machines: '{{ ["shop-server", "office-pc", "nas"] }}'
+      max_hours: "{{ 26 }}"
+      topic: '{{ "backups-7f3k" }}'
+  - name: snapshots
+    command:
+      program: restic
+      args: ["snapshots", "--json", "--latest", "1"]
+      env: { RESTIC_REPOSITORY: "{{ steps.settings.repository }}" }
+      secrets: { RESTIC_PASSWORD: restic.token }
+      timeout: 5m
+      max_output: 8MB
+      fail_on_exit: false
+      sample:
+        exit_code: 0
+        stdout: >-
+          [{"time":"2026-12-04T02:30:11.204118+01:00","paths":["/srv/shop"],"hostname":"shop-server","username":"root","tags":["nightly"],"id":"4f2a9c1e7b3d5a6f8e9c0b1a2d3e4f5a6b7c8d9e0f1a2b3c4d5e6f7a8b9c0d1e"},
+          {"time":"2026-12-01T02:30:09.551201+01:00","paths":["/home/ana"],"hostname":"office-pc","username":"ana","tags":["nightly"],"id":"9e8d7c6b5a4f3e2d1c0b9a8f7e6d5c4b3a2f1e0d9c8b7a6f5e4d3c2b1a0f9e8d"}]
+        stderr: ""
+        ms: 3120
+  - name: unreadable
+    if:
+      when: "{{ steps.snapshots.exit_code <> 0 }}"
+      then:
+        - name: repository_warning
+          ntfy:
+            action: send
+            credential: ntfy
+            topic: "{{ steps.settings.topic }}"
+            title: Restic repository could not be read
+            message: '{{ "restic ended with exit code " & steps.snapshots.exit_code & ": " & Right(coalesce(steps.snapshots.stderr, ""), 1500) }}'
+            priority: 4
+            tags: '{{ ["warning"] }}'
+          retry: { attempts: 3, wait: 30s }
+        - name: stop_here
+          stop: {}
+  # Each machine's newest snapshot.
+  - name: newest
+    set:
+      machines: >-
+        {{ map(steps.settings.machines, m -> {host: m,
+             last: max(map(filter(coalesce(parse_json(steps.snapshots.stdout), []), s -> s.hostname = m), s -> to_unix(parse_time(s.time))))}) }}
+  - name: stale
+    set:
+      machines: >-
+        {{ filter(steps.newest.machines, x -> Or(IsBlank(x.last), (to_unix(Now()) - x.last) / 3600 > steps.settings.max_hours)) }}
+  - where: "{{ CountRows(steps.stale.machines) > 0 }}"
+  - name: warning
+    ntfy:
+      action: send
+      credential: ntfy
+      topic: "{{ steps.settings.topic }}"
+      title: '{{ If(CountRows(steps.stale.machines) = 1, "A backup is late", CountRows(steps.stale.machines) & " backups are late") }}'
+      message: >-
+        {{ join(map(steps.stale.machines, x -> x.host & ": " & If(IsBlank(x.last), "no backup at all",
+             "last backup " & If((to_unix(Now()) - x.last) / 3600 < 48, Text(Round((to_unix(Now()) - x.last) / 3600, 0)) & " hours",
+               Text(Round((to_unix(Now()) - x.last) / 86400, 0)) & " days") & " ago (" & format_time(from_unix(x.last), "%a %d %b %H:%M UTC") & ")")),
+           Char(10)) }}
+      priority: 4
+      tags: '{{ ["floppy_disk"] }}'
+    retry: { attempts: 3, wait: 30s }

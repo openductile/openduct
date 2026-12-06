@@ -1,0 +1,59 @@
+format: 2
+name: Your read-later links summed up each Sunday, from Raindrop.io
+description: >-
+  Every Sunday morning the links you saved in Raindrop.io that week are read - each page's own text - and a model
+  writes two lines on each: what it says and why it may matter to you. One email to yourself lists them all, newest
+  first, each with its link and tags, so the week's reading takes ten minutes and you open only what deserves more.
+  A page that cannot be read (a paywall, a video) is listed with its title alone. Needs: a Raindrop.io credential
+  called raindrop, an AI credential called model, and a Gmail sign-in called gmail.
+category: AI
+trigger:
+  schedule: { every: week, on: [sunday], at: "08:00", timezone: Europe/London }
+sample:
+  scheduled_at: "2026-12-06T08:00:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the collection (0 for all, its id is in its address) and where the email goes.
+      collection: "{{ 0 }}"
+      to: '{{ "you@example.com" }}'
+  - name: saved
+    raindrop: { action: list_bookmarks, credential: raindrop, collection_id: "{{ steps.settings.collection }}", sort: "-created" }
+    retry: { attempts: 3, wait: 30s }
+  - name: week
+    set:
+      links: '{{ FirstN(Filter(Coalesce(steps.saved, []), diff_time(Now(), created, "days") <= 7), 25) }}'
+  - where: "{{ CountRows(steps.week.links) > 0 }}"
+  - name: each
+    for_each:
+      items: "{{ steps.week.links }}"
+      steps:
+        - name: page
+          web: { url: "{{ item.link }}", format: text, max_chars: 8000 }
+          on_error: continue
+        - name: gist
+          if:
+            when: "{{ And(IsBlank(steps.page.error), Len(Coalesce(steps.page.text, \"\")) > 300) }}"
+            then:
+              - name: two_lines
+                ai:
+                  credential: model
+                  system: >-
+                    In two short lines: what this page says, and why a busy reader may care. Only what the text says.
+                  prompt: '{{ "Title: " & item.title & Char(10) & Left(steps.page.text, 8000) }}'
+                  max_tokens: 160
+                retry: { attempts: 2, wait: 30s }
+                on_error: continue
+        - name: line
+          set:
+            text: >-
+              {{ "- " & item.title & If(CountRows(Coalesce(item.tags, [])) = 0, "", "  [" & Concat(item.tags, Value, ", ") & "]") & Char(10) &
+              "  " & item.link & If(IsBlank(steps.two_lines.text), "", Char(10) & "  " & Substitute(steps.two_lines.text, Char(10), Char(10) & "  ")) }}
+  - name: sent
+    gmail:
+      action: send_email
+      credential: gmail
+      to: "{{ steps.settings.to }}"
+      subject: '{{ "Your reading this week: " & Text(CountRows(steps.week.links)) & " links" }}'
+      text: '{{ Concat(ForAll(steps.each As e, e.line.text), Value, Char(10) & Char(10)) }}'
+    retry: { attempts: 3, wait: 1m }

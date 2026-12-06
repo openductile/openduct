@@ -1,0 +1,47 @@
+format: 2
+name: Welcome new Patreon members in your Discord
+description: >-
+  When someone becomes a paying member of your Patreon, a welcome goes up in your Discord community's channel:
+  "Welcome Bo to the Studio tier!" - with their first name only, and the tier they joined. Free members are welcomed
+  too when you want ("to the community" when there is no tier). The member is read back from Patreon by their id
+  before anything is posted, so only a real pledge to your campaign is welcomed. Nothing is sent to a model. Needs: a
+  Patreon sign-in called patreon (the trigger set to your campaign's id; turning the workflow on registers it with
+  Patreon for new pledges), and a Discord
+  credential called discord (the channel's webhook address).
+category: Marketing
+# Change campaign_id to your campaign's id (the Patreon app's "List your campaigns" gives it).
+trigger:
+  patreon: { when: member_event, credential: patreon, campaign_id: "4410", events: "members:pledge:create" }
+# What a test runs on: a new pledge as Patreon sends it.
+sample:
+  event: "members:pledge:create"
+  id: 03ca69c3-ebea-4b9a-8fac-e4a837873254
+  type: member
+  attributes: { currently_entitled_amount_cents: 1200, full_name: Bo Example, last_charge_status: Paid, patron_status: active_patron }
+  relationships:
+    campaign: { data: { id: "4410", type: campaign } }
+    currently_entitled_tiers: { data: [{ id: "72", type: tier }] }
+    user: { data: { id: "9001", type: user } }
+steps:
+  - name: settings
+    set:
+      # Change these to your own: whether free members are welcomed too, and the name the welcome is posted as.
+      welcome_free: "{{ false }}"
+      posted_as: '{{ "Patreon" }}'
+  - name: member
+    patreon: { action: get_member, credential: patreon, member_id: "{{ value.id }}" }
+    retry: { attempts: 3, wait: 30s }
+  - where: '{{ Or(steps.member.patron_status = "active_patron", steps.settings.welcome_free) }}'
+  - name: welcome
+    set:
+      first_name: '{{ coalesce(First(Split(trim(coalesce(steps.member.full_name, "")), " ")), "") }}'
+      tier: '{{ If(CountRows(coalesce(steps.member.tiers, [])) = 0, "", First(steps.member.tiers).title) }}'
+  - name: posted
+    discord:
+      action: send
+      credential: discord
+      username: "{{ steps.settings.posted_as }}"
+      text: >-
+        {{ "Welcome " & If(steps.welcome.first_name = "", "our newest member", title(steps.welcome.first_name)) &
+           If(steps.welcome.tier = "", " to the community!", " to the " & steps.welcome.tier & " tier!") }}
+    retry: { attempts: 3, wait: 30s }

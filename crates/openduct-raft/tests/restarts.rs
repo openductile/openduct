@@ -95,6 +95,8 @@ async fn every_copy_holds(cluster: &Cluster, held: &[usize], when: &str) {
 /// starve each other of the time their leaders need to be heard, and drills failed there with "no broker leads the
 /// cluster" and partitions without a leader - on a throttled machine all ten fail together and all ten pass one
 /// after another. A drill is about one cluster's restarts, not about ten sharing a machine, so each waits its turn.
+/// This lock holds under `cargo test`, where the drills share one process. CI runs them with cargo-nextest, each
+/// in a process of its own, where it keeps nothing apart: there the `one-drill` group (.config/nextest.toml) does.
 static ONE_DRILL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 async fn alone() -> tokio::sync::MutexGuard<'static, ()> {
@@ -627,6 +629,22 @@ async fn the_word_changes_nothing_for_a_cluster_whose_copies_are_whole() {
     cluster.stop_all().await;
 }
 
+/// What each broker says of the cluster when a drill fails: whom it names as leading it, and why it is not ready.
+fn who_leads(cluster: &Cluster) -> String {
+    let said: Vec<String> = cluster
+        .running
+        .iter()
+        .map(|(id, r)| {
+            format!(
+                "broker {id} names {:?} and is {:?}",
+                r.coordinator(),
+                r.readiness().reasons()
+            )
+        })
+        .collect();
+    said.join("; ")
+}
+
 async fn becomes_ready(cluster: &Cluster, id: u64, when: &str) {
     let deadline = Instant::now() + Duration::from_secs(60);
     loop {
@@ -775,7 +793,8 @@ async fn a_broker_that_lost_its_copy_of_the_clusters_state_rebuilds_it_and_keeps
                 Ok(_) => break,
                 Err(e) => assert!(
                     Instant::now() < deadline,
-                    "broker {lost} back: the cluster never took a new topic: {e}"
+                    "broker {lost} back: the cluster never took a new topic: {e}; {}",
+                    who_leads(&cluster)
                 ),
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
@@ -816,7 +835,14 @@ async fn a_broker_that_does_not_know_what_it_holds_removes_nothing() {
     cluster.start(2).await;
     every_copy_holds(&cluster, &held, "the cluster back around the broker").await;
     becomes_ready(&cluster, 3, "the cluster's state rebuilt").await;
-    assert_eq!(partition_dirs(&cluster, 3), before);
+    // Every copy it had is still there. The cluster, whole again, may place another copy on it (2026-12-02, on a
+    // loaded runner: 59 folders after, the 58 before among them); that is the cluster at work, not a removal.
+    let after = partition_dirs(&cluster, 3);
+    let removed: Vec<_> = before.iter().filter(|dir| !after.contains(dir)).collect();
+    assert!(
+        removed.is_empty(),
+        "copies removed once the cluster came back: {removed:?}"
+    );
     cluster.stop_all().await;
 }
 

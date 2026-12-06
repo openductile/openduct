@@ -1,0 +1,242 @@
+format: 2
+name: A supplier's portal order filled in by Browser Use, and sent only once someone approves it
+description: >-
+  For suppliers who take orders only on their own web portal. When your purchasing system approves a purchase order
+  it calls this workflow, and Browser Use's agent opens the supplier's portal in a browser already signed in, fills
+  the order form with the order's lines, delivery date and address - and stops before sending it. Your purchasing
+  channel in Slack gets what the form now shows, with a warning when its total is not the order's, and a link to send
+  it or not. Approved, the same browser, still on the filled form, sends the order and reads the supplier's order
+  number back to the channel; turned down or unanswered, nothing is sent. The order's number, lines, delivery date,
+  delivery address and note (email addresses and phone numbers hidden) go to Browser Use's agent, which is run by a
+  model; no one's name, email or phone number does. Needs: a webhook call with the order (see the sample), a Browser
+  Use credential called browser_use and a Browser Use profile signed in to the portal once, and a Slack credential
+  called slack.
+category: Operations
+trigger:
+  # Change this to a long random text of your own: the purchasing system sends it as a bearer token.
+  webhook: { token: change-this-to-a-long-random-text }
+# What a test runs on: an approved purchase order as the purchasing system sends it.
+sample:
+  po_number: PO-2026-0418
+  supplier: Nordic Packaging
+  currency: EUR
+  deliver_by: "2026-12-18"
+  ship_to: Harbourworks Ltd, Dock Road 4, 20457 Hamburg
+  lines:
+    - { sku: BX-4020, description: "Shipping box 40x30x20, double wall", qty: 500, unit_price: 1.12 }
+    - { sku: TP-50, description: "Packing tape 50 mm, brown", qty: 48, unit_price: 2.35 }
+  total: 672.8
+  notes: Please deliver to gate 2. Questions to ana@harbourworks.example or +4915100000000.
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the portal's page for a new order, and the Browser Use profile signed in to it
+      # (in Browser Use: Dashboard - Profiles).
+      portal: '{{ "https://portal.nordicpackaging.example/orders/new" }}'
+      profile_id: '{{ "3f6c2a1e-8b4d-4c7a-9e21-5d0b7f3a9c14" }}'
+      channel: '{{ "#purchasing" }}'
+      # Seconds the filled form is kept open for the answer, at most 14400 (four hours); Browser Use bills it as
+      # browser time. The approval below waits a little less than this (its timeout).
+      keep_open: "{{ 7200 }}"
+      max_cost_usd: "{{ 5 }}"
+  - name: order
+    set:
+      total: "{{ fixed(value.total, 2) }}"
+      lines: >-
+        {{ Concat(value.lines As l, "- " & l.sku & " " & l.description & ": " & l.qty & " at " & fixed(l.unit_price, 2) &
+        " " & value.currency, Char(10)) }}
+      notes: >-
+        {{ regex_replace(regex_replace(Coalesce(value.notes, ""), "[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+[.][A-Za-z]{2,}", "[email]"),
+        "[+]?[0-9][0-9 ()/-]{7,}[0-9]", "[phone]") }}
+  - name: fill
+    browser_use:
+      action: start_run
+      credential: browser_use
+      profile_id: "{{ steps.settings.profile_id }}"
+      keep_alive: "{{ steps.settings.keep_open }}"
+      max_cost_usd: "{{ steps.settings.max_cost_usd }}"
+      task: >-
+        {{ "Open " & steps.settings.portal & ". The browser is signed in to the supplier's portal already; if it shows a
+        sign-in page instead, stop and say so - do not sign in or make an account." & Char(10) & Char(10) &
+        "On the page for a new order, fill in this purchase order." & Char(10) &
+        "Our reference (purchase order number): " & value.po_number & Char(10) &
+        "Delivery date: " & format_time(value.deliver_by, "%d %B %Y") & Char(10) &
+        "Deliver to: " & value.ship_to & Char(10) &
+        "Lines (product code, description, quantity, agreed unit price):" & Char(10) & steps.order.lines & Char(10) &
+        If(steps.order.notes = "", "", "Note for the supplier: " & steps.order.notes & Char(10)) & Char(10) &
+        "Find each product by its code. When a product, a quantity or the delivery date cannot be entered as given, do
+        not choose something else: stop and say what. Do not press any button that sends, places, submits, confirms or
+        pays for the order, and accept nothing on its behalf. When the form is filled, read back each field as the
+        form now shows it, and the order total it shows, then stop and leave the form open as it is." }}
+      output_schema:
+        type: object
+        properties:
+          ready: { type: boolean, description: "true when every field is filled as given and nothing was sent" }
+          total_shown: { type: number, description: "The order total the form shows" }
+          fields:
+            type: array
+            items:
+              type: object
+              properties: { label: { type: string }, value: { type: string } }
+              required: [label, value]
+          problem: { type: string, description: "What could not be done, if anything" }
+        required: [ready, fields]
+    retry: { attempts: 3, wait: 30s }
+  # Browser Use does not call back: its status is asked every 30 seconds, for up to 20 minutes.
+  - name: filling
+    for_each:
+      items: "{{ sequence(40) }}"
+      steps:
+        - name: fill_status
+          browser_use: { action: get_run_status, credential: browser_use, run_id: "{{ steps.fill.id }}" }
+          retry: { attempts: 3, wait: 10s }
+        - name: fill_wait
+          if:
+            when: '{{ Or(steps.fill_status.status = "queued", steps.fill_status.status = "dispatching", steps.fill_status.status = "running") }}'
+            then:
+              - wait: 30s
+  - name: filled
+    browser_use: { action: get_run, credential: browser_use, run_id: "{{ steps.fill.id }}" }
+    retry: { attempts: 3, wait: 10s }
+  - name: check
+    set:
+      ready: '{{ And(steps.filled.status = "completed", Coalesce(steps.filled.output.ready, false)) }}'
+      still_running: '{{ Or(steps.filled.status = "queued", steps.filled.status = "dispatching", steps.filled.status = "running") }}'
+      total_shown: '{{ If(IsBlank(steps.filled.output.total_shown), "", fixed(steps.filled.output.total_shown, 2)) }}'
+      fields: '{{ Concat(Coalesce(steps.filled.output.fields, []) As f, "- " & f.label & ": " & f.value, Char(10)) }}'
+      why: >-
+        {{ If(Not(IsBlank(steps.filled.output.problem)), steps.filled.output.problem,
+        If(Not(IsBlank(steps.filled.error)), steps.filled.error, Coalesce(steps.filled.result, "it did not finish in 20 minutes"))) }}
+  - name: unfilled
+    if:
+      when: "{{ Not(steps.check.ready) }}"
+      then:
+        - name: stopped
+          if:
+            when: "{{ steps.check.still_running }}"
+            then:
+              - browser_use: { action: cancel_run, credential: browser_use, run_id: "{{ steps.fill.id }}" }
+                retry: { attempts: 3, wait: 10s }
+                on_error: continue
+        - slack:
+            action: send
+            credential: slack
+            channel: "{{ steps.settings.channel }}"
+            text: >-
+              {{ ":warning: Purchase order *" & value.po_number & "* for " & value.supplier & " could not be filled in on
+              the supplier's portal, and nothing was sent: " & steps.check.why & Char(10) & "Place it by hand, or have
+              the purchasing system send it again." }}
+          retry: { attempts: 3, wait: 10s }
+        - stop: {}
+  - name: summary
+    set:
+      text: >-
+        {{ "What the form shows:" & Char(10) & steps.check.fields & Char(10) & Char(10) &
+        If(steps.check.total_shown = steps.order.total,
+        "Its total, " & value.currency & " " & steps.check.total_shown & ", is the order's.",
+        ":warning: The form shows a total of " & If(steps.check.total_shown = "", "nothing", value.currency & " " & steps.check.total_shown) &
+        "; the order says " & value.currency & " " & steps.order.total & ". Check the prices before you send it.") }}
+  - name: asked
+    slack:
+      action: send
+      credential: slack
+      channel: "{{ steps.settings.channel }}"
+      text: >-
+        {{ ":clipboard: Purchase order *" & value.po_number & "* for *" & value.supplier & "* is filled in on the
+        supplier's portal and waits for a yes before it is sent." & Char(10) & Char(10) & steps.summary.text & Char(10) &
+        Char(10) & "Send it, or not: " & links.decide }}
+    retry: { attempts: 3, wait: 10s }
+  - name: decide
+    approval:
+      title: "Send purchase order {{ value.po_number }} to {{ value.supplier }} ({{ value.currency }} {{ steps.order.total }})?"
+      description: "{{ steps.summary.text }}"
+      comment: true
+      # A little less than keep_open: past it the filled form is gone.
+      timeout: 110m
+      on_timeout: continue
+  - name: answer
+    switch:
+      cases:
+        - label: approved
+          when: '{{ steps.decide.decision = "approved" }}'
+          steps:
+            # Not tried again on a failure: a second try could place the order twice.
+            - name: send
+              browser_use:
+                action: start_run
+                credential: browser_use
+                session_id: "{{ steps.fill.sessionId }}"
+                keep_alive: 120
+                task: >-
+                  {{ "Purchase order " & value.po_number & " was approved as you filled it in. If the order form you
+                  filled is still open with those values, press its button that sends or places the order, once, and
+                  read the supplier's order number from the page that follows. If the form is not open any more, or is
+                  not as you left it, do not fill it in again and do not send anything: say so." }}
+                output_schema:
+                  type: object
+                  properties:
+                    submitted: { type: boolean, description: "true only when the order was sent" }
+                    order_number: { type: string, description: "The supplier's number for the order" }
+                    problem: { type: string, description: "Why it was not sent, if it was not" }
+                  required: [submitted]
+              on_error: continue
+            - name: sending
+              for_each:
+                items: '{{ If(IsBlank(steps.send.id), [], sequence(20)) }}'
+                steps:
+                  - name: send_status
+                    browser_use: { action: get_run_status, credential: browser_use, run_id: "{{ steps.send.id }}" }
+                    retry: { attempts: 3, wait: 10s }
+                  - name: send_wait
+                    if:
+                      when: '{{ Or(steps.send_status.status = "queued", steps.send_status.status = "dispatching", steps.send_status.status = "running") }}'
+                      then:
+                        - wait: 30s
+            - name: sent
+              browser_use: { action: get_run, credential: browser_use, run_id: "{{ Coalesce(steps.send.id, steps.fill.id) }}" }
+              retry: { attempts: 3, wait: 10s }
+            - name: told
+              if:
+                when: '{{ And(Not(IsBlank(steps.send.id)), steps.sent.status = "completed", Coalesce(steps.sent.output.submitted, false)) }}'
+                then:
+                  - slack:
+                      action: send
+                      credential: slack
+                      channel: "{{ steps.settings.channel }}"
+                      text: >-
+                        {{ ":white_check_mark: Purchase order *" & value.po_number & "* was sent to " & value.supplier &
+                        " through their portal" & If(IsBlank(steps.sent.output.order_number), ".", ": their order number is " &
+                        steps.sent.output.order_number & ".") & If(IsBlank(steps.decide.comment), "", " (" & steps.decide.comment & ")") }}
+                    retry: { attempts: 3, wait: 10s }
+                else:
+                  - slack:
+                      action: send
+                      credential: slack
+                      channel: "{{ steps.settings.channel }}"
+                      text: >-
+                        {{ ":warning: Purchase order *" & value.po_number & "* was approved, but it may not have been
+                        sent: " & If(IsBlank(steps.send.id), "Browser Use could not be asked to send it.",
+                        If(IsBlank(steps.sent.output.problem), "Browser Use did not say it was sent.", steps.sent.output.problem)) &
+                        " Look at the supplier's portal before placing it by hand, so it is not placed twice." }}
+                    retry: { attempts: 3, wait: 10s }
+        - label: turned down
+          when: '{{ steps.decide.decision = "rejected" }}'
+          steps:
+            - slack:
+                action: send
+                credential: slack
+                channel: "{{ steps.settings.channel }}"
+                text: >-
+                  {{ ":no_entry: Purchase order *" & value.po_number & "* was not sent to " & value.supplier & "." &
+                  If(IsBlank(steps.decide.comment), "", " (" & steps.decide.comment & ")") &
+                  " The filled form closes by itself; nothing was sent." }}
+              retry: { attempts: 3, wait: 10s }
+      default:
+        - slack:
+            action: send
+            credential: slack
+            channel: "{{ steps.settings.channel }}"
+            text: >-
+              {{ ":hourglass: Nobody answered for purchase order *" & value.po_number & "* in time, so it was not sent
+              and the filled form has closed. Have the purchasing system send it again to fill it in once more." }}
+          retry: { attempts: 3, wait: 10s }

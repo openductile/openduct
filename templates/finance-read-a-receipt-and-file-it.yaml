@@ -1,3 +1,4 @@
+format: 2
 name: Read an expense receipt and give it a trip folder
 description: >-
   When your expenses app or a phone shortcut posts a receipt's address to this workflow (with its token), Mindee reads
@@ -33,13 +34,13 @@ steps:
     retry: { attempts: 3, wait: 15s }
   - name: found
     set:
-      merchant: "steps.read.body.document.inference.prediction.supplier_name.value"
-      day: "steps.read.body.document.inference.prediction.date.value"
-      total: "steps.read.body.document.inference.prediction.total_amount.value"
-      currency: "steps.read.body.document.inference.prediction.locale.currency"
+      merchant: '{{ steps.read.body.document.inference.prediction.supplier_name.value }}'
+      day: '{{ steps.read.body.document.inference.prediction.date.value }}'
+      total: '{{ steps.read.body.document.inference.prediction.total_amount.value }}'
+      currency: '{{ steps.read.body.document.inference.prediction.locale.currency }}'
   - name: unreadable
     if:
-      when: steps.found.total == null
+      when: '{{ steps.found.total = Blank() }}'
       then:
         - name: ask_by_mail
           gmail:
@@ -59,10 +60,10 @@ steps:
             on_timeout: fail
   - name: expense
     set:
-      total: "steps.found.total != null ? steps.found.total : steps.ask_total.total"
-      merchant: "steps.found.merchant != null ? steps.found.merchant : steps.ask_total.merchant"
-      day: "steps.found.day"
-      currency: "steps.found.currency != null ? steps.found.currency : 'USD'"
+      total: '{{ If(steps.found.total <> Blank(), steps.found.total, steps.ask_total.total) }}'
+      merchant: '{{ If(steps.found.merchant <> Blank(), steps.found.merchant, steps.ask_total.merchant) }}'
+      day: '{{ steps.found.day }}'
+      currency: '{{ If(steps.found.currency <> Blank(), steps.found.currency, "USD") }}'
   - name: folder
     google_drive:
       action: find_files
@@ -71,7 +72,7 @@ steps:
     retry: { attempts: 3, wait: 10s }
   - name: new_folder
     if:
-      when: size(steps.folder) == 0
+      when: '{{ Len(steps.folder) = 0 }}'
       then:
         - name: made
           google_drive:
@@ -90,8 +91,8 @@ steps:
   - name: link
     set:
       url: >-
-        size(steps.folder) > 0 && has(steps.folder[0].webViewLink) ? steps.folder[0].webViewLink :
-        'https://drive.google.com/drive/folders/' + (size(steps.folder) > 0 ? steps.folder[0].id : steps.made.id)
+        {{ If(And(Len(steps.folder) > 0, Not(IsMissing(steps.folder[0].webViewLink))), steps.folder[0].webViewLink,
+        "https://drive.google.com/drive/folders/" & If(Len(steps.folder) > 0, steps.folder[0].id, steps.made.id)) }}
   - name: tell
     gmail:
       action: send_email

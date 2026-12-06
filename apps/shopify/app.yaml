@@ -1,5 +1,6 @@
 # Copyright 2026 Ductile AI, Inc
 # SPDX-License-Identifier: Apache-2.0
+format: 2
 app: shopify
 name: Shopify
 category: commerce
@@ -33,6 +34,9 @@ error: value.errors
 actions:
   list_orders:
     label: List orders
+    description: >-
+      The store's orders - open ones unless a status is given (closed, cancelled or any), from a date when given -
+      each with its customer, items, totals and statuses; every page.
     method: GET
     path: /orders.json
     inputs:
@@ -42,15 +46,338 @@ actions:
     items: value.orders
     # Shopify gives the next page only in its Link header: an address that already says what is asked.
     next: links.next
+    output: { id: number, name: text, order_number: number, email: text, created_at: text, updated_at: text, cancelled_at: text, closed_at: text, financial_status: text, fulfillment_status: text, total_price: text, subtotal_price: text, total_tax: text, currency: text, tags: text, note: text, customer: record, line_items: list, shipping_address: record }
+  find_orders:
+    label: Find orders
+    description: >-
+      Orders as the store's admin search finds them - by number (name:1001), by the customer's email
+      (email:ann@example.com) or by any words - the newest first, with their payment and delivery status, total and
+      tracking. Only the last 60 days' orders, unless the app may read all orders (read_all_orders).
+    method: POST
+    path: /graphql.json
+    inputs:
+      - { name: search, label: "What to find: name:1001, email:ann@example.com, or words", required: true }
+      - { name: limit, label: "How many at most (10 by default, at most 50)", kind: number }
+    send:
+      query: >-
+        query($q: String!, $n: Int!) { orders(first: $n, query: $q, sortKey: PROCESSED_AT, reverse: true) { nodes {
+        id name email createdAt cancelledAt displayFinancialStatus displayFulfillmentStatus
+        totalPriceSet { shopMoney { amount currencyCode } }
+        fulfillments(first: 5) { trackingInfo(first: 3) { company number url } } } } }
+      variables: { q: "{{ input.search }}", n: "{{ If(IsBlank(input.limit), 10, Min(input.limit, 50)) }}" }
+    result: value.data.orders.nodes
+    output: { id: text, name: text, email: text, createdAt: text, cancelledAt: text, displayFinancialStatus: text, displayFulfillmentStatus: text, totalPriceSet: record, fulfillments: list }
   get_order:
     label: Look up an order
+    description: >-
+      One order by its id (the number in its admin address), with its customer, items, totals, addresses and
+      statuses.
     method: GET
     path: "/orders/{{ input.order_id }}.json"
     inputs:
       - { name: order_id, label: "The order's id", required: true }
     result: value.order
+    output: { id: number, name: text, order_number: number, email: text, created_at: text, updated_at: text, cancelled_at: text, closed_at: text, financial_status: text, fulfillment_status: text, total_price: text, subtotal_price: text, total_tax: text, currency: text, tags: text, note: text, customer: record, line_items: list, shipping_address: record }
+  close_order:
+    label: Archive an order
+    description: An order closed (archived), as the admin's Archive does - needed before a test order can be deleted.
+    write: true
+    method: POST
+    path: /graphql.json
+    inputs:
+      - { name: order_id, label: "The order's id (gid://shopify/Order/..., or the number)", required: true }
+    send:
+      query: 'mutation($id: ID!) { orderClose(input: { id: $id }) { order { id name closed closedAt } userErrors { field message } } }'
+      variables:
+        id: '{{ If(StartsWith(Text(input.order_id), "gid://"), Text(input.order_id), "gid://shopify/Order/" & Text(input.order_id)) }}'
+    result: value.data.orderClose.order
+    error: "has(value.data) && has(value.data.orderClose) && value.data.orderClose != null && size(value.data.orderClose.userErrors) > 0 ? value.data.orderClose.userErrors[0].message : null"
+    output: { id: text, name: text, closed: boolean, closedAt: text }
+  delete_order:
+    label: Delete an order
+    description: >-
+      An order deleted for good - only those Shopify lets go: test orders, and orders paid by hand or made through the
+      API, archived or cancelled first. Needs the write_orders scope, and the delete_orders permission.
+    write: true
+    method: POST
+    path: /graphql.json
+    inputs:
+      - { name: order_id, label: "The order's id (gid://shopify/Order/..., or the number)", required: true }
+    send:
+      query: 'mutation($id: ID!) { orderDelete(orderId: $id) { deletedId userErrors { field message code } } }'
+      variables:
+        id: '{{ If(StartsWith(Text(input.order_id), "gid://"), Text(input.order_id), "gid://shopify/Order/" & Text(input.order_id)) }}'
+    result: value.data.orderDelete
+    error: "has(value.data) && has(value.data.orderDelete) && value.data.orderDelete != null && size(value.data.orderDelete.userErrors) > 0 ? value.data.orderDelete.userErrors[0].message : null"
+    output: { deletedId: text, userErrors: list }
+  list_products:
+    label: List products
+    description: The store's products, the most recently changed first - each with its title, its description as plain text, vendor, type, tags, status, price range, address in the online store and main picture; every page. A search narrows them, as the admin's search does (status:active, updated_at:>2026-11-01T00:00:00Z, or words).
+    method: POST
+    path: /graphql.json
+    page_in: body
+    inputs:
+      - name: search
+        label: 'Which (all when empty): status:active, updated_at:>2026-11-01T00:00:00Z, or words'
+    send:
+      query: "query($q: String, $after: String) { products(first: 100, after: $after, query: $q, sortKey: UPDATED_AT, reverse: true) { nodes { id title handle description vendor productType tags status updatedAt onlineStoreUrl priceRangeV2 { minVariantPrice { amount currencyCode } maxVariantPrice { amount currencyCode } } featuredMedia { preview { image { url } } } } pageInfo { hasNextPage endCursor } } }"
+      variables: { q: "{{ input.search }}", after: "{{ page.extensions.after }}" }
+    items: value.data.products.nodes
+    next: "value.data.products.pageInfo.hasNextPage ? {'extensions': {'after': value.data.products.pageInfo.endCursor}} : null"
+    output: { id: text, title: text, handle: text, description: text, vendor: text, productType: text, tags: list, status: text, updatedAt: text, onlineStoreUrl: text, priceRangeV2: record, featuredMedia: record }
+  get_product:
+    label: Look up a product
+    description: A product's title, description, vendor, type, tags, status, and its pictures with their alt text.
+    method: POST
+    path: /graphql.json
+    inputs:
+      - { name: product_id, label: "The product's id (a number, or gid://shopify/Product/...)", required: true }
+    send:
+      query: >-
+        query($id: ID!) { product(id: $id) { id title handle descriptionHtml vendor productType tags status
+        options { name values } media(first: 20) { nodes { id alt mediaContentType ... on MediaImage { image { url } } } } } }
+      variables: { id: "{{ If(starts_with(Text(input.product_id), \"gid://\"), input.product_id, \"gid://shopify/Product/\" & input.product_id) }}" }
+    result: value.data.product
+    output: { id: text, title: text, handle: text, descriptionHtml: text, vendor: text, productType: text, tags: list, status: text, options: list, media: record }
+  list_variants:
+    label: List product variants
+    description: >-
+      The store's variants - each size or colour a product comes in - with SKU, price, compare-at price, the quantity
+      that can be sold, whether it may be sold when none is left, and whether it is for sale now, with its product's
+      title and status; every page. A search narrows them (sku:ARC-BRASS-01, updated_at:>2026-12-01T00:00:00Z).
+      Needs read_products.
+    method: POST
+    path: /graphql.json
+    page_in: body
+    inputs:
+      - { name: search, label: "Which (all when empty): sku:ARC-BRASS-01, updated_at:>2026-12-01T00:00:00Z, or words" }
+    send:
+      query: "query($q: String, $after: String) { productVariants(first: 100, after: $after, query: $q) { nodes { id sku title price compareAtPrice inventoryQuantity inventoryPolicy availableForSale updatedAt product { id title status } } pageInfo { hasNextPage endCursor } } }"
+      variables: { q: "{{ input.search }}", after: "{{ page.extensions.after }}" }
+    items: value.data.productVariants.nodes
+    next: "value.data.productVariants.pageInfo.hasNextPage ? {'extensions': {'after': value.data.productVariants.pageInfo.endCursor}} : null"
+    output: { id: text, sku: text, title: text, price: text, compareAtPrice: text, inventoryQuantity: number, inventoryPolicy: text, availableForSale: boolean, updatedAt: text, product: record }
+  update_product:
+    label: Change a product
+    description: The product's description (HTML), tags (they replace its tags) or search listing - whichever are given.
+    write: true
+    method: POST
+    path: /graphql.json
+    inputs:
+      - { name: product_id, label: "The product's id (gid://shopify/Product/...)", required: true }
+      - { name: description_html, label: "Its description (HTML)" }
+      - { name: tags, label: "Its tags", kind: list }
+      - { name: seo_title, label: "Its title in search results" }
+      - { name: seo_description, label: "Its description in search results" }
+    send:
+      query: >-
+        mutation($product: ProductUpdateInput!) { productUpdate(product: $product) { product { id title tags descriptionHtml }
+        userErrors { field message } } }
+      variables:
+        product:
+          id: "{{ input.product_id }}"
+          descriptionHtml: "{{ input.description_html }}"
+          tags: "{{ input.tags }}"
+          seo: "{{ If(And(IsBlank(input.seo_title), IsBlank(input.seo_description)), Blank(), { title: input.seo_title, description: input.seo_description }) }}"
+    result: value.data.productUpdate
+    output: { product: record, userErrors: list }
+  set_alt_text:
+    label: Set pictures' alt text
+    description: The alt text of a product's pictures (their media ids, gid://shopify/MediaImage/...), read aloud by screen readers.
+    write: true
+    method: POST
+    path: /graphql.json
+    inputs:
+      - { name: pictures, label: "The pictures: each {id, alt}", required: true, kind: list }
+    send:
+      query: "mutation($files: [FileUpdateInput!]!) { fileUpdate(files: $files) { files { id alt } userErrors { field message } } }"
+      variables: { files: "{{ input.pictures }}" }
+    result: value.data.fileUpdate
+    output: { files: list, userErrors: list }
+  list_payouts:
+    label: List payouts
+    description: >-
+      Shopify Payments' payouts to the bank since a day - each with its date, status, amount (what reaches the bank)
+      and a summary of the charges, refunds, adjustments and fees it nets; every page.
+    method: GET
+    path: /shopify_payments/payouts.json
+    inputs:
+      - { name: since, label: "From this day on (2026-11-01)" }
+      - { name: status, label: "Only these: scheduled, in_transit, paid, failed or canceled" }
+    query: { date_min: "{{ input.since }}", status: "{{ input.status }}", limit: "250" }
+    items: value.payouts
+    next: links.next
+    output: { id: number, status: text, date: text, currency: text, amount: text, summary: record }
+  order_payments:
+    label: Look up an order's payments
+    description: >-
+      An order's date, email, status, totals (paid and refunded) and its payment transactions - what a refund is made
+      against (the Admin GraphQL API).
+    method: POST
+    path: /graphql.json
+    inputs:
+      - { name: order_id, label: "The order's id (a number, or gid://shopify/Order/...)", required: true }
+    send:
+      query: >-
+        query($id: ID!) { order(id: $id) { id name email createdAt cancelledAt displayFinancialStatus
+        displayFulfillmentStatus totalPriceSet { shopMoney { amount currencyCode } } totalRefundedSet { shopMoney {
+        amount currencyCode } } transactions(first: 20) { id kind status gateway amountSet { shopMoney { amount
+        currencyCode } } } } }
+      variables: { id: "{{ If(starts_with(Text(input.order_id), \"gid://\"), input.order_id, \"gid://shopify/Order/\" & input.order_id) }}" }
+    result: value.data.order
+    output: { id: text, name: text, email: text, createdAt: text, cancelledAt: text, displayFinancialStatus: text, displayFulfillmentStatus: text, totalPriceSet: record, totalRefundedSet: record, transactions: list }
+  refund_order:
+    label: Refund an order
+    description: >-
+      Money back on an order, against one of its payments (a SALE or CAPTURE transaction, from Look up an order's
+      payments), with a note; Shopify e-mails the customer when notify is true. Items are not restocked.
+    write: true
+    method: POST
+    path: /graphql.json
+    inputs:
+      - { name: order_id, label: "The order's id (gid://shopify/Order/...)", required: true }
+      - { name: amount, label: "How much (in the order's currency, such as 24.90)", required: true }
+      - { name: payment, label: "The payment it goes back to (its transaction id, gid://shopify/OrderTransaction/...)", required: true }
+      - { name: gateway, label: "That payment's gateway (from the same lookup)", required: true }
+      - { name: note, label: "Why (kept on the order)" }
+      - { name: notify, label: "E-mail the customer (true when empty)", kind: boolean }
+    send:
+      query: >-
+        mutation($input: RefundInput!) { refundCreate(input: $input) { refund { id createdAt totalRefundedSet {
+        shopMoney { amount currencyCode } } } userErrors { field message } } }
+      variables:
+        input:
+          orderId: "{{ input.order_id }}"
+          note: "{{ input.note }}"
+          notify: "{{ Coalesce(input.notify, true) }}"
+          transactions:
+            - { orderId: "{{ input.order_id }}", parentId: "{{ input.payment }}", gateway: "{{ input.gateway }}", kind: REFUND, amount: "{{ Text(input.amount) }}" }
+    result: value.data.refundCreate
+    error: "has(value.data) && has(value.data.refundCreate) && value.data.refundCreate != null && size(value.data.refundCreate.userErrors) > 0 ? value.data.refundCreate.userErrors[0].message : null"
+    output: { refund: record, userErrors: list }
+  add_tags:
+    label: Add tags
+    description: Tags added to an order, a customer, a product or a draft order - those it has already are kept.
+    write: true
+    method: POST
+    path: /graphql.json
+    inputs:
+      - { name: id, label: "Its id (gid://shopify/Order/..., gid://shopify/Customer/...)", required: true }
+      - { name: tags, label: "The tags to add", required: true, kind: list }
+    send:
+      query: 'mutation($id: ID!, $tags: [String!]!) { tagsAdd(id: $id, tags: $tags) { node { id } userErrors { field message } } }'
+      variables: { id: "{{ input.id }}", tags: "{{ input.tags }}" }
+    result: value.data.tagsAdd
+    error: "has(value.data) && has(value.data.tagsAdd) && value.data.tagsAdd != null && size(value.data.tagsAdd.userErrors) > 0 ? value.data.tagsAdd.userErrors[0].message : null"
+    output: { node: record, userErrors: list }
+  add_order_note:
+    label: Add to an order's note
+    description: >-
+      A line added to an order's note (Notes, on the order's admin page) after what it holds already; a line it holds
+      already is not added twice. Needs write_orders.
+    write: true
+    method: POST
+    path: /graphql.json
+    inputs:
+      - { name: order_id, label: "The order's id (a number, or gid://shopify/Order/...)", required: true }
+      - { name: text, label: "What to add", required: true }
+    send:
+      query: 'query($id: ID!) { order(id: $id) { id note } }'
+      variables: { id: "{{ If(starts_with(Text(input.order_id), \"gid://\"), input.order_id, \"gid://shopify/Order/\" & input.order_id) }}" }
+    then:
+      - method: POST
+        path: /graphql.json
+        send:
+          query: 'mutation($input: OrderInput!) { orderUpdate(input: $input) { order { id name note } userErrors { field message } } }'
+          variables:
+            input:
+              id: "{{ input.previous.id }}"
+              note: '{{ If(IsBlank(input.previous.note), input.text, If(Find(input.text, input.previous.note) > 0, input.previous.note, input.previous.note & Char(10) & Char(10) & input.text)) }}'
+        result: value.data.orderUpdate.order
+        error: "has(value.data) && has(value.data.orderUpdate) && value.data.orderUpdate != null && size(value.data.orderUpdate.userErrors) > 0 ? value.data.orderUpdate.userErrors[0].message : null"
+    # The order as it is - its id and note - for the change that follows.
+    result: value.data.order
+    error: "has(value.data) && has(value.data.order) && value.data.order == null ? 'Shopify has no such order' : null"
+    output: { id: text, name: text, note: text }
+  set_price:
+    label: Set a variant's price
+    description: >-
+      The price of the variant with this SKU - and its compare-at price when one is given - found by the SKU first.
+      A SKU no variant has, or more than one has, changes nothing and says so. Needs read_products and write_products.
+    write: true
+    method: POST
+    path: /graphql.json
+    inputs:
+      - { name: sku, label: "The variant's SKU", required: true }
+      - { name: price, label: "The new price, in the store's currency", required: true }
+      - { name: compare_at_price, label: "The compare-at (was) price, to show it on sale" }
+    send:
+      query: 'query($q: String!) { productVariants(first: 2, query: $q) { nodes { id sku price compareAtPrice product { id title } } } }'
+      variables: { q: '{{ "sku:" & Char(34) & input.sku & Char(34) }}' }
+    then:
+      - method: POST
+        path: /graphql.json
+        send:
+          query: 'mutation($productId: ID!, $variants: [ProductVariantsBulkInput!]!) { productVariantsBulkUpdate(productId: $productId, variants: $variants) { productVariants { id sku price compareAtPrice } userErrors { field message } } }'
+          variables:
+            productId: "{{ input.previous.product.id }}"
+            variants: '{{ If(IsBlank(input.compare_at_price), [{ id: input.previous.id, price: Text(input.price) }], [{ id: input.previous.id, price: Text(input.price), compareAtPrice: Text(input.compare_at_price) }]) }}'
+        result: value.data.productVariantsBulkUpdate.productVariants[0]
+        error: "has(value.data) && has(value.data.productVariantsBulkUpdate) && value.data.productVariantsBulkUpdate != null && size(value.data.productVariantsBulkUpdate.userErrors) > 0 ? value.data.productVariantsBulkUpdate.userErrors[0].message : null"
+    # The variant as it is - its id, price and product - for the change that follows.
+    result: value.data.productVariants.nodes[0]
+    error: "has(value.data) && has(value.data.productVariants) ? (size(value.data.productVariants.nodes) == 0 ? 'Shopify has no variant with this SKU' : (size(value.data.productVariants.nodes) > 1 ? 'more than one variant has this SKU' : null)) : null"
+    output: { id: text, sku: text, price: text, compareAtPrice: text }
+  get_customer:
+    label: Look up a customer
+    description: One customer by id, with how many orders they have placed in all, what they have spent, their tags and since when they are a customer.
+    method: POST
+    path: /graphql.json
+    inputs:
+      - { name: customer_id, label: "The customer's id (gid://shopify/Customer/..., or the number)", required: true }
+    send:
+      query: 'query($id: ID!) { customer(id: $id) { id email firstName lastName numberOfOrders amountSpent { amount currencyCode } tags createdAt } }'
+      variables:
+        id: '{{ If(StartsWith(Text(input.customer_id), "gid://"), Text(input.customer_id), "gid://shopify/Customer/" & Text(input.customer_id)) }}'
+    result: value.data.customer
+    output: { id: text, email: text, firstName: text, lastName: text, numberOfOrders: text, amountSpent: record, tags: list, createdAt: text }
+  find_customers:
+    label: Find customers
+    description: >-
+      Customers as the admin's search finds them - by tag (tag:test), email, when they became customers
+      (customer_date:>=2026-12-01), number of orders (orders_count:0) - the newest first, with their orders and tags.
+    method: POST
+    path: /graphql.json
+    inputs:
+      - { name: search, label: "What to find: tag:test, email:ann@example.com, customer_date:>=2026-12-01...", required: true }
+      - { name: limit, label: "How many at most (50 by default, at most 250)", kind: number }
+    send:
+      query: >-
+        query($q: String!, $n: Int!) { customers(first: $n, query: $q, sortKey: CREATED_AT, reverse: true) { nodes {
+        id email firstName lastName numberOfOrders tags createdAt } } }
+      variables: { q: "{{ input.search }}", n: "{{ If(IsBlank(input.limit), 50, Min(input.limit, 250)) }}" }
+    result: value.data.customers.nodes
+    output: { id: text, email: text, firstName: text, lastName: text, numberOfOrders: text, tags: list, createdAt: text }
+  delete_customer:
+    label: Delete a customer
+    description: A customer deleted for good - only one who has never placed an order. Needs the write_customers scope.
+    write: true
+    method: POST
+    path: /graphql.json
+    inputs:
+      - { name: customer_id, label: "The customer's id (gid://shopify/Customer/..., or the number)", required: true }
+    send:
+      query: 'mutation($id: ID!) { customerDelete(input: { id: $id }) { deletedCustomerId userErrors { field message } } }'
+      variables:
+        id: '{{ If(StartsWith(Text(input.customer_id), "gid://"), Text(input.customer_id), "gid://shopify/Customer/" & Text(input.customer_id)) }}'
+    result: value.data.customerDelete
+    error: "has(value.data) && has(value.data.customerDelete) && value.data.customerDelete != null && size(value.data.customerDelete.userErrors) > 0 ? value.data.customerDelete.userErrors[0].message : null"
+    output: { deletedCustomerId: text, userErrors: list }
   create_customer:
     label: Add a customer
+    description: >-
+      A new customer with their email, first and last name and tags; their id comes back. An email the store already
+      has is refused.
     write: true
     method: POST
     path: /customers.json
@@ -62,6 +389,7 @@ actions:
     send:
       customer: { email: "{{ input.email }}", first_name: "{{ input.first_name }}", last_name: "{{ input.last_name }}", tags: "{{ input.tags }}" }
     result: value.customer
+    output: { id: number, email: text, first_name: text, last_name: text, tags: text, state: text, created_at: text, updated_at: text }
 triggers:
   new_order:
     label: A new order
@@ -94,6 +422,80 @@ triggers:
         - method: POST
           path: /webhooks.json
           send: { webhook: { topic: orders/paid, address: "{{ input.address }}", format: json } }
+      keep: { webhook_id: string(value.webhook.id) }
+      unregister:
+        - { method: DELETE, path: "/webhooks/{{ input.registered.webhook_id }}.json" }
+  order_shipped:
+    label: An order shipped
+    description: >-
+      Each shipment of an order - a fulfillment, with its carrier, tracking number and link, the items in it and where
+      it goes - as Shopify sends it, signed with the app's secret. An order sent in two parcels starts two runs. Turning
+      the workflow on adds the webhook to the store, and turning it off deletes it.
+    webhook:
+      signature: { header: x-shopify-hmac-sha256, encoding: base64 }
+      secret: [webhook_secret, client_secret]
+      id: "headers['x-shopify-webhook-id']"
+      only: "headers['x-shopify-topic'] == 'fulfillments/create'"
+      register:
+        - method: POST
+          path: /webhooks.json
+          send: { webhook: { topic: fulfillments/create, address: "{{ input.address }}", format: json } }
+      keep: { webhook_id: string(value.webhook.id) }
+      unregister:
+        - { method: DELETE, path: "/webhooks/{{ input.registered.webhook_id }}.json" }
+  shipment_update:
+    label: A shipment's tracking changed
+    description: >-
+      Each change to a shipment of an order (Shopify's fulfillments/update) - most often its tracking status
+      (shipment_status: confirmed, in_transit, out_for_delivery, attempted_delivery, ready_for_pickup, delivered,
+      failure), or a fulfillment cancelled (status) - with the order's id, the carrier, tracking number and link, the
+      items and where it goes, as Shopify sends it, signed with the app's secret. Turning the workflow on adds the
+      webhook to the store, and turning it off deletes it.
+    webhook:
+      signature: { header: x-shopify-hmac-sha256, encoding: base64 }
+      secret: [webhook_secret, client_secret]
+      id: "headers['x-shopify-webhook-id']"
+      only: "headers['x-shopify-topic'] == 'fulfillments/update'"
+      register:
+        - method: POST
+          path: /webhooks.json
+          send: { webhook: { topic: fulfillments/update, address: "{{ input.address }}", format: json } }
+      keep: { webhook_id: string(value.webhook.id) }
+      unregister:
+        - { method: DELETE, path: "/webhooks/{{ input.registered.webhook_id }}.json" }
+  new_product:
+    label: A new product
+    description: >-
+      Each product added to the store, as Shopify sends it, signed with the app's secret. Turning the workflow on adds
+      the webhook to the store, and turning it off deletes it.
+    webhook:
+      signature: { header: x-shopify-hmac-sha256, encoding: base64 }
+      secret: [webhook_secret, client_secret]
+      id: "headers['x-shopify-webhook-id']"
+      only: "headers['x-shopify-topic'] == 'products/create'"
+      register:
+        - method: POST
+          path: /webhooks.json
+          send: { webhook: { topic: products/create, address: "{{ input.address }}", format: json } }
+      keep: { webhook_id: string(value.webhook.id) }
+      unregister:
+        - { method: DELETE, path: "/webhooks/{{ input.registered.webhook_id }}.json" }
+  email_consent:
+    label: A customer's email consent changed
+    description: >-
+      Each time a customer agrees to marketing email, or withdraws, as Shopify sends it, signed with the app's secret:
+      the customer's id and email address, and the consent - its state (subscribed, not_subscribed...), how it was
+      given (single or confirmed opt-in) and when. Turning the workflow on adds the webhook to the store, and turning it
+      off deletes it.
+    webhook:
+      signature: { header: x-shopify-hmac-sha256, encoding: base64 }
+      secret: [webhook_secret, client_secret]
+      id: "headers['x-shopify-webhook-id']"
+      only: "headers['x-shopify-topic'] == 'customers_email_marketing_consent/update'"
+      register:
+        - method: POST
+          path: /webhooks.json
+          send: { webhook: { topic: customers_email_marketing_consent/update, address: "{{ input.address }}", format: json } }
       keep: { webhook_id: string(value.webhook.id) }
       unregister:
         - { method: DELETE, path: "/webhooks/{{ input.registered.webhook_id }}.json" }

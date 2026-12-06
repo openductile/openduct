@@ -1,0 +1,101 @@
+format: 2
+name: A signed contract sets the new customer up, start to finish
+description: >-
+  When your signing service says a contract is signed (a webhook with the customer's company, contact, plan and deal),
+  do the hand-over that usually takes someone most of an hour: mark the deal won in Pipedrive, make the customer in
+  Stripe, tell the team in Slack, send the customer a welcome email with what happens next, and keep a line in a data
+  table so a check-in can follow in a week. A step that fails is tried again; a customer already in Stripe is found,
+  not made twice. Make the table once, under Tables: onboardings, with the columns company, contact, plan, signed and
+  check_in. Needs: pipedrive (a query credential: api_token), stripe (a bearer credential), slack, mail.
+category: Operations
+trigger:
+  # Left empty here: each workflow made from the template is given a token of its own, for the caller to send.
+  webhook: { token: "" }
+# What a test runs on: an event as this trigger gives it.
+sample:
+  company: Lee Bakery
+  contact_name: Min Lee
+  contact_email: min@leebakery.example
+  plan: Team
+  deal_id: 302
+  signed_at: "2026-11-27T16:20:00Z"
+steps:
+  - name: settings
+    set:
+      pipedrive: '{{ "https://your-company.pipedrive.com" }}'
+      # Who the customer hears from, and where they start.
+      from_name: '{{ "The team" }}'
+      start_here: '{{ "https://example.com/getting-started" }}'
+  - name: won
+    http:
+      method: PUT
+      url: "{{ steps.settings.pipedrive }}/api/v1/deals/{{ value.deal_id }}"
+      credential: pipedrive
+      json: { status: won }
+      sample:
+        data: { id: 302, status: won }
+    retry: { attempts: 3, wait: 10s }
+  # Already a customer in Stripe? Then that one is used.
+  - name: known
+    http:
+      url: https://api.stripe.com/v1/customers
+      credential: stripe
+      query:
+        email: "{{ value.contact_email }}"
+        limit: "1"
+      sample:
+        data: []
+    retry: { attempts: 3, wait: 10s }
+  - name: customer
+    if:
+      when: '{{ Len(steps.known.body.data) = 0 }}'
+      then:
+        - name: made
+          http:
+            method: POST
+            url: https://api.stripe.com/v1/customers
+            credential: stripe
+            form:
+              name: "{{ value.company }}"
+              email: "{{ value.contact_email }}"
+              "metadata[plan]": "{{ value.plan }}"
+            sample:
+              id: cus_test_1001
+          retry: { attempts: 3, wait: 10s }
+  - name: tell_team
+    slack:
+      credential: slack
+      channel: "#customers"
+      text: "New customer: {{ value.company }} on {{ value.plan }}. Contact: {{ value.contact_name }} ({{ value.contact_email }}). Welcome email sent; check-in due in a week."
+    retry: { attempts: 3, wait: 10s }
+    on_error: continue
+  - name: welcome
+    email:
+      credential: mail
+      to: "{{ value.contact_email }}"
+      subject: "Welcome, {{ value.contact_name }} - here is what happens next"
+      text: |-
+        Hello {{ value.contact_name }},
+
+        Thank you for signing. {{ value.company }} is set up on the {{ value.plan }} plan.
+
+        What happens next:
+        1. Start here: {{ steps.settings.start_here }}
+        2. Reply to this email with anyone else who should have access.
+        3. We will check in with you in a week to see how it is going.
+
+        {{ steps.settings.from_name }}
+    retry: { attempts: 3, wait: 15s }
+  - name: check_in_day
+    datetime: { value: '{{ value.signed_at }}', add: 7d, timezone: America/New_York }
+  - name: keep
+    table:
+      name: onboardings
+      action: upsert
+      key: company
+      row:
+        company: "{{ value.company }}"
+        contact: "{{ value.contact_email }}"
+        plan: "{{ value.plan }}"
+        signed: "{{ value.signed_at }}"
+        check_in: "{{ steps.check_in_day.date }}"

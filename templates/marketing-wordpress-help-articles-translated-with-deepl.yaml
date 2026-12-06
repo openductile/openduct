@@ -1,0 +1,69 @@
+format: 2
+name: Help articles translated with DeepL into your other languages
+description: >-
+  Each help article you publish on your WordPress site - a post in your help category - is translated with DeepL
+  into each of your other languages, its title, text and formatting kept, and saved as a draft in that language's
+  help category with its own address (the original's, ending in -de, -fr...). A native speaker reads the draft and
+  publishes it, so the help pages in every language stay complete without copying anything by hand. Your glossary
+  keeps product names and terms the same in every language when you give one. Nothing is sent to a model. Needs: a
+  WordPress credential called wordpress, and a DeepL credential called deepl.
+category: Marketing
+trigger:
+  wordpress: { when: new_post, credential: wordpress, categories: "4" }
+# What a test runs on: a post as the trigger gives it.
+sample:
+  id: 42
+  title: Winter opening hours
+  excerpt: "<p>From 14 December the shop opens 10:00 to 16:00.</p>\n"
+  url: https://blog.example.com/2026/12/winter-opening-hours/
+  published_at: "2026-12-03T09:30:00Z"
+  categories: [4]
+  tags: [12]
+steps:
+  - name: settings
+    set:
+      # Change these to your own: each language (DeepL's code) and its help category's id, the original's language,
+      # and a DeepL glossary's id (empty for none; it must be for the original's language and each target).
+      languages: '{{ [{ code: "DE", category: 21 }, { code: "FR", category: 22 }, { code: "ES", category: 23 }] }}'
+      source: '{{ "EN" }}'
+      glossary: '{{ "" }}'
+  - name: post
+    wordpress: { action: get_post, credential: wordpress, post_id: "{{ id }}" }
+    retry: { attempts: 3, wait: 30s }
+  - where: "{{ Not(IsBlank(steps.post.content.rendered)) }}"
+  - name: copies
+    for_each:
+      items: "{{ steps.settings.languages }}"
+      steps:
+        - name: title
+          deepl:
+            action: translate_text
+            credential: deepl
+            text: "{{ steps.post.title.rendered }}"
+            source_lang: "{{ steps.settings.source }}"
+            target_lang: "{{ item.code }}"
+            tag_handling: html
+            glossary_id: "{{ If(IsBlank(steps.settings.glossary), Blank(), steps.settings.glossary) }}"
+            context: The title of a help article for the customers of a shop.
+          retry: { attempts: 3, wait: 1m }
+        - name: text
+          deepl:
+            action: translate_text
+            credential: deepl
+            text: "{{ steps.post.content.rendered }}"
+            source_lang: "{{ steps.settings.source }}"
+            target_lang: "{{ item.code }}"
+            tag_handling: html
+            glossary_id: "{{ If(IsBlank(steps.settings.glossary), Blank(), steps.settings.glossary) }}"
+            context: A help article for the customers of a shop, on its website.
+          retry: { attempts: 3, wait: 1m }
+        - name: draft
+          wordpress:
+            action: add_post
+            credential: wordpress
+            status: draft
+            title: "{{ First(steps.title.translations).text }}"
+            content: "{{ First(steps.text.translations).text }}"
+            slug: '{{ steps.post.slug & "-" & Lower(Left(item.code, 2)) }}'
+            categories: "{{ [item.category] }}"
+          retry: { attempts: 3, wait: 30s }

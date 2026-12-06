@@ -1,0 +1,39 @@
+format: 2
+name: Add Shopify customers who agree to marketing email to Klaviyo, and take off those who withdraw
+description: >-
+  Each time a customer of your Shopify store agrees to marketing email - at checkout, in their account, or when you
+  record it - they are subscribed in Klaviyo with that consent, and added to your list; when a customer unsubscribes
+  in Shopify, they are unsubscribed in Klaviyo too, so they get no more marketing from either. Only an agreement
+  subscribes: a customer who never said yes is not added, and nothing is changed for someone who signed up in
+  Klaviyo itself. When your list asks for double opt-in, Klaviyo sends them a confirmation first. Needs: a Shopify
+  credential called shopify (an app with read_customers and its secret), and a Klaviyo credential called klaviyo (a
+  private API key with lists:write, profiles:write and subscriptions:write).
+category: Marketing
+trigger:
+  shopify: { when: email_consent, credential: shopify }
+# What a test runs on: a consent change as Shopify sends it.
+sample:
+  customer_id: 7064055069303
+  email_address: ann@example.com
+  email_marketing_consent: { state: subscribed, opt_in_level: single_opt_in, consent_updated_at: "2026-12-03T10:15:00-05:00" }
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the Klaviyo list's id (in its address, or from Klaviyo's List the lists action).
+      list: '{{ "Y6nRLr" }}'
+  - name: consent
+    set:
+      state: '{{ Lower(Coalesce(email_marketing_consent.state, "")) }}'
+      email: '{{ Lower(Trim(Coalesce(email_address, ""))) }}'
+  - where: '{{ And(Not(IsBlank(steps.consent.email)), Or(steps.consent.state = "subscribed", steps.consent.state = "unsubscribed")) }}'
+  - name: change
+    if:
+      when: '{{ steps.consent.state = "subscribed" }}'
+      then:
+        - name: subscribed
+          klaviyo: { action: subscribe_email, credential: klaviyo, list_id: "{{ steps.settings.list }}", email: "{{ steps.consent.email }}", source: Shopify }
+          retry: { attempts: 3, wait: 1m }
+      else:
+        - name: unsubscribed
+          klaviyo: { action: unsubscribe_email, credential: klaviyo, list_id: "{{ steps.settings.list }}", email: "{{ steps.consent.email }}" }
+          retry: { attempts: 3, wait: 1m }

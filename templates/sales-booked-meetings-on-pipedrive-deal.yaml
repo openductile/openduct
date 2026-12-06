@@ -1,0 +1,53 @@
+format: 2
+name: Each Calendly booking, logged on the person's Pipedrive deal
+description: >-
+  When someone books a meeting with you in Calendly, the person is looked up in Pipedrive by their e-mail address,
+  and the meeting is added as an activity at its date and time - on their open deal when they have one, otherwise on
+  the person alone. Someone Pipedrive does not know is left out. Needs: calendly, pipedrive.
+category: Sales
+trigger:
+  calendly: { when: new_booking, credential: calendly }
+# What a test runs on: a booking as this trigger gives it.
+sample:
+  event: invitee.created
+  invitee:
+    uri: https://api.calendly.com/scheduled_events/EV-1/invitees/IN-1
+    email: marta.lund@example.com
+    name: Marta Lund
+    event: https://api.calendly.com/scheduled_events/EV-1
+    scheduled_event:
+      name: Intro call
+      start_time: '2026-12-02T15:30:00.000000Z'
+      end_time: '2026-12-02T16:00:00.000000Z'
+steps:
+  - where: '{{ value.event = "invitee.created" }}'
+  - name: people
+    pipedrive:
+      action: search_people
+      credential: pipedrive
+      term: '{{ Lower(TrimEnds(value.invitee.email)) }}'
+      exact_match: true
+    retry: { attempts: 3, wait: 15s }
+  - where: '{{ Len(steps.people) > 0 }}'
+  - name: deals
+    pipedrive:
+      action: list_deals
+      credential: pipedrive
+      person_id: '{{ steps.people[0].id }}'
+    retry: { attempts: 3, wait: 15s }
+  - name: on
+    set:
+      open: '{{ Filter(steps.deals As d, And(Not(IsMissing(d.status)), d.status = "open")) }}'
+  - name: log
+    pipedrive:
+      action: create_activity
+      credential: pipedrive
+      subject: '{{ value.invitee.scheduled_event.name }} with {{ value.invitee.name }}'
+      type: meeting
+      due_date: '{{ Mid(value.invitee.scheduled_event.start_time, 1, 10) }}'
+      due_time: '{{ Mid(value.invitee.scheduled_event.start_time, 12, 5) }}'
+      duration: "00:30"
+      deal_id: '{{ If((Len(steps.on.open) > 0), steps.on.open[0].id, Blank()) }}'
+      participants: '{{ [{ person_id: steps.people[0].id, primary: true }] }}'
+      note: 'Booked in Calendly by {{ value.invitee.email }}.'
+    retry: { attempts: 3, wait: 15s }

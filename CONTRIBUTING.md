@@ -1,7 +1,7 @@
 # Contributing to OpenDuct
 
 Thank you for helping. OpenDuct carries other people's data in places where losing it is not an option - production
-event pipelines, robots and machines, small devices at the edge - so we hold every change to a high bar. This guide
+event pipelines, robots and machines, small devices at the edge - so every change is held to a high bar. This guide
 says what that bar is and how to get a change in.
 
 ## Before you start
@@ -46,13 +46,26 @@ with `cargo xtask services up`, then `eval "$(cargo xtask services env)"` before
 | Format | `cargo fmt --all --check` | one style, no review time spent on it |
 | Lint | `cargo clippy --workspace --all-targets -- -D warnings` | every warning is an error |
 | Tests | `cargo test --workspace` | unit, protocol and end-to-end tests |
-| Licences and advisories | `cargo deny check` | dependencies only under MIT, Apache-2.0, BSD or similar permissive licences, from crates.io, with no open security advisory |
+| Licences and advisories | `cargo deny check` | every dependency under a licence `deny.toml` allows, from a source it allows, with no open security advisory it does not name |
+
+What `deny.toml` allows, exactly:
+
+- **Licences**: Apache-2.0, MIT, BSD, ISC, Zlib and the other permissive licences in its `allow` list. Each
+  exception names its crate. The OPC UA client (`async-opcua` and its crates) is under MPL-2.0. `openduct-python`,
+  the separate program that runs Python steps, is built with RustPython, with the Python standard library's modules
+  (PSF licence) and with malachite, which is under LGPL-3.0; `openduct` itself links none of these three, and
+  [licenses/openduct-python](licenses/openduct-python/NOTICE.md) says how malachite can be replaced. A few small
+  crates carry Unicode, bzip2 and 0BSD licences.
+- **Sources**: crates.io, and one git repository at a pinned commit: `async-opcua`, whose fix OpenDuct needs is
+  not yet in a crates.io release.
+- **Advisories**: none open, but for those `deny.toml` lists with the reason each is passed over - crates marked
+  unmaintained with no known flaw (`paste`, `chrono` and its time-zone crates).
 
 CI also fuzzes every hostile-input target for half a minute each ([fuzz/README.md](fuzz/README.md)). A change that
 reads new bytes from outside - a request field, a file, a connector's protocol - adds a target to
 `crates/openduct-hostile` and seeds for it in its random tests.
 
-## What we look for in a change
+## What a change needs
 
 - **Correctness first.** A broker that is fast and loses data is useless. Changes to how data is written, read,
   acknowledged or recovered come with tests that show the guarantee holds, including after a crash or restart.
@@ -74,9 +87,14 @@ polling"), keep it under about 72 characters, and explain the why in the body.
 
 ## Review and merging
 
-Maintainers (see [GOVERNANCE.md](GOVERNANCE.md)) review every pull request. Changes reach `main` only through a
-reviewed pull request with all checks passing, and only maintainers merge. We aim to give a first response within a
-few working days.
+Maintainers (see [GOVERNANCE.md](GOVERNANCE.md)) review every pull request from a contributor. Changes reach
+`main` only through a pull request with all required checks passing, and only maintainers merge.
+
+Most of OpenDuct is written in the maintainers' working repository, and arrives here as one pull request for a
+release, squashed into one commit. A contributor's pull request that is accepted is carried into that repository by
+a maintainer, with its author named in the commit, and reaches `main` with the next such pull request; the
+contributor's pull request is then closed with a link to it. No outside pull request has been through this yet, and
+[GOVERNANCE.md](GOVERNANCE.md) says the same.
 
 ## Licence
 

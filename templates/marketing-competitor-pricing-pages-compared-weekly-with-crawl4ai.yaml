@@ -1,0 +1,98 @@
+format: 2
+name: Compare competitors' pricing pages every week and post what changed in Slack
+description: >-
+  Every Monday morning the competitors' pricing pages you list are opened by your own Crawl4AI server - in a real
+  browser, so prices that scripts put on the page are read too - and a model takes out each plan with its price and
+  billing period. They are compared with last week's: a price that went up or down, a plan that is new and one that
+  is gone are posted to your Slack channel, page by page, with the link. A week with no change says so in one line,
+  and a page that could not be read is named, so a silent page is never taken for "no change". Only the public
+  pages' text goes to the model. Needs: a Crawl4AI credential called crawl4ai (your server's address and token), an
+  AI credential called model, and a Slack credential called slack.
+category: Marketing
+trigger:
+  schedule: { every: week, on: [monday], at: "07:00", timezone: Europe/Berlin }
+# What a test runs on: an event as this trigger gives it.
+sample:
+  scheduled_at: "2026-12-07T06:00:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: each competitor and its pricing page, and the channel.
+      pages: >-
+        {{ [{ competitor: "Bo's Beans", url: "https://bobeans.example/pricing" },
+        { competitor: "Kaffee Kontor", url: "https://kaffeekontor.example/preise" }] }}
+      channel: '{{ "#market-watch" }}'
+  - name: read
+    for_each:
+      items: "{{ steps.settings.pages }}"
+      steps:
+        - name: page
+          crawl4ai: { action: get_markdown, credential: crawl4ai, page_url: "{{ item.url }}", filter: raw, fresh: '{{ format_time(value.scheduled_at, "%Y-%m-%d") }}' }
+          retry: { attempts: 2, wait: 1m }
+          on_error: continue
+        - name: plans
+          extract:
+            credential: model
+            text: '{{ Left(Coalesce(steps.page.markdown, ""), 60000) }}'
+            instructions: >-
+              The text of a company's pricing page. List every plan it offers with its price as a number (the price
+              of one billing period, without the currency sign; null when the page gives no price, such as "talk to
+              us"), the currency's code, and the period (month, year, one-off). Take prices from the page only.
+            schema:
+              type: object
+              properties:
+                plans:
+                  type: array
+                  items:
+                    type: object
+                    properties:
+                      name: { type: string }
+                      price: { type: [number, "null"] }
+                      currency: { type: [string, "null"] }
+                      period: { type: [string, "null"] }
+                    required: [name, price, currency, period]
+              required: [plans]
+            temperature: 0
+          on_error: continue
+  # This week against last week's, plan by plan.
+  - name: changes
+    javascript:
+      state: true
+      code: |
+        const last = (state && state.prices) || {};
+        const now = {};
+        const report = [], unread = [];
+        steps.settings.pages.forEach((p, i) => {
+          const r = steps.read[i] || {};
+          const plans = ((r.plans || {}).json || {}).plans;
+          if ((r.page || {}).error || !Array.isArray(plans) || plans.length === 0) { unread.push(p.competitor); if (last[p.url]) now[p.url] = last[p.url]; return; }
+          const these = {};
+          for (const pl of plans) if (pl && pl.name) these[String(pl.name).trim()] = { price: pl.price, currency: pl.currency || "", period: pl.period || "" };
+          now[p.url] = these;
+          const before = last[p.url];
+          if (!before) return;
+          const lines = [];
+          const show = (x) => x.price === null || x.price === undefined ? "no price shown" : x.price + " " + x.currency + (x.period ? " a " + x.period : "");
+          for (const [name, x] of Object.entries(these)) {
+            const b = before[name];
+            if (!b) lines.push("new plan " + name + ": " + show(x));
+            else if (b.price !== x.price || b.period !== x.period) lines.push(name + ": " + show(b) + " -> " + show(x));
+          }
+          for (const name of Object.keys(before)) if (!these[name]) lines.push("plan " + name + " is gone (was " + show(before[name]) + ")");
+          if (lines.length) report.push({ competitor: p.competitor, url: p.url, lines });
+        });
+        const first = Object.keys(last).length === 0;
+        state.prices = now;
+        return { report, unread, first };
+  - name: post
+    slack:
+      action: send
+      credential: slack
+      channel: "{{ steps.settings.channel }}"
+      text: >-
+        {{ If(steps.changes.first, ":mag: Competitor prices are now watched: this week's are kept, and changes are posted from next Monday.",
+        If(CountRows(steps.changes.report) = 0, ":white_check_mark: No price changes on competitors' pricing pages this week.",
+        ":rotating_light: *Price changes this week*" & Char(10) &
+        Concat(steps.changes.report As r, "*" & r.competitor & "* (<" & r.url & "|pricing page>)" & Char(10) & Concat(r.lines As l, "- " & l, Char(10)), Char(10) & Char(10)))) &
+        If(CountRows(steps.changes.unread) = 0, "", Char(10) & ":warning: Could not be read this week: " & Concat(steps.changes.unread As u, u, ", ")) }}
+    retry: { attempts: 3, wait: 30s }

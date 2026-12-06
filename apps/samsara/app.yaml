@@ -1,0 +1,108 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Samsara: written by hand from Samsara's API reference and its OpenAPI description
+# (https://developers.samsara.com/openapi/samsara-api.json) with its guides on authentication, regions, webhooks
+# (custom headers, Webhooks 2.0) and the RouteStop event schemas (https://developers.samsara.com, read 2026-12-04):
+# bearer API tokens, the US, EU and CA hosts, GET /fleet/vehicles, /fleet/vehicles/stats, /fleet/routes/{id},
+# /addresses/{id}, /contacts/{id}, POST and DELETE /webhooks, cursor pages ({pagination: {endCursor, hasNextPage}})
+# and the {message, requestId} refusal. Labels and descriptions are our own words.
+format: 2
+app: samsara
+name: Samsara
+category: operations
+description: "Fleet data in Samsara: vehicles and their odometers, routes with each stop's arrival time, stop addresses and contacts, and its events."
+docs: https://developers.samsara.com/reference/overview
+hosts: [api.samsara.com, api.eu.samsara.com, api.ca.samsara.com]
+base_url: 'https://{{ Switch(Lower(Coalesce(credential.region, "us")), "eu", "api.eu.samsara.com", "ca", "api.ca.samsara.com", "api.samsara.com") }}'
+sign_in:
+  - id: samsara
+    label: An API token
+    fields:
+      - { name: token, label: "The API token (Settings → API Tokens)", secret: true }
+      - { name: region, label: "The region: us (cloud.samsara.com, by default), eu (cloud.eu.samsara.com) or ca (cloud.ca.samsara.com)", optional: true }
+    headers: { Authorization: "Bearer {{ credential.token }}" }
+error: "status < 400 ? null : (has(value.message) ? value.message : null)"
+actions:
+  list_vehicles:
+    label: List vehicles
+    description: "Every vehicle: its name, VIN, make, model, year, licence plate, tags and outside ids; up to 5,000."
+    method: GET
+    path: /fleet/vehicles
+    inputs:
+      - { name: tag_ids, label: "Only vehicles with these tags (their ids, with commas)" }
+    query: { tagIds: "{{ input.tag_ids }}", limit: "512" }
+    items: value.data
+    next: "has(value.pagination) && value.pagination.hasNextPage ? {'after': value.pagination.endCursor} : null"
+    max_pages: 10
+    output: { id: text, name: text, vin: text, make: text, model: text, year: text, licensePlate: text, notes: text, tags: list, externalIds: record }
+  vehicle_stats:
+    label: Read vehicles' stats
+    description: >-
+      The latest readings of every vehicle (or those named): up to three of obdOdometerMeters, gpsOdometerMeters,
+      obdEngineSeconds, fuelPercents, engineStates, gps, faultCodes, ... - each with its value and when it was read.
+    method: GET
+    path: /fleet/vehicles/stats
+    inputs:
+      - { name: types, label: "Which readings, up to three, with commas (such as obdOdometerMeters,gpsOdometerMeters)", required: true }
+      - { name: vehicle_ids, label: "Only these vehicles (their ids, with commas)" }
+      - { name: tag_ids, label: "Only vehicles with these tags (their ids, with commas)" }
+    query: { types: "{{ input.types }}", vehicleIds: "{{ input.vehicle_ids }}", tagIds: "{{ input.tag_ids }}" }
+    items: value.data
+    next: "has(value.pagination) && value.pagination.hasNextPage ? {'after': value.pagination.endCursor} : null"
+    max_pages: 20
+    output: { id: text, name: text, externalIds: record, obdOdometerMeters: record, gpsOdometerMeters: record, obdEngineSeconds: record, fuelPercents: record, engineStates: record, gps: record, faultCodes: record }
+  get_route:
+    label: Get a route
+    description: "A route (by its id or an outside id such as myRouteId:abc): its driver or vehicle, and each stop's address, scheduled and estimated arrival, state and live sharing link."
+    method: GET
+    path: "/fleet/routes/{{ input.route_id }}"
+    inputs:
+      - { name: route_id, label: "The route's id, or an outside id as key:value", required: true }
+    result: value.data
+    output: { id: text, name: text, notes: text, driver: record, vehicle: record, stops: list, scheduledRouteStartTime: text, scheduledRouteEndTime: text, actualRouteStartTime: text, actualRouteEndTime: text, externalIds: record }
+  get_address:
+    label: Get an address
+    description: "A saved address (a customer's site): its name, full address, notes, tags and the contacts linked to it."
+    method: GET
+    path: "/addresses/{{ input.address_id }}"
+    inputs:
+      - { name: address_id, label: "The address's id, or an outside id as key:value", required: true }
+    result: value.data
+    output: { id: text, name: text, formattedAddress: text, notes: text, latitude: number, longitude: number, contacts: list, tags: list, externalIds: record }
+  get_contact:
+    label: Get a contact
+    description: "A contact's first and last name, phone number and email address."
+    method: GET
+    path: "/contacts/{{ input.contact_id }}"
+    inputs:
+      - { name: contact_id, label: "The contact's id", required: true }
+    result: value.data
+    output: { id: text, firstName: text, lastName: text, phone: text, email: text }
+triggers:
+  event:
+    label: An event (a stop's arrival time changed, a stop arrived at, ...)
+    description: >-
+      Each event of the types chosen, as Samsara's webhooks send them: a route stop's estimated arrival updated, a
+      stop arrived at or left, a vehicle entering a geofence, an engine fault, a form submitted. Turning the workflow
+      on adds a webhook for its address with a token of its own in a header; turning it off deletes it.
+    inputs:
+      - { name: event_types, label: "Which, separated by commas: RouteStopEtaUpdated, RouteStopArrival, RouteStopDeparture, RouteStopEarlyLateArrival, GeofenceEntry, EngineFaultOn, FormSubmitted, ...", required: true }
+    webhook:
+      signature: { header: x-webhook-token, algorithm: token }
+      secret: webhook_token
+      id: value.eventId
+      only: "has(value.eventType) && input.event_types.split(',').map(e, e.trim()).exists(e, e == value.eventType)"
+      event: value
+      register:
+        - method: POST
+          path: /webhooks
+          send:
+            name: '{{ "Workflow " & input.workflow }}'
+            url: "{{ input.address }}"
+            eventTypes: '{{ ForAll(Split(input.event_types, ",") As e, TrimEnds(e)) }}'
+            customHeaders: [{ key: X-Webhook-Token, value: "{{ input.secret }}" }]
+      keep:
+        webhook_token: input.secret
+        webhook_id: value.id
+      unregister:
+        - { method: DELETE, path: "/webhooks/{{ input.registered.webhook_id }}" }

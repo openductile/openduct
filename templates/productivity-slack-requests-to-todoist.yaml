@@ -1,0 +1,118 @@
+format: 2
+name: Keep a shared Todoist list up to date from requests in a Slack channel
+description: >-
+  Every weekday evening the day's messages in your team channel are read, and a model picks out the ones that ask
+  for something to be done. Each becomes a task in a shared Todoist project - in a few words, with who asked, a link
+  to the message, and a due date when one was said. When a message that became a task gets a check-mark reaction,
+  its task is completed. The model reads the messages' text with mentions, email addresses and phone numbers taken
+  out; who asked is added after. Needs: a Slack credential called slack (the app invited to the channel), a Todoist
+  credential called todoist, and an AI credential called model.
+category: Productivity
+trigger:
+  schedule: { every: week, on: [monday, tuesday, wednesday, thursday, friday], at: "18:00", timezone: Europe/Berlin }
+# What a test runs on: an event as this trigger gives it.
+sample:
+  scheduled_at: "2026-12-03T17:00:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the channel's id, your workspace's address, the Todoist project, and the
+      # reaction that means done.
+      channel: '{{ "C012AB3CD" }}'
+      workspace: '{{ "harbourworks" }}'
+      project: '{{ "2203306141" }}'
+      done: '{{ "white_check_mark" }}'
+  # Two weeks back: today's messages for new tasks, the older ones for check marks.
+  - name: messages
+    slack:
+      action: list_messages
+      credential: slack
+      channel: "{{ steps.settings.channel }}"
+      since: "{{ add_time(scheduled_at, -14, \"days\") }}"
+    retry: { attempts: 3, wait: 1m }
+  - name: sorted
+    javascript:
+      state: true
+      code: |
+        const tracked = (state && state.tracked) || {};
+        const dayAgo = Date.parse(value.scheduled_at) / 1000 - 24 * 3600;
+        const human = (steps.messages || []).filter((m) => m.user && !m.bot_id && !m.subtype);
+        const fresh = human.filter((m) => Number(m.ts) >= dayAgo && !tracked[m.ts]).slice(0, 80).map((m, i) => ({
+          n: i + 1, ts: m.ts, user: m.user,
+          text: String(m.text || "").replace(/<@[A-Z0-9]+>/g, "@someone").replace(/<mailto:[^|>]+\|[^>]+>/g, "[email]")
+            .replace(/[\w.+-]+@[\w-]+(\.[\w-]+)+/g, "[email]").replace(/\+?\d[\d\s().-]{7,}\d/g, "[phone]").slice(0, 600),
+        }));
+        const finished = human.filter((m) => tracked[m.ts] && (m.reactions || []).some((r) => r.name === steps.settings.done))
+          .map((m) => ({ ts: m.ts, task: tracked[m.ts] }));
+        return { fresh, finished, tracked };
+  - name: picked
+    if:
+      when: "{{ CountRows(steps.sorted.fresh) > 0 }}"
+      then:
+        - name: requests
+          ai:
+            credential: model
+            system: >-
+              You read a team's chat messages and pick out requests: someone asking for something to be done (not
+              questions answered on the spot, chat, or news). For each, a task name of a few words starting with a verb,
+              and a due date in words only when the message says one ("Friday", "tomorrow 10am").
+            prompt: '{{ "Today is " & format_time(scheduled_at, "%A %d %B %Y") & "." & Char(10) & Concat(steps.sorted.fresh, n & ". " & text, Char(10)) }}'
+            schema:
+              type: object
+              properties:
+                tasks:
+                  type: array
+                  maxItems: 30
+                  items:
+                    type: object
+                    properties: { n: { type: integer }, name: { type: string, maxLength: 120 }, due: { type: [string, "null"], maxLength: 40 } }
+                    required: [n, name]
+              required: [tasks]
+            temperature: 0
+            max_tokens: 1200
+          retry: { attempts: 2, wait: 30s }
+  - name: new_tasks
+    javascript: |
+      const byN = Object.fromEntries(steps.sorted.fresh.map((m) => [m.n, m]));
+      const seen = new Set();
+      return ((((steps.requests || {}).json) || {}).tasks || []).filter((t) => byN[t.n] && !seen.has(t.n) && seen.add(t.n))
+        .map((t) => ({ ...t, ts: byN[t.n].ts, user: byN[t.n].user,
+                       link: "https://" + steps.settings.workspace + ".slack.com/archives/" + steps.settings.channel + "/p" + byN[t.n].ts.replace(".", "") }));
+  - name: added
+    for_each:
+      items: "{{ steps.new_tasks }}"
+      steps:
+        - name: asker
+          slack: { action: get_user, credential: slack, user: "{{ item.user }}" }
+          on_error: continue
+        - name: task
+          todoist:
+            action: create_task
+            credential: todoist
+            project_id: "{{ steps.settings.project }}"
+            content: "{{ item.name }}"
+            description: '{{ "Asked by " & Coalesce(steps.asker.real_name, steps.asker.name, "someone") & " in Slack: " & item.link }}'
+            due_string: "{{ item.due }}"
+          retry: { attempts: 3, wait: 30s }
+        - name: made
+          set: { ts: "{{ item.ts }}", task: "{{ steps.task.id }}" }
+  - name: completed
+    for_each:
+      items: "{{ steps.sorted.finished }}"
+      steps:
+        - name: close
+          todoist: { action: complete_task, credential: todoist, task_id: "{{ item.task }}" }
+          # A task already completed or deleted in Todoist is no reason to stop.
+          on_error: continue
+  # Messages that became tasks, kept two weeks; finished ones let go.
+  - name: kept
+    javascript: |
+      const cutoff = Date.parse(value.scheduled_at) / 1000 - 14 * 24 * 3600;
+      const t = { ...steps.sorted.tracked };
+      for (const a of steps.added || []) if (a.made && a.made.task) t[a.made.ts] = a.made.task;
+      for (const f of steps.sorted.finished) delete t[f.ts];
+      for (const k of Object.keys(t)) if (Number(k) < cutoff) delete t[k];
+      return t;
+  - name: remember
+    state:
+      set: { tracked: "{{ steps.kept }}" }

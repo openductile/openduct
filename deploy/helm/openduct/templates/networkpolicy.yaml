@@ -1,0 +1,43 @@
+{{/*
+Copyright 2026 Ductile AI, Inc
+SPDX-License-Identifier: Apache-2.0
+
+Who reaches the nodes. The broker's ports take what reaches them (values.yaml, allowInsecure), so only the nodes
+themselves - and the peers named in networkPolicy.kafkaFrom - reach the Kafka port, and only the nodes the
+replication port. The studio's port, which has accounts of its own, is open to the ingress in front of it. A
+network policy holds where the cluster's network plugin enforces it.
+*/}}
+{{- if .Values.networkPolicy.enabled }}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "openduct.name" . }}
+  labels:
+    {{- include "openduct.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "openduct.selector" . | nindent 6 }}
+  policyTypes: [Ingress]
+  ingress:
+    # The studio, and webhooks.
+    - ports:
+        - { protocol: TCP, port: 5480 }
+    # Kafka: the nodes, and the clients named.
+    - from:
+        - podSelector:
+            matchLabels:
+              {{- include "openduct.selector" . | nindent 14 }}
+        {{- with .Values.networkPolicy.kafkaFrom }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      ports:
+        - { protocol: TCP, port: 9092 }
+    # Replication: the nodes alone.
+    - from:
+        - podSelector:
+            matchLabels:
+              {{- include "openduct.selector" . | nindent 14 }}
+      ports:
+        - { protocol: TCP, port: 9093 }
+{{- end }}

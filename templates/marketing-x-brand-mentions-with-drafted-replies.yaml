@@ -1,0 +1,85 @@
+format: 2
+name: Mentions of your brand on X, with a reply drafted for each one worth answering
+description: >-
+  Every 30 minutes X is searched for new posts that mention your brand - its handle or its name - and each is added
+  to a sheet with who wrote it, how many follow them, and its likes and replies. The ones worth answering - a
+  question, or someone with a following you set - get a reply drafted by a model from the post's text alone, in
+  your voice, and are posted in Slack with the draft and the link, for a person to reply from your account. Nothing
+  is posted on X by this workflow. Needs: an X sign-in called x (a plan that allows search), an AI credential called
+  model, a Google Sheets sign-in called sheets with a sheet named Mentions, and a Slack credential called slack.
+category: Marketing
+trigger:
+  schedule: { every: 30m }
+sample:
+  scheduled_at: "2026-12-04T09:30:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own.
+      search: '{{ "(@exampleshop OR ""Example Shop"") -is:retweet -from:exampleshop" }}'
+      followers_worth: "{{ 500 }}"
+      voice: '{{ "Friendly, plain words, no emojis, under 240 characters, sign off as the Example Shop team." }}'
+      spreadsheet: '{{ "your-spreadsheet-id" }}'
+      channel: '{{ "#social" }}'
+  - name: since
+    javascript:
+      state: true
+      code: |
+        return { id: (state && state.since_id) || "" };
+  - name: found
+    x: { action: find_posts_with_authors, credential: x, query: "{{ steps.settings.search }}", since_id: "{{ steps.since.id }}" }
+    retry: { attempts: 3, wait: 1m }
+  - name: mentions
+    set:
+      list: >-
+        {{ ForAll(Coalesce(steps.found, []) As t, Patch(t, { worth: Or(t.author_followers >= steps.settings.followers_worth, contains(t.text, "?")) })) }}
+  - where: "{{ CountRows(steps.mentions.list) > 0 }}"
+  - name: drafts
+    for_each:
+      items: "{{ Filter(steps.mentions.list, worth) }}"
+      steps:
+        - name: draft
+          ai:
+            credential: model
+            system: >-
+              You draft a reply from a brand's account to a post that mentions it. Answer what it asks, thank what it
+              praises, and for a complaint say sorry and offer to help in a direct message. Nothing you do not know -
+              no prices, dates or promises. {{ steps.settings.voice }}
+            prompt: "{{ item.text }}"
+            max_tokens: 200
+          retry: { attempts: 2, wait: 30s }
+        - name: line
+          set:
+            id: "{{ item.id }}"
+            text: >-
+              {{ "*@" & item.author_username & "* (" & Text(item.author_followers) & " followers): " & item.text & Char(10) &
+              "Draft: " & steps.draft.text & Char(10) & "https://x.com/" & item.author_username & "/status/" & item.id }}
+            draft: "{{ steps.draft.text }}"
+  - name: written
+    google_sheets:
+      action: add_rows
+      credential: sheets
+      spreadsheet_id: "{{ steps.settings.spreadsheet }}"
+      sheet: Mentions
+      rows: >-
+        {{ ForAll(steps.mentions.list As m, [Left(m.created_at, 16), "@" & m.author_username, m.author_followers, m.text, m.likes, m.replies,
+        If(m.worth, "answer", ""), Coalesce(First(Filter(ForAll(steps.drafts As d, d.line), id = m.id)).draft, ""),
+        "https://x.com/" & m.author_username & "/status/" & m.id]) }}
+    retry: { attempts: 3, wait: 30s }
+  - name: told
+    if:
+      when: "{{ CountRows(steps.drafts) > 0 }}"
+      then:
+        - slack:
+            action: send
+            credential: slack
+            channel: "{{ steps.settings.channel }}"
+            text: '{{ ":mega: Mentions worth answering:" & Char(10) & Concat(ForAll(steps.drafts As d, d.line.text), Value, Char(10) & Char(10)) }}'
+          retry: { attempts: 3, wait: 15s }
+  - name: remember
+    javascript:
+      state: true
+      code: |
+        const ids = (steps.mentions.list || []).map((m) => BigInt(m.id));
+        if (ids.length) state.since_id = ids.reduce((a, b) => (b > a ? b : a)).toString();
+        return { newest: state.since_id || "" };

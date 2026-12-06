@@ -393,7 +393,7 @@ impl Connection {
         self.query_with_limit(sql, params, 0).await
     }
 
-    /// As [`Connection::query_with`], the server sending at most `limit` rows (0: all). // sql databases
+    /// As [`Connection::query_with`], the server sending at most `limit` rows (0: all).
     pub(super) async fn query_with_limit(
         &mut self,
         sql: &str,

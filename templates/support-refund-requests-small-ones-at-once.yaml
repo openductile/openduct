@@ -1,0 +1,116 @@
+format: 2
+name: A refund form - small refunds at once in Stripe, larger ones approved first
+description: >-
+  A refund page served by the studio: e-mail, amount and reason. The customer is found in Stripe by their e-mail and
+  their latest successful payment that covers the amount is taken. Under 50 it is refunded at once; 50 or more, the
+  support lead gets an e-mail with a one-time link and the run waits up to three days for approve or reject. The
+  customer is told by Gmail either way: refunded, declined (no answer in time counts as declined), or that no
+  matching payment was found. Amounts are in your Stripe account's main currency. Needs: stripe, gmail.
+category: Support
+trigger:
+  form:
+    title: Ask for a refund
+    description: Refunds under 50 are made straight away; larger ones are checked by a person within three days.
+    fields:
+      - { name: email, label: The e-mail you paid with, type: email, required: true }
+      - { name: amount, label: Amount to refund, type: number, min: 1, required: true }
+      - { name: reason, label: "What went wrong?", type: long_text, required: true, max_length: 1000 }
+    thanks: Thank you - we will e-mail you about your refund.
+# What a test runs on: an answer as the form gives it.
+sample:
+  email: Ingrid.Solberg@example.com
+  amount: 29
+  reason: The second candle arrived cracked.
+steps:
+  - name: ask
+    set:
+      email: '{{ Lower(TrimEnds(value.email)) }}'
+      cents: '{{ Value(Round(value.amount * 100, 0)) }}'
+      # Under 50 is refunded at once; 50 or more waits for the support lead.
+      size: '{{ If(value.amount < 50, "under", "over") }}'
+  - name: customers
+    stripe:
+      action: find_customers
+      credential: stripe
+      email: '{{ steps.ask.email }}'
+    retry: { attempts: 3, wait: 15s }
+  - name: payments
+    if:
+      when: '{{ Len(steps.customers) > 0 }}'
+      then:
+        - name: list
+          stripe:
+            action: list_payments
+            credential: stripe
+            customer: '{{ steps.customers[0].id }}'
+          retry: { attempts: 3, wait: 15s }
+  # The latest successful payment that covers the amount (Stripe lists the newest first).
+  - name: payment
+    set:
+      covering: >-
+        {{ If(And(Not(IsMissing(steps.list)), IsTable(steps.list)), Filter(steps.list As p,
+        And(Not(IsMissing(p.status)), p.status = "succeeded", Not(IsMissing(p.amount)), p.amount >=
+        steps.ask.cents)), []) }}
+  - name: none_found
+    if:
+      when: '{{ Len(steps.payment.covering) = 0 }}'
+      then:
+        - name: not_found
+          gmail:
+            action: send_email
+            credential: gmail
+            to: '{{ steps.ask.email }}'
+            subject: About your refund request
+            text: "Hello,\n\nWe could not find a payment of {{ value.amount }} or more made with this e-mail address, so we have not refunded anything yet. Reply to this e-mail with your order number, or the e-mail address you paid with, and we will sort it out."
+          retry: { attempts: 3, wait: 15s }
+        - stop: {}
+  - name: over_limit
+    if:
+      when: '{{ steps.ask.size = "over" }}'
+      then:
+        - name: ask_lead
+          gmail:
+            action: send_email
+            credential: gmail
+            to: support-lead@example.com
+            subject: 'Refund of {{ value.amount }} for {{ steps.ask.email }}?'
+            text: "{{ steps.ask.email }} asks for a refund of {{ value.amount }} on payment {{ steps.payment.covering[0].id }}: {{ value.reason }}\n\nApprove or reject it here (the link works once): {{ links.decide }}"
+          retry: { attempts: 3, wait: 15s }
+        - name: decide
+          approval:
+            title: 'Refund {{ value.amount }} to {{ steps.ask.email }}?'
+            description: '{{ value.reason }}'
+            comment: true
+            approve: Refund it
+            reject: Decline
+            timeout: 3d
+            on_timeout: continue
+        - name: declined
+          if:
+            when: '{{ Not(steps.decide.approved) }}'
+            then:
+              - name: say_no
+                gmail:
+                  action: send_email
+                  credential: gmail
+                  to: '{{ steps.ask.email }}'
+                  subject: About your refund request
+                  text: "Hello,\n\nWe have looked at your request and cannot refund {{ value.amount }} this time. {{ steps.decide.comment }}\n\nReply to this e-mail if you would like to tell us more."
+                retry: { attempts: 3, wait: 15s }
+              - stop: {}
+  - name: refund
+    stripe:
+      action: refund_payment
+      credential: stripe
+      payment_intent: '{{ steps.payment.covering[0].id }}'
+      amount: '{{ steps.ask.cents }}'
+      reason: requested_by_customer
+    retry: { attempts: 2, wait: 15s }
+  - name: confirm
+    gmail:
+      action: send_email
+      credential: gmail
+      to: '{{ steps.ask.email }}'
+      subject: Your refund is on its way
+      text: "Hello,\n\nWe have refunded {{ value.amount }} to the card you paid with. It usually shows on your statement within 5 to 10 days.\n\nSorry for the trouble."
+    retry: { attempts: 3, wait: 15s }

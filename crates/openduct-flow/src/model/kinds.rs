@@ -14,6 +14,18 @@ fn settings<'a>(body: &'a Json, at: &str) -> Result<&'a Map<String, Json>, Strin
 }
 
 impl Reader {
+    /// An `openduct` step: the studio's own API.
+    pub(super) fn own_api(&self, body: &Json, at: &str) -> Result<Kind, String> {
+        let readers = crate::own_api::Readers {
+            template: |v: &Json, at: &str| self.template(v, at),
+            tree: |v: &Json, at: &str| self.tree(v, at),
+        };
+        let step = crate::own_api::read(body, at, &readers)?;
+        Ok(Kind::Extra(Box::new(crate::extra_steps::ExtraStep::OwnApi(
+            Box::new(step),
+        ))))
+    }
+
     pub(super) fn lookup(&self, body: &Json, at: &str) -> Result<Kind, String> {
         let s = settings(body, at)?;
         if let Some(k) = s.keys().find(|k| !matches!(k.as_str(), "file" | "where" | "all")) {
@@ -49,7 +61,7 @@ impl Reader {
             .filter(|q| !q.trim().is_empty())
             .ok_or_else(|| format!("{at}.sql: the SQL to run, with $1, $2 ... where its values go"))?
             .to_owned();
-        if sql.contains("{{") {
+        if crate::template::is_worked_out(&sql) {
             return Err(format!(
                 "{at}.sql: values are not written into SQL: put $1, $2 ... where they go, and the values in \
                  params"
@@ -78,7 +90,7 @@ impl Reader {
         })
     }
 
-    /// A `mysql` or `sqlserver` step, or a newer `postgres` one (see [`crate::databases`]). // sql databases
+    /// A `mysql` or `sqlserver` step, or a newer `postgres` one (see [`crate::databases`]).
     pub(super) fn database(&self, kind: &str, body: &Json, at: &str) -> Result<Kind, String> {
         let query = crate::databases::parse(kind, body, at, &|v, a| self.expression(v, a))?;
         Ok(Kind::Database(Box::new(query)))
@@ -94,7 +106,7 @@ impl Reader {
             "subject",
             "text",
             "html",
-            "attachments", // G6 files
+            "attachments", // files
         ];
         let s = settings(body, at)?;
         if let Some(k) = s.keys().find(|k| !FIELDS.contains(&k.as_str())) {
@@ -127,7 +139,7 @@ impl Reader {
             subject,
             text: body,
             html,
-            attachments: self.attachments(s.get("attachments"), at)?, // G6 files
+            attachments: self.attachments(s.get("attachments"), at)?, // files
         }))
     }
 
@@ -135,13 +147,13 @@ impl Reader {
         let (code, time) = match body {
             Json::String(code) => (code.as_str(), None),
             Json::Object(s) => {
-                // data tables: `state`
-                if let Some(k) = s
-                    .keys()
-                    .find(|k| !matches!(k.as_str(), "code" | "timeout" | "state"))
-                {
+                // data tables: `state`; steps on this machine's interpreter: runtime, packages, memory, sample
+                if let Some(k) = s.keys().find(|k| {
+                    !matches!(k.as_str(), "code" | "timeout" | "state")
+                        && !crate::script_runtime::SETTINGS.contains(&k.as_str())
+                }) {
                     return Err(format!(
-                        "{at}.{k}: not a setting of {kind} (code, timeout, state)"
+                        "{at}.{k}: not a setting of {kind} (code, timeout, state, runtime, packages, memory, sample)"
                     ));
                 }
                 (text(s.get("code")).unwrap_or_default(), text(s.get("timeout")))
@@ -164,12 +176,20 @@ impl Reader {
         if code.len() > MAX_SCRIPT {
             return Err(format!("{at}: at most {} KiB of code", MAX_SCRIPT / 1024));
         }
+        let runtime = crate::script_runtime::read(kind, body.as_object(), at)?;
+        let (default, most) = match runtime {
+            Some(_) => (openduct_script::runtimes::TIME, crate::script_runtime::MOST),
+            None => (SCRIPT_TIME, MAX_SCRIPT_TIME),
+        };
         let time = match time {
-            None => SCRIPT_TIME,
+            None => default,
             Some(t) => duration(t).ok_or_else(|| format!("{at}.timeout: as 10s or 1m"))?,
         };
-        if time > MAX_SCRIPT_TIME || time.is_zero() {
-            return Err(format!("{at}.timeout: up to 60s"));
+        if time > most || time.is_zero() {
+            return Err(format!(
+                "{at}.timeout: up to {}",
+                if runtime.is_some() { "10m" } else { "60s" }
+            ));
         }
         Ok(Kind::Script {
             language: if kind == "javascript" {
@@ -180,6 +200,7 @@ impl Reader {
             code: code.to_owned(),
             time,
             state, // data tables
+            runtime: runtime.map(Box::new),
         })
     }
 }
@@ -205,12 +226,14 @@ pub(crate) const KINDS: &[&str] = &[
     "topic",
     "wait",
     "stop",
-    // G7 more AI steps
+    // more AI steps
     "classify",
     "extract",
     "summarise",
     "sentiment",
-    "agent",         // G2 AI agents
+    "agent", // AI agents
+    "memory",
+    "guard",
     "mcp",           // MCP
     "split_text",    // retrieval
     "vector_store",  // retrieval
@@ -220,16 +243,27 @@ pub(crate) const KINDS: &[&str] = &[
     "approval",
     "table", // data tables
     "state", // data tables
-    // G6 files
+    // files
     "extract_file",
     "convert",
     "file_details",
+    "computer",  // computer use
     "mysql",     // sql databases
     "sqlserver", // sql databases
     // storage
     "storage",
     "compress",
     "redis",
-    "web",     // web
-    "mailbox", // messaging
+    "browser",      // browser
+    "web",          // web
+    "mailbox",      // messaging
+    "command",      // command and SSH
+    "ssh",          // command and SSH
+    "jwt",          // data steps
+    "markdown",     // data steps
+    "compare",      // data steps
+    "only_new",     // data steps
+    "run_data",     // a run's own data
+    "chat_message", // chat during a run
+    "openduct",     // the studio's own API
 ];

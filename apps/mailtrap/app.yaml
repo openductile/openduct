@@ -1,0 +1,111 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Mailtrap (Email Sandbox): written by hand from Mailtrap's own API descriptions, read 2026-12-04 - the Email Sandbox
+# API (https://docs.mailtrap.io/api-docs/email-sandbox, its OpenAPI "Email Sandbox" 2.0.0: GET /api/sandboxes,
+# GET /api/sandboxes/{sandbox_id}/messages (search, last_id, page; up to 30 a page), GET .../messages/{message_id},
+# .../spam_report and .../analyze, the {error} and {errors} refusals) and the Sandbox Send API
+# (https://docs.mailtrap.io/api-docs/email-sandbox/sending/send-email-including-templates: POST
+# https://sandbox.api.mailtrap.io/api/send/{sandbox_id}, its {success, message_ids} answer and {success: false,
+# errors: [...]} refusals), both from github.com/mailtrap/mailtrap-openapi at 0074b71754b749dadf139faf455c01db5cb4490c.
+format: 2
+app: mailtrap
+name: Mailtrap
+category: email
+description: Emails tested in a Mailtrap sandbox before they reach anyone - sent in, read back, scored for spam and checked against email programs.
+docs: https://docs.mailtrap.io/api-docs/email-sandbox
+hosts: [mailtrap.io, sandbox.api.mailtrap.io]
+base_url: https://mailtrap.io/api
+sign_in:
+  - id: mailtrap
+    label: An API token
+    fields:
+      - { name: api_token, label: "An API token (Settings → API Tokens) with access to the sandbox", secret: true }
+    headers:
+      Authorization: "Bearer {{ credential.api_token }}"
+error: >-
+  status >= 400 && type(value) == map
+  ? (has(value.errors) ? (type(value.errors) == list ? value.errors.join('; ') : string(value.errors))
+     : (has(value.error) ? string(value.error) : null))
+  : null
+default_action: send_to_sandbox
+actions:
+  list_sandboxes:
+    label: List sandboxes
+    description: The account's sandboxes, each with its id, name and how many emails it holds.
+    method: GET
+    path: /sandboxes
+    items: value
+    output: { id: number, name: text, project_id: number, status: text, emails_count: number, emails_unread_count: number, last_message_sent_at: text, max_message_size: number }
+  send_to_sandbox:
+    label: Send an email into a sandbox
+    description: >-
+      An email - text, HTML or both - caught by a Mailtrap sandbox and kept there, never delivered: to see, score and
+      check it before the real one goes out. Gives back one message id for each recipient.
+    write: true
+    method: POST
+    path: /send
+    by:
+      mailtrap: { url: "https://sandbox.api.mailtrap.io/api/send/{{ input.sandbox_id }}" }
+    inputs:
+      - { name: sandbox_id, label: "The sandbox's id (from List sandboxes)", required: true }
+      - { name: from, label: From address, required: true }
+      - { name: from_name, label: From name }
+      - { name: to, label: "To address (made up is fine: nothing is delivered)", required: true }
+      - { name: subject, label: Subject, required: true }
+      - { name: text, label: The message as plain text }
+      - { name: html, label: The message as HTML }
+      - { name: category, label: "A category, to find it by later" }
+    send:
+      from: { email: "{{ input.from }}", name: "{{ If(IsBlank(input.from_name), Blank(), input.from_name) }}" }
+      to: "{{ [{email: input.to}] }}"
+      subject: "{{ input.subject }}"
+      text: "{{ input.text }}"
+      html: "{{ input.html }}"
+      category: "{{ input.category }}"
+    output: { success: boolean, message_ids: list }
+  list_messages:
+    label: List a sandbox's emails
+    description: The emails a sandbox caught, newest first - or only those whose subject or recipient matches - each with its id, subject, sender and size; up to 300.
+    method: GET
+    path: "/sandboxes/{{ input.sandbox_id }}/messages"
+    inputs:
+      - { name: sandbox_id, label: "The sandbox's id", required: true }
+      - { name: search, label: "Only those whose subject, To address or To name holds this" }
+    query: { search: "{{ input.search }}" }
+    items: value
+    next: "size(value) < 30 ? null : {'last_id': string(value[size(value) - 1].id)}"
+    max_pages: 10
+    output: &message { id: number, sandbox_id: number, subject: text, sent_at: text, from_email: text, from_name: text, to_email: text, to_name: text, email_size: number, is_read: boolean, html_body_size: number, text_body_size: number, blacklists_report_info: record }
+  get_message:
+    label: Read a sandbox email
+    description: One email a sandbox caught, by its id - its subject, sender, recipient, sizes and the blocklist report.
+    method: GET
+    path: "/sandboxes/{{ input.sandbox_id }}/messages/{{ input.message_id }}"
+    inputs:
+      - { name: sandbox_id, label: "The sandbox's id", required: true }
+      - { name: message_id, label: "The email's id (from List a sandbox's emails)", required: true }
+    output: *message
+  spam_report:
+    label: Score an email for spam
+    description: >-
+      The spam score of an email a sandbox caught - its Score, the Threshold above which it counts as spam, whether it
+      is Spam, and each rule that added to it.
+    method: GET
+    path: "/sandboxes/{{ input.sandbox_id }}/messages/{{ input.message_id }}/spam_report"
+    inputs:
+      - { name: sandbox_id, label: "The sandbox's id", required: true }
+      - { name: message_id, label: "The email's id", required: true }
+    result: value.report
+    output: { Score: number, Threshold: number, Spam: boolean, ResponseMessage: text, Details: list }
+  html_check:
+    label: Check an email's HTML
+    description: >-
+      The parts of an email's HTML that some email programs do not show as meant - each with its line, the rule, and
+      the desktop, mobile and web programs it affects.
+    method: GET
+    path: "/sandboxes/{{ input.sandbox_id }}/messages/{{ input.message_id }}/analyze"
+    inputs:
+      - { name: sandbox_id, label: "The sandbox's id", required: true }
+      - { name: message_id, label: "The email's id", required: true }
+    result: value.report
+    output: { status: text, errors: list }

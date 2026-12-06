@@ -1,0 +1,50 @@
+format: 2
+name: Send a device a command and wait for its answer on a reply topic
+description: >-
+  An operator screen or another workflow calls this with a device and a command ("set valve 7 to 40%"). The command
+  goes to the device over MQTT with a return address of its own - reply/<device>/<request id> - and the run waits up
+  to two minutes for the answer, then tells the caller what the device said, or that it did not answer. The request
+  id ties the answer to this run alone, so many commands can be out at once. Needs: a Redis credential called cache,
+  a pipeline from the device.commands topic to your broker with topic "devices/{key}/commands", a pipeline from the
+  broker's reply/# into device.replies, and the companion template "Hand MQTT device replies back to the run waiting
+  for them" (see the MQTT connector).
+category: Operations
+trigger:
+  webhook: { token: "" }
+# What a test runs on: a command as the operator screen sends it.
+sample:
+  device_id: valve-07
+  command: set_position
+  args: { percent: 40 }
+  asked_by: ana.berg@example.com
+steps:
+  - name: request
+    set:
+      id: "{{ uuid() }}"
+      device: '{{ Lower(Trim(Coalesce(device_id, ""))) }}'
+  - where: '{{ And(Not(IsBlank(steps.request.device)), Not(IsBlank(command))) }}'
+  # Where the device is to answer, and where the answer is to be handed back to this run.
+  - name: return_address
+    redis:
+      action: set
+      credential: cache
+      key: '{{ "device-reply:" & steps.request.id }}'
+      value: "{{ links.answer }}"
+      ttl: 5m
+    retry: { attempts: 3, wait: 2s }
+  - name: sent
+    topic:
+      name: device.commands
+      key: "{{ steps.request.device }}"
+      value: >-
+        {{ { command: command, args: Coalesce(args, {}), correlation_id: steps.request.id,
+        reply_to: "reply/" & steps.request.device & "/" & steps.request.id, asked_by: Coalesce(asked_by, "") } }}
+  - name: answer
+    wait: { webhook: true, timeout: 2m, on_timeout: continue }
+  - name: told
+    if:
+      when: "{{ steps.answer.timed_out }}"
+      then:
+        - respond: { status: 504, body: { device: "{{ steps.request.device }}", request: "{{ steps.request.id }}", answer: "none within two minutes" } }
+      else:
+        - respond: { status: 200, body: { device: "{{ steps.request.device }}", request: "{{ steps.request.id }}", answer: "{{ steps.answer.body }}" } }

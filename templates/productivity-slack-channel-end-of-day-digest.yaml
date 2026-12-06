@@ -1,3 +1,4 @@
+format: 2
 name: An end-of-day digest of a busy Slack channel
 description: >-
   Each weekday at 17:30 (Los Angeles time), read the day's messages in one Slack channel - your support or project
@@ -19,7 +20,7 @@ steps:
       credential: slack_read
       query:
         channel: C0000000000
-        oldest: "{{ string(int(timestamp(value.scheduled_at)) - 32400) }}"
+        oldest: "{{ Text((Value(DateTimeValue(value.scheduled_at)) - 32400)) }}"
         limit: "200"
       # A test answers with this; a real run with Slack's answer.
       sample:
@@ -33,15 +34,16 @@ steps:
   # Slack answers 200 with ok: false when it refuses (a wrong channel, a missing scope).
   - name: refused
     if:
-      when: steps.history.body.ok != true
+      when: '{{ steps.history.body.ok <> true }}'
       then:
         - stop: { error: "Slack refused to read the channel: {{ steps.history.body.error }}" }
   # People's messages only, oldest first: joins, bots and edits notices left out.
   - name: said
     set:
       lines: >-
-        steps.history.body.messages.filter(m, !has(m.subtype) && has(m.text)).map(m, m.text)
-  - where: size(steps.said.lines) > 0
+        {{ ForAll(Filter(steps.history.body.messages As m, And(IsMissing(m.subtype), Not(IsMissing(m.text)))) As m,
+        m.text) }}
+  - where: '{{ Len(steps.said.lines) > 0 }}'
   - name: digest
     summarise:
       credential: model
@@ -55,5 +57,5 @@ steps:
     slack:
       credential: team
       channel: "#daily-digest"
-      text: "Today in the channel ({{ size(steps.said.lines) }} messages):\n{{ steps.digest.summary }}"
+      text: "Today in the channel ({{ Len(steps.said.lines) }} messages):\n{{ steps.digest.summary }}"
     retry: { attempts: 3, wait: 10s }

@@ -1,0 +1,316 @@
+format: 2
+name: Find people asking for help with what you do
+description: >-
+  Each morning, the posts of the last day where someone describes a problem you solve are gathered from Hacker News,
+  Stack Overflow (and other Stack Exchange sites) and GitHub's issues and discussions - and from Reddit once Reddit
+  has agreed to your use. The words you search for describe problems, not products. Only each post's title and text go
+  to a model, with its author's name, a signed name, handles, e-mail addresses, phone numbers and links masked first
+  (a name written elsewhere in a text cannot always be told); the model scores how well the post fits what you do and
+  drafts a short reply that helps first and names your product only where it truly answers the question. One digest a
+  day comes to you by e-mail, or to Slack: each post's link, what the person needs, its score and the draft. Nothing
+  is ever posted: each draft is for a person to read, rewrite and post by hand where it helps, and each site's own
+  rules apply - Stack Overflow and many Stack Exchange sites do not allow answers written by generative AI, Hacker
+  News asks that comments are not AI-written, and Reddit's communities set their own rules. Say the product is yours
+  where you name it. A post already sent to you is not sent again.
+  Reddit is off at first: its terms ask a business for a separate agreement before using its Data API. Needs: an AI
+  credential called model, a GitHub token called github (read access to public repositories is enough), a Stack
+  Exchange credential called stack (with or without an app key), a Hacker News credential called hn (it holds
+  nothing), and an smtp credential called mail - or, with a Slack channel set, a Slack credential called slack; with
+  Reddit turned on, a Reddit app credential called reddit.
+category: Marketing
+trigger:
+  schedule: { every: day, at: "07:00", timezone: UTC }
+timeout: 30m
+# What a test runs on: an event as this trigger gives it.
+sample:
+  scheduled_at: "2026-12-05T07:00:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own. The words describe a problem someone has, never a product's name.
+      keywords: >-
+        {{ ["sync Shopify orders to QuickBooks", "automate invoices from email", "reconcile Stripe payouts",
+            "sales tax for an online shop", "bookkeeping for a small online store", "month-end close takes too long"] }}
+      # What you do, in plain words: the model judges each post against it, and names it in a reply only where it
+      # answers the question.
+      about: >-
+        {{ "Harbour Lane Books (a made-up example): a small bookkeeping firm for online shops. It keeps a shop's
+        orders, payouts and invoices in step with its accounting, files its sales tax, and closes each month's books
+        within a week." }}
+      # Where to look: true to search it, false to leave it out.
+      hacker_news: "{{ true }}"
+      stack_overflow: "{{ true }}"
+      github: "{{ true }}"
+      # Off until Reddit has agreed in writing to your use of its Data API (a business needs a separate agreement).
+      reddit: "{{ false }}"
+      # Which Stack Exchange sites, by the name in their address: stackoverflow, serverfault, superuser, dba...
+      stack_sites: '{{ ["stackoverflow"] }}'
+      # How far back each search looks (a little more than a day, so nothing falls between two mornings).
+      look_back_hours: "{{ 26 }}"
+      # A post scored at least this (0 to 100) is in the digest; at most this many new posts are read a day.
+      min_fit: "{{ 60 }}"
+      most_a_day: "{{ 40 }}"
+      # Who the digest goes to - or, when a Slack channel is given, that channel instead.
+      send_to: '{{ "you@example.com" }}'
+      slack_channel: '{{ "" }}'
+  - name: window
+    javascript: |
+      // The stretch of time searched, as each source takes it, and each Stack Exchange site with each search.
+      const s = steps.settings;
+      const since = new Date(Date.now() - s.look_back_hours * 3600 * 1000);
+      const pairs = [];
+      for (const site of s.stack_sites) for (const q of s.keywords) pairs.push({ site: site, q: q });
+      return {
+        unix: Math.floor(since.getTime() / 1000),
+        iso: since.toISOString().slice(0, 19) + "Z",
+        day: new Date().toISOString().slice(0, 10),
+        stack: pairs
+      };
+  - name: hacker_news_on
+    if:
+      when: "{{ steps.settings.hacker_news }}"
+      then:
+        - name: hn
+          for_each:
+            items: "{{ steps.settings.keywords }}"
+            steps:
+              # Ask HN posts and comments: where people ask; plain stories are mostly news and launches.
+              - name: hn_found
+                hacker_news:
+                  action: search
+                  credential: hn
+                  query: "{{ item }}"
+                  tags: "(ask_hn,comment)"
+                  newest_first: true
+                  since: "{{ steps.window.unix }}"
+                  hits_per_page: 20
+                retry: { attempts: 3, wait: 30s }
+                on_error: continue
+  - name: stack_overflow_on
+    if:
+      when: "{{ steps.settings.stack_overflow }}"
+      then:
+        - name: stack
+          for_each:
+            items: "{{ steps.window.stack }}"
+            steps:
+              - name: stack_found
+                stack_exchange:
+                  action: search
+                  credential: stack
+                  q: "{{ item.q }}"
+                  site: "{{ item.site }}"
+                  since: "{{ steps.window.unix }}"
+                  page_size: 30
+                retry: { attempts: 3, wait: 30s }
+                on_error: continue
+  - name: github_on
+    if:
+      when: "{{ steps.settings.github }}"
+      then:
+        - name: gh
+          for_each:
+            items: "{{ steps.settings.keywords }}"
+            steps:
+              - name: gh_issues
+                github:
+                  action: search_issues
+                  credential: github
+                  q: '{{ item & " is:issue is:open created:>=" & steps.window.iso }}'
+                  limit: 20
+                retry: { attempts: 3, wait: 30s }
+                on_error: continue
+              - name: gh_discussions
+                github:
+                  action: search_discussions
+                  credential: github
+                  q: '{{ item & " is:open created:>=" & steps.window.iso }}'
+                  limit: 20
+                retry: { attempts: 3, wait: 30s }
+                on_error: continue
+  - name: reddit_on
+    if:
+      when: "{{ steps.settings.reddit }}"
+      then:
+        - name: rd
+          for_each:
+            items: "{{ steps.settings.keywords }}"
+            steps:
+              - name: rd_found
+                reddit:
+                  action: search_posts
+                  credential: reddit
+                  q: "{{ item }}"
+                  sort: new
+                  period: day
+                retry: { attempts: 3, wait: 30s }
+                on_error: continue
+  - name: gathered
+    javascript: |
+      // Every source's posts in one shape, the newest first: where it is from, its link, title, text and when. Who
+      // wrote it is kept only so their name can be masked in the text; it never goes to the model.
+      const out = [];
+      const seen = {};
+      const when = (t) => (typeof t === "number" ? new Date(t * 1000).toISOString() : String(t || ""));
+      const add = (source, key, link, title, text, author, at) => {
+        if (!key || !link || seen[key]) return;
+        seen[key] = true;
+        out.push({ id: key, source: source, link: link, title: String(title || ""), text: String(text || ""), author: String(author || ""), at: when(at) });
+      };
+      const found = (loop, name) => {
+        const all = [];
+        for (const r of loop || []) if (r && Array.isArray(r[name])) for (const x of r[name]) all.push(x);
+        return all;
+      };
+      for (const h of found(steps.hn, "hn_found")) {
+        const isComment = !h.title && h.comment_text;
+        add("Hacker News", "hn:" + h.objectID, "https://news.ycombinator.com/item?id=" + h.objectID,
+          isComment ? "A comment under: " + (h.story_title || "") : h.title, h.story_text || h.comment_text, h.author, h.created_at_i || h.created_at);
+      }
+      for (const q of found(steps.stack, "stack_found")) {
+        const host = ((q.link || "").match(/^https?:\/\/([^\/]+)/) || [])[1] || "";
+        add(host === "stackoverflow.com" ? "Stack Overflow" : "Stack Exchange (" + host + ")", "se:" + q.link, q.link, q.title, q.body,
+          q.owner && q.owner.display_name, q.creation_date);
+      }
+      for (const i of found(steps.gh, "gh_issues")) {
+        add("GitHub issue", "gh:" + i.html_url, i.html_url, i.title, i.body, i.user && i.user.login, i.created_at);
+      }
+      for (const d of found(steps.gh, "gh_discussions")) {
+        add("GitHub discussion", "gh:" + d.url, d.url, d.title, d.body, d.author, d.created_at);
+      }
+      for (const p of found(steps.rd, "rd_found")) {
+        const link = "https://www.reddit.com" + (p.permalink || "");
+        add("Reddit", "rd:" + p.name, link, p.title, p.selftext, p.author, p.created_utc);
+      }
+      out.sort((a, b) => (a.at < b.at ? 1 : a.at > b.at ? -1 : 0));
+      return { posts: out };
+  # Posts an earlier morning already went through are passed over.
+  - name: fresh
+    only_new:
+      items: "{{ steps.gathered.posts }}"
+      key: "{{ item.id }}"
+  - name: to_read
+    javascript: |
+      // At most so many a day, the newest first; the rest are counted in the digest.
+      const n = steps.settings.most_a_day;
+      const all = steps.fresh || [];
+      return { posts: all.slice(0, n), left: Math.max(0, all.length - n) };
+  - where: "{{ CountRows(steps.to_read.posts) > 0 }}"
+  - name: triage
+    for_each:
+      items: "{{ steps.to_read.posts }}"
+      steps:
+        - name: cleaned
+          javascript: |
+            // Only the title and the text go on, without who wrote them: the author's name wherever it is written,
+            // @handles and u/names, a name signed at the end, links to people's profiles - and every other link, since
+            // a personal site names someone too - are taken out here; the guard after this masks what has a shape
+            // (e-mail addresses, phone numbers, keys).
+            const who = String(item.author || "").trim();
+            const escape = (t) => t.replace(/[.*+?^$()|[\]\\{}]/g, "\\$&");
+            const tidy = (t) => {
+              let s = String(t || "")
+                .replace(/<(script|style)[^>]*>[\s\S]*?<\/\1>/gi, " ")
+                .replace(/<br\s*\/?>|<\/p>|<\/li>|<\/pre>|<\/h\d>/gi, "\n")
+                .replace(/<[^>]+>/g, " ")
+                .replace(/&quot;/g, "\"").replace(/&#39;|&#x27;/g, "'").replace(/&#x2F;/g, "/")
+                .replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&nbsp;/g, " ").replace(/&amp;/g, "&");
+              s = s.replace(/https?:\/\/(?:www\.|old\.)?(?:news\.ycombinator\.com\/user\?id=|[a-z.]*(?:stackoverflow|stackexchange|serverfault|superuser|askubuntu)\.com\/users\/|reddit\.com\/(?:u|user)\/|(?:twitter|x)\.com\/|linkedin\.com\/in\/|facebook\.com\/|instagram\.com\/|bsky\.app\/profile\/)[^\s)\]>"']*/gi, "[profile link]");
+              s = s.replace(/https?:\/\/(?:www\.)?github\.com\/[A-Za-z0-9-]+\/?(?=$|[\s)\]>,.;!?"'])/gi, "[profile link]");
+              s = s.replace(/https?:\/\/[^\s)\]>"']+/gi, "[link]");
+              s = s.replace(/(^|[^\w@.\/])@[A-Za-z0-9_][A-Za-z0-9_-]{0,38}\b/g, "$1[handle]");
+              s = s.replace(/(^|[^\w\/])\/?u\/[A-Za-z0-9_-]{3,20}\b/g, "$1[handle]");
+              if (who.length >= 3) s = s.replace(new RegExp("\\b" + escape(who) + "\\b", "gi"), "[the author]");
+              s = s.replace(/\b([Tt]hanks|[Tt]hank you|[Rr]egards|[Bb]est|[Cc]heers)([ ,.!-]+)[A-Z][a-z]+( [A-Z][a-z]+)?\s*$/gm, "$1$2[name]");
+              s = s.replace(/\b([Mm]y name is|I am|I'm) [A-Z][a-z]+( [A-Z][a-z]+)?\b(?= (from|at|and|here)\b|[,.])/g, "$1 [name]");
+              return s.replace(/[ \t]+/g, " ").split("\n").map((l) => l.trim()).join("\n").replace(/\n{3,}/g, "\n\n").trim();
+            };
+            return { title: tidy(item.title).slice(0, 300), text: tidy(item.text).slice(0, 6000) };
+        - name: masked
+          guard:
+            text: '{{ "Title: " & steps.cleaned.title & Char(10) & Char(10) & steps.cleaned.text }}'
+            mask: all
+        - name: read
+          ai:
+            credential: model
+            system: >-
+              You read one public post from a forum and decide two things. First, is a real person asking for help
+              with a problem of their own - not news, a launch, an advert or a finished discussion? Second, how well
+              does the work described below answer their problem, from 0 (not at all) to 100 (exactly this)? Then
+              write one plain sentence on what they are trying to do and what is in the way, and draft a reply they
+              would be glad to get: at most 120 words, short plain sentences, no greeting by name, no hype, no
+              exclamation marks. Solve first - concrete steps, an approach, what to check. Name the work below only
+              if it truly answers their question, at most once, and then say plainly that the person replying works
+              on it. Never repeat anything in brackets such as [handle], [email] or [the author]. When the post is
+              not a fit, the reply is empty. The work: {{ steps.settings.about }}
+            prompt: '{{ "Where it was posted: " & item.source & Char(10) & steps.masked.text }}'
+            schema:
+              type: object
+              properties:
+                asks_for_help: { type: boolean, description: "true only when a person asks for help or advice with a problem of their own" }
+                fit: { type: integer, minimum: 0, maximum: 100, description: "how well the work described answers their problem" }
+                summary: { type: string, maxLength: 300, description: "one plain sentence: what they are trying to do and what is in the way" }
+                reply: { type: string, maxLength: 1500, description: "the drafted reply; empty when the post is not a fit" }
+              required: [asks_for_help, fit, summary, reply]
+            max_tokens: 700
+          retry: { attempts: 2, wait: 20s }
+          on_error: continue
+  - name: digest
+    javascript: |
+      // The posts that fit, the best first: each one's link, what the person needs (from the masked text), its score
+      // and the drafted reply. A post the model gave no answer for is listed too, so none is passed over unseen.
+      const s = steps.settings;
+      const posts = steps.to_read.posts;
+      const read = posts.map((p, i) => {
+        const j = (((steps.triage || [])[i] || {}).read || {}).json || {};
+        return { p: p, fit: typeof j.fit === "number" ? j.fit : null, asks: j.asks_for_help === true, summary: j.summary || "", reply: j.reply || "" };
+      });
+      const fits = read.filter((x) => x.fit !== null && x.asks && x.fit >= s.min_fit && x.reply).sort((a, b) => b.fit - a.fit);
+      const unread = read.filter((x) => x.fit === null);
+      const lines = [];
+      lines.push(fits.length + " of " + read.length + " new posts ask for help with what you do (a score of " + s.min_fit + " or more).");
+      lines.push("Nothing has been posted: read the thread, and reply yourself where it helps.");
+      fits.forEach((x, n) => {
+        lines.push("");
+        lines.push((n + 1) + ". " + x.p.source + " - fit " + x.fit + "/100");
+        lines.push("   " + x.p.link);
+        lines.push("   What they need: " + x.summary);
+        lines.push("   Draft reply:");
+        for (const l of x.reply.split("\n")) lines.push("   > " + l);
+      });
+      if (unread.length) {
+        lines.push("");
+        lines.push("Not scored (the model gave no answer) - worth a look:");
+        for (const x of unread) lines.push("- " + x.p.source + ": " + x.p.link);
+      }
+      if (steps.to_read.left > 0) {
+        lines.push("");
+        lines.push(steps.to_read.left + " more new posts were found and not read today: raise most_a_day to read more.");
+      }
+      lines.push("");
+      lines.push("From Hacker News, Stack Exchange (questions are their authors', CC BY-SA), GitHub" + (s.reddit ? " and Reddit" : "") + ". A post is never sent twice.");
+      const plural = (n, one, many) => n + " " + (n === 1 ? one : many);
+      const subject = fits.length > 0
+        ? plural(fits.length, "post", "posts") + " asking for help with what you do, " + steps.window.day
+        : plural(unread.length, "new post", "new posts") + " the model could not score, " + steps.window.day;
+      return { send: fits.length + unread.length > 0, subject: subject, text: lines.join("\n") };
+  - where: "{{ steps.digest.send }}"
+  - name: deliver
+    if:
+      when: "{{ Not(IsBlank(steps.settings.slack_channel)) }}"
+      then:
+        - name: to_slack
+          slack:
+            action: send
+            credential: slack
+            channel: "{{ steps.settings.slack_channel }}"
+            text: '{{ "*" & steps.digest.subject & "*" & Char(10) & Char(10) & steps.digest.text }}'
+          retry: { attempts: 3, wait: 15s }
+      else:
+        - name: to_mail
+          email:
+            credential: mail
+            to: "{{ steps.settings.send_to }}"
+            subject: "{{ steps.digest.subject }}"
+            text: "{{ steps.digest.text }}"
+          retry: { attempts: 3, wait: 30s }

@@ -1,0 +1,94 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Coolify: written by hand from its API documentation (https://coolify.io/docs/api-reference/authorization and the
+# endpoints it lists) and its OpenAPI description (openapi.yaml in coollabsio/coolify), read 2026-12-04:
+# Authorization: Bearer <token>; https://app.coolify.io/api/v1, or /api/v1 on your own instance; GET /applications
+# (tag), GET /applications/{uuid}, POST /applications/{uuid}/restart, POST /deploy (uuid or tag, force,
+# cancel_previous; {deployments: [{message, resource_uuid, deployment_uuid}]}), GET /deployments/{uuid} and GET
+# /deployments/applications/{uuid} (skip, take; {count, deployments}); refusals {message} (and errors for 422).
+format: 2
+app: coolify
+name: Coolify
+category: developer
+description: "Coolify, the self-hostable platform for deploying apps, on Coolify Cloud or your own server: applications listed and read, a deployment started (by application or tag) or an application restarted, and deployments followed."
+docs: https://coolify.io/docs/api-reference/authorization
+hosts: [app.coolify.io]
+base_url: https://app.coolify.io/api/v1
+# A Coolify of your own, given in the credential, takes the place of Coolify Cloud.
+base_url_field: address
+sign_in:
+  - id: coolify
+    label: An API token
+    fields:
+      - { name: token, label: "An API token (Keys & Tokens → API tokens), with deploy permission to deploy", secret: true }
+      - { name: address, label: "Your own Coolify's API address, such as https://coolify.example.com/api/v1 (Coolify Cloud when empty)", optional: true }
+    headers: { Authorization: "Bearer {{ credential.token }}" }
+# Coolify refuses with {message} (and errors, field by field, for 422).
+error: "status >= 400 && type(value) == map && has(value.message) ? value.message : null"
+actions:
+  list_applications:
+    label: List applications
+    description: "Every application the token's team has - or those with a tag - each with its uuid, name, domains, status, repository, branch and build pack."
+    method: GET
+    path: /applications
+    inputs:
+      - { name: tag, label: "Only those with this tag" }
+    query: { tag: "{{ input.tag }}" }
+    items: value
+    output: &application { uuid: text, name: text, description: text, fqdn: text, status: text, git_repository: text, git_branch: text, git_commit_sha: text, build_pack: text, environment_id: number, created_at: text }
+  get_application:
+    label: Get an application
+    description: "One application by its uuid: name, domains, status, repository, branch and build pack."
+    method: GET
+    path: "/applications/{{ input.uuid }}"
+    inputs:
+      - &app_uuid { name: uuid, label: "The application's uuid (in its address in Coolify)", required: true }
+    output: *application
+  deploy:
+    label: Deploy
+    description: "Starts a deployment of the applications (or other resources) given by uuid, or of everything with a tag - rebuilt from scratch when forced, cancelling older deployments when asked; gives each deployment's uuid."
+    write: true
+    method: POST
+    path: /deploy
+    inputs:
+      - { name: uuid, label: "The resources' uuids, separated by commas" }
+      - { name: tag, label: "Or a tag: everything with it is deployed" }
+      - { name: force, label: "Rebuild without the cache", kind: boolean }
+      - { name: cancel_previous, label: "Cancel older deployments of the same application: none (by default), queued or building" }
+    query:
+      uuid: "{{ input.uuid }}"
+      tag: "{{ input.tag }}"
+      force: "{{ input.force }}"
+      cancel_previous: "{{ input.cancel_previous }}"
+    body: none
+    result: value.deployments
+    output: { message: text, resource_uuid: text, deployment_uuid: text }
+  restart_application:
+    label: Restart an application
+    description: "Restarts an application without building it again; gives the deployment's uuid."
+    write: true
+    method: POST
+    path: "/applications/{{ input.uuid }}/restart"
+    inputs:
+      - *app_uuid
+    body: none
+    output: { message: text, deployment_uuid: text }
+  get_deployment:
+    label: Get a deployment
+    description: "One deployment by its uuid: its status, the commit and its message, the application and server, when it started and changed, and its address."
+    method: GET
+    path: "/deployments/{{ input.deployment_uuid }}"
+    inputs:
+      - { name: deployment_uuid, label: "The deployment's uuid", required: true }
+    output: &deployment { deployment_uuid: text, status: text, application_name: text, application_id: text, server_name: text, commit: text, commit_message: text, force_rebuild: boolean, is_webhook: boolean, is_api: boolean, pull_request_id: number, deployment_url: text, created_at: text, updated_at: text }
+  list_deployments:
+    label: List an application's deployments
+    description: "An application's deployments, each with its status, commit and times; 10 unless more are asked for."
+    method: GET
+    path: "/deployments/applications/{{ input.uuid }}"
+    inputs:
+      - *app_uuid
+      - { name: take, label: "How many (10 when empty)", kind: number }
+    query: { take: "{{ input.take }}" }
+    result: value.deployments
+    output: *deployment

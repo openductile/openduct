@@ -1,0 +1,121 @@
+format: 2
+name: Draft a Stripe invoice for each deal won in Twenty
+description: >-
+  When an opportunity in Twenty moves to your won stage, a draft invoice for the deal's amount is made in Stripe for
+  its point of contact - found by email, or added as a new Stripe customer with the company's name - due a set number
+  of days after it is sent. The draft waits in Stripe for you to check and send, the deal's id is kept in its
+  metadata, and a deal moved back and forth is never invoiced twice. Amounts come from Twenty exactly (it keeps them
+  in millionths) and are sent to Stripe in cents, or in whole units for currencies such as JPY that have none. A deal
+  with no contact email is kept in a list for you rather than lost. Nothing is sent to a model. Needs: a Twenty
+  credential called twenty (with the webhook's secret) and a Stripe credential called stripe (a key that may write
+  customers and invoices).
+category: Sales
+trigger:
+  twenty: { when: record_changed, credential: twenty, events: opportunity.updated }
+# What a test runs on: an opportunity moved to the Customer stage, as Twenty sends it.
+sample:
+  eventId: e2f1c3a4-7b9d-4e10-8f2a-5c6d7e8f9a01
+  eventName: opportunity.updated
+  objectMetadata: { id: 1f2e3d4c-5b6a-4978-8a1b-2c3d4e5f6a7b, nameSingular: opportunity }
+  record:
+    id: 9c3b2a71-6e4f-4d0a-8b15-c2e7f9a30d56
+    name: Website redesign
+    amount: { amountMicros: 12500000000, currencyCode: EUR }
+    stage: CUSTOMER
+    companyId: 5a1e7c2b-3f0d-4c8e-9b61-2d4f8a7e1c30
+    pointOfContactId: 0b6f4d1e-8a2c-4e57-a3d9-71c5e2f0b844
+  updatedFields: [stage]
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the stage that means won (Twenty's own is CUSTOMER), and days to pay.
+      won_stage: '{{ "CUSTOMER" }}'
+      days_to_pay: "{{ 14 }}"
+  # Only a deal that has just moved into the won stage, with an amount.
+  - where: >-
+      {{ And(record.stage = steps.settings.won_stage, "stage" in Coalesce(updatedFields, []),
+      Coalesce(record.amount.amountMicros, 0) > 0) }}
+  - name: invoiced_before
+    table: { name: twenty_deals_invoiced, action: get, where: { deal: "{{ record.id }}" }, limit: 1 }
+  - where: "{{ CountRows(Coalesce(steps.invoiced_before, [])) = 0 }}"
+  - name: company
+    if:
+      when: "{{ Not(IsBlank(record.companyId)) }}"
+      then:
+        - name: company_record
+          twenty: { action: get_record, credential: twenty, objects: companies, id: "{{ record.companyId }}" }
+          retry: { attempts: 3, wait: 30s }
+  - name: contact
+    if:
+      when: "{{ Not(IsBlank(record.pointOfContactId)) }}"
+      then:
+        - name: contact_record
+          twenty: { action: get_record, credential: twenty, objects: people, id: "{{ record.pointOfContactId }}" }
+          retry: { attempts: 3, wait: 30s }
+  # Twenty keeps 125.00 as 125000000 millionths; Stripe takes cents, or whole units for currencies with none.
+  - name: deal
+    set:
+      email: '{{ Lower(Trim(Coalesce(steps.contact_record.emails.primaryEmail, ""))) }}'
+      bill_to: >-
+        {{ Coalesce(steps.company_record.name, Trim(Coalesce(steps.contact_record.name.firstName, "") & " " &
+        Coalesce(steps.contact_record.name.lastName, ""))) }}
+      currency: '{{ Lower(Coalesce(record.amount.currencyCode, "EUR")) }}'
+      amount: >-
+        {{ If(Upper(Coalesce(record.amount.currencyCode, "EUR")) in ["BIF", "CLP", "DJF", "GNF", "JPY", "KMF", "KRW",
+        "MGA", "PYG", "RWF", "UGX", "VND", "VUV", "XAF", "XOF", "XPF"],
+        round(record.amount.amountMicros / 1000000, 0), round(record.amount.amountMicros / 10000, 0)) }}
+  # No one to send the invoice to: kept for you instead.
+  - name: no_email
+    if:
+      when: "{{ IsBlank(steps.deal.email) }}"
+      then:
+        - name: kept_for_review
+          table:
+            name: twenty_deals_to_invoice_by_hand
+            action: upsert
+            key: [deal]
+            row: { deal: "{{ record.id }}", name: "{{ record.name }}", company: "{{ steps.deal.bill_to }}", reason: no contact email, at: "{{ Now() }}" }
+        - stop: {}
+  - name: found
+    stripe: { action: find_customers, credential: stripe, email: "{{ steps.deal.email }}" }
+    retry: { attempts: 3, wait: 30s }
+  - name: new_customer
+    if:
+      when: "{{ CountRows(Coalesce(steps.found, [])) = 0 }}"
+      then:
+        - name: added
+          stripe:
+            action: create_customer
+            credential: stripe
+            email: "{{ steps.deal.email }}"
+            name: "{{ steps.deal.bill_to }}"
+            description: Added for a deal won in Twenty
+          retry: { attempts: 3, wait: 30s }
+  - name: customer
+    set:
+      id: "{{ Coalesce(First(Coalesce(steps.found, [])).id, steps.added.id) }}"
+  - name: draft
+    stripe:
+      action: create_invoice
+      credential: stripe
+      customer: "{{ steps.customer.id }}"
+      days_until_due: "{{ steps.settings.days_to_pay }}"
+      currency: "{{ steps.deal.currency }}"
+      description: "{{ record.name }}"
+      reference: '{{ "twenty " & record.id }}'
+    retry: { attempts: 3, wait: 30s }
+  - name: line
+    stripe:
+      action: add_invoice_item
+      credential: stripe
+      customer: "{{ steps.customer.id }}"
+      invoice: "{{ steps.draft.id }}"
+      amount: "{{ steps.deal.amount }}"
+      currency: "{{ steps.deal.currency }}"
+      description: "{{ record.name }}"
+    retry: { attempts: 3, wait: 30s }
+  - name: remembered
+    table:
+      name: twenty_deals_invoiced
+      action: insert
+      row: { deal: "{{ record.id }}", invoice: "{{ steps.draft.id }}", customer: "{{ steps.customer.id }}", amount: "{{ steps.deal.amount }}", currency: "{{ steps.deal.currency }}", at: "{{ Now() }}" }

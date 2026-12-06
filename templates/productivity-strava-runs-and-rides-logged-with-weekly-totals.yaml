@@ -1,0 +1,85 @@
+format: 2
+name: Every run and ride from Strava logged in a sheet, with your weekly totals
+description: >-
+  Each run or ride you record in Strava (looked for every ten minutes) is added as a row to a Google Sheet - the day,
+  its name, the kind, kilometres, time moving, climbing and average pace or speed - and the week's line on a second
+  sheet is written over with the week so far: how many runs and rides, kilometres and hours of each, from Monday on.
+  You see every week of the year on one page, with no app of its own to open. Walks, swims and other kinds are left
+  out unless you add them. Nothing is sent to a model. Needs: a Strava sign-in called strava, and a Google Sheets
+  sign-in called sheets with two sheets named Activities and Weeks.
+category: Productivity
+trigger:
+  strava: { when: new_activity, credential: strava }
+# What a test runs on: an activity as Strava lists it.
+sample:
+  id: 12904417735
+  name: Morning Run
+  sport_type: Run
+  distance: 10240.6
+  moving_time: 3105
+  elapsed_time: 3260
+  total_elevation_gain: 84.0
+  start_date: "2026-12-03T06:12:09Z"
+  start_date_local: "2026-12-03T07:12:09Z"
+  timezone: "(GMT+01:00) Europe/Berlin"
+steps:
+  - name: settings
+    set:
+      # Change these to your own.
+      spreadsheet: '{{ "your-spreadsheet-id" }}'
+      runs: '{{ ["Run", "TrailRun", "VirtualRun"] }}'
+      rides: '{{ ["Ride", "GravelRide", "MountainBikeRide", "EBikeRide", "VirtualRide"] }}'
+      # The Monday of the week written on the Weeks sheet's row 2; each week after it is the next row.
+      first_monday: '{{ "2026-01-05" }}'
+  - where: "{{ Or(sport_type in steps.settings.runs, sport_type in steps.settings.rides) }}"
+  - name: activity
+    set:
+      kind: '{{ If(sport_type in steps.settings.runs, "Run", "Ride") }}'
+      km: "{{ Round(distance / 1000, 2) }}"
+      hours: "{{ Round(moving_time / 3600, 2) }}"
+      # Strava gives the local time marked as UTC: read as it is, it is the athlete's own clock.
+      day: '{{ Left(start_date_local, 10) }}'
+      week: '{{ format_time(trunc_time(start_date_local, "week"), "%Y-%m-%d") }}'
+  - name: pace
+    set:
+      # Minutes a kilometre for a run, km/h for a ride.
+      text: >-
+        {{ If(steps.activity.kind = "Run",
+        If(distance > 0, Text(Int(moving_time / (distance / 1000) / 60)) & ":" & pad_left(Text(Mod(Round(moving_time / (distance / 1000), 0), 60)), 2, "0") & " /km", ""),
+        If(moving_time > 0, Text(Round(distance / moving_time * 3.6, 1)) & " km/h", "")) }}
+  - name: logged
+    google_sheets:
+      action: add_row
+      credential: sheets
+      spreadsheet_id: "{{ steps.settings.spreadsheet }}"
+      sheet: Activities
+      values: >-
+        {{ [steps.activity.day, name, steps.activity.kind, steps.activity.km, steps.activity.hours,
+        Round(Coalesce(total_elevation_gain, 0), 0), steps.pace.text, "https://www.strava.com/activities/" & id] }}
+    retry: { attempts: 3, wait: 30s }
+  # The week so far: from a day before its Monday (time zones), kept to the activities of this week on the athlete's clock.
+  - name: this_week
+    strava:
+      action: list_activities
+      credential: strava
+      after: '{{ to_unix(add_time(trunc_time(start_date_local, "week"), -1, "days")) }}'
+    retry: { attempts: 3, wait: 30s }
+  - name: totals
+    set:
+      list: '{{ Filter(Coalesce(steps.this_week, []) As a, Left(Coalesce(a.start_date_local, a.start_date), 10) >= steps.activity.week) }}'
+  - name: week
+    set:
+      runs: '{{ Filter(steps.totals.list As a, a.sport_type in steps.settings.runs) }}'
+      rides: '{{ Filter(steps.totals.list As a, a.sport_type in steps.settings.rides) }}'
+      row: '{{ diff_time(parse_time(steps.activity.week & "T00:00:00Z"), parse_time(steps.settings.first_monday & "T00:00:00Z"), "days") / 7 + 2 }}'
+  - name: week_row
+    google_sheets:
+      action: set_rows
+      credential: sheets
+      spreadsheet_id: "{{ steps.settings.spreadsheet }}"
+      range: '{{ "Weeks!A" & steps.week.row & ":G" & steps.week.row }}'
+      rows: >-
+        {{ [[steps.activity.week,
+        CountRows(steps.week.runs), Round(Sum(steps.week.runs As a, a.distance) / 1000, 1), Round(Sum(steps.week.runs As a, a.moving_time) / 3600, 1),
+        CountRows(steps.week.rides), Round(Sum(steps.week.rides As a, a.distance) / 1000, 1), Round(Sum(steps.week.rides As a, a.moving_time) / 3600, 1)]] }}
+    retry: { attempts: 3, wait: 30s }

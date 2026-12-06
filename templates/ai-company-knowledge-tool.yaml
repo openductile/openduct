@@ -1,3 +1,4 @@
+format: 2
 name: Your company's knowledge, as a tool for AI assistants
 description: >-
   For teams whose people work with AI assistants: turn this on and make a token on the Settings page, and any assistant
@@ -33,13 +34,13 @@ steps:
       max_tokens: 500
   - name: answered
     if:
-      when: steps.documents.answered == true
+      when: '{{ steps.documents.answered = true }}'
       then:
         - name: from_documents
           set:
-            answer: steps.documents.text
-            answered_by: "'documents'"
-            sources: steps.documents.sources.filter(s, s.cited == true).map(s, s.source)
+            answer: '{{ steps.documents.text }}'
+            answered_by: '{{ "documents" }}'
+            sources: '{{ ForAll(Filter(steps.documents.sources As s, s.cited = true) As s, s.source) }}'
       else:
         - name: wiki
           mcp:
@@ -53,13 +54,15 @@ steps:
           retry: { attempts: 2, wait: 5s }
         - name: from_wiki
           set:
-            answer: "has(steps.wiki.text) && steps.wiki.text != null && steps.wiki.text != '' ? steps.wiki.text : 'Nothing in the documents or the wiki answers this.'"
-            answered_by: "'wiki'"
-            sources: "[]"
+            answer: >-
+              {{ If(And(steps.wiki.text <> Blank(), steps.wiki.text <> ""), steps.wiki.text,
+              "Nothing in the documents or the wiki answers this.") }}
+            answered_by: '{{ "wiki" }}'
+            sources: '{{ [] }}'
   # What the assistant is answered with: the run's last step.
   - name: reply
     set:
-      question: value.question
-      answer: "has(steps.from_documents) ? steps.from_documents.answer : steps.from_wiki.answer"
-      answered_by: "has(steps.from_documents) ? 'documents' : 'wiki'"
-      sources: "has(steps.from_documents) ? steps.from_documents.sources : []"
+      question: '{{ value.question }}'
+      answer: '{{ If(Not(IsMissing(steps.from_documents)), steps.from_documents.answer, steps.from_wiki.answer) }}'
+      answered_by: '{{ If(Not(IsMissing(steps.from_documents)), "documents", "wiki") }}'
+      sources: '{{ If(Not(IsMissing(steps.from_documents)), steps.from_documents.sources, []) }}'

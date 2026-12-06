@@ -1,0 +1,96 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Supadata: written by hand from Supadata's own OpenAPI description (version 1.3.0, linked from https://docs.supadata.ai,
+# read 2026-12-04) and its pages get-transcript.md, get-metadata.md, youtube/playlist.md, youtube/playlist-videos.md
+# and web/scrape.md: GET /transcript (url, lang, text, mode; a jobId for long work), GET /transcript/{jobId},
+# GET /metadata, GET /youtube/playlist, GET /youtube/playlist/videos (limit up to 5,000), GET /web/scrape, the
+# x-api-key header, and the {error, message, details} refusals (206 for a transcript that cannot be had).
+# Its deprecated /youtube/video and /youtube/transcript are left out.
+format: 2
+app: supadata
+name: Supadata
+category: ai_ml
+description: Transcripts and details of videos (YouTube, TikTok, Instagram, X, Facebook, or a media file), YouTube playlists' videos, and web pages as text.
+docs: https://docs.supadata.ai
+hosts: [api.supadata.ai]
+base_url: https://api.supadata.ai/v1
+sign_in:
+  - id: supadata
+    label: An API key
+    fields:
+      - { name: api_key, label: "The API key (from the Supadata dashboard)", secret: true }
+    headers:
+      x-api-key: "{{ credential.api_key }}"
+error: >-
+  (status >= 400 || status == 206) && type(value) == map && has(value.message)
+  ? value.message + (has(value.details) && value.details != '' ? ': ' + value.details : '')
+  : null
+default_action: get_transcript
+actions:
+  get_transcript:
+    label: Get a video's transcript
+    description: >-
+      What is said in a video - on YouTube, TikTok, Instagram, X or Facebook, or a media file's address - as one text
+      (or in timed parts), in the language asked for when there is one. Captions the video has are used; with mode
+      auto or generate Supadata writes one with AI when there are none, and a long video gives a jobId to ask for later.
+    method: GET
+    path: /transcript
+    timeout: 120
+    inputs:
+      - { name: url, label: "The video's address", required: true }
+      - { name: lang, label: "The language wanted, as en or de (the first there is when empty)" }
+      - { name: mode, label: "native (only captions it has), auto (the default: captions, or written by AI) or generate (always by AI)" }
+      - { name: with_times, label: "In timed parts, each with when it is said (one text otherwise)", kind: boolean }
+    query:
+      url: "{{ input.url }}"
+      lang: "{{ input.lang }}"
+      mode: "{{ input.mode }}"
+      text: '{{ If(Coalesce(input.with_times, false), "false", "true") }}'
+    output: &transcript { content: text, lang: text, availableLangs: list, jobId: text }
+  get_transcript_job:
+    label: Get a transcript asked for earlier
+    description: A transcript Supadata was still writing (by the jobId Get a video's transcript gave) - its status (queued, active, completed, failed) and, once completed, its text.
+    method: GET
+    path: "/transcript/{{ input.job_id }}"
+    inputs:
+      - { name: job_id, label: "The jobId", required: true }
+    output: { status: text, content: text, lang: text, availableLangs: list, error: record }
+  get_metadata:
+    label: Get a video's details
+    description: A video's or post's title, author, views, likes, comments, tags and when it was posted, the same way for every platform.
+    method: GET
+    path: /metadata
+    inputs:
+      - { name: url, label: "The video's or post's address", required: true }
+    query: { url: "{{ input.url }}" }
+    output: { platform: text, type: text, id: text, url: text, title: text, author: record, stats: record, media: record, tags: list, createdAt: text }
+  get_playlist:
+    label: Get a YouTube playlist
+    description: A playlist's title, channel, how many videos it holds and when it last changed.
+    method: GET
+    path: /youtube/playlist
+    inputs:
+      - { name: playlist, label: "The playlist's address or id", required: true }
+    query: { id: "{{ input.playlist }}" }
+    output: { id: text, title: text, videoCount: number, viewCount: number, lastUpdated: text, channel: record }
+  playlist_videos:
+    label: List a YouTube playlist's videos
+    description: The ids of a playlist's videos, in its order - its Shorts and live streams apart.
+    method: GET
+    path: /youtube/playlist/videos
+    inputs:
+      - { name: playlist, label: "The playlist's address or id", required: true }
+      - { name: limit, label: "At most how many (100 unless given, up to 5,000)", kind: number }
+    query: { id: "{{ input.playlist }}", limit: "{{ input.limit }}" }
+    output: { videoIds: list, shortIds: list, liveIds: list }
+  scrape_page:
+    label: Read a web page
+    description: A web page's content as Markdown, with its name, its character count and the addresses it links to.
+    method: GET
+    path: /web/scrape
+    inputs:
+      - { name: url, label: "The page's address", required: true }
+      - { name: no_links, label: "Leave the links out of the text", kind: boolean }
+      - { name: lang, label: "The language asked for, as en (for sites in several)" }
+    query: { url: "{{ input.url }}", noLinks: "{{ input.no_links }}", lang: "{{ input.lang }}" }
+    output: { url: text, content: text, name: text, countCharacters: number, urls: list }

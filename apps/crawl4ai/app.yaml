@@ -1,0 +1,45 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Crawl4AI: written by hand from Crawl4AI's self-hosting guide (https://docs.crawl4ai.com/core/self-hosting/, read
+# 2026-12-04) and the server it describes (unclecode/crawl4ai, main: deploy/docker/server.py and schemas.py,
+# Apache-2.0): POST /md with MarkdownRequest, behind Authorization: Bearer <CRAWL4AI_API_TOKEN>.
+format: 2
+app: crawl4ai
+name: Crawl4AI
+category: data
+description: Web pages read in a real browser by your own Crawl4AI server and given back as Markdown.
+docs: https://docs.crawl4ai.com/core/self-hosting/
+base_url_field: url
+sign_in:
+  - id: crawl4ai
+    label: The server's API token
+    fields:
+      - { name: url, label: "Your Crawl4AI server's address, such as http://crawl4ai.internal.example:11235" }
+      - { name: token, label: "Its API token (CRAWL4AI_API_TOKEN, as the server was started with)", secret: true }
+    headers:
+      Authorization: "Bearer {{ credential.token }}"
+# The server says what went wrong in detail (or error).
+error: >-
+  status < 400 ? (type(value) == map && 'success' in value && value.success == false ? ('error' in value ? string(value.error) : 'Crawl4AI could not read the page') : null)
+  : (type(value) == map && 'detail' in value ? (type(value.detail) == string ? value.detail : 'Crawl4AI refused it: ' + string(value.detail[0].msg))
+  : (type(value) == map && 'error' in value ? string(value.error) : null))
+default_action: get_markdown
+actions:
+  get_markdown:
+    label: Read a page as Markdown
+    description: >-
+      One web page opened in the server's browser (its scripts run) and given back as Markdown - the main content
+      (fit, the default), all of it (raw), or the parts that match a query (bm25, or llm with the server's model).
+    method: POST
+    path: /md
+    inputs:
+      - { name: page_url, label: "The page's address (http or https)", required: true }
+      - { name: filter, label: "fit (the main content), raw (everything), bm25 or llm (the parts a query matches)" }
+      - { name: query, label: "The query, for bm25 or llm" }
+      - { name: fresh, label: "A text that changes to read the page afresh, not from the server's cache (such as the day)" }
+    send:
+      url: "{{ input.page_url }}"
+      f: '{{ Coalesce(input.filter, "fit") }}'
+      q: "{{ input.query }}"
+      c: "{{ input.fresh }}"
+    output: { url: text, filter: text, query: text, cache: text, markdown: text, success: boolean }

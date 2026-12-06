@@ -1,0 +1,60 @@
+format: 2
+name: Webinar attendees from GoTo Webinar into HubSpot with how long they stayed
+description: >-
+  Every morning the webinar sessions that ended the day before are read from GoTo Webinar, and each person who
+  attended is added to HubSpot (or found there by email) with a note: which webinar, how many minutes they stayed,
+  whether they stayed for most of it, and the questions they asked with the answers given. Sales can call the
+  engaged ones first - those who stayed half an hour or more, or asked something - while the webinar is fresh. The
+  people who registered but did not come are left to your registration follow-up. Nothing is sent to a model. Needs:
+  a GoTo Webinar sign-in called gotowebinar, and a HubSpot credential called hubspot.
+category: Sales
+trigger:
+  schedule: { every: day, at: "07:00", timezone: Europe/London }
+sample:
+  scheduled_at: "2026-12-04T07:00:00Z"
+steps:
+  - name: sessions
+    goto_webinar:
+      action: list_sessions
+      credential: gotowebinar
+      from_time: '{{ format_time(add_time(Now(), -1, "days"), "%Y-%m-%dT00:00:00Z") }}'
+      to_time: '{{ format_time(Now(), "%Y-%m-%dT00:00:00Z") }}'
+    retry: { attempts: 3, wait: 1m }
+  - name: each
+    for_each:
+      items: "{{ Coalesce(steps.sessions, []) }}"
+      steps:
+        - name: attendees
+          goto_webinar: { action: list_session_attendees, credential: gotowebinar, webinar_key: "{{ item.webinarKey }}", session_key: "{{ item.sessionKey }}" }
+          retry: { attempts: 3, wait: 1m }
+        - name: questions
+          goto_webinar: { action: list_session_questions, credential: gotowebinar, webinar_key: "{{ item.webinarKey }}", session_key: "{{ item.sessionKey }}" }
+          retry: { attempts: 3, wait: 1m }
+          on_error: continue
+        # The session's name and length, for the attendees' loop below (where item is the attendee).
+        - name: length
+          set:
+            webinar: "{{ item.webinarName }}"
+            minutes: "{{ Max(1, Round(diff_time(item.endTime, item.startTime, \"minutes\"), 0)) }}"
+        - name: people
+          for_each:
+            items: "{{ Filter(Coalesce(steps.attendees, []), Not(IsBlank(email))) }}"
+            steps:
+              - name: stayed
+                set:
+                  minutes: "{{ Round(Coalesce(item.attendanceTimeInSeconds, 0) / 60, 0) }}"
+                  asked: '{{ Filter(Coalesce(steps.questions, []), Lower(askedBy) = Lower(item.email)) }}'
+              - name: contact
+                hubspot: { action: upsert_contact, credential: hubspot, email: "{{ Lower(item.email) }}", firstname: "{{ item.firstName }}", lastname: "{{ item.lastName }}" }
+                retry: { attempts: 3, wait: 30s }
+              - name: note
+                hubspot:
+                  action: add_contact_note
+                  credential: hubspot
+                  contact_id: "{{ steps.contact.id }}"
+                  body: >-
+                    {{ "Webinar: " & steps.length.webinar & " - stayed " & Text(steps.stayed.minutes) & " of " & Text(steps.length.minutes) & " minutes" &
+                    If(Or(steps.stayed.minutes >= 30, CountRows(steps.stayed.asked) > 0), " (engaged)", "") &
+                    If(CountRows(steps.stayed.asked) = 0, "", Char(10) & "Asked: " & Concat(ForAll(steps.stayed.asked As q,
+                    q.question & If(CountRows(Coalesce(q.answers, [])) = 0, "", " - answered: " & First(q.answers).answer)), Value, "; ")) }}
+                retry: { attempts: 3, wait: 30s }

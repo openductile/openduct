@@ -10,9 +10,9 @@ A workflow step names the app, the action and the credential, then the action's 
 ```yaml
 steps:
   - name: welcome
-    slack: { credential: team-slack, channel: "#sales", text: "New customer {{ value.email }}" }
+    slack: { credential: team-slack, channel: "#sales", text: 'New customer {{ value.email }}' }
   - name: customer
-    stripe: { action: create_customer, credential: shop-stripe, email: "{{ value.email }}" }
+    stripe: { action: create_customer, credential: shop-stripe, email: '{{ value.email }}' }
 ```
 
 A step's result is what the action gives; a list action gives every record of every page, up to its most.
@@ -53,6 +53,7 @@ workspace can add apps of its own in the studio ([Custom apps](#custom-apps)).
 ## The definition
 
 ```yaml
+format: 2
 app: shop                        # the id: lowercase letters, digits, '_' (a step is named after it)
 name: Shop                       # as people know it: what messages say
 category: commerce
@@ -67,26 +68,26 @@ sign_in:
     fields:
       - { name: api_key, label: The API key, secret: true }
       - { name: base_url, label: Another address, optional: true }
-    headers: { Authorization: "Bearer {{ credential.api_key }}" }
+    headers: { Authorization: 'Bearer {{ credential.api_key }}' }
 default_action: create_customer  # optional: for a step that names no action
 error: value.error.message        # what a refusal says (an expression over the answer)
 actions:
   create_customer:
     label: Create a customer
     write: true                  # it changes something: a preview shows it and does not send it
-    method: POST
+    method: POST                 # or GET, PUT, PATCH, DELETE, or another the service takes (WebDAV's PROPFIND, MKCOL)
     path: /customers
-    body: form                   # json (the default), form, or none
+    body: form                   # json (the default), form, multipart, raw or none
     inputs:
       - { name: email, label: Email, required: true }
       - { name: name, label: Name }
-    send: { email: "{{ input.email }}", name: "{{ input.name }}" }
+    send: { email: '{{ input.email }}', name: '{{ input.name }}' }
     result: value                # the step's result (by default the whole answer)
   list_orders:
     label: List orders
     method: GET
     path: /orders
-    query: { limit: "100", status: "{{ input.status }}" }
+    query: { limit: "100", status: '{{ input.status }}' }
     inputs:
       - { name: status, label: Only orders of this status }
     items: value.data            # a list action: the records of one page
@@ -95,28 +96,81 @@ actions:
     output: { id: text, total: number, paid: boolean }   # what each record holds (optional)
 ```
 
-- **Templates and expressions** are [CEL](expressions.md), as everywhere in OpenDuct. Text in `{{ }}` is worked out:
-  `input` is the step's inputs, `credential` the credential's fields, `page` what `next` gave. `result`, `items`,
-  `next` and `error` read the answer as `value` (and `status`, and `page`: what was asked for the page just read,
-  null for the first - for a service that says nothing of a next page, such as WooCommerce's
-  `size(value) < 100 ? null : {'page': (page == null ? 1 : int(page.page)) + 1}`). A template that is one `{{ }}` alone keeps its value's
-  type (a number stays a number).
+- **A field is text, with formulas between `{{` and `}}`**, as everywhere in OpenDuct (`/orders/{{ input.id }}`); the
+  file says `format: 2` at its top. In a formula, `input` is the step's inputs, `credential` the credential's fields, `page` what `next` gave. `result`, `items`,
+  `next` and `error` read the answer as `value` (and `status`, `input`, and `page`: what was asked for the page just
+  read, null for the first - for a service that says nothing of a next page, such as WooCommerce's
+  `size(value) < 100 ? null : {'page': (page == null ? 1 : int(page.page)) + 1}`). With `input` a result can say
+  what the service does not: a deletion answered with nothing gives `result: "{'id': input.id, 'deleted': status ==
+  204}"`. A field that is one
+  `{{ }}` alone gives its value as it is: a number stays a number. (`result`, `items`, `next` and `error` are
+  [expressions](expressions.md), written without braces.)
+- **A name that means nothing where it is written is refused** when the definition is read (`openduct app check`
+  says where): a request's own text - `path`, `query`, `headers`, `send` - reads `input`, `credential` and `page`
+  and nothing else; a sign-in's reads `credential`; what reads an answer never reads `credential`.
 - **A field left empty** - an optional input not given - is left out of a JSON body and of the query.
+- **Lists and records in the query.** A `query` entry that is one `{{ }}` giving a list is sent once for each value -
+  `ids: "{{ input.ids }}"` is `ids=1&ids=2` - and under a name written with brackets, as in a form, with them:
+  `"ids[]": "{{ input.ids }}"` is `ids[]=1&ids[]=2`. One giving a record is sent field by field, each field's name in
+  brackets after the entry's, so a parameter's name can come from an input: Strapi's
+  `filters: "{{ {input.field: {'$eq': input.value} } }}"` is `filters[status][$eq]=open` (a space between the
+  record's closing brackets: `}}` ends the template). Names and values are encoded as the address is made. Null, an empty list and an empty record send nothing; a list in a list, and a
+  record more than 4 deep, fail the step. A service that takes JSON text in a parameter says so:
+  `"{{ json.encode(input.filter) }}"`.
 - **An input not given is not there at all**, and an expression that reads it is null as a whole: a default is
   `has(input.status) && input.status != null ? input.status : 'draft'`, not `input.status == null ? ...`.
+- **A credential field not given is null too** - an optional one left out or left blank, secret or not - so a
+  sign-in sends what goes with an optional key only when there is one: `Authorization: '{{ If(IsBlank(credential.key),
+  Blank(), "Bearer " & credential.key) }}'`, and a header that works out empty is not sent. A test run, which reads no
+  secret, shows a key that is set as `•••` and leaves out one that is not, as the real run does.
+- **A packed answer** - gzip, deflate or br, which every request asks for - is read unpacked, at most 10 MiB; one
+  packed another way fails the step. An action or a sign-in that names an `Accept-Encoding` of its own reads the
+  answer as it came.
 - **What it gives.** `output` names the fields of the step's result - of each record, for a list - with their kinds
   (text, number, boolean, list or record), at most 60. It changes nothing a run does; it is what the quality report
   counts, and what the builder can offer later steps.
+- **A file.** `response: file` keeps the answer as a file of the run - named as the answer or its address names it,
+  of the type it says - passed by reference to the steps after it, as an HTTP step's is (Telegram's voice notes,
+  `download_file`; see [files between steps](studio/files.md)). Not with `items` or `then`. A recording of such an
+  action gives the file's `{name, type, size}` as its result, its recorded body the file's bytes; in a test run, the
+  action's example is a small stand-in file of that name and type.
+- **An answer in XML** - its content type `application/xml` or `text/xml`, or any answer of an action that says
+  `response: xml` (one whose type is XML underneath, `image/svg+xml`, is read so only then) - is read into records,
+  and `result`, `items`, `error` and `output` read it as they read JSON. `value` is a record of one field, the root
+  element by its name. An element that holds only text is that text, and null when it holds none; one with
+  attributes or elements in it is a record of them by their names (a namespace's prefix left out: `<x:name>` is
+  `name`), and its own text, if any, is its field `text`. An element repeated is a list of them, in order; one alone
+  is itself, which `items` takes as a list of one. An attribute with the name of an element in the same element is
+  `@name`, and text where `text` is taken `#text`. Every value is text, as in XML: `int(value.response.count)` for a
+  number. So `<response><meetings><meeting id="m1"><name>Weekly</name></meeting>...</meetings></response>` gives
+  `items: value.response.meetings.meeting`, each `{id: m1, name: Weekly}`. `response: text` keeps an XML answer as
+  its text. An answer that says it is XML and is not stays text; one of an action that says `response: xml` fails
+  the step, unless the app refused it (a status of 400 or more).
+- **Too many requests.** A request the app answers 429 is sent again after the wait it gives (`Retry-After`), else
+  after 5, 15 and 40 seconds - three times at most, a minute at most each. A recording shows the same request again
+  after its 429 answer.
 - **Waiting.** A request may take 30 seconds. An action of a service that answers only when its work is done says
   how long it may wait, in seconds, up to 300: `timeout: 300` (Apify's run-and-wait).
+- **No sign-in.** An app whose API is open to all (Hacker News) leaves `sign_in` out: a step of it names no
+  credential, and its requests carry nothing of one. It still has a credential kind of the app's own name, which
+  holds nothing, for a trigger to name.
 - **Sign-ins.** Fields go on requests as `headers`, `query`, or `basic: {username, password}` (the password
-  left out when a vendor takes none). A webhook app's
+  left out when a vendor takes none); or in each request's body, JSON or a form, for a service that takes its key
+  there - `body: { auth_token: "{{ credential.auth_token }}" }` (Vero) - beside what the action sends, and not on a
+  request that has no body. `sign: {over: query, key: "{{ credential.api_key }}", header: api-auth-signature}`
+  signs each request: the HMAC-SHA256 of its query exactly as it is sent (nothing, when it has none), with the key
+  as its text, in that header as Base64 (`encoding: hex` otherwise) - Unleashed's. The key itself is not sent. A webhook app's
   credential is its address: `url_field: url`. OAuth 2.0: `oauth2: {authorize, token, scopes}` - each install
   registers with the vendor itself (see the app's README).
 - **Pages.** `next` gives the next page's query parameters (a record, taking the place of the action's own of the
   same name), or its whole address (text; it must be on the app's hosts), or null when there are no more. Besides
   `value`, `status` and `page`, it may read the answer's `headers` (names in lowercase) and `links`, its Link header's
-  addresses by rel: Shopify's `next: links.next`.
+  addresses by rel: Shopify's `next: links.next`. It reads the step's `input` too, for a list that stops at what the
+  step asked for: `has(input.limit) && input.limit != null && size(value.items) >= input.limit ? null : ...`.
+- **An action on another host.** An app whose API is on more than one host - uploads on one, search on another -
+  lists them all in `hosts`, and an action there says `base_url: https://upload.example.com/v3`: its `path` follows
+  that address, in place of the app's own and of one the credential gives. It must be https and one of `hosts`, and
+  is signed in as any other request of the app's.
 - **What differs by sign-in** - Slack's bot token posts to its API, its webhook to the webhook's address - goes in
   `by: {<sign-in id>: {path, url, send, headers, result, error}}`.
 - **Addresses from a credential.** `base_url` may name the credential's fields - Shopify's
@@ -124,22 +178,66 @@ actions:
   - and the address is still checked against `hosts` (`*.myshopify.com`) as each request is made. A sign-in may have
   a `base_url` of its own (PayPal's sandbox). A self-hosted service (WooCommerce) has none of its own:
   `base_url_field` names the field the whole address is in.
-- **Empty fields, at any depth**, are left out of a JSON body, as is a record left empty by that. An input the action
+- **Any method the service takes**, in capitals: besides GET, POST, PUT, PATCH and DELETE, WebDAV's `PROPFIND` (a
+  folder's files, with `headers: { Depth: "1" }`), `MKCOL` (a new folder), `MOVE` and `COPY` (where to in a
+  `Destination` header) - Nextcloud's and ownCloud's files. CONNECT and TRACE are refused. Only POST, PUT and PATCH
+  send the step's inputs as the body when there is no `send`; any method sends what `send` writes.
+- **Empty fields, at any depth**, are left out of a JSON body, as is a record left empty by that. A record `send`
+  writes empty on purpose is sent as it is, for a service that asks for one (`send: { query: {} }`). A field the
+  service requires even when it comes empty - Dify's chat `inputs` - is named in `keep_empty: [inputs]` (one inside
+  another as `options.inputs`): not given, null or an empty record, it is sent as `{}`, and given, as it is. An empty
+  list is sent as it is. `{{ uuid() }}` is a new identifier each time, for a request the service must
+  tell from every other (an idempotency key). An input the action
   needs that comes empty when it runs - a value the event did not have - fails the step with its name, rather than
   sending an address such as `/forms//responses`.
 - **A next page given as a whole address** (Calendly, Twilio, Microsoft Graph, Zendesk) is asked as it is: the
-  action's query is not added again. `page_in: body` puts a next page's values in the JSON body instead (Notion).
+  action's query is not added again. One given as a path - `next: value.next` giving `/v2/orders?cursor=b` - is
+  asked of the server the list was asked of (the app's, or the credential's own). `page_in: body` puts a next
+  page's values in the body instead, JSON (Notion) or a form, each in the place of the body's own of that name: a
+  cursor the body keeps inside a record is given with that record whole (`{'paging': {'size': 100, 'cursor':
+  value.cursor}}`).
 - **Refusals.** An answer of 400 or more fails the step with the app's name, the status, and what `error` says (or the
   answer's own `error.message`, `message` or `description`). An answer below 400 for which `error` gives text fails
   the step too (Slack answers 200 with `ok: false`).
-<!-- messaging -->
+- **A header of the request's own** takes the place of the sign-in's of the same name, and is sent once; one under
+  `by:` takes the place of the action's. So a request can be signed with something other than the credential's own
+  key - SeaTable's API token is traded for a base's token, which signs the request in `then:`:
+  `headers: { Authorization: "Token {{ input.previous.access_token }}" }`. It still goes only to the app's hosts.
 - **Several requests.** `then:` lists up to three requests made after the action's own, in order, each written as an
   action is (`method`, `path` or a whole `url`, `query`, `body`, `send`, `headers`, `result`, `error`); each reads the
   step's inputs and `input.previous` (what the request before gave) and `input.answers` (what each gave, the action's
   own first). A whole `url` is checked against the app's hosts. The last one's result is the step's. Slack's upload:
   an upload address asked for, the bytes sent to it, the upload finished.
+- **Waiting on a job.** A service that starts work and says later that it is done (a render, an export, a
+  transcription) is asked until it is: a request under `then:` with `until:` - an expression over that request's
+  result - is made again every `every` seconds (1 to 60; 5 by default), at most `tries` times (30 by default; ten
+  minutes in all at most), until `until` is true. Its result is then the step's, or what the next request reads.
+  A job that is not done in time fails the step; one the service says has failed does too, in the service's
+  words, when `error` says so:
+
+  ```yaml
+  render:
+    label: Render a video
+    write: true
+    method: POST
+    path: /renders
+    then:
+      - method: GET
+        path: "/renders/{{ input.previous.id }}"
+        until: "value.status in ['done', 'failed']"
+        every: 5
+        tries: 60
+        error: "value.status == 'failed' ? value.reason : null"
+  ```
+
+  A recording has one exchange for each time it is asked. A test run asks nothing.
 - **A body as it is.** `body: raw` sends `send` as it is: text's bytes, or a run's file (an input of kind `record`
   holding a file an earlier step gave), its bytes read where the run keeps them. A test run sends none.
+- **A form with a file.** `body: multipart` sends `send`'s fields as the parts of a `multipart/form-data` form: a
+  run's file as a file part, with its name and type; anything else as text (a list as one part for each item, a
+  field left empty not at all) - `send: { purpose: assistants, file: "{{ input.file }}" }`, with `file` an input of
+  kind `record`. At most 100 parts, and the run's limits on its files hold (10 MB a file). A test run writes the
+  parts with no bytes.
 
 ## Signing in with OAuth 2.0
 
@@ -167,16 +265,35 @@ sign_in:
       token: https://oauth2.googleapis.com/token
       scopes: [https://www.googleapis.com/auth/spreadsheets]
       extra: { access_type: offline, prompt: consent }   # what else the sign-in address takes
-    headers: { Authorization: "Bearer {{ credential.access_token }}" }
+    headers: { Authorization: 'Bearer {{ credential.access_token }}' }
 ```
 
-A sign-in where a person signs in has no `fields`: its token is OpenDuct's to keep (`access_token`,
+**What the install holds beside its client.** Some vendors give an install a second secret that every call must
+carry (Google Ads' developer token). `oauth2: {registration: [{name: developer_token, label: The developer token,
+secret: true}]}` adds it to the install's registration - the admin enters it under **Settings → App sign-ins**,
+beside the client id and secret, and it is sealed with them - and the sign-in's text reads it as a field of the
+credential: `headers: { developer-token: "{{ credential.developer_token }}" }`. It is read as each request is made
+and kept in no workspace's credential; changing it under Settings changes it for every workspace at once.
+
+**A redirect_uri that is not an address.** eBay registers the callback address under a name of its own, the RuName,
+and is sent that name as `redirect_uri` - in the sign-in address and in the code's exchange - in place of the
+address. `redirect_uri: "{{ credential.runame }}"`, with `registration: [{name: runame, label: The RuName}]`, sends
+it: the admin gives eBay the callback address shown under Settings as the RuName's "auth accepted URL", and enters
+the RuName beside the client id and secret. It reads the credential's fields alone; one that comes empty stops the
+sign-in before the person is sent anywhere.
+
+A sign-in where a person signs in has no `fields` (but see a service at an address of the customer's own, below):
+its token is OpenDuct's to keep (`access_token`,
 `refresh_token`, `expires_at`). PKCE guards the code, and the state is sealed so only the studio that started a
 sign-in can finish it.
 
 Some vendors say more on the way back: `callback_fields: {realm_id: realmId}` keeps QuickBooks' company id from the
 callback; `after_connect: {url, keep: {tenant_id: "value[0].tenantId"}}` asks once connected and keeps what it says
-(Xero's organisation). Both are kept in the credential beside the token.
+(Xero's organisation); and `keep: {api_domain: value.api_domain}` keeps fields of the token answer itself, on
+connecting and on every renewal - the address an account's requests go to (Pipedrive's `api_domain`, Salesforce's
+`instance_url`). All are kept in the credential beside the token, and read as its fields: a `base_url` may begin
+with one - `"{{ credential.api_domain }}/api/v2"` - and each request's address is then checked whole, to be https
+and one of the app's `hosts`, so an answer cannot send the token anywhere else.
 
 **Client credentials** (PayPal and the like): the workspace's own client id and secret are traded for a token
 whenever one is needed - no sign-in page:
@@ -186,13 +303,171 @@ whenever one is needed - no sign-in page:
       - { name: client_id, label: Client ID }
       - { name: client_secret, label: Secret, secret: true }
     oauth2: { grant: client_credentials, token: "https://api-m.paypal.com/v1/oauth2/token", client_auth: basic }
+    headers: { Authorization: 'Bearer {{ credential.access_token }}' }
+```
+
+`client_auth: basic` sends the client id and secret as HTTP basic; by default they go in the form. `token_body:
+json` sends the token request's names and values as JSON, for a vendor whose token address takes nothing else
+(Raindrop.io); a grant of a vendor's own that asks with other names (Zoom's `account_credentials`) is written as a
+[`login:`](#a-token-for-a-name-and-a-password). A store's own
+token address may name the credential's fields - Shopify's
+`https://{{ credential.shop }}.myshopify.com/admin/oauth/access_token` - and is then checked against the app's `hosts`
+before anything is sent, so a field cannot send the secret elsewhere.
+
+**A service at an address of the customer's own** - an instance (ServiceNow, BambooHR), a server of one's own
+(Nextcloud, Zammad, HaloPSA) - has its sign-in page and its token address there, and its client is registered there
+too. Such a sign-in has fields, and its addresses name them:
+
+```yaml
+    fields:
+      - { name: instance, label: "The instance's name: acme for acme.service-now.com" }
+      - { name: client_id, label: The client ID }
+      - { name: client_secret, label: The client secret, secret: true }
+    oauth2:
+      authorize: "https://{{ credential.instance }}.service-now.com/oauth_auth.do"
+      token: "https://{{ credential.instance }}.service-now.com/oauth_token.do"
     headers: { Authorization: "Bearer {{ credential.access_token }}" }
 ```
 
-`client_auth: basic` sends the client id and secret as HTTP basic; by default they go in the form. A store's own
-token address may name the credential's fields - Shopify's
-`https://{{ credential.shop }}.myshopify.com/admin/oauth/access_token` - and is then checked against the app's `hosts`
-before anything is sent, so a field cannot send the secret elsewhere. Only client credentials sign-ins may do this.
+The person types the fields in, then **Connect**: they are kept as the credential, sealed, and the tokens join them
+on the way back. With `client_id` and `client_secret` fields the client is the credential's own, and the install
+needs no registration with the vendor; without them the install's registration is used (BambooHR's one client for
+every company). A self-hosted service names its whole address - `authorize: "{{ credential.url }}/oauth/authorize"`
+with `base_url_field: url`. Each address is filled in as it is used, and must then be https and either one of the
+app's `hosts` or the address the credential itself gives; any other is refused before the person, or the client's
+secret, is sent to it. The request for a token goes through the same guard as a workflow's own requests, so an
+address on the studio's own network is refused unless the operator allows it.
+
+## A token for a name and a password
+
+A service that gives a token for what the credential holds - a user name and a password (Taiga, FileMaker's Data
+API), an account's id with a client's id and secret (Zoom's server-to-server apps) - is signed in to with `login:`.
+The token is kept in the credential as an OAuth token is (`access_token`, `expires_at`), asked for when there is
+none, again as it runs out, and once more when the service no longer takes it (a `401`):
+
+```yaml
+sign_in:
+  - id: taiga
+    label: A user name and password
+    fields:
+      - { name: username, label: The user name }
+      - { name: password, label: The password, secret: true }
+    login:
+      url: https://api.taiga.io/api/v1/auth      # where the token is asked for (POST unless method: says)
+      send: { type: normal, username: "{{ credential.username }}", password: "{{ credential.password }}" }
+      # body: json (the default), form or none; query:, headers: and basic: {username, password} as a request has
+      token: value.auth_token                    # where the answer has the token
+      # expires_in: value.expires_in             # how long it lasts, in seconds, when the answer says
+      lasts: 12h                                 # how long otherwise: 1m to 30d, an hour by default
+      # keep: { user_id: "string(value.id)" }    # what else of the answer the credential keeps
+    headers: { Authorization: "Bearer {{ credential.access_token }}" }
+```
+
+- `url` is https, and one of the app's `hosts`. It may name the credential's fields - a server of one's own,
+  `"{{ credential.url }}/fmi/data/vLatest/databases/{{ credential.database }}/sessions"` with `base_url_field: url` -
+  and is then checked as it is filled in, as an OAuth token address is: https, and one of the app's hosts or the
+  address the credential itself gives. The password goes nowhere else, and through the same guard against the
+  studio's own network as any request.
+- With no `send`, a JSON body is an empty record (`{}`), which FileMaker's sign-in asks for.
+- `token`, `expires_in` and `keep` read the answer (`value`, `status`, `headers`), never the credential. A refusal
+  says the service's own words (its `message`, `error_description` or the like), never what was sent.
+- A test run asks for no token.
+
+## A token the app signs itself
+
+Some services take no key on a request, but a short-lived token signed with it (a JWT). `jwt:` in a sign-in makes
+one as each request is built - nothing is asked of the service - and the sign-in's own text reads it as
+`credential.jwt`:
+
+```yaml
+sign_in:
+  - id: ghost_admin
+    label: An Admin API key
+    fields:
+      - { name: site, label: Your site's name }
+      - { name: admin_key, label: "The Admin API key (id:secret)", secret: true }
+    jwt:
+      algorithm: HS256                                   # or RS256, ES256: the key is then a PEM private key
+      key: "{{ credential.admin_key.split(':')[1] }}"
+      key_encoding: hex                                  # how a shared secret is written: text (default), hex, base64
+      header: { kid: "{{ credential.admin_key.split(':')[0] }}" }   # beside alg and typ
+      claims: { aud: /admin/ }                           # beside iat and exp
+      lasts: 5m                                          # 1s to 1h; 5m by default
+      # jti: true                                        # an id of its own on each token (Vonage)
+    headers: { Authorization: "Ghost {{ credential.jwt }}" }
+```
+
+- **HS256** signs with a shared secret; **RS256** with an RSA private key (PEM: `BEGIN PRIVATE KEY`, or `BEGIN RSA
+  PRIVATE KEY`; 2048 bits or more) and **ES256** with a P-256 one (PEM, PKCS #8: `BEGIN PRIVATE KEY`). A key pasted
+  from a JSON key file, its line ends written `\n`, reads too.
+- `alg` and `typ` in the header, and `iat` and `exp` among the claims, are the kit's to write; a claim that comes
+  empty is left out. `header`, `claims` and `key` read the credential's fields and nothing else.
+- The key is never sent and never shown: a key that does not read fails the step saying so, without it. A test
+  run, which reads no secret, signs nothing and shows `•••` where the token would go.
+- **A token traded for another.** `oauth2: {grant: jwt_bearer, token: <address>, scopes: [...]}` beside `jwt:` sends
+  the signed token to the token address (`grant_type=urn:ietf:params:oauth:grant-type:jwt-bearer`, RFC 7523) and
+  keeps the access token it gives, asking again as it runs out - a Google service account, with `claims: {iss:
+  "{{ credential.client_email }}", scope: ..., aud: https://oauth2.googleapis.com/token}` and `lasts: 1h`. Its
+  requests read `credential.access_token`.
+
+## Signing in to AWS
+
+An AWS service signs nothing in with a token: each request is signed with AWS Signature Version 4 - an access key,
+its secret, and a session token when the keys are temporary - for the service and region it goes to. `aws:` in a
+sign-in does that as the request is sent, after everything else is on it:
+
+```yaml
+sign_in:
+  - id: amazon_ses
+    label: An access key
+    fields:
+      - { name: access_key_id, label: Access key ID }
+      - { name: secret_access_key, label: Secret access key, secret: true }
+      - { name: session_token, label: Session token (temporary keys only), secret: true, optional: true }
+      - { name: region, label: "Region (us-east-1, eu-west-1, ...)" }
+    aws:
+      service: ses                                     # the name AWS signs the service by
+      region: "{{ credential.region }}"                # or one region, for a service that has one
+      access_key: "{{ credential.access_key_id }}"
+      secret: "{{ credential.secret_access_key }}"
+      session_token: "{{ credential.session_token }}"  # optional
+```
+
+- **What is signed.** The method, the path, the query, the request's own headers (an action's `X-Amz-Target`), the
+  body's type and the SHA-256 of the body, as AWS's documentation and its signature test suite give them. A
+  service's path is normalized and encoded again; S3's (`service: s3`) is signed as it is sent, with
+  `x-amz-content-sha256`. The request carries `x-amz-date`, `x-amz-security-token` (temporary keys) and
+  `authorization`; the query goes in the address encoded as it was signed.
+- **The body's type.** An action's own `Content-Type` header (`application/x-amz-json-1.0`, which AWS's JSON APIs
+  take) is the one sent with its body, and the one signed.
+- **Not beside it.** A sign-in that signs for AWS has no `oauth2`, `login`, `jwt`, `basic` or `sign`. A run's file
+  is not sent as the whole body of such a request: its bytes come after the signature is made.
+- **Test runs and recordings.** A test run, which reads no secret, signs nothing and shows `•••` as `authorization`.
+  A recording gives the time its requests are made at - `at:` in seconds since 1970 - and may then record their
+  `x-amz-date` and `authorization`.
+
+## A request the app has no action for
+
+An `http` step may name an app's credential. The request is then signed as the app's own actions are - its headers,
+a key in the query, a user name and password, AWS's signature, with an OAuth token renewed first when it is running out - so a
+workflow reaches a part of the vendor's API the app does not cover yet:
+
+```yaml
+- name: all_day
+  http:
+    method: POST
+    url: https://www.googleapis.com/calendar/v3/calendars/primary/events
+    credential: google_calendar
+    json: { summary: Out, start: { date: "2026-12-01" }, end: { date: "2026-12-02" } }
+```
+
+Such a credential goes only where the app goes: to one of the app's `hosts`, or to the address the credential itself
+names (a site of your own), over https. Any other address is refused before anything is sent. `url` may also be a path
+from the app's address (`/calendars/primary/events`); a token the vendor no longer takes (an answer of 401) is renewed
+and the request sent once more. More in [the HTTP step](studio/http.md#with-an-apps-own-credential).
+
+A test run needs no credential for an app whose address its credential gives (a Salesforce org, a WordPress site):
+it sends nothing, and shows the request to a stand-in address ending in `.test`.
 
 ## Recorded tests
 
@@ -205,17 +480,19 @@ exchanges:                               # one for each request (a list: one for
   - sent:                                # each part optional; what is given must match
       method: POST
       url: https://api.shop.example/v1/customers
-      query: { limit: "100" }
-      headers: { authorization: Bearer sk_test_1 }
+      query: { limit: "100" }             # a name sent more than once has the list of its values
+      headers: { authorization: Bearer sk_test_1 }   # x-debug: null - a header that must not be sent
       body: { email: ann@example.com }   # JSON, or a form as its names and values
     answer: { status: 200, body: { id: cus_1 } }
 result: { id: cus_1 }                    # or error: words the refusal must hold
+# at: 1796461200                         # when the requests are made, for a sign-in that signs with the time (AWS)
 ```
 
-<!-- test runs -->
 A recording's `result` is also the action's **example answer**: a test run, which sends nothing, answers the action
-with it, so the steps after it read the same shape as in a real run (a recording made with the credential's sign-in
-first, then the one named after the action). Made-up values that look like the service's own make the test runs of
+with it, so the steps after it read the same shape as in a real run. An action with several recordings answers with
+the one made with the step's own inputs; failing that, one made with the credential's sign-in, then the one whose
+inputs are most like the step's (the values they share, then the words of their texts: a QuickBooks query of
+payments is answered with the recorded query of payments), then the one named after the action. Made-up values that look like the service's own make the test runs of
 workflows that use the app more telling. An action with no recording answers a test run with the request it would
 send.
 
@@ -246,18 +523,20 @@ triggers:
       - { name: status, label: Only orders of this status }
     poll:
       action: list_orders               # an action of the app's that lists (it has items)...
-      input: { status: "{{ input.status }}" }
+      input: { status: '{{ input.status }}' }
       # ...or a request of its own, written as an action is: method, path, query, items, next, error ...
       id: item.id                       # what tells one item from another (over item and index)
       newest_first: true                # the app lists the newest first: listing stops at a page with one seen
-      each: { action: get_order, input: { order_id: "{{ item.id }}" } }   # each new one read in full (optional)
+      each: { action: get_order, input: { order_id: '{{ item.id }}' } }   # each new one read in full (optional)
       event: "{'id': item.id, 'total': item.total}"                       # what a run gets (by default, the item)
       every: 5m                         # how often it asks unless the workflow says (1m to 1d)
 ```
 
 - **What is new.** An item is new when its `id` was not seen before; with `version` (an expression: `item.updated_at`,
-  or `item` for the whole of it) an item seen before whose version changed is new again ("a row changed"). New items
-  run oldest first, up to `max_items` a poll; the rest are left for the next one.
+  or `item` for the whole of it) an item seen before whose version changed is new again ("a row changed"). A version
+  that is null or empty text is none: an item with none is new once, so a trigger can tell changes only when an
+  input asks - `version: "input.changes == true ? item.updatedAt : ''"`. New items run oldest first, up to
+  `max_items` a poll; the rest are left for the next one.
 - **The first poll starts from now.** It notes what is there, and runs nothing.
 - **A cursor**, for an app that is asked "what came after this": `cursor` is worked out after each poll over `items`
   (those dealt with, oldest first) and `cursor` (the one before), and the requests read it as `input.cursor` -
@@ -270,7 +549,9 @@ triggers:
   a restart or a node's loss neither runs an item twice nor passes one by, and in a cluster one node polls at a time.
   The newest 5,000 items are remembered; a poll lists at most 5,000.
 - A trigger's requests read `input`: the trigger's settings (each declared input, null when not given) and, beside
-  them, `cursor`, `now`, `item` (for `each`) and `workflow`.
+  them, `cursor`, `now`, `item` (for `each`) and `workflow`. What reads their answers - `items`, `next`, `result` -
+  reads the same `input`: `items: "value.events.filter(e, e.at <= input.now)"` leaves out what is dated after the
+  poll.
 
 ### A webhook
 
@@ -284,7 +565,8 @@ triggers:
       signature:
         header: shop-signature          # the header the signature comes in
         pairs: { signature: v1, time: t }   # it holds names and values: t=1700000000,v1=5257a8...
-        signed: "{time}.{body}"         # what is signed: {body}, {time}, {address}, {method} and text (the body alone by default)
+        # separator: ";"                # what is between them, when not a comma (Paddle's ts=...;h1=...)
+        signed: "{time}.{body}"         # what is signed, in order (the body alone by default): see below
         encoding: hex                   # or base64
         # prefix: "sha256="             # what comes before the signature, when it is the whole header
         # time_header: shop-timestamp   # a header the time is in (seconds; time_unit: milliseconds or text)
@@ -297,10 +579,10 @@ triggers:
       register:                         # requests that give the app the address when the workflow is turned on
         - method: POST
           path: /webhooks
-          send: { url: "{{ input.address }}", secret: "{{ input.secret }}" }
+          send: { url: '{{ input.address }}', secret: '{{ input.secret }}' }
       keep: { webhook_secret: input.secret, webhook_id: value.id }   # kept, sealed, for this workflow
       unregister:                       # and take it away when it is turned off
-        - { method: DELETE, path: "/webhooks/{{ input.registered.webhook_id }}" }
+        - { method: DELETE, path: '/webhooks/{{ input.registered.webhook_id }}' }
 ```
 
 - **Signed, or refused.** A delivery with no signature, one that does not match, and one signed longer ago than the
@@ -316,10 +598,54 @@ triggers:
 - **Checks of the address.** `challenge: {when, answer}` answers a signed request that asks for something back
   (Slack's `url_verification`, Discord's PING); `confirm: {token, field, answer}` answers a GET whose token must equal a credential
   field (Meta's `hub.challenge`); `ping` passes an unsigned request that only checks the address (WooCommerce's).
-<!-- messaging -->
+- **What is signed.** `signed` is text with the delivery's parts in it: `{body}` (as it came), `{time}`,
+  `{address}` (the whole address it was sent to), `{method}`, `{header.<name>}` (another header's value),
+  `{query.<name>}` (a value of the address's query, decoded), `{field:<expression>}` (a value of the body's) and
+  `{form}` (a form's fields sorted by name, each name then its decoded value with nothing between). A delivery that lacks a header or a query value named there, or is
+  not a form, is refused. Mercado Pago's: `signed: "id:{query.data.id};request-id:{header.x-request-id};ts:{time};"`. Mandrill's and Twilio's: `{algorithm: hmac_sha1, encoding:
+  base64, signed: "{address}{form}"}`.
+- **The key.** The key is the secret's text unless `secret_encoding` says it is written as `hex` (Close) or `base64`:
+  the key is then the bytes it stands for, and `secret_prefix` names what comes before them. A secret that is not
+  written so fails the delivery with `500`, as the credential's mistake.
+- **Several signatures in one header** - a secret being changed, a scheme's versions - are told apart by
+  `separator` (`","`, `";"` or `" "`): each one written with the trigger's `prefix` is checked, the others are passed
+  over, and one must match. With `pairs`, `separator` is what is between the names and values instead. Standard Webhooks (Bird, Loops), whose header holds `v1,<base64>` entries with spaces
+  between and whose secret is `whsec_` and Base64:
+
+  ```yaml
+  signature:
+    header: webhook-signature
+    time_header: webhook-timestamp
+    signed: "{header.webhook-id}.{time}.{body}"
+    encoding: base64
+    prefix: "v1,"
+    separator: " "
+    secret_encoding: base64
+    secret_prefix: whsec_
+  ```
 - **Ed25519.** `algorithm: ed25519` checks a signature (hex, or `encoding: base64`) over what `signed` names with the
   public key the secret field holds, in hex - Discord's: `{header: x-signature-ed25519, algorithm: ed25519,
   time_header: x-signature-timestamp, signed: "{time}{body}"}`.
+- **HMAC-SHA512.** `algorithm: hmac_sha512`. `key_encoding: hex` is another way of writing `secret_encoding: hex`
+  (with any HMAC, and with `jwt_hs256`), and `{header:x-nonce}` of writing `{header.x-nonce}`.
+- **HMAC-MD5.** `algorithm: hmac_md5` (RFC 2104), Patreon's: `{header: x-patreon-signature, algorithm: hmac_md5}`.
+- **The body as Base64.** `{body_base64}` in `signed` is the body written as Base64, which Follow Up Boss signs:
+  `{header: fub-signature, signed: "{body_base64}"}` with its system key as the secret.
+- **A digest with the secret in it.** `algorithm: sha1` or `sha256` is a plain digest - no HMAC - of what `signed`
+  names, which must hold `{secret}`, the secret itself (and only such a digest may). Cloudinary's, the body, the
+  time and the API secret run together: `{header: x-cld-signature, time_header: x-cld-timestamp, algorithm: sha1,
+  signed: "{body}{time}{secret}", tolerance: 1h}`.
+- **The app's own key.** `algorithm: ecdsa_p256_sha256` (ECDSA on P-256, the signature in ASN.1) and `rsa_sha256` (or
+  `rsa_sha1` where an app still signs with it; PKCS#1 v1.5, a key of 2048 bits or more) check a signature over what
+  `signed` names with the public key the secret field holds, as the app hands it out: PEM, or Base64 alone
+  (`BEGIN PUBLIC KEY`, or `BEGIN RSA PUBLIC KEY`). Usually with `encoding: base64`.
+- **A signed token.** `algorithm: jwt_hs256` takes the header's value (after `prefix`, as `"Bearer "`) as a JWT
+  signed with the secret: its signature is checked, that it names HS256 and nothing else, and - when it carries
+  them - `exp` and `nbf`, give or take `tolerance`. What its claims say is the trigger's own to read.
+- **A signature in the body.** `signature_field:` (an expression over the body) says where the signature is when no
+  header carries it, and `{field:<expression>}` in `signed` reads a value of the body's: `{signature_field:
+  value.signature.signature, signed: "{field:value.signature.timestamp}{field:value.signature.token}"}`. The age of
+  such a delivery is not checked: use `only` to refuse an old one where the body carries its time.
 - **A secret in the body.** `algorithm: body_token` with `token:` (an expression over the body, giving the secret or a
   list of them, each of which must be the trigger's) checks an app that puts the secret it was given in each
   delivery - Microsoft Graph's `clientState`: `token: "value.value.map(n, n.clientState)"`. It takes no header.
@@ -332,7 +658,7 @@ triggers:
   `{'type': 5}`, the bot is thinking - and the workflow answers it fully later.
 - **Registrations that run out.** `renew:` (requests, as `register`'s) and `renew_every: 20m` keep a registration
   going: made once in a cluster at each time (a schedule's), reading `input.registered` and `input.now` (the time, as
-  RFC 3339: `{{ string(timestamp(input.now) + duration('55m')) }}`). When they fail - the app has let the registration
+  RFC 3339: `{{ Text(DateAdd(DateTimeValue(input.now), 55, "minutes")) }}`). When they fail - the app has let the registration
   go - the address it was registered at is registered again, when `keep` keeps it as `address`. Graph's
   subscriptions: made for 55 minutes, renewed every 20.
 
@@ -343,7 +669,7 @@ A recording with `trigger:` is of a trigger; `openduct app test` runs it as it r
 ```yaml
 trigger: new_order                       # a poll: what it asks, what the app answered, the runs it starts
 credential: { api_key: sk_test_1 }
-seen: { cursor: null, items: [[o1, ""]] }   # what the polls before saw; leave it out for the first poll
+seen: { cursor: null, items: [[o1, ""]] }   # what the polls before saw (each id, and its version); none: the first poll
 exchanges: [ ... ]
 runs: [ { id: o2, total: 12 } ]          # each run's value, oldest first (ids: their ids; cursor: the next cursor)
 ```
@@ -356,9 +682,14 @@ delivery: { headers: { shop-signature: "t=1700000000,v1=..." }, body: '{"id": "e
 runs: [ ... ]                            # or answer: (a challenge), passed: true, refused: words
 ```
 
+An item's version in `seen` is `""` for none - a trigger with no `version`, or one whose version is null or empty
+text for that item - and otherwise the first 16 hexadecimal digits of the SHA-256 of the version written as JSON
+(`"2026-11-01T10:00:00Z"`, quotes included).
+
 `register: true` (or `unregister: true`) with `workflow`, `address`, `exchanges` and `kept` records registering;
-`confirm: <query>` with `answer` records a GET check. A recording registers with the secret `recorded-secret` and at
-the time 2023-11-14T22:13:20Z, so what it sends of them can be recorded; `renew: true` records a renewal. A delivery
+`confirm: <query>` with `answer` records a GET check. A recording registers with the secret `recorded-secret` (what
+`input.secret` is, in place of a random one) and at the time 2023-11-14T22:13:20Z, so what it sends of them and what
+it keeps can be recorded; `renew: true` records a renewal, and one that registers again does so with the same secret. A delivery
 that runs, of a trigger with `answer`, records both its `runs` and its `answer`. Make each recording's signature as the app's documentation
 says, with a tool of your own - not with OpenDuct - so the recording checks the definition against the app.
 
@@ -447,7 +778,7 @@ actions:
     write: true
     mcp: create-issue                        # the tool, as the server names it
     inputs: [{ name: title, label: Title, required: true }]
-    send: { title: "{{ input.title }}" }     # its arguments (by default, the inputs as they are)
+    send: { title: '{{ input.title }}' }     # its arguments (by default, the inputs as they are)
 ```
 
 Its recordings say what the tool is called with and what it answered:
@@ -517,7 +848,8 @@ and `GET /api/apps/custom/<id>/app.yaml`.
 - Its `hosts` are the vendor's own; nothing else is reached.
 - Every action has a recorded test, and a refusal has one; `openduct app test` passes.
 - It meets the bar: `openduct app check apps/<id> --bar 80`.
-- The README's Tested section says what was run against a live account, when, and what was not.
+- The README's Tested section begins with one of two sentences, as it is true: `Not run against a live account;
+  tested against recorded exchanges.` or `Run against a live test account on <date> (<which>): <what worked>.`
 - Writes are marked `write: true`.
 - Names and labels in plain words for the person running a business: what it does, not how.
 - Answers in tests hold no real person's data.

@@ -1,3 +1,4 @@
+format: 2
 name: A chat that writes social posts, with photos to go with them
 description: >-
   A chat page for your marketing team: say what the post is about and where it goes - "Instagram, our new autumn
@@ -25,7 +26,9 @@ sample:
 steps:
   - name: voice
     set:
-      brand: "'A neighbourhood cafe and bakery. Warm, plain words, a little playful; no exclamation marks in a row; at most two hashtags; never promise what we do not sell.'"
+      brand: >-
+        {{
+        "A neighbourhood cafe and bakery. Warm, plain words, a little playful; no exclamation marks in a row; at most two hashtags; never promise what we do not sell." }}
   - name: post
     ai:
       credential: model
@@ -49,7 +52,7 @@ steps:
       credential: unsplash
       url: https://api.unsplash.com/search/photos
       query:
-        query: "{{ steps.post.json.photo_search != null ? steps.post.json.photo_search : 'cafe autumn' }}"
+        query: '{{ If((steps.post.json.photo_search <> Blank()), steps.post.json.photo_search, "cafe autumn") }}'
         per_page: "3"
         orientation: squarish
         content_filter: high
@@ -73,11 +76,11 @@ steps:
     set:
       # Unsplash asks for each photo to be credited to its photographer, with links.
       lines: >-
-        steps.photos.status >= 400 || !has(steps.photos.body.results) || size(steps.photos.body.results) == 0
-          ? 'No photos found this time - try other words.'
-          : steps.photos.body.results.map(p, '- ' + (p.alt_description != null ? p.alt_description : 'photo') + ': '
-            + p.links.html + ' (Photo by ' + p.user.name + ' on Unsplash, ' + p.user.links.html + ')').join('\n')
+        {{ If(Or(steps.photos.status >= 400, IsMissing(steps.photos.body.results), Len(steps.photos.body.results) =
+        0), "No photos found this time - try other words.", Concat(ForAll(steps.photos.body.results As p,
+        ((((((("- " & If(p.alt_description <> Blank(), p.alt_description, "photo")) & ": ") & p.links.html) &
+        " (Photo by ") & p.user.name) & " on Unsplash, ") & p.user.links.html) & ")"), Value, Char(10))) }}
   - name: reply
     respond:
       body:
-        text: "{{ steps.post.json.post != null ? steps.post.json.post : 'I could not write that one - say a little more about it?' }}\n\nPhotos that fit:\n{{ steps.credits.lines }}"
+        text: "{{ If((steps.post.json.post <> Blank()), steps.post.json.post, \"I could not write that one - say a little more about it?\") }}\n\nPhotos that fit:\n{{ steps.credits.lines }}"

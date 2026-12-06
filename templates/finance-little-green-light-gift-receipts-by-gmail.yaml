@@ -1,0 +1,91 @@
+format: 2
+name: Email each donor a receipt when a gift is entered in Little Green Light
+description: >-
+  When a gift is entered in Little Green Light - by hand, an import or an online form - the donor gets a thank-you
+  receipt from your Gmail address within minutes: "Thank you for your gift of USD 150.00 on 03 December 2026", the fund it
+  went to, the tax-deductible amount, your organisation's tax id and the line that no goods or services were given in
+  return (or their value, when the deductible amount is lower). Gifts marked "do not acknowledge" in LGL, gifts with
+  no email address and gifts other than the kinds you list (pledges, for instance) get no email. A copy of each
+  receipt goes to your own address for the records. Nothing is sent to a model. Needs: a Little Green Light
+  credential called little_green_light (an API key) and a Gmail credential called gmail.
+category: Finance
+trigger:
+  little_green_light: { when: new_gift, credential: little_green_light, every: 5m }
+# What a test runs on: a gift as the trigger gives it.
+sample:
+  id: 7710042
+  constituent_id: 958201
+  is_anon: false
+  gift_type_name: Gift
+  fund_name: General Fund
+  campaign_name: Winter Appeal 2026
+  appeal_name: December letter
+  received_amount: 150.0
+  received_date: "2026-12-03"
+  deductible_amount: 150.0
+  payment_type_name: Credit Card
+  ack_template_name: null
+  first_name: Ana
+  last_name: Weber
+  org_name: null
+  email_addresses: [{ address: ana.weber@mail.example, is_preferred: true, not_current: false }]
+steps:
+  - name: settings
+    set:
+      # Change these to your own.
+      organisation: '{{ "Harbour Food Bank" }}'
+      tax_id: '{{ "EIN 00-0000000" }}'
+      # Written before each amount.
+      currency: '{{ "USD " }}'
+      # Who signs the receipt, and where the copies go.
+      signed_by: '{{ "Bo Lind, Executive Director" }}'
+      records_email: '{{ "gifts@harbourfoodbank.example" }}'
+      # The kinds of gift that get a receipt, as LGL names them.
+      kinds: '{{ ["Gift", "In Kind"] }}'
+  - name: donor
+    set:
+      email: >-
+        {{ Coalesce(First(Filter(Coalesce(value.email_addresses, []) As e, And(e.is_preferred, Not(Coalesce(e.not_current, false))))).address,
+        First(Filter(Coalesce(value.email_addresses, []) As e, Not(Coalesce(e.not_current, false)))).address) }}
+      name: '{{ Coalesce(value.org_name, Trim(Coalesce(value.first_name, "") & " " & Coalesce(value.last_name, ""))) }}'
+      greeting: '{{ Coalesce(value.first_name, value.org_name, "friend") }}'
+  - where: >-
+      {{ And(Not(IsBlank(steps.donor.email)), value.gift_type_name in steps.settings.kinds,
+      Lower(Coalesce(value.ack_template_name, "")) <> "do_not_ack") }}
+  - name: receipt
+    set:
+      amount: '{{ steps.settings.currency & fixed(Coalesce(value.received_amount, 0), 2) }}'
+      deductible: "{{ Coalesce(value.deductible_amount, value.received_amount, 0) }}"
+      day: '{{ format_time(parse_time(value.received_date & "T12:00:00Z"), "%d %B %Y") }}'
+  - name: thank
+    gmail:
+      action: send_email
+      credential: gmail
+      to: "{{ steps.donor.email }}"
+      subject: '{{ "Thank you for your gift to " & steps.settings.organisation & " - your receipt" }}'
+      text: >-
+        {{ "Dear " & steps.donor.greeting & "," & Char(10) & Char(10) &
+        "Thank you for your gift of " & steps.receipt.amount & " on " & steps.receipt.day &
+        If(IsBlank(value.fund_name), "", " to our " & value.fund_name) & ". It makes a real difference." & Char(10) & Char(10) &
+        "Your receipt" & Char(10) &
+        "Donor: " & steps.donor.name & Char(10) &
+        "Gift: " & steps.receipt.amount & " (" & Lower(value.gift_type_name) & If(IsBlank(value.payment_type_name), "", ", " & value.payment_type_name) & ")" & Char(10) &
+        "Date: " & steps.receipt.day & Char(10) &
+        "Tax-deductible amount: " & steps.settings.currency & fixed(steps.receipt.deductible, 2) & Char(10) &
+        If(steps.receipt.deductible >= Coalesce(value.received_amount, 0),
+        "No goods or services were provided in return for this gift.",
+        "Goods or services worth " & steps.settings.currency & fixed(Coalesce(value.received_amount, 0) - steps.receipt.deductible, 2) & " were provided in return for this gift.") & Char(10) &
+        steps.settings.organisation & ", " & steps.settings.tax_id & Char(10) & Char(10) &
+        "With gratitude," & Char(10) & steps.settings.signed_by }}
+    retry: { attempts: 3, wait: 30s }
+  - name: copy
+    gmail:
+      action: send_email
+      credential: gmail
+      to: "{{ steps.settings.records_email }}"
+      subject: '{{ "Receipt sent: " & steps.donor.name & ", " & steps.receipt.amount & " on " & steps.receipt.day & " (LGL gift " & value.id & ")" }}'
+      text: >-
+        {{ "A receipt went to " & steps.donor.email & " for LGL gift " & value.id & " (constituent " & value.constituent_id & "): " &
+        steps.receipt.amount & ", deductible " & steps.settings.currency & fixed(steps.receipt.deductible, 2) &
+        If(IsBlank(value.fund_name), "", ", fund " & value.fund_name) & If(IsBlank(value.campaign_name), "", ", campaign " & value.campaign_name) & "." }}
+    retry: { attempts: 3, wait: 30s }

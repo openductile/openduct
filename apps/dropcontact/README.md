@@ -43,9 +43,11 @@ them.
 
 ## Tested
 
+Not run against a live account; tested against recorded exchanges.
+
 Recorded exchanges (`tests/`), first made from the API description's schemas and then written by hand with made-up
-people and companies: every action, the contacts done so far, a request not ready yet (an answer of 200 that fails
-the step), and a key refused (401). Not run against a live Dropcontact account.
+people and companies: every action, the contacts done so far, a request not ready yet (an answer of 200 that fails the
+step), and a key refused (401).
 
 ```sh
 openduct app check apps/dropcontact --bar 80

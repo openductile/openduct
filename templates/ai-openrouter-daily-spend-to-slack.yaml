@@ -1,0 +1,92 @@
+format: 2
+name: Post yesterday's OpenRouter spend by model and by key to Slack
+description: >-
+  Every morning, yesterday's OpenRouter spend (a UTC day) is posted to a Slack channel: the total, each model's spend
+  beside its average over the seven days before, flagged when it is more than twice that, and every key that spent
+  more than its daily budget yesterday. Spend is read from OpenRouter's activity report, so it counts every app and
+  person using your account. Needs: a bearer credential called openrouter_admin holding an OpenRouter management key
+  (made under Settings, Management keys - an ordinary API key is refused), and a Slack credential called slack.
+category: AI
+trigger:
+  schedule: { every: day, at: "08:00", timezone: UTC }
+# What a test runs on: an event as this trigger gives it.
+sample:
+  scheduled_at: "2026-12-03T08:00:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own.
+      channel: '{{ "#ai-spend" }}'
+      key_budget_per_day: "{{ 25 }}"
+      yesterday: '{{ format_time(add_time(scheduled_at, -1, "days"), "%Y-%m-%d") }}'
+  # The last 30 UTC days, by day and by model's endpoint.
+  - name: activity
+    http:
+      url: https://openrouter.ai/api/v1/activity
+      credential: openrouter_admin
+      fail_on_status: true
+      sample:
+        data:
+          - { date: "2026-12-02", model: openai/gpt-4.1, provider_name: OpenAI, usage: 41.2, requests: 1830, prompt_tokens: 9100000, completion_tokens: 1200000 }
+          - { date: "2026-12-02", model: openai/gpt-4o-mini, provider_name: OpenAI, usage: 3.9, requests: 22100, prompt_tokens: 18400000, completion_tokens: 2100000 }
+          - { date: "2026-12-01", model: openai/gpt-4.1, provider_name: OpenAI, usage: 14.8, requests: 690, prompt_tokens: 3300000, completion_tokens: 410000 }
+          - { date: "2026-11-30", model: openai/gpt-4.1, provider_name: Azure, usage: 16.1, requests: 720, prompt_tokens: 3500000, completion_tokens: 450000 }
+          - { date: "2026-11-30", model: openai/gpt-4o-mini, provider_name: OpenAI, usage: 4.4, requests: 24800, prompt_tokens: 20100000, completion_tokens: 2300000 }
+    retry: { attempts: 3, wait: 1m }
+  # Each key, to read its own spend yesterday.
+  - name: keys
+    http:
+      url: https://openrouter.ai/api/v1/keys
+      credential: openrouter_admin
+      fail_on_status: true
+      sample:
+        data:
+          - { name: Support bot, hash: 9f2c71a0e4b5d6c7f8091a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f7, disabled: false }
+          - { name: Research notebooks, hash: 1a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e7f809, disabled: false }
+    retry: { attempts: 3, wait: 1m }
+  - name: per_key
+    for_each:
+      items: "{{ Filter(steps.keys.body.data, Not(disabled)) }}"
+      steps:
+        - name: spent
+          http:
+            url: https://openrouter.ai/api/v1/activity
+            credential: openrouter_admin
+            query: { date: "{{ steps.settings.yesterday }}", api_key_hash: "{{ item.hash }}" }
+            fail_on_status: true
+            sample:
+              data: [{ date: "2026-12-02", model: openai/gpt-4.1, usage: 31.7, requests: 1400 }]
+          retry: { attempts: 3, wait: 1m }
+        - name: key
+          set:
+            name: "{{ item.name }}"
+            usage: "{{ Sum(steps.spent.body.data, usage) }}"
+  # Each model: yesterday, and its average over the seven days before.
+  - name: models
+    javascript: |
+      const yesterday = steps.settings.yesterday;
+      const day = (d) => Date.parse(d + "T00:00:00Z");
+      const week = [1, 2, 3, 4, 5, 6, 7].map((n) => new Date(day(yesterday) - n * 86400000).toISOString().slice(0, 10));
+      const by = {};
+      for (const row of steps.activity.body.data || []) {
+        const m = (by[row.model] = by[row.model] || { model: row.model, yesterday: 0, week: 0 });
+        if (row.date === yesterday) m.yesterday += Number(row.usage) || 0;
+        else if (week.includes(row.date)) m.week += Number(row.usage) || 0;
+      }
+      return Object.values(by)
+        .map((m) => ({ model: m.model, yesterday: m.yesterday, average: m.week / 7, jump: m.yesterday > 2 * (m.week / 7) && m.yesterday > 1 }))
+        .filter((m) => m.yesterday > 0 || m.average > 0)
+        .sort((a, b) => b.yesterday - a.yesterday);
+  - name: post
+    slack:
+      action: send
+      credential: slack
+      channel: "{{ steps.settings.channel }}"
+      text: >-
+        {{ "OpenRouter spend on " & steps.settings.yesterday & " (UTC): $" & fixed(Sum(steps.models, yesterday), 2) & Char(10) & Char(10) &
+        Concat(steps.models, If(jump, ":warning: ", "") & model & ": $" & fixed(yesterday, 2) & " (7-day average $" & fixed(average, 2) & ")", Char(10)) &
+        With({ over: Filter(steps.per_key, key.usage > steps.settings.key_budget_per_day) },
+          If(CountRows(over) = 0, Char(10) & Char(10) & "No key spent more than $" & steps.settings.key_budget_per_day & ".",
+             Char(10) & Char(10) & "Over the daily budget of $" & steps.settings.key_budget_per_day & ":" & Char(10) &
+             Concat(over, "- " & key.name & ": $" & fixed(key.usage, 2), Char(10)))) }}
+    retry: { attempts: 3, wait: 30s }

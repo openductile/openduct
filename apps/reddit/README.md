@@ -45,6 +45,8 @@ Reddit's words, with its code - Reddit answers those with 200.
 ## Triggers
 
 - **A new post in a community** (`new_post`): the newest asked for every 5 minutes.
+- **A new post a search finds** (`new_search_post`): a search's newest posts (in the past week, all of Reddit or one
+  community), asked for every 15 minutes. Tested with a recorded exchange only (added 2026-12-03).
 - **A new message or reply** (`new_message`): the inbox, every 5 minutes.
 
 Reddit has no webhooks for these: polling is how a workflow learns of them.
@@ -56,8 +58,10 @@ Reddit has no webhooks for these: polling is how a workflow learns of them.
 
 ## Tested
 
+Not run against a live account; tested against recorded exchanges.
+
 Recorded exchanges built from the API reference (`tests/`): each action, pages by `after`, a refusal answered with 200
-and one with 403, the app's own token, and both triggers. Not run against Reddit.
+and one with 403, the app's own token, and both triggers.
 
 ```sh
 openduct app check apps/reddit --bar 80

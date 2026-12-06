@@ -462,6 +462,32 @@ fn the_limits_end_an_agent_that_goes_on() {
         ),
         other => panic!("{other:?}"),
     }
+    // A limit may be a formula, worked out in each run: a run's own budget, checked as a fixed one is.
+    let workflow = format!(
+        "format: 2\n{}",
+        SHOP.trim_start().replace(
+            "      tools:\n",
+            "      max_total_tokens: '{{ value.budget }}'\n      tools:\n"
+        )
+    );
+    let failed = |budget: Json| match go(
+        &workflow,
+        json!({ "text": "go", "budget": budget }),
+        &Scripted::new(looping(3)),
+    )
+    .outcome
+    {
+        Outcome::Failed { error, .. } => error,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(
+        failed(json!(60)),
+        "the agent used 100 tokens, its most is 60 (max_total_tokens)"
+    );
+    assert_eq!(
+        failed(json!(0)),
+        "max_total_tokens: \"0\" in this run - a whole number, 1 to 10000000"
+    );
     // Time: a call cut off when it runs out, and the step ended.
     let workflow = SHOP.replace("      tools:\n", "      timeout: 1s\n      tools:\n");
     let effects = Scripted {
@@ -593,6 +619,87 @@ fn memory_keeps_the_last_turns_of_each_conversation_and_forgets_when_told() {
     // The transcript says which messages came from memory.
     let after = say(7, "again");
     assert_eq!(after["transcript"][0]["remembered"], true);
+}
+
+const CHAT_WITH_A_TOOL: &str = r#"
+name: Shop chat
+steps:
+  - name: chat
+    agent:
+      credential: model
+      instructions: You answer the shop's customers.
+      input: "{{ value.text }}"
+      tools:
+        - name: order_status
+          description: An order's status, by its id.
+          parameters: { type: object, properties: { id: { type: string } }, required: [id] }
+          javascript: "return { id: args.id, status: 'shipped' };"
+      memory:
+        key: "{{ value.chat }}"
+"#;
+
+// Found 2026-11-30 in a live chat: given its earlier answer with no tool call behind it (the memory kept the messages,
+// not the calls), the model looked the order up again and apologised for "answering without checking" - and telling
+// it so in its instructions did not stop it. The calls are kept with the turn.
+#[test]
+fn a_remembered_turn_comes_back_with_the_tools_it_called_and_what_they_gave() {
+    let effects = Scripted::new(vec![
+        calls(&[("c1", "order_status", json!({ "id": "A-1042" }))]),
+        says("Order A-1042 has shipped."),
+        says("It arrives on Tuesday."),
+        says("Yes, to Canada too."),
+    ]);
+    let say = |text: &str| {
+        let record = go(CHAT_WITH_A_TOOL, json!({ "chat": 7, "text": text }), &effects);
+        assert_eq!(record.outcome, Outcome::Done, "{:?}", record.outcome);
+        result(&record, "chat")
+    };
+    say("Where is my order A-1042?");
+    let second = say("When does it arrive?");
+    let asked = effects.asked();
+    // The second run is given the first turn whole: the question, the call, what the tool gave, the answer.
+    let sent = asked[2]["messages"].as_array().unwrap();
+    let roles: Vec<&str> = sent.iter().map(|m| m["role"].as_str().unwrap()).collect();
+    assert_eq!(
+        roles,
+        ["system", "user", "assistant", "tool", "assistant", "user"]
+    );
+    assert_eq!(
+        sent[0]["content"], "You answer the shop's customers.",
+        "its instructions, and nothing added"
+    );
+    assert_eq!(sent[2]["tool_calls"][0]["id"], "c1");
+    assert_eq!(sent[2]["tool_calls"][0]["function"]["name"], "order_status");
+    assert_eq!(sent[3]["tool_call_id"], "c1");
+    // What the tool gave is what the first run's model was given of it (the scripted effects answer for the script).
+    assert_eq!(
+        sent[3]["content"],
+        asked[1]["messages"].as_array().unwrap().last().unwrap()["content"]
+    );
+    assert_eq!(sent[4]["content"], "Order A-1042 has shipped.");
+    assert_eq!(second["memory"]["recalled"], 4, "four messages: one turn");
+    // A turn answered from memory, with no call, is kept as a message and its answer; the first keeps its call.
+    say("Do you ship to Canada?");
+    let asked = effects.asked();
+    let third: Vec<&str> = asked[3]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["role"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        third,
+        [
+            "system",
+            "user",
+            "assistant",
+            "tool",
+            "assistant",
+            "user",
+            "assistant",
+            "user"
+        ]
+    );
 }
 
 #[test]
@@ -845,5 +952,6 @@ fn the_template_with_an_agent_reads_and_runs_on_its_sample_with_a_scripted_model
     );
     let r = result(&record, "assistant");
     assert_eq!(r["calls"][0]["result"]["body"]["status"], "shipped");
-    assert_eq!(r["memory"]["kept"], 2);
+    // The message, each of its two calls with what the tool gave, and the answer.
+    assert_eq!(r["memory"]["kept"], 6);
 }

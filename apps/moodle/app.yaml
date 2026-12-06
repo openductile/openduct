@@ -1,0 +1,53 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Moodle: written by hand from Moodle's web service functions as Moodle defines them (MOODLE_405_STABLE:
+# course/externallib.php, mod/page/classes/external.php, webservice/rest/locallib.php) and its developer pages on
+# web service clients (https://docs.moodle.org/dev/Creating_a_web_service_client), read 2026-12-04. Labels and
+# descriptions are our own words.
+format: 2
+app: moodle
+name: Moodle
+category: education
+description: "Courses in a Moodle site: their sections, activities and pages, read through Moodle's web services."
+docs: https://docs.moodle.org/dev/Web_service_API_functions
+sign_in:
+  - id: moodle
+    label: "Your Moodle site's address and a web service token"
+    fields:
+      - { name: site, label: "Your Moodle site's address, such as https://learn.example.com" }
+      - { name: token, label: "A web service token (Site administration - Server - Web services - Manage tokens)", secret: true }
+    query: { wstoken: "{{ credential.token }}", moodlewsrestformat: json }
+base_url_field: site
+# Moodle answers a refusal with 200 and the exception it met.
+error: "type(value) == map && has(value.exception) ? value.message + ' (' + (has(value.errorcode) ? value.errorcode : value.exception) + ')' : null"
+actions:
+  get_course:
+    label: Look up a course
+    description: "A course's full and short names, its summary and its category."
+    method: GET
+    path: /webservice/rest/server.php
+    inputs:
+      - { name: course_id, label: "The course's id (in its address: course/view.php?id=...)", required: true }
+    query: { wsfunction: core_course_get_courses_by_field, field: id, value: "{{ input.course_id }}" }
+    result: "has(value.courses) && size(value.courses) > 0 ? value.courses[0] : null"
+    output: { id: number, fullname: text, shortname: text, displayname: text, summary: text, categoryid: number, categoryname: text }
+  get_course_contents:
+    label: "List a course's sections and activities"
+    description: "Each section of a course - its name and summary - with the activities in it: their names, kinds (page, quiz, forum...), descriptions and addresses."
+    method: GET
+    path: /webservice/rest/server.php
+    inputs:
+      - { name: course_id, label: "The course's id", required: true }
+    query: { wsfunction: core_course_get_contents, courseid: "{{ input.course_id }}" }
+    items: "type(value) == list ? value : []"
+    output: { id: number, name: text, summary: text, section: number, visible: number, uservisible: boolean, modules: list }
+  list_pages:
+    label: "List a course's pages"
+    description: "The Page activities of a course with their whole text (as HTML), the section each is in and when each was last changed."
+    method: GET
+    path: /webservice/rest/server.php
+    inputs:
+      - { name: course_id, label: "The course's id", required: true }
+    query: { wsfunction: mod_page_get_pages_by_courses, "courseids[0]": "{{ input.course_id }}" }
+    items: "has(value.pages) ? value.pages : []"
+    output: { id: number, coursemodule: number, course: number, name: text, intro: text, content: text, section: number, visible: boolean, timemodified: number }

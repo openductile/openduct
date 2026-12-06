@@ -4,6 +4,7 @@
 # Started with `openduct app from-openapi` from PagerDuty's REST API description
 # (https://github.com/PagerDuty/api-schema/blob/229d990fd0c8916df2254340088a3e559afc055e/reference/REST/openapiv3.json)
 # and its Events API v2 description (reference/events-v2/openapiv3.json, same commit); finished by hand.
+format: 2
 app: pagerduty
 name: PagerDuty
 category: developer_tools
@@ -104,13 +105,13 @@ actions:
       incident:
         type: incident
         title: "{{ input.title }}"
-        service: "{{ {'id': input.service_id, 'type': 'service_reference'} }}"
+        service: '{{ If(IsBlank(input.service_id), Blank(), { id: input.service_id, type: "service_reference" }) }}'
         urgency: "{{ input.urgency }}"
         incident_key: "{{ input.incident_key }}"
-        body: "{{ {'type': 'incident_body', 'details': input.details} }}"
-        priority: "{{ {'id': input.priority_id, 'type': 'priority_reference'} }}"
-        escalation_policy: "{{ {'id': input.escalation_policy_id, 'type': 'escalation_policy_reference'} }}"
-        assignments: "{{ [{'assignee': {'id': input.assignee_id, 'type': 'user_reference'} }] }}"
+        body: '{{ If(IsBlank(input.details), Blank(), { type: "incident_body", details: input.details }) }}'
+        priority: '{{ If(IsBlank(input.priority_id), Blank(), { id: input.priority_id, type: "priority_reference" }) }}'
+        escalation_policy: '{{ If(IsBlank(input.escalation_policy_id), Blank(), { id: input.escalation_policy_id, type: "escalation_policy_reference" }) }}'
+        assignments: '{{ If(IsBlank(input.assignee_id), Blank(), [{ assignee: { id: input.assignee_id, type: "user_reference" } }]) }}'
     result: value.incident
     output: *incident
   update_incident:
@@ -137,9 +138,9 @@ actions:
         resolution: "{{ input.resolution }}"
         title: "{{ input.title }}"
         urgency: "{{ input.urgency }}"
-        priority: "{{ {'id': input.priority_id, 'type': 'priority_reference'} }}"
+        priority: '{{ If(IsBlank(input.priority_id), Blank(), { id: input.priority_id, type: "priority_reference" }) }}'
         escalation_level: "{{ input.escalation_level }}"
-        assignments: "{{ [{'assignee': {'id': input.assignee_id, 'type': 'user_reference'} }] }}"
+        assignments: '{{ If(IsBlank(input.assignee_id), Blank(), [{ assignee: { id: input.assignee_id, type: "user_reference" } }]) }}'
     result: value.incident
     output: *incident
   snooze_incident:
@@ -168,7 +169,7 @@ actions:
       - { name: source_ids, label: "The incidents merged into it (ids, separated by commas)", required: true }
     headers: { From: "{{ input.from }}" }
     send:
-      source_incidents: "{{ input.source_ids.split(',').map(i, {'id': i.trim(), 'type': 'incident_reference'}) }}"
+      source_incidents: '{{ If(IsBlank(input.source_ids), Blank(), ForAll(Split(input.source_ids, ",") As i, { id: TrimEnds(i), type: "incident_reference" })) }}'
     result: value.incident
     output: *incident
   list_incident_notes:
@@ -255,7 +256,7 @@ actions:
       - { name: details, label: "More details (a record)", kind: record }
     send:
       routing_key: "{{ input.routing_key }}"
-      event_action: "{{ has(input.event_action) && input.event_action != null ? input.event_action : 'trigger' }}"
+      event_action: '{{ If(And(Not(IsMissing(input.event_action)), (input.event_action <> Blank())), input.event_action, "trigger") }}'
       dedup_key: "{{ input.dedup_key }}"
       payload:
         summary: "{{ input.summary }}"
@@ -414,7 +415,7 @@ actions:
         start_time: "{{ input.start_time }}"
         end_time: "{{ input.end_time }}"
         description: "{{ input.description }}"
-        services: "{{ input.service_ids.split(',').map(i, {'id': i.trim(), 'type': 'service_reference'}) }}"
+        services: '{{ If(IsBlank(input.service_ids), Blank(), ForAll(Split(input.service_ids, ",") As i, { id: TrimEnds(i), type: "service_reference" })) }}'
     result: value.maintenance_window
     output: { id: text, start_time: text, end_time: text, description: text, html_url: text, services: list }
 triggers:
@@ -441,10 +442,10 @@ triggers:
           send:
             webhook_subscription:
               type: webhook_subscription
-              description: "{{ 'OpenDuct workflow ' + input.workflow }}"
+              description: '{{ If(IsBlank(input.workflow), Blank(), "OpenDuct workflow " & input.workflow) }}'
               delivery_method: { type: http_delivery_method, url: "{{ input.address }}" }
-              events: "{{ input.events == null ? ['incident.triggered'] : input.events.split(',').map(e, e.trim()) }}"
-              filter: "{{ input.service_id == null ? {'type': 'account_reference'} : {'id': input.service_id, 'type': 'service_reference'} }}"
+              events: '{{ If((input.events = Blank()), ["incident.triggered"], If(IsBlank(input.events), Blank(), ForAll(Split(input.events, ",") As e, TrimEnds(e)))) }}'
+              filter: '{{ If((input.service_id = Blank()), { type: "account_reference" }, If(IsBlank(input.service_id), Blank(), { id: input.service_id, type: "service_reference" })) }}'
       keep:
         webhook_secret: value.webhook_subscription.delivery_method.secret
         webhook_id: value.webhook_subscription.id

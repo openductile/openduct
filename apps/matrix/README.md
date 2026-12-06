@@ -49,9 +49,10 @@ Source: the Matrix Client-Server API description, <https://spec.matrix.org/v1.19
 
 ## Tested
 
-Recorded exchanges (`tests/`) for every action, a refusal in the homeserver's words, and the trigger (a later poll
-and the first) - made-up values on `example.org`, in the shapes the specification gives. Not run against a live
-homeserver.
+Not run against a live account; tested against recorded exchanges.
+
+Recorded exchanges (`tests/`) for every action, a refusal in the homeserver's words, and the trigger (a later poll and
+the first) - made-up values on `example.org`, in the shapes the specification gives.
 
 ```sh
 openduct app check apps/matrix --bar 80

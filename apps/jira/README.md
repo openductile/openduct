@@ -16,6 +16,9 @@ along.
   priority, for whom (their account id); gives its id and key (`SUP-13`).
 - **Look up an issue** (`get_issue`).
 - **Find issues** (`find_issues`): by a JQL search (`project = SUP AND created >= -7d`); every page, up to 1,000.
+- **List a board's sprints** (`list_sprints`): a Scrum board's active sprints (or future, closed), with name, goal
+  and dates, from Jira's Agile API; `sprint = <id>` in Find issues gives a sprint's issues. Tested with recorded
+  exchanges only (added 2026-12-03).
 - **Change an issue** (`update_issue`): only the fields given change.
 - **Comment on an issue** (`comment_on_issue`).
 - **List an issue's comments** (`list_comments`): every page.
@@ -28,7 +31,8 @@ Not yet: other fields of a project's own (custom fields), attachments, and Jira 
 
 ## Tested
 
+Not run against a live account; tested against recorded exchanges.
+
 Recorded exchanges built from Atlassian's REST API v3 reference (`tests/`), with the search at `/search/jql`, which
 took the place of `/search` in 2025.
 
-Not run against a live Jira site.

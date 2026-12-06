@@ -1,0 +1,84 @@
+format: 2
+name: Match the bank's statement files from SFTP to open Xero invoices and record the payments
+description: >-
+  For businesses whose bank drops statement files (CSV) on an SFTP server. Each new file is read; every money-in line
+  that names an invoice number (INV-0042, INV 42, INV42) and pays exactly what is still due on that open invoice is
+  recorded in Xero as a payment into your bank account, with the bank line as its reference. Lines that match nothing,
+  or pay a different amount, are emailed to the bookkeeper for review instead - nothing is guessed. Needs: an SFTP
+  credential called bank_sftp, a Xero sign-in called xero, and a Gmail sign-in called gmail. Set your bank account's
+  code in the first step; the statement is read by its columns date, amount and description - rename those in the
+  steps if your bank's differ.
+category: Finance
+trigger:
+  storage: { credential: bank_sftp, folder: statements, pattern: "*.csv", every: 15m }
+# What a test runs on: a new file as the trigger gives it.
+sample:
+  name: statement-2026-12-02.csv
+  path: statements/statement-2026-12-02.csv
+  kind: file
+  size: 2048
+  modified: "2026-12-03T05:02:00Z"
+  change: new
+steps:
+  - name: settings
+    set:
+      # Change these to your own.
+      account_code: '{{ "090" }}'
+      bookkeeper: '{{ "books@example.com" }}'
+  - name: file
+    storage: { action: read, credential: bank_sftp, path: "{{ path }}" }
+  - name: lines
+    extract_file: { file: '{{ steps.file }}', format: csv }
+  - name: open
+    xero: { action: list_invoices, credential: xero, statuses: AUTHORISED }
+    retry: { attempts: 3, wait: 30s }
+  - name: matched
+    for_each:
+      # Money in only: a payment to you names your invoice.
+      items: '{{ Filter(steps.lines.rows, Value(amount) > 0) }}'
+      steps:
+        - name: line
+          set:
+            date: "{{ item.date }}"
+            amount: "{{ item.amount }}"
+            description: "{{ item.description }}"
+            # The invoice number a line names, written as Xero writes it: INV-0042.
+            number: >-
+              {{ With({ found: regex_extract(Upper(item.description), "INV[- ]?\d+") },
+                 If(IsBlank(found), "", "INV-" & pad_left(regex_extract(found, "\d+"), 4, "0"))) }}
+        - name: invoice
+          set:
+            match: '{{ Lookup(steps.open, InvoiceNumber = steps.line.number) }}'
+        - name: pays
+          if:
+            when: '{{ And(Not(IsBlank(steps.invoice.match)), Value(item.amount) = steps.invoice.match.AmountDue) }}'
+            then:
+              - name: payment
+                xero:
+                  action: add_payment
+                  credential: xero
+                  invoice_id: "{{ steps.invoice.match.InvoiceID }}"
+                  account_code: "{{ steps.settings.account_code }}"
+                  amount: "{{ Value(item.amount) }}"
+                  date: "{{ item.date }}"
+                  reference: '{{ Left(item.description, 255) }}'
+                retry: { attempts: 3, wait: 30s }
+  - name: review
+    set:
+      lines: >-
+        {{ Filter(ForAll(steps.matched As m, { date: m.line.date, amount: m.line.amount, description: m.line.description,
+           paid: m.pays.branch = "then" }), Not(paid)) }}
+  - name: tell
+    if:
+      when: "{{ CountRows(steps.review.lines) > 0 }}"
+      then:
+        - name: email
+          gmail:
+            action: send_email
+            credential: gmail
+            to: "{{ steps.settings.bookkeeper }}"
+            subject: '{{ CountRows(steps.review.lines) & " bank lines to look at, from " & name }}'
+            text: >-
+              {{ "These money-in lines in " & name & " matched no open invoice for the same amount, so nothing was recorded for them:" &
+              Char(10) & Char(10) & Concat(steps.review.lines, date & "  " & amount & "  " & description, Char(10)) }}
+          retry: { attempts: 3, wait: 30s }

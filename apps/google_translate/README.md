@@ -33,8 +33,9 @@ Google charges for each character translated; see its pricing page.
 
 ## Tested
 
-Recorded exchanges built from Google's documented requests and answers (`tests/`). Not run against a live Google
-Cloud project.
+Not run against a live account; tested against recorded exchanges.
+
+Recorded exchanges built from Google's documented requests and answers (`tests/`).
 
 ```sh
 openduct app check apps/google_translate

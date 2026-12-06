@@ -1,0 +1,490 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Bird (formerly MessageBird): written by hand from Bird's own API description, https://bird.com/openapi.json
+# (Bird API 1.0.0, OpenAPI 3.1, fetched 2026-11-28; it states no licence, so every label and description here is in
+# our own words) and its API reference, https://bird.com/docs/api. This is Bird's current API, on its regional hosts;
+# the older MessageBird API (rest.messagebird.com) and the Engagement Platform (api.bird.com) have their own keys.
+format: 2
+app: bird
+name: Bird
+category: messaging
+description: "Texts, emails and WhatsApp messages, one-time codes, contacts, and phone number and email checks, with Bird."
+docs: "https://bird.com/docs/api"
+hosts: ["*.platform.bird.com"]
+base_url: 'https://{{ credential.region }}.platform.bird.com/v1'
+sign_in:
+  - id: bird
+    label: "An API key"
+    fields:
+      - { name: api_key, label: "The API key (it starts bk_us1_ or bk_eu1_)", secret: true }
+      - { name: region, label: "The region the key is of: us1 or eu1 (the part after bk_ in the key)" }
+    headers: { Authorization: 'Bearer {{ credential.api_key }}' }
+error: "has(value.error) && has(value.error.message) ? value.error.message : null"
+default_action: send_sms
+actions:
+  send_sms:
+    label: "Send a text message (SMS)"
+    description: "A text to one phone number, from a sender the workspace holds; with picture addresses it goes as an MMS."
+    write: true
+    method: POST
+    path: /sms/messages
+    inputs:
+      - { name: to, label: "To: the phone number with its country code, such as +14155550100", required: true }
+      - { name: text, label: "The message", required: true }
+      - { name: from, label: "From: one of your numbers, a sender name or a short code (the messaging profile's when empty)" }
+      - { name: category, label: "Why it is sent: transactional, marketing, authentication or service" }
+      - { name: media_urls, label: "Pictures or files to send with it (MMS): their public addresses, as a list", kind: list }
+      - { name: subject, label: "A subject (it makes the message an MMS)" }
+      - { name: reference, label: "A reference of your own, such as an order number, to find the message by" }
+      - { name: messaging_profile_id, label: "The messaging profile that gives the sender and defaults (its id)" }
+      - { name: validity_period, label: "Give up delivering after this many seconds (60 to 172800)", kind: number }
+    send:
+      to: '{{ input.to }}'
+      from: '{{ input.from }}'
+      text: '{{ input.text }}'
+      category: '{{ input.category }}'
+      media_urls: '{{ input.media_urls }}'
+      subject: '{{ input.subject }}'
+      reference: '{{ input.reference }}'
+      messaging_profile_id: '{{ input.messaging_profile_id }}'
+      validity_period: '{{ input.validity_period }}'
+    output: &sms
+      id: text
+      content_type: text
+      direction: text
+      status: text
+      to: text
+      from: text
+      text: text
+      category: text
+      segments: record
+      cost: record
+      reference: text
+      carrier: text
+      country_code: text
+      last_error: record
+      media: list
+      created_at: text
+      sent_at: text
+      delivered_at: text
+  send_sms_template:
+    label: "Send a text from a template"
+    description: "A text made from a stored template - one of the workspace's or one of Bird's own - with its values filled in."
+    write: true
+    method: POST
+    path: /sms/messages
+    inputs:
+      - { name: to, label: "To: the phone number with its country code, such as +14155550100", required: true }
+      - { name: template, label: "The template's slug, such as bird_otp_verification", required: true }
+      - { name: parameters, label: "The template's values, by name, as a record (such as code: 123456)", kind: record }
+      - { name: language, label: "Which of the template's languages, such as fr (its default when empty)" }
+      - { name: from, label: "From: needed for a workspace template; one of Bird's own picks its sender" }
+      - { name: reference, label: "A reference of your own to find the message by" }
+    send:
+      to: '{{ input.to }}'
+      from: '{{ input.from }}'
+      template: { slug: '{{ input.template }}', language: '{{ input.language }}', parameters: '{{ input.parameters }}' }
+      reference: '{{ input.reference }}'
+    output: *sms
+  get_sms:
+    label: "Look up a text message"
+    description: "One text message: whether it was delivered, its parts and cost, and why it failed if it did."
+    method: GET
+    path: '/sms/messages/{{ input.message_id }}'
+    inputs:
+      - { name: message_id, label: "The message's id", required: true }
+    output: *sms
+  list_sms:
+    label: "List text messages"
+    description: "The workspace's text messages, sent and received, newest first; only some, if asked."
+    method: GET
+    path: /sms/messages
+    inputs:
+      - { name: direction, label: "Only outbound (sent) or inbound (received)" }
+      - { name: to, label: "Only those to this phone number" }
+      - { name: from, label: "Only those from this sender" }
+      - { name: category, label: "Only of this category: transactional, marketing, authentication or service" }
+      - { name: country, label: "Only those to this country, as a two-letter code such as NL" }
+      - { name: reference, label: "Only those with exactly this reference" }
+      - { name: created_after, label: "Only those made at or after this time (such as 2026-11-01T00:00:00Z)" }
+      - { name: created_before, label: "Only those made before this time" }
+    query:
+      direction: '{{ input.direction }}'
+      to: '{{ input.to }}'
+      from: '{{ input.from }}'
+      category: '{{ input.category }}'
+      country: '{{ input.country }}'
+      reference: '{{ input.reference }}'
+      created_after: '{{ input.created_after }}'
+      created_before: '{{ input.created_before }}'
+      limit: "100"
+    items: value.data
+    next: &next "value.next_cursor == null || value.next_cursor == '' ? null : {'starting_after': value.next_cursor}"
+    max_pages: 10
+    output: *sms
+  send_email:
+    label: "Send an email"
+    description: "An email to one or more people, as HTML, plain text or both; now or at a later time."
+    write: true
+    method: POST
+    path: /email/messages
+    inputs:
+      - { name: from, label: "From: an address of a sending domain, such as Shop <hello@example.com>", required: true }
+      - { name: to, label: "To: one address, or several separated by commas", required: true }
+      - { name: subject, label: "The subject", required: true }
+      - { name: html, label: "The message as HTML (this, the plain text, or both)" }
+      - { name: text, label: "The message as plain text" }
+      - { name: cc, label: "Copy to: addresses separated by commas" }
+      - { name: bcc, label: "Blind copy to: addresses separated by commas" }
+      - { name: reply_to, label: "Answers go to: addresses separated by commas" }
+      - { name: category, label: "What kind it is: transactional or marketing" }
+      - { name: reference, label: "A reference of your own, such as an order number, to find the message by" }
+      - { name: scheduled_at, label: "Send it at this later time (such as 2026-12-01T09:00:00Z)" }
+      - { name: track_opens, label: "Note when it is opened", kind: boolean }
+      - { name: track_clicks, label: "Note when its links are followed", kind: boolean }
+    send:
+      from: '{{ input.from }}'
+      to: '{{ If(IsBlank(input.to), Blank(), ForAll(Split(input.to, ",") As a, TrimEnds(a))) }}'
+      cc: '{{ If(And(Not(IsMissing(input.cc)), (input.cc <> Blank())), If(IsBlank(input.cc), Blank(), ForAll(Split(input.cc, ",") As a, TrimEnds(a))), Blank()) }}'
+      bcc: '{{ If(And(Not(IsMissing(input.bcc)), (input.bcc <> Blank())), If(IsBlank(input.bcc), Blank(), ForAll(Split(input.bcc, ",") As a, TrimEnds(a))), Blank()) }}'
+      reply_to: '{{ If(And(Not(IsMissing(input.reply_to)), (input.reply_to <> Blank())), If(IsBlank(input.reply_to), Blank(), ForAll(Split(input.reply_to, ",") As a, TrimEnds(a))), Blank()) }}'
+      subject: '{{ input.subject }}'
+      html: '{{ input.html }}'
+      text: '{{ input.text }}'
+      category: '{{ input.category }}'
+      reference: '{{ input.reference }}'
+      scheduled_at: '{{ input.scheduled_at }}'
+      track_opens: '{{ input.track_opens }}'
+      track_clicks: '{{ input.track_clicks }}'
+    output: &email
+      id: text
+      from: record
+      to: list
+      cc: list
+      bcc: list
+      subject: text
+      category: text
+      status: text
+      accepted_count: number
+      delivered_count: number
+      bounced_count: number
+      open_count: number
+      click_count: number
+      reference: text
+      created_at: text
+      scheduled_at: text
+      delivered_at: text
+  get_email:
+    label: "Look up an email"
+    description: "One email sent: how far it got, and how many of its people it reached, bounced from, or who opened it."
+    method: GET
+    path: '/email/messages/{{ input.message_id }}'
+    inputs:
+      - { name: message_id, label: "The email's id", required: true }
+    output: *email
+  list_emails:
+    label: "List emails"
+    description: "The workspace's emails, sent and waiting for their time, newest first; only some, if asked."
+    method: GET
+    path: /email/messages
+    inputs:
+      - { name: status, label: "Only of this status, such as delivered, bounced or scheduled" }
+      - { name: to, label: "Only those to this address" }
+      - { name: from, label: "Only those from this address" }
+      - { name: category, label: "Only transactional or marketing" }
+      - { name: reference, label: "Only those with exactly this reference" }
+      - { name: created_after, label: "Only those made at or after this time" }
+      - { name: created_before, label: "Only those made before this time" }
+    query:
+      status: '{{ input.status }}'
+      to: '{{ input.to }}'
+      from: '{{ input.from }}'
+      category: '{{ input.category }}'
+      reference: '{{ input.reference }}'
+      created_after: '{{ input.created_after }}'
+      created_before: '{{ input.created_before }}'
+      limit: "100"
+    items: value.data
+    next: *next
+    max_pages: 10
+    output: *email
+  cancel_email:
+    label: "Cancel an email waiting for its time"
+    description: "An email set to go later is stopped before it is sent."
+    write: true
+    method: POST
+    path: '/email/messages/{{ input.message_id }}/cancel'
+    body: none
+    inputs:
+      - { name: message_id, label: "The email's id", required: true }
+    output: *email
+  send_whatsapp:
+    label: "Send a WhatsApp message"
+    description: "A WhatsApp text from your business number, to someone who wrote to you in the last 24 hours."
+    write: true
+    method: POST
+    path: /whatsapp/messages
+    inputs:
+      - { name: to, label: "To: the phone number with its country code, such as +14155550100", required: true }
+      - { name: text, label: "The message", required: true }
+      - { name: from, label: "From: your WhatsApp number (needed when the workspace has several)" }
+      - { name: in_reply_to_message_id, label: "Quote this earlier message of the conversation (its id)" }
+      - { name: reference, label: "A reference of your own to find the message by" }
+    send:
+      to: '{{ input.to }}'
+      from: '{{ input.from }}'
+      text: { body: '{{ input.text }}' }
+      in_reply_to_message_id: '{{ input.in_reply_to_message_id }}'
+      reference: '{{ input.reference }}'
+    output: &whatsapp
+      id: text
+      direction: text
+      from: text
+      to: text
+      status: text
+      text: record
+      template: record
+      image: record
+      document: record
+      last_error: record
+      reference: text
+      created_at: text
+      sent_at: text
+      delivered_at: text
+      read_at: text
+  send_whatsapp_template:
+    label: "Send a WhatsApp template"
+    description: "An approved WhatsApp template with its values filled in - the way to write first, or after 24 hours of silence."
+    write: true
+    method: POST
+    path: /whatsapp/messages
+    inputs:
+      - { name: to, label: "To: the phone number with its country code, such as +14155550100", required: true }
+      - { name: template, label: "The template's slug, such as bird_delivery_update", required: true }
+      - { name: parameters, label: "The template's values, by name, as a record (such as ref: A1B2, date: 10 Jul)", kind: record }
+      - { name: language, label: "Which of the template's languages (its default when empty)" }
+      - { name: from, label: "From: your WhatsApp number (needed for a template of your own)" }
+      - { name: reference, label: "A reference of your own to find the message by" }
+    send:
+      to: '{{ input.to }}'
+      from: '{{ input.from }}'
+      template: { slug: '{{ input.template }}', language: '{{ input.language }}', parameters: '{{ input.parameters }}' }
+      reference: '{{ input.reference }}'
+    output: *whatsapp
+  send_whatsapp_media:
+    label: "Send a picture or file on WhatsApp"
+    description: "A picture, a document, a video or a sound, by its address, to someone who wrote to you in the last 24 hours."
+    write: true
+    method: POST
+    path: /whatsapp/messages
+    inputs:
+      - { name: to, label: "To: the phone number with its country code", required: true }
+      - { name: kind, label: "What it is: image, document, video or audio", required: true }
+      - { name: url, label: "Its address (a public https link)", required: true }
+      - { name: from, label: "From: your WhatsApp number (needed when the workspace has several)" }
+      - { name: reference, label: "A reference of your own to find the message by" }
+    send:
+      to: '{{ input.to }}'
+      from: '{{ input.from }}'
+      image: '{{ If(IsMissing(input.kind), Blank(), If((input.kind = "image"), If(IsBlank(input.url), Blank(), { url: input.url }), Blank())) }}'
+      document: '{{ If(IsMissing(input.kind), Blank(), If((input.kind = "document"), If(IsBlank(input.url), Blank(), { url: input.url }), Blank())) }}'
+      video: '{{ If(IsMissing(input.kind), Blank(), If((input.kind = "video"), If(IsBlank(input.url), Blank(), { url: input.url }), Blank())) }}'
+      audio: '{{ If(IsMissing(input.kind), Blank(), If((input.kind = "audio"), If(IsBlank(input.url), Blank(), { url: input.url }), Blank())) }}'
+      reference: '{{ input.reference }}'
+    output: *whatsapp
+  get_whatsapp:
+    label: "Look up a WhatsApp message"
+    description: "One WhatsApp message: whether it was sent, delivered and read, and why it failed if it did."
+    method: GET
+    path: '/whatsapp/messages/{{ input.message_id }}'
+    inputs:
+      - { name: message_id, label: "The message's id", required: true }
+    output: *whatsapp
+  list_whatsapp:
+    label: "List WhatsApp messages"
+    description: "The workspace's WhatsApp messages, sent and received, newest first; only some, if asked."
+    method: GET
+    path: /whatsapp/messages
+    inputs:
+      - { name: direction, label: "Only outbound (sent) or inbound (received)" }
+      - { name: to, label: "Only those to this number" }
+      - { name: from, label: "Only those from this number" }
+      - { name: reference, label: "Only those with exactly this reference" }
+      - { name: created_after, label: "Only those made at or after this time" }
+      - { name: created_before, label: "Only those made before this time" }
+    query:
+      direction: '{{ input.direction }}'
+      to: '{{ input.to }}'
+      from: '{{ input.from }}'
+      reference: '{{ input.reference }}'
+      created_after: '{{ input.created_after }}'
+      created_before: '{{ input.created_before }}'
+      limit: "100"
+    items: value.data
+    next: *next
+    max_pages: 10
+    output: *whatsapp
+  create_contact:
+    label: "Add a contact"
+    description: "A new contact, known by an email address, a phone number, or both."
+    write: true
+    method: POST
+    path: /contacts
+    inputs: &contact_fields
+      - { name: email, label: "Email address (this or a phone number is needed)" }
+      - { name: phone_number, label: "Phone number with its country code, such as +14155550100" }
+      - { name: first_name, label: "First name" }
+      - { name: last_name, label: "Last name" }
+      - { name: external_id, label: "Your own id for this person" }
+      - { name: data, label: "Values of the workspace's own contact properties, by name, as a record", kind: record }
+    send: &contact_send
+      email: '{{ input.email }}'
+      phone_number: '{{ input.phone_number }}'
+      first_name: '{{ input.first_name }}'
+      last_name: '{{ input.last_name }}'
+      external_id: '{{ input.external_id }}'
+      data: '{{ input.data }}'
+    output: &contact
+      id: text
+      email: text
+      phone_number: text
+      first_name: text
+      last_name: text
+      external_id: text
+      data: record
+      audiences: list
+      created_at: text
+      updated_at: text
+  list_contacts:
+    label: "List or find contacts"
+    description: "The workspace's contacts, newest first; or the one with an email address or id of your own, or those holding some words."
+    method: GET
+    path: /contacts
+    inputs:
+      - { name: q, label: "Only those whose name, email or phone number holds these words" }
+      - { name: email, label: "The one with exactly this email address" }
+      - { name: external_id, label: "The one with exactly this id of your own" }
+    query: { q: '{{ input.q }}', email: '{{ input.email }}', external_id: '{{ input.external_id }}', limit: "100" }
+    items: value.data
+    next: *next
+    max_pages: 20
+    output: *contact
+  get_contact:
+    label: "Look up a contact"
+    description: "One contact, with its own properties' values and the audiences it is in."
+    method: GET
+    path: '/contacts/{{ input.contact_id }}'
+    inputs:
+      - &contact_id { name: contact_id, label: "The contact's id", required: true }
+    output: *contact
+  update_contact:
+    label: "Change a contact"
+    description: "Some of a contact's details given new values; the others stay as they are."
+    write: true
+    method: PATCH
+    path: '/contacts/{{ input.contact_id }}'
+    inputs:
+      - *contact_id
+      - { name: email, label: "Email address" }
+      - { name: phone_number, label: "Phone number with its country code" }
+      - { name: first_name, label: "First name" }
+      - { name: last_name, label: "Last name" }
+      - { name: external_id, label: "Your own id for this person" }
+      - { name: data, label: "Values of the workspace's own contact properties, by name, as a record", kind: record }
+    send: *contact_send
+    output: *contact
+  delete_contact:
+    label: "Delete a contact"
+    description: "A contact removed for good, and taken out of every audience it was in."
+    write: true
+    method: DELETE
+    path: '/contacts/{{ input.contact_id }}'
+    inputs: [*contact_id]
+    result: "{'deleted': true}"
+    output: { deleted: boolean }
+  send_code:
+    label: "Send a one-time code"
+    description: "A one-time code sent to a phone number or an email address, to check that a person holds it."
+    write: true
+    method: POST
+    path: /verify/verifications
+    inputs:
+      - { name: phone_number, label: "The phone number with its country code (this, the email address, or both)" }
+      - { name: email, label: "The email address" }
+      - { name: metadata, label: "Notes of your own to keep with it, as a record", kind: record }
+    send:
+      to: { phone_number: '{{ input.phone_number }}', email: '{{ input.email }}' }
+      metadata: '{{ input.metadata }}'
+    output: &verification
+      id: text
+      status: text
+      reason: text
+      to: record
+      channels: list
+      last_channel: text
+      expires_at: text
+      verified_at: text
+      created_at: text
+  check_code:
+    label: "Check a one-time code"
+    description: "Says whether the code a person typed is the one that was sent to them, and how many tries are left."
+    write: true
+    method: POST
+    path: /verify/verifications/check
+    inputs:
+      - { name: code, label: "The code the person typed", required: true }
+      - { name: phone_number, label: "The phone number the code was sent to (or the email address)" }
+      - { name: email, label: "The email address the code was sent to" }
+    send:
+      to: { phone_number: '{{ input.phone_number }}', email: '{{ input.email }}' }
+      code: '{{ input.code }}'
+    output: { success: boolean, reason: text, verification: record, attempts_remaining: number }
+  lookup_phone:
+    label: "Check a phone number"
+    description: "What a phone number is: its country, its network, and whether it is a mobile, a landline or something else."
+    write: true
+    method: POST
+    path: /lookup/phone-number
+    inputs:
+      - { name: phone_number, label: "The phone number with its country code, such as +14155550100", required: true }
+    send: { phone_number: '{{ input.phone_number }}' }
+    output: { phone_number: text, country_code: text, line_type: text, network_info: record, original_network_info: record, flags: list }
+  lookup_email:
+    label: "Check an email address"
+    description: "Whether an email address can be delivered to, how sure that is, and a likely correction of a mistyped one."
+    write: true
+    method: POST
+    path: /lookup/email
+    inputs:
+      - { name: email, label: "The email address", required: true }
+    send: { email: '{{ input.email }}' }
+    output: { email: text, valid: boolean, result: text, delivery_confidence: number, flags: list, reason: text, did_you_mean: text }
+triggers:
+  sms_received:
+    label: "A text message received"
+    description: "Each text sent to one of your numbers, asked for every few minutes."
+    inputs:
+      - { name: to, label: "Only texts to this number of yours" }
+    poll:
+      method: GET
+      path: /sms/messages
+      query: { direction: inbound, to: '{{ input.to }}', limit: "100" }
+      items: value.data
+      next: *next
+      newest_first: true
+      id: item.id
+      every: 2m
+  whatsapp_received:
+    label: "A WhatsApp message received"
+    description: "Each WhatsApp message sent to your business number, asked for every few minutes."
+    inputs:
+      - { name: to, label: "Only messages to this number of yours" }
+    poll:
+      method: GET
+      path: /whatsapp/messages
+      query: { direction: inbound, to: '{{ input.to }}', limit: "100" }
+      items: value.data
+      next: *next
+      newest_first: true
+      id: item.id
+      every: 2m

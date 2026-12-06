@@ -1,0 +1,86 @@
+format: 2
+name: Answer the sales team's product questions in Slack, with prices from the current price list
+description: >-
+  Your sales team asks your Slack app about products - "which pump fits a 30 m head, and what does it cost?" -
+  in a direct message or by mentioning it. The products closest to the question are picked here from your product
+  sheet in Google Sheets, and a model answers from their specifications only, naming each product by its code. It
+  is never given a price: the prices of the products it names are added here, from your price list as it is at
+  that moment, so a price in an answer is never older than the list - and never made up. When the sheet does not
+  answer it, it says so. Needs: a Slack credential called slack (the app, with its signing secret, reading direct
+  messages and mentions), a Google Sheets credential called sheets, and an AI credential called model.
+category: Sales
+trigger:
+  slack: { when: message, credential: slack }
+# What a test runs on: a direct message as Slack sends it.
+sample:
+  type: message
+  channel: D024BE91L
+  channel_type: im
+  user: U024BE7LH
+  text: Which pump fits a 30 m head for a small farm, and what does it cost?
+  ts: "1796300000.000200"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the spreadsheet, its product tab (code, name, category, specifications - from row
+      # 2), its price list (code, price, currency, valid from), and your app's own user id (for mentions).
+      spreadsheet: '{{ "1AbCdEfGhIjKlMnOpQrStUvWxYz0123456789abcdef" }}'
+      products: '{{ "Products!A2:D" }}'
+      prices: '{{ "Price list!A2:D" }}'
+      bot: '{{ "U0APPBOT01" }}'
+  - where: >-
+      {{ And(IsBlank(bot_id), IsBlank(subtype), Or(channel_type = "im", Contains(Coalesce(text, ""), "<@" & steps.settings.bot & ">"))) }}
+  - name: products
+    google_sheets: { action: read_rows, credential: sheets, spreadsheet_id: "{{ steps.settings.spreadsheet }}", range: "{{ steps.settings.products }}" }
+    retry: { attempts: 2, wait: 10s }
+  - name: prices
+    google_sheets: { action: read_rows, credential: sheets, spreadsheet_id: "{{ steps.settings.spreadsheet }}", range: "{{ steps.settings.prices }}" }
+    retry: { attempts: 2, wait: 10s }
+  # The six products sharing most words with the question (a product named by its code always comes first).
+  - name: matched
+    javascript: |
+      const q = String(value.text || "").replace(/<@[A-Z0-9]+>/g, "").replace(/[\w.+-]+@[\w-]+(\.[\w-]+)+/g, "[email]").trim().slice(0, 1000);
+      const stop = new Set("a an and are as at be by can could do does for from has have how i if in is it its my of on or the to we what when where which who will with you your me am our any there this that much cost price prices costs".split(" "));
+      const stem = (w) => (w.length > 4 ? w.replace(/(ings|ing|ions|ion|ments|ment|ed|es|e|s|ly)$/, "") : w).slice(0, 5);
+      const words = (t) => new Set(String(t).toLowerCase().split(/[^\p{L}\p{N}]+/u).filter((w) => w.length > 1 && !stop.has(w)).map(stem));
+      const qw = words(q);
+      const list = (steps.products || []).map((r) => ({ code: String(r[0] || "").trim(), name: String(r[1] || ""), category: String(r[2] || ""), specs: String(r[3] || "").slice(0, 1500) })).filter((p) => p.code);
+      const named = list.filter((p) => new RegExp("\\b" + p.code.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + "\\b", "i").test(q));
+      const scored = list.map((p) => ({ ...p, score: [...words(p.name + " " + p.category + " " + p.specs)].filter((w) => qw.has(w)).length })).filter((p) => p.score > 0)
+        .sort((a, b) => b.score - a.score);
+      const picked = [...named, ...scored.filter((p) => !named.includes(p))].slice(0, 6);
+      return { question: q, picked, asks_price: /\b(price|prices|cost|costs|how much|quote|preis|prix|precio)\b/i.test(q) };
+  - where: "{{ Len(steps.matched.question) > 3 }}"
+  - name: answer
+    ai:
+      credential: model
+      system: >-
+        You answer a salesperson's question about products, using only the product specifications given. Be brief and
+        exact; name each product by its code in brackets, like [HX-200]. Never state or guess a price, discount or
+        delivery time - prices are added after your answer. If the products given do not answer it, say so and end
+        with [none].
+      prompt: '{{ If(CountRows(steps.matched.picked) = 0, "(No product matched.)", Concat(steps.matched.picked, "[" & code & "] " & name & " (" & category & "):" & Char(10) & specs, Char(10) & Char(10))) & Char(10) & Char(10) & "Question: " & steps.matched.question }}'
+      temperature: 0
+      max_tokens: 600
+    retry: { attempts: 2, wait: 10s }
+  # The prices of the products named, from the price list now - the newest row of each code that is in force.
+  - name: reply
+    javascript: |
+      const said = String((steps.answer || {}).text || "").trim();
+      if (!steps.matched.picked.length || /\[none\]/i.test(said)) return { text: (said.replace(/\s*\[none\]/gi, "").trim() || "The product sheet does not answer this.") };
+      const today = new Date().toISOString().slice(0, 10);
+      const price = new Map();
+      for (const r of steps.prices || []) {
+        const code = String(r[0] || "").trim(), from = String(r[3] || "").slice(0, 10);
+        const amount = Number(String(r[1] || "").replace(/[^\d.-]/g, ""));
+        if (!code || !isFinite(amount) || (from && from > today)) continue;
+        const old = price.get(code);
+        if (!old || from >= old.from) price.set(code, { amount, currency: String(r[2] || ""), from });
+      }
+      const money = (n) => n.toFixed(2).replace(/\B(?=(\d{3})+(?!\d))/g, ",");
+      const named = steps.matched.picked.filter((p) => said.includes("[" + p.code + "]") || (steps.matched.asks_price && said.includes(p.code)));
+      const lines = named.map((p) => { const x = price.get(p.code); return p.code + " " + p.name + ": " + (x ? money(x.amount) + " " + x.currency + (x.from ? " (from " + x.from + ")" : "") : "not on the price list - ask pricing"); });
+      return { text: said + (lines.length ? "\n\n*Prices from the price list today:*\n" + lines.join("\n") : "") };
+  - name: answered
+    slack: { action: reply, credential: slack, channel: "{{ channel }}", thread_ts: "{{ ts }}", text: "{{ steps.reply.text }}" }
+    retry: { attempts: 3, wait: 10s }

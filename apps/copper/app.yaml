@@ -1,0 +1,725 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Copper: written by hand from Copper's Developer API reference, https://developer.copper.com (read 2026-11-28;
+# Copper publishes no API description file).
+format: 2
+app: copper
+name: Copper
+category: crm
+description: >-
+  People, leads, companies, opportunities, tasks and notes in Copper: records found, added and changed, leads and
+  deals moved along, notes and tasks added.
+docs: https://developer.copper.com
+hosts: [api.copper.com]
+base_url: https://api.copper.com/developer_api/v1
+sign_in:
+  - id: copper
+    label: "Your email and an API key"
+    fields:
+      - { name: email, label: "The email of the person who made the key" }
+      - { name: api_key, label: "The API key (System settings, API Keys)", secret: true }
+    headers:
+      X-PW-AccessToken: '{{ credential.api_key }}'
+      X-PW-Application: developer_api
+      X-PW-UserEmail: '{{ credential.email }}'
+error: "has(value.message) ? value.message : null"
+actions:
+  list_people:
+    label: List people
+    description: "People, all of them or those that fit what is given (a name, emails, tags, a company); every page."
+    method: POST
+    path: /people/search
+    inputs:
+      - { name: name, label: Full name }
+      - { name: emails, label: Emails, kind: list }
+      - { name: phone_number, label: Phone number }
+      - { name: tags, label: "Tags (any of them)", kind: list }
+      - { name: company_ids, label: "Companies' ids", kind: list }
+      - { name: assignee_ids, label: "Owners' ids", kind: list }
+      - { name: minimum_created_date, label: "Added at or after (seconds since 1970)", kind: number }
+      - { name: sort_by, label: "Sort by: name, title, email, phone, date_modified, date_created, city, state, country, zip" }
+      - { name: sort_direction, label: "asc or desc" }
+    send:
+      page_size: 200
+      name: '{{ input.name }}'
+      emails: '{{ input.emails }}'
+      phone_number: '{{ input.phone_number }}'
+      tags: '{{ input.tags }}'
+      company_ids: '{{ input.company_ids }}'
+      assignee_ids: '{{ input.assignee_ids }}'
+      minimum_created_date: '{{ input.minimum_created_date }}'
+      sort_by: '{{ input.sort_by }}'
+      sort_direction: '{{ input.sort_direction }}'
+    items: value
+    next: "size(value) < 200 ? null : {'page_number': (page == null ? 1 : int(page.page_number)) + 1}"
+    page_in: body
+    output: &person
+      id: number
+      name: text
+      first_name: text
+      last_name: text
+      address: record
+      assignee_id: number
+      company_id: number
+      company_name: text
+      contact_type_id: number
+      details: text
+      emails: list
+      phone_numbers: list
+      socials: list
+      tags: list
+      title: text
+      websites: list
+      custom_fields: list
+      date_created: number
+      date_modified: number
+      interaction_count: number
+  get_person:
+    label: Look up a person
+    description: One person, by id.
+    method: GET
+    path: '/people/{{ input.person_id }}'
+    inputs:
+      - { name: person_id, label: "The person's id", required: true }
+    output: *person
+  find_person_by_email:
+    label: Find a person by email
+    description: The person with this email (no two people share one).
+    method: POST
+    path: /people/fetch_by_email
+    inputs:
+      - { name: email, label: Email, required: true }
+    send: { email: '{{ input.email }}' }
+    output: *person
+  create_person:
+    label: Add a person
+    description: "A new person, with the email, phone, title, company and tags given."
+    write: true
+    method: POST
+    path: /people
+    inputs:
+      - { name: name, label: Full name, required: true }
+      - { name: email, label: Email }
+      - { name: phone, label: Phone }
+      - { name: title, label: Job title }
+      - { name: company_id, label: "The company's id", kind: number }
+      - { name: details, label: About the person }
+      - { name: tags, label: Tags, kind: list }
+      - { name: assignee_id, label: "The owner's id", kind: number }
+      - { name: address, label: "Address: street, city, state, postal_code, country", kind: record }
+      - { name: custom_fields, label: "Custom fields: each a custom_field_definition_id and a value", kind: list }
+    send:
+      name: '{{ input.name }}'
+      emails: '{{ If(And(Not(IsMissing(input.email)), (input.email <> Blank())), If(IsBlank(input.email), Blank(), [{ email: input.email, category: "work" }]), Blank()) }}'
+      phone_numbers: '{{ If(And(Not(IsMissing(input.phone)), (input.phone <> Blank())), If(IsBlank(input.phone), Blank(), [{ number: input.phone, category: "work" }]), Blank()) }}'
+      title: '{{ input.title }}'
+      company_id: '{{ input.company_id }}'
+      details: '{{ input.details }}'
+      tags: '{{ input.tags }}'
+      assignee_id: '{{ input.assignee_id }}'
+      address: '{{ input.address }}'
+      custom_fields: '{{ input.custom_fields }}'
+    output: *person
+  update_person:
+    label: Change a person
+    description: "Changes the fields given of a person; the others stay. An email or phone given takes the place of those there."
+    write: true
+    method: PUT
+    path: '/people/{{ input.person_id }}'
+    inputs:
+      - { name: person_id, label: "The person's id", required: true }
+      - { name: name, label: Full name }
+      - { name: email, label: Email }
+      - { name: phone, label: Phone }
+      - { name: title, label: Job title }
+      - { name: details, label: About the person }
+      - { name: tags, label: Tags, kind: list }
+      - { name: assignee_id, label: "The owner's id", kind: number }
+      - { name: address, label: "Address: street, city, state, postal_code, country", kind: record }
+      - { name: custom_fields, label: "Custom fields: each a custom_field_definition_id and a value", kind: list }
+    send:
+      name: '{{ input.name }}'
+      emails: '{{ If(And(Not(IsMissing(input.email)), (input.email <> Blank())), If(IsBlank(input.email), Blank(), [{ email: input.email, category: "work" }]), Blank()) }}'
+      phone_numbers: '{{ If(And(Not(IsMissing(input.phone)), (input.phone <> Blank())), If(IsBlank(input.phone), Blank(), [{ number: input.phone, category: "work" }]), Blank()) }}'
+      title: '{{ input.title }}'
+      details: '{{ input.details }}'
+      tags: '{{ input.tags }}'
+      assignee_id: '{{ input.assignee_id }}'
+      address: '{{ input.address }}'
+      custom_fields: '{{ input.custom_fields }}'
+    output: *person
+  delete_person:
+    label: Delete a person
+    description: Removes a person for good.
+    write: true
+    method: DELETE
+    path: '/people/{{ input.person_id }}'
+    inputs:
+      - { name: person_id, label: "The person's id", required: true }
+    output: { id: number, is_deleted: boolean }
+  list_leads:
+    label: List leads
+    description: "Leads, all of them or those that fit what is given (a name, an email, tags); every page."
+    method: POST
+    path: /leads/search
+    inputs:
+      - { name: name, label: Full name }
+      - { name: emails, label: Email }
+      - { name: phone_number, label: Phone number }
+      - { name: tags, label: "Tags (any of them)", kind: list }
+      - { name: assignee_ids, label: "Owners' ids", kind: list }
+      - { name: status_ids, label: "Lead statuses' ids", kind: list }
+      - { name: minimum_created_date, label: "Added at or after (seconds since 1970)", kind: number }
+      - { name: minimum_modified_date, label: "Changed at or after (seconds since 1970)", kind: number }
+      - { name: sort_by, label: "Sort by, such as name, date_created or date_modified" }
+      - { name: sort_direction, label: "asc or desc" }
+    send:
+      page_size: 200
+      name: '{{ input.name }}'
+      emails: '{{ input.emails }}'
+      phone_number: '{{ input.phone_number }}'
+      tags: '{{ input.tags }}'
+      assignee_ids: '{{ input.assignee_ids }}'
+      status_ids: '{{ input.status_ids }}'
+      minimum_created_date: '{{ input.minimum_created_date }}'
+      minimum_modified_date: '{{ input.minimum_modified_date }}'
+      sort_by: '{{ input.sort_by }}'
+      sort_direction: '{{ input.sort_direction }}'
+    items: value
+    next: "size(value) < 200 ? null : {'page_number': (page == null ? 1 : int(page.page_number)) + 1}"
+    page_in: body
+    output: &lead
+      id: number
+      name: text
+      first_name: text
+      last_name: text
+      address: record
+      assignee_id: number
+      company_name: text
+      customer_source_id: number
+      details: text
+      email: record
+      monetary_value: number
+      phone_numbers: list
+      socials: list
+      status: text
+      status_id: number
+      tags: list
+      title: text
+      websites: list
+      custom_fields: list
+      date_created: number
+      date_modified: number
+  get_lead:
+    label: Look up a lead
+    description: One lead, by id.
+    method: GET
+    path: '/leads/{{ input.lead_id }}'
+    inputs:
+      - { name: lead_id, label: "The lead's id", required: true }
+    output: *lead
+  create_lead:
+    label: Add a lead
+    description: "A new lead, with the email, phone, company, value and tags given."
+    write: true
+    method: POST
+    path: /leads
+    inputs:
+      - { name: name, label: Full name, required: true }
+      - { name: email, label: Email }
+      - { name: phone, label: Phone }
+      - { name: company_name, label: Company }
+      - { name: title, label: Job title }
+      - { name: details, label: About the lead }
+      - { name: monetary_value, label: What the business may be worth, kind: number }
+      - { name: status, label: "New, Unqualified, Contacted or Qualified" }
+      - { name: customer_source_id, label: "The source's id", kind: number }
+      - { name: tags, label: Tags, kind: list }
+      - { name: assignee_id, label: "The owner's id", kind: number }
+      - { name: address, label: "Address: street, city, state, postal_code, country", kind: record }
+      - { name: custom_fields, label: "Custom fields: each a custom_field_definition_id and a value", kind: list }
+    send: &lead_send
+      name: '{{ input.name }}'
+      email: '{{ If(And(Not(IsMissing(input.email)), (input.email <> Blank())), If(IsBlank(input.email), Blank(), { email: input.email, category: "work" }), Blank()) }}'
+      phone_numbers: '{{ If(And(Not(IsMissing(input.phone)), (input.phone <> Blank())), If(IsBlank(input.phone), Blank(), [{ number: input.phone, category: "work" }]), Blank()) }}'
+      company_name: '{{ input.company_name }}'
+      title: '{{ input.title }}'
+      details: '{{ input.details }}'
+      monetary_value: '{{ input.monetary_value }}'
+      status: '{{ input.status }}'
+      customer_source_id: '{{ input.customer_source_id }}'
+      tags: '{{ input.tags }}'
+      assignee_id: '{{ input.assignee_id }}'
+      address: '{{ input.address }}'
+      custom_fields: '{{ input.custom_fields }}'
+    output: *lead
+  update_lead:
+    label: Change a lead
+    description: "Changes the fields given of a lead, such as its status; the others stay."
+    write: true
+    method: PUT
+    path: '/leads/{{ input.lead_id }}'
+    inputs:
+      - { name: lead_id, label: "The lead's id", required: true }
+      - { name: name, label: Full name }
+      - { name: email, label: Email }
+      - { name: phone, label: Phone }
+      - { name: company_name, label: Company }
+      - { name: title, label: Job title }
+      - { name: details, label: About the lead }
+      - { name: monetary_value, label: What the business may be worth, kind: number }
+      - { name: status, label: "New, Unqualified, Contacted or Qualified" }
+      - { name: customer_source_id, label: "The source's id", kind: number }
+      - { name: tags, label: Tags, kind: list }
+      - { name: assignee_id, label: "The owner's id", kind: number }
+      - { name: address, label: "Address: street, city, state, postal_code, country", kind: record }
+      - { name: custom_fields, label: "Custom fields: each a custom_field_definition_id and a value", kind: list }
+    send: *lead_send
+    output: *lead
+  delete_lead:
+    label: Delete a lead
+    description: Removes a lead for good.
+    write: true
+    method: DELETE
+    path: '/leads/{{ input.lead_id }}'
+    inputs:
+      - { name: lead_id, label: "The lead's id", required: true }
+    output: { id: number, is_deleted: boolean }
+  list_companies:
+    label: List companies
+    description: "Companies, all of them or those that fit what is given (a name, an email domain, tags); every page."
+    method: POST
+    path: /companies/search
+    inputs:
+      - { name: name, label: Name }
+      - { name: email_domains, label: "Email domain, such as example.com" }
+      - { name: phone_number, label: Phone number }
+      - { name: tags, label: "Tags (any of them)", kind: list }
+      - { name: assignee_ids, label: "Owners' ids", kind: list }
+      - { name: minimum_created_date, label: "Added at or after (seconds since 1970)", kind: number }
+      - { name: sort_by, label: "Sort by, such as name, date_created or date_modified" }
+      - { name: sort_direction, label: "asc or desc" }
+    send:
+      page_size: 200
+      name: '{{ input.name }}'
+      email_domains: '{{ input.email_domains }}'
+      phone_number: '{{ input.phone_number }}'
+      tags: '{{ input.tags }}'
+      assignee_ids: '{{ input.assignee_ids }}'
+      minimum_created_date: '{{ input.minimum_created_date }}'
+      sort_by: '{{ input.sort_by }}'
+      sort_direction: '{{ input.sort_direction }}'
+    items: value
+    next: "size(value) < 200 ? null : {'page_number': (page == null ? 1 : int(page.page_number)) + 1}"
+    page_in: body
+    output: &company
+      id: number
+      name: text
+      address: record
+      assignee_id: number
+      contact_type_id: number
+      details: text
+      email_domain: text
+      phone_numbers: list
+      primary_contact_id: number
+      socials: list
+      tags: list
+      websites: list
+      custom_fields: list
+      interaction_count: number
+      date_created: number
+      date_modified: number
+  get_company:
+    label: Look up a company
+    description: One company, by id.
+    method: GET
+    path: '/companies/{{ input.company_id }}'
+    inputs:
+      - { name: company_id, label: "The company's id", required: true }
+    output: *company
+  create_company:
+    label: Add a company
+    description: "A new company, with the email domain, phone, address and tags given (no two companies share an email domain)."
+    write: true
+    method: POST
+    path: /companies
+    inputs:
+      - { name: name, label: Name, required: true }
+      - { name: email_domain, label: "Email domain, such as example.com" }
+      - { name: phone, label: Phone }
+      - { name: details, label: About the company }
+      - { name: primary_contact_id, label: "The main contact's id (a person)", kind: number }
+      - { name: tags, label: Tags, kind: list }
+      - { name: assignee_id, label: "The owner's id", kind: number }
+      - { name: address, label: "Address: street, city, state, postal_code, country", kind: record }
+      - { name: custom_fields, label: "Custom fields: each a custom_field_definition_id and a value", kind: list }
+    send: &company_send
+      name: '{{ input.name }}'
+      email_domain: '{{ input.email_domain }}'
+      phone_numbers: '{{ If(And(Not(IsMissing(input.phone)), (input.phone <> Blank())), If(IsBlank(input.phone), Blank(), [{ number: input.phone, category: "work" }]), Blank()) }}'
+      details: '{{ input.details }}'
+      primary_contact_id: '{{ input.primary_contact_id }}'
+      tags: '{{ input.tags }}'
+      assignee_id: '{{ input.assignee_id }}'
+      address: '{{ input.address }}'
+      custom_fields: '{{ input.custom_fields }}'
+    output: *company
+  update_company:
+    label: Change a company
+    description: "Changes the fields given of a company; the others stay."
+    write: true
+    method: PUT
+    path: '/companies/{{ input.company_id }}'
+    inputs:
+      - { name: company_id, label: "The company's id", required: true }
+      - { name: name, label: Name }
+      - { name: email_domain, label: "Email domain, such as example.com" }
+      - { name: phone, label: Phone }
+      - { name: details, label: About the company }
+      - { name: primary_contact_id, label: "The main contact's id (a person)", kind: number }
+      - { name: tags, label: Tags, kind: list }
+      - { name: assignee_id, label: "The owner's id", kind: number }
+      - { name: address, label: "Address: street, city, state, postal_code, country", kind: record }
+      - { name: custom_fields, label: "Custom fields: each a custom_field_definition_id and a value", kind: list }
+    send: *company_send
+    output: *company
+  list_opportunities:
+    label: List opportunities
+    description: "Opportunities (deals), all of them or those of a pipeline, stage, company or owner; every page."
+    method: POST
+    path: /opportunities/search
+    inputs:
+      - { name: name, label: Name }
+      - { name: pipeline_ids, label: "Pipelines' ids", kind: list }
+      - { name: pipeline_stage_ids, label: "Stages' ids", kind: list }
+      - { name: company_ids, label: "Companies' ids", kind: list }
+      - { name: primary_contact_ids, label: "Main contacts' ids", kind: list }
+      - { name: assignee_ids, label: "Owners' ids", kind: list }
+      - { name: tags, label: "Tags (any of them)", kind: list }
+      - { name: minimum_created_date, label: "Added at or after (seconds since 1970)", kind: number }
+      - { name: minimum_modified_date, label: "Changed at or after (seconds since 1970)", kind: number }
+      - { name: sort_by, label: "Sort by, such as name, date_created or date_modified" }
+      - { name: sort_direction, label: "asc or desc" }
+    send:
+      page_size: 200
+      name: '{{ input.name }}'
+      pipeline_ids: '{{ input.pipeline_ids }}'
+      pipeline_stage_ids: '{{ input.pipeline_stage_ids }}'
+      company_ids: '{{ input.company_ids }}'
+      primary_contact_ids: '{{ input.primary_contact_ids }}'
+      assignee_ids: '{{ input.assignee_ids }}'
+      tags: '{{ input.tags }}'
+      minimum_created_date: '{{ input.minimum_created_date }}'
+      minimum_modified_date: '{{ input.minimum_modified_date }}'
+      sort_by: '{{ input.sort_by }}'
+      sort_direction: '{{ input.sort_direction }}'
+    items: value
+    next: "size(value) < 200 ? null : {'page_number': (page == null ? 1 : int(page.page_number)) + 1}"
+    page_in: body
+    output: &opportunity
+      id: number
+      name: text
+      assignee_id: number
+      close_date: text
+      company_id: number
+      company_name: text
+      customer_source_id: number
+      details: text
+      loss_reason_id: number
+      pipeline_id: number
+      pipeline_stage_id: number
+      primary_contact_id: number
+      priority: text
+      status: text
+      tags: list
+      monetary_value: number
+      win_probability: number
+      custom_fields: list
+      date_created: number
+      date_modified: number
+  get_opportunity:
+    label: Look up an opportunity
+    description: One opportunity (deal), by id.
+    method: GET
+    path: '/opportunities/{{ input.opportunity_id }}'
+    inputs:
+      - { name: opportunity_id, label: "The opportunity's id", required: true }
+    output: *opportunity
+  create_opportunity:
+    label: Add an opportunity
+    description: "A new opportunity (deal), for a person, in a pipeline and stage if given."
+    write: true
+    method: POST
+    path: /opportunities
+    inputs:
+      - { name: name, label: Name, required: true }
+      - { name: primary_contact_id, label: "The main contact's id (a person)", kind: number }
+      - { name: company_id, label: "The company's id", kind: number }
+      - { name: pipeline_id, label: "The pipeline's id", kind: number }
+      - { name: pipeline_stage_id, label: "The stage's id", kind: number }
+      - { name: monetary_value, label: Value, kind: number }
+      - { name: close_date, label: "Expected close date, as MM/DD/YYYY" }
+      - { name: priority, label: "None, Low, Medium or High" }
+      - { name: status, label: "Open, Won, Lost or Abandoned" }
+      - { name: win_probability, label: "Chance of winning, 0 to 100", kind: number }
+      - { name: details, label: About the opportunity }
+      - { name: customer_source_id, label: "The source's id", kind: number }
+      - { name: tags, label: Tags, kind: list }
+      - { name: assignee_id, label: "The owner's id", kind: number }
+      - { name: custom_fields, label: "Custom fields: each a custom_field_definition_id and a value", kind: list }
+    send: &opportunity_send
+      name: '{{ input.name }}'
+      primary_contact_id: '{{ input.primary_contact_id }}'
+      company_id: '{{ input.company_id }}'
+      pipeline_id: '{{ input.pipeline_id }}'
+      pipeline_stage_id: '{{ input.pipeline_stage_id }}'
+      monetary_value: '{{ input.monetary_value }}'
+      close_date: '{{ input.close_date }}'
+      priority: '{{ input.priority }}'
+      status: '{{ input.status }}'
+      win_probability: '{{ input.win_probability }}'
+      details: '{{ input.details }}'
+      customer_source_id: '{{ input.customer_source_id }}'
+      tags: '{{ input.tags }}'
+      assignee_id: '{{ input.assignee_id }}'
+      custom_fields: '{{ input.custom_fields }}'
+    output: *opportunity
+  update_opportunity:
+    label: Change an opportunity
+    description: "Changes the fields given of an opportunity, such as its stage, status or value; the others stay."
+    write: true
+    method: PUT
+    path: '/opportunities/{{ input.opportunity_id }}'
+    inputs:
+      - { name: opportunity_id, label: "The opportunity's id", required: true }
+      - { name: name, label: Name }
+      - { name: primary_contact_id, label: "The main contact's id (a person)", kind: number }
+      - { name: company_id, label: "The company's id", kind: number }
+      - { name: pipeline_id, label: "The pipeline's id", kind: number }
+      - { name: pipeline_stage_id, label: "The stage's id", kind: number }
+      - { name: monetary_value, label: Value, kind: number }
+      - { name: close_date, label: "Expected close date, as MM/DD/YYYY" }
+      - { name: priority, label: "None, Low, Medium or High" }
+      - { name: status, label: "Open, Won, Lost or Abandoned" }
+      - { name: win_probability, label: "Chance of winning, 0 to 100", kind: number }
+      - { name: details, label: About the opportunity }
+      - { name: customer_source_id, label: "The source's id", kind: number }
+      - { name: tags, label: Tags, kind: list }
+      - { name: assignee_id, label: "The owner's id", kind: number }
+      - { name: custom_fields, label: "Custom fields: each a custom_field_definition_id and a value", kind: list }
+    send: *opportunity_send
+    output: *opportunity
+  list_pipelines:
+    label: List pipelines
+    description: "The account's pipelines, each with its stages and their ids."
+    method: GET
+    path: /pipelines
+    result: value
+    output: { id: number, name: text, stages: list, type: text, is_revenue: boolean }
+  list_users:
+    label: List users
+    description: "The account's users, with their ids (an owner is one of them)."
+    method: POST
+    path: /users/search
+    send: { page_size: 200 }
+    items: value
+    next: "size(value) < 200 ? null : {'page_number': (page == null ? 1 : int(page.page_number)) + 1}"
+    page_in: body
+    output: { id: number, name: text, email: text }
+  list_tasks:
+    label: List tasks
+    description: "Tasks, all of them or those of an owner, a status or an opportunity; every page."
+    method: POST
+    path: /tasks/search
+    inputs:
+      - { name: assignee_ids, label: "Owners' ids", kind: list }
+      - { name: statuses, label: "Open, Completed or both", kind: list }
+      - { name: opportunity_ids, label: "Opportunities' ids", kind: list }
+      - { name: tags, label: "Tags (any of them)", kind: list }
+      - { name: minimum_due_date, label: "Due at or after (seconds since 1970)", kind: number }
+      - { name: maximum_due_date, label: "Due at or before (seconds since 1970)", kind: number }
+      - { name: sort_by, label: "Sort by, such as name, due_date or date_created" }
+      - { name: sort_direction, label: "asc or desc" }
+    send:
+      page_size: 200
+      assignee_ids: '{{ input.assignee_ids }}'
+      statuses: '{{ input.statuses }}'
+      opportunity_ids: '{{ input.opportunity_ids }}'
+      tags: '{{ input.tags }}'
+      minimum_due_date: '{{ input.minimum_due_date }}'
+      maximum_due_date: '{{ input.maximum_due_date }}'
+      sort_by: '{{ input.sort_by }}'
+      sort_direction: '{{ input.sort_direction }}'
+    items: value
+    next: "size(value) < 200 ? null : {'page_number': (page == null ? 1 : int(page.page_number)) + 1}"
+    page_in: body
+    output: &task
+      id: number
+      name: text
+      related_resource: record
+      assignee_id: number
+      due_date: number
+      reminder_date: number
+      completed_date: number
+      priority: text
+      status: text
+      details: text
+      tags: list
+      custom_fields: list
+      date_created: number
+      date_modified: number
+  create_task:
+    label: Add a task
+    description: "A new task, due at a time, on a person, lead, company, opportunity or project if given."
+    write: true
+    method: POST
+    path: /tasks
+    inputs:
+      - { name: name, label: What is to be done, required: true }
+      - { name: due, label: "Due (such as 2026-12-01T09:00:00Z)" }
+      - { name: reminder, label: "Remind at (such as 2026-12-01T08:00:00Z)" }
+      - { name: related_type, label: "What it is about: person, lead, company, opportunity or project" }
+      - { name: related_id, label: "Its id", kind: number }
+      - { name: assignee_id, label: "The owner's id", kind: number }
+      - { name: priority, label: "None, Low, Medium or High" }
+      - { name: details, label: Details }
+      - { name: tags, label: Tags, kind: list }
+    send:
+      name: '{{ input.name }}'
+      due_date: '{{ If(IsBlank(input.due), Blank(), Value(DateTimeValue(input.due))) }}'
+      reminder_date: '{{ If(IsBlank(input.reminder), Blank(), Value(DateTimeValue(input.reminder))) }}'
+      related_resource: '{{ If(And(Not(IsMissing(input.related_id)), (input.related_id <> Blank())), If(Or(IsBlank(input.related_id), IsBlank(input.related_type)), Blank(), { id: input.related_id, type: input.related_type }), Blank()) }}'
+      assignee_id: '{{ input.assignee_id }}'
+      priority: '{{ input.priority }}'
+      details: '{{ input.details }}'
+      tags: '{{ input.tags }}'
+    output: *task
+  update_task:
+    label: Change a task
+    description: "Changes the fields given of a task, or marks it done (status Completed); the others stay."
+    write: true
+    method: PUT
+    path: '/tasks/{{ input.task_id }}'
+    inputs:
+      - { name: task_id, label: "The task's id", required: true }
+      - { name: name, label: What is to be done }
+      - { name: status, label: "Open or Completed" }
+      - { name: due, label: "Due (such as 2026-12-01T09:00:00Z)" }
+      - { name: assignee_id, label: "The owner's id", kind: number }
+      - { name: priority, label: "None, Low, Medium or High" }
+      - { name: details, label: Details }
+    send:
+      name: '{{ input.name }}'
+      status: '{{ input.status }}'
+      due_date: '{{ If(IsBlank(input.due), Blank(), Value(DateTimeValue(input.due))) }}'
+      assignee_id: '{{ input.assignee_id }}'
+      priority: '{{ input.priority }}'
+      details: '{{ input.details }}'
+    output: *task
+  add_note:
+    label: Add a note
+    description: "A note on a person, lead, company or opportunity - or, with an activity type's id, a call or meeting logged."
+    write: true
+    method: POST
+    path: /activities
+    inputs:
+      - { name: parent_type, label: "What it is on: person, lead, company, opportunity, project or task", required: true }
+      - { name: parent_id, label: "Its id", required: true, kind: number }
+      - { name: details, label: The note, required: true }
+      - { name: activity_type_id, label: "The activity type's id (a note when empty)", kind: number }
+    send:
+      parent: { type: '{{ input.parent_type }}', id: '{{ input.parent_id }}' }
+      type:
+        category: user
+        id: '{{ If(And(Not(IsMissing(input.activity_type_id)), (input.activity_type_id <> Blank())), input.activity_type_id, 0) }}'
+      details: '{{ input.details }}'
+    output:
+      id: number
+      parent: record
+      type: record
+      user_id: number
+      details: text
+      activity_date: number
+      date_created: number
+      date_modified: number
+triggers:
+  new_person:
+    label: A new person
+    description: >-
+      Each person added to Copper, as Copper says so: turning the workflow on subscribes its address, turning it off
+      ends the subscription. A run gets the record's id; Look up a person reads the rest.
+    webhook:
+      # Copper signs nothing; it sends the headers a subscription names, so each subscription carries a token of its own.
+      signature: { header: x-openduct-token, algorithm: token }
+      secret: webhook_secret
+      id: "string(value.subscription_id) + ':' + value.timestamp + ':' + string(value.ids[0])"
+      events: "value.ids.map(i, {'id': i, 'type': value.type, 'event': value.event, 'timestamp': value.timestamp})"
+      register:
+        - method: POST
+          path: /webhooks
+          send: { target: '{{ input.address }}', type: person, event: new, headers: { X-OpenDuct-Token: '{{ input.secret }}' } }
+      keep:
+        webhook_secret: input.secret
+        webhook_id: string(value.id)
+      unregister:
+        - { method: DELETE, path: '/webhooks/{{ input.registered.webhook_id }}' }
+  new_lead:
+    label: A new lead
+    description: >-
+      Each lead added to Copper, as Copper says so: turning the workflow on subscribes its address, turning it off
+      ends the subscription. A run gets the record's id; Look up a lead reads the rest.
+    webhook:
+      # Copper signs nothing; it sends the headers a subscription names, so each subscription carries a token of its own.
+      signature: { header: x-openduct-token, algorithm: token }
+      secret: webhook_secret
+      id: "string(value.subscription_id) + ':' + value.timestamp + ':' + string(value.ids[0])"
+      events: "value.ids.map(i, {'id': i, 'type': value.type, 'event': value.event, 'timestamp': value.timestamp})"
+      register:
+        - method: POST
+          path: /webhooks
+          send: { target: '{{ input.address }}', type: lead, event: new, headers: { X-OpenDuct-Token: '{{ input.secret }}' } }
+      keep:
+        webhook_secret: input.secret
+        webhook_id: string(value.id)
+      unregister:
+        - { method: DELETE, path: '/webhooks/{{ input.registered.webhook_id }}' }
+  new_opportunity:
+    label: A new opportunity
+    description: >-
+      Each opportunity (deal) added to Copper, as Copper says so: turning the workflow on subscribes its address, turning it off
+      ends the subscription. A run gets the record's id; Look up an opportunity reads the rest.
+    webhook:
+      # Copper signs nothing; it sends the headers a subscription names, so each subscription carries a token of its own.
+      signature: { header: x-openduct-token, algorithm: token }
+      secret: webhook_secret
+      id: "string(value.subscription_id) + ':' + value.timestamp + ':' + string(value.ids[0])"
+      events: "value.ids.map(i, {'id': i, 'type': value.type, 'event': value.event, 'timestamp': value.timestamp})"
+      register:
+        - method: POST
+          path: /webhooks
+          send: { target: '{{ input.address }}', type: opportunity, event: new, headers: { X-OpenDuct-Token: '{{ input.secret }}' } }
+      keep:
+        webhook_secret: input.secret
+        webhook_id: string(value.id)
+      unregister:
+        - { method: DELETE, path: '/webhooks/{{ input.registered.webhook_id }}' }
+  updated_opportunity:
+    label: An opportunity changed
+    description: >-
+      Each change of an opportunity (its stage, status, value or any other field), as Copper says so: turning the workflow on subscribes its address, turning it off
+      ends the subscription. A run gets the record's id; Look up an opportunity reads the rest.
+    webhook:
+      # Copper signs nothing; it sends the headers a subscription names, so each subscription carries a token of its own.
+      signature: { header: x-openduct-token, algorithm: token }
+      secret: webhook_secret
+      id: "string(value.subscription_id) + ':' + value.timestamp + ':' + string(value.ids[0])"
+      events: "value.ids.map(i, {'id': i, 'type': value.type, 'event': value.event, 'timestamp': value.timestamp})"
+      register:
+        - method: POST
+          path: /webhooks
+          send: { target: '{{ input.address }}', type: opportunity, event: update, headers: { X-OpenDuct-Token: '{{ input.secret }}' } }
+      keep:
+        webhook_secret: input.secret
+        webhook_id: string(value.id)
+      unregister:
+        - { method: DELETE, path: '/webhooks/{{ input.registered.webhook_id }}' }

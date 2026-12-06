@@ -1,0 +1,92 @@
+format: 2
+name: Watch AI agents' spend and errors every 15 minutes, and switch off any agent that runs away
+description: >-
+  For teams that pay for AI agents by use and cannot have one burn its budget in a loop overnight. Every 15 minutes
+  this workflow reads the agent_audit table that the agents' reports fill and works out, for each active agent in
+  the agent_registry table, what it has spent today, how many errors it has had in the last hour and when it last
+  reported. An agent over its daily budget, or failing again and again, is switched off: its status in
+  agent_registry becomes stopped, so the approval gateway and the audit log refuse it from then on and tell it to
+  stop at its next report. The switch is written to agent_audit and posted in Slack; an agent quiet for hours is
+  posted too. A person turns an agent back on by setting its status to active on the Tables page. One run of an
+  agent is held to its own limits besides (turns, tool calls, tokens, time), so a loop inside one run stops there.
+  Needs: a Slack credential called slack, and data tables agent_registry (columns agent, name, status,
+  daily_budget_usd, owner, stopped_reason) and agent_audit (columns at, agent, kind, action, target, risk, decision,
+  decided_by, comment, detail, tokens, cost_usd).
+category: AI
+trigger:
+  schedule: { every: 15m }
+# What a test runs on: one quarter hour's run.
+sample:
+  scheduled_at: "2026-12-05T09:15:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: where switches and warnings go, how many errors in an hour switch an agent off,
+      # and after how many hours of silence an agent is called quiet.
+      channel: '{{ "#agent-alerts" }}'
+      errors_an_hour: "{{ 20 }}"
+      quiet_hours: "{{ 6 }}"
+  - name: agents
+    table: { name: agent_registry, action: get, where: { status: active }, limit: 1000 }
+  - name: recent
+    table: { name: agent_audit, action: get, sort: -created_at, limit: 10000 }
+  - name: check
+    javascript: |
+      const s = steps.settings;
+      const now = Date.parse(value.scheduled_at) || new Date().getTime();
+      const d = new Date(now);
+      const dayStart = Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate());
+      const hourAgo = now - 3600 * 1000;
+      const quietSince = now - s.quiet_hours * 3600 * 1000;
+      const rows = Array.isArray(steps.recent) ? steps.recent : [];
+      const agents = Array.isArray(steps.agents) ? steps.agents : [];
+      const off = [], quiet = [], lines = [];
+      for (const a of agents) {
+        let spent = 0, errors = 0, last = 0;
+        for (const r of rows) {
+          if (r.agent !== a.agent) continue;
+          const t = Date.parse(r.created_at) || 0;
+          if (t >= dayStart) spent += Number(r.cost_usd) || 0;
+          if (t >= hourAgo && r.kind === "error") errors += 1;
+          if (t > last) last = t;
+        }
+        spent = Math.round(spent * 100) / 100;
+        const budget = Number(a.daily_budget_usd) || 0;
+        if (budget > 0 && spent >= budget) {
+          off.push({ agent: a.agent, why: "spent " + spent + " USD today, over its daily budget of " + budget + " USD" });
+        } else if (errors >= s.errors_an_hour) {
+          off.push({ agent: a.agent, why: errors + " errors in the last hour" });
+        } else if (last > 0 && last < quietSince) {
+          quiet.push(a.agent + " has reported nothing for " + Math.floor((now - last) / 3600000) + " hours");
+        }
+        lines.push(a.agent + ": " + spent + " of " + budget + " USD today, " + errors + " errors in the last hour");
+      }
+      return { switch_off: off, quiet, lines, agents: agents.length };
+  - where: "{{ Or(CountRows(steps.check.switch_off) > 0, CountRows(steps.check.quiet) > 0) }}"
+  - name: each
+    for_each:
+      items: "{{ steps.check.switch_off }}"
+      steps:
+        - name: switched_off
+          table:
+            name: agent_registry
+            action: update
+            where: { agent: "{{ item.agent }}" }
+            set: { status: stopped, stopped_reason: "{{ item.why }}" }
+        - name: switch_logged
+          table:
+            name: agent_audit
+            action: insert
+            row: { at: "{{ Now() }}", agent: "{{ item.agent }}", kind: kill_switch, decision: stopped, comment: "{{ item.why }}" }
+  - name: told
+    slack:
+      action: send
+      credential: slack
+      channel: "{{ steps.settings.channel }}"
+      text: >-
+        {{ If(CountRows(steps.check.switch_off) = 0, "",
+              ":octagonal_sign: Switched off: " & Concat(steps.check.switch_off, agent & " (" & why & ")", "; ") &
+              ". Turn one back on by setting its status to active in agent_registry.") &
+           If(And(CountRows(steps.check.switch_off) > 0, CountRows(steps.check.quiet) > 0), Char(10), "") &
+           If(CountRows(steps.check.quiet) = 0, "", ":zzz: " & Concat(steps.check.quiet, Value, "; ")) }}
+    retry: { attempts: 3, wait: 15s }

@@ -1,0 +1,322 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# ProfitWell: hosts, paths and fields from the vendor's own API reference, "ProfitWell API v2",
+# https://profitwellapiv2.docs.apiary.io/ (its API Blueprint read 2026-11-28; it states no licence, so the labels and
+# descriptions here are our own words). Written by hand.
+format: 2
+app: profitwell
+name: ProfitWell
+category: analytics
+description: Subscription numbers in ProfitWell Metrics (Paddle) - recurring revenue and churn by month and by day, customers, and subscriptions added by hand.
+docs: https://profitwellapiv2.docs.apiary.io/
+hosts: [api.profitwell.com]
+base_url: https://api.profitwell.com/v2
+sign_in:
+  - id: profitwell
+    label: A private API token
+    fields:
+      - { name: api_token, label: "The private token (ProfitWell: Account Settings, Integrations, ProfitWell API)", secret: true }
+    headers: { Authorization: '{{ credential.api_token }}' }
+actions:
+  check_token:
+    label: Check the token
+    description: Asks ProfitWell whether its API is up and the token is taken.
+    method: GET
+    path: /api-status/
+    result: "{'ok': status == 200}"
+    output: { ok: boolean }
+  get_monthly_metrics:
+    label: Get the numbers by month
+    description: Each month's numbers since the account began - recurring revenue, customers, churn, growth and more - for all plans or one; amounts in the account's currency, rates in percent.
+    method: GET
+    path: /metrics/monthly/
+    inputs:
+      - { name: metrics, label: "Only these, separated by commas, such as recurring_revenue,active_customers,revenue_churn_rate (all when left out)" }
+      - { name: plan_id, label: "Only this plan's numbers" }
+    query: { metrics: '{{ input.metrics }}', plan_id: '{{ input.plan_id }}' }
+    result: value.data
+    output: { recurring_revenue: list, active_customers: list, new_customers: list, churned_customers: list, new_recurring_revenue: list, churned_recurring_revenue: list, average_revenue_per_user: list, lifetime_value: list, growth_rate: list, revenue_churn_rate: list, customers_churn_rate: list }
+  get_daily_metrics:
+    label: Get the numbers by day
+    description: Each day's numbers of this month or the last - recurring revenue, new and churned customers, upgrades and downgrades - for all plans or one.
+    method: GET
+    path: /metrics/daily/
+    inputs:
+      - { name: month, label: "The month, as 2026-11 (this month or the last)", required: true }
+      - { name: metrics, label: "Only these, separated by commas, such as recurring_revenue,new_customers (all when left out)" }
+      - { name: plan_id, label: "Only this plan's numbers" }
+    query: { month: '{{ input.month }}', metrics: '{{ input.metrics }}', plan_id: '{{ input.plan_id }}' }
+    result: value.data
+    output: { recurring_revenue: list, active_customers: list, new_customers: list, churned_customers: list, new_recurring_revenue: list, churned_recurring_revenue: list, cumulative_net_new_mrr: list, future_churn_mrr: list }
+  list_active_plans:
+    label: List the plans with customers
+    description: The ids of the plans that have paying customers now, the largest by recurring revenue first (150 at most).
+    method: GET
+    path: /metrics/plans/
+    inputs:
+      - { name: limit, label: "At most this many (150 at most)", kind: number }
+    query: { limit: '{{ input.limit }}' }
+    output: { plan_ids: list }
+  exclude_customer:
+    label: Leave a customer out of the numbers
+    description: A customer's data left out of every number ProfitWell works out.
+    write: true
+    method: POST
+    path: '/metrics/exclude_customer/{{ input.customer_id }}/'
+    body: none
+    inputs: [{ name: customer_id, label: "The customer's id, as the billing system knows it (such as cus_...)", required: true }]
+    result: "{'excluded': true}"
+    output: { excluded: boolean }
+  get_company:
+    label: Look up the account's settings
+    description: The company's id and name, its time zone, and the currency its numbers are in.
+    method: GET
+    path: /company/settings/
+    output: { id: text, name: text, timezone: text, currency: text }
+  get_customer:
+    label: Look up a customer
+    description: One customer by the id the billing system gave - their plans, recurring revenue in cents, status and what they have spent.
+    method: GET
+    path: '/customers/{{ input.customer_id }}/'
+    inputs: [{ name: customer_id, label: "The customer's id, as the billing system knows it (such as cus_...)", required: true }]
+    output: { customer_id: text, email: text, first_name: text, last_name: text, mrr_cents: number, plans: list, status: text, created_on: text, activated_on: text, churned_on: text, updated_on: text, total_spend_cents: number }
+  list_customers:
+    label: Find customers
+    description: The customer with an email, or every customer changed in a span of time.
+    method: GET
+    path: /customers/
+    inputs:
+      - { name: email, label: "Exactly this email" }
+      - { name: start_date, label: "Changed on or after (such as 2026-11-01T00:00:00Z, or a Unix time)" }
+      - { name: end_date, label: "Changed before" }
+      - { name: direction, label: "Order: asc (the default) or desc" }
+    query:
+      email: '{{ input.email }}'
+      start_date: '{{ input.start_date }}'
+      end_date: '{{ input.end_date }}'
+      direction: '{{ input.direction }}'
+      per_page: "250"
+    items: value
+    next: "size(value) < 250 ? null : {'page': (page == null ? 1 : int(page.page)) + 1}"
+    max_pages: 20
+    output: { customer_id: text, email: text, first_name: text, last_name: text, mrr_cents: number, plans: list, status: text, created_on: text, activated_on: text, churned_on: text, updated_on: text, total_spend_cents: number }
+  anonymize_customer:
+    label: Anonymize a customer
+    description: A customer's personal details removed for good (GDPR), by their id.
+    write: true
+    method: POST
+    path: '/gdpr/anonymize_by_customer_id/{{ input.customer_id }}/'
+    body: none
+    inputs: [{ name: customer_id, label: "The customer's id, as the billing system knows it", required: true }]
+    result: "{'anonymized': true}"
+    output: { anonymized: boolean }
+  anonymize_customer_by_email:
+    label: Anonymize a customer by email
+    description: The personal details of the customer with an email removed for good (GDPR).
+    write: true
+    method: POST
+    path: '/gdpr/anonymize_by_email/{{ input.email }}/'
+    body: none
+    inputs: [{ name: email, label: "The customer's email", required: true }]
+    result: "{'anonymized': true}"
+    output: { anonymized: boolean }
+  create_subscription:
+    label: Add a subscription by hand
+    description: A subscription that is billed outside the connected billing system, for a new user or one added before; its numbers count with the rest.
+    write: true
+    method: POST
+    path: /subscriptions/
+    inputs:
+      - { name: email, label: "The user's email, or another name to show", required: true }
+      - { name: plan_id, label: "The plan's id", required: true }
+      - { name: plan_interval, label: "Billed each: month or year", required: true }
+      - { name: value, label: "The amount billed each period, in cents", kind: number, required: true }
+      - { name: effective_date, label: "When it starts, as a Unix time", kind: number, required: true }
+      - { name: user_alias, label: "An id of your own for the user" }
+      - { name: subscription_alias, label: "An id of your own for the subscription" }
+      - { name: user_id, label: "For a user added before: their id (pwu_...)" }
+      - { name: plan_currency, label: "The currency, such as usd (the default)" }
+      - { name: status, label: "active (the default) or trialing" }
+    send:
+      user_id: '{{ input.user_id }}'
+      user_alias: '{{ input.user_alias }}'
+      subscription_alias: '{{ input.subscription_alias }}'
+      email: '{{ input.email }}'
+      plan_id: '{{ input.plan_id }}'
+      plan_interval: '{{ input.plan_interval }}'
+      plan_currency: '{{ input.plan_currency }}'
+      status: '{{ input.status }}'
+      value: '{{ input.value }}'
+      effective_date: '{{ input.effective_date }}'
+    output: { user_id: text, subscription_id: text, user_alias: text, subscription_alias: text, email: text, plan_id: text, plan_interval: text, plan_currency: text, status: text, value: number, effective_date: number, meta: record }
+  update_subscription:
+    label: Change a subscription added by hand
+    description: An upgrade or downgrade - another plan, or the same plan at another amount - from a date on.
+    write: true
+    method: PUT
+    path: '/subscriptions/{{ input.subscription }}/'
+    inputs:
+      - { name: subscription, label: "The subscription's id (pws_...) or your own id for it", required: true }
+      - { name: plan_id, label: "The plan's id (the same as before when only the amount changes)", required: true }
+      - { name: plan_interval, label: "Billed each: month or year", required: true }
+      - { name: value, label: "The full amount billed each period, in cents", kind: number, required: true }
+      - { name: effective_date, label: "When the change starts, as a Unix time", kind: number, required: true }
+      - { name: status, label: "active" }
+    send:
+      plan_id: '{{ input.plan_id }}'
+      plan_interval: '{{ input.plan_interval }}'
+      value: '{{ input.value }}'
+      status: '{{ input.status }}'
+      effective_date: '{{ input.effective_date }}'
+    output: { user_id: text, subscription_id: text, user_alias: text, subscription_alias: text, email: text, plan_id: text, plan_interval: text, plan_currency: text, status: text, value: number, effective_date: number, meta: record }
+  churn_subscription:
+    label: End a subscription added by hand
+    description: The subscription churned on a date, because the customer left or stopped paying.
+    write: true
+    method: DELETE
+    path: '/subscriptions/{{ input.subscription }}/'
+    inputs:
+      - { name: subscription, label: "The subscription's id (pws_...) or your own id for it", required: true }
+      - { name: effective_date, label: "When it ends, as a Unix time", kind: number, required: true }
+      - { name: churn_type, label: "voluntary (the default) or delinquent" }
+    query: { effective_date: '{{ input.effective_date }}', churn_type: '{{ input.churn_type }}' }
+    output: { user_id: text, subscription_id: text, user_alias: text, subscription_alias: text, email: text, plan_id: text, plan_interval: text, plan_currency: text, status: text, value: number, effective_date: number, meta: record }
+  unchurn_subscription:
+    label: Undo the end of a subscription
+    description: The churn taken off a subscription added by hand, as though it had never ended.
+    write: true
+    method: PUT
+    path: '/unchurn/{{ input.subscription }}/'
+    body: none
+    inputs: [{ name: subscription, label: "The subscription's id (pws_...) or your own id for it", required: true }]
+    result: "{'unchurned': true}"
+    output: { unchurned: boolean }
+  get_user_history:
+    label: Look up a user's subscription history
+    description: Every change made by hand to a user's subscriptions, oldest first.
+    method: GET
+    path: '/users/{{ input.user }}/'
+    inputs: [{ name: user, label: "The user's id (pwu_...) or your own id for them", required: true }]
+    items: value
+    output: { user_id: text, subscription_id: text, user_alias: text, subscription_alias: text, email: text, plan_id: text, plan_interval: text, plan_currency: text, status: text, value: number, effective_date: number, meta: record }
+  update_user:
+    label: Change a user's email
+    description: The email, or name, shown for a user added by hand.
+    write: true
+    method: PUT
+    path: '/users/{{ input.user }}/'
+    inputs:
+      - { name: user, label: "The user's id (pwu_...) or your own id for them", required: true }
+      - { name: email, label: "The new email, or name to show", required: true }
+    send: { email: '{{ input.email }}' }
+    result: "{'updated': true}"
+    output: { updated: boolean }
+  delete_user:
+    label: Delete a user added by hand
+    description: The user and all their subscription history removed for good.
+    write: true
+    method: DELETE
+    path: '/users/{{ input.user }}/'
+    inputs: [{ name: user, label: "The user's id (pwu_...) or your own id for them", required: true }]
+    result: "{'deleted': true}"
+    output: { deleted: boolean }
+  list_plans:
+    label: List the plans added by hand
+    description: Every plan made by hand, with its id and name.
+    method: GET
+    path: /plans/
+    items: value
+    output: { id: text, name: text }
+  get_plan:
+    label: Look up a plan added by hand
+    description: One plan made by hand, by its id.
+    method: GET
+    path: '/plans/{{ input.plan_id }}/'
+    inputs: [{ name: plan_id, label: "The plan's id", required: true }]
+    output: { id: text, name: text }
+  create_plan:
+    label: Add a plan by hand
+    description: A new plan for subscriptions added by hand; an id already taken, here or in the billing system, is refused.
+    write: true
+    method: POST
+    path: /plans/
+    inputs:
+      - { name: plan_id, label: "The plan's id", required: true }
+      - { name: name, label: "The plan's name", required: true }
+    send: { id: '{{ input.plan_id }}', name: '{{ input.name }}' }
+    output: { id: text, name: text }
+  update_plan:
+    label: Rename a plan added by hand
+    description: Another name for a plan made by hand.
+    write: true
+    method: PUT
+    path: '/plans/{{ input.plan_id }}/'
+    inputs:
+      - { name: plan_id, label: "The plan's id", required: true }
+      - { name: name, label: "The new name", required: true }
+    send: { name: '{{ input.name }}' }
+    output: { id: text, name: text }
+  get_customer_traits:
+    label: Look up a customer's traits
+    description: The traits set on a customer, each under its category.
+    method: GET
+    path: '/customer_traits/customer/{{ input.customer_id }}/'
+    inputs: [{ name: customer_id, label: "The customer's id, as the billing system knows it", required: true }]
+    result: "{'traits': value}"
+    output: { traits: record }
+  set_customer_trait:
+    label: Set a trait on a customer
+    description: A trait under a category - such as industry, software - set on a customer by id, or on every customer with an email; a customer has one trait in each category.
+    write: true
+    method: PUT
+    path: /customer_traits/trait/
+    inputs:
+      - { name: customer_id, label: "The customer's id" }
+      - { name: email, label: "Or the email of the customers" }
+      - { name: category, label: "The category, such as industry", required: true }
+      - { name: trait, label: "The trait, such as software", required: true }
+    send: { customer_id: '{{ input.customer_id }}', email: '{{ input.email }}', category: '{{ input.category }}', trait: '{{ input.trait }}' }
+    result: "{'set': true}"
+    output: { set: boolean }
+  remove_customer_trait:
+    label: Remove a trait from a customer
+    description: A trait the customer has, taken off.
+    write: true
+    method: DELETE
+    path: /customer_traits/trait/
+    inputs:
+      - { name: customer_id, label: "The customer's id", required: true }
+      - { name: category, label: "The category", required: true }
+      - { name: trait, label: "The trait", required: true }
+    send: { customer_id: '{{ input.customer_id }}', category: '{{ input.category }}', trait: '{{ input.trait }}' }
+    result: "{'removed': true}"
+    output: { removed: boolean }
+  stop_retain:
+    label: Stop Retain for a customer
+    description: Retain's emails, payment retries and notices stopped for a customer, for the open payment or for good.
+    write: true
+    method: POST
+    path: /retain/stop/
+    inputs:
+      - { name: customer_id, label: "The customer's id", required: true }
+      - { name: intervention_types, label: "Which to stop: retain, term_optimization, reactivation", kind: list, required: true }
+      - { name: forever, label: "Leave the customer out of these from now on", kind: boolean }
+    send: { customer_id: '{{ input.customer_id }}', intervention_types: '{{ input.intervention_types }}', forever: '{{ input.forever }}' }
+    result: "{'stopped': true}"
+    output: { stopped: boolean }
+triggers:
+  customer_changed:
+    label: A customer added or changed
+    description: >-
+      Each customer who is new or whose record changed - a plan, a status, a payment - asked for every fifteen
+      minutes over the last day's changes.
+    poll:
+      method: GET
+      path: /customers/
+      query: { start_date: '{{ If(IsBlank(input.now), Blank(), Text(DateAdd(DateTimeValue(input.now), -24, "hours"))) }}', per_page: "250" }
+      items: value
+      next: "size(value) < 250 ? null : {'page': (page == null ? 1 : int(page.page)) + 1}"
+      max_pages: 20
+      id: item.customer_id
+      version: item.updated_on
+      every: 15m

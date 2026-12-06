@@ -1,0 +1,72 @@
+format: 2
+name: Send price drops changedetection.io finds to ntfy
+description: >-
+  When changedetection.io checks a product page it follows - a part you reorder, a rival's best seller, something you
+  want to buy - and the price has fallen, it calls this workflow, which sends a push notification on ntfy with the
+  product, the new and old price and how much it dropped, and opens the page when tapped. For a page you give a target
+  price in the settings, only a price under that target is told, with high priority; for the others, any drop of 5 %
+  or more. Rises, and drops of a few cents, send nothing. Nothing is sent to a model. Needs: a changedetection.io
+  credential called changedetection (its address ending in /api/v1 and its API key), an ntfy credential called ntfy,
+  and in changedetection.io the product pages watched with Re-stock & Price detection and Follow price changes on,
+  each (or their tag) given the notification address posts://<studio>/hooks/<address>?+X-Openduct-Token=<token>, the
+  format Text and the body below - with ALLOW_NOTIFICATION_DESTINATION_IANA_PRIVATE=true set for changedetection.io
+  when the studio is on your own network.
+category: E-commerce
+# The notification body to give the watches in changedetection.io (one line, so it reads as JSON):
+#
+#   {"uuid": "{{watch_uuid}}", "price": "{{restock.price}}", "previous_price": "{{restock.previous_price}}", "currency": "{{restock.currency}}"}
+#
+# Only these tokens go in it: the product's name and address are read back from changedetection.io by the uuid.
+trigger:
+  webhook: { token: "" }
+# What a test runs on: a price change as changedetection.io sends it with the body above.
+sample:
+  uuid: 3f2a6c1e-8b7d-4e21-9c55-0d1e2f3a4b5c
+  price: "19.99"
+  previous_price: "24.99"
+  currency: EUR
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the ntfy topic, the least drop worth telling (in percent), and target prices for
+      # pages by a part of their address.
+      topic: '{{ "price-drops" }}'
+      min_drop_percent: '{{ 5 }}'
+      targets: '{{ [{ page: "shop.example/widget", below: 20 }, { page: "rival.example/products/desk-lamp", below: 35 }] }}'
+  - name: watch
+    changedetection: { action: get_watch, credential: changedetection, uuid: "{{ value.uuid }}" }
+    retry: { attempts: 3, wait: 30s }
+  # The prices from the notification, or what changedetection.io holds when a token was empty ("None").
+  - name: prices
+    set:
+      now: >-
+        {{ If(IsMatch(Coalesce(value.price, ""), "^[0-9]+([.][0-9]+)?$"), Value(value.price),
+        steps.watch.processor_state_restock_diff.price) }}
+      before: >-
+        {{ If(IsMatch(Coalesce(value.previous_price, ""), "^[0-9]+([.][0-9]+)?$"), Value(value.previous_price),
+        steps.watch.processor_state_restock_diff.last_price) }}
+      currency: '{{ Coalesce(value.currency, steps.watch.processor_state_restock_diff.currency, "") }}'
+      name: '{{ Coalesce(steps.watch.title, steps.watch.page_title, steps.watch.url) }}'
+      target: '{{ First(Filter(steps.settings.targets As t, IsMatch(Coalesce(steps.watch.url, ""), t.page, "Contains"))).below }}'
+  - name: drop
+    set:
+      percent: >-
+        {{ If(Or(IsBlank(steps.prices.now), IsBlank(steps.prices.before), Coalesce(steps.prices.before, 0) <= 0), 0,
+        Round((steps.prices.before - steps.prices.now) / steps.prices.before * 100, 0)) }}
+  - where: >-
+      {{ And(steps.drop.percent > 0, If(IsBlank(steps.prices.target), steps.drop.percent >= steps.settings.min_drop_percent,
+      steps.prices.now < steps.prices.target)) }}
+  - name: tell
+    ntfy:
+      action: send
+      credential: ntfy
+      topic: "{{ steps.settings.topic }}"
+      title: '{{ "Price drop: " & steps.prices.name }}'
+      message: >-
+        {{ steps.prices.name & " is now " & Text(steps.prices.now, "0.00") & " " & steps.prices.currency & ", was " &
+        Text(steps.prices.before, "0.00") & " (-" & steps.drop.percent & "%)" &
+        If(IsBlank(steps.prices.target), ".", " - under your target of " & Text(steps.prices.target, "0.00") & ".") }}
+      click: "{{ Coalesce(steps.watch.link, steps.watch.url) }}"
+      priority: '{{ If(IsBlank(steps.prices.target), 3, 4) }}'
+      tags: [chart_with_downwards_trend]
+    retry: { attempts: 3, wait: 30s }

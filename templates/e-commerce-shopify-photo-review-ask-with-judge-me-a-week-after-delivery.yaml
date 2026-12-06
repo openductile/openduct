@@ -1,0 +1,92 @@
+format: 2
+name: Ask for a photo review with Judge.me a week after delivery
+description: >-
+  When a Shopify order ships, the workflow waits until about a week after the parcel should have arrived (the days
+  to deliver plus seven, both yours to set), then looks the order up again and asks the customer, in one personal
+  email from your Gmail, for a review with a photo of what they bought - each product with the link to its page,
+  where the Judge.me review form is. Judge.me is asked first: products the customer has already reviewed are left
+  out, and nobody who unsubscribed from Judge.me's emails is asked. Orders cancelled or refunded in the meantime are
+  passed over. The wait is counted from shipping, not from the carrier's delivery scan. Nothing is sent to a model.
+  Needs: a Shopify credential called shopify (an app that may read orders and products, with its webhook secret), a
+  Judge.me credential called judge_me (the shop's private API token), and a Gmail credential called gmail.
+category: E-commerce
+trigger:
+  shopify: { when: order_shipped, credential: shopify }
+# What a test runs on: a shipment as Shopify sends it.
+sample:
+  id: 4568213045
+  order_id: 820982911946154509
+  status: success
+  name: "#1042.1"
+  tracking_company: Royal Mail
+  tracking_number: RN123456785GB
+  line_items: [{ title: Oak desk lamp, quantity: 1, product_id: 8812440002 }]
+  destination: { first_name: Ana, country_code: GB }
+steps:
+  - name: settings
+    set:
+      # Change these to your own.
+      # The shop's name and address, who the email is from, and the days counted from shipping.
+      shop: '{{ "Harbour Home" }}'
+      shop_url: '{{ "https://harbourhome.example" }}'
+      signed: '{{ "Bo, at Harbour Home" }}'
+      days_to_deliver: "{{ 3 }}"
+      days_after_delivery: "{{ 7 }}"
+  - where: '{{ status = "success" }}'
+  - name: later
+    wait: { until: '{{ Text(add_time(Now(), steps.settings.days_to_deliver + steps.settings.days_after_delivery, "days")) }}' }
+  - name: order
+    shopify: { action: get_order, credential: shopify, order_id: "{{ order_id }}" }
+    retry: { attempts: 3, wait: 30s }
+  - name: customer
+    set:
+      email: "{{ Lower(Trim(Coalesce(steps.order.email, steps.order.contact_email))) }}"
+      first_name: "{{ Coalesce(steps.order.customer.first_name, destination.first_name) }}"
+      products: '{{ Filter(Coalesce(steps.order.line_items, line_items) As l, Not(IsBlank(l.product_id))) }}'
+  - where: '{{ And(Not(IsBlank(steps.customer.email)), IsBlank(steps.order.cancelled_at), Not(steps.order.financial_status in ["refunded", "voided"])) }}'
+  - name: reviewer
+    judge_me: { action: find_reviewer, credential: judge_me, email: "{{ steps.customer.email }}" }
+    retry: { attempts: 3, wait: 30s }
+    on_error: continue
+  - where: "{{ IsBlank(steps.reviewer.unsubscribed_at) }}"
+  - name: past
+    if:
+      when: "{{ Not(IsBlank(steps.reviewer.id)) }}"
+      then:
+        - name: reviews
+          judge_me: { action: list_reviews, credential: judge_me, reviewer_id: "{{ steps.reviewer.id }}" }
+          retry: { attempts: 3, wait: 30s }
+          on_error: continue
+  - name: to_ask
+    set:
+      reviewed: "{{ ForAll(Coalesce(steps.reviews, []) As r, Text(r.product_external_id)) }}"
+  - name: ask
+    set:
+      products: "{{ Filter(steps.customer.products As l, Not(Text(l.product_id) in steps.to_ask.reviewed)) }}"
+  - where: "{{ CountRows(steps.ask.products) > 0 }}"
+  - name: links
+    for_each:
+      items: '{{ ForAll(Distinct(ForAll(steps.ask.products As l, Text(l.product_id))) As p, p) }}'
+      steps:
+        - name: product
+          shopify: { action: get_product, credential: shopify, product_id: "{{ item }}" }
+          retry: { attempts: 3, wait: 30s }
+          on_error: continue
+        - name: line
+          set:
+            text: >-
+              {{ "- " & Coalesce(steps.product.title, First(Filter(steps.ask.products As l, Text(l.product_id) = item)).title) & ": " &
+                 If(IsBlank(steps.product.handle), steps.settings.shop_url, steps.settings.shop_url & "/products/" & steps.product.handle) }}
+  - name: email
+    gmail:
+      action: send_email
+      credential: gmail
+      to: "{{ steps.customer.email }}"
+      subject: '{{ "How is your order from " & steps.settings.shop & "? A photo would help" }}'
+      text: >-
+        {{ If(IsBlank(steps.customer.first_name), "Hello,", "Hi " & steps.customer.first_name & ",") & Char(10) & Char(10) &
+           "Your order " & Coalesce(steps.order.name, regex_replace(name, "[.][0-9]+$", "")) & " should have been with you for about a week now. " &
+           "Would you share a short review, with a photo of what you bought? Photos help other customers choose." & Char(10) & Char(10) &
+           Concat(steps.links, line.text, Char(10)) & Char(10) & Char(10) &
+           "The review form is at the bottom of each page. Thank you," & Char(10) & steps.settings.signed }}
+    retry: { attempts: 3, wait: 30s }

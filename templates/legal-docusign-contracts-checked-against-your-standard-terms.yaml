@@ -1,0 +1,133 @@
+format: 2
+name: Contracts sent for signature in DocuSign, checked against your standard terms
+description: >-
+  As soon as a contract goes out for signature in DocuSign, a model reads it beside your standard clauses - your
+  liability cap, payment terms, notice period, governing law and the rest you list - and says which of them were
+  changed, which are missing, and which clauses in it are not yours at all, each with the words in question and
+  why it matters. Legal gets the list in Slack within a minute or two, with the envelope's subject and sender, so a
+  contract that should not have gone can be voided before anyone signs it. A contract with nothing changed gets a
+  one-line "all standard", and a scanned one that holds no text says so. Only envelopes whose subject says contract, agreement, terms, order form, engagement or lease are read. The
+  contract's text goes to the model with email addresses, phone numbers, account numbers and the names of the
+  envelope's sender and recipients hidden. Needs: a
+  DocuSign sign-in called docusign, a DocuSign Connect credential called docusign_connect (its HMAC key, with
+  Connect sending envelope-sent to this workflow), an AI credential called model, and a Slack credential called
+  slack.
+category: Legal
+trigger:
+  docusign: { when: envelope_event, credential: docusign_connect, events: envelope-sent }
+# What a test runs on: an event as DocuSign Connect sends it.
+sample:
+  event: envelope-sent
+  apiVersion: v2.1
+  uri: /restapi/v2.1/accounts/7d3b1e52-8c4a-4f6e-9a21-5c0b7e8f9d14/envelopes/4f8a2c61-93be-4d07-b5e2-1a6c9d0e7f38
+  retryCount: 0
+  configurationId: 10418273
+  generatedDateTime: "2026-12-02T14:06:03.0040000Z"
+  data:
+    accountId: 7d3b1e52-8c4a-4f6e-9a21-5c0b7e8f9d14
+    userId: 2b6e9f40-1d3c-4a8b-9e57-6c0f1a2b3d4e
+    envelopeId: 4f8a2c61-93be-4d07-b5e2-1a6c9d0e7f38
+steps:
+  - name: settings
+    set:
+      # Change these to your own: your standard clauses, each with a short id.
+      standard: >-
+        {{ [{ id: "liability", title: "Limitation of liability", text: "Each party's total liability is capped at the fees paid in the 12 months before the claim; no liability for indirect or consequential loss." },
+            { id: "payment", title: "Payment terms", text: "Invoices are payable within 30 days of the invoice date; late payments carry interest at 4% above the base rate." },
+            { id: "term", title: "Term and termination", text: "12 months, renewing for 12 months unless either party gives 60 days' written notice." },
+            { id: "law", title: "Governing law", text: "The laws of England and Wales; the courts of England have exclusive jurisdiction." },
+            { id: "confidentiality", title: "Confidentiality", text: "Both parties keep the other's confidential information secret for 3 years after the contract ends." }] }}
+      channel: '{{ "#legal" }}'
+      subjects: '{{ "contract|agreement|terms|order form|engagement|lease|msa|nda" }}'
+  - name: envelope
+    docusign: { action: get_envelope, credential: docusign, envelope_id: "{{ data.envelopeId }}" }
+    retry: { attempts: 3, wait: 30s }
+  - where: "{{ regex_match(Lower(Coalesce(steps.envelope.emailSubject, \"\")), steps.settings.subjects) }}"
+  - name: documents
+    docusign: { action: download_document, credential: docusign, envelope_id: "{{ data.envelopeId }}" }
+    retry: { attempts: 3, wait: 30s }
+  - name: read
+    extract_file: { file: "{{ steps.documents }}" }
+    on_error: continue
+  - name: text
+    set:
+      masked: >-
+        {{ Left(regex_replace(regex_replace(regex_replace(Coalesce(steps.read.text, ""),
+        "[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+[.][A-Za-z]{2,}", "[email]"),
+        "[+]?[0-9][0-9 ()/-]{7,}[0-9]", "[number]"),
+        "[A-Z]{2}[0-9]{2}[A-Z0-9]{10,30}", "[account]"), 60000) }}
+  # The names of the envelope's sender and recipients are taken out too.
+  - name: unnamed
+    javascript: |
+      const r = steps.envelope.recipients || {};
+      const people = [].concat(r.signers || [], r.carbonCopies || [], r.certifiedDeliveries || [], r.inPersonSigners || [])
+        .map((p) => p.name).concat([(steps.envelope.sender || {}).userName])
+        .filter((n) => typeof n === "string" && n.trim().length > 2);
+      let text = steps.text.masked || "";
+      for (const n of people) text = text.split(n.trim()).join("[person]");
+      return { text };
+  # A scanned or damaged contract holds no text to read: legal is told to read it themselves.
+  - name: unreadable
+    if:
+      when: "{{ Len(Trim(steps.unnamed.text)) <= 300 }}"
+      then:
+        - slack:
+            action: send
+            credential: slack
+            channel: "{{ steps.settings.channel }}"
+            text: >-
+              {{ ":page_facing_up: *" & steps.envelope.emailSubject & "* (sent by " & Coalesce(steps.envelope.sender.userName, "?") &
+              ") could not be read - a scan, or a damaged file - so it was not checked. Envelope " & data.envelopeId & "." }}
+          retry: { attempts: 3, wait: 30s }
+        - stop: {}
+  - name: review
+    ai:
+      credential: model
+      system: >-
+        You compare a contract with a company's standard clauses for its legal team. For each standard clause, say
+        whether the contract has it unchanged ("same"), with a change that matters ("changed"), or not at all
+        ("missing"). Then list clauses in the contract that none of the standard ones cover and that shift risk or
+        money ("extra"). For each that is not "same": quote the contract's words (at most 300 characters) and say in
+        one sentence why it matters. Do not report wording or formatting changes that change nothing. Use only what
+        the texts say.
+      prompt: >-
+        {{ "Standard clauses:" & Char(10) & Concat(steps.settings.standard As c, "[" & c.id & "] " & c.title & ": " & c.text, Char(10)) &
+        Char(10) & Char(10) & "Contract:" & Char(10) & steps.unnamed.text }}
+      schema:
+        type: object
+        properties:
+          clauses:
+            type: array
+            maxItems: 30
+            items:
+              type: object
+              properties:
+                id: { type: [string, "null"], maxLength: 40 }
+                title: { type: string, maxLength: 120 }
+                status: { type: string, enum: [same, changed, missing, extra] }
+                quote: { type: string, maxLength: 400 }
+                why: { type: string, maxLength: 300 }
+              required: [title, status]
+        required: [clauses]
+      max_tokens: 3000
+    retry: { attempts: 2, wait: 30s }
+  - name: findings
+    set:
+      list: '{{ Filter(Coalesce(steps.review.json.clauses, []) As c, c.status <> "same") }}'
+      # The model gave no answer to go by: nobody is told "all standard" by mistake.
+      checked: "{{ CountRows(Coalesce(steps.review.json.clauses, [])) > 0 }}"
+  - name: posted
+    slack:
+      action: send
+      credential: slack
+      channel: "{{ steps.settings.channel }}"
+      text: >-
+        {{ If(Not(steps.findings.checked),
+        ":warning: *" & steps.envelope.emailSubject & "* (sent by " & Coalesce(steps.envelope.sender.userName, "?") & ") could not be checked this time - please read it yourself. Envelope " & data.envelopeId & ".",
+        If(CountRows(steps.findings.list) = 0,
+        ":white_check_mark: *" & steps.envelope.emailSubject & "* (sent by " & Coalesce(steps.envelope.sender.userName, "?") & "): all standard.",
+        ":mag: *" & steps.envelope.emailSubject & "* (sent by " & Coalesce(steps.envelope.sender.userName, "?") & ") differs from the standard terms in " &
+        CountRows(steps.findings.list) & If(CountRows(steps.findings.list) = 1, " place:", " places:") & Char(10) &
+        Concat(steps.findings.list As c, "- *" & Upper(c.status) & "* " & c.title & If(IsBlank(c.quote), "", ": _" & c.quote & "_") & If(IsBlank(c.why), "", " - " & c.why), Char(10)) &
+        Char(10) & "Envelope " & data.envelopeId & " - it can still be voided until it is signed.")) }}
+    retry: { attempts: 3, wait: 30s }

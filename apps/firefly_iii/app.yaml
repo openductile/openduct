@@ -1,0 +1,125 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Firefly III: written by hand from its own API description, firefly-iii/api-docs dist/firefly-iii-v6.7.8-v1.yaml
+# (OpenAPI 3.0, read 2026-12-04), and its API how-to (firefly-iii/docs, features/api.md) for the token and headers.
+# PUT /api/v1/transactions/{id} (TransactionUpdate: each split by transaction_journal_id) from the same description.
+format: 2
+app: firefly_iii
+name: Firefly III
+category: finance
+description: "Your own Firefly III: expenses, income and transfers recorded, searched, and the accounts they move between."
+docs: "https://api-docs.firefly-iii.org/"
+base_url_field: address
+sign_in:
+  - id: firefly_iii
+    label: "A personal access token"
+    fields:
+      - { name: address, label: "Your Firefly III's address, such as https://firefly.example.com" }
+      - { name: token, label: "A personal access token (Options → Profile → OAuth → Personal Access Tokens)", secret: true }
+    headers: { Authorization: "Bearer {{ credential.token }}", Accept: application/json }
+# Firefly III's refusals: a message, and for a 422 each field's reasons.
+error: >-
+  status < 400 ? null
+  : (has(value.errors) && type(value.errors) == map && size(value.errors) > 0
+    ? value.message + ' ' + value.errors.map(k, k + ': ' + string(value.errors[k][0])).join('; ')
+    : (has(value.message) ? value.message : null))
+actions:
+  create_transaction:
+    label: "Record a transaction"
+    description: "An expense (withdrawal), income (deposit) or transfer, with its amount, date, accounts, category, tags and notes; Firefly III's rules run on it unless told not to."
+    write: true
+    method: POST
+    path: /api/v1/transactions
+    inputs:
+      - { name: type, label: "What it is: withdrawal (an expense), deposit (income) or transfer", required: true }
+      - { name: date, label: "Its date (such as 2026-12-04)", required: true }
+      - { name: amount, label: "The amount, positive (such as 42.50)", required: true }
+      - { name: description, label: "What it was for", required: true }
+      - { name: source_name, label: "The account it comes from, by name (for an expense, your asset account)" }
+      - { name: source_id, label: "Or that account's id" }
+      - { name: destination_name, label: "The account it goes to, by name (for an expense, the shop or supplier: made if new)" }
+      - { name: destination_id, label: "Or that account's id" }
+      - { name: currency_code, label: "Its currency (such as EUR; the account's own when not given)" }
+      - { name: category_name, label: "Its category, by name (made if new)" }
+      - { name: budget_name, label: "Its budget, by name" }
+      - { name: tags, label: "Tags", kind: list }
+      - { name: notes, label: "Notes" }
+      - { name: external_id, label: "Its id in another system (to find it again)" }
+      - { name: external_url, label: "A link to it in another system" }
+      - { name: invoice_date, label: "The invoice's date (such as 2026-11-28)" }
+      - { name: due_date, label: "When it is due (such as 2026-12-15)" }
+      - { name: refuse_duplicate, label: "Refuse it when an identical transaction is there already", kind: boolean }
+      - { name: skip_rules, label: "Do not run Firefly III's rules on it", kind: boolean }
+    send:
+      error_if_duplicate_hash: "{{ input.refuse_duplicate }}"
+      apply_rules: "{{ If(IsBlank(input.skip_rules), Blank(), Not(input.skip_rules)) }}"
+      transactions:
+        - type: "{{ input.type }}"
+          date: "{{ input.date }}"
+          amount: "{{ input.amount }}"
+          description: "{{ input.description }}"
+          source_name: "{{ If(IsBlank(input.source_name), Blank(), input.source_name) }}"
+          source_id: "{{ If(IsBlank(input.source_id), Blank(), input.source_id) }}"
+          destination_name: "{{ If(IsBlank(input.destination_name), Blank(), input.destination_name) }}"
+          destination_id: "{{ If(IsBlank(input.destination_id), Blank(), input.destination_id) }}"
+          currency_code: "{{ If(IsBlank(input.currency_code), Blank(), input.currency_code) }}"
+          category_name: "{{ If(IsBlank(input.category_name), Blank(), input.category_name) }}"
+          budget_name: "{{ If(IsBlank(input.budget_name), Blank(), input.budget_name) }}"
+          tags: "{{ If(IsBlank(input.tags), Blank(), input.tags) }}"
+          notes: "{{ If(IsBlank(input.notes), Blank(), input.notes) }}"
+          external_id: "{{ If(IsBlank(input.external_id), Blank(), input.external_id) }}"
+          external_url: "{{ If(IsBlank(input.external_url), Blank(), input.external_url) }}"
+          invoice_date: "{{ If(IsBlank(input.invoice_date), Blank(), input.invoice_date) }}"
+          due_date: "{{ If(IsBlank(input.due_date), Blank(), input.due_date) }}"
+    result: "{'id': value.data.id, 'title': value.data.attributes.group_title, 'transactions': value.data.attributes.transactions}"
+    output: { id: text, title: text, transactions: list }
+  update_transaction:
+    label: "Change a transaction"
+    description: "A transaction's category, budget, tags, notes or description changed (each split by its journal id); Firefly III's rules do not run on it unless asked."
+    write: true
+    method: PUT
+    path: "/api/v1/transactions/{{ input.transaction_id }}"
+    inputs:
+      - { name: transaction_id, label: "The transaction's id (the group's id, as Find transactions gives it)", required: true }
+      - { name: journal_id, label: "The split's journal id (transaction_journal_id; needed when it has several splits)" }
+      - { name: category_name, label: "Its category, by name (made if new)" }
+      - { name: budget_name, label: "Its budget, by name" }
+      - { name: tags, label: "Its tags (these replace the ones it has)", kind: list }
+      - { name: notes, label: "Notes" }
+      - { name: description, label: "What it was for" }
+      - { name: apply_rules, label: "Run Firefly III's rules on it after the change", kind: boolean }
+    send:
+      apply_rules: "{{ Coalesce(input.apply_rules, false) }}"
+      transactions:
+        - transaction_journal_id: "{{ If(IsBlank(input.journal_id), Blank(), input.journal_id) }}"
+          category_name: "{{ If(IsBlank(input.category_name), Blank(), input.category_name) }}"
+          budget_name: "{{ If(IsBlank(input.budget_name), Blank(), input.budget_name) }}"
+          tags: "{{ If(IsBlank(input.tags), Blank(), input.tags) }}"
+          notes: "{{ If(IsBlank(input.notes), Blank(), input.notes) }}"
+          description: "{{ If(IsBlank(input.description), Blank(), input.description) }}"
+    result: "{'id': value.data.id, 'title': value.data.attributes.group_title, 'transactions': value.data.attributes.transactions}"
+    output: { id: text, title: text, transactions: list }
+  search_transactions:
+    label: "Find transactions"
+    description: "Transactions found by Firefly III's search (words, or its keywords such as external_id_is: and amount:), every page, up to 500."
+    method: GET
+    path: /api/v1/search/transactions
+    inputs:
+      - { name: query, label: "What to search for (Firefly III's search, such as external_id_is:paperless-412)", required: true }
+    query: { query: "{{ input.query }}", limit: "50" }
+    items: value.data
+    next: "value.meta.pagination.current_page < value.meta.pagination.total_pages ? {'page': string(value.meta.pagination.current_page + 1)} : null"
+    max_pages: 10
+    output: { type: text, id: text, attributes: record, links: record }
+  list_accounts:
+    label: "List accounts"
+    description: "Your accounts - of one kind if given (asset, expense, revenue, liabilities...) - with their balances, every page."
+    method: GET
+    path: /api/v1/accounts
+    inputs:
+      - { name: type, label: "Only this kind: asset, expense, revenue, liabilities, cash or all" }
+    query: { type: "{{ input.type }}", limit: "50" }
+    items: value.data
+    next: "value.meta.pagination.current_page < value.meta.pagination.total_pages ? {'page': string(value.meta.pagination.current_page + 1)} : null"
+    max_pages: 10
+    output: { type: text, id: text, attributes: record, links: record }

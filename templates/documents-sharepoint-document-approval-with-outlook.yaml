@@ -1,0 +1,111 @@
+format: 2
+name: Run a document approval in SharePoint
+description: >-
+  When a document is put in the "For approval" folder of your SharePoint library, its approval status is set to
+  Waiting, and the approver gets an email from your Outlook with a link to the document and a link to approve or
+  reject it, with a comment if they like. Their decision is written on the document itself - its Approval status
+  becomes Approved or Rejected, with the comment - and the person who put it there is told by email. When no one
+  answers within seven days, the document stays Waiting and the documents team is told. Nothing is sent to a
+  model. Needs: a Microsoft 365 credential called m365 (a mailbox that sends the emails, allowed to change the
+  library), and in the library two columns - a Choice column ApprovalStatus (Waiting, Approved, Rejected) and a text
+  column ApprovalComment.
+category: Documents
+trigger:
+  microsoft_365:
+    when: new_library_file
+    credential: m365
+    # Change these to your own: the site's id (Look up a SharePoint site gives it) and the folder.
+    site_id: harbourworks.sharepoint.com,da60e844-ba1d-49bc-b4d4-d5e36bae9019,712a596e-90a1-49e3-9b48-bfa80bee8740
+    folder: For approval
+# What a test runs on: a new file as the trigger gives it.
+sample:
+  id: 01BYE5RZ7KQW3DC2NRLZGJQ6B4XKSX3ODT
+  name: Supplier contract - Bo Foods.docx
+  webUrl: "https://harbourworks.sharepoint.com/sites/legal/Shared%20Documents/For%20approval/Supplier%20contract%20-%20Bo%20Foods.docx"
+  size: 48211
+  file: { mimeType: application/vnd.openxmlformats-officedocument.wordprocessingml.document }
+  createdBy: { user: { email: ana@harbourworks.example, displayName: Ana Berg } }
+  createdDateTime: "2026-12-04T08:02:11Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the same site's id, the approver, and the documents team (told when no one
+      # answers, and when the uploader's email is not known).
+      site_id: '{{ "harbourworks.sharepoint.com,da60e844-ba1d-49bc-b4d4-d5e36bae9019,712a596e-90a1-49e3-9b48-bfa80bee8740" }}'
+      approver: '{{ "bo.lind@harbourworks.example" }}'
+      documents_team: '{{ "documents@harbourworks.example" }}'
+  # The file's list item (to write its columns) and who put it there.
+  - name: document
+    microsoft_365: { action: get_library_file, credential: m365, site_id: "{{ steps.settings.site_id }}", file_id: "{{ value.id }}" }
+    retry: { attempts: 3, wait: 30s }
+  - name: author
+    set:
+      name: '{{ Coalesce(steps.document.createdBy.user.displayName, "someone") }}'
+      email: '{{ Coalesce(steps.document.createdBy.user.email, steps.settings.documents_team) }}'
+  - name: waiting
+    microsoft_365:
+      action: update_list_item
+      credential: m365
+      site_id: "{{ steps.settings.site_id }}"
+      list_id: "{{ steps.document.sharepointIds.listId }}"
+      item_id: "{{ steps.document.sharepointIds.listItemId }}"
+      # The columns by their internal names: change them here and below if yours differ.
+      fields: { ApprovalStatus: Waiting }
+    retry: { attempts: 3, wait: 30s }
+  - name: ask
+    microsoft_365:
+      action: send_email
+      credential: m365
+      to: "{{ steps.settings.approver }}"
+      subject: '{{ "Approval needed: " & value.name }}'
+      text: >-
+        {{ steps.author.name & " has put a document up for approval:" & Char(10) & value.name & Char(10) & value.webUrl & Char(10) & Char(10) &
+        "Approve or reject it here (a comment is welcome): " & links.decision & Char(10) & Char(10) &
+        "The link works once, for seven days." }}
+    retry: { attempts: 3, wait: 30s }
+  - name: decision
+    approval:
+      title: '{{ "Approve " & value.name & "?" }}'
+      description: '{{ "Put up for approval by " & steps.author.name & ". Open it first: " & value.webUrl }}'
+      comment: true
+      approve: Approve
+      reject: Reject
+      timeout: 7d
+      on_timeout: continue
+  - name: outcome
+    set:
+      status: '{{ Switch(steps.decision.decision, "approved", "Approved", "rejected", "Rejected", "Waiting") }}'
+  - name: answered
+    if:
+      when: '{{ steps.outcome.status <> "Waiting" }}'
+      then:
+        - name: recorded
+          microsoft_365:
+            action: update_list_item
+            credential: m365
+            site_id: "{{ steps.settings.site_id }}"
+            list_id: "{{ steps.document.sharepointIds.listId }}"
+            item_id: "{{ steps.document.sharepointIds.listItemId }}"
+            fields: '{{ { ApprovalStatus: steps.outcome.status, ApprovalComment: Coalesce(steps.decision.comment, "") } }}'
+          retry: { attempts: 3, wait: 30s }
+        - name: told
+          microsoft_365:
+            action: send_email
+            credential: m365
+            to: "{{ steps.author.email }}"
+            subject: '{{ value.name & ": " & steps.outcome.status }}'
+            text: >-
+              {{ "Your document " & value.name & " was " & Lower(steps.outcome.status) & "." &
+              If(IsBlank(steps.decision.comment), "", Char(10) & Char(10) & "Comment: " & steps.decision.comment) & Char(10) & Char(10) & value.webUrl }}
+          retry: { attempts: 3, wait: 30s }
+      else:
+        - name: no_answer
+          microsoft_365:
+            action: send_email
+            credential: m365
+            to: "{{ steps.settings.documents_team }}"
+            subject: '{{ "No decision on " & value.name }}'
+            text: >-
+              {{ value.name & ", put up for approval by " & steps.author.name & " on " & format_time(value.createdDateTime, "%Y-%m-%d") &
+              ", had no answer from " & steps.settings.approver & " in seven days. It is still Waiting." & Char(10) & value.webUrl }}
+          retry: { attempts: 3, wait: 30s }

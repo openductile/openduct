@@ -1,0 +1,686 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+#
+# Started with `openduct app from-openapi` from Pennylane's own description of its Company API v2
+# (https://pennylane.readme.io/openapi/accounting.json, version 2.0, fetched 2026-11-28; no licence stated);
+# labels and descriptions are our own words; finished by hand.
+format: 2
+app: pennylane
+name: Pennylane
+category: accounting
+description: Customers, invoices, suppliers, products and bank transactions in Pennylane, the accounting and finance platform.
+docs: https://pennylane.readme.io/reference
+hosts: [app.pennylane.com]
+base_url: https://app.pennylane.com
+sign_in:
+  - id: pennylane
+    label: A company API token
+    fields:
+      - { name: api_token, label: "The company's API token (Settings, Connectivity, Developers)", secret: true }
+    headers: { Authorization: 'Bearer {{ credential.api_token }}' }
+  - id: pennylane_oauth
+    label: Sign in with Pennylane
+    oauth2:
+      authorize: "https://app.pennylane.com/oauth/authorize"
+      token: "https://app.pennylane.com/oauth/oauth/token"
+      scopes:
+        - "customer_invoices:all"
+        - "customer_invoices:readonly"
+        - "products:all"
+        - "products:readonly"
+        - "customers:all"
+        - "customers:readonly"
+        - "suppliers:all"
+        - "suppliers:readonly"
+        - "supplier_invoices:all"
+        - "supplier_invoices:readonly"
+        - "categories:all"
+        - "categories:readonly"
+        - "bank_accounts:all"
+        - "bank_accounts:readonly"
+        - "transactions:readonly"
+        - "transactions:all"
+        - "quotes:all"
+        - "quotes:readonly"
+    headers: { Authorization: 'Bearer {{ credential.access_token }}' }
+error: "has(value.message) && value.message != null ? value.message : value.error"
+actions:
+  get_me:
+    label: "Who I am"
+    description: "The user and the company the credential belongs to; a quick check that it works."
+    method: GET
+    path: "/api/external/v2/me"
+    output: { user: record, company: record, scopes: list }
+  list_customers:
+    label: "Find customers"
+    description: "Customers, companies and people, all of them or those that meet conditions."
+    method: GET
+    path: "/api/external/v2/customers"
+    inputs:
+      - { name: filter, label: "Conditions as JSON text, such as [{\"field\":\"date\",\"operator\":\"gteq\",\"value\":\"2026-01-01\"}]" }
+      - { name: sort, label: "The order: a field, with - before it for the largest or newest first, such as -id" }
+    query:
+      filter: '{{ input.filter }}'
+      sort: '{{ input.sort }}'
+      limit: "100"
+    items: value.items
+    next: "value.has_more == true ? {'cursor': value.next_cursor} : null"
+    output: &customer
+      id: number
+      customer_type: text
+      name: text
+      first_name: text
+      last_name: text
+      emails: list
+      phone: text
+      vat_number: text
+      reg_no: text
+      billing_address: record
+      delivery_address: record
+      reference: text
+      external_reference: text
+      created_at: text
+      updated_at: text
+  get_customer:
+    label: "Look up a customer"
+    description: "One customer, by its id."
+    method: GET
+    path: '/api/external/v2/customers/{{ input.id }}'
+    inputs: [{ name: id, label: "The customer's id", required: true, kind: number }]
+    output: *customer
+  create_company_customer:
+    label: "Create a customer (a company)"
+    description: "Adds a customer that is a company, with its billing address."
+    write: true
+    method: POST
+    path: "/api/external/v2/company_customers"
+    inputs:
+      - { name: name, label: "The company's name", required: true }
+      - { name: vat_number, label: "VAT number" }
+      - { name: reg_no, label: "Its registration number (SIREN or SIRET in France)" }
+      - { name: phone, label: "Phone" }
+      - { name: billing_iban, label: "Its IBAN" }
+      - { name: recipient, label: "Who invoices are addressed to" }
+      - { name: reference, label: "A customer reference shown on invoices" }
+      - { name: notes, label: "Notes" }
+      - { name: emails, label: "Emails invoices are sent to, as a list", kind: list }
+      - { name: external_reference, label: "Your own reference for it" }
+      - { name: address, label: "Billing address: street", required: true }
+      - { name: postal_code, label: "Billing address: postal code", required: true }
+      - { name: city, label: "Billing address: city", required: true }
+      - { name: country, label: "Billing address: country, as two letters such as FR", required: true }
+    send:
+      name: '{{ input.name }}'
+      vat_number: '{{ input.vat_number }}'
+      reg_no: '{{ input.reg_no }}'
+      phone: '{{ input.phone }}'
+      billing_iban: '{{ input.billing_iban }}'
+      recipient: '{{ input.recipient }}'
+      reference: '{{ input.reference }}'
+      notes: '{{ input.notes }}'
+      emails: '{{ input.emails }}'
+      external_reference: '{{ input.external_reference }}'
+      billing_address: { address: '{{ input.address }}', postal_code: '{{ input.postal_code }}', city: '{{ input.city }}', country_alpha2: '{{ input.country }}' }
+    output:
+      id: number
+      name: text
+      billing_iban: text
+      payment_conditions: text
+      recipient: text
+      phone: text
+      reference: text
+      notes: text
+      vat_number: text
+      reg_no: text
+      ledger_account: record
+      emails: list
+      billing_address: record
+      delivery_address: record
+      created_at: text
+      updated_at: text
+      external_reference: text
+      billing_language: text
+      mandates: record
+      pro_account_mandates: record
+      contacts: record
+  create_individual_customer:
+    label: "Create a customer (a person)"
+    description: "Adds a customer that is a person, with their billing address."
+    write: true
+    method: POST
+    path: "/api/external/v2/individual_customers"
+    inputs:
+      - { name: first_name, label: "First name", required: true }
+      - { name: last_name, label: "Last name", required: true }
+      - { name: phone, label: "Phone" }
+      - { name: reference, label: "A customer reference shown on invoices" }
+      - { name: notes, label: "Notes" }
+      - { name: emails, label: "Emails invoices are sent to, as a list", kind: list }
+      - { name: external_reference, label: "Your own reference for it" }
+      - { name: address, label: "Billing address: street", required: true }
+      - { name: postal_code, label: "Billing address: postal code", required: true }
+      - { name: city, label: "Billing address: city", required: true }
+      - { name: country, label: "Billing address: country, as two letters such as FR", required: true }
+    send:
+      first_name: '{{ input.first_name }}'
+      last_name: '{{ input.last_name }}'
+      phone: '{{ input.phone }}'
+      reference: '{{ input.reference }}'
+      notes: '{{ input.notes }}'
+      emails: '{{ input.emails }}'
+      external_reference: '{{ input.external_reference }}'
+      billing_address: { address: '{{ input.address }}', postal_code: '{{ input.postal_code }}', city: '{{ input.city }}', country_alpha2: '{{ input.country }}' }
+    output:
+      id: number
+      name: text
+      billing_iban: text
+      payment_conditions: text
+      recipient: text
+      phone: text
+      reference: text
+      notes: text
+      first_name: text
+      last_name: text
+      ledger_account: record
+      emails: list
+      billing_address: record
+      delivery_address: record
+      created_at: text
+      updated_at: text
+      external_reference: text
+      billing_language: text
+      mandates: record
+      pro_account_mandates: record
+      contacts: record
+  list_customer_invoices:
+    label: "Find customer invoices"
+    description: "Invoices and credit notes made out to customers, all of them or those that meet conditions."
+    method: GET
+    path: "/api/external/v2/customer_invoices"
+    inputs:
+      - { name: filter, label: "Conditions as JSON text, such as [{\"field\":\"date\",\"operator\":\"gteq\",\"value\":\"2026-01-01\"}]" }
+      - { name: sort, label: "The order: a field, with - before it for the largest or newest first, such as -id" }
+    query:
+      filter: '{{ input.filter }}'
+      sort: '{{ input.sort }}'
+      limit: "100"
+    items: value.items
+    next: "value.has_more == true ? {'cursor': value.next_cursor} : null"
+    output: &customer_invoice
+      id: number
+      label: text
+      invoice_number: text
+      currency: text
+      amount: text
+      currency_amount: text
+      currency_amount_before_tax: text
+      exchange_rate: text
+      date: text
+      deadline: text
+      performance_date: text
+      currency_tax: text
+      tax: text
+      language: text
+      paid: boolean
+      status: text
+      discount: record
+      ledger_entry: record
+      public_file_url: text
+      filename: text
+      remaining_amount_with_tax: text
+      remaining_amount_without_tax: text
+      draft: boolean
+      special_mention: text
+      sale_type: text
+      customer: record
+      payment_method_ledger_account: record
+      invoice_line_sections: record
+      invoice_lines: record
+      custom_header_fields: record
+      categories: record
+      pdf_invoice_free_text: text
+      pdf_invoice_subject: text
+      pdf_description: text
+      billing_subscription: record
+      credited_invoice: record
+      customer_invoice_template: record
+      transaction_reference: record
+      payments: record
+      matched_transactions: record
+      appendices: record
+      installments: record
+      quote: record
+      external_reference: text
+      purchase_order_reference: text
+      contract_reference: text
+      sales_order_reference: text
+      electronic_billing_address: text
+      e_invoicing: record
+      factur_x: boolean
+      schematron_validation_status: text
+      archived_at: text
+      created_at: text
+      updated_at: text
+  get_customer_invoice:
+    label: "Look up a customer invoice"
+    description: "One customer invoice, by its id."
+    method: GET
+    path: '/api/external/v2/customer_invoices/{{ input.id }}'
+    inputs: [{ name: id, label: "The invoice's id", required: true, kind: number }]
+    output: *customer_invoice
+  create_customer_invoice:
+    label: "Create a customer invoice"
+    description: "Makes an invoice for a customer, as a draft or final at once."
+    write: true
+    method: POST
+    path: "/api/external/v2/customer_invoices"
+    inputs:
+      - { name: customer_id, label: "The customer's id", required: true, kind: number }
+      - { name: date, label: "Its date (YYYY-MM-DD)", required: true }
+      - { name: deadline, label: "When it is due (YYYY-MM-DD)", required: true }
+      - { name: invoice_lines, label: "Its lines: a list of records with label, quantity, raw_currency_unit_price, unit and vat_rate - or product_id and quantity", required: true, kind: list }
+      - { name: draft, label: "true for a draft to finish later (the default), false for a final invoice", kind: boolean }
+      - { name: currency, label: "The currency, such as EUR" }
+      - { name: language, label: "Its language: fr_FR, en_GB, de_DE or es_ES" }
+      - { name: pdf_invoice_subject, label: "A subject printed on it" }
+      - { name: pdf_invoice_free_text, label: "A text printed on it" }
+      - { name: external_reference, label: "Your own reference for it" }
+    send:
+      customer_id: '{{ input.customer_id }}'
+      date: '{{ input.date }}'
+      deadline: '{{ input.deadline }}'
+      invoice_lines: '{{ input.invoice_lines }}'
+      draft: '{{ If(And(Not(IsMissing(input.draft)), (input.draft <> Blank())), input.draft, true) }}'
+      currency: '{{ input.currency }}'
+      language: '{{ input.language }}'
+      pdf_invoice_subject: '{{ input.pdf_invoice_subject }}'
+      pdf_invoice_free_text: '{{ input.pdf_invoice_free_text }}'
+      external_reference: '{{ input.external_reference }}'
+    output: *customer_invoice
+  finalize_customer_invoice:
+    label: "Finalize a draft invoice"
+    description: "Makes a draft invoice final; it gets its number and can no longer be changed."
+    write: true
+    method: PUT
+    path: '/api/external/v2/customer_invoices/{{ input.id }}/finalize'
+    body: none
+    inputs: [{ name: id, label: "The invoice's id", required: true, kind: number }]
+    output: *customer_invoice
+  send_customer_invoice:
+    label: "Send a customer invoice by email"
+    description: "Emails a final invoice to the customer, or to the addresses given."
+    write: true
+    method: POST
+    path: '/api/external/v2/customer_invoices/{{ input.id }}/send_by_email'
+    inputs:
+      - { name: id, label: "The invoice's id", required: true, kind: number }
+      - { name: recipients, label: "Who to send it to, as a list of emails (the customer's own when empty)", kind: list }
+    send: { recipients: '{{ input.recipients }}' }
+  mark_customer_invoice_paid:
+    label: "Mark a customer invoice as paid"
+    description: "Marks an invoice as paid."
+    write: true
+    method: PUT
+    path: '/api/external/v2/customer_invoices/{{ input.id }}/mark_as_paid'
+    body: none
+    inputs: [{ name: id, label: "The invoice's id", required: true, kind: number }]
+  list_suppliers:
+    label: "Find suppliers"
+    description: "Suppliers, all of them or those that meet conditions."
+    method: GET
+    path: "/api/external/v2/suppliers"
+    inputs:
+      - { name: filter, label: "Conditions as JSON text, such as [{\"field\":\"date\",\"operator\":\"gteq\",\"value\":\"2026-01-01\"}]" }
+      - { name: sort, label: "The order: a field, with - before it for the largest or newest first, such as -id" }
+    query:
+      filter: '{{ input.filter }}'
+      sort: '{{ input.sort }}'
+      limit: "100"
+    items: value.items
+    next: "value.has_more == true ? {'cursor': value.next_cursor} : null"
+    output: &supplier
+      id: number
+      name: text
+      establishment_no: text
+      reg_no: text
+      vat_number: text
+      ledger_account: record
+      emails: list
+      iban: text
+      bic: text
+      postal_address: record
+      supplier_payment_method: text
+      supplier_due_date_delay: number
+      supplier_due_date_rule: text
+      external_reference: text
+      created_at: text
+      updated_at: text
+  get_supplier:
+    label: "Look up a supplier"
+    description: "One supplier, by its id."
+    method: GET
+    path: '/api/external/v2/suppliers/{{ input.id }}'
+    inputs: [{ name: id, label: "The supplier's id", required: true, kind: number }]
+    output: *supplier
+  create_supplier:
+    label: "Create a supplier"
+    description: "Adds a supplier."
+    write: true
+    method: POST
+    path: "/api/external/v2/suppliers"
+    inputs:
+      - { name: name, label: "The supplier's name", required: true }
+      - { name: establishment_no, label: "Its establishment number (SIRET in France)" }
+      - { name: vat_number, label: "VAT number" }
+      - { name: emails, label: "Its emails, as a list", kind: list }
+      - { name: iban, label: "Its IBAN" }
+      - { name: external_reference, label: "Your own reference for it" }
+    send:
+      name: '{{ input.name }}'
+      establishment_no: '{{ input.establishment_no }}'
+      vat_number: '{{ input.vat_number }}'
+      emails: '{{ input.emails }}'
+      iban: '{{ input.iban }}'
+      external_reference: '{{ input.external_reference }}'
+    output: *supplier
+  list_supplier_invoices:
+    label: "Find supplier invoices"
+    description: "Invoices received from suppliers, all of them or those that meet conditions."
+    method: GET
+    path: "/api/external/v2/supplier_invoices"
+    inputs:
+      - { name: filter, label: "Conditions as JSON text, such as [{\"field\":\"date\",\"operator\":\"gteq\",\"value\":\"2026-01-01\"}]" }
+      - { name: sort, label: "The order: a field, with - before it for the largest or newest first, such as -id" }
+    query:
+      filter: '{{ input.filter }}'
+      sort: '{{ input.sort }}'
+      limit: "100"
+    items: value.items
+    next: "value.has_more == true ? {'cursor': value.next_cursor} : null"
+    output: &supplier_invoice
+      id: number
+      label: text
+      invoice_number: text
+      currency: text
+      amount: text
+      currency_amount: text
+      currency_amount_before_tax: text
+      exchange_rate: text
+      date: text
+      deadline: text
+      performance_date: text
+      currency_tax: text
+      tax: text
+      reconciled: boolean
+      accounting_status: text
+      filename: text
+      public_file_url: text
+      remaining_amount_with_tax: text
+      remaining_amount_without_tax: text
+      ledger_entry: record
+      supplier: record
+      payment_method_ledger_account: record
+      invoice_lines: record
+      categories: record
+      transaction_reference: record
+      payment_status: text
+      paid: boolean
+      payments: record
+      matched_transactions: record
+      external_reference: text
+      import_source: record
+      e_invoicing: record
+      archived_at: text
+      created_at: text
+      updated_at: text
+  get_supplier_invoice:
+    label: "Look up a supplier invoice"
+    description: "One supplier invoice, by its id."
+    method: GET
+    path: '/api/external/v2/supplier_invoices/{{ input.id }}'
+    inputs: [{ name: id, label: "The invoice's id", required: true, kind: number }]
+    output: *supplier_invoice
+  list_products:
+    label: "Find products"
+    description: "Products and services put on invoices, all of them or those that meet conditions."
+    method: GET
+    path: "/api/external/v2/products"
+    inputs:
+      - { name: filter, label: "Conditions as JSON text, such as [{\"field\":\"date\",\"operator\":\"gteq\",\"value\":\"2026-01-01\"}]" }
+      - { name: sort, label: "The order: a field, with - before it for the largest or newest first, such as -id" }
+    query:
+      filter: '{{ input.filter }}'
+      sort: '{{ input.sort }}'
+      limit: "100"
+    items: value.items
+    next: "value.has_more == true ? {'cursor': value.next_cursor} : null"
+    output: &product
+      id: number
+      label: text
+      description: text
+      external_reference: text
+      price_before_tax: text
+      vat_rate: text
+      price: text
+      unit: text
+      currency: text
+      reference: text
+      ean_code: text
+      substance: text
+      ledger_account: record
+      archived_at: text
+      created_at: text
+      updated_at: text
+      custom_fields: list
+  get_product:
+    label: "Look up a product"
+    description: "One product, by its id."
+    method: GET
+    path: '/api/external/v2/products/{{ input.id }}'
+    inputs: [{ name: id, label: "The product's id", required: true, kind: number }]
+    output: *product
+  create_product:
+    label: "Create a product"
+    description: "Adds a product or service to put on invoices."
+    write: true
+    method: POST
+    path: "/api/external/v2/products"
+    inputs:
+      - { name: label, label: "Its name", required: true }
+      - { name: description, label: "Its description" }
+      - { name: external_reference, label: "Your own reference for it" }
+      - { name: price_before_tax, label: "Its price before tax, as text such as 12.50", required: true }
+      - { name: vat_rate, label: "Its VAT rate's code, such as FR_200 for France's 20%", required: true }
+      - { name: unit, label: "Its unit, such as piece or hour" }
+      - { name: currency, label: "The currency, such as EUR" }
+      - { name: reference, label: "Your reference for it (a SKU)" }
+    send:
+      label: '{{ input.label }}'
+      description: '{{ input.description }}'
+      external_reference: '{{ input.external_reference }}'
+      price_before_tax: '{{ input.price_before_tax }}'
+      vat_rate: '{{ input.vat_rate }}'
+      unit: '{{ input.unit }}'
+      currency: '{{ input.currency }}'
+      reference: '{{ input.reference }}'
+    output: *product
+  update_product:
+    label: "Update a product"
+    description: "Changes a product's name, description, price or VAT rate."
+    write: true
+    method: PUT
+    path: '/api/external/v2/products/{{ input.id }}'
+    inputs:
+      - { name: id, label: "The product's id", required: true, kind: number }
+      - { name: label, label: "Its name" }
+      - { name: description, label: "Its description" }
+      - { name: external_reference, label: "Your own reference for it" }
+      - { name: price_before_tax, label: "Its price before tax, as text such as 12.50" }
+      - { name: vat_rate, label: "Its VAT rate's code, such as FR_200 for France's 20%" }
+      - { name: unit, label: "Its unit, such as piece or hour" }
+      - { name: currency, label: "The currency, such as EUR" }
+      - { name: reference, label: "Your reference for it (a SKU)" }
+    send:
+      label: '{{ input.label }}'
+      description: '{{ input.description }}'
+      external_reference: '{{ input.external_reference }}'
+      price_before_tax: '{{ input.price_before_tax }}'
+      vat_rate: '{{ input.vat_rate }}'
+      unit: '{{ input.unit }}'
+      currency: '{{ input.currency }}'
+      reference: '{{ input.reference }}'
+    output: *product
+  list_quotes:
+    label: "Find quotes"
+    description: "Quotes made for customers, all of them or those that meet conditions."
+    method: GET
+    path: "/api/external/v2/quotes"
+    inputs:
+      - { name: filter, label: "Conditions as JSON text, such as [{\"field\":\"date\",\"operator\":\"gteq\",\"value\":\"2026-01-01\"}]" }
+      - { name: sort, label: "The order: a field, with - before it for the largest or newest first, such as -id" }
+    query:
+      filter: '{{ input.filter }}'
+      sort: '{{ input.sort }}'
+      limit: "100"
+    items: value.items
+    next: "value.has_more == true ? {'cursor': value.next_cursor} : null"
+    output: &quote
+      id: number
+      label: text
+      quote_number: text
+      currency: text
+      amount: text
+      currency_amount: text
+      currency_amount_before_tax: text
+      exchange_rate: text
+      date: text
+      deadline: text
+      currency_tax: text
+      tax: text
+      language: text
+      status: text
+      discount: record
+      public_file_url: text
+      filename: text
+      special_mention: text
+      customer: record
+      invoice_line_sections: record
+      invoice_lines: record
+      linked_invoices: record
+      pdf_invoice_free_text: text
+      pdf_invoice_subject: text
+      pdf_description: text
+      quote_template: record
+      appendices: record
+      external_reference: text
+      archived_at: text
+      created_at: text
+      updated_at: text
+  get_quote:
+    label: "Look up a quote"
+    description: "One quote, by its id."
+    method: GET
+    path: '/api/external/v2/quotes/{{ input.id }}'
+    inputs: [{ name: id, label: "The quote's id", required: true, kind: number }]
+    output: *quote
+  list_transactions:
+    label: "Find bank transactions"
+    description: "The money in and out of the company's bank accounts, all of it or what meets conditions."
+    method: GET
+    path: "/api/external/v2/transactions"
+    inputs:
+      - { name: filter, label: "Conditions as JSON text, such as [{\"field\":\"date\",\"operator\":\"gteq\",\"value\":\"2026-01-01\"}]" }
+      - { name: sort, label: "The order: a field, with - before it for the largest or newest first, such as -id" }
+    query:
+      filter: '{{ input.filter }}'
+      sort: '{{ input.sort }}'
+      limit: "100"
+    items: value.items
+    next: "value.has_more == true ? {'cursor': value.next_cursor} : null"
+    output:
+      id: number
+      label: text
+      attachment_required: boolean
+      date: text
+      outstanding_balance: text
+      created_at: text
+      updated_at: text
+      archived_at: text
+      currency: text
+      currency_amount: text
+      amount: text
+      currency_fee: text
+      fee: text
+      journal: record
+      bank_account: record
+      pro_account_expense: record
+      customer: record
+      supplier: record
+      categories: list
+      matched_invoices: record
+      interbank_code: text
+  list_bank_accounts:
+    label: "List bank accounts"
+    description: "The company's bank accounts."
+    method: GET
+    path: "/api/external/v2/bank_accounts"
+    query:
+      limit: "100"
+    items: value.items
+    next: "value.has_more == true ? {'cursor': value.next_cursor} : null"
+    output:
+      id: number
+      name: text
+      currency: text
+      balance: text
+      created_at: text
+      updated_at: text
+      bank_establishment: record
+      journal: record
+      ledger_account: record
+  list_categories:
+    label: "List categories"
+    description: "The analytical categories invoices and transactions are sorted into."
+    method: GET
+    path: "/api/external/v2/categories"
+    query:
+      limit: "100"
+    items: value.items
+    next: "value.has_more == true ? {'cursor': value.next_cursor} : null"
+    output:
+      id: number
+      label: text
+      direction: text
+      created_at: text
+      updated_at: text
+      category_group: record
+      analytical_code: text
+      ledger_account: record
+triggers:
+  new_customer_invoice:
+    label: A new customer invoice
+    description: Each invoice or credit note made out to a customer, the newest asked for every few minutes.
+    poll:
+      action: list_customer_invoices
+      input: { sort: "-id" }
+      newest_first: true
+      id: string(item.id)
+      every: 5m
+  new_supplier_invoice:
+    label: A new supplier invoice
+    description: Each invoice received from a supplier, the newest asked for every few minutes.
+    poll:
+      action: list_supplier_invoices
+      input: { sort: "-id" }
+      newest_first: true
+      id: string(item.id)
+      every: 5m
+  new_customer:
+    label: A new customer
+    description: Each customer added, the newest asked for every few minutes.
+    poll:
+      action: list_customers
+      input: { sort: "-id" }
+      newest_first: true
+      id: string(item.id)
+      every: 5m

@@ -9,6 +9,9 @@
 //!   token is refreshed as it runs out.
 //! - **client credentials**: the credential's own client id and secret are traded for a token whenever one is needed.
 //!
+//! A service each customer runs at an address of their own (an instance, a server of one's own) is signed in to at
+//! the addresses the credential names, through the client registered there, which the credential holds.
+//!
 //! PKCE (S256) guards the code. The token is kept in the credential's `access_token`, `refresh_token` and
 //! `expires_at` (seconds since 1970).
 
@@ -49,20 +52,26 @@ pub fn pkce() -> Result<(String, String), String> {
     Ok((verifier, challenge))
 }
 
-/// Where a person is sent to sign in at the vendor, with the install's `client_id`.
+/// Where a person is sent to sign in at the vendor, with the client's id (the install's, or the credential's own);
+/// `credential` holds what the address names, when it names the credential's fields.
 pub fn authorize_url(
     oauth: &OAuth2,
+    credential: &Credential,
     client_id: &str,
     redirect_uri: &str,
     state: &str,
     challenge: &str,
 ) -> Result<String, String> {
-    let mut url = reqwest::Url::parse(&oauth.authorize).map_err(|e| e.to_string())?;
+    let address = match &oauth.authorize_named {
+        Some(named) => filled(named, oauth, credential, "sign-in")?,
+        None => oauth.authorize.clone(),
+    };
+    let mut url = reqwest::Url::parse(&address).map_err(|e| e.to_string())?;
     {
         let mut q = url.query_pairs_mut();
         q.append_pair("response_type", "code")
             .append_pair("client_id", client_id)
-            .append_pair("redirect_uri", redirect_uri)
+            .append_pair("redirect_uri", &redirect_of(oauth, credential, redirect_uri)?)
             .append_pair("state", state)
             .append_pair("code_challenge", challenge)
             .append_pair("code_challenge_method", "S256");
@@ -76,12 +85,51 @@ pub fn authorize_url(
     Ok(url.to_string())
 }
 
-/// Where a token is asked for: the sign-in's token address, filled in from the credential when it names its fields -
-/// and then only one of the app's hosts.
-fn token_url(oauth: &OAuth2, credential: &Credential) -> Result<String, String> {
-    let Some((template, hosts)) = &oauth.token_named else {
-        return Ok(oauth.token.clone());
+/// What the vendor is told to send the person back to: OpenDuct's `callback`, or what the sign-in gives in its place,
+/// eBay's RuName (the name under which the callback was registered with eBay), from the credential's fields - the
+/// install's registration among them.
+pub fn redirect_of(oauth: &OAuth2, credential: &Credential, callback: &str) -> Result<String, String> {
+    let Some(given) = &oauth.redirect_uri else {
+        return Ok(callback.to_owned());
     };
+    let fields: serde_json::Map<String, Json> = credential
+        .fields
+        .iter()
+        .map(|(k, v)| (k.clone(), Json::String(v.clone())))
+        .collect();
+    let names = [("credential".to_owned(), Value::from_json(&Json::Object(fields)))];
+    let null = Value::Null;
+    let uri = given.render(&Env {
+        value: &null,
+        message: &null,
+        names: &names,
+    })?;
+    if uri.trim().is_empty() {
+        return Err(
+            "its redirect_uri came empty: the install's registration with the vendor holds it (Settings)"
+                .to_owned(),
+        );
+    }
+    Ok(uri.trim().to_owned())
+}
+
+/// Where a token is asked for: the sign-in's token address, filled in from the credential when it names its fields.
+fn token_url(oauth: &OAuth2, credential: &Credential) -> Result<String, String> {
+    match &oauth.token_named {
+        Some(named) => filled(named, oauth, credential, "token"),
+        None => Ok(oauth.token.clone()),
+    }
+}
+
+/// An address that names the credential's fields, filled in: https (or this machine, for a stand-in), and only one
+/// of the app's hosts or the address the credential itself gives - so a field cannot send a secret, or the person
+/// who signs in, anywhere else. What is said of a refusal names the host, never a field's value beyond it.
+pub(super) fn filled(
+    template: &crate::template::Template,
+    oauth: &OAuth2,
+    credential: &Credential,
+    what: &str,
+) -> Result<String, String> {
     let fields: serde_json::Map<String, Json> = credential
         .fields
         .iter()
@@ -95,11 +143,22 @@ fn token_url(oauth: &OAuth2, credential: &Credential) -> Result<String, String> 
         names: &names,
     })?;
     let parsed = reqwest::Url::parse(&url)
-        .map_err(|_| "its token address is not an address: check its fields".to_owned())?;
+        .map_err(|_| format!("its {what} address is not an address: check its fields"))?;
     let host = parsed.host_str().unwrap_or_default();
-    if !secure_address(&parsed) || !hosts.iter().any(|h| host_matches(h, host)) {
+    let own = oauth
+        .own
+        .as_ref()
+        .and_then(|field| credential.fields.get(field))
+        .and_then(|given| reqwest::Url::parse(given.trim()).ok())
+        .is_some_and(|given| given.host_str().is_some_and(|h| h.eq_ignore_ascii_case(host)));
+    if !own && !oauth.hosts.iter().any(|h| host_matches(h, host)) {
         return Err(format!(
-            "its token address names {host}, which is not one of the app's hosts: check its fields"
+            "its {what} address names {host}, which is not one of the app's hosts: check its fields"
+        ));
+    }
+    if !secure_address(&parsed) {
+        return Err(format!(
+            "its {what} address is not an https:// address: check its fields"
         ));
     }
     Ok(url)
@@ -112,21 +171,48 @@ fn token_request(
     client_secret: &str,
     mut form: Vec<(&str, String)>,
 ) -> HttpRequest {
-    let mut headers = vec![("accept".to_owned(), "application/json".to_owned())];
+    let mut basic = None;
     if oauth.client_basic {
         let pair = format!("{client_id}:{client_secret}");
-        headers.push((
-            "authorization".to_owned(),
-            format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(pair)),
+        basic = Some(format!(
+            "Basic {}",
+            base64::engine::general_purpose::STANDARD.encode(pair)
         ));
     } else {
         form.push(("client_id", client_id.to_owned()));
         form.push(("client_secret", client_secret.to_owned()));
     }
-    let body: Vec<String> = form
-        .iter()
-        .map(|(k, v)| format!("{}={}", encoded(k), encoded(v)))
-        .collect();
+    let mut request = bare_token_request(url, form, oauth.json_body);
+    request
+        .headers
+        .extend(basic.map(|b| ("authorization".to_owned(), b)));
+    request
+}
+
+/// A request to a token address with `form` as its body, and no client beside it.
+/// The body is a form, as OAuth 2.0 says, or - for a vendor that takes nothing else - the same names and values as
+/// JSON (`token_body: json`).
+fn bare_token_request(url: String, form: Vec<(&str, String)>, json: bool) -> HttpRequest {
+    let headers = vec![("accept".to_owned(), "application/json".to_owned())];
+    let body = if json {
+        let fields: serde_json::Map<String, Json> = form
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), Json::String(v.clone())))
+            .collect();
+        (
+            "application/json".to_owned(),
+            Json::Object(fields).to_string().into_bytes(),
+        )
+    } else {
+        let pairs: Vec<String> = form
+            .iter()
+            .map(|(k, v)| format!("{}={}", encoded(k), encoded(v)))
+            .collect();
+        (
+            "application/x-www-form-urlencoded".to_owned(),
+            pairs.join("&").into_bytes(),
+        )
+    };
     HttpRequest {
         // Getting a token changes nothing at the vendor: a preview may ask for one.
         read: true,
@@ -134,10 +220,7 @@ fn token_request(
         url,
         headers,
         query: Vec::new(),
-        body: Some((
-            "application/x-www-form-urlencoded".to_owned(),
-            body.join("&").into_bytes(),
-        )),
+        body: Some(body),
         timeout: TIMEOUT,
     }
 }
@@ -155,27 +238,70 @@ fn encoded(text: &str) -> String {
     out
 }
 
-/// The request that trades a code for tokens, with the install's registration.
+/// The client a sign-in at the vendor goes through: the credential's own where the sign-in says so (a client
+/// registered at the instance), else the install's registration with the vendor.
+pub fn client(
+    sign_in: &SignIn,
+    credential: &Credential,
+    registration: Option<&Credential>,
+) -> Result<(String, String), String> {
+    if sign_in.oauth2.as_ref().is_some_and(|o| o.own_client) {
+        return Ok((credential.field("client_id"), credential.field("client_secret")));
+    }
+    let reg = registration.ok_or(
+        "this install has no registration with the vendor: an admin adds its client id and secret under Settings",
+    )?;
+    Ok((reg.field("client_id"), reg.field("client_secret")))
+}
+
+/// `credential` with what the install's registration holds beside its client (`oauth2.registration`), for the
+/// sign-in's text to read as it reads the credential's own fields. For this request only: it is kept nowhere.
+pub fn with_registration(
+    sign_in: &SignIn,
+    credential: &Credential,
+    registration: Option<&Credential>,
+) -> Credential {
+    let mut with = credential.clone();
+    let wanted = sign_in.oauth2.iter().flat_map(|o| &o.registration_fields);
+    // A test run reads no secret, and shows ••• where one would go; a real one sends nothing for what the install
+    // has not given.
+    let test = credential.kind == "test" || credential.fields.values().any(|v| v == MASK);
+    for field in wanted {
+        match registration.and_then(|r| r.fields.get(&field.name)) {
+            Some(value) => {
+                with.fields.insert(field.name.clone(), value.clone());
+            }
+            None if !test => {
+                with.fields.insert(field.name.clone(), String::new());
+            }
+            None => {}
+        }
+    }
+    with
+}
+
+/// The request that trades a code for tokens, with the client's id and secret ([`client`]).
 pub fn exchange(
     oauth: &OAuth2,
+    credential: &Credential,
     client_id: &str,
     client_secret: &str,
     code: &str,
     redirect_uri: &str,
     verifier: &str,
-) -> HttpRequest {
-    token_request(
+) -> Result<HttpRequest, String> {
+    Ok(token_request(
         oauth,
-        oauth.token.clone(),
+        token_url(oauth, credential)?,
         client_id,
         client_secret,
         vec![
             ("grant_type", "authorization_code".to_owned()),
             ("code", code.to_owned()),
-            ("redirect_uri", redirect_uri.to_owned()),
+            ("redirect_uri", redirect_of(oauth, credential, redirect_uri)?),
             ("code_verifier", verifier.to_owned()),
         ],
-    )
+    ))
 }
 
 /// Whether a credential of `sign_in` wants a token now: it has none, or it runs out within a minute. Never in a
@@ -218,20 +344,49 @@ pub fn refresh(
                 form,
             ))
         }
+        // The app asked for a token with what the credential holds, at an address checked as a token address is.
+        Grant::Login => {
+            let login = oauth.login.as_ref().ok_or("its sign-in asks for no token")?;
+            login.request(
+                filled(&login.url, oauth, credential, "sign-in")?,
+                &super::engine::credential_value(sign_in, credential),
+            )
+        }
+        // A token the sign-in signs itself, traded for an access token (RFC 7523): no client, no refresh token.
+        Grant::JwtBearer => {
+            let jwt = sign_in.jwt.as_ref().ok_or("its sign-in signs no token")?;
+            let assertion = jwt.make(
+                &super::engine::credential_value(sign_in, credential),
+                super::jwt::now(),
+            )?;
+            let mut form = vec![
+                (
+                    "grant_type",
+                    "urn:ietf:params:oauth:grant-type:jwt-bearer".to_owned(),
+                ),
+                ("assertion", assertion),
+            ];
+            if !oauth.scopes.is_empty() {
+                form.push(("scope", oauth.scopes.join(" ")));
+            }
+            Ok(bare_token_request(
+                token_url(oauth, credential)?,
+                form,
+                oauth.json_body,
+            ))
+        }
         Grant::AuthorizationCode => {
             let token = credential
                 .fields
                 .get("refresh_token")
                 .filter(|t| !t.is_empty())
                 .ok_or("its sign-in has run out: connect it again under Credentials")?;
-            let reg = registration.ok_or(
-                "this install has no registration with the vendor: an admin adds its client id and secret under Settings",
-            )?;
+            let (client_id, client_secret) = client(sign_in, credential, registration)?;
             Ok(token_request(
                 oauth,
-                oauth.token.clone(),
-                &reg.field("client_id"),
-                &reg.field("client_secret"),
+                token_url(oauth, credential)?,
+                &client_id,
+                &client_secret,
                 vec![
                     ("grant_type", "refresh_token".to_owned()),
                     ("refresh_token", token.clone()),
@@ -275,6 +430,36 @@ pub fn tokens(answer: &Value, before: &Credential) -> Result<BTreeMap<String, St
         .and_then(|e| e.as_u64().or_else(|| e.as_str().and_then(|s| s.parse().ok())));
     if let Some(secs) = lasts {
         out.insert("expires_at".to_owned(), (now() + secs).to_string());
+    }
+    Ok(out)
+}
+
+/// The fields a token answer gives a credential of `sign_in`: the token's own ([`tokens`]), and what the sign-in
+/// keeps of the answer beside it (`keep`: an address the account's requests go to), on connecting and on each
+/// renewal. A kept value the answer no longer gives stays as it was.
+pub fn tokens_of(
+    sign_in: &SignIn,
+    answer: &Value,
+    before: &Credential,
+) -> Result<BTreeMap<String, String>, String> {
+    if let Some(login) = sign_in.oauth2.as_ref().and_then(|o| o.login.as_ref()) {
+        return login.tokens(answer, now());
+    }
+    let mut out = tokens(answer, before)?;
+    let Some(oauth) = &sign_in.oauth2 else {
+        return Ok(out);
+    };
+    let body = match answer {
+        Value::Record(r) => r.get("body").cloned().unwrap_or(Value::Null),
+        _ => Value::Null,
+    };
+    for (field, expression) in &oauth.keep {
+        match expression.evaluate(&Env::of(&body)) {
+            Ok(Value::Null) | Err(_) => {}
+            Ok(kept) => {
+                out.insert(field.clone(), crate::template::as_text(&kept));
+            }
+        }
     }
     Ok(out)
 }
@@ -370,13 +555,13 @@ actions:
             e.contains("evil.example") && e.contains("not one of the app's hosts"),
             "{e}"
         );
-        // A person's sign-in at the vendor goes to the vendor's one address.
+        // A person's sign-in at the vendor's one address has no fields for an address to name.
         let person = text
             .replace("      - { name: shop, label: Shop }\n      - { name: client_id, label: Client id }\n      - { name: client_secret, label: Client secret, secret: true }\n", "")
             .replace("    fields:\n", "    fields: []\n")
             .replace("{ grant: client_credentials,", "{ authorize: \"https://pay.example/connect\",");
         let e = AppDef::parse(&person, "pay.yaml").unwrap_err();
-        assert!(e.contains("only a client_credentials sign-in"), "{e}");
+        assert!(e.contains("the sign-in has none"), "{e}");
     }
 
     #[test]
@@ -478,6 +663,7 @@ actions:
         assert_ne!(verifier, challenge);
         let url = authorize_url(
             sign_in.oauth2.as_ref().unwrap(),
+            &c,
             "cid",
             "https://flows.example.com/oauth/callback",
             "s",

@@ -1,0 +1,53 @@
+format: 2
+name: Switch Tasmota plugs off during peak tariff hours, and back on after
+description: >-
+  On weekdays at the start of your electricity tariff's peak window (17:00 here) the smart plugs you list - a
+  dryer, a water heater, a car charger - are switched off over MQTT, and at its end (21:00) back on. Each time, a
+  Telegram message says which plugs were switched and when they come back, so you know why the dryer stopped. The
+  plugs run Tasmota; each gets the command on cmnd/<its topic>/POWER, as Tasmota's own commands are sent. Nothing
+  is sent to a model. Needs: a Telegram credential called telegram (your bot, and the chat it writes to), and a
+  pipeline from the tasmota.power topic to your MQTT broker with topic "cmnd/{key}/POWER" (see the MQTT connector).
+category: Operations
+trigger:
+  # The start and the end of the peak window, on your own clock.
+  schedule: { every: weekday, at: ["17:00", "21:00"], timezone: Europe/Berlin }
+# What a test runs on: the run at the start of the window (16:00 UTC is 17:00 in Berlin).
+sample:
+  scheduled_at: "2026-12-04T16:00:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: each plug's Tasmota topic (its MQTT settings page) and what it powers.
+      plugs: >-
+        {{ [{ topic: "tasmota_7A21C3", name: "Dryer" }, { topic: "tasmota_19BE04", name: "Water heater" },
+        { topic: "tasmota_5D0F92", name: "Car charger" }] }}
+      peak_from: "{{ 17 }}"
+      peak_until: "{{ 21 }}"
+      # The same time zone as the trigger's.
+      timezone: '{{ "Europe/Berlin" }}'
+      telegram_chat: '{{ "-1001234567890" }}'
+  # Inside the peak window: off. Outside it: back on.
+  - name: window
+    set:
+      peak: >-
+        {{ And(hour(value.scheduled_at, steps.settings.timezone) >= steps.settings.peak_from,
+        hour(value.scheduled_at, steps.settings.timezone) < steps.settings.peak_until) }}
+      local_time: '{{ format_time(value.scheduled_at, "%H:%M", steps.settings.timezone) }}'
+  # Tasmota's Power command takes 0 (off) or 1 (on); the pipeline publishes it to cmnd/<topic>/POWER.
+  - name: switched
+    for_each:
+      items: "{{ steps.settings.plugs }}"
+      steps:
+        - name: command
+          topic: { name: tasmota.power, key: "{{ item.topic }}", value: "{{ If(steps.window.peak, 0, 1) }}" }
+  - name: told
+    telegram:
+      action: send
+      credential: telegram
+      chat_id: "{{ steps.settings.telegram_chat }}"
+      text: >-
+        {{ If(steps.window.peak,
+        "Peak tariff from " & steps.window.local_time & ": switched off " & Concat(steps.settings.plugs, name, ", ") &
+        ". They come back on at " & Text(steps.settings.peak_until) & ":00.",
+        "Peak tariff over at " & steps.window.local_time & ": switched back on " & Concat(steps.settings.plugs, name, ", ") & ".") }}
+    retry: { attempts: 3, wait: 30s }

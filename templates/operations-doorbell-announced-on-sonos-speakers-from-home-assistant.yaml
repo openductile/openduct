@@ -1,0 +1,61 @@
+format: 2
+name: An announcement on your Sonos speakers when someone is at the door
+description: >-
+  When the doorbell rings - Home Assistant sees the press and calls this workflow - your Sonos speakers play a short
+  announcement over the music: a recording for that door ("Someone is at the front door"), or the Sonos chime for a
+  door without one. It plays softly late in the evening and early in the morning and louder in the day, then the
+  music goes on. Useful in a shop's back room, a workshop or an office where the bell cannot be heard. A speaker
+  that is off or cannot play announcements is passed over, and the others still play. Nothing is sent to a model.
+  Needs: a Sonos credential called sonos, and in Home Assistant a rest_command that posts {"door": "Front door"} to
+  this workflow's address with its token as the Authorization header (Bearer), called from an automation on your
+  doorbell.
+category: Operations
+trigger:
+  # Left empty here: each workflow made from the template is given a token of its own.
+  webhook: { token: "" }
+# What a test runs on: the call Home Assistant's rest_command makes.
+sample:
+  door: Front door
+  entity_id: event.front_doorbell
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the speakers that announce (ids from Sonos's List speakers), a recording for each
+      # door (an MP3 or WAV your speakers can reach, such as one in Home Assistant's www folder), the quiet hours and
+      # your time zone.
+      speakers: '{{ ["RINCON_EXAMPLE0001400", "RINCON_EXAMPLE0002400"] }}'
+      recordings: '{{ {"front door": "https://ha.example/local/sounds/front-door.mp3", "back door": "https://ha.example/local/sounds/back-door.mp3"} }}'
+      quiet_from: "{{ 21 }}"
+      quiet_until: "{{ 8 }}"
+      timezone: '{{ "Europe/London" }}'
+  - name: announcement
+    set:
+      door: '{{ Lower(Coalesce(value.door, "door")) }}'
+      hour: '{{ Value(format_time(Now(), "%H", steps.settings.timezone)) }}'
+  - name: clip
+    set:
+      text: '{{ Left("Someone is at the " & steps.announcement.door, 64) }}'
+      volume: '{{ If(Or(steps.announcement.hour >= steps.settings.quiet_from, steps.announcement.hour < steps.settings.quiet_until), 15, 35) }}'
+      url: "{{ get(steps.settings.recordings, steps.announcement.door) }}"
+  - name: speakers
+    for_each:
+      items: "{{ steps.settings.speakers }}"
+      steps:
+        - name: played
+          sonos:
+            action: play_clip
+            credential: sonos
+            player_id: "{{ item }}"
+            name: "{{ steps.clip.text }}"
+            url: "{{ steps.clip.url }}"
+            volume: "{{ steps.clip.volume }}"
+            high_priority: true
+          retry: { attempts: 3, wait: 2s }
+          on_error: continue
+  - name: answered
+    respond:
+      status: 200
+      body:
+        announced: "{{ steps.clip.text }}"
+        volume: "{{ steps.clip.volume }}"
+        speakers: "{{ CountRows(Filter(steps.speakers, IsBlank(played.error))) }}"

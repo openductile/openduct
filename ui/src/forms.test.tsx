@@ -98,6 +98,23 @@ describe("the steps that wait", () => {
     expect(screen.getAllByText(/links\.<this step>/).length).toBeGreaterThan(0);
   });
 
+  it("an approval names who alone may answer it: addresses as a list, a formula as it is", () => {
+    const seen: unknown[] = [];
+    render(
+      <Holding start={{ title: "Deploy?" } as unknown} seen={seen}>
+        {(body, set) => <FormStepBody kind="approval" fields={body as Record<string, unknown>} setBody={set} />}
+      </Holding>,
+    );
+    const box = screen.getByLabelText(/Only these people may answer/);
+    fireEvent.change(box, { target: { value: "lead@example.com, ops@example.com" } });
+    expect(seen.at(-1)).toEqual({ title: "Deploy?", approvers: ["lead@example.com", "ops@example.com"] });
+    expect((box as HTMLInputElement).value).toBe("lead@example.com, ops@example.com");
+    fireEvent.change(box, { target: { value: "{{ settings.approvers }}" } });
+    expect(seen.at(-1)).toEqual({ title: "Deploy?", approvers: "{{ settings.approvers }}" });
+    fireEvent.change(box, { target: { value: "" } });
+    expect(seen.at(-1)).toEqual({ title: "Deploy?" });
+  });
+
   it("a wait is a while, a time or a call to its address", () => {
     const seen: unknown[] = [];
     render(<Holding start={"10s" as unknown} seen={seen}>{(body, set) => <WaitBody body={body} setBody={set} />}</Holding>);
@@ -106,7 +123,7 @@ describe("the steps that wait", () => {
     fireEvent.change(screen.getByDisplayValue("the step fails"), { target: { value: "continue" } });
     expect(seen.at(-1)).toEqual({ webhook: true, timeout: "1d", on_timeout: "continue" });
     fireEvent.click(screen.getByRole("radio", { name: "Until a time" }));
-    expect(seen.at(-1)).toEqual({ until: "value.at" });
+    expect(seen.at(-1)).toEqual({ until: "{{ value.at }}" });
     fireEvent.click(screen.getByRole("radio", { name: "A while" }));
     fireEvent.change(screen.getByPlaceholderText("10s, 5m, 2d"), { target: { value: "2d" } });
     expect(seen.at(-1)).toBe("2d");

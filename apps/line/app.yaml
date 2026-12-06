@@ -1,0 +1,237 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# LINE Messaging API: written by hand from LINE's own API descriptions, messaging-api.yml and webhook.yml of
+# https://github.com/line/line-openapi at commit 967498a4e192914679ad0571d5845b29aa9755de (Apache-2.0), and its API
+# reference, https://developers.line.biz/en/reference/messaging-api/.
+app: line
+name: LINE
+category: messaging
+description: "Messages to people, groups and all friends of a LINE Official Account, answers to what they write, and their profiles."
+docs: "https://developers.line.biz/en/reference/messaging-api/"
+hosts: [api.line.me]
+base_url: "https://api.line.me"
+sign_in:
+  - id: line
+    label: "A channel access token"
+    fields:
+      - { name: channel_access_token, label: "The channel access token (LINE Developers console, the channel's Messaging API tab)", secret: true }
+      - { name: channel_secret, label: "The channel secret (Basic settings tab), to take what LINE sends in", secret: true, optional: true }
+    headers: { Authorization: "Bearer {{ credential.channel_access_token }}" }
+error: >-
+  status < 400 || !has(value.message) ? null
+  : value.message + (has(value.details) && size(value.details) > 0 ? ': ' + value.details.map(d, d.message).join('; ') : '')
+default_action: send_message
+actions:
+  send_message:
+    label: "Send a message"
+    description: "A text to one person, group or room, at any time (it counts toward the month's messages)."
+    write: true
+    method: POST
+    path: /v2/bot/message/push
+    inputs:
+      - &to { name: to, label: "To: the id of the person (U...), group (C...) or room (R...)", required: true }
+      - { name: text, label: "The message", required: true }
+      - &silent { name: silent, label: "Do not ring or buzz the person's phone", kind: boolean }
+    send:
+      to: "{{ input.to }}"
+      messages: [{ type: text, text: "{{ input.text }}" }]
+      notificationDisabled: "{{ input.silent }}"
+    output: &sent { sentMessages: list }
+  send_image:
+    label: "Send a picture"
+    description: "A picture, by its address, to one person, group or room."
+    write: true
+    method: POST
+    path: /v2/bot/message/push
+    inputs:
+      - *to
+      - { name: image_url, label: "The picture's address (https, JPEG or PNG)", required: true }
+      - { name: preview_url, label: "A small copy's address for the chat list (the picture itself when empty)" }
+      - *silent
+    send:
+      to: "{{ input.to }}"
+      messages:
+        - type: image
+          originalContentUrl: "{{ input.image_url }}"
+          previewImageUrl: "{{ has(input.preview_url) && input.preview_url != null ? input.preview_url : input.image_url }}"
+      notificationDisabled: "{{ input.silent }}"
+    output: *sent
+  send_messages:
+    label: "Send messages of any kind"
+    description: "Up to five messages at once as LINE writes them - stickers, places, buttons, Flex layouts - to one person, group or room."
+    write: true
+    method: POST
+    path: /v2/bot/message/push
+    inputs:
+      - *to
+      - { name: messages, label: "The messages, as a list of LINE message records (each with its type)", required: true, kind: list }
+      - *silent
+    send: { to: "{{ input.to }}", messages: "{{ input.messages }}", notificationDisabled: "{{ input.silent }}" }
+    output: *sent
+  reply:
+    label: "Answer a message"
+    description: "Answers what someone just wrote, with the reply token that came with it; free, and good for a minute or so."
+    write: true
+    method: POST
+    path: /v2/bot/message/reply
+    inputs:
+      - { name: reply_token, label: "The reply token of the message being answered", required: true }
+      - { name: text, label: "The answer (this, or messages)" }
+      - { name: messages, label: "Or up to five messages as LINE writes them, as a list", kind: list }
+      - *silent
+    send:
+      replyToken: "{{ input.reply_token }}"
+      messages: "{{ has(input.messages) && input.messages != null ? input.messages : [{'type': 'text', 'text': input.text}] }}"
+      notificationDisabled: "{{ input.silent }}"
+    output: *sent
+  send_to_many:
+    label: "Send a message to several people"
+    description: "The same text to up to 500 people at once, by their ids."
+    write: true
+    method: POST
+    path: /v2/bot/message/multicast
+    inputs:
+      - { name: to, label: "To: the people's ids, as a list (not groups or rooms)", required: true, kind: list }
+      - { name: text, label: "The message", required: true }
+      - *silent
+    send:
+      to: "{{ input.to }}"
+      messages: [{ type: text, text: "{{ input.text }}" }]
+      notificationDisabled: "{{ input.silent }}"
+    result: "{'sent': true}"
+    output: { sent: boolean }
+  broadcast:
+    label: "Send a message to all friends"
+    description: "The same text to everyone who has added the account as a friend."
+    write: true
+    method: POST
+    path: /v2/bot/message/broadcast
+    inputs:
+      - { name: text, label: "The message", required: true }
+      - *silent
+    send:
+      messages: [{ type: text, text: "{{ input.text }}" }]
+      notificationDisabled: "{{ input.silent }}"
+    result: "{'sent': true}"
+    output: { sent: boolean }
+  show_typing:
+    label: "Show that an answer is coming"
+    description: "Shows the moving dots in a one-to-one chat for a few seconds, while a workflow works out its answer."
+    write: true
+    method: POST
+    path: /v2/bot/chat/loading/start
+    inputs:
+      - { name: chat_id, label: "The person's id (U...)", required: true }
+      - { name: seconds, label: "For how many seconds (5 to 60, in fives)", kind: number }
+    send: { chatId: "{{ input.chat_id }}", loadingSeconds: "{{ input.seconds }}" }
+    result: "{'shown': true}"
+    output: { shown: boolean }
+  get_profile:
+    label: "Look up a person"
+    description: "The name, picture, status line and language of someone who added the account as a friend."
+    method: GET
+    path: "/v2/bot/profile/{{ input.user_id }}"
+    inputs:
+      - &user_id { name: user_id, label: "The person's id (U...)", required: true }
+    output: { userId: text, displayName: text, pictureUrl: text, statusMessage: text, language: text }
+  list_followers:
+    label: "List friends"
+    description: "The ids of everyone who added the account as a friend (verified and premium accounts only)."
+    method: GET
+    path: /v2/bot/followers/ids
+    items: "value.userIds.map(u, {'userId': u})"
+    next: &next "has(value.next) && value.next != null && value.next != '' ? {'start': value.next} : null"
+    max_pages: 50
+    output: { userId: text }
+  get_account:
+    label: "Look up the account"
+    description: "The Official Account's own name, ids and picture, and how it answers chats."
+    method: GET
+    path: /v2/bot/info
+    output: { userId: text, basicId: text, premiumId: text, displayName: text, pictureUrl: text, chatMode: text, markAsReadMode: text }
+  get_group:
+    label: "Look up a group"
+    description: "A group chat the account is in: its name and picture."
+    method: GET
+    path: "/v2/bot/group/{{ input.group_id }}/summary"
+    inputs:
+      - &group_id { name: group_id, label: "The group's id (C...)", required: true }
+    output: { groupId: text, groupName: text, pictureUrl: text }
+  count_group_members:
+    label: "Count a group's members"
+    description: "How many people are in a group chat the account is in."
+    method: GET
+    path: "/v2/bot/group/{{ input.group_id }}/members/count"
+    inputs: [*group_id]
+    output: { count: number }
+  list_group_members:
+    label: "List a group's members"
+    description: "The ids of the people in a group chat (verified and premium accounts only)."
+    method: GET
+    path: "/v2/bot/group/{{ input.group_id }}/members/ids"
+    inputs: [*group_id]
+    items: "value.memberIds.map(u, {'userId': u})"
+    next: *next
+    max_pages: 50
+    output: { userId: text }
+  get_group_member:
+    label: "Look up a group's member"
+    description: "The name and picture of someone in a group chat, friend of the account or not."
+    method: GET
+    path: "/v2/bot/group/{{ input.group_id }}/member/{{ input.user_id }}"
+    inputs: [*group_id, *user_id]
+    output: { userId: text, displayName: text, pictureUrl: text }
+  leave_group:
+    label: "Leave a group"
+    description: "Takes the account out of a group chat."
+    write: true
+    method: POST
+    path: "/v2/bot/group/{{ input.group_id }}/leave"
+    body: none
+    inputs: [*group_id]
+    result: "{'left': true}"
+    output: { left: boolean }
+  get_quota:
+    label: "Look up the month's message limit"
+    description: "How many messages the account may send this month, if its plan has a limit."
+    method: GET
+    path: /v2/bot/message/quota
+    output: { type: text, value: number }
+  get_quota_used:
+    label: "Look up the messages sent this month"
+    description: "How many messages have counted toward this month's limit so far."
+    method: GET
+    path: /v2/bot/message/quota/consumption
+    output: { totalUsage: number }
+triggers:
+  message_received:
+    label: "A message received"
+    description: "Each message someone writes to the account, or in a group it is in, as it happens - with the token to answer it."
+    webhook:
+      signature: &signature { header: x-line-signature, encoding: base64 }
+      secret: channel_secret
+      # LINE checks the address with a signed delivery of no events: it is answered, and nothing runs.
+      id: &delivery "size(value.events) > 0 ? value.events[0].webhookEventId : 'check-' + value.destination"
+      events: "value.events.filter(e, e.type == 'message')"
+      setup: &setup >-
+        In the LINE Developers console, the channel's Messaging API tab: put the workflow's address as the Webhook
+        URL and turn Use webhook on. Put the channel secret (Basic settings tab) in the credential. A channel has
+        one webhook address: to start several workflows from it, use the trigger for anything and branch.
+  new_friend:
+    label: "A new friend"
+    description: "Each person who adds the account as a friend, or unblocks it, as it happens."
+    webhook:
+      signature: *signature
+      secret: channel_secret
+      id: *delivery
+      events: "value.events.filter(e, e.type == 'follow')"
+      setup: *setup
+  event:
+    label: "Anything LINE sends"
+    description: "Every event of the channel - messages, friends added and lost, groups joined, buttons pressed - as it happens."
+    webhook:
+      signature: *signature
+      secret: channel_secret
+      id: *delivery
+      events: value.events
+      setup: *setup

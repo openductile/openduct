@@ -1,0 +1,61 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Grafana Loki: written by hand from Loki's HTTP API reference (docs/sources/reference/loki-http-api.md of
+# github.com/grafana/loki, read 2026-12-04): authentication by deployment (none, X-Scope-OrgID, or HTTP basic for
+# Grafana Cloud), GET /loki/api/v1/query (instant, metric queries) and /loki/api/v1/query_range (query, limit, since,
+# start, end, direction), and the vector and streams answers.
+format: 2
+app: loki
+name: Grafana Loki
+category: monitoring
+description: "Logs in Grafana Loki - your own or Grafana Cloud's: counts and rates from a metric query, and log lines over a time."
+docs: "https://grafana.com/docs/loki/latest/reference/loki-http-api/"
+base_url_field: address
+sign_in:
+  - id: loki
+    label: "Your own Loki"
+    fields:
+      - { name: address, label: "Loki's address, such as https://loki.example.com (its query frontend)" }
+      - { name: tenant, label: "The tenant (X-Scope-OrgID), when Loki runs with several", optional: true }
+    headers: { X-Scope-OrgID: "{{ credential.tenant }}" }
+  - id: loki_cloud
+    label: "Grafana Cloud Logs (or Grafana Enterprise Logs)"
+    fields:
+      - { name: address, label: "The Loki URL from the Cloud Portal, such as https://logs-prod-012.grafana.net" }
+      - { name: user, label: "The Loki instance id (User in the Cloud Portal), or the tenant name" }
+      - { name: token, label: "An access policy token with logs:read", secret: true }
+    basic: { username: "{{ credential.user }}", password: "{{ credential.token }}" }
+# Loki answers a bad query with plain text (400), or {status: error, error}.
+error: "status < 400 ? null : (type(value) == string ? value : (type(value) == map && has(value.error) ? string(value.error) : null))"
+actions:
+  metric_query:
+    label: "Count or rate from logs"
+    description: >-
+      A LogQL metric query at one time (now by default) - such as sum by (service_name)
+      (count_over_time({env="production"} |~ "error" [1h])) - each series with its labels and value.
+    method: GET
+    path: /loki/api/v1/query
+    inputs:
+      - { name: query, label: "The LogQL metric query", required: true }
+      - { name: time, label: "At this time (RFC 3339, such as 2026-12-04T10:00:00Z); now when not given" }
+    query:
+      query: "{{ input.query }}"
+      time: "{{ input.time }}"
+    items: "value.data.result.map(r, {'labels': r.metric, 'value': double(r.value[1]), 'at': r.value[0]})"
+    output: { labels: record, value: number, at: number }
+  log_lines:
+    label: "Log lines"
+    description: "The log lines a LogQL query finds over a time - the last hour by default - stream by stream (each with its labels), newest first, up to 5,000."
+    method: GET
+    path: /loki/api/v1/query_range
+    inputs:
+      - { name: query, label: "The LogQL log query, such as {service_name=\"checkout\"} |= \"error\"", required: true }
+      - { name: since, label: "How far back: 15m, 1h, 24h (1h when not given)" }
+      - { name: limit, label: "At most this many lines (100 when not given; at most 5000)", kind: number }
+    query:
+      query: "{{ input.query }}"
+      since: "{{ input.since }}"
+      limit: "{{ input.limit }}"
+      direction: backward
+    items: "value.data.result.map(s, {'labels': s.stream, 'lines': s.values.map(v, v[1]), 'times': s.values.map(v, v[0])})"
+    output: { labels: record, lines: list, times: list }

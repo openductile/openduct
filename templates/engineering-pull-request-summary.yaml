@@ -1,3 +1,4 @@
+format: 2
 name: Each new pull request, summed up for reviewers in Slack
 description: >-
   Point a GitHub repository's webhook (pull requests, as JSON) at this workflow's address, with its token added. When
@@ -26,7 +27,8 @@ sample:
   repository:
     full_name: your-company/shop
 steps:
-  - where: (value.action == 'opened' || value.action == 'ready_for_review') && value.pull_request.draft == false
+  - where: >-
+      {{ And(Or(value.action = "opened", value.action = "ready_for_review"), value.pull_request.draft = false) }}
   - name: diff
     http:
       url: "https://api.github.com/repos/{{ value.repository.full_name }}/pulls/{{ value.number }}"
@@ -47,10 +49,10 @@ steps:
     retry: { attempts: 3, wait: 15s }
   - name: size
     set:
-      large: size(steps.diff.body) > 60000
+      large: '{{ Len(steps.diff.body) > 60000 }}'
   - name: summary
     if:
-      when: "!steps.size.large"
+      when: '{{ Not(steps.size.large) }}'
       then:
         - name: written
           ai:
@@ -72,5 +74,5 @@ steps:
       channel: "#code-review"
       text: |-
         <{{ value.pull_request.html_url }}|#{{ value.number }} {{ value.pull_request.title }}> by {{ value.pull_request.user.login }} (+{{ value.pull_request.additions }} -{{ value.pull_request.deletions }}, {{ value.pull_request.changed_files }} files)
-        {{ steps.size.large ? 'Too large to sum up here: please read it in GitHub.' : steps.written.text }}
+        {{ If(steps.size.large, "Too large to sum up here: please read it in GitHub.", steps.written.text) }}
     retry: { attempts: 3, wait: 10s }

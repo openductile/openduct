@@ -1,0 +1,383 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Hostinger: made by `openduct app from-openapi` from Hostinger's own API description - github.com/hostinger/api at
+# a285dc306fca, openapi.json (Hostinger API 5.1.0, OpenAPI 3.0; the repository names no licence) - then finished by
+# hand: names, labels and descriptions are our own words.
+format: 2
+app: hostinger
+name: Hostinger
+category: infrastructure
+description: "Domains, DNS records, virtual servers (VPS), websites and subscriptions of a Hostinger account."
+docs: "https://developers.hostinger.com/"
+hosts: [developers.hostinger.com]
+base_url: "https://developers.hostinger.com"
+sign_in:
+  - id: hostinger
+    label: "An API token"
+    fields: [{ name: token, label: "The API token (Hostinger panel: Account → API)", secret: true }]
+    headers: { Authorization: 'Bearer {{ credential.token }}' }
+error: "status >= 400 && value != null && has(value.message) ? value.message : null"
+default_action: list_domains
+actions:
+  list_subscriptions:
+    label: "List subscriptions"
+    description: "Everything the account pays for - each plan, its price, when it runs out and whether it renews by itself."
+    method: GET
+    path: "/api/billing/v1/subscriptions"
+    items: value
+    output:
+      id: text
+      name: text
+      status: text
+      billing_period: number
+      billing_period_unit: text
+      currency_code: text
+      total_price: number
+      renewal_price: number
+      is_auto_renewed: boolean
+      created_at: text
+      expires_at: text
+      next_billing_at: text
+  list_domains:
+    label: "List domains"
+    description: "The domains the account holds, with their status and when each runs out."
+    method: GET
+    path: "/api/domains/v1/portfolio"
+    items: value
+    output:
+      id: number
+      domain: text
+      type: text
+      status: text
+      created_at: text
+      expires_at: text
+      verification: record
+  list_websites:
+    label: "List websites"
+    description: "The websites hosted in the account - by user name, order, domain or whether they are on; every page."
+    method: GET
+    path: "/api/hosting/v1/websites"
+    inputs:
+      - { name: username, label: "Only this hosting user's" }
+      - { name: order_id, label: "Only this order's, by its id", kind: number }
+      - { name: is_enabled, label: "Only those that are on (or off)", kind: boolean }
+      - { name: domain, label: "Only those whose domain holds this text" }
+    query:
+      username: '{{ input.username }}'
+      order_id: '{{ input.order_id }}'
+      is_enabled: '{{ input.is_enabled }}'
+      domain: '{{ input.domain }}'
+      per_page: "100"
+    items: value.data
+    next: "size(value.data) < 100 ? null : {'page': (page == null ? 1 : int(page['page'])) + 1}"
+    output:
+      domain: text
+      vhost_type: text
+      is_enabled: boolean
+      username: text
+      client_id: number
+      order_id: number
+      created_at: text
+      root_directory: text
+      parent_domain: text
+      website_type: text
+      horizons_uuid: text
+  list_virtual_machines:
+    label: "List servers"
+    description: "The virtual servers (VPS) in the account, with their state, size and addresses."
+    method: GET
+    path: "/api/vps/v1/virtual-machines"
+    items: value
+    output:
+      id: number
+      firewall_group_id: number
+      subscription_id: text
+      data_center_id: number
+      plan: text
+      hostname: text
+      state: text
+      actions_lock: text
+      cpus: number
+      memory: number
+      disk: number
+      bandwidth: number
+      ns1: text
+      ns2: text
+      ipv4: list
+      ipv6: list
+      template: record
+      created_at: text
+  list_virtual_machine_actions:
+    label: "List what was done to a server"
+    description: "The actions carried out on one virtual server - starts, stops, restores - with how each ended; every page."
+    method: GET
+    path: '/api/vps/v1/virtual-machines/{{ input.virtual_machine_id }}/actions'
+    inputs: [{ name: virtual_machine_id, label: "The server's id (List servers gives it)", required: true, kind: number }]
+    items: value.data
+    next: "size(value.data) == 0 ? null : {'page': (page == null ? 1 : int(page['page'])) + 1}"
+    output: { id: number, name: text, state: text, created_at: text, updated_at: text }
+  list_virtual_machine_backups:
+    label: "List a server's backups"
+    description: "The backups kept of one virtual server; every page."
+    method: GET
+    path: '/api/vps/v1/virtual-machines/{{ input.virtual_machine_id }}/backups'
+    inputs: [{ name: virtual_machine_id, label: "The server's id (List servers gives it)", required: true, kind: number }]
+    items: value.data
+    next: "size(value.data) == 0 ? null : {'page': (page == null ? 1 : int(page['page'])) + 1}"
+    output: { id: number, size: number, restore_time: number, location: text, created_at: text }
+  list_dns_records:
+    label: "List a domain's DNS records"
+    description: "Every DNS record of a domain, grouped by name and type."
+    method: GET
+    path: '/api/dns/v1/zones/{{ input.domain }}'
+    inputs: [{ name: domain, label: "The domain, such as shop.example", required: true }]
+    items: value
+    output: { name: text, type: text, ttl: number, records: list }
+  get_domain:
+    label: "Look up a domain"
+    description: "One domain - its status, name servers, locks, contacts and when it runs out."
+    method: GET
+    path: '/api/domains/v1/portfolio/{{ input.domain }}'
+    inputs: [{ name: domain, label: "The domain, such as shop.example", required: true }]
+    output:
+      domain: text
+      status: text
+      message: text
+      is_privacy_protection_allowed: boolean
+      is_privacy_protected: boolean
+      is_lockable: boolean
+      is_locked: boolean
+      name_servers: record
+      child_name_servers: list
+      domain_contacts: record
+      created_at: text
+      updated_at: text
+      "60_days_lock_expires_at": text
+      registered_at: text
+      expires_at: text
+      contact_verification: record
+  get_virtual_machine:
+    label: "Look up a server"
+    description: "One virtual server - its state, size, addresses and what it runs."
+    method: GET
+    path: '/api/vps/v1/virtual-machines/{{ input.virtual_machine_id }}'
+    inputs: [{ name: virtual_machine_id, label: "The server's id (List servers gives it)", required: true, kind: number }]
+    output:
+      id: number
+      firewall_group_id: number
+      subscription_id: text
+      data_center_id: number
+      plan: text
+      hostname: text
+      state: text
+      actions_lock: text
+      cpus: number
+      memory: number
+      disk: number
+      bandwidth: number
+      ns1: text
+      ns2: text
+      ipv4: list
+      ipv6: list
+      template: record
+      created_at: text
+  create_snapshot:
+    label: "Take a snapshot of a server"
+    description: "A snapshot of a virtual server as it is now, in place of the one before."
+    write: true
+    method: POST
+    path: '/api/vps/v1/virtual-machines/{{ input.virtual_machine_id }}/snapshot'
+    body: none
+    inputs: [{ name: virtual_machine_id, label: "The server's id (List servers gives it)", required: true, kind: number }]
+    output: { id: number, name: text, state: text, created_at: text, updated_at: text }
+  enable_auto_renewal:
+    label: "Turn on auto-renewal"
+    description: "A subscription renews by itself from now on."
+    write: true
+    method: PATCH
+    path: '/api/billing/v1/subscriptions/{{ input.subscription_id }}/auto-renewal/enable'
+    body: none
+    inputs: [{ name: subscription_id, label: "The subscription's id (List subscriptions gives it)", required: true }]
+    output:
+      id: text
+      name: text
+      status: text
+      billing_period: number
+      billing_period_unit: text
+      currency_code: text
+      total_price: number
+      renewal_price: number
+      is_auto_renewed: boolean
+      created_at: text
+      expires_at: text
+      next_billing_at: text
+  update_dns_records:
+    label: "Change a domain's DNS records"
+    description: "DNS records added to a domain, or put in place of those with the same name and type."
+    write: true
+    method: PUT
+    path: '/api/dns/v1/zones/{{ input.domain }}'
+    inputs:
+      - { name: domain, label: "The domain, such as shop.example", required: true }
+      - { name: overwrite, label: "Put them in place of the records with the same name and type (otherwise they are added)", kind: boolean }
+      - { name: zone, label: "The records: a list of {name, type, ttl, records: [{content}]}", required: true, kind: list }
+    send: { overwrite: '{{ input.overwrite }}', zone: '{{ input.zone }}' }
+    output: { message: text }
+  lock_domain:
+    label: "Lock a domain"
+    description: "A domain is locked, so it cannot be moved to another registrar."
+    write: true
+    method: PUT
+    path: '/api/domains/v1/portfolio/{{ input.domain }}/domain-lock'
+    body: none
+    inputs: [{ name: domain, label: "The domain, such as shop.example", required: true }]
+    output: { message: text }
+  set_nameservers:
+    label: "Set a domain's name servers"
+    description: "The name servers a domain points to - two at least, four at most."
+    write: true
+    method: PUT
+    path: '/api/domains/v1/portfolio/{{ input.domain }}/nameservers'
+    inputs:
+      - { name: domain, label: "The domain, such as shop.example", required: true }
+      - { name: ns1, label: "The first name server", required: true }
+      - { name: ns2, label: "The second", required: true }
+      - { name: ns3, label: "A third" }
+      - { name: ns4, label: "A fourth" }
+    send: { ns1: '{{ input.ns1 }}', ns2: '{{ input.ns2 }}', ns3: '{{ input.ns3 }}', ns4: '{{ input.ns4 }}' }
+    output: { message: text }
+  get_virtual_machine_metrics:
+    label: "Look up a server's load"
+    description: "How busy a virtual server was over a time - processor, memory, disk, traffic and uptime."
+    method: GET
+    path: '/api/vps/v1/virtual-machines/{{ input.virtual_machine_id }}/metrics'
+    inputs:
+      - { name: virtual_machine_id, label: "The server's id (List servers gives it)", required: true, kind: number }
+      - { name: date_from, label: "From this time, such as 2026-11-01T00:00:00Z", required: true }
+      - { name: date_to, label: "To this time", required: true }
+    query: { date_from: '{{ input.date_from }}', date_to: '{{ input.date_to }}' }
+    output:
+      cpu_usage: record
+      ram_usage: record
+      disk_space: record
+      outgoing_traffic: record
+      incoming_traffic: record
+      uptime: record
+  check_domain_availability:
+    label: "Check whether a domain is free"
+    description: "Whether a name can be registered, under one ending or several, with other names suggested if asked."
+    method: POST
+    path: "/api/domains/v1/availability"
+    inputs:
+      - { name: domain, label: "The name to check, without its ending", required: true }
+      - { name: tlds, label: "The endings to check, without the dot (a list, such as com and net)", required: true, kind: list }
+      - { name: with_alternatives, label: "Suggest other names too (with one ending only)", kind: boolean }
+    send:
+      domain: '{{ input.domain }}'
+      tlds: '{{ input.tlds }}'
+      with_alternatives: '{{ input.with_alternatives }}'
+    items: value
+    output: { domain: text, is_available: boolean, is_alternative: boolean, is_premium: boolean, restriction: text }
+  reset_dns_records:
+    label: "Reset a domain's DNS records"
+    description: "A domain's DNS records are put back to Hostinger's defaults."
+    write: true
+    method: POST
+    path: '/api/dns/v1/zones/{{ input.domain }}/reset'
+    inputs:
+      - { name: domain, label: "The domain, such as shop.example", required: true }
+      - { name: sync, label: "Wait until it is done", kind: boolean }
+      - { name: reset_email_records, label: "Reset the e-mail records too", kind: boolean }
+      - { name: whitelisted_record_types, label: "Record types to leave as they are (a list, such as MX and TXT)", kind: list }
+    send:
+      sync: '{{ input.sync }}'
+      reset_email_records: '{{ input.reset_email_records }}'
+      whitelisted_record_types: '{{ input.whitelisted_record_types }}'
+    output: { message: text }
+  validate_dns_records:
+    label: "Check DNS records before changing them"
+    description: "Whether a set of DNS records would be accepted for a domain; nothing is changed."
+    write: true
+    method: POST
+    path: '/api/dns/v1/zones/{{ input.domain }}/validate'
+    inputs:
+      - { name: domain, label: "The domain, such as shop.example", required: true }
+      - { name: overwrite, label: "Put them in place of the records with the same name and type (otherwise they are added)", kind: boolean }
+      - { name: zone, label: "The records: a list of {name, type, ttl, records: [{content}]}", required: true, kind: list }
+    send: { overwrite: '{{ input.overwrite }}', zone: '{{ input.zone }}' }
+    output: { message: text }
+  restart_virtual_machine:
+    label: "Restart a server"
+    description: "A virtual server is stopped and started again."
+    write: true
+    method: POST
+    path: '/api/vps/v1/virtual-machines/{{ input.virtual_machine_id }}/restart'
+    body: none
+    inputs: [{ name: virtual_machine_id, label: "The server's id (List servers gives it)", required: true, kind: number }]
+    output: { id: number, name: text, state: text, created_at: text, updated_at: text }
+  restore_snapshot:
+    label: "Put a server back to its snapshot"
+    description: "A virtual server is put back as it was when its snapshot was taken."
+    write: true
+    method: POST
+    path: '/api/vps/v1/virtual-machines/{{ input.virtual_machine_id }}/snapshot/restore'
+    body: none
+    inputs: [{ name: virtual_machine_id, label: "The server's id (List servers gives it)", required: true, kind: number }]
+    output: { id: number, name: text, state: text, created_at: text, updated_at: text }
+  start_virtual_machine:
+    label: "Start a server"
+    description: "A virtual server that is off is started."
+    write: true
+    method: POST
+    path: '/api/vps/v1/virtual-machines/{{ input.virtual_machine_id }}/start'
+    body: none
+    inputs: [{ name: virtual_machine_id, label: "The server's id (List servers gives it)", required: true, kind: number }]
+    output: { id: number, name: text, state: text, created_at: text, updated_at: text }
+  stop_virtual_machine:
+    label: "Stop a server"
+    description: "A virtual server is shut down."
+    write: true
+    method: POST
+    path: '/api/vps/v1/virtual-machines/{{ input.virtual_machine_id }}/stop'
+    body: none
+    inputs: [{ name: virtual_machine_id, label: "The server's id (List servers gives it)", required: true, kind: number }]
+    output: { id: number, name: text, state: text, created_at: text, updated_at: text }
+  disable_auto_renewal:
+    label: "Turn off auto-renewal"
+    description: "A subscription no longer renews by itself."
+    write: true
+    method: DELETE
+    path: '/api/billing/v1/subscriptions/{{ input.subscription_id }}/auto-renewal/disable'
+    inputs: [{ name: subscription_id, label: "The subscription's id (List subscriptions gives it)", required: true }]
+    output:
+      id: text
+      name: text
+      status: text
+      billing_period: number
+      billing_period_unit: text
+      currency_code: text
+      total_price: number
+      renewal_price: number
+      is_auto_renewed: boolean
+      created_at: text
+      expires_at: text
+      next_billing_at: text
+  delete_dns_records:
+    label: "Delete a domain's DNS records"
+    description: "The DNS records of a domain with the names and types given are removed."
+    write: true
+    method: DELETE
+    path: '/api/dns/v1/zones/{{ input.domain }}'
+    inputs:
+      - { name: domain, label: "The domain, such as shop.example", required: true }
+      - { name: filters, label: "Which records: a list of {name, type}", required: true, kind: list }
+    send: { filters: '{{ input.filters }}' }
+    output: { message: text }
+  unlock_domain:
+    label: "Unlock a domain"
+    description: "A domain is unlocked, so it can be moved to another registrar."
+    write: true
+    method: DELETE
+    path: '/api/domains/v1/portfolio/{{ input.domain }}/domain-lock'
+    inputs: [{ name: domain, label: "The domain, such as shop.example", required: true }]
+    output: { message: text }

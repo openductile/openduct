@@ -1,0 +1,59 @@
+format: 2
+name: Alarms from the MQTT broker kept for each person's phone, even while it is offline
+description: >-
+  Machines, sensors and building systems publish alarms to your MQTT broker (EMQX, HiveMQ, Mosquitto), each naming
+  the person or team it is for. Each alarm goes to that person's own ntfy topic - alarms-<their id> - so their phone
+  gets it at once, and a phone that was offline (no signal in the plant room, switched off overnight) gets every
+  alarm it missed when it comes back: ntfy keeps them (12 hours on ntfy.sh, as long as your own server is set to).
+  Critical alarms ring at the highest priority, warnings at a higher one, the rest quietly; each says when it
+  happened, so one read late is not mistaken for a new one, and one that waited at the broker while this workflow was
+  stopped says it came late. Alarms for nobody go to the shared topic. Nothing is sent to a model. Needs: a pipeline
+  from your broker's alarms/# into the alarms.raw topic with a fixed client_id and clean_session false, so the broker
+  keeps what is published while it is stopped (see the MQTT connector), and an ntfy credential called ntfy (your own
+  server, or ntfy.sh with topic names hard to guess).
+category: Operations
+trigger:
+  topic: { name: alarms.raw }
+# What a test runs on: one alarm as the pipeline writes it.
+sample:
+  user_id: ana.weber
+  device: boiler-2
+  site: Leeds-2
+  severity: critical
+  text: Flow temperature above 95 C
+  at: "2026-12-04T05:42:10Z"
+  link: https://scada.plant.example/boiler-2
+steps:
+  - name: settings
+    set:
+      # Change these to your own: what comes before each person's id in their ntfy topic (on ntfy.sh, make it hard
+      # to guess), the topic for alarms that name nobody, your time zone, and after how many minutes an alarm counts
+      # as late.
+      prefix: '{{ "alarms-" }}'
+      shared: '{{ "alarms-everyone" }}'
+      time_zone: '{{ "Europe/London" }}'
+      late_after_minutes: "{{ 10 }}"
+  # The person's own topic: their id, kept to the letters ntfy takes.
+  - name: alarm
+    set:
+      topic: >-
+        {{ If(IsBlank(Trim(Coalesce(value.user_id, ""))), steps.settings.shared,
+        Left(steps.settings.prefix & Lower(regex_replace(Trim(value.user_id), "[^A-Za-z0-9_-]+", "-")), 64)) }}
+      severity: '{{ Lower(Trim(Coalesce(value.severity, "info"))) }}'
+      at: "{{ parse_time(Coalesce(value.at, format_time(Now()))) }}"
+  - name: late
+    set:
+      minutes: "{{ diff_time(Now(), steps.alarm.at, \"minutes\") }}"
+  - name: pushed
+    ntfy:
+      action: send
+      credential: ntfy
+      topic: "{{ steps.alarm.topic }}"
+      title: '{{ Upper(Left(steps.alarm.severity, 1)) & Mid(steps.alarm.severity, 2, 20) & ": " & Coalesce(value.device, "alarm") & If(IsBlank(value.site), "", " at " & value.site) }}'
+      message: >-
+        {{ Coalesce(value.text, "No text given") & Char(10) & "At " & format_time(steps.alarm.at, "%H:%M %d %b", steps.settings.time_zone) &
+        If(steps.late.minutes > steps.settings.late_after_minutes, " - came late, " & steps.late.minutes & " minutes after it happened", "") }}
+      priority: '{{ Switch(steps.alarm.severity, "critical", 5, "warning", 4, 3) }}'
+      tags: '{{ [Switch(steps.alarm.severity, "critical", "rotating_light", "warning", "warning", "information_source")] }}'
+      click: "{{ value.link }}"
+    retry: { attempts: 3, wait: 30s }

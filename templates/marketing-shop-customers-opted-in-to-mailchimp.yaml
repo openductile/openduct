@@ -1,0 +1,67 @@
+format: 2
+name: New shop customers who opted in, added to Mailchimp every night
+description: >-
+  Every night the customers who registered in your WooCommerce shop in the last day are read, and the ones who ticked
+  the newsletter box at checkout are added to your Mailchimp audience as subscribed - or, if they are in it already,
+  their name is brought up to date. The newsletter box is a customer field your checkout adds (here the meta key
+  marketing_opt_in holding yes): name your own. Needs: shop_api (a basic credential: a WooCommerce REST key and its
+  secret) and mailchimp_api (a basic credential: any user name, the Mailchimp API key as its password).
+category: Marketing
+trigger:
+  schedule: { every: day, at: "01:30", timezone: America/New_York }
+# What a test runs on: an event as this trigger gives it.
+sample:
+  scheduled_at: '2026-11-28T06:30:00Z'
+steps:
+  - name: since
+    datetime: { value: '{{ value.scheduled_at }}', subtract: 1d }
+  # The newest customers first; a shop with more than 100 new customers a day needs a second page.
+  - name: customers
+    http:
+      url: https://shop.example.com/wp-json/wc/v3/customers
+      credential: shop_api
+      query: { orderby: registered_date, order: desc, per_page: "100", role: customer }
+      sample:
+        - id: 318
+          date_created_gmt: '2026-11-27T19:12:44'
+          email: Nadia.Okafor@example.com
+          first_name: Nadia
+          last_name: Okafor
+          meta_data: [{ id: 9001, key: marketing_opt_in, value: "yes" }]
+        - id: 317
+          date_created_gmt: '2026-11-27T16:40:02'
+          email: tomas.reyes@example.com
+          first_name: Tomas
+          last_name: Reyes
+          meta_data: [{ id: 8990, key: marketing_opt_in, value: "no" }]
+        - id: 290
+          date_created_gmt: '2026-11-20T09:00:00'
+          email: old.customer@example.com
+          first_name: Old
+          last_name: Customer
+          meta_data: [{ id: 8100, key: marketing_opt_in, value: "yes" }]
+    retry: { attempts: 3, wait: 30s }
+  # Opted in: registered since last night's run, and the newsletter box ticked.
+  - name: opted_in
+    list:
+      items: '{{ steps.customers.body }}'
+      filter: >-
+        {{ And(DateTimeValue(item.date_created_gmt & "Z") >= DateTimeValue(steps.since.iso), CountIf(item.meta_data
+        As m, And(m.key = "marketing_opt_in", Lower(Text(m.value)) exactin ["yes", "true", "1"])) > 0) }}
+  - name: subscribe
+    for_each:
+      items: '{{ steps.opted_in }}'
+      steps:
+        # Mailchimp's add-or-update: the member is named by their e-mail address. "us21" is your account's data
+        # centre, the end of your API key; the audience's id is under Audience settings.
+        - name: member
+          http:
+            method: PUT
+            url: 'https://us21.api.mailchimp.com/3.0/lists/your-audience-id/members/{{ Lower(TrimEnds(item.email)) }}'
+            credential: mailchimp_api
+            json:
+              email_address: '{{ Lower(TrimEnds(item.email)) }}'
+              status_if_new: subscribed
+              merge_fields: { FNAME: '{{ item.first_name }}', LNAME: '{{ item.last_name }}' }
+            sample: { id: 62eeb292278cc15f5817cb78f7790b08, email_address: nadia.okafor@example.com, status: subscribed }
+          retry: { attempts: 3, wait: 15s }

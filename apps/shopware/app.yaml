@@ -1,0 +1,447 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+#
+# Started with `openduct app from-openapi` from Shopware's own description of the Admin API
+# (https://github.com/shopware/frontends/blob/eba91008eff20118b67268f20ab5c2fa6359d86d/packages/api-client/api-types/adminApiSchema.json,
+# MIT licence); labels and descriptions are our own words; the searches and the sign-in written by hand.
+format: 2
+app: shopware
+name: Shopware
+category: commerce
+description: Orders, products and customers of a Shopware 6 shop, through its Admin API.
+docs: https://shopware.stoplight.io/docs/admin-api
+hosts: ["*.shopware.store"]
+base_url: 'https://{{ credential.shop }}.shopware.store/api'
+sign_in:
+  - id: shopware
+    label: An integration's access key
+    fields:
+      - { name: shop, label: "The shop's name: acme for acme.shopware.store" }
+      - { name: client_id, label: "The integration's access key ID (Settings, System, Integrations)" }
+      - { name: client_secret, label: "Its secret access key", secret: true }
+    # A token for a short while at a time, asked of the shop itself.
+    oauth2: { grant: client_credentials, token: 'https://{{ credential.shop }}.shopware.store/api/oauth/token' }
+    headers:
+      Authorization: 'Bearer {{ credential.access_token }}'
+      Accept: application/json
+# A refusal lists what went wrong: the first is said.
+error: "has(value.errors) && size(value.errors) > 0 ? (has(value.errors[0].detail) ? value.errors[0].detail : value.errors[0].title) : null"
+actions:
+  search_orders:
+    label: "Find orders"
+    description: "Orders, the newest first - all of them, or those where a field (orderNumber, orderCustomer.email, stateMachineState.technicalName ...) has a value."
+    method: POST
+    path: "/search/order"
+    inputs:
+      - { name: field, label: "Only those where this field (orderNumber, orderCustomer.email, stateMachineState.technicalName ...)" }
+      - { name: value, label: "... equals this value" }
+      - { name: associations, label: "What else to bring with each: a record of what to bring, each with a setting, such as {lineItems: {limit: 100}}", kind: record }
+    send:
+      limit: 100
+      filter: '{{ If(Or(IsBlank(input.field), IsBlank(input.value)), Blank(), [{ type: "equals", field: input.field, value: input.value }]) }}'
+      sort: [{ field: orderDateTime, order: DESC }]
+      associations: '{{ input.associations }}'
+    items: value.data
+    page_in: body
+    next: "size(value.data) < 100 ? null : {'page': (page == null ? 1 : int(page.page)) + 1}"
+    output: &search_order
+      id: text
+      versionId: text
+      autoIncrement: number
+      orderNumber: text
+      billingAddressId: text
+      billingAddressVersionId: text
+      primaryOrderDeliveryId: text
+      primaryOrderDeliveryVersionId: text
+      primaryOrderTransactionId: text
+      primaryOrderTransactionVersionId: text
+      currencyId: text
+      languageId: text
+      salesChannelId: text
+      orderDateTime: text
+      orderDate: text
+      price: record
+      amountTotal: number
+      amountNet: number
+      positionPrice: number
+      taxStatus: text
+      shippingCosts: record
+      shippingTotal: number
+      currencyFactor: number
+      deepLinkCode: text
+      affiliateCode: text
+      campaignCode: text
+      customerComment: text
+      internalComment: text
+      source: text
+      taxCalculationType: text
+      stateId: text
+      ruleIds: list
+      customFields: record
+      createdById: text
+      updatedById: text
+      itemRounding: record
+      totalRounding: record
+      createdAt: text
+      updatedAt: text
+      extensions: record
+      stateMachineState: record
+      primaryOrderDelivery: record
+      primaryOrderTransaction: record
+      orderCustomer: record
+      currency: record
+      language: record
+      salesChannel: record
+      addresses: list
+      billingAddress: record
+      deliveries: list
+      lineItems: list
+      transactions: list
+      documents: list
+      tags: list
+      createdBy: record
+      updatedBy: record
+  get_order:
+    label: "Look up an order"
+    description: "One order, by its id."
+    method: GET
+    path: '/order/{{ input.id }}'
+    inputs: [{ name: id, label: "The order's id (32 letters and digits, not the order number)", required: true }]
+    result: value.data
+    output: *search_order
+  change_order_state:
+    label: "Change an order's state"
+    description: "Moves an order to another state - in progress, done, cancelled, open again - by the transition's name."
+    write: true
+    method: POST
+    path: '/_action/order/{{ input.order_id }}/state/{{ input.transition }}'
+    inputs:
+      - { name: order_id, label: "The order's id", required: true }
+      - { name: transition, label: "The transition's name, such as process, complete, cancel or reopen", required: true }
+      - { name: send_mail, label: "true to email the customer about it" }
+      - { name: internal_comment, label: "A note for your team" }
+    send: { sendMail: '{{ input.send_mail }}', internalComment: '{{ input.internal_comment }}' }
+    # The answer is the state it came to.
+    output: { id: text, technicalName: text, name: text }
+  change_payment_state:
+    label: "Change an order's payment state"
+    description: "Moves an order's payment (its transaction) to another state - paid, refunded, cancelled - by the transition's name."
+    write: true
+    method: POST
+    path: '/_action/order_transaction/{{ input.order_transaction_id }}/state/{{ input.transition }}'
+    inputs:
+      - { name: order_transaction_id, label: "The order transaction's id (from the order's transactions)", required: true }
+      - { name: transition, label: "The transition's name, such as paid, refund, cancel or reopen", required: true }
+      - { name: send_mail, label: "true to email the customer about it" }
+      - { name: internal_comment, label: "A note for your team" }
+    send: { sendMail: '{{ input.send_mail }}', internalComment: '{{ input.internal_comment }}' }
+    # The answer is the state it came to.
+    output: { id: text, technicalName: text, name: text }
+  change_delivery_state:
+    label: "Change an order's delivery state"
+    description: "Moves an order's delivery to another state - shipped, returned, cancelled - by the transition's name."
+    write: true
+    method: POST
+    path: '/_action/order_delivery/{{ input.order_delivery_id }}/state/{{ input.transition }}'
+    inputs:
+      - { name: order_delivery_id, label: "The order delivery's id (from the order's deliveries)", required: true }
+      - { name: transition, label: "The transition's name, such as ship, retour, cancel or reopen", required: true }
+      - { name: send_mail, label: "true to email the customer about it" }
+      - { name: internal_comment, label: "A note for your team" }
+    send: { sendMail: '{{ input.send_mail }}', internalComment: '{{ input.internal_comment }}' }
+    # The answer is the state it came to.
+    output: { id: text, technicalName: text, name: text }
+  search_order_transactions:
+    label: "Find order payments"
+    description: "Orders' payments (transactions) - all of them, or those where a field (orderId, paymentMethodId ...) has a value."
+    method: POST
+    path: "/search/order-transaction"
+    inputs:
+      - { name: field, label: "Only those where this field (orderId, paymentMethodId ...)" }
+      - { name: value, label: "... equals this value" }
+      - { name: associations, label: "What else to bring with each: a record of what to bring, each with a setting, such as {lineItems: {limit: 100}}", kind: record }
+    send:
+      limit: 100
+      filter: '{{ If(Or(IsBlank(input.field), IsBlank(input.value)), Blank(), [{ type: "equals", field: input.field, value: input.value }]) }}'
+      sort: [{ field: createdAt, order: DESC }]
+      associations: '{{ input.associations }}'
+    items: value.data
+    page_in: body
+    next: "size(value.data) < 100 ? null : {'page': (page == null ? 1 : int(page.page)) + 1}"
+    output: { id: text, orderId: text, paymentMethodId: text, amount: record, stateId: text, createdAt: text, updatedAt: text }
+  search_products:
+    label: "Find products"
+    description: "Products, the newest first - all of them, or those where a field (productNumber, name, active, manufacturerId ...) has a value."
+    method: POST
+    path: "/search/product"
+    inputs:
+      - { name: field, label: "Only those where this field (productNumber, name, active, manufacturerId ...)" }
+      - { name: value, label: "... equals this value" }
+      - { name: associations, label: "What else to bring with each: a record of what to bring, each with a setting, such as {lineItems: {limit: 100}}", kind: record }
+    send:
+      limit: 100
+      filter: '{{ If(Or(IsBlank(input.field), IsBlank(input.value)), Blank(), [{ type: "equals", field: input.field, value: input.value }]) }}'
+      sort: [{ field: createdAt, order: DESC }]
+      associations: '{{ input.associations }}'
+    items: value.data
+    page_in: body
+    next: "size(value.data) < 100 ? null : {'page': (page == null ? 1 : int(page.page)) + 1}"
+    output: &search_product
+      id: text
+      versionId: text
+      parentId: text
+      parentVersionId: text
+      manufacturerId: text
+      productManufacturerVersionId: text
+      unitId: text
+      taxId: text
+      coverId: text
+      productMediaVersionId: text
+      deliveryTimeId: text
+      featureSetId: text
+      canonicalProductId: text
+      canonicalProductVersionId: text
+      cmsPageId: text
+      cmsPageVersionId: text
+      openGraphMediaId: text
+      price: list
+      productNumber: text
+      restockTime: number
+      autoIncrement: number
+      active: boolean
+      available: boolean
+      isCloseout: boolean
+      availableStock: number
+      stock: number
+      variation: list
+      displayGroup: text
+      variantListingConfig: record
+      variantRestrictions: record
+      manufacturerNumber: text
+      ean: text
+      purchaseSteps: number
+      maxPurchase: number
+      minPurchase: number
+      purchaseUnit: number
+      referenceUnit: number
+      shippingFree: boolean
+      purchasePrices: list
+      markAsTopseller: boolean
+      weight: number
+      width: number
+      height: number
+      length: number
+      releaseDate: text
+      ratingAverage: number
+      categoryTree: list
+      propertyIds: list
+      optionIds: list
+      streamIds: list
+      tagIds: list
+      categoryIds: list
+      childCount: number
+      customFieldSetSelectionActive: boolean
+      sales: number
+      metaDescription: text
+      name: text
+      keywords: text
+      description: text
+      metaTitle: text
+  get_product:
+    label: "Look up a product"
+    description: "One product, by its id."
+    method: GET
+    path: '/product/{{ input.id }}'
+    inputs: [{ name: id, label: "The product's id (32 letters and digits, not the product number)", required: true }]
+    result: value.data
+    output: *search_product
+  update_product:
+    label: "Update a product"
+    description: "Changes a product's name, description, stock or whether it is sold; what is left empty stays as it is."
+    write: true
+    method: PATCH
+    path: '/product/{{ input.id }}'
+    inputs:
+      - { name: id, label: "The product's id", required: true }
+      - { name: active, label: "true when it is sold, false when it is hidden", kind: boolean }
+      - { name: stock, label: "How many are in stock", kind: number }
+      - { name: manufacturer_number, label: "The manufacturer's number for it" }
+      - { name: ean, label: "Its EAN (barcode number)" }
+      - { name: name, label: "Name" }
+      - { name: description, label: "Description" }
+    send:
+      active: '{{ input.active }}'
+      stock: '{{ input.stock }}'
+      manufacturerNumber: '{{ input.manufacturer_number }}'
+      ean: '{{ input.ean }}'
+      name: '{{ input.name }}'
+      description: '{{ input.description }}'
+    result: value.data
+    output: *search_product
+  search_customers:
+    label: "Find customers"
+    description: "Customers, the newest first - all of them, or those where a field (email, customerNumber, lastName ...) has a value."
+    method: POST
+    path: "/search/customer"
+    inputs:
+      - { name: field, label: "Only those where this field (email, customerNumber, lastName ...)" }
+      - { name: value, label: "... equals this value" }
+      - { name: associations, label: "What else to bring with each: a record of what to bring, each with a setting, such as {lineItems: {limit: 100}}", kind: record }
+    send:
+      limit: 100
+      filter: '{{ If(Or(IsBlank(input.field), IsBlank(input.value)), Blank(), [{ type: "equals", field: input.field, value: input.value }]) }}'
+      sort: [{ field: createdAt, order: DESC }]
+      associations: '{{ input.associations }}'
+    items: value.data
+    page_in: body
+    next: "size(value.data) < 100 ? null : {'page': (page == null ? 1 : int(page.page)) + 1}"
+    output: &search_customer
+      id: text
+      groupId: text
+      salesChannelId: text
+      languageId: text
+      lastPaymentMethodId: text
+      defaultBillingAddressId: text
+      defaultShippingAddressId: text
+      autoIncrement: number
+      customerNumber: text
+      salutationId: text
+      firstName: text
+      lastName: text
+      email: text
+      title: text
+      affiliateCode: text
+      campaignCode: text
+      active: boolean
+      doubleOptInRegistration: boolean
+      doubleOptInEmailSentDate: text
+      doubleOptInConfirmDate: text
+      hash: text
+      guest: boolean
+      firstLogin: text
+      lastLogin: text
+      birthday: text
+      lastOrderDate: text
+      orderCount: number
+      orderTotalAmount: number
+      reviewCount: number
+      customFields: record
+      remoteAddress: text
+      tagIds: list
+      requestedGroupId: text
+      boundSalesChannelId: text
+      createdById: text
+      updatedById: text
+      createdAt: text
+      updatedAt: text
+      extensions: record
+      group: record
+      salesChannel: record
+      language: record
+      lastPaymentMethod: record
+      defaultBillingAddress: record
+      activeBillingAddress: record
+      defaultShippingAddress: record
+      activeShippingAddress: record
+      salutation: record
+      addresses: list
+      orderCustomers: list
+      tags: list
+      promotions: list
+      productReviews: list
+      recoveryCustomer: record
+      requestedGroup: record
+      boundSalesChannel: record
+      wishlists: list
+      createdBy: record
+      updatedBy: record
+  get_customer:
+    label: "Look up a customer"
+    description: "One customer, by their id."
+    method: GET
+    path: '/customer/{{ input.id }}'
+    inputs: [{ name: id, label: "The customer's id (32 letters and digits, not the customer number)", required: true }]
+    result: value.data
+    output: *search_customer
+  update_customer:
+    label: "Update a customer"
+    description: "Changes a customer's name, email or whether their account is active; what is left empty stays as it is."
+    write: true
+    method: PATCH
+    path: '/customer/{{ input.id }}'
+    inputs:
+      - { name: id, label: "The customer's id", required: true }
+      - { name: first_name, label: "First name" }
+      - { name: last_name, label: "Last name" }
+      - { name: email, label: "Email" }
+      - { name: title, label: "Title" }
+      - { name: active, label: "true when they may sign in", kind: boolean }
+      - { name: birthday, label: "Their date of birth (YYYY-MM-DD)" }
+    send:
+      firstName: '{{ input.first_name }}'
+      lastName: '{{ input.last_name }}'
+      email: '{{ input.email }}'
+      title: '{{ input.title }}'
+      active: '{{ input.active }}'
+      birthday: '{{ input.birthday }}'
+    result: value.data
+    output: *search_customer
+  search_categories:
+    label: "Find categories"
+    description: "Categories - all of them, or those where a field (name, parentId, active ...) has a value."
+    method: POST
+    path: "/search/category"
+    inputs:
+      - { name: field, label: "Only those where this field (name, parentId, active ...)" }
+      - { name: value, label: "... equals this value" }
+      - { name: associations, label: "What else to bring with each: a record of what to bring, each with a setting, such as {lineItems: {limit: 100}}", kind: record }
+    send:
+      limit: 100
+      filter: '{{ If(Or(IsBlank(input.field), IsBlank(input.value)), Blank(), [{ type: "equals", field: input.field, value: input.value }]) }}'
+      sort: [{ field: createdAt, order: DESC }]
+      associations: '{{ input.associations }}'
+    items: value.data
+    page_in: body
+    next: "size(value.data) < 100 ? null : {'page': (page == null ? 1 : int(page.page)) + 1}"
+    output: { id: text, parentId: text, name: text, active: boolean, level: number, childCount: number, createdAt: text, updatedAt: text }
+  search_manufacturers:
+    label: "Find manufacturers"
+    description: "Product manufacturers - all of them, or those where a field (name ...) has a value."
+    method: POST
+    path: "/search/product-manufacturer"
+    inputs:
+      - { name: field, label: "Only those where this field (name ...)" }
+      - { name: value, label: "... equals this value" }
+      - { name: associations, label: "What else to bring with each: a record of what to bring, each with a setting, such as {lineItems: {limit: 100}}", kind: record }
+    send:
+      limit: 100
+      filter: '{{ If(Or(IsBlank(input.field), IsBlank(input.value)), Blank(), [{ type: "equals", field: input.field, value: input.value }]) }}'
+      sort: [{ field: createdAt, order: DESC }]
+      associations: '{{ input.associations }}'
+    items: value.data
+    page_in: body
+    next: "size(value.data) < 100 ? null : {'page': (page == null ? 1 : int(page.page)) + 1}"
+    output: { id: text, name: text, link: text, description: text, createdAt: text, updatedAt: text }
+  get_version:
+    label: "Get the shop's Shopware version"
+    description: "The version of Shopware the shop runs; a quick check that the credential works."
+    method: GET
+    path: "/_info/version"
+    output: { version: text }
+triggers:
+  new_order:
+    label: A new order
+    description: Each order placed in the shop, the newest asked for every few minutes.
+    poll:
+      action: search_orders
+      newest_first: true
+      id: item.id
+      every: 5m
+  new_customer:
+    label: A new customer
+    description: Each customer account made, the newest asked for every few minutes.
+    poll:
+      action: search_customers
+      newest_first: true
+      id: item.id
+      every: 5m

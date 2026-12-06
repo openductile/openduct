@@ -1,0 +1,106 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# authentik: written by hand from authentik's API description, https://github.com/goauthentik/authentik/blob/main/schema.yml
+# (read 2026-12-04), with https://docs.goauthentik.io/docs/sys-mgmt/events/event-actions and the GeoIP context
+# processor (authentik/events/context_processors/geoip.py: context.geo {continent, country, city, lat, long}): a
+# bearer API token; /api/v3 on the server's address; GET /events/events/ (action, username, client_ip, ordering, page,
+# page_size; answered {pagination {next, count...}, results [{pk, user {pk, username, email}, action, app, context,
+# client_ip, created, brand}]}); GET /core/users/ (username, email, is_active, search) and /core/users/{id}/; PATCH
+# /core/users/{id}/ {is_active}; refusals {detail}.
+format: 2
+app: authentik
+name: authentik
+category: security
+description: "Your own authentik's sign-ins and other events - who, from which address and country, with what - its users found, read and turned off or on, and a run for each new sign-in, failed sign-in or other event."
+docs: https://docs.goauthentik.io/docs/developer-docs/api/
+base_url_field: address
+sign_in:
+  - id: authentik
+    label: "Your authentik's address and an API token"
+    fields:
+      - { name: address, label: "Your authentik's address, such as https://auth.home.example" }
+      - { name: token, label: "An API token (Directory → Tokens and App passwords → Create, intent API) of a user allowed to read events and users", secret: true }
+    headers: { Authorization: "Bearer {{ credential.token }}" }
+# authentik refuses with {detail} or, for fields, {field: [messages]}.
+error: >-
+  status < 400 ? null
+  : (type(value) == map && has(value.detail) ? string(value.detail)
+    : (type(value) == map && size(value) > 0 ? value.map(k, k + ': ' + (type(value[k]) == list ? value[k].map(m, string(m)).join(' ') : string(value[k]))).join('; ')
+      : (type(value) == string && size(value) > 0 && size(value) < 300 ? value : null)))
+actions:
+  list_events:
+    label: Find events
+    description: "Events, newest first - sign-ins (login), failed sign-ins (login_failed), passwords set, models changed... - of a user or from an address; each with who, from where (client_ip, and context.geo's country and city when GeoIP is on) and when; every page, up to 500."
+    method: GET
+    path: /api/v3/events/events/
+    inputs:
+      - { name: kind, label: "Of this kind: login, login_failed, logout, password_set, user_write, model_updated, suspicious_request..." }
+      - { name: username, label: "Of this user (their username)" }
+      - { name: client_ip, label: "From this address" }
+    query:
+      action: "{{ input.kind }}"
+      username: "{{ input.username }}"
+      client_ip: "{{ input.client_ip }}"
+      ordering: "-created"
+      page_size: "100"
+    items: value.results
+    next: "has(value.pagination) && value.pagination.next != null && value.pagination.next != 0 ? {'page': string(int(value.pagination.next))} : null"
+    max_pages: 5
+    output: &event { pk: text, user: record, action: text, app: text, context: record, client_ip: text, created: text, expires: text, brand: record }
+  list_users:
+    label: Find users
+    description: "Users, by username, email, words in their name or whether they are active; each with their id (pk), name, email, last sign-in, groups and attributes; every page, up to 500."
+    method: GET
+    path: /api/v3/core/users/
+    inputs:
+      - { name: search, label: "Whose username, name or email holds" }
+      - { name: username, label: "With exactly this username" }
+      - { name: email, label: "With exactly this email" }
+      - { name: is_active, label: "Only active (true) or only turned off (false)" }
+    query:
+      search: "{{ input.search }}"
+      username: "{{ input.username }}"
+      email: "{{ input.email }}"
+      is_active: "{{ input.is_active }}"
+      page_size: "100"
+    items: value.results
+    next: "has(value.pagination) && value.pagination.next != null && value.pagination.next != 0 ? {'page': string(int(value.pagination.next))} : null"
+    max_pages: 5
+    output: &user { pk: number, username: text, name: text, email: text, is_active: boolean, is_superuser: boolean, last_login: text, date_joined: text, groups: list, groups_obj: list, attributes: record, path: text, type: text, uuid: text }
+  get_user:
+    label: Get a user
+    description: "One user, by their id (pk): their name, email, whether they are active, their last sign-in, groups and attributes."
+    method: GET
+    path: "/api/v3/core/users/{{ input.user_id }}/"
+    inputs:
+      - &user_id { name: user_id, label: "The user's id (pk)", kind: number, required: true }
+    output: *user
+  set_user_active:
+    label: Turn a user off or on
+    description: "Stops a user signing in (inactive) - their account and settings are kept - or lets them again."
+    write: true
+    method: PATCH
+    path: "/api/v3/core/users/{{ input.user_id }}/"
+    inputs:
+      - *user_id
+      - { name: active, label: "Active (true lets them sign in, false stops them)", kind: boolean, required: true }
+    send: { is_active: "{{ input.active }}" }
+    output: *user
+triggers:
+  event:
+    label: A new event
+    description: >-
+      Each new event of a kind - a sign-in (login) by default; or a failed sign-in, a password set, a model changed,
+      a suspicious request... - asked for every minute: who (user {pk, username, email}), the address (client_ip),
+      context (with geo {country, city, continent} when authentik's GeoIP is on, and auth_method), and when.
+    inputs:
+      - { name: kind, label: "Which kind: login, login_failed, password_set, user_write, model_updated, suspicious_request...", description: "login when empty" }
+    poll:
+      method: GET
+      path: /api/v3/events/events/
+      query: { action: '{{ Coalesce(input.kind, "login") }}', ordering: "-created", page_size: "100" }
+      items: value.results
+      next: "has(value.pagination) && value.pagination.next != null && value.pagination.next != 0 ? {'page': string(int(value.pagination.next))} : null"
+      newest_first: true
+      id: item.pk
+      every: 1m

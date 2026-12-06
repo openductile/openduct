@@ -1,0 +1,111 @@
+format: 2
+name: New devices joining Headscale approved in Telegram first
+description: >-
+  For a home or small-office network run on your own Headscale: when someone wants to add a device, they open a
+  form, give their Headscale user name and the Auth ID their device's sign-in page shows, and say what the device
+  is. A device for one of the trusted people you name joins at once. Any other is asked about in your Telegram chat
+  first - who, which device - with a link to approve or reject it; approved, it joins as that person's device;
+  rejected, it is turned away and told why; unanswered for a day, it is left waiting (the Auth ID runs out). The chat
+  is told either way. Nothing is sent to a model. Needs: a Headscale credential called headscale, and a Telegram
+  credential called telegram (a bot in the chat of the people who approve). Change the form's password and give it to
+  the people who may add devices.
+category: Engineering
+trigger:
+  form:
+    title: Add a device to the network
+    description: Run tailscale up with our login server; the page that opens shows your Auth ID.
+    password: change-this-password
+    fields:
+      - { name: user, label: Your Headscale user name, type: text, required: true, max_length: 64 }
+      - { name: auth_id, label: The Auth ID your device shows, type: text, required: true, max_length: 128 }
+      - { name: device, label: "What device is it?", type: text, required: true, max_length: 120 }
+    thanks: Thank you - your device joins as soon as it is approved.
+# What a test runs on: a form answer.
+sample:
+  user: bo
+  auth_id: hs-auth-7Kq2xP9mVb3n
+  device: Bo's new work laptop
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the people whose devices join at once, and the Telegram chat that approves.
+      trusted: '{{ ["ana"] }}'
+      chat_id: '{{ "-1001234567890" }}'
+  - name: asked
+    set:
+      user: '{{ Lower(Trim(value.user)) }}'
+      auth_id: '{{ Trim(value.auth_id) }}'
+      device: '{{ Trim(value.device) }}'
+  - name: known
+    headscale: { action: list_users, credential: headscale, name: "{{ steps.asked.user }}" }
+    retry: { attempts: 3, wait: 10s }
+  - name: person
+    set:
+      found: '{{ First(Filter(Coalesce(steps.known, []), Lower(name) = steps.asked.user)) }}'
+  # A user name Headscale does not know starts nothing.
+  - where: '{{ Not(IsBlank(steps.person.found)) }}'
+  - name: path
+    if:
+      when: '{{ steps.asked.user in steps.settings.trusted }}'
+      then:
+        - name: joined_at_once
+          headscale: { action: register_device, credential: headscale, auth_id: "{{ steps.asked.auth_id }}", user: "{{ steps.asked.user }}" }
+          retry: { attempts: 2, wait: 10s }
+        - name: told_trusted
+          telegram:
+            action: send
+            credential: telegram
+            chat_id: "{{ steps.settings.chat_id }}"
+            text: '{{ steps.asked.device & " of " & steps.asked.user & " joined the network as " & steps.joined_at_once.name & " (" & Concat(Coalesce(steps.joined_at_once.ipAddresses, []), Value, ", ") & ")." }}'
+          retry: { attempts: 3, wait: 10s }
+      else:
+        - name: ask
+          telegram:
+            action: send
+            credential: telegram
+            chat_id: "{{ steps.settings.chat_id }}"
+            text: >-
+              {{ Coalesce(steps.person.found.displayName, steps.person.found.email, steps.asked.user) & " (" & steps.asked.user & ") wants to add a device to the network: " & steps.asked.device &
+              "." & Char(10) & "Approve or reject: " & links.decide }}
+          retry: { attempts: 3, wait: 10s }
+        - name: decide
+          approval:
+            title: '{{ "Let " & steps.asked.user & "''s " & steps.asked.device & " into the network?" }}'
+            description: '{{ "Auth ID " & steps.asked.auth_id }}'
+            comment: true
+            timeout: 1d
+            on_timeout: continue
+        - name: outcome
+          switch:
+            cases:
+              - label: approved
+                when: '{{ steps.decide.decision = "approved" }}'
+                steps:
+                  - name: joined
+                    headscale: { action: register_device, credential: headscale, auth_id: "{{ steps.asked.auth_id }}", user: "{{ steps.asked.user }}" }
+                    retry: { attempts: 2, wait: 10s }
+                  - name: told_approved
+                    telegram:
+                      action: send
+                      credential: telegram
+                      chat_id: "{{ steps.settings.chat_id }}"
+                      text: '{{ steps.asked.device & " of " & steps.asked.user & " is approved and joined as " & steps.joined.name & "." }}'
+              - label: rejected
+                when: '{{ steps.decide.decision = "rejected" }}'
+                steps:
+                  - name: turned_away
+                    headscale: { action: reject_device, credential: headscale, auth_id: "{{ steps.asked.auth_id }}" }
+                    retry: { attempts: 2, wait: 10s }
+                  - name: told_rejected
+                    telegram:
+                      action: send
+                      credential: telegram
+                      chat_id: "{{ steps.settings.chat_id }}"
+                      text: '{{ steps.asked.device & " of " & steps.asked.user & " was turned away." & If(IsBlank(steps.decide.comment), "", " Why: " & steps.decide.comment) }}'
+            default:
+              - name: told_waiting
+                telegram:
+                  action: send
+                  credential: telegram
+                  chat_id: "{{ steps.settings.chat_id }}"
+                  text: '{{ "No one answered for " & steps.asked.device & " of " & steps.asked.user & " in a day: it was not let in, and has to ask again." }}'

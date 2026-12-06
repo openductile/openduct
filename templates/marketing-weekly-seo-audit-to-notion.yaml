@@ -1,0 +1,103 @@
+format: 2
+name: Check your site's pages for SEO problems every week and list the fixes in Notion
+description: >-
+  Every Monday morning the pages in your sitemap (up to 150; for a sitemap index, give one of its sitemaps) are
+  fetched and checked: a page that does not open, a
+  missing or overlong title, a title used by another page, a missing or overlong meta description, no H1 or several,
+  and a page marked noindex. Each page with something to fix becomes a row in a Notion database - its address, its
+  title, the fixes, how many, and the week - for whoever looks after the site. The checks are plain rules, the same
+  every week, so a row that comes back is a fix not yet made. Needs: a Notion credential called notion, shared with
+  a database whose properties are Page (title), URL (url), Fixes (text), Count (number) and Week (date).
+category: Marketing
+trigger:
+  schedule: { every: week, on: [monday], at: "07:00", timezone: Europe/London }
+# What a test runs on: an event as this trigger gives it.
+sample:
+  scheduled_at: "2026-11-30T07:00:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own.
+      sitemap: '{{ "https://www.example.com/sitemap.xml" }}'
+      database: '{{ "your-notion-database-id" }}'
+  - name: sitemap
+    http:
+      url: "{{ steps.settings.sitemap }}"
+      response: text
+      fail_on_status: true
+      sample: |-
+        <?xml version="1.0" encoding="UTF-8"?>
+        <urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+          <url><loc>https://www.example.com/</loc></url>
+          <url><loc>https://www.example.com/lamps/arc-floor-lamp</loc></url>
+        </urlset>
+    retry: { attempts: 3, wait: 1m }
+  - name: urls
+    javascript: |
+      const xml = String(steps.sitemap.body || "");
+      const found = [...xml.matchAll(/<loc>\s*([^<\s]+)\s*<\/loc>/g)].map((m) => m[1].replace(/&amp;/g, "&"));
+      return [...new Set(found)].slice(0, 150);
+  - name: pages
+    for_each:
+      items: "{{ steps.urls }}"
+      steps:
+        - name: page
+          http:
+            url: "{{ item }}"
+            headers: { Accept: text/html }
+            response: text
+            timeout: 20s
+            sample: |-
+              <html><head><title>Arc floor lamp - dimmable LED - Lumen Lamps</title>
+              <meta name="robots" content="index,follow"></head>
+              <body><h1>Arc floor lamp</h1><h1>Specifications</h1></body></html>
+          # A page that cannot be reached is itself a fix to list.
+          on_error: continue
+        - name: read
+          javascript: |
+            const html = String((steps.page && steps.page.body) || "");
+            const pick = (re) => { const m = html.match(re); return m ? m[1].replace(/\s+/g, " ").trim() : ""; };
+            return {
+              url: item,
+              status: steps.page && steps.page.status ? steps.page.status : 0,
+              title: pick(/<title[^>]*>([\s\S]*?)<\/title>/i),
+              description: pick(/<meta[^>]+name=["']description["'][^>]*content=["']([^"']*)["']/i) || pick(/<meta[^>]+content=["']([^"']*)["'][^>]*name=["']description["']/i),
+              h1: (html.match(/<h1[\s>]/gi) || []).length,
+              noindex: /<meta[^>]+name=["']robots["'][^>]*content=["'][^"']*noindex/i.test(html),
+            };
+  - name: fixes
+    javascript: |
+      const pages = (steps.pages || []).map((p) => p.read);
+      const titles = {};
+      for (const p of pages) if (p.title) titles[p.title] = (titles[p.title] || 0) + 1;
+      return pages.map((p) => {
+        const f = [];
+        if (!p.status || p.status >= 400) f.push("does not open (" + (p.status || "no answer") + ")");
+        else {
+          if (!p.title) f.push("no title");
+          else if (p.title.length > 60) f.push("title is " + p.title.length + " characters (keep to 60)");
+          if (p.title && titles[p.title] > 1) f.push("title also used on " + (titles[p.title] - 1) + " other page(s)");
+          if (!p.description) f.push("no meta description");
+          else if (p.description.length > 160) f.push("meta description is " + p.description.length + " characters (keep to 160)");
+          if (p.h1 === 0) f.push("no H1");
+          if (p.h1 > 1) f.push(p.h1 + " H1s (keep one)");
+          if (p.noindex) f.push("marked noindex: search engines leave it out");
+        }
+        return { url: p.url, title: p.title, fixes: f };
+      }).filter((p) => p.fixes.length > 0);
+  - name: file
+    for_each:
+      items: "{{ steps.fixes }}"
+      steps:
+        - name: row
+          notion:
+            action: add_page
+            credential: notion
+            database_id: "{{ steps.settings.database }}"
+            properties: >-
+              {{ { Page: { title: [ { text: { content: Left(If(IsBlank(item.title), item.url, item.title), 200) } } ] },
+                   URL: { url: item.url },
+                   Fixes: { rich_text: [ { text: { content: Left(Concat(item.fixes, Value, "; "), 1900) } } ] },
+                   Count: { number: CountRows(item.fixes) },
+                   Week: { date: { start: format_time(scheduled_at, "%Y-%m-%d") } } } }}
+          retry: { attempts: 3, wait: 20s }

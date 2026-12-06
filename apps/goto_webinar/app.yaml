@@ -1,0 +1,351 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# GoTo Webinar: hosts, paths and fields from GoTo's own API description, "GoTo Webinar 2.0 REST API" (GoToWebinarV2.yml,
+# as https://developer.goto.com/GoToWebinarV2 serves it, read 2026-11-28; it states no licence, so the labels and
+# descriptions here are our own words). The organizer's key is asked of GoTo's Admin API once on connecting
+# (https://developer.goto.com/admin, "Get Me"). Made with `openduct app from-openapi`, then by hand.
+app: goto_webinar
+name: GoTo Webinar
+category: marketing
+description: Webinars in GoTo Webinar - scheduling them, registering people, and who attended each session with their polls and questions.
+docs: https://developer.goto.com/GoToWebinarV2
+hosts: [api.getgo.com]
+base_url: https://api.getgo.com/G2W/rest/v2
+sign_in:
+  - id: goto_webinar
+    label: Sign in with GoTo
+    oauth2:
+      authorize: https://authentication.logmeininc.com/oauth/authorize
+      token: https://authentication.logmeininc.com/oauth/token
+      # collab: is GoTo Webinar's scope; identity: lets the organizer's own key be read once connected.
+      scopes: ["collab:", "identity:"]
+      client_auth: basic
+      after_connect:
+        url: "https://api.getgo.com/admin/rest/v1/me"
+        keep: { organizer_key: "string(value.key)", account_key: "string(value.accountKey)" }
+    headers: { Authorization: "Bearer {{ credential.access_token }}", Accept: application/json }
+actions:
+  list_webinars:
+    label: List webinars
+    description: The organizer's webinars, past and to come, that are scheduled in a span of time.
+    method: GET
+    path: "/organizers/{{ credential.organizer_key }}/webinars"
+    inputs:
+      - { name: from_time, label: "From (UTC), as 2026-11-01T00:00:00Z", required: true }
+      - { name: to_time, label: "To (UTC), as 2026-12-31T23:59:59Z", required: true }
+    query: { fromTime: "{{ input.from_time }}", toTime: "{{ input.to_time }}", size: "200" }
+    items: "has(value._embedded) && has(value._embedded.webinars) ? value._embedded.webinars : []"
+    next: "has(value.page) && int(value.page.number) + 1 < int(value.page.totalPages) ? {'page': int(value.page.number) + 1} : null"
+    output: { webinarKey: text, webinarID: text, organizerKey: text, accountKey: text, subject: text, description: text, times: list, timeZone: text, locale: text, approvalType: text, registrationUrl: text, impromptu: boolean, isPasswordProtected: boolean, recurrenceType: text, experienceType: text }
+  get_webinar:
+    label: Look up a webinar
+    description: One webinar - its subject, times, registration page, how many have registered, and whether it is running now.
+    method: GET
+    path: "/organizers/{{ credential.organizer_key }}/webinars/{{ input.webinar_key }}"
+    inputs: [{ name: webinar_key, label: "The webinar's key", required: true }]
+    output: { webinarKey: number, webinarID: text, subject: text, description: text, organizerKey: number, organizerEmail: text, organizerName: text, times: list, registrationUrl: text, inSession: boolean, impromptu: boolean, type: text, timeZone: text, numberOfRegistrants: number, registrationLimit: number, locale: text, accountKey: text, recurrencePeriod: text, experienceType: text, isPasswordProtected: boolean }
+  create_webinar:
+    label: Schedule a webinar
+    description: A new webinar of one session - or, with several times, a series people pick one of, or a sequence they attend all of.
+    write: true
+    method: POST
+    path: "/organizers/{{ credential.organizer_key }}/webinars"
+    inputs:
+      - { name: subject, label: Subject, required: true }
+      - { name: description, label: Description }
+      - { name: start_time, label: "Starts (UTC), as 2026-12-09T15:00:00Z" }
+      - { name: end_time, label: "Ends (UTC)" }
+      - { name: times, label: "For several sessions: the times, each {startTime, endTime}, in place of the two above", kind: list }
+      - { name: time_zone, label: "The time zone shown, such as America/New_York" }
+      - { name: type, label: "single_session (the default), series or sequence" }
+      - { name: locale, label: "Language: en_US, de_DE, es_ES, fr_FR, it_IT or zh_CN" }
+      - { name: experience_type, label: "CLASSIC, BROADCAST or SIMULIVE" }
+      - { name: is_password_protected, label: "Ask for a password to join", kind: boolean }
+    send:
+      subject: "{{ input.subject }}"
+      description: "{{ input.description }}"
+      times: "{{ has(input.times) && input.times != null ? input.times : [{'startTime': input.start_time, 'endTime': input.end_time}] }}"
+      timeZone: "{{ input.time_zone }}"
+      type: "{{ input.type }}"
+      locale: "{{ input.locale }}"
+      experienceType: "{{ input.experience_type }}"
+      isPasswordProtected: "{{ input.is_password_protected }}"
+    output: { webinarKey: text, recurrenceKey: text }
+  update_webinar:
+    label: Change a webinar
+    description: A webinar's subject, description or times changed; new times take the place of all the old ones. Registrants can be told by email.
+    write: true
+    method: PUT
+    path: "/organizers/{{ credential.organizer_key }}/webinars/{{ input.webinar_key }}"
+    inputs:
+      - { name: webinar_key, label: "The webinar's key", required: true }
+      - { name: subject, label: Subject }
+      - { name: description, label: Description }
+      - { name: start_time, label: "Starts (UTC), as 2026-12-09T15:00:00Z" }
+      - { name: end_time, label: "Ends (UTC)" }
+      - { name: time_zone, label: "The time zone shown, such as America/New_York" }
+      - { name: locale, label: "Language: en_US, de_DE, es_ES, fr_FR, it_IT or zh_CN" }
+      - { name: notify_participants, label: "Email the registrants about the change", kind: boolean }
+    query: { notifyParticipants: "{{ input.notify_participants }}" }
+    send:
+      subject: "{{ input.subject }}"
+      description: "{{ input.description }}"
+      times: "{{ has(input.start_time) && input.start_time != null ? [{'startTime': input.start_time, 'endTime': input.end_time}] : null }}"
+      timeZone: "{{ input.time_zone }}"
+      locale: "{{ input.locale }}"
+    result: "{'updated': true}"
+    output: { updated: boolean }
+  cancel_webinar:
+    label: Cancel a webinar
+    description: A webinar canceled, with every session it has still to come; registrants can be told by email.
+    write: true
+    method: DELETE
+    path: "/organizers/{{ credential.organizer_key }}/webinars/{{ input.webinar_key }}"
+    inputs:
+      - { name: webinar_key, label: "The webinar's key", required: true }
+      - { name: send_cancellation_emails, label: "Email the registrants that it is canceled", kind: boolean }
+      - { name: delete_all, label: "For a series: false cancels this session alone", kind: boolean }
+    query: { sendCancellationEmails: "{{ input.send_cancellation_emails }}", deleteAll: "{{ input.delete_all }}" }
+    result: "{'canceled': true}"
+    output: { canceled: boolean }
+  get_start_url:
+    label: Get a webinar's start link
+    description: The link the organizer opens to start the webinar.
+    method: GET
+    path: "/webinars/{{ input.webinar_key }}/startUrl"
+    inputs: [{ name: webinar_key, label: "The webinar's key", required: true }]
+    output: { startUrl: text }
+  list_registrants:
+    label: List a webinar's registrants
+    description: Everyone registered for a webinar, with whether each is approved, waiting or denied, and their own link to join.
+    method: GET
+    path: "/organizers/{{ credential.organizer_key }}/webinars/{{ input.webinar_key }}/registrants"
+    inputs: [{ name: webinar_key, label: "The webinar's key", required: true }]
+    query: { page: "0", limit: "200" }
+    items: "type(value) == list ? value : value.data"
+    next: "has(value.total) && (int(value.page) + 1) * 200 < int(value.total) ? {'page': int(value.page) + 1} : null"
+    max_pages: 25
+    output: { registrantKey: number, firstName: text, lastName: text, email: text, registrationDate: text, status: text, joinUrl: text, timeZone: text }
+  get_registrant:
+    label: Look up a registrant
+    description: One registrant with everything they filled in on registering.
+    method: GET
+    path: "/organizers/{{ credential.organizer_key }}/webinars/{{ input.webinar_key }}/registrants/{{ input.registrant_key }}"
+    inputs: [{ name: webinar_key, label: "The webinar's key", required: true }, { name: registrant_key, label: "The registrant's key", required: true }]
+    output: { registrantKey: number, firstName: text, lastName: text, email: text, registrationDate: text, source: text, status: text, joinUrl: text, timeZone: text, phone: text, organization: text, jobTitle: text, address: text, city: text, state: text, zipCode: text, country: text, industry: text, numberOfEmployees: text, purchasingRole: text, purchasingTimeFrame: text, questionsAndComments: text, type: text, unsubscribed: boolean, responses: list }
+  create_registrant:
+    label: Register a person
+    description: A person registered for a webinar still to come; the answer holds their own link to join, and GoTo sends them the confirmation email unless the organizer turned it off.
+    write: true
+    method: POST
+    path: "/organizers/{{ credential.organizer_key }}/webinars/{{ input.webinar_key }}/registrants"
+    inputs:
+      - { name: webinar_key, label: "The webinar's key", required: true }
+      - { name: first_name, label: First name, required: true }
+      - { name: last_name, label: Last name, required: true }
+      - { name: email, label: Email, required: true }
+      - { name: organization, label: Company }
+      - { name: job_title, label: Job title }
+      - { name: phone, label: Phone }
+      - { name: address, label: Street address }
+      - { name: city, label: City }
+      - { name: state, label: State }
+      - { name: zip_code, label: ZIP code }
+      - { name: country, label: Country }
+      - { name: industry, label: Industry }
+      - { name: number_of_employees, label: Number of employees }
+      - { name: purchasing_time_frame, label: "When they plan to buy" }
+      - { name: purchasing_role, label: "Their part in buying" }
+      - { name: questions_and_comments, label: "Questions and comments" }
+      - { name: source, label: "Where the registration came from" }
+      - { name: responses, label: "Answers to the webinar's own questions, each {questionKey, responseText} or {questionKey, answerKey}", kind: list }
+      - { name: resend_confirmation, label: "Send the confirmation again to a person registered before", kind: boolean }
+    query: { resendConfirmation: "{{ input.resend_confirmation }}" }
+    send:
+      firstName: "{{ input.first_name }}"
+      lastName: "{{ input.last_name }}"
+      email: "{{ input.email }}"
+      organization: "{{ input.organization }}"
+      jobTitle: "{{ input.job_title }}"
+      phone: "{{ input.phone }}"
+      address: "{{ input.address }}"
+      city: "{{ input.city }}"
+      state: "{{ input.state }}"
+      zipCode: "{{ input.zip_code }}"
+      country: "{{ input.country }}"
+      industry: "{{ input.industry }}"
+      numberOfEmployees: "{{ input.number_of_employees }}"
+      purchasingTimeFrame: "{{ input.purchasing_time_frame }}"
+      purchasingRole: "{{ input.purchasing_role }}"
+      questionsAndComments: "{{ input.questions_and_comments }}"
+      source: "{{ input.source }}"
+      responses: "{{ input.responses }}"
+    output: { registrantKey: number, joinUrl: text }
+  delete_registrant:
+    label: Remove a registrant
+    description: A person taken off the registrations of a webinar still to come.
+    write: true
+    method: DELETE
+    path: "/organizers/{{ credential.organizer_key }}/webinars/{{ input.webinar_key }}/registrants/{{ input.registrant_key }}"
+    inputs: [{ name: webinar_key, label: "The webinar's key", required: true }, { name: registrant_key, label: "The registrant's key", required: true }]
+    result: "{'removed': true}"
+    output: { removed: boolean }
+  get_registration_fields:
+    label: Look up a webinar's registration fields
+    description: The fields and the webinar's own questions asked on registering, with which are required and the answers each allows.
+    method: GET
+    path: "/organizers/{{ credential.organizer_key }}/webinars/{{ input.webinar_key }}/registrants/fields"
+    inputs: [{ name: webinar_key, label: "The webinar's key", required: true }]
+    output: { questions: list, fields: list }
+  list_webinar_sessions:
+    label: List a webinar's past sessions
+    description: The sessions of a webinar that have ended, each with how many registered and how many attended.
+    method: GET
+    path: "/organizers/{{ credential.organizer_key }}/webinars/{{ input.webinar_key }}/sessions"
+    inputs: [{ name: webinar_key, label: "The webinar's key", required: true }]
+    query: { size: "200" }
+    items: "has(value._embedded) && has(value._embedded.sessionInfoResources) ? value._embedded.sessionInfoResources : []"
+    next: "has(value.page) && int(value.page.number) + 1 < int(value.page.totalPages) ? {'page': int(value.page.number) + 1} : null"
+    output: { sessionKey: text, webinarKey: text, webinarName: text, startTime: text, endTime: text, registrantsAttended: number, registrantCount: number, accountKey: text, creatingOrganizerKey: text, creatingOrganizerName: text, startingOrganizerKey: text, startingOrganizerName: text, totalPollCount: number, timeZone: text, experienceType: text, webinarID: text, webinarType: number, numRegLinkClicks: number, numOpenedInvitations: number, includeCertificate: boolean, followupEmailTriggered: boolean }
+  list_sessions:
+    label: List past sessions
+    description: The ended sessions of all the organizer's webinars in a span of time.
+    method: GET
+    path: "/organizers/{{ credential.organizer_key }}/sessions"
+    inputs:
+      - { name: from_time, label: "From (UTC), as 2026-11-01T00:00:00Z", required: true }
+      - { name: to_time, label: "To (UTC), as 2026-11-30T23:59:59Z", required: true }
+    query: { fromTime: "{{ input.from_time }}", toTime: "{{ input.to_time }}", size: "200" }
+    items: "has(value._embedded) && has(value._embedded.sessionInfoResources) ? value._embedded.sessionInfoResources : []"
+    next: "has(value.page) && int(value.page.number) + 1 < int(value.page.totalPages) ? {'page': int(value.page.number) + 1} : null"
+    output: { sessionKey: text, webinarKey: text, webinarName: text, startTime: text, endTime: text, registrantsAttended: number, registrantCount: number, accountKey: text, creatingOrganizerKey: text, creatingOrganizerName: text, startingOrganizerKey: text, startingOrganizerName: text, totalPollCount: number, timeZone: text, experienceType: text, webinarID: text, webinarType: number, numRegLinkClicks: number, numOpenedInvitations: number, includeCertificate: boolean, followupEmailTriggered: boolean }
+  list_session_attendees:
+    label: List a session's attendees
+    description: Who attended one session, with how long each stayed and when they joined and left.
+    method: GET
+    path: "/organizers/{{ credential.organizer_key }}/webinars/{{ input.webinar_key }}/sessions/{{ input.session_key }}/attendees"
+    inputs: [{ name: webinar_key, label: "The webinar's key", required: true }, { name: session_key, label: "The session's key", required: true }]
+    items: value
+    output: { registrantKey: number, firstName: text, lastName: text, email: text, attendanceTimeInSeconds: number, sessionKey: number, attendance: list }
+  list_webinar_attendees:
+    label: List a webinar's attendees
+    description: Who attended any session of a webinar, with how long each stayed.
+    method: GET
+    path: "/organizers/{{ credential.organizer_key }}/webinars/{{ input.webinar_key }}/attendees"
+    inputs: [{ name: webinar_key, label: "The webinar's key", required: true }]
+    query: { size: "200" }
+    items: "has(value._embedded) && has(value._embedded.attendeeParticipationResponses) ? value._embedded.attendeeParticipationResponses : []"
+    next: "has(value.page) && int(value.page.number) + 1 < int(value.page.totalPages) ? {'page': int(value.page.number) + 1} : null"
+    output: { registrantKey: number, firstName: text, lastName: text, email: text, attendanceTimeInSeconds: number, sessionKey: number, attendance: list }
+  get_attendee:
+    label: Look up an attendee
+    description: One person who attended a session, with their registration.
+    method: GET
+    path: "/organizers/{{ credential.organizer_key }}/webinars/{{ input.webinar_key }}/sessions/{{ input.session_key }}/attendees/{{ input.registrant_key }}"
+    inputs: [{ name: webinar_key, label: "The webinar's key", required: true }, { name: session_key, label: "The session's key", required: true }, { name: registrant_key, label: "The registrant's key", required: true }]
+    output: { registrantKey: number, firstName: text, lastName: text, email: text, registrationDate: text, status: text, joinUrl: text, timeZone: text }
+  get_session_performance:
+    label: Get a session's numbers
+    description: How a session went - registrants, the share who attended, how attentive and interested they were, and the polls and surveys answered.
+    method: GET
+    path: "/organizers/{{ credential.organizer_key }}/webinars/{{ input.webinar_key }}/sessions/{{ input.session_key }}/performance"
+    inputs: [{ name: webinar_key, label: "The webinar's key", required: true }, { name: session_key, label: "The session's key", required: true }]
+    output: { sessionInfo: record, attendance: record, pollsAndSurveys: record }
+  list_session_polls:
+    label: List a session's polls
+    description: The polls run in a session, with the answers given to each.
+    method: GET
+    path: "/organizers/{{ credential.organizer_key }}/webinars/{{ input.webinar_key }}/sessions/{{ input.session_key }}/polls"
+    inputs: [{ name: webinar_key, label: "The webinar's key", required: true }, { name: session_key, label: "The session's key", required: true }]
+    items: value
+    output: { question: text, numberOfResponses: number, responses: list }
+  list_session_questions:
+    label: List a session's questions
+    description: The questions attendees asked in a session, with who asked and what was answered.
+    method: GET
+    path: "/organizers/{{ credential.organizer_key }}/webinars/{{ input.webinar_key }}/sessions/{{ input.session_key }}/questions"
+    inputs: [{ name: webinar_key, label: "The webinar's key", required: true }, { name: session_key, label: "The session's key", required: true }]
+    items: value
+    output: { question: text, askedBy: text, askerKey: text, dateAsked: text, answers: list }
+  list_session_surveys:
+    label: List a session's surveys
+    description: The survey questions of a session, with the answers given to each.
+    method: GET
+    path: "/organizers/{{ credential.organizer_key }}/webinars/{{ input.webinar_key }}/sessions/{{ input.session_key }}/surveys"
+    inputs: [{ name: webinar_key, label: "The webinar's key", required: true }, { name: session_key, label: "The session's key", required: true }]
+    items: value
+    output: { question: text, numberOfResponses: number, responses: list }
+  list_panelists:
+    label: List a webinar's panelists
+    description: The panelists invited to a webinar, each with their link to join.
+    method: GET
+    path: "/organizers/{{ credential.organizer_key }}/webinars/{{ input.webinar_key }}/panelists"
+    inputs: [{ name: webinar_key, label: "The webinar's key", required: true }]
+    items: value
+    output: { panelistId: number, name: text, firstName: text, lastName: text, email: text, joinLink: text }
+  add_panelist:
+    label: Add a panelist
+    description: A person invited to a webinar as a panelist; GoTo emails them their link to join.
+    write: true
+    method: POST
+    path: "/organizers/{{ credential.organizer_key }}/webinars/{{ input.webinar_key }}/panelists"
+    inputs:
+      - { name: webinar_key, label: "The webinar's key", required: true }
+      - { name: name, label: Name, required: true }
+      - { name: email, label: Email, required: true }
+    send: "{{ [{'name': input.name, 'email': input.email}] }}"
+    result: "value[0]"
+    output: { name: text, email: text, joinLink: text, panelistKey: text }
+  list_coorganizers:
+    label: List a webinar's co-organizers
+    description: The co-organizers of a webinar, each with their link to join.
+    method: GET
+    path: "/organizers/{{ credential.organizer_key }}/webinars/{{ input.webinar_key }}/coorganizers"
+    inputs: [{ name: webinar_key, label: "The webinar's key", required: true }]
+    items: value
+    output: { memberKey: text, givenName: text, surname: text, email: text, external: boolean, joinLink: text }
+  add_coorganizer:
+    label: Add a co-organizer
+    description: A co-organizer for a webinar - a person with no GoTo Webinar account by name and email, or one with an account by their organizer key.
+    write: true
+    method: POST
+    path: "/organizers/{{ credential.organizer_key }}/webinars/{{ input.webinar_key }}/coorganizers"
+    inputs:
+      - { name: webinar_key, label: "The webinar's key", required: true }
+      - { name: name, label: "Full name (a person with no GoTo Webinar account)" }
+      - { name: email, label: "Their email" }
+      - { name: organizer_key, label: "Or the organizer key of a person with an account" }
+    send: "{{ has(input.organizer_key) && input.organizer_key != null ? [{'external': false, 'organizerKey': input.organizer_key}] : [{'external': true, 'givenName': input.name, 'email': input.email}] }}"
+    result: "value[0]"
+    output: { memberKey: text, givenName: text, surname: text, email: text, external: boolean, joinLink: text }
+  list_recordings:
+    label: List a webinar's recordings
+    description: The finished recordings of a webinar, with links to download the video and the transcript.
+    method: GET
+    path: "/webinars/{{ input.webinar_key }}/recordingAssets"
+    inputs: [{ name: webinar_key, label: "The webinar's key", required: true }]
+    query: { page: "0", limit: "200" }
+    items: value.data
+    next: "has(value.total) && (int(value.page) + 1) * 200 < int(value.total) ? {'page': int(value.page) + 1} : null"
+    output: { recordingAssetKey: text, name: text, productName: text, createTime: text, creatorKey: text, accountKey: text, totalReferenceCount: number, mp4DownloadUrl: text, transcriptDownloadUrl: text, recordingShareUrl: text, webinarKey: text }
+triggers:
+  new_registrant:
+    label: A new registrant
+    description: Each person who registers for one webinar, asked for every few minutes.
+    inputs:
+      - { name: webinar_key, label: "The webinar's key", required: true }
+    poll:
+      action: list_registrants
+      input: { webinar_key: "{{ input.webinar_key }}" }
+      id: string(item.registrantKey)
+      every: 5m
+  new_webinar:
+    label: A new webinar
+    description: Each webinar newly scheduled for a time within the next year, asked for every fifteen minutes.
+    poll:
+      action: list_webinars
+      input:
+        from_time: "{{ string(timestamp(input.now) - duration('24h')) }}"
+        to_time: "{{ string(timestamp(input.now) + duration('8760h')) }}"
+      id: item.webinarKey
+      every: 15m

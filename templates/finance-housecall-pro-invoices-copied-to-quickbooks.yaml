@@ -1,0 +1,155 @@
+format: 2
+name: Send Housecall Pro invoices to QuickBooks
+description: >-
+  For home service firms that do the work in Housecall Pro and keep the books in QuickBooks: each invoice sent to a
+  customer from Housecall Pro is made in QuickBooks too - the same lines, quantities, prices and discounts, the
+  invoice's date and due date, and its number (HCP-1042, so either side can be traced to the other) - and when it is
+  paid in full in Housecall Pro, the payment is recorded against it in QuickBooks, so the books show it as paid. The
+  customer is found in QuickBooks by their email address, and added when they are new. An invoice already in
+  QuickBooks is never made twice, and a note on the job says it was copied. Tax is left to QuickBooks' own settings,
+  unless you name the product it is booked to below. Nothing is sent to a model. Needs: a Housecall Pro credential
+  called housecall_pro, a QuickBooks credential called quickbooks with Custom transaction numbers turned on (Account
+  and settings, Sales), and this workflow's webhook address with its token given to Housecall Pro's Webhooks app
+  (My Apps, Webhooks), with its invoice events.
+category: Finance
+trigger:
+  webhook: { token: "" }
+# What a test runs on: an invoice event as Housecall Pro sends it (amounts in cents).
+sample:
+  event: invoice.sent
+  event_occurred_at: "2026-12-04T16:20:00Z"
+  company_id: co_harbour_1
+  invoice:
+    id: inv_b1
+    status: sent
+    invoice_number: "1042"
+    amount: 18500
+    subtotal: 19500
+    due_amount: 18500
+    due_at: "2026-12-18"
+    paid_at: null
+    sent_at: "2026-12-04T16:20:00Z"
+    service_date: "2026-12-04"
+    invoice_date: "2026-12-04"
+    items:
+      - { name: Leak check and repair, description: Kitchen tap, unit_cost: 0, unit_price: 12000, qty_in_hundredths: 100, amount: 12000, type: labor }
+      - { name: Cartridge valve, description: "", unit_cost: 1500, unit_price: 3750, qty_in_hundredths: 200, amount: 7500, type: material }
+    taxes: []
+    discounts:
+      - { amount: 1000, name: Returning customer, description: "" }
+    payments: []
+    job_id: job_b1
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the QuickBooks product or service each line is booked to; the one for the tax
+      # Housecall Pro charged (empty: tax left to QuickBooks); the account payments go into (empty: Undeposited
+      # Funds); and what comes before Housecall Pro's number on the QuickBooks invoice. The ids are in each one's
+      # address in QuickBooks.
+      sales_item: '{{ "1" }}'
+      tax_item: '{{ "" }}'
+      deposit_account: '{{ "" }}'
+      prefix: '{{ "HCP-" }}'
+  - where: '{{ And(event in ["invoice.sent", "invoice.paid"], Not(invoice.status in ["canceled", "voided"])) }}'
+  - name: job
+    housecall_pro: { action: get_job, credential: housecall_pro, job_id: "{{ invoice.job_id }}" }
+    retry: { attempts: 3, wait: 30s }
+  - name: who
+    set:
+      email: '{{ Lower(Trim(Coalesce(steps.job.customer.email, ""))) }}'
+      name: >-
+        {{ Left(Trim(If(IsBlank(steps.job.customer.company), Trim(Coalesce(steps.job.customer.first_name, "") & " " & Coalesce(steps.job.customer.last_name, "")),
+          steps.job.customer.company)), 100) }}
+      number: '{{ Left(steps.settings.prefix & invoice.invoice_number, 21) }}'
+  - name: copied
+    quickbooks: { action: find, credential: quickbooks, query: '{{ "select * from Invoice where DocNumber = ''" & Substitute(steps.who.number, "''", "\''") & "''" }}' }
+    retry: { attempts: 3, wait: 30s }
+  - name: known
+    quickbooks:
+      action: find
+      credential: quickbooks
+      query: >-
+        {{ If(IsBlank(steps.who.email),
+          "select * from Customer where DisplayName = '" & Substitute(steps.who.name, "'", "\'") & "'",
+          "select * from Customer where PrimaryEmailAddr = '" & Substitute(steps.who.email, "'", "\'") & "'") }}
+    retry: { attempts: 3, wait: 30s }
+  - name: is_new
+    if:
+      when: "{{ And(CountRows(Coalesce(steps.copied.Invoice, [])) = 0, CountRows(Coalesce(steps.known.Customer, [])) = 0) }}"
+      then:
+        - name: added
+          quickbooks: { action: add_customer, credential: quickbooks, name: '{{ If(IsBlank(steps.who.name), steps.who.email, steps.who.name) }}', email: "{{ steps.who.email }}", phone: "{{ steps.job.customer.mobile_number }}" }
+          on_error: continue
+        # A name QuickBooks has already, for another customer: theirs with the email address beside it.
+        - name: added_again
+          if:
+            when: "{{ IsBlank(steps.added.Id) }}"
+            then:
+              - name: added_with_email
+                quickbooks: { action: add_customer, credential: quickbooks, name: '{{ Left(steps.who.name & " (" & steps.who.email & ")", 100) }}', email: "{{ steps.who.email }}" }
+                retry: { attempts: 3, wait: 30s }
+  - name: customer
+    set:
+      id: >-
+        {{ Coalesce(First(Coalesce(steps.copied.Invoice, [])).CustomerRef.value, First(Coalesce(steps.known.Customer, [])).Id,
+          steps.added.Id, steps.added_with_email.Id) }}
+  # The lines, in dollars: each item, then the discounts and (when a product is named for it) the tax.
+  - name: lines
+    javascript: |
+      const s = steps.settings, inv = value.invoice;
+      const money = (cents) => Math.round(Number(cents || 0)) / 100;
+      const day = (t) => (String(t || "").match(/^\d{4}-\d{2}-\d{2}/) || [""])[0];
+      const lines = (inv.items || []).map((i) => {
+        const amount = money(i.amount), qty = Number(i.qty_in_hundredths || 100) / 100, each = money(i.unit_price);
+        const exact = qty > 0 && Math.abs(Math.round(qty * each * 100) - Math.round(amount * 100)) < 1;
+        const words = [i.name, i.description].filter((x) => String(x || "").trim() !== "").join(" - ");
+        return { DetailType: "SalesItemLineDetail", Amount: amount, Description: String(words || "Work").slice(0, 4000),
+          SalesItemLineDetail: { ItemRef: { value: String(s.sales_item) }, Qty: exact ? qty : 1, UnitPrice: exact ? each : amount } };
+      });
+      const off = (inv.discounts || []).reduce((t, d) => t + money(d.amount), 0);
+      if (off > 0) lines.push({ DetailType: "DiscountLineDetail", Amount: off, DiscountLineDetail: { PercentBased: false } });
+      const tax = (inv.taxes || []).reduce((t, x) => t + money(x.amount), 0);
+      if (tax > 0 && s.tax_item) lines.push({ DetailType: "SalesItemLineDetail", Amount: tax, Description: "Tax charged in Housecall Pro",
+        SalesItemLineDetail: { ItemRef: { value: String(s.tax_item) }, Qty: 1, UnitPrice: tax } });
+      return { lines, date: day(inv.invoice_date || inv.service_date || inv.sent_at), due: day(inv.due_at), paid_on: day(inv.paid_at || value.event_occurred_at),
+        method: ((inv.payments || []).find((p) => p.payment_method) || {}).payment_method || "" };
+  - name: make
+    if:
+      when: "{{ CountRows(Coalesce(steps.copied.Invoice, [])) = 0 }}"
+      then:
+        - name: invoice
+          quickbooks:
+            action: create_invoice
+            credential: quickbooks
+            customer_id: "{{ steps.customer.id }}"
+            number: "{{ steps.who.number }}"
+            lines: "{{ steps.lines.lines }}"
+            date: "{{ steps.lines.date }}"
+            due_date: "{{ steps.lines.due }}"
+            email: "{{ steps.who.email }}"
+            note: '{{ "From Housecall Pro: invoice " & invoice.invoice_number & " (" & invoice.id & "), job " & invoice.job_id & "." }}'
+          retry: { attempts: 3, wait: 30s }
+        - name: noted
+          housecall_pro: { action: add_job_note, credential: housecall_pro, job_id: "{{ invoice.job_id }}", text: '{{ "Invoice " & invoice.invoice_number & " copied to QuickBooks as " & steps.who.number & "." }}' }
+          retry: { attempts: 3, wait: 30s }
+  - name: in_books
+    set:
+      id: '{{ Coalesce(First(Coalesce(steps.copied.Invoice, [])).Id, steps.invoice.Id) }}'
+      balance: '{{ Coalesce(First(Coalesce(steps.copied.Invoice, [])).Balance, steps.invoice.Balance, 0) }}'
+  # Paid in full in Housecall Pro: the payment against it in QuickBooks, for what is still open there.
+  - name: paid
+    if:
+      when: '{{ And(event = "invoice.paid", steps.in_books.balance > 0) }}'
+      then:
+        - name: payment
+          quickbooks:
+            action: receive_payment
+            credential: quickbooks
+            customer_id: "{{ steps.customer.id }}"
+            invoice_id: "{{ steps.in_books.id }}"
+            amount: "{{ steps.in_books.balance }}"
+            reference: "{{ steps.who.number }}"
+            date: "{{ steps.lines.paid_on }}"
+            account_id: "{{ steps.settings.deposit_account }}"
+            note: '{{ "Paid in Housecall Pro" & If(IsBlank(steps.lines.method), "", " (" & steps.lines.method & ")") & If(Abs(steps.in_books.balance - invoice.amount / 100) > 0.005, " - Housecall Pro''s invoice came to " & Text(invoice.amount / 100, "0.00"), "") & "." }}'
+          retry: { attempts: 3, wait: 30s }

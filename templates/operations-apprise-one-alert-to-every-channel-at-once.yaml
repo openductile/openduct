@@ -1,0 +1,46 @@
+format: 2
+name: Send one alert to every channel at once with Apprise
+description: >-
+  Your backup job, a monitor, a script or a form posts an alert to this workflow's address with a title, a message and
+  how serious it is, and Apprise sends it to the channels that fit, all at once: e-mail, Telegram and ntfy for every
+  alert, and Pushover as well - the one that rings through on the phone - when it is high. A low alert goes to ntfy
+  only. Which channel is which stays in Apprise, saved once under tags (email, telegram, ntfy, pushover), so the
+  alerting systems never hold a password or token of their own and a new channel is added in one place. Each run
+  keeps what Apprise answered for each channel. Nothing is sent to a model. Needs: an Apprise credential called
+  apprise (the address of your Apprise API server), with a saved configuration whose channels carry those tags.
+category: Operations
+trigger:
+  webhook: { token: "" }
+# What a test runs on: an alert as a backup job could post it.
+sample:
+  title: Backup failed
+  message: "Backup of the office NAS failed at 02:10: the target disk is full"
+  severity: high
+  source: nas-1
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the Apprise configuration's key, and the channel tags for each level.
+      key: '{{ "apprise" }}'
+      every_alert: '{{ ["email", "telegram", "ntfy"] }}'
+      high_too: '{{ "pushover" }}'
+      low_only: '{{ "ntfy" }}'
+  - name: level
+    set:
+      severity: '{{ Lower(Trim(Coalesce(value.severity, "medium"))) }}'
+  - name: channels
+    set:
+      tags: >-
+        {{ If(steps.level.severity = "low", [steps.settings.low_only],
+        Filter(Flatten([steps.settings.every_alert, [If(steps.level.severity = "high", steps.settings.high_too, Blank())]]) As c, Not(IsBlank(c)))) }}
+      type: '{{ Switch(steps.level.severity, "high", "failure", "medium", "warning", "low", "info", "warning") }}'
+  - name: send
+    apprise:
+      action: notify
+      credential: apprise
+      key: "{{ steps.settings.key }}"
+      tag: '{{ Concat(steps.channels.tags, Value, ", ") }}'
+      type: "{{ steps.channels.type }}"
+      title: '{{ Coalesce(value.title, "Alert") }}'
+      body: '{{ Coalesce(value.message, value.title, "An alert") & If(IsBlank(value.source), "", " (from " & value.source & ")") }}'
+    retry: { attempts: 3, wait: 30s }

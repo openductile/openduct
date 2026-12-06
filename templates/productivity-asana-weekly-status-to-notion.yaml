@@ -1,0 +1,65 @@
+format: 2
+name: Write a project's weekly status from its Asana tasks into a Notion status page
+description: >-
+  Every Friday afternoon the project's tasks are read from Asana and sorted here: done this week, at risk (overdue,
+  or due within three days and not done), and next (due in the coming week). A model writes a short status - what
+  moved, what is at risk and why, what comes next - from the task names, sections and dates only, with no one's
+  name. It becomes a page in your Notion status database with the counts beside it. Needs: an Asana credential
+  called asana, an AI credential called model, and a Notion credential called notion (the integration added to the
+  database).
+category: Productivity
+trigger:
+  schedule: { every: week, on: [friday], at: "15:00", timezone: Europe/London }
+# What a test runs on: an event as this trigger gives it.
+sample:
+  scheduled_at: "2026-12-04T15:00:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the Asana project, the Notion database (with the properties Name, Week, Done,
+      # At risk and Status), and the project's name as the page shows it.
+      project: '{{ "1209876543210001" }}'
+      database: '{{ "8a2b3c4d5e6f47a8b9c0d1e2f3a4b5c6" }}'
+      project_name: '{{ "Website relaunch" }}'
+  - name: tasks
+    asana: { action: list_project_tasks, credential: asana, project_id: "{{ steps.settings.project }}" }
+    retry: { attempts: 3, wait: 1m }
+  - name: sorted
+    javascript: |
+      const today = Date.parse(value.scheduled_at.slice(0, 10) + "T00:00:00Z") / 86400000;
+      const day = (t) => (t ? Date.parse(String(t).slice(0, 10) + "T00:00:00Z") / 86400000 : null);
+      const section = (t) => (((t.memberships || [])[0] || {}).section || {}).name || "";
+      const show = (t) => "" + String(t.name || "").slice(0, 120) + (section(t) ? " [" + section(t) + "]" : "") + (t.due_on ? ", due " + t.due_on : "");
+      const all = (steps.tasks || []).filter((t) => !t.parent);
+      const done = all.filter((t) => t.completed && day(t.completed_at) !== null && today - day(t.completed_at) <= 7);
+      const open = all.filter((t) => !t.completed);
+      const risk = open.filter((t) => day(t.due_on) !== null && day(t.due_on) - today <= 3);
+      const next = open.filter((t) => day(t.due_on) !== null && day(t.due_on) - today > 3 && day(t.due_on) - today <= 10);
+      return {
+        done: done.length, risk: risk.length, next: next.length, open: open.length,
+        lists: "Done this week:\n" + (done.slice(0, 40).map(show).join("\n") || "none") + "\n\nAt risk:\n" + (risk.slice(0, 40).map((t) => show(t) + (day(t.due_on) < today ? " (overdue)" : "")).join("\n") || "none") + "\n\nNext week:\n" + (next.slice(0, 40).map(show).join("\n") || "none"),
+      };
+  - name: status
+    ai:
+      credential: model
+      system: >-
+        You write a project's weekly status for its stakeholders: three short paragraphs headed Progress, At risk and
+        Next, at most 180 words in all. Use only the tasks given; name tasks, not people; say plainly when nothing is
+        at risk.
+      prompt: '{{ "Project: " & steps.settings.project_name & Char(10) & steps.sorted.lists }}'
+      max_tokens: 500
+    retry: { attempts: 2, wait: 30s }
+  - name: page
+    notion:
+      action: add_page
+      credential: notion
+      database_id: "{{ steps.settings.database }}"
+      properties: >-
+        {{ {
+             Name: { title: [ { text: { content: steps.settings.project_name & " - week of " & format_time(add_time(scheduled_at, -4, "days"), "%d %B %Y") } } ] },
+             Week: { date: { start: format_time(scheduled_at, "%Y-%m-%d") } },
+             Done: { number: steps.sorted.done },
+             "At risk": { number: steps.sorted.risk },
+             Status: { rich_text: [ { text: { content: Left(If(IsBlank(steps.status.text), "The status was not written this week; the lists are: " & steps.sorted.lists, steps.status.text), 2000) } } ] }
+           } }}
+    retry: { attempts: 3, wait: 30s }

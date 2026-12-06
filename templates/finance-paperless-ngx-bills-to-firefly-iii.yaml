@@ -1,0 +1,106 @@
+format: 2
+name: Add each scanned bill from Paperless-ngx to Firefly III
+description: >-
+  When a bill you scanned lands in Paperless-ngx with the Bill tag - the electricity, the dentist, the car repair -
+  its total and date are read from the document's text and an expense is added to Firefly III: from your account, to
+  the sender (Firefly III makes the payee the first time), in the category named for the document's type, with a link
+  back to the scan. Totals written as 1.234,56 or 1,234.56 and dates as 28.11.2026 are all read the same way, and a
+  bill added twice is refused by Firefly III rather than counted twice. Your household spending is in Firefly III
+  without typing a single amount. Only the document's text, with email addresses, phone numbers and bank account
+  numbers hidden, goes to the model. Needs: a Paperless-ngx credential called paperless, an AI credential called
+  model, a Firefly III credential called firefly, and a Paperless-ngx workflow (Document Added, with the Bill tag)
+  whose Webhook action calls this workflow's address with the header "Authorization: Bearer <this workflow's
+  token>" and the parameters doc_id = {{ doc_id }}, doc_url = {{ doc_url }}, correspondent = {{ correspondent }} and
+  document_type = {{ document_type }}.
+category: Finance
+trigger:
+  webhook: { token: "" }
+# What a test runs on: the parameters the Paperless-ngx workflow's webhook sends.
+sample:
+  doc_id: "412"
+  doc_url: https://paperless.example.com/documents/412/details
+  correspondent: " Stadtwerke Beispiel GmbH "
+  document_type: Utilities
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the Firefly III account bills are paid from, and your currency.
+      account: '{{ "Checking account" }}'
+      currency: '{{ "EUR" }}'
+  - name: document
+    paperless_ngx: { action: get_document, credential: paperless, document_id: "{{ Value(doc_id) }}" }
+    retry: { attempts: 3, wait: 30s }
+  # Email addresses, bank accounts (IBAN) and phone numbers are hidden before the model reads the text.
+  - name: masked
+    set:
+      text: >-
+        {{ Left(regex_replace(regex_replace(regex_replace(regex_replace(Coalesce(steps.document.content, ""),
+        "[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+[.][A-Za-z]{2,}", "[email]"),
+        "\b[A-Z]{2}[0-9]{2}(?:[ ]?[A-Z0-9]{4}){2,7}[ ]?[A-Z0-9]{1,4}\b", "[account]"),
+        "(?i)(tel[a-z.]*|phone|fax|mobil[a-z]*)[ :.]*[+0-9(][0-9 ()/-]{5,}[0-9]", "$1 [phone]"),
+        "[+][0-9][0-9 ()/-]{7,}[0-9]", "[phone]"), 6000) }}
+  - name: read
+    ai:
+      credential: model
+      system: >-
+        You read a bill's text (from OCR) and give the total to pay exactly as printed (such as 1.234,56 or 84.20),
+        the bill's date exactly as printed (such as 28.11.2026), its currency as a three-letter code, and in a few
+        words what it is for. Give an empty string for what the text does not say; never guess.
+      prompt: "{{ steps.masked.text }}"
+      schema:
+        type: object
+        properties:
+          total: { type: string, maxLength: 30 }
+          date: { type: string, maxLength: 30 }
+          currency: { type: string, maxLength: 3 }
+          what_for: { type: string, maxLength: 80 }
+        required: [total, date, currency, what_for]
+      max_tokens: 300
+    retry: { attempts: 2, wait: 15s }
+  # One shape whatever the bill wrote: 1.234,56 and 1,234.56 are 1234.56; 28.11.2026 is 2026-11-28.
+  - name: bill
+    set:
+      amount: >-
+        {{ With({ t: regex_replace(Coalesce(steps.read.json.total, ""), "[^0-9.,]", "") },
+        If(IsMatch(t, ".*,[0-9]{1,2}$"), to_number(replace(replace(t, ".", ""), ",", ".")), to_number(replace(t, ",", "")))) }}
+      date: >-
+        {{ If(IsMatch(Coalesce(steps.read.json.date, ""), "[0-9]{1,2}[.][0-9]{1,2}[.][0-9]{4}"),
+        format_time(parse_time(steps.read.json.date, "%d.%m.%Y"), "%Y-%m-%d"),
+        If(IsMatch(Coalesce(steps.read.json.date, ""), "[0-9]{4}-[0-9]{2}-[0-9]{2}"), steps.read.json.date, Left(steps.document.created, 10))) }}
+      payee: '{{ Trim(Coalesce(correspondent, "")) }}'
+  - name: readable
+    if:
+      when: "{{ Or(IsBlank(steps.bill.amount), steps.bill.amount <= 0, IsBlank(steps.bill.payee)) }}"
+      then:
+        - name: unreadable_note
+          paperless_ngx:
+            action: add_note
+            credential: paperless
+            document_id: "{{ Value(doc_id) }}"
+            note: Not added to Firefly III - the bill's total or sender could not be read. Please add it by hand.
+          retry: { attempts: 3, wait: 30s }
+        - stop: {}
+  - name: expense
+    firefly_iii:
+      action: create_transaction
+      credential: firefly
+      type: withdrawal
+      date: "{{ steps.bill.date }}"
+      amount: '{{ Text(steps.bill.amount, "0.00") }}'
+      description: '{{ steps.bill.payee & If(IsBlank(steps.read.json.what_for), "", ": " & steps.read.json.what_for) }}'
+      source_name: "{{ steps.settings.account }}"
+      destination_name: "{{ steps.bill.payee }}"
+      currency_code: '{{ If(IsBlank(steps.read.json.currency), steps.settings.currency, Upper(steps.read.json.currency)) }}'
+      category_name: '{{ Trim(Coalesce(document_type, "")) }}'
+      tags: '{{ ["paperless"] }}'
+      external_id: '{{ "paperless-" & doc_id }}'
+      external_url: "{{ doc_url }}"
+      refuse_duplicate: true
+    retry: { attempts: 3, wait: 30s }
+  - name: noted
+    paperless_ngx:
+      action: add_note
+      credential: paperless
+      document_id: "{{ Value(doc_id) }}"
+      note: '{{ "Added to Firefly III: " & Text(steps.bill.amount, "0.00") & " to " & steps.bill.payee & " on " & steps.bill.date & " (transaction " & steps.expense.id & ")." }}'
+    retry: { attempts: 3, wait: 30s }

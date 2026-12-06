@@ -5,7 +5,7 @@ from the web, brought back to an earlier version - and file requests, to collect
 
 The same sign-in serves the **Files on a server or a folder** step (`storage`): it lists, reads, writes, moves, copies
 and deletes Dropbox files, and its trigger watches a folder - see
-[the studio's guide](../../docs/studio.md#stores-and-drives-over-their-own-apis).
+[the studio's guide](../../docs/studio/storage.md#stores-and-drives-over-their-own-apis).
 
 Written by hand from Dropbox's own API description,
 <https://github.com/dropbox/dropbox-api-spec/blob/4876d1a552f34e10a46e293aaf7e344c452af13d/openapi/openapi.yaml> (MIT
@@ -65,9 +65,11 @@ Each poll reads the whole folder (2,000 entries a request).
 
 ## Tested
 
+Not run against a live account; tested against recorded exchanges.
+
 Recorded exchanges built from Dropbox's API description (`tests/`): each request's address and body, answers of the
 documented shape (two pages followed through `.../continue`), refusals in Dropbox's words (409, 401, and a plain-text
-400), and the polls. Not run against a live Dropbox account.
+400), and the polls.
 
 ```sh
 openduct app check apps/dropbox --bar 80

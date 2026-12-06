@@ -1,0 +1,69 @@
+format: 2
+name: Email the supplier when a Lightspeed item drops under its minimum
+description: >-
+  When an item's stock in Lightspeed Retail (X-Series) goes under its reorder point, its supplier gets an order by
+  email from your Gmail: the product, its SKU and the supplier's own product code, how many to send (the reorder
+  amount set in Lightspeed, or enough to come back over the point), the price last agreed, and where to deliver. Or,
+  if you prefer to check first, the email waits as a draft in Gmail for you to send. Shelves are refilled before they
+  are empty, without anyone counting stock or looking up the supplier's address. Items with no supplier, or a
+  supplier with no email in Lightspeed, are passed over; an item is ordered once each time it drops under the point.
+  Nothing is sent to a model. Needs: a Lightspeed Retail credential called lightspeed, and a Gmail credential called
+  gmail.
+category: E-commerce
+trigger:
+  lightspeed_retail: { when: below_reorder_point, credential: lightspeed }
+# What a test runs on: an item as the trigger gives it.
+sample:
+  product_id: 0242ac12-0002-11e9-e8c4-659494e33155
+  name: Oat milk 1L
+  location_id: 0242ac12-0002-11e9-e8c4-659494e196e3
+  supplier_id: 0242ac12-0002-11e9-e8c4-6594940000s1
+  on_hand: 4
+  reorder_point: 6
+  reorder_amount: 24
+  below: true
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the shop's name, where suppliers deliver, the name the email is signed with, and
+      # whether orders wait as Gmail drafts (true) or are sent at once (false).
+      shop: '{{ "Corner Shop" }}'
+      deliver_to: '{{ "Corner Shop, 4 Quay Street, Springfield IL 62704" }}'
+      signed: '{{ "Ana" }}'
+      draft_first: "{{ true }}"
+  - where: '{{ And(below = true, Not(IsBlank(supplier_id))) }}'
+  - name: supplier
+    lightspeed_retail: { action: get_supplier, credential: lightspeed, supplier_id: "{{ supplier_id }}" }
+    retry: { attempts: 3, wait: 30s }
+  - where: '{{ Not(IsBlank(steps.supplier.contact.email)) }}'
+  - name: product
+    lightspeed_retail: { action: get_product, credential: lightspeed, product_id: "{{ product_id }}" }
+    retry: { attempts: 3, wait: 30s }
+  - name: theirs
+    set:
+      line: '{{ First(Filter(Coalesce(steps.product.suppliers, []) As p, p.supplier_id = value.supplier_id)) }}'
+      quantity: '{{ If(Coalesce(reorder_amount, 0) > 0, reorder_amount, Max(1, Coalesce(reorder_point, 0) - Coalesce(on_hand, 0) + 1)) }}'
+  - name: order
+    set:
+      to: "{{ steps.supplier.contact.email }}"
+      subject: '{{ "Order from " & steps.settings.shop & ": " & steps.theirs.quantity & " x " & name }}'
+      text: >-
+        {{ "Hello " & Coalesce(steps.supplier.contact.first_name, steps.supplier.contact.company_name, steps.supplier.name) & "," & Char(10) & Char(10) &
+        "please send:" & Char(10) & Char(10) &
+        steps.theirs.quantity & " x " & name &
+        If(IsBlank(steps.product.sku), "", " (our SKU " & steps.product.sku & ")") &
+        If(IsBlank(steps.theirs.line.code), "", ", your code " & steps.theirs.line.code) &
+        If(IsBlank(steps.theirs.line.price), "", ", at " & Text(steps.theirs.line.price, "0.00") & " each as last agreed") & Char(10) & Char(10) &
+        "Deliver to: " & steps.settings.deliver_to & Char(10) & Char(10) &
+        "Please reply with the delivery day. Thank you," & Char(10) & steps.settings.signed & ", " & steps.settings.shop }}
+  - name: email
+    if:
+      when: "{{ steps.settings.draft_first }}"
+      then:
+        - name: drafted
+          gmail: { action: create_draft, credential: gmail, to: "{{ steps.order.to }}", subject: "{{ steps.order.subject }}", text: "{{ steps.order.text }}" }
+          retry: { attempts: 3, wait: 30s }
+      else:
+        - name: sent
+          gmail: { action: send_email, credential: gmail, to: "{{ steps.order.to }}", subject: "{{ steps.order.subject }}", text: "{{ steps.order.text }}" }
+          retry: { attempts: 3, wait: 30s }

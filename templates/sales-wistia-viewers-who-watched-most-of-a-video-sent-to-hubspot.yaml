@@ -1,0 +1,70 @@
+format: 2
+name: Viewers who watched most of a Wistia video, sent to sales
+description: >-
+  When someone who gave their email in a Wistia video's form goes on to watch three quarters of a video (or all of
+  it), they are added to HubSpot as a contact - or their contact is found by email - and a note goes on their
+  timeline saying which video they watched, how much and when, with its link. Your sales team calls the people who
+  are really interested while the video is fresh in their mind. Viewers without an email, and shorter views, are left
+  out; each person is sent once per video. Only the videos chosen below count (all of them when left empty). Nothing
+  is sent to a model. Needs: a Wistia credential called wistia (an API token and the webhook's secret key) and a
+  HubSpot credential called hubspot.
+category: Sales
+trigger:
+  wistia:
+    when: viewer_event
+    credential: wistia
+    types: viewing_session.percent_watched
+# What a test runs on: an event as Wistia sends it.
+sample:
+  uuid: 09e67473ecb3a000
+  type: viewing_session.percent_watched
+  payload:
+    visitor: { id: v20261204_bee7121c, email: Jo.Baker@Prospect.example, name: Jo Baker }
+    viewing_session: { id: v20261204_52967e29 }
+    percent_watched: 75
+    media: { id: mmgzi8h6yh, name: Product tour, duration: 312.5, url: "https://harbourworks.wistia.example/medias/mmgzi8h6yh" }
+  metadata: { account_id: 8lq25o0p9c }
+  generated_at: "2026-12-04T09:14:01Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the share of a video that counts (25, 50, 75 or 100), and the videos that count
+      # (their hashed ids, separated by commas; every video when empty).
+      at_least: "{{ 75 }}"
+      videos: '{{ "" }}'
+  - name: view
+    set:
+      email: '{{ Lower(Trim(Coalesce(value.payload.visitor.email, ""))) }}'
+      name: '{{ Trim(Coalesce(value.payload.visitor.name, "")) }}'
+      percent: "{{ Coalesce(value.payload.percent_watched, 0) }}"
+      video: '{{ Coalesce(value.payload.media.id, "") }}'
+  - where: >-
+      {{ And(steps.view.percent >= steps.settings.at_least, Not(IsBlank(steps.view.email)),
+      Or(IsBlank(steps.settings.videos), steps.view.video in ForAll(Split(steps.settings.videos, ",") As v, Trim(v)))) }}
+  - name: key
+    set:
+      id: '{{ sha256(steps.view.email & "|" & steps.view.video) }}'
+  - name: seen
+    table: { name: wistia_viewers_sent, action: get, where: { key: "{{ steps.key.id }}" }, limit: 1 }
+  - where: "{{ CountRows(Coalesce(steps.seen, [])) = 0 }}"
+  - name: contact
+    hubspot:
+      action: upsert_contact
+      credential: hubspot
+      email: "{{ steps.view.email }}"
+      firstname: '{{ If(IsBlank(steps.view.name), Blank(), First(Split(steps.view.name, " "))) }}'
+      lastname: '{{ If(Find(" ", steps.view.name) > 0, Trim(Mid(steps.view.name, Find(" ", steps.view.name) + 1, 200)), Blank()) }}'
+    retry: { attempts: 3, wait: 30s }
+  - name: note
+    hubspot:
+      action: add_contact_note
+      credential: hubspot
+      contact_id: "{{ steps.contact.id }}"
+      body: >-
+        {{ "Watched " & steps.view.percent & "% of the video " & Coalesce(value.payload.media.name, steps.view.video) &
+        " on " & format_time(parse_time(value.generated_at), "%Y-%m-%d at %H:%M UTC") & " (Wistia). " &
+        Coalesce(value.payload.media.url, "") }}
+      at: "{{ value.generated_at }}"
+    retry: { attempts: 3, wait: 30s }
+  - name: remember
+    table: { name: wistia_viewers_sent, action: insert, row: { key: "{{ steps.key.id }}", contact: "{{ steps.contact.id }}", video: "{{ steps.view.video }}", percent: "{{ steps.view.percent }}", at: "{{ Now() }}" } }

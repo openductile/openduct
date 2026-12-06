@@ -1,0 +1,62 @@
+format: 2
+name: Write an order and its stock change to PostgreSQL in one transaction
+description: >-
+  Your shop, till or order form posts each order here; the order, its lines and the stock they take are written to
+  PostgreSQL together, in one transaction - all of it or none of it - so stock never goes down for an order that was
+  not saved, and an order is never saved without its stock taken. When a line would take more than is in stock (the
+  stock table's CHECK (qty >= 0) refuses it), nothing is written and the caller is answered 409 with the reason; an
+  order number seen before is answered 409 too. The values are cleaned first: SKUs in capitals, quantities as whole
+  numbers. Nothing is sent to a model. Needs: a PostgreSQL credential called shop_db with orders (order_no unique),
+  order_lines and stock tables; give the caller this workflow's address and its token.
+category: Operations
+trigger:
+  webhook: { token: "" }
+# What a test runs on: an order as the caller sends it.
+sample:
+  order_id: WEB-10442
+  customer_email: ana.berg@example.com
+  lines:
+    - { sku: lamp-oak-01, qty: "1", price: 189.9 }
+    - { sku: bulb-e27-w, qty: "2", price: 15 }
+steps:
+  - name: order
+    set:
+      number: '{{ Upper(Trim(Coalesce(order_id, ""))) }}'
+      lines: >-
+        {{ ForAll(Filter(Coalesce(lines, []), And(Not(IsBlank(sku)), Value(qty) > 0)) As l,
+        { sku: Upper(Trim(l.sku)), qty: Int(Value(l.qty)), price: Round(Value(l.price), 2) }) }}
+  - where: '{{ And(Not(IsBlank(steps.order.number)), CountRows(steps.order.lines) > 0) }}'
+  - name: written
+    postgres:
+      credential: shop_db
+      transaction: true
+      statements:
+        - sql: >-
+            INSERT INTO orders (order_no, customer_email, total, created_at)
+            VALUES (:number, :email, :total::numeric, now())
+          params:
+            number: "{{ steps.order.number }}"
+            email: '{{ Lower(Trim(Coalesce(customer_email, ""))) }}'
+            total: "{{ Sum(ForAll(steps.order.lines As l, l.qty * l.price)) }}"
+        - sql: >-
+            INSERT INTO order_lines (order_no, sku, qty, price)
+            SELECT :number, l.sku, l.qty, l.price FROM jsonb_to_recordset(:lines::jsonb) AS l(sku text, qty int, price numeric)
+          params: { number: "{{ steps.order.number }}", lines: "{{ to_json(steps.order.lines) }}" }
+        - sql: >-
+            UPDATE stock s SET qty = s.qty - l.qty, updated_at = now()
+            FROM jsonb_to_recordset(:lines::jsonb) AS l(sku text, qty int) WHERE s.sku = l.sku
+          params: { lines: "{{ to_json(steps.order.lines) }}" }
+    on_error: continue
+  - name: answer
+    if:
+      when: "{{ IsBlank(steps.written.error) }}"
+      then:
+        - respond: { status: 201, body: { order: "{{ steps.order.number }}", lines: "{{ CountRows(steps.order.lines) }}" } }
+      else:
+        - respond:
+            status: 409
+            body:
+              order: "{{ steps.order.number }}"
+              reason: >-
+                {{ If(contains(Lower(steps.written.error), "check"), "not enough stock for one of the lines",
+                If(contains(Lower(steps.written.error), "duplicate"), "this order was written before", steps.written.error)) }}

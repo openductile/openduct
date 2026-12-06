@@ -57,7 +57,7 @@ impl Reader {
         let uid = template("uid")?;
         if uid.is_none() && !matches!(action, Action::List | Action::Folders) {
             return Err(format!(
-                "{at}.uid: the message's UID, as {{{{ value.uid }}}} (a list or the trigger gives it)"
+                "{at}.uid: the message's UID, as =value.uid (a list or the trigger gives it)"
             ));
         }
         let limit = match s.get("limit") {

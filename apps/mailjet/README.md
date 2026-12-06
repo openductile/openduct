@@ -55,8 +55,8 @@ Labels and descriptions are our own words.
 
 ## Tested
 
-Recorded exchanges made from Mailjet's description and reference pages (`tests/`), with made-up data. Not run against
-a live Mailjet account.
+Not run against a live account; tested against recorded exchanges.
 
-Triggers are tested with recorded exchanges and deliveries (`tests/trigger_*.yaml`), made as Mailjet documents them;
-none was run against a live account.
+Recorded exchanges made from Mailjet's description and reference pages (`tests/`), with made-up data.
+
+Triggers are tested with recorded exchanges and deliveries (`tests/trigger_*.yaml`), made as Mailjet documents them.

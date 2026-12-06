@@ -1,0 +1,80 @@
+format: 2
+name: Send each person their overdue ClickUp tasks in Slack, every weekday morning
+description: >-
+  Every weekday morning, the open ClickUp tasks past their due date are gathered across your workspace, and each
+  person they are assigned to gets one direct message in Slack with theirs: each task's name and link, its list,
+  how many days late it is and its priority, the latest first. People are matched by their email address in ClickUp
+  and in Slack. Tasks nobody is assigned to - and those of people not found in Slack - are posted to a team channel
+  instead, so nothing is missed. Someone with nothing overdue hears nothing. Needs: a ClickUp credential called
+  clickup, and a Slack credential called slack (a bot that may look users up by email, users:read.email, and write
+  to them).
+category: Productivity
+trigger:
+  # Choose your own time zone.
+  schedule: { cron: ["30 8 * * 1-5"], timezone: Europe/London }
+# What a test runs on: the time the schedule fired.
+sample:
+  scheduled_at: "2026-12-03T08:30:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: your ClickUp workspace's id (the number after app.clickup.com/ in its address),
+      # and the team channel for unassigned tasks.
+      workspace: "{{ 9012345678 }}"
+      team_channel: '{{ "#team" }}'
+  - name: tasks
+    clickup: { action: find_tasks, credential: clickup, team_id: "{{ steps.settings.workspace }}", due_date_lt: "{{ to_unix(scheduled_at) * 1000 }}", order_by: due_date }
+    retry: { attempts: 3, wait: 1m }
+  # Each person's overdue tasks, open ones only, the latest first; and those for the team channel.
+  - name: by_person
+    javascript: |
+      const now = Date.parse(value.scheduled_at || new Date().toISOString());
+      const late = (t) => Math.max(1, Math.floor((now - Number(t.due_date)) / 86400000));
+      const open = (Array.isArray(steps.tasks) ? steps.tasks : []).filter((t) => t.due_date && Number(t.due_date) < now
+        && !["closed", "done"].includes(String((t.status || {}).type || "").toLowerCase()));
+      const line = (t) => {
+        const p = (t.priority || {}).priority;
+        return "- <" + t.url + "|" + String(t.name || "").replace(/[<>|]/g, " ") + "> (" + ((t.list || {}).name || "no list") + ") - " + late(t) + " day" + (late(t) === 1 ? "" : "s") + " late" + (p && p !== "normal" ? ", " + p + " priority" : "");
+      };
+      const people = {}, nobody = [];
+      for (const t of open.sort((a, b) => Number(a.due_date) - Number(b.due_date))) {
+        const who = (t.assignees || []).filter((a) => a.email);
+        if (!who.length) { nobody.push(t); continue; }
+        for (const a of who) (people[a.email.toLowerCase()] ||= { email: a.email.toLowerCase(), name: a.username || "", tasks: [] }).tasks.push(t);
+      }
+      return {
+        people: Object.values(people).map((p) => ({ email: p.email, name: p.name, count: p.tasks.length, text: "Good morning" + (p.name ? " " + p.name.split(" ")[0] : "") + " - " + (p.tasks.length === 1 ? "one of your ClickUp tasks is" : p.tasks.length + " of your ClickUp tasks are") + " past due:\n" + p.tasks.slice(0, 30).map(line).join("\n") + (p.tasks.length > 30 ? "\n...and " + (p.tasks.length - 30) + " more" : "") })),
+        nobody: nobody.map(line),
+      };
+  - name: each
+    for_each:
+      items: "{{ steps.by_person.people }}"
+      steps:
+        - name: found
+          slack: { action: find_user_by_email, credential: slack, email: "{{ item.email }}" }
+          on_error: continue
+        - name: in_slack
+          if:
+            when: "{{ Not(IsBlank(steps.found.id)) }}"
+            then:
+              - name: dm
+                slack: { action: open_dm, credential: slack, users: "{{ steps.found.id }}" }
+                retry: { attempts: 2, wait: 30s }
+              - name: sent
+                slack: { action: send, credential: slack, channel: "{{ steps.dm.id }}", text: "{{ item.text }}" }
+                retry: { attempts: 2, wait: 30s }
+        - name: reached
+          set:
+            ok: "{{ Not(IsBlank(steps.found.id)) }}"
+            who: "{{ item.name }}"
+            count: "{{ item.count }}"
+  # Unassigned tasks, and the people Slack did not know.
+  - name: leftover
+    javascript: |
+      const missed = (steps.each || []).filter((r) => r.reached && !r.reached.ok).map((r) => "- " + (r.reached.who || "Someone") + ": " + r.reached.count + " overdue (not found in Slack by email)");
+      const lines = [...steps.by_person.nobody.slice(0, 40), ...missed];
+      return { text: lines.length ? "Overdue ClickUp tasks nobody was told about:\n" + lines.join("\n") : "" };
+  - where: "{{ Not(IsBlank(steps.leftover.text)) }}"
+  - name: to_team
+    slack: { action: send, credential: slack, channel: "{{ steps.settings.team_channel }}", text: "{{ steps.leftover.text }}" }
+    retry: { attempts: 2, wait: 30s }

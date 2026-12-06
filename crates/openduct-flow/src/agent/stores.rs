@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Where an agent's memory is kept, beside the broker (the default, [`super::LogMemory`]): a PostgreSQL table, Redis
-//! keys, or an OpenDuct data table - named by the step's `memory.store`.
+//! keys, a MongoDB collection ([`super::mongo_memory`]), or an OpenDuct data table - named by the step's
+//! `memory.store`.
 //!
 //! ```yaml
 //! memory:
@@ -40,7 +41,7 @@ use crate::run::{Effects, SqlRequest};
 use crate::tables::{Access, Changes, ColumnType, MAX_ROW_BYTES, Row, TableData};
 
 /// The settings of `memory` that name its store.
-pub(crate) const SETTINGS: &[&str] = &["store", "credential", "table", "create"];
+pub(crate) const SETTINGS: &[&str] = &["store", "credential", "table", "create", "collection"];
 /// The most conversations past their time one write forgets on the way.
 const SWEEP: usize = 16;
 /// The columns a data table that keeps memories has.
@@ -64,6 +65,13 @@ pub enum MemoryStore {
     },
     /// Keys of a Redis server.
     Redis { credential: String },
+    /// Documents of a MongoDB collection.
+    MongoDb {
+        credential: String,
+        database: String,
+        collection: String,
+        create: bool,
+    },
     /// A data table of the workspace's.
     Table { table: String },
 }
@@ -94,10 +102,11 @@ pub(crate) fn read(s: &Map<String, Json>, at: &str) -> Result<MemoryStore, Strin
     let needs = |c: Option<String>, what: &str| c.ok_or_else(|| format!("{at}.credential: {what}"));
     Ok(match store {
         "broker" => {
-            none_of(&["credential", "table", "create"])?;
+            none_of(&["credential", "table", "create", "collection"])?;
             MemoryStore::Broker
         }
         "postgres" => {
+            none_of(&["collection"])?;
             let written = table.unwrap_or("agent_memory");
             let (schema, table) = crate::retrieval::table_name(written, &format!("{at}.table"))?;
             MemoryStore::Postgres {
@@ -108,13 +117,26 @@ pub(crate) fn read(s: &Map<String, Json>, at: &str) -> Result<MemoryStore, Strin
             }
         }
         "redis" => {
-            none_of(&["table", "create"])?;
+            none_of(&["table", "create", "collection"])?;
             MemoryStore::Redis {
                 credential: needs(credential, "the Redis server's credential")?,
             }
         }
+        "mongodb" => {
+            none_of(&["table"])?;
+            let written = text(s, "collection")
+                .ok_or_else(|| format!("{at}.collection: where it is kept, as support.agent_memory"))?;
+            let (database, collection) =
+                super::mongo_memory::collection(written, &format!("{at}.collection"))?;
+            MemoryStore::MongoDb {
+                credential: needs(credential, "the MongoDB cluster's credential")?,
+                database,
+                collection,
+                create,
+            }
+        }
         "table" => {
-            none_of(&["credential", "create"])?;
+            none_of(&["credential", "create", "collection"])?;
             let name =
                 table.ok_or_else(|| format!("{at}.table: the data table its conversations are kept in"))?;
             if let Some(why) = crate::tables::name_problem(name) {
@@ -126,7 +148,7 @@ pub(crate) fn read(s: &Map<String, Json>, at: &str) -> Result<MemoryStore, Strin
         }
         other => {
             return Err(format!(
-                "{at}.store: broker, postgres, redis or table, not {other:?}"
+                "{at}.store: broker, postgres, redis, mongodb or table, not {other:?}"
             ));
         }
     })
@@ -197,6 +219,7 @@ pub(crate) async fn recall(effects: &dyn Effects, store: &MemoryStore, key: &str
         MemoryStore::Broker => Err("the broker's memory is reached through the run's effects".to_owned()),
         MemoryStore::Postgres { .. } => Pg::of(effects, store)?.recall(&key).await,
         MemoryStore::Redis { credential } => redis_recall(effects, credential, &key).await,
+        MemoryStore::MongoDb { .. } => super::mongo_memory::recall(effects, &place(store)?, &key).await,
         MemoryStore::Table { table } => table_recall(effects, table, &key).await,
     }
 }
@@ -223,11 +246,33 @@ pub(crate) async fn remember(
         MemoryStore::Redis { credential } => {
             redis_remember(effects, credential, &full, turns.as_ref(), keep).await?
         }
+        MemoryStore::MongoDb { .. } => {
+            super::mongo_memory::remember(effects, &place(store)?, &full, turns.as_ref(), keep).await?
+        }
         MemoryStore::Table { table } => table_remember(effects, table, &full, turns.as_ref(), keep).await?,
     };
     Ok(match answer {
         Some(v) => v,
         None => super::not_kept(key, turns.as_ref()),
+    })
+}
+
+/// Where a MongoDB memory is kept.
+fn place(store: &MemoryStore) -> Result<super::mongo_memory::Place<'_>, String> {
+    let MemoryStore::MongoDb {
+        credential,
+        database,
+        collection,
+        create,
+    } = store
+    else {
+        return Err("not a MongoDB memory".to_owned());
+    };
+    Ok(super::mongo_memory::Place {
+        credential,
+        database,
+        collection,
+        create: *create,
     })
 }
 
@@ -643,13 +688,34 @@ mod tests {
             }
         );
         assert_eq!(
+            read_json(json!({ "store": "mongodb", "credential": "docs", "collection": "support.chats", "create": true }))
+                .unwrap(),
+            MemoryStore::MongoDb {
+                credential: "docs".into(),
+                database: "support".into(),
+                collection: "chats".into(),
+                create: true,
+            }
+        );
+        assert_eq!(
             read_json(json!({ "store": "table", "table": "chats" })).unwrap(),
             MemoryStore::Table {
                 table: "chats".into()
             }
         );
         for (bad, says) in [
-            (json!({ "store": "files" }), "broker, postgres, redis or table"),
+            (
+                json!({ "store": "files" }),
+                "broker, postgres, redis, mongodb or table",
+            ),
+            (
+                json!({ "store": "mongodb", "collection": "a.b" }),
+                "credential: the MongoDB cluster's",
+            ),
+            (
+                json!({ "store": "mongodb", "credential": "docs", "collection": "a.b", "table": "t" }),
+                "table: not a setting of a memory kept in mongodb",
+            ),
             (json!({ "store": "postgres" }), "credential: the PostgreSQL"),
             (
                 json!({ "store": "postgres", "credential": "db", "table": "Bad;" }),

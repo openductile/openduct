@@ -1,0 +1,54 @@
+format: 2
+name: Copy yesterday's rows from BigQuery to a Google Sheet each morning
+description: >-
+  Each morning your BigQuery query is run for yesterday - in your time zone, worked out by BigQuery itself - and its
+  rows are written to a tab of a Google Sheet with a header row, replacing the day before's, so people who do not
+  write SQL see yesterday's orders, sign-ups or stock in a sheet they can filter and chart. A line under the table
+  says when it was copied and how many rows. A query is refused before it runs if it would read more than the bytes
+  you allow, so a mistake cannot run up the bill. Nothing is sent to a model. Needs: a Google BigQuery credential
+  called bigquery (that may run jobs in the project and read the tables), and a Google Sheets credential called
+  google_sheets.
+category: Data
+trigger:
+  schedule: { cron: "30 7 * * *", timezone: Europe/London }
+# What a test runs on: the time the run was due.
+sample:
+  scheduled_at: "2026-12-04T07:30:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the project the query runs in, the query (yesterday is DATE_SUB(CURRENT_DATE(zone),
+      # INTERVAL 1 DAY) - keep your time zone in it), the most bytes it may read (10 GB here), the spreadsheet (its id,
+      # in its address) and the tab.
+      project: '{{ "harbourworks-analytics" }}'
+      query: >-
+        {{ "SELECT order_id, created_at, country, channel, total FROM shop.orders
+            WHERE DATE(created_at, ""Europe/London"") = DATE_SUB(CURRENT_DATE(""Europe/London""), INTERVAL 1 DAY)
+            ORDER BY created_at" }}
+      max_bytes: "{{ 10000000000 }}"
+      spreadsheet: '{{ "1DailyRowsSheetId" }}'
+      tab: '{{ "Yesterday" }}'
+  - name: rows
+    google_bigquery:
+      action: run_query
+      credential: bigquery
+      project_id: "{{ steps.settings.project }}"
+      query: "{{ steps.settings.query }}"
+      max_rows: 20000
+      max_bytes_billed: "{{ steps.settings.max_bytes }}"
+    retry: { attempts: 3, wait: 2m }
+  - name: table
+    javascript: |
+      const rows = steps.rows || [];
+      const cols = rows.length ? Object.keys(rows[0]) : [];
+      const cell = (v) => (v === null || v === undefined ? "" : typeof v === "object" ? JSON.stringify(v) : v);
+      const at = value.scheduled_at.replace("T", " ").slice(0, 16);
+      const body = [cols, ...rows.map((r) => cols.map((c) => cell(r[c])))];
+      body.push([], ["Copied " + at + " UTC: " + rows.length + " row" + (rows.length === 1 ? "" : "s") + " for yesterday."]);
+      return { body, range: steps.settings.tab + "!A1" };
+  - name: cleared
+    google_sheets: { action: clear_range, credential: google_sheets, spreadsheet_id: "{{ steps.settings.spreadsheet }}", range: '{{ steps.settings.tab & "!A:ZZ" }}' }
+    retry: { attempts: 3, wait: 1m }
+  - name: written
+    google_sheets: { action: set_rows, credential: google_sheets, spreadsheet_id: "{{ steps.settings.spreadsheet }}", range: "{{ steps.table.range }}", rows: "{{ steps.table.body }}" }
+    retry: { attempts: 3, wait: 1m }

@@ -1,0 +1,150 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Starling Bank: written by hand from Starling's Public API description, https://api.starlingbank.com/api/openapi.json
+# (the reference shown at https://developer.starlingbank.com/docs, read 2026-12-04): bearer access tokens (a personal
+# access token for one's own accounts), GET /api/v2/accounts, the balance, the transaction feed (changesSince, and
+# transactions-between), one feed item, its attachments (listed and downloaded), its user note, and the
+# {errors: [{message}], success} refusal. The API description has no webhook pages (webhooks are set up in the
+# developer portal, whose pages need a browser to read), so new transactions are asked for every few minutes instead.
+format: 2
+app: starling_bank
+name: Starling Bank
+category: finance
+description: "Accounts, balances and transactions in Starling Bank (personal and business), with the receipts attached to them in the Starling app."
+docs: https://developer.starlingbank.com/docs
+hosts: [api.starlingbank.com, api-sandbox.starlingbank.com]
+base_url: https://api.starlingbank.com/api/v2
+sign_in:
+  - id: starling_bank
+    label: A personal access token
+    fields:
+      - { name: token, label: "The access token (Starling's developer portal - Personal Access - Create Token)", secret: true }
+    headers: { Authorization: "Bearer {{ credential.token }}", Accept: application/json }
+  - id: starling_bank_sandbox
+    label: A sandbox access token
+    base_url: https://api-sandbox.starlingbank.com/api/v2
+    fields:
+      - { name: token, label: "The sandbox customer's access token", secret: true }
+    headers: { Authorization: "Bearer {{ credential.token }}", Accept: application/json }
+error: >-
+  status < 400 ? null
+  : (has(value.errors) && size(value.errors) > 0 ? value.errors.map(e, has(e.message) ? e.message : string(e)).join('; ') : null)
+actions:
+  list_accounts:
+    label: List accounts
+    description: "The account holder's accounts: each one's id (accountUid), its default category (where its main balance and transactions are), currency and name."
+    method: GET
+    path: /accounts
+    items: "has(value.accounts) ? value.accounts : []"
+    output: { accountUid: text, accountType: text, defaultCategory: text, currency: text, createdAt: text, name: text }
+  get_balance:
+    label: Get an account's balance
+    description: "An account's cleared and effective balances, pending transactions and overdraft, in minor units (pence)."
+    method: GET
+    path: "/accounts/{{ input.account_uid }}/balance"
+    inputs:
+      - &account { name: account_uid, label: "The account's id (accountUid)", required: true }
+    output: { clearedBalance: record, effectiveBalance: record, pendingTransactions: record, acceptedOverdraft: record, totalClearedBalance: record, totalEffectiveBalance: record }
+  list_changed_transactions:
+    label: List transactions changed since a time
+    description: "An account's transactions made or changed since a time (within a year): amounts in minor units, direction (IN or OUT), status, who they were with, the spending category, the note, and whether a receipt or attachment is on them."
+    method: GET
+    path: "/feed/account/{{ input.account_uid }}/category/{{ input.category_uid }}"
+    inputs:
+      - *account
+      - &category { name: category_uid, label: "The category (the account's defaultCategory for its main balance)", required: true }
+      - { name: since, label: "Changed since (such as 2026-12-01T00:00:00.000Z)", required: true }
+    query: { changesSince: "{{ input.since }}" }
+    items: "has(value.feedItems) ? value.feedItems : []"
+    output: &feed_item { feedItemUid: text, categoryUid: text, amount: record, sourceAmount: record, direction: text, updatedAt: text, transactionTime: text, settlementTime: text, source: text, status: text, counterPartyType: text, counterPartyName: text, counterPartySubEntityName: text, reference: text, country: text, spendingCategory: text, userNote: text, hasAttachment: boolean, hasReceipt: boolean }
+  list_transactions:
+    label: List transactions between two times
+    description: "An account's transactions made between two times, with the same details."
+    method: GET
+    path: "/feed/account/{{ input.account_uid }}/category/{{ input.category_uid }}/transactions-between"
+    inputs:
+      - *account
+      - *category
+      - { name: from, label: "From (such as 2026-12-01T00:00:00.000Z)", required: true }
+      - { name: until, label: "Until (such as 2026-12-31T23:59:59.999Z)", required: true }
+    query: { minTransactionTimestamp: "{{ input.from }}", maxTransactionTimestamp: "{{ input.until }}" }
+    items: "has(value.feedItems) ? value.feedItems : []"
+    output: *feed_item
+  get_transaction:
+    label: Get a transaction
+    description: "One transaction (feed item) with every detail."
+    method: GET
+    path: "/feed/account/{{ input.account_uid }}/category/{{ input.category_uid }}/{{ input.feed_item_uid }}"
+    inputs:
+      - *account
+      - *category
+      - &feed_item_uid { name: feed_item_uid, label: "The transaction's id (feedItemUid)", required: true }
+    output: *feed_item
+  list_attachments:
+    label: "List a transaction's attachments"
+    description: "The photos and PDFs attached to a transaction in the Starling app - receipts and invoices - with their ids and kinds (IMAGE or PDF)."
+    method: GET
+    path: "/feed/account/{{ input.account_uid }}/category/{{ input.category_uid }}/{{ input.feed_item_uid }}/attachments"
+    inputs:
+      - *account
+      - *category
+      - *feed_item_uid
+    items: "has(value.feedItemAttachments) ? value.feedItemAttachments : []"
+    output: { feedItemUid: text, feedItemAttachmentUid: text, attachmentType: text, feedItemAttachmentType: text }
+  download_attachment:
+    label: Download an attachment
+    description: "One attachment of a transaction - a receipt's photo or a PDF - kept by the run as a file."
+    method: GET
+    path: "/feed/account/{{ input.account_uid }}/category/{{ input.category_uid }}/{{ input.feed_item_uid }}/attachments/{{ input.attachment_uid }}"
+    inputs:
+      - *account
+      - *category
+      - *feed_item_uid
+      - { name: attachment_uid, label: "The attachment's id (feedItemAttachmentUid)", required: true }
+    headers: { Accept: "*/*" }
+    response: file
+    output: { name: text, type: text, size: number }
+  set_note:
+    label: "Write a transaction's note"
+    description: "The note on a transaction, as the account holder sees it in the Starling app (such as Explained in the books)."
+    write: true
+    method: PUT
+    path: "/feed/account/{{ input.account_uid }}/category/{{ input.category_uid }}/{{ input.feed_item_uid }}/user-note"
+    inputs:
+      - *account
+      - *category
+      - *feed_item_uid
+      - { name: note, label: The note, required: true }
+    send: { userNote: "{{ input.note }}" }
+    result: "{'noted': true}"
+    output: { noted: boolean }
+triggers:
+  new_transaction:
+    label: A new transaction
+    description: "Each new transaction of an account, asked for every few minutes (those made or changed in the three days before each poll), each once. The first poll notes what is there and runs nothing."
+    inputs:
+      - *account
+      - *category
+    poll:
+      method: GET
+      path: "/feed/account/{{ input.account_uid }}/category/{{ input.category_uid }}"
+      query:
+        changesSince: '{{ format_time(add_time(Coalesce(input.now, Now()), -3, "days"), "%Y-%m-%dT%H:%M:%S.000Z") }}'
+      items: "has(value.feedItems) ? value.feedItems : []"
+      id: item.feedItemUid
+      every: 5m
+  changed_transaction:
+    label: A transaction new or changed
+    description: "Each transaction made or changed - settled, given a receipt or a note, its category changed - asked for every few minutes; a run each time it changes."
+    inputs:
+      - *account
+      - *category
+    poll:
+      method: GET
+      path: "/feed/account/{{ input.account_uid }}/category/{{ input.category_uid }}"
+      query:
+        changesSince: '{{ format_time(add_time(Coalesce(input.now, Now()), -3, "days"), "%Y-%m-%dT%H:%M:%S.000Z") }}'
+      items: "has(value.feedItems) ? value.feedItems : []"
+      id: item.feedItemUid
+      version: item.updatedAt
+      every: 5m

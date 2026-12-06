@@ -1,0 +1,83 @@
+format: 2
+name: Follow up ServiceM8 quotes nobody answered after 3 days
+description: >-
+  Each weekday at 9, the ServiceM8 jobs still waiting as quotes are read, and each client whose quote was sent three
+  or more days ago - but less than three weeks - and has not been followed up yet gets a short, friendly email from
+  your Gmail: that the quote for the work is with them, the question whether they had a chance to look at it, and
+  that you can answer questions or change it. A note on the ServiceM8 job keeps when the email went, and no client is
+  followed up twice for the same quote. Quotes stop going cold in the inbox, and nobody has to keep a list of who to
+  chase. The email goes to the job's contact with an email (the primary one first). Nothing is sent to a model.
+  Needs: a ServiceM8 credential called servicem8, and a Gmail credential called gmail.
+category: Sales
+trigger:
+  schedule: { every: weekday, at: "09:00", timezone: America/Chicago }
+# What a test runs on: an event as this trigger gives it.
+sample:
+  scheduled_at: '2026-12-04T15:00:00Z'
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the business name, who signs the email, a phone number for questions, and the
+      # days after sending a quote to follow it up (and after which it is left alone).
+      business: '{{ "Harbour Plumbing" }}'
+      signed: '{{ "Ana" }}'
+      phone: '{{ "+15550100000" }}'
+      after_days: "{{ 3 }}"
+      until_days: "{{ 21 }}"
+      zone: '{{ "America/Chicago" }}'
+  - name: quotes
+    servicem8: { action: list_jobs, credential: servicem8, status: Quote, filter: "quote_sent eq 1" }
+    retry: { attempts: 3, wait: 30s }
+  - name: due
+    set:
+      list: >-
+        {{ Filter(Coalesce(steps.quotes, []) As q,
+          And(Not(IsBlank(q.quote_sent_stamp)), Left(q.quote_sent_stamp, 4) <> "0000",
+            Left(q.quote_sent_stamp, 10) <= format_time(add_time(Now(), -steps.settings.after_days, "days"), "%Y-%m-%d", steps.settings.zone),
+            Left(q.quote_sent_stamp, 10) >= format_time(add_time(Now(), -steps.settings.until_days, "days"), "%Y-%m-%d", steps.settings.zone))) }}
+  - where: "{{ CountRows(steps.due.list) > 0 }}"
+  - name: chased
+    for_each:
+      items: "{{ steps.due.list }}"
+      steps:
+        - name: before
+          table: { name: servicem8_quote_followups, action: get, where: { job: "{{ item.uuid }}" }, limit: 1 }
+        - name: once
+          if:
+            when: "{{ CountRows(Coalesce(steps.before, [])) = 0 }}"
+            then:
+              - name: contacts
+                servicem8: { action: list_job_contacts, credential: servicem8, job_uuid: "{{ item.uuid }}" }
+                retry: { attempts: 3, wait: 30s }
+              - name: who
+                set:
+                  contact: >-
+                    {{ First(Sort(Filter(Coalesce(steps.contacts, []) As c, Not(IsBlank(c.email))) As c,
+                      If(c.is_primary_contact = "1", 0, If(c.type = "JOB", 1, 2)))) }}
+              - name: has_email
+                if:
+                  when: "{{ Not(IsBlank(steps.who.contact.email)) }}"
+                  then:
+                    - name: email
+                      gmail:
+                        action: send_email
+                        credential: gmail
+                        to: "{{ steps.who.contact.email }}"
+                        subject: '{{ "Your quote from " & steps.settings.business & If(IsBlank(item.generated_job_id), "", " (" & item.generated_job_id & ")") }}'
+                        text: >-
+                          {{ "Hi " & Coalesce(steps.who.contact.first, "there") & "," & Char(10) & Char(10) &
+                          "the quote for " & If(IsBlank(item.job_description), "the work", Char(34) & Trim(item.job_description) & Char(34)) &
+                          If(IsBlank(item.job_address), "", " at " & item.job_address) & " went to you on " &
+                          format_time(parse_time(Left(item.quote_sent_stamp, 10), "%Y-%m-%d", "UTC"), "%A %-d %B") &
+                          ". Did you have a chance to look at it? If anything is unclear, or you would like it changed, just reply to this email or call " &
+                          steps.settings.phone & "." & Char(10) & Char(10) & "Thank you," & Char(10) & steps.settings.signed & ", " & steps.settings.business }}
+                      retry: { attempts: 3, wait: 30s }
+                    - name: job_note
+                      servicem8: { action: add_note, credential: servicem8, job_uuid: "{{ item.uuid }}", note: '{{ "Quote follow-up email sent to " & steps.who.contact.email & "." }}' }
+                      retry: { attempts: 3, wait: 30s }
+                    - name: remembered
+                      table:
+                        name: servicem8_quote_followups
+                        action: upsert
+                        key: job
+                        row: { job: "{{ item.uuid }}", sent_at: "{{ Now() }}" }

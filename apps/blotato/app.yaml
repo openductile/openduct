@@ -1,0 +1,308 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+#
+# Written from Blotato's own API description (https://backend.blotato.com/openapi.json, "Blotato API" 2.0.0,
+# OpenAPI 3.0.3, fetched 2026-11-28) and its help pages on authentication and errors, after
+# `openduct app from-openapi` showed the operations.
+format: 2
+app: blotato
+name: Blotato
+category: social
+description: Publish and schedule posts to your social accounts through Blotato, make videos and pictures from its templates, and see how posts did.
+docs: https://help.blotato.com/rest-api-reference/operations
+hosts: [backend.blotato.com]
+base_url: https://backend.blotato.com/v2
+sign_in:
+  - id: blotato
+    label: An API key
+    fields:
+      - { name: api_key, label: "The API key (Settings, API, at my.blotato.com)", secret: true }
+    headers: { blotato-api-key: '{{ credential.api_key }}' }
+error: "status >= 400 && has(value.message) ? value.message : null"
+actions:
+  create_post:
+    label: Publish or schedule a post
+    description: >-
+      Sends a post to one of your connected social accounts - now, at a time you give, or in the next free slot of
+      your schedule. The answer is the submission's id; Get a post's status says whether it was published, and its
+      public address. Pictures and videos are given by web address (first kept at Blotato with Bring media in).
+    write: true
+    method: POST
+    path: /posts
+    inputs:
+      - { name: account_id, label: "The account's id (from List accounts)", required: true }
+      - { name: platform, label: "twitter, instagram, linkedin, facebook, tiktok, pinterest, threads, bluesky, youtube, slack, discord or googlebusiness", required: true }
+      - { name: text, label: "The post's text", required: true }
+      - { name: media_urls, label: "Pictures and videos, by web address, separated by commas" }
+      - { name: target, label: "The platform's own settings, with its targetType - {targetType: facebook, pageId: ...}, {targetType: pinterest, boardId: ...}, {targetType: youtube, title, privacyStatus, shouldNotifySubscribers}; only the platform when left out", kind: record }
+      - { name: scheduled_time, label: "When to publish it (2026-12-01T09:00:00Z); now when left out" }
+      - { name: use_next_free_slot, label: "Publish it in the next free slot of the schedule", kind: boolean }
+    send:
+      post:
+        accountId: '{{ If(IsBlank(input.account_id), Blank(), Text(input.account_id)) }}'
+        content:
+          text: '{{ input.text }}'
+          mediaUrls: '{{ If(And(Not(IsMissing(input.media_urls)), (input.media_urls <> Blank())), If(IsBlank(input.media_urls), Blank(), ForAll(Split(input.media_urls, ",") As u, TrimEnds(u))), []) }}'
+          platform: '{{ input.platform }}'
+        target: '{{ If(And(Not(IsMissing(input.target)), (input.target <> Blank())), input.target, If(IsBlank(input.platform), Blank(), { targetType: input.platform })) }}'
+      scheduledTime: '{{ input.scheduled_time }}'
+      useNextFreeSlot: '{{ input.use_next_free_slot }}'
+    output: { postSubmissionId: text, scheduledTime: text }
+  get_post:
+    label: Get a post's status
+    description: Whether a post sent with Publish or schedule a post is in-progress, scheduled, published (with its public address) or failed (with why).
+    method: GET
+    path: '/posts/{{ input.post_submission_id }}'
+    inputs:
+      - { name: post_submission_id, label: "The submission's id (from Publish or schedule a post)", required: true }
+    output: { postSubmissionId: text, status: text, scheduledTime: text, publicUrl: text, errorMessage: text }
+  list_posts:
+    label: List posts
+    description: Your posts - scheduled, published and failed - in a span of time, the latest first; every page.
+    method: GET
+    path: /posts
+    inputs:
+      - { name: since, label: "From this time (2026-11-01T00:00:00Z)" }
+      - { name: until, label: "Up to this time" }
+      - { name: status, label: "Only scheduled, published or failed" }
+      - { name: platform, label: "Only this platform (twitter, instagram, linkedin ...)" }
+      - { name: source, label: "blotato (sent through Blotato, by default) or all" }
+    query: { since: '{{ input.since }}', until: '{{ input.until }}', status: '{{ input.status }}', platform: '{{ input.platform }}', source: '{{ input.source }}', limit: "100" }
+    items: value.items
+    next: &cursor "has(value.cursor) && value.cursor != null && value.cursor != '' ? {'cursor': value.cursor} : null"
+    max_pages: 20
+    output: { id: text, postTime: text, account: record, state: record, text: text, mediaUrls: list, platform: text }
+  upload_media:
+    label: Bring media in from a web address
+    description: Copies a picture or a video from a public web address to Blotato, and gives the Blotato address to use in a post - most platforms take only such addresses.
+    write: true
+    method: POST
+    path: /media
+    inputs:
+      - { name: url, label: "The file's web address (public)", required: true }
+    send: { url: '{{ input.url }}' }
+    output: { url: text, id: text }
+  list_accounts:
+    label: List accounts
+    description: Your connected social accounts, each with its id, platform and name.
+    method: GET
+    path: /users/me/accounts
+    inputs:
+      - { name: platform, label: "Only this platform (twitter, instagram, linkedin, facebook ...)" }
+    query: { platform: '{{ input.platform }}' }
+    result: value.items
+    output: { id: text, platform: text, fullname: text, username: text }
+  list_subaccounts:
+    label: List an account's pages
+    description: The pages under one connected account (a Facebook account's pages, a LinkedIn account's company pages), with their ids.
+    method: GET
+    path: '/users/me/accounts/{{ input.account_id }}/subaccounts'
+    inputs: &account
+      - { name: account_id, label: "The account's id (from List accounts)", required: true }
+    result: value.items
+    output: { id: text, accountId: text, name: text }
+  list_pinterest_boards:
+    label: List Pinterest boards
+    description: The boards of a connected Pinterest account, with the ids a pin needs.
+    method: GET
+    path: /social/pinterest/boards
+    inputs: *account
+    query: { accountId: '{{ input.account_id }}' }
+    result: value.items
+    output: { id: text, name: text }
+  list_facebook_pages:
+    label: List Facebook pages
+    description: The pages a connected Facebook account can post to.
+    method: GET
+    path: /integrations/oauth2/facebook/pages
+    inputs: *account
+    query: { accountId: '{{ input.account_id }}' }
+    result: value.items
+    output: &page { id: text, name: text, isActive: boolean }
+  list_linkedin_pages:
+    label: List LinkedIn pages
+    description: The company pages a connected LinkedIn account can post to.
+    method: GET
+    path: /integrations/oauth2/linkedin/pages
+    inputs: *account
+    query: { accountId: '{{ input.account_id }}' }
+    result: value.items
+    output: *page
+  list_scheduled_posts:
+    label: List scheduled posts
+    description: The posts waiting to be published, the soonest first; every page.
+    method: GET
+    path: /schedules
+    query: { limit: "100" }
+    items: value.items
+    next: *cursor
+    max_pages: 20
+    output: &scheduled { id: text, account: record, draft: record, scheduledAt: text }
+  get_scheduled_post:
+    label: Get a scheduled post
+    description: One post waiting to be published, with its draft and time.
+    method: GET
+    path: '/schedules/{{ input.schedule_id }}'
+    inputs: &schedule
+      - { name: schedule_id, label: "The scheduled post's id (from List scheduled posts)", required: true }
+    result: value.schedule
+    output: *scheduled
+  reschedule_post:
+    label: Move a scheduled post
+    description: Gives a post that is still waiting another time to be published.
+    write: true
+    method: PATCH
+    path: '/schedules/{{ input.schedule_id }}'
+    inputs:
+      - { name: schedule_id, label: "The scheduled post's id", required: true }
+      - { name: scheduled_time, label: "The new time, in the future (2026-12-01T09:00:00Z)", required: true }
+    send: { patch: { scheduledTime: '{{ input.scheduled_time }}' } }
+    result: "{'rescheduled': status < 300}"
+    output: { rescheduled: boolean }
+  delete_scheduled_post:
+    label: Cancel a scheduled post
+    description: Takes a post that is still waiting off the schedule; it is not published.
+    write: true
+    method: DELETE
+    path: '/schedules/{{ input.schedule_id }}'
+    inputs: *schedule
+    result: "{'deleted': status < 300}"
+    output: { deleted: boolean }
+  list_schedule_slots:
+    label: List the schedule's slots
+    description: The weekly times your posts go out at (in UTC), with the accounts each is for.
+    method: GET
+    path: /schedule/slots
+    result: value.items
+    output: { id: text, day: text, hour: number, minute: number, selectedTargets: list }
+  find_next_slot:
+    label: Find the next free slot
+    description: The next time of your schedule that has no post yet for an account.
+    write: true
+    method: POST
+    path: /schedule/slots/next-available
+    inputs:
+      - { name: platform, label: "The platform (twitter, instagram, linkedin ...)", required: true }
+      - { name: account_id, label: "The account's id", required: true }
+      - { name: subaccount_id, label: "The page's id, for an account with pages" }
+    send: { platform: '{{ input.platform }}', accountId: '{{ If(IsBlank(input.account_id), Blank(), Text(input.account_id)) }}', subaccountId: '{{ input.subaccount_id }}' }
+    result: value.slot
+    output: { slotId: text, slotTime: text }
+  create_visual:
+    label: Make a video or picture from a template
+    description: >-
+      Starts a video, a carousel or a picture from one of Blotato's templates, filled by a prompt in your words or
+      by the template's own inputs. The answer is its id; Get a video or picture gives the file's address when done.
+    write: true
+    method: POST
+    path: /videos/from-templates
+    inputs:
+      - { name: template_id, label: "The template's id (from List templates)", required: true }
+      - { name: prompt, label: "What it should be about, in your words" }
+      - { name: inputs, label: "The template's own inputs, by name (as List templates describes them)", kind: record }
+      - { name: title, label: "A title" }
+      - { name: draft, label: "Keep it as a draft to finish in Blotato", kind: boolean }
+      - { name: use_brand_kit, label: "Use your brand kit", kind: boolean }
+    send:
+      templateId: '{{ input.template_id }}'
+      inputs: '{{ If(And(Not(IsMissing(input.inputs)), (input.inputs <> Blank())), input.inputs, {  }) }}'
+      prompt: '{{ input.prompt }}'
+      title: '{{ input.title }}'
+      isDraft: '{{ input.draft }}'
+      useBrandKit: '{{ input.use_brand_kit }}'
+      render: true
+    result: value.item
+    output: &visual { id: text, status: text, error: text, errorMetadata: record, createdAt: text, mediaUrl: text, imageUrls: list }
+  get_visual:
+    label: Get a video or picture
+    description: What was made from a template - its status and, when done, the video's address (mediaUrl) or the pictures' (imageUrls); error says why it stopped.
+    method: GET
+    path: '/videos/creations/{{ input.id }}'
+    inputs: &visual_id
+      - { name: id, label: "Its id (from Make a video or picture)", required: true }
+    result: value.item
+    output: *visual
+  delete_visual:
+    label: Delete a video or picture
+    description: Removes something made from a template.
+    write: true
+    method: DELETE
+    path: '/videos/{{ input.id }}'
+    inputs: *visual_id
+    result: "{'deleted': status < 300}"
+    output: { deleted: boolean }
+  list_templates:
+    label: List templates
+    description: Blotato's templates for videos, carousels and pictures, each with the inputs it takes.
+    method: GET
+    path: /videos/templates
+    inputs:
+      - { name: search, label: "Only templates that fit these words" }
+    query: { search: '{{ input.search }}' }
+    result: value.items
+    output: { id: text }
+  extract_source:
+    label: Read a source's text
+    description: >-
+      Starts reading the text of an article, a YouTube or TikTok video, a post on X, or an answer to a question -
+      to write posts from. The answer is an id; Get a source's text gives the title and content when done.
+    write: true
+    method: POST
+    path: /source-resolutions-v3
+    inputs:
+      - { name: source_type, label: "article, youtube, twitter, tiktok, text or perplexity-query", required: true }
+      - { name: url, label: "The web address (article, youtube, twitter, tiktok)" }
+      - { name: text, label: "The text, or the question (text, perplexity-query)" }
+      - { name: instructions, label: "What to do with it, in your words (summarize, pick three quotes)" }
+    send:
+      source: { sourceType: '{{ input.source_type }}', url: '{{ input.url }}', text: '{{ input.text }}' }
+      customInstructions: '{{ input.instructions }}'
+    output: { id: text }
+  get_source:
+    label: Get a source's text
+    description: A source being read - queued, processing, completed (with its title and content) or failed (with why).
+    method: GET
+    path: '/source-resolutions-v3/{{ input.id }}'
+    inputs:
+      - { name: id, label: "The id (from Read a source's text)", required: true }
+    output: { id: text, status: text, title: text, content: text, referenceUrl: text, message: text }
+  get_analytics_summary:
+    label: Get how posts did
+    description: How many posts were published and failed in a span of time, by platform and by day or hour, with their views, likes and comments.
+    method: GET
+    path: /analytics/summary
+    inputs:
+      - { name: since, label: "From this time (2026-11-01T00:00:00Z)" }
+      - { name: until, label: "Up to this time" }
+      - { name: bucket, label: "Count by hour or day" }
+    query: { since: '{{ input.since }}', until: '{{ input.until }}', bucket: '{{ input.bucket }}' }
+    output: { publishedCount: number, failedCount: number, metrics: record, platforms: list, buckets: list }
+  search_published_posts:
+    label: Search published posts
+    description: Your published posts that hold some words, of one platform or account, each with its address and latest numbers; up to 500.
+    method: GET
+    path: /published-posts
+    inputs:
+      - { name: query, label: "Words to look for" }
+      - { name: platform, label: "Only this platform" }
+      - { name: account_id, label: "Only this account" }
+      - { name: sort_by, label: "newest (by default) or oldest" }
+    query: { query: '{{ input.query }}', platform: '{{ input.platform }}', accountId: '{{ input.account_id }}', sortBy: '{{ input.sort_by }}', limit: "100" }
+    items: value.items
+    next: "size(value.items) == 100 ? {'offset': (page == null ? 0 : int(page.offset)) + 100} : null"
+    max_pages: 5
+    output: { id: text, content: text, postUrl: text, platform: text, createdAt: text, mediaUrls: list, latestMetrics: record, metricsHistory: list }
+  get_post_analytics:
+    label: Get a published post's numbers
+    description: The latest views, likes, comments, shares and the like of one published post, as Blotato last read them.
+    method: GET
+    path: '/posts/{{ input.published_post_id }}/analytics'
+    inputs:
+      - { name: published_post_id, label: "The published post's id (from Search published posts)", required: true }
+    output: { publishedPostId: text, platform: text, lastFetchedAt: text, lastError: text, metrics: record }
+  get_credits:
+    label: Get the credits left
+    description: How many AI credits the account has left, and which account the key is of.
+    method: GET
+    path: /credits
+    output: { creditsRemaining: number, accountEmail: text, purchaseQuantityRange: record, pricePer1000CreditsUsd: number }

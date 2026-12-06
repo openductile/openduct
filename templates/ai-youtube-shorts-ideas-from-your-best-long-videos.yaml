@@ -1,0 +1,108 @@
+format: 2
+name: Ideas for Shorts from your best long YouTube videos
+description: >-
+  Every Monday your channel's long videos (over eight minutes) are compared, and those watched at least half again
+  as much as your average get a page in your Notion ideas database: three moments that would make good Shorts, each
+  with where it starts and ends in the video, a hook for its first second and a title - found by a model in the
+  video's own captions, so every idea is something you really said. Each video is looked at once. Needs: a YouTube
+  sign-in called youtube made with "Sign in with Google, with your videos' captions and comments", an AI credential
+  called model, and a Notion credential called notion with a database that has Name, Video, Views and Status.
+category: AI
+trigger:
+  schedule: { every: week, on: [monday], at: "07:00", timezone: Europe/London }
+sample:
+  scheduled_at: "2026-12-07T07:00:00Z"
+steps:
+  - name: settings
+    set:
+      # Change this to your own: the Notion database's id (in its address).
+      database: '{{ "your-notion-database-id" }}'
+  - name: done
+    javascript:
+      state: true
+      code: |
+        return { ids: (state && state.ids) || [] };
+  - name: mine
+    youtube: { action: get_channel, credential: youtube }
+    retry: { attempts: 3, wait: 30s }
+  - name: uploads
+    youtube: { action: list_playlist_videos, credential: youtube, playlist_id: "{{ steps.mine.contentDetails.relatedPlaylists.uploads }}" }
+    retry: { attempts: 3, wait: 30s }
+  - name: stats
+    for_each:
+      items: "{{ FirstN(Coalesce(steps.uploads, []), 50) }}"
+      steps:
+        - name: video
+          youtube: { action: get_video, credential: youtube, video_id: "{{ item.contentDetails.videoId }}" }
+          retry: { attempts: 3, wait: 30s }
+        - name: facts
+          set:
+            id: "{{ item.contentDetails.videoId }}"
+            title: "{{ steps.video.snippet.title }}"
+            views: "{{ Value(Coalesce(steps.video.statistics.viewCount, 0)) }}"
+            # PT1H2M3S in seconds.
+            seconds: >-
+              {{ Coalesce(Value(regex_extract(steps.video.contentDetails.duration, "(\d+)H", 1)), 0) * 3600 +
+              Coalesce(Value(regex_extract(steps.video.contentDetails.duration, "(\d+)M", 1)), 0) * 60 +
+              Coalesce(Value(regex_extract(steps.video.contentDetails.duration, "(\d+)S", 1)), 0) }}
+  - name: best
+    set:
+      list: >-
+        {{ FirstN(Filter(ForAll(steps.stats As s, s.facts), And(seconds > 480,
+        views >= Average(ForAll(steps.stats As x, x.facts.views), Value) * 1.5, Not(id in steps.done.ids))), 3) }}
+  - name: ideas
+    for_each:
+      items: "{{ steps.best.list }}"
+      steps:
+        - name: tracks
+          youtube: { action: list_captions, credential: youtube, video_id: "{{ item.id }}" }
+          retry: { attempts: 3, wait: 30s }
+        - name: track
+          set:
+            id: '{{ Coalesce(First(Filter(Coalesce(steps.tracks, []), kind = "standard")).id, First(Filter(Coalesce(steps.tracks, []), kind = "asr")).id) }}'
+        - name: has_captions
+          if:
+            when: "{{ Not(IsBlank(steps.track.id)) }}"
+            then:
+              - name: file
+                youtube: { action: download_captions, credential: youtube, caption_id: "{{ steps.track.id }}" }
+                retry: { attempts: 3, wait: 30s }
+              - name: srt
+                extract_file: { file: "{{ steps.file }}", format: text }
+              - name: shorts
+                ai:
+                  credential: model
+                  system: >-
+                    From a video's captions (SubRip, with times), pick three moments of 20 to 55 seconds that would work
+                    on their own as YouTube Shorts: a clear point, a surprise, a quick how-to. For each: start and end
+                    (m:ss), a hook for its first second, and a title under 60 characters. Use only what is said.
+                  prompt: '{{ "Video: " & item.title & Char(10) & Left(steps.srt.text, 60000) }}'
+                  schema:
+                    type: object
+                    properties:
+                      moments:
+                        type: array
+                        minItems: 1
+                        maxItems: 3
+                        items: { type: object, properties: { start: { type: string }, end: { type: string }, hook: { type: string }, title: { type: string } }, required: [start, end, hook, title] }
+                    required: [moments]
+                  max_tokens: 900
+                retry: { attempts: 2, wait: 30s }
+              - name: page
+                notion:
+                  action: add_page
+                  credential: notion
+                  database_id: "{{ steps.settings.database }}"
+                  properties: >-
+                    {{ { Name: { title: [{ text: { content: Left("Shorts from: " & item.title, 200) } }] },
+                    Video: { url: "https://www.youtube.com/watch?v=" & item.id }, Views: { number: item.views }, Status: { select: { name: "Idea" } } } }}
+                  content: >-
+                    {{ Concat(ForAll(Coalesce(steps.shorts.json.moments, []) As m, m.title & " (" & m.start & " - " & m.end & ")" & Char(10) &
+                    "Hook: " & m.hook & Char(10) & "https://www.youtube.com/watch?v=" & item.id), Value, Char(10) & Char(10)) }}
+                retry: { attempts: 3, wait: 30s }
+  - name: remember
+    javascript:
+      state: true
+      code: |
+        state.ids = [...(state.ids || []), ...(steps.best.list || []).map((v) => v.id)].slice(-2000);
+        return { looked_at: state.ids.length };

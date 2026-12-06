@@ -1,0 +1,112 @@
+format: 2
+name: Draft answers to an RFP or security questionnaire from your library of past answers
+description: >-
+  Paste a questionnaire's questions into a form, one a line. Each is matched here to the closest entries in your
+  answer library - a Google Sheet of questions you have answered before - and a model drafts the answer from those
+  entries only, saying which it used and how sure it is. Every question becomes a row in a drafts sheet: the draft,
+  the library rows it rests on, and "Check" when the model was unsure or "Needs a person" when the library holds no
+  answer, for someone to review before anything is sent. Needs: a Google Sheets credential called sheets and an AI
+  credential called model.
+category: Sales
+trigger:
+  form:
+    title: Draft answers for a questionnaire
+    description: One question a line. The drafts appear in the drafts sheet for review.
+    fields:
+      - { name: questionnaire, label: "Which questionnaire (such as Nordfrakt security review)", type: text, max_length: 120, required: true }
+      - { name: questions, label: "The questions, one a line", type: long_text, max_length: 40000, required: true }
+    thanks: Thank you - the drafts will be in the drafts sheet in a few minutes.
+# What a test runs on: an answer as the form gives it.
+sample:
+  questionnaire: Nordfrakt security review
+  questions: "1. Do you encrypt customer data at rest?\n2. Where is customer data hosted?\n3. Do you have a SOC 2 Type II report?"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the spreadsheet, the library's range (question, answer, last reviewed), the
+      # drafts sheet's name, and how sure a draft must be not to be marked Check.
+      spreadsheet: '{{ "1AbCdEfGhIjKlMnOpQrStUvWxYz0123456789abcdef" }}'
+      library: '{{ "Answer library!A2:C" }}'
+      drafts: '{{ "RFP drafts" }}'
+      sure: "{{ 0.6 }}"
+  - name: library
+    google_sheets: { action: read_rows, credential: sheets, spreadsheet_id: "{{ steps.settings.spreadsheet }}", range: "{{ steps.settings.library }}" }
+    retry: { attempts: 3, wait: 30s }
+  # Each question with the five library entries that share the most words with it, in groups of ten.
+  - name: matched
+    javascript: |
+      const stop = new Set("a an and are as at be by can do does for from has have how i if in is it its of on or our the to we what when where which who will with you your".split(" "));
+      const words = (t) => new Set(String(t || "").toLowerCase().replace(/[^a-z0-9äöüßéèàçñ ]+/g, " ").split(/\s+/).filter((w) => w.length > 1 && !stop.has(w)));
+      const lib = (steps.library || []).map((r, i) => ({ row: i + 2, q: String(r[0] || ""), a: String(r[1] || ""), reviewed: String(r[2] || "") }))
+        .filter((e) => e.q && e.a).map((e) => ({ ...e, w: words(e.q + " " + e.a) }));
+      const questions = String(value.questions || "").split(/\r?\n/).map((l) => l.replace(/^\s*(\d+[.)]|[-*•])\s*/, "").trim()).filter((l) => l.length > 3).slice(0, 300);
+      const items = questions.map((q, i) => {
+        const qw = words(q);
+        const best = lib.map((e) => ({ e, score: [...qw].filter((w) => e.w.has(w)).length / Math.max(1, qw.size) }))
+          .filter((x) => x.score > 0).sort((a, b) => b.score - a.score).slice(0, 5)
+          .map((x) => ({ row: x.e.row, q: x.e.q.slice(0, 300), a: x.e.a.slice(0, 1500), reviewed: x.e.reviewed }));
+        return { n: i + 1, question: q.slice(0, 600), candidates: best };
+      });
+      const groups = [];
+      for (let i = 0; i < items.length; i += 10) groups.push(items.slice(i, i + 10));
+      return { count: items.length, groups };
+  - where: "{{ steps.matched.count > 0 }}"
+  - name: drafted
+    for_each:
+      items: "{{ steps.matched.groups }}"
+      steps:
+        - name: answers
+          ai:
+            credential: model
+            system: >-
+              You draft answers to a customer's questionnaire using only the library entries given under each question
+              (each has a row number). Write the answer in the first person plural, as the company, using only what
+              those entries say - nothing else, no promises beyond them. Name the rows you used. Give how sure you are
+              that the entries answer the question, from 0 to 1. When none of them answers it, give no answer and no rows.
+            prompt: >-
+              {{ Concat(item, "Question " & n & ": " & question & Char(10) &
+                 If(CountRows(candidates) = 0, "  (no library entries)", Concat(candidates, "  Row " & row & " - Q: " & q & " | A: " & a, Char(10))), Char(10) & Char(10)) }}
+            schema:
+              type: object
+              properties:
+                answers:
+                  type: array
+                  items:
+                    type: object
+                    properties:
+                      n: { type: integer }
+                      answer: { type: string, maxLength: 2500 }
+                      rows: { type: array, items: { type: integer } }
+                      sure: { type: number, minimum: 0, maximum: 1 }
+                    required: [n, rows, sure]
+              required: [answers]
+            temperature: 0
+            max_tokens: 4000
+          retry: { attempts: 2, wait: 30s }
+        - name: checked
+          javascript: |
+            const sure = Number(steps.settings.sure);
+            const got = Object.fromEntries((((steps.answers || {}).json || {}).answers || []).map((a) => [a.n, a]));
+            return item.map((q) => {
+              const a = got[q.n] || {};
+              const allowed = new Set(q.candidates.map((c) => c.row));
+              const rows = (a.rows || []).filter((r) => allowed.has(r));
+              const answer = rows.length ? String(a.answer || "").trim() : "";
+              const status = !answer ? "Needs a person" : Number(a.sure || 0) < sure ? "Check" : "Ready to review";
+              return [value.questionnaire, q.n, q.question, answer, rows.map((r) => "row " + r).join(", "), answer ? Number(a.sure || 0).toFixed(2) : "", status];
+            });
+  - name: rows
+    javascript: |
+      return [].concat(...(steps.drafted || []).map((g) => g.checked || []));
+  - name: written
+    for_each:
+      items: "{{ steps.rows }}"
+      steps:
+        - name: row
+          google_sheets: { action: add_row, credential: sheets, spreadsheet_id: "{{ steps.settings.spreadsheet }}", sheet: "{{ steps.settings.drafts }}", values: "{{ item }}" }
+          retry: { attempts: 3, wait: 30s }
+  - name: summary
+    set:
+      ready: '{{ CountIf(steps.rows, Index(Value, 7) = "Ready to review") }}'
+      check: '{{ CountIf(steps.rows, Index(Value, 7) = "Check") }}'
+      person: '{{ CountIf(steps.rows, Index(Value, 7) = "Needs a person") }}'

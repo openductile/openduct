@@ -1,0 +1,73 @@
+format: 2
+name: Draft a reply to an email with a model on your own laptop, left in Gmail's Drafts
+description: >-
+  For people who want help answering mail without sending it to an outside AI service. Give the email's id (from
+  Gmail's address bar, or a Find emails step) and a line on what to say; the email is read, a model running in
+  LM Studio on the same laptop writes the reply, and it is left in Drafts as a reply in the same thread - nothing is
+  sent, so you read, change and send it yourself. Needs: a Gmail sign-in called gmail (connected with the drafts
+  permission), an AI credential called laptop_model with LM Studio's address (http://localhost:1234/v1, its server
+  started), and OpenDuct started with --allow-private-network.
+category: AI
+trigger: manual
+# What you give it when you press Run: the email's id, and what you want to say.
+sample:
+  message_id: 18c3f2a9b1d4e5f6
+  what_to_say: Yes to Thursday at 10; ask them to bring last year's figures.
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the model as LM Studio's server lists it, and how you sign off.
+      model: '{{ "google/gemma-3-12b" }}'
+      sign_off: '{{ "Best regards," & Char(10) & "Sam" }}'
+  - name: mail
+    gmail: { action: read_email, credential: gmail, message_id: "{{ message_id }}" }
+    retry: { attempts: 3, wait: 10s }
+  # Who wrote, about what, and the text part of the message (Gmail keeps it in Base64, sometimes in a part of a part).
+  - name: parts
+    javascript: |
+      const mail = steps.mail || {};
+      const headers = ((mail.payload || {}).headers || []);
+      const header = (n) => (headers.find((h) => String(h.name).toLowerCase() === n) || {}).value || "";
+      const find = (part) => {
+        if (!part) return "";
+        if (part.mimeType === "text/plain" && part.body && part.body.data) return part.body.data;
+        for (const p of part.parts || []) { const d = find(p); if (d) return d; }
+        return "";
+      };
+      return {
+        reply_to: header("reply-to") || header("from"),
+        subject: header("subject"),
+        message_id: header("message-id"),
+        data: find(mail.payload),
+        snippet: mail.snippet || "",
+      };
+  - name: email
+    set:
+      text: >-
+        {{ If(IsBlank(steps.parts.data), steps.parts.snippet,
+           Base64Decode(Substitute(Substitute(steps.parts.data, "-", "+"), "_", "/"))) }}
+      subject: >-
+        {{ If(starts_with(Lower(steps.parts.subject), "re:"), steps.parts.subject, "Re: " & Coalesce(steps.parts.subject, "")) }}
+  - name: reply
+    ai:
+      credential: laptop_model
+      model: "{{ steps.settings.model }}"
+      system: >-
+        You write email replies for the person you work for. Write only the reply's body: plain text, short, in the
+        sender's language, answering what they asked and saying what the person wants said. No subject line, no
+        greeting placeholders, no sign-off - it is added after.
+      prompt: >-
+        {{ "What I want to say: " & what_to_say & Char(10) & Char(10) & "The email (from " & steps.parts.reply_to & "):" &
+        Char(10) & Left(steps.email.text, 8000) }}
+      max_tokens: 600
+    retry: { attempts: 2, wait: 15s }
+  - name: draft
+    gmail:
+      action: create_draft
+      credential: gmail
+      to: "{{ steps.parts.reply_to }}"
+      subject: "{{ steps.email.subject }}"
+      text: '{{ Trim(steps.reply.text) & Char(10) & Char(10) & steps.settings.sign_off }}'
+      thread_id: "{{ steps.mail.threadId }}"
+      in_reply_to: "{{ steps.parts.message_id }}"
+    retry: { attempts: 3, wait: 10s }

@@ -1,0 +1,154 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Workiz: written by hand from Workiz's Developer API 2.0 description, https://developer.workiz.com/ (its OpenAPI,
+# read 2026-12-04): server https://api.workiz.com/crm/api, Authorization: Bearer <API key>, GET /v2/jobs (page,
+# pageSize, field and order, isOpen, dateProperty + dateOperator prev|next|between + date YYYY-MM-DD or
+# YYYY-MM-DD_YYYY-MM-DD; answered {page, hasMore, data}), GET and PUT /v2/jobs/{id}, POST /v2/jobs (jobTypeId and
+# clientInfo), POST /v2/jobs/{jobId}/notes (up to 1000 characters), refusals {statusCode, message (text or a list),
+# error}, and the job webhook (x-webhooks job-event: {trigger: {type, timestamp}, data: the job, metadata}, set up as
+# an automation's "post webhook", with an optional Authorization: Bearer <auth key>).
+format: 2
+app: workiz
+name: Workiz
+category: field service
+description: "Jobs in Workiz, the field service app: listed by day, read, booked, rescheduled or moved along, noted on, and the jobs its automations send."
+docs: https://developer.workiz.com/
+hosts: [api.workiz.com]
+base_url: https://api.workiz.com/crm/api
+sign_in:
+  - id: workiz
+    label: An API key
+    fields:
+      - { name: api_key, label: "The API key (Settings → Integrations → Developer, v2)", secret: true }
+      - { name: webhook_key, label: "For the trigger: Bearer, a space, then the auth key you set on Workiz automations that post webhooks", secret: true, optional: true }
+    headers:
+      Authorization: "Bearer {{ credential.api_key }}"
+error: >-
+  status < 400 ? null
+  : (has(value.message) ? (type(value.message) == list ? value.message.join('; ') : value.message)
+    : (has(value.error) ? value.error : null))
+actions:
+  list_jobs:
+    label: List jobs
+    description: >-
+      Jobs by their scheduled day (or when they were made or changed): on a day, before or after it, or between two
+      days; only open or only closed ones if asked. Without days, Workiz gives the last 30 days by scheduled day.
+    method: GET
+    path: /v2/jobs
+    inputs:
+      - { name: from, label: "From this day (YYYY-MM-DD)" }
+      - { name: to, label: "To this day (YYYY-MM-DD), with From" }
+      - { name: by, label: "Which day: date (scheduled start, when empty), endDate, created or updated" }
+      - { name: open, label: "Only open jobs (yes) or only closed ones (no); all when empty", kind: boolean }
+    query:
+      dateProperty: '{{ If(IsBlank(input.from), Blank(), Coalesce(input.by, "date")) }}'
+      dateOperator: '{{ If(IsBlank(input.from), Blank(), If(IsBlank(input.to), "next", "between")) }}'
+      date: '{{ If(IsBlank(input.from), Blank(), If(IsBlank(input.to), input.from, input.from & "_" & input.to)) }}'
+      isOpen: '{{ If(IsBlank(input.open), Blank(), If(input.open, "true", "false")) }}'
+    items: value.data
+    next: "has(value.hasMore) && value.hasMore ? {'page': string(int(value.page) + 1)} : null"
+    max_pages: 20
+    output: &job { id: text, uuid: text, serialId: number, name: text, status: text, date: text, endDate: text, isScheduled: boolean, jobType: record, description: text, totalPrice: number, amountDue: number, clientInfo: record, team: list, lineItems: list, createdAt: text, updatedAt: text }
+  get_job:
+    label: Get a job
+    description: "One job: its name, status, schedule, type, totals, the client with their address and phones, the team and the line items."
+    method: GET
+    path: "/v2/jobs/{{ input.job_id }}"
+    inputs:
+      - { name: job_id, label: "The job's id (JOB-...)", required: true }
+    output: *job
+  create_job:
+    label: Book a job
+    description: >-
+      A new job of a type, for an existing client (by id) or a new one (name, email, phone, address), scheduled from
+      a start to an end time, or left unscheduled when no times are given.
+    write: true
+    method: POST
+    path: /v2/jobs
+    inputs:
+      - { name: job_type_id, label: "The job type's id (JT-...)", required: true }
+      - { name: client_id, label: "An existing client's id (CL-...)" }
+      - { name: first_name, label: "The client's first name" }
+      - { name: last_name, label: "The client's last name" }
+      - { name: email, label: "The client's email" }
+      - { name: phone, label: "The client's phone, 10 digits" }
+      - { name: address, label: "Street address" }
+      - { name: city, label: City }
+      - { name: state, label: State }
+      - { name: zip, label: "ZIP code" }
+      - { name: start, label: "Starts (YYYY-MM-DD HH:MM:SS)" }
+      - { name: end, label: "Ends (YYYY-MM-DD HH:MM:SS)" }
+      - { name: time_zone, label: "Time zone (such as America/New_York)" }
+      - { name: name, label: "The job's name" }
+      - { name: description, label: "What to do" }
+    send:
+      jobTypeId: "{{ input.job_type_id }}"
+      clientInfo:
+        clientId: "{{ input.client_id }}"
+        firstName: "{{ input.first_name }}"
+        lastName: "{{ input.last_name }}"
+        email: "{{ input.email }}"
+        primaryPhone: "{{ input.phone }}"
+        addressDetails:
+          address: "{{ input.address }}"
+          city: "{{ input.city }}"
+          state: "{{ input.state }}"
+          zipCode: "{{ input.zip }}"
+      isScheduled: '{{ Not(IsBlank(input.start)) }}'
+      date: "{{ input.start }}"
+      endDate: "{{ input.end }}"
+      timeZone: "{{ input.time_zone }}"
+      name: "{{ input.name }}"
+      description: "{{ input.description }}"
+    output: *job
+  update_job:
+    label: Change a job
+    description: "A job rescheduled (new start and end), renamed, described again or moved to another status; what is not given stays as it is."
+    write: true
+    method: PUT
+    path: "/v2/jobs/{{ input.job_id }}"
+    inputs:
+      - { name: job_id, label: "The job's id (JOB-...)", required: true }
+      - { name: start, label: "New start (YYYY-MM-DD HH:MM:SS)" }
+      - { name: end, label: "New end (YYYY-MM-DD HH:MM:SS), after the start" }
+      - { name: time_zone, label: "Time zone (such as America/New_York)" }
+      - { name: status, label: "Submitted, In progress, Pending, done pending approval, Canceled or Done" }
+      - { name: name, label: "The job's name" }
+      - { name: description, label: "What to do" }
+    send:
+      date: "{{ input.start }}"
+      endDate: "{{ input.end }}"
+      timeZone: "{{ input.time_zone }}"
+      status: "{{ input.status }}"
+      name: "{{ input.name }}"
+      description: "{{ input.description }}"
+    output: *job
+  add_job_note:
+    label: Add a note to a job
+    description: "A note on a job, up to 1,000 characters (Workiz marks this part of its API as beta)."
+    write: true
+    method: POST
+    path: "/v2/jobs/{{ input.job_id }}/notes"
+    inputs:
+      - { name: job_id, label: "The job's id (JOB-...)", required: true }
+      - { name: note, label: "The note", required: true }
+    send: { note: "{{ input.note }}" }
+    output: { id: text, techName: text, note: text, timestamp: text }
+triggers:
+  job_event:
+    label: A job from a Workiz automation
+    description: >-
+      Each job a Workiz automation rule posts here - when a job is created, its status changes, and so on, as the
+      rule says - with the event's name in trigger_type.
+    inputs:
+      - { name: events, label: "Only these events, with commas (such as job_created,job_status_changed); all when empty" }
+    webhook:
+      signature: { header: authorization, algorithm: token }
+      secret: webhook_key
+      id: "value.data.id + ' ' + value.trigger.type + ' ' + value.trigger.timestamp"
+      only: "input.events == null || input.events.split(',').map(e, e.trim()).exists(e, e == value.trigger.type)"
+      event: "{'trigger_type': value.trigger.type, 'triggered_at': value.trigger.timestamp, 'job': value.data}"
+      setup: >-
+        In Workiz, Automation Center → new automation: pick the job event (such as Job created), add conditions if
+        you like, choose the action "post webhook" with the address shown here, and give it an auth key; in this
+        credential, write Bearer, a space and the same key.

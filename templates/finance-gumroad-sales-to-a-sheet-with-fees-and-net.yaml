@@ -1,0 +1,60 @@
+format: 2
+name: Record each Gumroad sale in a sheet with the fees taken and what you keep
+description: >-
+  Each sale in your Gumroad store adds a row to a Google Sheet as it happens: the date, product, quantity, what the
+  buyer paid, Gumroad's fee, the payment processor's fee when you use your own Stripe or PayPal, and what you keep -
+  in US dollars, as Gumroad reports every amount. The fees are Gumroad's own figures for that sale, read back from
+  Gumroad by the sale's id (which also confirms the ping), not a flat percentage. Test pings and test purchases are
+  left out unless you want them. Your bookkeeping and monthly totals come from the sheet instead of exports. Nothing
+  is sent to a model. Needs: a Gumroad credential called gumroad (its access token and ping signing secret, with the
+  Ping URL pointed at this workflow and signing on), and a Google Sheets sign-in called sheets.
+category: Finance
+trigger:
+  gumroad: { when: sale, credential: gumroad }
+# What a test runs on: a sale ping as Gumroad sends it (a form: every value is text).
+sample:
+  sale_id: FO8TXN-dvxYabdavG97Y-Q==
+  sale_timestamp: "2026-12-04T09:10:00Z"
+  order_number: "524459995"
+  product_id: 32-nPainqpLj1B_WIwVlMw==
+  product_name: Watercolour brushes pack
+  email: bo@mail.example
+  price: "1500"
+  gumroad_fee: "180"
+  currency: usd
+  quantity: "1"
+  test: "false"
+  resource_name: sale
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the spreadsheet (its id, in its address), the sheet's name, and whether test
+      # pings and test purchases are recorded too.
+      spreadsheet: '{{ "1AbCdEfGhIjKlMnOpQrStUvWxYz0123456789" }}'
+      sheet: '{{ "Gumroad sales" }}'
+      record_tests: "{{ false }}"
+  - where: '{{ Or(lower(coalesce(value.test, "false")) <> "true", steps.settings.record_tests) }}'
+  # Gumroad's own figures for the sale, read back by its id.
+  - name: sale
+    gumroad: { action: get_sale, credential: gumroad, sale_id: "{{ value.sale_id }}" }
+    retry: { attempts: 3, wait: 30s }
+  - name: money
+    set:
+      gross: "{{ round(coalesce(steps.sale.price, Value(value.price)) / 100, 2) }}"
+      gumroad_fee: "{{ round(coalesce(steps.sale.gumroad_fee, Value(coalesce(value.gumroad_fee, \"0\"))) / 100, 2) }}"
+      processor_fee: "{{ round(coalesce(steps.sale.processor_fee_cents, 0) / 100, 2) }}"
+  - name: kept
+    set:
+      net: "{{ round(steps.money.gross - steps.money.gumroad_fee - steps.money.processor_fee, 2) }}"
+  - name: row
+    google_sheets:
+      action: add_row
+      credential: sheets
+      spreadsheet_id: "{{ steps.settings.spreadsheet }}"
+      sheet: "{{ steps.settings.sheet }}"
+      values: >-
+        {{ [format_time(parse_time(coalesce(steps.sale.created_at, value.sale_timestamp)), "%Y-%m-%d %H:%M"),
+            coalesce(steps.sale.product_name, value.product_name), coalesce(steps.sale.quantity, Value(coalesce(value.quantity, "1"))),
+            steps.money.gross, steps.money.gumroad_fee, steps.money.processor_fee, steps.kept.net,
+            coalesce(value.order_number, ""), value.sale_id] }}
+    retry: { attempts: 3, wait: 30s }

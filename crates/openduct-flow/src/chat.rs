@@ -30,6 +30,7 @@ use serde_json::{Map, Value as Json, json};
 
 use crate::model::{Kind, Step};
 
+pub mod during; // chat during a run: messages, questions and uploads
 mod live;
 mod sse;
 
@@ -77,6 +78,8 @@ pub struct Chat {
     /// How long the chat waits for a run's answer.
     pub wait: Duration,
     pub stream: Stream,
+    /// The files a message may bring, when the chat takes any.
+    pub uploads: Option<during::Uploads>,
 }
 
 /// The page's words.
@@ -131,12 +134,13 @@ impl Default for Chat {
             per_address: 60,
             wait: Duration::from_secs(120),
             stream: Stream::Last,
+            uploads: None,
         }
     }
 }
 
 const SETTINGS: &[&str] = &[
-    "texts", "theme", "origins", "password", "history", "limits", "wait", "stream",
+    "texts", "theme", "origins", "password", "history", "limits", "wait", "stream", "uploads",
 ];
 
 impl Chat {
@@ -222,17 +226,20 @@ impl Chat {
             None | Some(Json::Null | Json::Bool(true)) => Stream::Last,
             Some(Json::Bool(false)) => Stream::Off,
             Some(Json::String(name)) if !name.trim().is_empty() => Stream::Step(name.trim().to_owned()),
-            Some(_) => return Err("chat.stream: the name of an ai step, or false".to_owned()),
+            Some(_) => return Err("chat.stream: the name of an ai or agent step, or false".to_owned()),
         };
+        chat.uploads = during::uploads(settings.get("uploads").unwrap_or(&Json::Null))?;
         Ok(chat)
     }
 
-    /// The trigger against the steps: the step it streams is an `ai` step of the workflow.
+    /// The trigger against the steps: the step it streams is an `ai` or `agent` step of the workflow.
     pub(crate) fn check(&self, steps: &[Step]) -> Result<(), String> {
         if let Stream::Step(name) = &self.stream
             && !find(steps, name).is_some_and(is_ai)
         {
-            return Err(format!("trigger: chat.stream: no ai step is called {name:?}"));
+            return Err(format!(
+                "trigger: chat.stream: no ai or agent step is called {name:?}"
+            ));
         }
         Ok(())
     }
@@ -254,12 +261,12 @@ impl Chat {
     }
 }
 
-fn is_ai(step: &Step) -> bool {
-    matches!(&step.kind, Kind::App(app) if app.app == "ai")
+pub(crate) fn is_ai(step: &Step) -> bool {
+    matches!(&step.kind, Kind::App(app) if app.app == "ai") || matches!(&step.kind, Kind::Agent(_))
 }
 
 /// The step called `name`, in a branch, a loop or a case too.
-fn find<'s>(steps: &'s [Step], name: &str) -> Option<&'s Step> {
+pub(crate) fn find<'s>(steps: &'s [Step], name: &str) -> Option<&'s Step> {
     steps.iter().find_map(|s| {
         if s.name == name {
             return Some(s);
@@ -500,6 +507,21 @@ pub fn event_value(message: &str, session: &str, history: &[Turn], person: &Json
     json!({ "message": message, "session": session, "history": history_json(history), "person": person })
 }
 
+/// What a run of a chat is given, with the files the message brought: `value.files`.
+pub fn event_value_with_files(
+    message: &str,
+    session: &str,
+    history: &[Turn],
+    person: &Json,
+    files: &Json,
+) -> Json {
+    let mut value = event_value(message, session, history, person);
+    if let Some(fields) = value.as_object_mut() {
+        fields.insert("files".to_owned(), files.clone());
+    }
+    value
+}
+
 /// How a run of a chat started, as `trigger`: `reply` names its answer, and `stream` the step shown as it is made.
 pub fn event_details(session: &str, reply: &str, stream: Option<&str>, at: &str) -> Json {
     let mut details = json!({ "trigger": "chat", "session": session, "at": at, "reply": reply });
@@ -522,6 +544,10 @@ pub enum Answer {
 
 /// The answer of a finished run, from its record as a run's history keeps it (`status`, `steps`).
 pub fn answer_of(run: &Json) -> Answer {
+    // chat during a run: a run that waits for the person's next message says its question.
+    if let Some(text) = during::question(run) {
+        return Answer::Said { text, data: None };
+    }
     match run.get("status").and_then(Json::as_str) {
         Some("failed") => return Answer::Failed,
         Some("skipped") => return Answer::Nothing,

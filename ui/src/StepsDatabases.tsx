@@ -17,16 +17,21 @@ export const DATABASE_TRIGGERS = ["mysql", "sqlserver", "postgres"];
 
 const NAMES: Record<string, string> = { mysql: "MySQL or MariaDB", sqlserver: "SQL Server", postgres: "PostgreSQL" };
 
-/** Where the `n`th value goes in a database's SQL. */
+/** Where the `n`th value goes in a database's SQL, for a step that gives its values by place (a list). */
 function place(kind: string, n: number): string {
   if (kind === "mysql") return "?";
   if (kind === "sqlserver") return `@p${n + 1}`;
   return `$${n + 1}`;
 }
 
+/** How a statement's SQL takes its values: `:name`, or - in a step that gives a list - the database's own places. */
+export function placesHint(kind: string, params: unknown): string {
+  return Array.isArray(params) ? `values go in as ${place(kind, 0)} - never written into the SQL` : "values go in as :name - never written into the SQL";
+}
+
 /** A new step of `kind`. */
 export function freshDatabase(kind: string, name: string): Step {
-  return { name, [kind]: { credential: "", sql: `SELECT * FROM orders WHERE id = ${place(kind, 0)}`, params: ["value.id"] } };
+  return { name, [kind]: { credential: "", sql: "SELECT * FROM orders WHERE id = :id", params: { id: "{{ value.id }}" } } };
 }
 
 /** A new trigger: a table's new rows, by its id. */
@@ -34,12 +39,13 @@ export function newDatabaseTrigger(kind = "mysql"): Record<string, unknown> {
   return { [kind]: { credential: "", table: "orders", cursor: "id", every: "1m" } };
 }
 
-function Values(props: { kind: string; params: unknown; onChange: (v: string[] | undefined) => void }) {
-  const params = Array.isArray(props.params) ? (props.params as unknown[]).map(String) : [];
+/** Values by place: a list, the first for the SQL's first place, as steps written before names have them. */
+function ByPlace(props: { kind: string; params: unknown[]; onChange: (v: string[] | undefined) => void }) {
+  const params = props.params.map(String);
   const change = (next: string[]) => props.onChange(next.length ? next : undefined);
   return (
     <>
-      <p className="hint">Values, each an expression: {props.kind === "mysql" ? "one for each ?, in order" : `the first for ${place(props.kind, 0)}, the next for ${place(props.kind, 1)} ...`}</p>
+      <p className="hint">Values, each a formula: {props.kind === "mysql" ? "one for each ?, in order" : `the first for ${place(props.kind, 0)}, the next for ${place(props.kind, 1)} ...`}</p>
       {params.map((p, i) => (
         <div className="row" key={i}>
           <label className="wide">
@@ -52,6 +58,50 @@ function Values(props: { kind: string; params: unknown; onChange: (v: string[] |
         </div>
       ))}
       <button type="button" className="quiet" onClick={() => change([...params, "value."])}>
+        Add a value
+      </button>
+    </>
+  );
+}
+
+/** A statement's values, each a formula: by name for the SQL's `:names`, or by place in a step that has a list. */
+export function SqlValues(props: { kind: string; params: unknown; onChange: (v: unknown) => void }) {
+  if (Array.isArray(props.params)) return <ByPlace kind={props.kind} params={props.params} onChange={props.onChange} />;
+  const given = props.params && typeof props.params === "object" ? (props.params as Record<string, unknown>) : {};
+  const rows = Object.entries(given).map(([name, formula]) => [name, String(formula)] as [string, string]);
+  const change = (next: [string, string][]) => props.onChange(next.length ? Object.fromEntries(next) : undefined);
+  // A name is changed when its field is left: two values of one name would be one.
+  const rename = (i: number, wanted: string): boolean => {
+    const to = wanted.trim().replace(/^:/, "");
+    if (to === rows[i]?.[0]) return true;
+    if (!to || rows.some(([n], j) => j !== i && n === to)) return false;
+    change(rows.map((r, j) => (j === i ? [to, r[1]] : r)));
+    return true;
+  };
+  const unused = () => {
+    let n = rows.length + 1;
+    while (rows.some(([name]) => name === `value${n}`)) n += 1;
+    return `value${n}`;
+  };
+  return (
+    <>
+      <p className="hint">Values, each a formula, by name: :id in the SQL takes the value named id</p>
+      {rows.map(([name, formula], i) => (
+        <div className="row" key={`${i}:${name}`}>
+          <label>
+            Name
+            <input className="code" defaultValue={name} onBlur={(e) => { if (!rename(i, e.target.value)) e.target.value = name; }} />
+          </label>
+          <label className="wide">
+            {`:${name}`}
+            <input className="code" data-expr value={formula} onChange={(e) => change(rows.map((r, j) => (j === i ? [r[0], e.target.value] : r)))} />
+          </label>
+          <button type="button" className="quiet" onClick={() => change(rows.filter((_, j) => j !== i))} aria-label={`Remove :${name}`}>
+            Remove
+          </button>
+        </div>
+      ))}
+      <button type="button" className="quiet" onClick={() => change([...rows, [unused(), "{{ value. }}"]])}>
         Add a value
       </button>
     </>
@@ -95,8 +145,8 @@ export function DatabaseBody({ kind, fields, set, setBody }: { kind: string; fie
       <CredentialPicker kind={kind} value={String(fields.credential ?? "")} onChange={(v) => set("credential", v)} />
       {statements === null ? (
         <>
-          <Area label="SQL" hint={`values go in as ${place(kind, 0)} - never written into the SQL`} value={String(fields.sql ?? "")} onChange={(v) => set("sql", v)} />
-          <Values kind={kind} params={fields.params} onChange={(v) => set("params", v)} />
+          <Area label="SQL" hint={placesHint(kind, fields.params)} value={String(fields.sql ?? "")} onChange={(v) => set("sql", v)} />
+          <SqlValues kind={kind} params={fields.params} onChange={(v) => set("params", v)} />
           <button type="button" className="quiet" onClick={several}>
             Run several statements
           </button>
@@ -107,7 +157,7 @@ export function DatabaseBody({ kind, fields, set, setBody }: { kind: string; fie
             <fieldset key={i} className="statement">
               <legend>Statement {i + 1}</legend>
               <Area label="SQL" value={String(s.sql ?? "")} onChange={(v) => putStatement(i, "sql", v)} />
-              <Values kind={kind} params={s.params} onChange={(v) => putStatement(i, "params", v)} />
+              <SqlValues kind={kind} params={s.params} onChange={(v) => putStatement(i, "params", v)} />
               {statements.length > 1 && (
                 <button type="button" className="quiet" onClick={() => set("statements", statements.filter((_, j) => j !== i))}>
                   Remove the statement

@@ -23,7 +23,18 @@ pub(crate) const COOKIE: &str = "openduct_session";
 const NO_ACCOUNT: &str =
     "pbkdf2-sha256$600000$AAAAAAAAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 
+/// Every request of the studio's API: handled, and - when it changes something - written to the audit log, with who
+/// asked read before it is handled (audit.rs).
 pub(crate) async fn route(state: &State, call: Call) -> Answer {
+    let asked = crate::audit::before(state, &call).await; // audit log
+    let answer = routed(state, call).await;
+    if let Some(asked) = asked {
+        crate::audit::after(state, asked, answer.status()).await;
+    }
+    answer
+}
+
+async fn routed(state: &State, call: Call) -> Answer {
     match (&call.method, call.path.as_str()) {
         (&Method::GET, "/health") => json(StatusCode::OK, &json!({ "status": "ok" })),
         (&Method::GET, "/api/status") => status(state).await,
@@ -35,27 +46,40 @@ pub(crate) async fn route(state: &State, call: Call) -> Answer {
         (&Method::GET, "/api/apps") => crate::app_catalog::list(state, &call).await,
         (&Method::GET, "/api/runs") => crate::history::all_runs(state, &call).await,
         (&Method::GET, "/api/logs") => crate::logs::list(state, &call).await,
+        (&Method::GET, "/api/audit") => crate::audit::list(state, &call).await, // audit log
+        _ if let Some(answer) = crate::computer::route(state, &call).await => answer, // computer use
         (&Method::GET, "/api/dashboard") => crate::dashboard::dashboard(state, &call).await,
         (&Method::GET, "/api/overview") => crate::dashboard::overview(state, &call).await,
         (&Method::GET, "/api/session") => match signed_in(state, &call).await {
             Ok((user, cookie)) => json(StatusCode::OK, &session_body(state, &user, &cookie).await),
             Err(answer) => answer,
         },
+        _ if let Some(answer) = crate::keeping::route(state, &call).await => answer, // Keep nothing
+        _ if let Some(answer) = crate::installation::route(state, &call).await => answer, // installation
         _ if let Some(answer) = crate::workspaces::route(state, &call).await => answer,
         _ if let Some(answer) = crate::cicd::route(state, &call).await => answer, // developer CI/CD
         _ if let Some(answer) = crate::api_tokens::route(state, &call).await => answer, // developer CI/CD
         _ if let Some(answer) = crate::workflows::route(state, &call).await => answer,
         _ if let Some(answer) = crate::credentials::route(state, &call).await => answer,
+        _ if let Some(answer) = crate::variables::route(state, &call).await => answer,
         _ if let Some(answer) = crate::oauth::route(state, &call).await => answer,
         _ if let Some(answer) = crate::files::route(state, &call).await => answer,
-        _ if let Some(answer) = crate::run_files::route(state, &call).await => answer, // G6 files
+        _ if let Some(answer) = crate::run_files::route(state, &call).await => answer, // files
         _ if let Some(answer) = crate::pipelines::route(state, &call).await => answer,
         _ if let Some(answer) = crate::mcp::route(state, &call).await => answer, // MCP
         _ if let Some(answer) = crate::custom_apps::route(state, &call).await => answer, // app generator
         // forms-and-resume
         _ if let Some(answer) = crate::forms::route(state, &call).await => answer,
         _ if let Some(answer) = crate::tables::api::route(state, &call).await => answer, // data tables
+        // browser
+        (&Method::GET, "/api/browser") => crate::browser::set_up(state, &call).await,
         (&Method::GET, "/api/storage/roots") => crate::storage::roots(state, &call).await, // storage
+        // approvals
+        _ if let Some(answer) = crate::approvals::route(state, &call).await => answer,
+        // command and SSH
+        (&Method::GET, "/api/commands") => crate::commands::allowed(state, &call).await,
+        // steps on this machine's Python and Node.js
+        _ if let Some(answer) = crate::packages::route(state, &call).await => answer,
         (_, path) if path.starts_with("/api/") || path.starts_with("/hooks/") => {
             problem(StatusCode::NOT_FOUND, "no such request")
         }
@@ -68,9 +92,16 @@ async fn status(state: &State) -> Answer {
     if let Err(e) = state.model.users.refresh().await {
         return problem(StatusCode::SERVICE_UNAVAILABLE, &e);
     }
+    let setup = state.model.users.is_empty().await;
     json(
         StatusCode::OK,
-        &json!({ "setup": state.model.users.is_empty().await, "version": env!("CARGO_PKG_VERSION") }),
+        &json!({
+            "setup": setup,
+            // Whether the first account needs the setup token: said only while there is none.
+            "setup_token": setup && state.setup_token.is_some(),
+            "version": env!("CARGO_PKG_VERSION"),
+            "keeping": crate::keeping::shown(), // Keep nothing
+        }),
     )
 }
 
@@ -119,6 +150,11 @@ pub(crate) async fn new_user(email: &str, name: &str, password: &str, admin: boo
     })
 }
 
+/// What a first visit without the setup token is told.
+const SETUP_TOKEN_NEEDED: &str = "this studio can be reached from other machines, so its first account needs the \
+    setup token: OpenDuct wrote it to its output when it started (the line that begins \"Setup token:\"), unless it \
+    was given one with --studio-setup-token-file";
+
 async fn setup(state: &State, call: &Call) -> Answer {
     // One at a time, so two first visits cannot both make an admin.
     let _one = state.setup.lock().await;
@@ -127,6 +163,20 @@ async fn setup(state: &State, call: &Call) -> Answer {
     }
     if !state.model.users.is_empty().await {
         return problem(StatusCode::CONFLICT, "the studio is set up already: sign in");
+    }
+    // A studio other machines reach: its first account is made with the token only whoever started it can read.
+    if let Some(token) = &state.setup_token {
+        if !state.failures.may_try(call.peer) {
+            return problem(
+                StatusCode::TOO_MANY_REQUESTS,
+                "too many wrong setup tokens: wait a minute",
+            );
+        }
+        if !crate::setup_token::is(token, text(&call.body, "setup_token")) {
+            state.failures.failed(call.peer);
+            tracing::warn!(peer = %call.peer, "the first account was asked for without the setup token");
+            return problem(StatusCode::FORBIDDEN, SETUP_TOKEN_NEEDED);
+        }
     }
     let email = text(&call.body, "email").trim().to_ascii_lowercase();
     let name = text(&call.body, "name").trim().to_owned();
@@ -351,6 +401,7 @@ async fn session_body(state: &State, user: &User, cookie: &str) -> Value {
         "account": { "id": user.id, "email": user.email, "name": user.name, "admin": user.admin },
         "workspaces": workspaces,
         "csrf": state.keys.csrf(cookie),
+        "keeping": crate::keeping::shown(), // Keep nothing
     })
 }
 

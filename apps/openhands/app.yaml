@@ -1,0 +1,60 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# OpenHands Cloud: written by hand from OpenHands' Cloud API guide (V1 app conversations,
+# https://docs.openhands.dev/openhands/usage/cloud/cloud-api), read 2026-12-04. V0 (/api/conversations) is deprecated
+# and not used.
+format: 2
+app: openhands
+name: OpenHands
+category: developer
+description: Give OpenHands Cloud a coding task on a repository, and follow it until it is done.
+docs: https://docs.openhands.dev/openhands/usage/cloud/cloud-api
+hosts: [app.all-hands.dev]
+base_url: https://app.all-hands.dev
+sign_in:
+  - id: openhands
+    label: An API key
+    fields:
+      - { name: api_key, label: "An API key (OpenHands Cloud, Settings, API Keys)", secret: true }
+    headers: { Authorization: "Bearer {{ credential.api_key }}" }
+# The API's refusals carry their reason in detail.
+error: "status < 400 ? null : (has(value.detail) ? string(value.detail) : null)"
+actions:
+  start_task:
+    label: Start a task
+    description: >-
+      Starts a conversation on a repository with a first message - the task - in a sandbox of its own. It gives a
+      start task: its id, its status (WORKING, WAITING_FOR_SANDBOX, PREPARING_REPOSITORY, SETTING_UP_SKILLS, READY or
+      ERROR) and, once READY, the conversation's id.
+    write: true
+    method: POST
+    path: /api/v1/app-conversations
+    inputs:
+      - { name: task, label: "The task, in words", required: true }
+      - { name: repository, label: "The repository, as owner/repo (one OpenHands may reach)" }
+    send:
+      initial_message: { content: [{ type: text, text: "{{ input.task }}" }] }
+      selected_repository: "{{ input.repository }}"
+    output: { id: text, status: text, app_conversation_id: text, sandbox_id: text, created_at: text }
+  get_start_task:
+    label: Look up a start task
+    description: A task being started - its status, and the conversation's id once it is READY.
+    method: GET
+    path: /api/v1/app-conversations/start-tasks
+    inputs:
+      - { name: task_id, label: "The start task's id", required: true }
+    query: { ids: "{{ input.task_id }}" }
+    result: "type(value) == list ? (size(value) > 0 ? value[0] : null) : value"
+    output: { id: text, status: text, app_conversation_id: text, sandbox_id: text }
+  get_conversation:
+    label: Look up a conversation
+    description: >-
+      A conversation's state - its sandbox (STARTING, RUNNING, PAUSED, ERROR, MISSING) and, while it runs, the agent's
+      (idle, running, paused, waiting_for_confirmation, finished, error, stuck) - with its title and repository.
+    method: GET
+    path: /api/v1/app-conversations
+    inputs:
+      - { name: conversation_id, label: "The conversation's id", required: true }
+    query: { ids: "{{ input.conversation_id }}" }
+    result: "type(value) == list ? (size(value) > 0 ? value[0] : null) : value"
+    output: { id: text, sandbox_status: text, execution_status: text, selected_repository: text, title: text }

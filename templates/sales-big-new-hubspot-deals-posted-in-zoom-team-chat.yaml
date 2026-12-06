@@ -1,0 +1,58 @@
+format: 2
+name: Post Zoom Team Chat alerts for new high-value deals
+description: >-
+  Each new deal added in HubSpot worth at least the amount you set - 10,000 by default - is posted in your sales
+  channel in Zoom Team Chat as it comes in: "New deal: Harbour Bakery - shop refit - 48,000 EUR (Lena Vogel)", with
+  its stage and a link to the deal in HubSpot. The team sees the big ones the moment they land, without opening the
+  CRM; smaller deals stay quiet. HubSpot is asked for new deals every five minutes. Nothing is sent to a model.
+  Needs: a HubSpot credential called hubspot, and a Zoom Team Chat sign-in called zoom_team_chat (the account that
+  posts, a member of the channel).
+category: Sales
+trigger:
+  hubspot: { when: new_deal, credential: hubspot }
+# What a test runs on: a deal as the trigger gives it.
+sample:
+  id: "18820"
+  properties:
+    dealname: Harbour Bakery - shop refit
+    amount: "48000"
+    deal_currency_code: EUR
+    dealstage: appointmentscheduled
+    pipeline: default
+    createdate: "2026-12-04T09:10:00Z"
+    hubspot_owner_id: "71001"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the Zoom Team Chat channel (its id, from List my channels), the smallest amount that
+      # is posted, your HubSpot account's id (for the link), and the currency of deals that name none.
+      channel_id: '{{ "825c9e31f1064c73b394c5e4557d3447" }}'
+      min_amount: "{{ 10000 }}"
+      hubspot_account: '{{ "12345678" }}'
+      currency: '{{ "EUR" }}'
+  - name: deal
+    set:
+      amount: '{{ Coalesce(to_number(properties.amount), 0) }}'
+      currency: '{{ Upper(Coalesce(properties.deal_currency_code, steps.settings.currency)) }}'
+  - where: "{{ steps.deal.amount >= steps.settings.min_amount }}"
+  - name: owners
+    hubspot: { action: list_owners, credential: hubspot }
+    retry: { attempts: 3, wait: 30s }
+    on_error: continue
+  - name: owner
+    set:
+      found: '{{ First(Filter(Coalesce(steps.owners, []) As o, o.id = properties.hubspot_owner_id)) }}'
+  - name: who
+    set:
+      name: '{{ Coalesce(Trim(Coalesce(steps.owner.found.firstName, "") & " " & Coalesce(steps.owner.found.lastName, "")), "no owner yet") }}'
+  - name: post
+    zoom_team_chat:
+      action: send_message
+      credential: zoom_team_chat
+      channel_id: "{{ steps.settings.channel_id }}"
+      text: >-
+        {{ "New deal: " & Coalesce(properties.dealname, "(no name)") & " - " & Text(steps.deal.amount, "#,##0") & " " &
+        steps.deal.currency & " (" & If(IsBlank(steps.who.name), "no owner yet", steps.who.name) & ")" & Char(10) &
+        "Stage: " & Coalesce(properties.dealstage, "not set") & Char(10) &
+        "https://app.hubspot.com/contacts/" & steps.settings.hubspot_account & "/deal/" & id }}
+    retry: { attempts: 3, wait: 30s }

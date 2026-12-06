@@ -64,5 +64,7 @@ lists.
 
 ## Tested
 
+Not run against a live account; tested against recorded exchanges.
+
 Recorded exchanges from Linear's documented requests and answers (`tests/`), with made-up issues and people, and
-deliveries signed as Linear's documentation says. Not run against a live Linear workspace.
+deliveries signed as Linear's documentation says.

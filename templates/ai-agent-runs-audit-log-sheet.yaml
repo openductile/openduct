@@ -1,0 +1,78 @@
+format: 2
+name: Keep an audit log of every AI agent run in a Google Sheet
+description: >-
+  For teams that must show what their AI agents did. A research agent answers staff questions from your help pages;
+  after every run a row is added to a Google Sheet that auditors can read without access to OpenDuct: when, who asked,
+  the question, each tool the agent called with what it asked for and whether it failed, how many turns and tokens it
+  took, the model, how long it ran, and the answer it gave. The asker gets the answer and the row's time as its
+  reference. Needs: a webhook call with {task, requested_by}, an AI credential called model, a bearer credential called
+  firecrawl, and a Google Sheets sign-in called sheets with a sheet called Agent runs (its first row: When, Asked by,
+  Task, Tools called, Tool errors, Turns, Tokens, Model, Seconds, Answer).
+category: AI
+trigger:
+  webhook: { token: "" }
+# What a test runs on: a question as your intranet sends it.
+sample:
+  task: What is our refund window for furniture bought in a showroom, and does it differ online?
+  requested_by: j.alvarez@example.com
+steps:
+  - name: settings
+    set:
+      # Change these to your own.
+      help_site: '{{ "https://help.example.com" }}'
+      spreadsheet: '{{ "your-spreadsheet-id" }}'
+  - name: agent
+    agent:
+      credential: model
+      instructions: >-
+        {{ "You answer staff questions from the company's help pages at " & steps.settings.help_site & ". Read the
+        pages you need before answering, quote the rule, and give the page's address. When the pages do not say, say
+        so - never guess." }}
+      input: "{{ task }}"
+      tools:
+        - name: read_page
+          description: The text of one page of the help site, by its address.
+          parameters:
+            type: object
+            properties: { url: { type: string } }
+            required: [url]
+          http:
+            method: POST
+            url: https://api.firecrawl.dev/v2/scrape
+            credential: firecrawl
+            json: { url: "{{ args.url }}", formats: [markdown], onlyMainContent: true }
+            timeout: 60s
+            sample:
+              success: true
+              data:
+                markdown: "# Returns\n\nFurniture can be returned within 30 days of delivery, in the showroom or online alike."
+                metadata: { title: Returns }
+      allow: [read_page]
+      max_turns: 6
+    retry: { attempts: 2, wait: 20s }
+    # A failed run is logged too.
+    on_error: continue
+  - name: record
+    set:
+      at: '{{ format_time(Now(), "%Y-%m-%d %H:%M:%S") }}'
+      tools: >-
+        {{ If(CountRows(Coalesce(steps.agent.calls, [])) = 0, "none",
+           Concat(steps.agent.calls, tool & "(" & Left(JSON(arguments), 200) & ")", "; ")) }}
+      errors: >-
+        {{ Concat(Filter(Coalesce(steps.agent.calls, []), Not(IsBlank(error))), tool & ": " & error, "; ") &
+           If(IsBlank(steps.agent.error), "", "the run failed: " & steps.agent.error) }}
+  - name: log
+    google_sheets:
+      action: add_row
+      credential: sheets
+      spreadsheet_id: "{{ steps.settings.spreadsheet }}"
+      sheet: Agent runs
+      values: >-
+        {{ [ steps.record.at, Coalesce(requested_by, "unknown"), Left(task, 1000), steps.record.tools, steps.record.errors,
+             Coalesce(steps.agent.metrics.turns, 0), Coalesce(steps.agent.usage.total_tokens, 0), Coalesce(steps.agent.model, ""),
+             Round(Coalesce(steps.agent.metrics.latency_ms, 0) / 1000, 1), Left(Coalesce(steps.agent.text, ""), 5000) ] }}
+    retry: { attempts: 5, wait: 30s }
+  - name: answer
+    respond:
+      status: 200
+      body: { ok: "{{ IsBlank(steps.agent.error) }}", answer: "{{ steps.agent.text }}", logged_at: "{{ steps.record.at }}" }

@@ -1,0 +1,110 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Better Stack: written by hand from Better Stack's Uptime API reference, https://betterstack.com/docs/uptime/api/
+# (List all incidents, Acknowledge an ongoing incident, Resolve an ongoing incident, List all existing monitors; read
+# 2026-12-04): a bearer API token (and team_id for a token that reaches several teams); GET
+# https://incidents.betterstack.com/api/v7/incidents (from, to, monitor_id, resolved, acknowledged, status[], cause,
+# sort, page, per_page; answered {data [{id, type, attributes {name, cause, status, url, started_at, acknowledged_at,
+# acknowledged_by, resolved_at, resolved_by, ...}, relationships}], pagination {next ...}}); POST
+# /api/v7/incidents/{id}/acknowledge {acknowledged_by} and /resolve {resolved_by}; GET /api/v4/monitors (url, status,
+# paused, sort, page, per_page); refusals {errors}.
+format: 2
+app: better_stack
+name: Better Stack
+category: developer
+description: "Better Stack's uptime incidents and monitors: incidents found by state, monitor or cause, acknowledged and resolved; monitors with their status; and a run for each incident as it starts, is acknowledged and is resolved."
+docs: https://betterstack.com/docs/uptime/api/getting-started-with-uptime-api/
+hosts: [incidents.betterstack.com]
+base_url: https://incidents.betterstack.com/api
+sign_in:
+  - id: better_stack
+    label: An API token
+    fields:
+      - { name: token, label: "The team's API token (Settings → API tokens → Team-based tokens)", secret: true }
+      - { name: team_id, label: "The team's id (t123), only for a global token that reaches several teams" }
+    headers: { Authorization: "Bearer {{ credential.token }}" }
+    query: { team_id: "{{ credential.team_id }}" }
+# Better Stack refuses with {errors: "..."} (a text, or a list of them).
+error: >-
+  status < 400 ? null
+  : (type(value) == map && has(value.errors) ? (type(value.errors) == list ? value.errors.map(e, string(e)).join('; ') : string(value.errors))
+    : (type(value) == string && size(value) > 0 && size(value) < 300 ? value : null))
+actions:
+  list_incidents:
+    label: Find incidents
+    description: "Incidents, newest first: those started since a day or a time back (now-7d), of a monitor, ongoing, acknowledged or resolved, or whose cause holds some words; each with its name, cause, status, the address checked and who acknowledged and resolved it, when; every page, up to 500."
+    method: GET
+    path: /v7/incidents
+    inputs:
+      - { name: from, label: "Started since (2026-12-01, or now-7d, now-2h)" }
+      - { name: to, label: "Started by the end of this day (with from)" }
+      - { name: monitor_id, label: "Of this monitor (its id)" }
+      - { name: status, label: "In this state: ongoing, acknowledged or resolved" }
+      - { name: cause, label: "Whose cause holds these words (Status 404, timeout)" }
+    query:
+      from: "{{ input.from }}"
+      to: "{{ input.to }}"
+      monitor_id: "{{ input.monitor_id }}"
+      "status[]": "{{ input.status }}"
+      cause: "{{ input.cause }}"
+      sort: "-started_at"
+      per_page: "50"
+    items: value.data
+    next: "has(value.pagination) && value.pagination.next != null ? value.pagination.next : null"
+    max_pages: 10
+    output: &incident { id: text, type: text, attributes: record, relationships: record }
+  acknowledge_incident:
+    label: Acknowledge an incident
+    description: "Marks an ongoing incident as acknowledged - someone is on it - which stops it escalating to the next person."
+    write: true
+    method: POST
+    path: "/v7/incidents/{{ input.incident_id }}/acknowledge"
+    inputs:
+      - &incident_id { name: incident_id, label: "The incident's id", required: true }
+      - { name: by, label: "Who (a team member's email, or any text; API when empty)" }
+    send: { acknowledged_by: "{{ input.by }}" }
+    result: value.data
+    output: *incident
+  resolve_incident:
+    label: Resolve an incident
+    description: "Marks an incident as resolved."
+    write: true
+    method: POST
+    path: "/v7/incidents/{{ input.incident_id }}/resolve"
+    inputs:
+      - *incident_id
+      - { name: by, label: "Who (a team member's email, or any text; API when empty)" }
+    send: { resolved_by: "{{ input.by }}" }
+    result: value.data
+    output: *incident
+  list_monitors:
+    label: Find monitors
+    description: "The monitors - all, those down, paused or in maintenance, or the one for an address - each with its name, the address it checks, how often, and its status; every page, up to 1,000."
+    method: GET
+    path: /v4/monitors
+    inputs:
+      - { name: status, label: "In this status: up, down, paused, pending, maintenance or validating" }
+      - { name: url, label: "Checking exactly this address" }
+    query: { status: "{{ input.status }}", url: "{{ input.url }}", per_page: "250" }
+    items: value.data
+    next: "has(value.pagination) && value.pagination.next != null ? value.pagination.next : null"
+    max_pages: 4
+    output: { id: text, type: text, attributes: record, relationships: record }
+triggers:
+  incident:
+    label: An incident starts, is acknowledged or is resolved
+    description: >-
+      Each incident of the last two days, asked for every minute - when it starts, and again each time its status
+      changes (Started, Acknowledged, Resolved): its id, and attributes with its name, cause, status, the address
+      checked, started_at, acknowledged_at and acknowledged_by, resolved_at and resolved_by.
+    inputs:
+      - { name: monitor_id, label: "Only this monitor's incidents (its id)" }
+    poll:
+      method: GET
+      path: /v7/incidents
+      query: { from: now-2d, monitor_id: "{{ input.monitor_id }}", sort: started_at, per_page: "50" }
+      items: value.data
+      next: "has(value.pagination) && value.pagination.next != null ? value.pagination.next : null"
+      id: item.id
+      version: item.attributes.status
+      every: 1m

@@ -1,0 +1,310 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# TickTick, written by hand from TickTick's own Open API reference (https://developer.ticktick.com/docs, its page
+# https://developer.ticktick.com/docs/openapi.md, fetched 2026-11-28). No open licence: only the API's facts are
+# used, in our own words.
+format: 2
+app: ticktick
+name: TickTick
+category: productivity
+description: Tasks and lists of TickTick, read, added, changed, completed, moved and searched, with their comments.
+docs: "https://developer.ticktick.com/docs"
+hosts: [api.ticktick.com]
+base_url: "https://api.ticktick.com/open/v1"
+sign_in:
+  - id: ticktick_token
+    label: "An API token"
+    fields:
+      - { name: token, label: "The API token (TickTick on the web: Settings, Account, API Token)", secret: true }
+    headers: { Authorization: 'Bearer {{ credential.token }}' }
+  - id: ticktick
+    label: "Sign in with TickTick"
+    oauth2:
+      authorize: https://ticktick.com/oauth/authorize
+      token: https://ticktick.com/oauth/token
+      client_auth: basic
+      scopes: ["tasks:write", "tasks:read"]
+    headers: { Authorization: 'Bearer {{ credential.access_token }}' }
+default_action: create_task
+actions:
+  list_projects:
+    label: "List my lists"
+    description: "The lists (TickTick calls them projects) of the account, with their ids."
+    method: GET
+    path: /project
+    items: value
+    output: &project { id: text, name: text, color: text, sortOrder: number, closed: boolean, groupId: text, viewMode: text, permission: text, kind: text }
+  get_project:
+    label: "Look up a list"
+    description: "One list, by its id."
+    method: GET
+    path: '/project/{{ input.project_id }}'
+    inputs:
+      - &project_id { name: project_id, label: "The list's id (from List my lists; inbox for the inbox)", required: true }
+    output: *project
+  get_project_data:
+    label: "Look up a list with its tasks"
+    description: "One list with its tasks that are not done and its columns."
+    method: GET
+    path: '/project/{{ input.project_id }}/data'
+    inputs: [*project_id]
+    output: { project: record, tasks: list, columns: list }
+  list_project_tasks:
+    label: "List a list's open tasks"
+    description: "The tasks of a list that are not done."
+    method: GET
+    path: '/project/{{ input.project_id }}/data'
+    inputs: [*project_id]
+    items: "has(value.tasks) && value.tasks != null ? value.tasks : []"
+    output: &task { id: text, projectId: text, title: text, content: text, desc: text, isAllDay: boolean, startDate: text, dueDate: text, timeZone: text, priority: number, status: number, completedTime: text, tags: list, reminders: list, repeatFlag: text, sortOrder: number, items: list, kind: text, parentId: text, assigneeUsername: text }
+  list_project_members:
+    label: "List a list's members"
+    description: "Who a shared list is shared with: each one's user name and shown name."
+    method: GET
+    path: '/project/{{ input.project_id }}/members'
+    inputs: [*project_id]
+    items: value
+    output: { username: text, displayName: text, self: boolean }
+  create_project:
+    label: "Add a list"
+    description: "A new list, for tasks or for notes."
+    write: true
+    method: POST
+    path: /project
+    inputs:
+      - { name: name, label: "The list's name", required: true }
+      - &color { name: color, label: "Its colour, such as #F18181" }
+      - &view_mode { name: view_mode, label: "How it is shown: list, kanban or timeline" }
+      - &kind { name: kind, label: "What it holds: TASK or NOTE" }
+      - &sort_order { name: sort_order, label: "Its place among the others (a number)", kind: number }
+    send: { name: '{{ input.name }}', color: '{{ input.color }}', viewMode: '{{ input.view_mode }}', kind: '{{ input.kind }}', sortOrder: '{{ input.sort_order }}' }
+    output: *project
+  update_project:
+    label: "Change a list"
+    description: "A list's name, colour or view given anew."
+    write: true
+    method: POST
+    path: '/project/{{ input.project_id }}'
+    inputs:
+      - *project_id
+      - { name: name, label: "Its new name" }
+      - *color
+      - *view_mode
+      - *kind
+      - *sort_order
+    send: { name: '{{ input.name }}', color: '{{ input.color }}', viewMode: '{{ input.view_mode }}', kind: '{{ input.kind }}', sortOrder: '{{ input.sort_order }}' }
+    output: *project
+  delete_project:
+    label: "Delete a list"
+    description: "A list removed, with its tasks."
+    write: true
+    method: DELETE
+    path: '/project/{{ input.project_id }}'
+    inputs: [*project_id]
+    result: "{'deleted': true}"
+    output: { deleted: boolean }
+  get_task:
+    label: "Look up a task"
+    description: "One task of a list, with its subtasks."
+    method: GET
+    path: '/project/{{ input.project_id }}/task/{{ input.task_id }}'
+    inputs:
+      - *project_id
+      - &task_id { name: task_id, label: "The task's id", required: true }
+    output: *task
+  create_task:
+    label: "Add a task"
+    description: "A new task in a list, with its dates, priority, tags, reminders and subtasks if given."
+    write: true
+    method: POST
+    path: /task
+    inputs:
+      - { name: title, label: "The task's title", required: true }
+      - *project_id
+      - &content { name: content, label: "Its text" }
+      - &desc { name: desc, label: "The description of its checklist" }
+      - &start_date { name: start_date, label: "When it starts, such as 2026-12-01T09:00:00+0000" }
+      - &due_date { name: due_date, label: "When it is due, such as 2026-12-01T17:00:00+0000" }
+      - &time_zone { name: time_zone, label: "The time zone the times are in, such as America/Los_Angeles" }
+      - &is_all_day { name: is_all_day, label: "Whether it takes the whole day", kind: boolean }
+      - &priority { name: priority, label: "Its priority: 0 none, 1 low, 3 medium, 5 high", kind: number }
+      - &tags { name: tags, label: "Its tags, as a list", kind: list }
+      - &reminders { name: reminders, label: "Its reminders, as a list, such as [\"TRIGGER:PT0S\"]", kind: list }
+      - &repeat_flag { name: repeat_flag, label: "How it repeats, such as RRULE:FREQ=DAILY;INTERVAL=1" }
+      - &subtasks { name: items, label: "Its subtasks: a list of records, such as [{title: Pack}, {title: Ship}]", kind: list }
+    send: { title: '{{ input.title }}', projectId: '{{ input.project_id }}', content: '{{ input.content }}', desc: '{{ input.desc }}', startDate: '{{ input.start_date }}', dueDate: '{{ input.due_date }}', timeZone: '{{ input.time_zone }}', isAllDay: '{{ input.is_all_day }}', priority: '{{ input.priority }}', tags: '{{ input.tags }}', reminders: '{{ input.reminders }}', repeatFlag: '{{ input.repeat_flag }}', items: '{{ input.items }}' }
+    output: *task
+  update_task:
+    label: "Change a task"
+    description: "Some of a task given anew: its title, text, dates, priority, tags, reminders or subtasks."
+    write: true
+    method: POST
+    path: '/task/{{ input.task_id }}'
+    inputs:
+      - *task_id
+      - *project_id
+      - { name: title, label: "Its new title" }
+      - *content
+      - *desc
+      - *start_date
+      - *due_date
+      - *time_zone
+      - *is_all_day
+      - *priority
+      - *tags
+      - *reminders
+      - *repeat_flag
+      - *subtasks
+    send: { id: '{{ input.task_id }}', projectId: '{{ input.project_id }}', title: '{{ input.title }}', content: '{{ input.content }}', desc: '{{ input.desc }}', startDate: '{{ input.start_date }}', dueDate: '{{ input.due_date }}', timeZone: '{{ input.time_zone }}', isAllDay: '{{ input.is_all_day }}', priority: '{{ input.priority }}', tags: '{{ input.tags }}', reminders: '{{ input.reminders }}', repeatFlag: '{{ input.repeat_flag }}', items: '{{ input.items }}' }
+    output: *task
+  complete_task:
+    label: "Complete a task"
+    description: "A task marked as done."
+    write: true
+    method: POST
+    path: '/project/{{ input.project_id }}/task/{{ input.task_id }}/complete'
+    body: none
+    inputs: [*project_id, *task_id]
+    result: "{'completed': true}"
+    output: { completed: boolean }
+  complete_tasks:
+    label: "Complete many tasks"
+    description: "Up to 50 tasks of one list marked as done at once; gives the ids of those that were."
+    write: true
+    method: POST
+    path: /task/completeTasks
+    inputs:
+      - { name: task_ids, label: "The tasks' ids, as a list", required: true, kind: list }
+      - { name: project_id, label: "The list they are in (the inbox when empty)" }
+    send: { projectId: '{{ input.project_id }}', taskIds: '{{ input.task_ids }}' }
+    result: "{'completed': value}"
+    output: { completed: list }
+  delete_task:
+    label: "Delete a task"
+    description: "A task removed from its list."
+    write: true
+    method: DELETE
+    path: '/project/{{ input.project_id }}/task/{{ input.task_id }}'
+    inputs: [*project_id, *task_id]
+    result: "{'deleted': true}"
+    output: { deleted: boolean }
+  move_task:
+    label: "Move a task to another list"
+    description: "A task taken from one list and put in another."
+    write: true
+    method: POST
+    path: /task/move
+    inputs:
+      - *task_id
+      - { name: from_project_id, label: "The list it is in now (its id)", required: true }
+      - { name: to_project_id, label: "The list to move it to (its id)", required: true }
+    send: '{{ If(Or(IsBlank(input.from_project_id), IsBlank(input.to_project_id), IsBlank(input.task_id)), Blank(), [{ fromProjectId: input.from_project_id, toProjectId: input.to_project_id, taskId: input.task_id }]) }}'
+    result: "size(value) > 0 ? value[0] : {}"
+    output: { id: text, etag: text }
+  assign_task:
+    label: "Assign a task"
+    description: "A task of a shared list given to one of the list's members."
+    write: true
+    method: POST
+    path: /task/assign
+    inputs:
+      - *project_id
+      - *task_id
+      - { name: assignee_username, label: "The member's user name (from List a list's members)", required: true }
+    send: { projectId: '{{ input.project_id }}', taskId: '{{ input.task_id }}', assigneeUsername: '{{ input.assignee_username }}' }
+    output: *task
+  unassign_task:
+    label: "Unassign a task"
+    description: "A task of a shared list taken from whoever had it."
+    write: true
+    method: POST
+    path: /task/unassign
+    inputs: [*project_id, *task_id]
+    send: { projectId: '{{ input.project_id }}', taskId: '{{ input.task_id }}' }
+    output: *task
+  list_completed_tasks:
+    label: "List completed tasks"
+    description: "Up to 200 tasks marked as done, of some lists and between two times if given."
+    method: POST
+    path: /task/completed
+    inputs:
+      - &project_ids { name: project_ids, label: "Only tasks of these lists (their ids, as a list)", kind: list }
+      - { name: start_date, label: "Completed at or after, such as 2026-11-01T00:00:00+0000" }
+      - { name: end_date, label: "Completed at or before, such as 2026-11-30T23:59:59+0000" }
+    send: { projectIds: '{{ input.project_ids }}', startDate: '{{ input.start_date }}', endDate: '{{ input.end_date }}' }
+    items: value
+    output: *task
+  filter_tasks:
+    label: "Find tasks by a filter"
+    description: "Up to 200 tasks of some lists, start dates, priorities, tags, kinds or statuses."
+    method: POST
+    path: /task/filter
+    inputs:
+      - *project_ids
+      - { name: start_date, label: "Starting at or after, such as 2026-11-01T00:00:00+0000" }
+      - { name: end_date, label: "Starting at or before, such as 2026-11-30T23:59:59+0000" }
+      - { name: priority, label: "Only these priorities, as a list: 0 none, 1 low, 3 medium, 5 high", kind: list }
+      - { name: tag, label: "Only tasks with all of these tags, as a list", kind: list }
+      - { name: kind, label: "Only these kinds, as a list: TEXT, NOTE, CHECKLIST", kind: list }
+      - { name: status, label: "Only these statuses, as a list: 0 open, 2 completed", kind: list }
+    send: { projectIds: '{{ input.project_ids }}', startDate: '{{ input.start_date }}', endDate: '{{ input.end_date }}', priority: '{{ input.priority }}', tag: '{{ input.tag }}', kind: '{{ input.kind }}', status: '{{ input.status }}' }
+    items: value
+    output: *task
+  list_undone_tasks:
+    label: "List tasks not done, between two dates"
+    description: "The tasks not done between two dates at most 14 days apart, in some lists or all of them."
+    method: POST
+    path: /task/undone
+    inputs:
+      - { name: start_date, label: "From, such as 2026-12-01T00:00:00+0000", required: true }
+      - { name: end_date, label: "To (at most 14 days later), such as 2026-12-14T23:59:59+0000", required: true }
+      - { name: project_ids, label: "Only these lists (their ids, as a list; inbox for the inbox)", kind: list }
+    send: { projectIds: '{{ input.project_ids }}', startDate: '{{ input.start_date }}', endDate: '{{ input.end_date }}' }
+    items: value
+    output: *task
+  search_tasks:
+    label: "Search tasks"
+    description: "The tasks holding some words, of some lists, tags, statuses or due dates if given."
+    method: POST
+    path: /task/search
+    inputs:
+      - { name: keywords, label: "The words to look for", required: true }
+      - *project_ids
+      - { name: tags, label: "Only tasks with these tags, as a list", kind: list }
+      - { name: status, label: "Only these statuses, as a list: 0 open, 2 completed", kind: list }
+      - { name: due_from, label: "Due at or after, such as 2026-12-01T00:00:00+0000" }
+      - { name: due_to, label: "Due at or before, such as 2026-12-31T23:59:59+0000" }
+    send: { keywords: '{{ input.keywords }}', projectIds: '{{ input.project_ids }}', tags: '{{ input.tags }}', status: '{{ input.status }}', dueFrom: '{{ input.due_from }}', dueTo: '{{ input.due_to }}' }
+    items: value
+    output: *task
+  list_task_comments:
+    label: "List a task's comments"
+    description: "The comments on a task."
+    method: GET
+    path: '/project/{{ input.project_id }}/task/{{ input.task_id }}/comments'
+    inputs: [*project_id, *task_id]
+    items: value
+    output: &comment { id: text, userId: number, title: text, createdTime: text, modifiedTime: text, replyCommentId: text, replyUserId: number }
+  add_task_comment:
+    label: "Comment on a task"
+    description: "A comment added to a task."
+    write: true
+    method: POST
+    path: '/project/{{ input.project_id }}/task/{{ input.task_id }}/comment'
+    inputs:
+      - *project_id
+      - *task_id
+      - { name: text, label: "The comment", required: true }
+    send: { title: '{{ input.text }}' }
+    output: *comment
+triggers:
+  new_task:
+    label: "A new task in a list"
+    description: "Each task added to a list, asked for every few minutes."
+    inputs:
+      - { name: project_id, label: "The list's id (from List my lists; inbox for the inbox)", required: true }
+    poll:
+      action: list_project_tasks
+      input: { project_id: '{{ input.project_id }}' }
+      id: item.id
+      every: 5m

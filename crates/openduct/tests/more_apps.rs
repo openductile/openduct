@@ -1,7 +1,7 @@
 // Copyright 2026 Ductile AI, Inc
 // SPDX-License-Identifier: Apache-2.0
 
-//! The ten apps added beside the first 26 (more apps, G1), in a running studio: each is offered to the editor with
+//! The ten apps added beside the first 26 (more apps), in a running studio: each is offered to the editor with
 //! its actions and how it signs in, those a person signs in to at the vendor wait for the install's registration,
 //! and a workflow runs one end to end - Supabase, against a stand-in project on this machine - with its credential
 //! sealed, each step's result recorded, and the requests as Supabase's Data API takes them.
@@ -123,7 +123,7 @@ const ADDED: &[(&str, &[(&str, bool)])] = &[
     ("supabase", &[("supabase", false)]),
     ("wordpress", &[("wordpress", false)]),
     ("x", &[("x", true)]),
-    ("youtube", &[("youtube", true)]),
+    ("youtube", &[("youtube", true), ("youtube_captions", true)]),
 ];
 
 #[test]

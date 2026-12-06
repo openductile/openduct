@@ -1,0 +1,69 @@
+format: 2
+name: Open a Linear issue for each Intercom conversation tagged bug
+description: >-
+  When your support team tags an Intercom conversation "bug" (or the tag you choose), a Linear issue is opened for
+  your engineers: titled from the conversation, with what the customer wrote - email addresses, phone numbers and
+  long numbers such as card or order numbers taken out - and a link back to the conversation, labelled and
+  prioritised as you set. A note for your team goes on the conversation with the issue's link, so support can follow
+  it and tell the customer when it is fixed. Each conversation opens one issue, however often it is tagged. Nothing
+  is sent to a model. Needs: an Intercom credential called intercom (an access token that may read and reply to
+  conversations), and a Linear credential called linear.
+category: Engineering
+trigger:
+  intercom: { when: conversation_tagged, credential: intercom, tag: bug }
+# What a test runs on: a conversation as Intercom's search gives it.
+sample:
+  type: conversation
+  id: "1301"
+  title: null
+  created_at: 1796380000
+  source:
+    type: conversation
+    body: "<p>Hi, the checkout shows an error 500 when I pay with my card ending 4417. My email is ann@example.com. Order 100482.</p>"
+    author: { type: user, name: Ann Berg, email: ann@example.com }
+    url: https://www.harbourworks.example/checkout
+  contacts: { type: contact.list, contacts: [{ type: contact, id: 6650a1 }] }
+  tags: { type: tag.list, tags: [{ type: tag, id: "81", name: bug }] }
+steps:
+  - name: settings
+    set:
+      # Change these to your own: your Intercom workspace's id (in the inbox's address, after /inbox/), the teammate
+      # notes are written as (their admin id), the Linear team (from Linear's List teams), its bug label (with commas
+      # for several; none when empty) and the priority (1 urgent, 2 high, 3 medium, 4 low).
+      workspace: '{{ "abc12def" }}'
+      admin: '{{ "991" }}'
+      team: '{{ "tm-1" }}'
+      labels: '{{ "" }}'
+      priority: "{{ 3 }}"
+  # What the customer wrote, as text, without addresses, phone numbers and long numbers.
+  - name: report
+    javascript: |
+      const s = value.source || {};
+      const text = String(s.body || "").replace(/<br\s*\/?>|<\/p>/gi, "\n").replace(/<[^>]+>/g, " ").replace(/&nbsp;/g, " ").replace(/&amp;/g, "&").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&#39;/g, "'").replace(/&quot;/g, '"')
+        .replace(/[\w.+-]+@[\w-]+(\.[\w-]+)+/g, "[email]").replace(/\+\d[\d\s().-]{7,}\d|\b\d{3}[\s.-]\d{3}[\s.-]\d{4}\b/g, "[phone]").replace(/\b\d{4,}\b/g, "[number]")
+        .replace(/[ \t]+/g, " ").replace(/\n\s*\n+/g, "\n\n").trim();
+      const body = text.replace(/^(hi|hello|hey|dear|good (morning|afternoon|evening)|hallo|bonjour|hola)\b[^,!.\n]{0,30}[,!.]?\s*/i, "");
+      const lead = (body.split(/(?<=[.!?])\s|\n/)[0] || "").trim();
+      const first = lead.charAt(0).toUpperCase() + lead.slice(1);
+      const title = String(value.title || "").trim() || (first.length > 90 ? first.slice(0, 90).replace(/\s+\S*$/, "") + "…" : first) || "Bug reported in Intercom";
+      const link = "https://app.intercom.com/a/inbox/" + steps.settings.workspace + "/inbox/conversation/" + value.id;
+      return { title, link, description: "Reported by a customer in Intercom:\n\n> " + text.slice(0, 4000).replace(/\n/g, "\n> ") + "\n\n" + (s.url ? "Where: " + s.url + "\n" : "") + "Conversation: " + link };
+  - name: issue
+    linear:
+      action: create_issue
+      credential: linear
+      team_id: "{{ steps.settings.team }}"
+      title: "{{ steps.report.title }}"
+      description: "{{ steps.report.description }}"
+      priority: "{{ steps.settings.priority }}"
+      label_ids: '{{ If(IsBlank(steps.settings.labels), Blank(), steps.settings.labels) }}'
+    retry: { attempts: 3, wait: 1m }
+  - name: noted
+    intercom:
+      action: reply_to_conversation
+      credential: intercom
+      conversation_id: "{{ id }}"
+      admin_id: "{{ steps.settings.admin }}"
+      note: true
+      body: '{{ "<p>Bug opened in Linear: <a href=" & Char(34) & steps.issue.url & Char(34) & ">" & steps.issue.identifier & "</a></p>" }}'
+    retry: { attempts: 3, wait: 1m }

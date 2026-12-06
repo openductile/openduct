@@ -17,7 +17,7 @@
 //! joined by `$and`) and whose score is `vectorSearchScore`: `(1 + cosine) / 2`, `(1 + dot product) / 2`, or `1 / (1
 //! + the Euclidean distance)`.
 
-mod wire;
+pub(crate) mod wire;
 
 use bson::{Bson, Document, doc};
 use serde_json::{Value as Json, json};

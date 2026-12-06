@@ -28,7 +28,7 @@ pub const MEMORY_TOPIC: &str = "__openduct.memory";
 /// The largest conversation kept, in bytes as JSON: the oldest turns are let go to keep under it.
 const MAX_KEPT: usize = 256 * 1024;
 /// The longest key, in characters.
-const MAX_KEY: usize = 200;
+pub(super) const MAX_KEY: usize = 200;
 /// The header a record's forgetting time is in (milliseconds since 1970).
 const FORGET_AT: &str = "openduct-forget-at";
 /// The most bytes one read asks for.
@@ -39,9 +39,14 @@ const SWEEP: usize = 16;
 /// numbers, so this is about 30 MB of a node's memory at most.
 pub const MAX_CONVERSATIONS: usize = 100_000;
 
+/// The most characters of one tool's result a memory keeps: enough to answer the next question from, far less than
+/// the result may have been.
+const TOOL_REMEMBERED: usize = 2_000;
+
 /// What a run's memory began with, and how to keep the turn it adds.
 pub(super) struct Recalled {
-    /// The messages given back: `{role, content}`, oldest first.
+    /// The messages given back, oldest first: each turn's message, the tools the agent called to answer it with what
+    /// each gave back, and its answer.
     pub history: Vec<Json>,
     /// The key as the step named it, and as it is kept (`<workflow>/<step>/<key>`); none when memory is off.
     key: Option<(String, String)>,
@@ -91,18 +96,11 @@ pub(super) async fn recall(
     } else {
         let found = super::stores::recall_in(effects, &m.store, &kept_as).await?;
         if let Json::Array(list) = serde_json::from_str::<Json>(&found.to_json()).unwrap_or(Json::Null) {
-            history = list
-                .into_iter()
-                .filter(|t| {
-                    matches!(t.get("role").and_then(Json::as_str), Some("user" | "assistant"))
-                        && t.get("content").is_some_and(Json::is_string)
-                })
-                .map(|t| json!({ "role": t.get("role"), "content": t.get("content") }))
-                .collect();
-        }
-        let most = m.window * 2;
-        if history.len() > most {
-            history.drain(..history.len() - most);
+            let mut turns = turns_of(list);
+            if turns.len() > m.window {
+                turns.drain(..turns.len() - m.window);
+            }
+            history = turns.into_iter().flatten().collect();
         }
     }
     Ok(Recalled {
@@ -113,26 +111,28 @@ pub(super) async fn recall(
 }
 
 impl Recalled {
-    /// Keeps the run's turn - its input and the agent's answer - after what was there, the last turns of it; what the
-    /// record says of it. A memory that cannot be written does not fail the step (its tools have run): it is said.
+    /// Keeps the run's turn - its input, the tools it called with what each gave back (cut short), and the agent's
+    /// answer - after what was there, the last turns of it; what the record says of it. `said` is what the run added
+    /// to the conversation after its input. A memory that cannot be written does not fail the step (its tools have
+    /// run): it is said.
+    ///
+    /// The calls are kept because an answer remembered with nothing behind it reads, to a model, as a guess: it
+    /// looked the same order up again and apologised for "answering without checking" (found 2026-11-30, and a
+    /// word in its instructions did not stop it).
     pub(super) async fn keep(
         &self,
         effects: &dyn Effects,
         agent: &Agent,
         input: &str,
+        said: &[Json],
         answer: &str,
     ) -> Option<Json> {
         let ((key, kept_as), m) = (self.key.as_ref()?, agent.memory.as_ref()?);
-        let mut turns = self.history.clone();
-        turns.push(json!({ "role": "user", "content": cut(input, REMEMBERED) }));
-        turns.push(json!({ "role": "assistant", "content": cut(answer, REMEMBERED) }));
-        let most = m.window * 2;
-        if turns.len() > most {
-            turns.drain(..turns.len() - most);
-        }
-        while turns.len() > 2 && Json::Array(turns.clone()).to_string().len() > MAX_KEPT {
-            turns.drain(..2);
-        }
+        let mut messages = self.history.clone();
+        messages.push(json!({ "role": "user", "content": cut(input, REMEMBERED) }));
+        messages.extend(calls_in(said));
+        messages.push(json!({ "role": "assistant", "content": cut(answer, REMEMBERED) }));
+        let turns = fit(messages, m.window);
         let count = turns.len();
         let mut said = json!({
             "key": key, "recalled": self.history.len(), "kept": count, "cleared": self.cleared,
@@ -155,6 +155,127 @@ impl Recalled {
     }
 }
 
+/// A conversation's messages as they are kept: its whole turns, the last `window` of them, the oldest let go to keep
+/// within [`MAX_KEPT`].
+pub(super) fn fit(messages: Vec<Json>, window: usize) -> Vec<Json> {
+    let mut turns = turns_of(messages);
+    if turns.len() > window {
+        turns.drain(..turns.len() - window);
+    }
+    let size = |turns: &[Vec<Json>]| {
+        turns
+            .iter()
+            .flatten()
+            .map(|message| message.to_string().len() + 1)
+            .sum::<usize>()
+    };
+    while turns.len() > 1 && size(&turns) > MAX_KEPT {
+        turns.remove(0);
+    }
+    turns.into_iter().flatten().collect()
+}
+
+/// Of what a run added to its conversation, the calls it made and what each gave back: the model's messages that
+/// call tools, and each tool's answer, cut short. Its other messages - an answer it was asked to put right, the
+/// asking - are the run's own business, not the conversation's.
+fn calls_in(said: &[Json]) -> Vec<Json> {
+    let mut kept = Vec::new();
+    for message in said {
+        match message.get("role").and_then(Json::as_str) {
+            Some("assistant") if message.get("tool_calls").is_some_and(Json::is_array) => {
+                kept.push(message.clone());
+            }
+            Some("tool") => {
+                let mut result = message.clone();
+                if let Some(content) = message.get("content").and_then(Json::as_str) {
+                    crate::apps::put(&mut result, "content", json!(cut(content, TOOL_REMEMBERED)));
+                }
+                kept.push(result);
+            }
+            _ => {}
+        }
+    }
+    kept
+}
+
+/// A kept conversation as its turns, oldest first: each a message, the calls made to answer it, and the answer.
+/// Whatever was kept, a turn given back is one a model's service will take: every call is followed by its result
+/// and nothing else, and it ends with an answer in words. A turn whose calls do not pair up is given back without
+/// them (as memories kept before 2026-11-30 are: a message and its answer); one with no answer is left out.
+pub(super) fn turns_of(messages: Vec<Json>) -> Vec<Vec<Json>> {
+    let mut turns: Vec<Vec<Json>> = Vec::new();
+    for message in messages {
+        let role = message.get("role").and_then(Json::as_str).unwrap_or_default();
+        let text = message.get("content").and_then(Json::as_str);
+        match role {
+            "user" if text.is_some() => turns.push(vec![json!({ "role": "user", "content": text })]),
+            "assistant" | "tool" => {
+                if let Some(turn) = turns.last_mut() {
+                    turn.push(message);
+                }
+            }
+            _ => {}
+        }
+    }
+    turns.into_iter().filter_map(whole_turn).collect()
+}
+
+/// One turn as it is given back, or nothing when it has no answer.
+fn whole_turn(turn: Vec<Json>) -> Option<Vec<Json>> {
+    let answer = turn.iter().rev().find_map(|m| {
+        let said = m.get("role").and_then(Json::as_str) == Some("assistant") && m.get("tool_calls").is_none();
+        m.get("content").and_then(Json::as_str).filter(|_| said)
+    })?;
+    let answer = json!({ "role": "assistant", "content": answer });
+    let asked = turn.first()?.clone();
+    let plain = vec![asked.clone(), answer.clone()];
+    let mut whole = vec![asked];
+    let mut between = turn.get(1..turn.len().saturating_sub(1))?.iter().peekable();
+    while let Some(message) = between.next() {
+        // A message that calls tools, then one result for each call, in any order, and no other message.
+        let Some(calls) = message.get("tool_calls").and_then(Json::as_array) else {
+            return Some(plain);
+        };
+        let mut waiting: Vec<&str> = calls
+            .iter()
+            .filter_map(|c| c.get("id").and_then(Json::as_str))
+            .collect();
+        if waiting.is_empty() || waiting.len() != calls.len() {
+            return Some(plain);
+        }
+        let content = message
+            .get("content")
+            .filter(|c| c.is_string())
+            .cloned()
+            .unwrap_or(Json::Null);
+        whole.push(json!({ "role": "assistant", "content": content, "tool_calls": calls }));
+        while !waiting.is_empty() {
+            let Some(result) = between.next() else {
+                return Some(plain);
+            };
+            let id = result.get("tool_call_id").and_then(Json::as_str);
+            let (Some("tool"), Some(id), Some(text)) = (
+                result.get("role").and_then(Json::as_str),
+                id,
+                result.get("content").and_then(Json::as_str),
+            ) else {
+                return Some(plain);
+            };
+            let Some(at) = waiting.iter().position(|w| *w == id) else {
+                return Some(plain);
+            };
+            waiting.swap_remove(at);
+            let mut kept = json!({ "role": "tool", "tool_call_id": id, "content": text });
+            if result.get("is_error") == Some(&Json::Bool(true)) {
+                crate::apps::put(&mut kept, "is_error", Json::Bool(true));
+            }
+            whole.push(kept);
+        }
+    }
+    whole.push(answer);
+    Some(whole)
+}
+
 /// Agents' memories on the broker at an address: see the module's description.
 #[derive(Debug)]
 pub struct LogMemory {
@@ -175,6 +296,11 @@ struct Inner {
 }
 
 impl LogMemory {
+    /// Forgets where every conversation is: their records were taken from the topic (keeping turned off).
+    pub async fn forget_all(&self) {
+        self.inner.lock().await.index.clear();
+    }
+
     /// Memories kept on the broker at `broker` (`host:port`), in [`MEMORY_TOPIC`]; nothing is reached until a run
     /// asks.
     pub fn new(broker: &str) -> Self {
@@ -447,10 +573,141 @@ fn index(inner: &mut Inner, mut batches: Bytes) -> Result<bool, String> {
 
 impl crate::effects::Memory for LogMemory {
     fn recall<'a>(&'a self, key: &'a str) -> Pending<'a> {
-        Box::pin(self.read(key))
+        Box::pin(async move {
+            crate::keep_values::needed_for("an agent's memory")?; // Keep nothing
+            self.read(key).await
+        })
     }
 
     fn remember<'a>(&'a self, key: &'a str, turns: Option<Value>, keep: Duration) -> Pending<'a> {
-        Box::pin(self.write(key, turns, keep))
+        Box::pin(async move {
+            crate::keep_values::needed_for("an agent's memory")?; // Keep nothing
+            self.write(key, turns, keep).await
+        })
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::indexing_slicing)]
+mod turn_tests {
+    use super::*;
+
+    fn user(text: &str) -> Json {
+        json!({ "role": "user", "content": text })
+    }
+    fn answer(text: &str) -> Json {
+        json!({ "role": "assistant", "content": text })
+    }
+    fn calling(ids: &[&str]) -> Json {
+        let calls: Vec<Json> = ids
+            .iter()
+            .map(|id| json!({ "id": id, "type": "function", "function": { "name": "lookup", "arguments": "{}" } }))
+            .collect();
+        json!({ "role": "assistant", "content": null, "tool_calls": calls })
+    }
+    fn gave(id: &str, text: &str) -> Json {
+        json!({ "role": "tool", "tool_call_id": id, "content": text })
+    }
+    fn roles(turn: &[Json]) -> Vec<&str> {
+        turn.iter().map(|m| m["role"].as_str().unwrap()).collect()
+    }
+
+    #[test]
+    fn a_turn_is_a_message_its_calls_with_their_results_and_an_answer() {
+        let turns = turns_of(vec![
+            user("Where is A-1?"),
+            calling(&["c1", "c2"]),
+            gave("c2", "sent Friday"),
+            gave("c1", "shipped"),
+            calling(&["c3"]),
+            gave("c3", "arrives Tuesday"),
+            answer("It arrives Tuesday."),
+            user("Thanks"),
+            answer("You are welcome."),
+        ]);
+        assert_eq!(turns.len(), 2);
+        assert_eq!(
+            roles(&turns[0]),
+            [
+                "user",
+                "assistant",
+                "tool",
+                "tool",
+                "assistant",
+                "tool",
+                "assistant"
+            ]
+        );
+        assert_eq!(roles(&turns[1]), ["user", "assistant"]);
+    }
+
+    #[test]
+    fn a_turn_whose_calls_do_not_pair_up_is_given_back_as_a_message_and_its_answer() {
+        let broken: Vec<Vec<Json>> = vec![
+            // a result missing
+            vec![user("q"), calling(&["c1", "c2"]), gave("c1", "x"), answer("a")],
+            // a result for a call that was not made
+            vec![user("q"), calling(&["c1"]), gave("c9", "x"), answer("a")],
+            // a result with no call before it
+            vec![user("q"), gave("c1", "x"), answer("a")],
+            // a call with no id
+            vec![
+                user("q"),
+                json!({ "role": "assistant", "tool_calls": [{ "type": "function" }] }),
+                answer("a"),
+            ],
+            // a result that is not text
+            vec![
+                user("q"),
+                calling(&["c1"]),
+                json!({ "role": "tool", "tool_call_id": "c1", "content": 5 }),
+                answer("a"),
+            ],
+        ];
+        for turn in broken {
+            let turns = turns_of(turn.clone());
+            assert_eq!(turns.len(), 1, "{turn:?}");
+            assert_eq!(turns[0], vec![user("q"), answer("a")], "{turn:?}");
+        }
+    }
+
+    #[test]
+    fn a_turn_with_no_answer_and_what_comes_before_the_first_message_are_left_out() {
+        let turns = turns_of(vec![
+            answer("an answer to nothing"),
+            gave("c0", "a result of nothing"),
+            user("one"),
+            answer("answer one"),
+            user("two, never answered"),
+            calling(&["c1"]),
+            gave("c1", "x"),
+            json!({ "role": "system", "content": "not a turn's" }),
+            json!({ "role": "user", "content": 7 }),
+        ]);
+        assert_eq!(turns, vec![vec![user("one"), answer("answer one")]]);
+    }
+
+    #[test]
+    fn a_memory_kept_before_calls_were_reads_as_it_did() {
+        let old = vec![user("one"), answer("answer 1"), user("two"), answer("answer 2")];
+        let turns = turns_of(old.clone());
+        assert_eq!(turns.into_iter().flatten().collect::<Vec<_>>(), old);
+    }
+
+    #[test]
+    fn a_run_s_calls_are_kept_with_their_results_cut_short_and_nothing_else_of_it() {
+        let long = "x".repeat(TOOL_REMEMBERED + 500);
+        let said = vec![
+            calling(&["c1"]),
+            gave("c1", &long),
+            // An answer it was asked to put right, and the asking: the run's own business.
+            answer("{not json"),
+            user("That is not JSON: give it again."),
+        ];
+        let kept = calls_in(&said);
+        assert_eq!(roles(&kept), ["assistant", "tool"]);
+        let result = kept[1]["content"].as_str().unwrap();
+        assert!(result.chars().count() < TOOL_REMEMBERED + 50, "{}", result.len());
+        assert_eq!(kept[1]["tool_call_id"], "c1");
     }
 }

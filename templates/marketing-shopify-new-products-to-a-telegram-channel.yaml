@@ -1,0 +1,56 @@
+format: 2
+name: A Telegram channel post for each new product, with its photo and price
+description: >-
+  Every 15 minutes the products that went live in your Shopify store since the last look are posted to your
+  Telegram channel - the main photo, the name, a line of its description, the price (from the lowest when there are
+  several) and a Buy button linking to it in your store - so your channel's followers hear about it first. Drafts
+  wait until they are made active, and each product is posted once. Nothing is sent to a model. Needs: a Shopify
+  credential called shopify, and a Telegram credential called telegram (a bot that is an admin of the channel).
+category: Marketing
+trigger:
+  schedule: { every: 15m }
+sample:
+  scheduled_at: "2026-12-04T09:15:00Z"
+steps:
+  - name: settings
+    set:
+      # Change this to your own: the channel (@name for a public one, or its id).
+      channel: '{{ "@harbourhome_news" }}'
+  - name: since
+    javascript:
+      state: true
+      code: |
+        const from = (state && state.since) || new Date(Date.now() - 3600000).toISOString();
+        state.since = new Date().toISOString();
+        return { from: from.slice(0, 19) + "Z" };
+  - name: changed
+    shopify: { action: list_products, credential: shopify, search: '{{ "status:active updated_at:>" & steps.since.from }}' }
+    retry: { attempts: 3, wait: 30s }
+  - name: posted_before
+    table: { name: products_posted, action: get, where: "{{ row.product in ForAll(Coalesce(steps.changed, []) As p, p.id) }}", limit: 1000 }
+  - name: new
+    set:
+      list: >-
+        {{ Filter(Coalesce(steps.changed, []), And(status = "ACTIVE", Not(IsBlank(onlineStoreUrl)),
+        Not(id in ForAll(Coalesce(steps.posted_before, []) As r, r.product)))) }}
+  - name: each
+    for_each:
+      items: "{{ steps.new.list }}"
+      steps:
+        - name: price
+          set:
+            text: >-
+              {{ If(item.priceRangeV2.minVariantPrice.amount = item.priceRangeV2.maxVariantPrice.amount, "", "from ") &
+              Text(Value(item.priceRangeV2.minVariantPrice.amount), "0.00") & " " & item.priceRangeV2.minVariantPrice.currencyCode }}
+        - name: sent
+          telegram:
+            action: send_photo
+            credential: telegram
+            chat_id: "{{ steps.settings.channel }}"
+            photo: "{{ item.featuredMedia.preview.image.url }}"
+            caption: >-
+              {{ "New: " & item.title & " - " & steps.price.text & Char(10) & Char(10) &
+              Left(First(Split(Coalesce(item.description, ""), ".")), 200) & If(IsBlank(item.description), "", ".") }}
+            buttons: '{{ [[{ text: "Buy", url: item.onlineStoreUrl }]] }}'
+          retry: { attempts: 3, wait: 30s }
+        - table: { name: products_posted, action: insert, row: { product: "{{ item.id }}", title: "{{ item.title }}", at: "{{ Now() }}" } }

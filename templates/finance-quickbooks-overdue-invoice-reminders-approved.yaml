@@ -1,0 +1,133 @@
+format: 2
+name: Chase overdue QuickBooks invoices with reminders that fit each customer, sent once approved
+description: >-
+  Every Tuesday the unpaid invoices past their due date are read from QuickBooks Online and put together by customer.
+  The tone is chosen by plain rules - a friendly nudge, a firmer reminder after two weeks or with several invoices
+  late, a final notice after 45 days - and a model writes each reminder in it from the figures only: invoice numbers,
+  amounts, due dates and how many invoices the customer had this year, never a name or address. You get every
+  reminder in one email with a form to tick the ones to send; only those are sent, to the invoice's billing address.
+  Needs: a QuickBooks credential called quickbooks, an AI credential called model, and a Gmail sign-in called gmail.
+category: Finance
+trigger:
+  schedule: { every: week, on: [tuesday], at: "09:00", timezone: America/Chicago }
+# What a test runs on: an event as this trigger gives it.
+sample:
+  scheduled_at: "2026-12-01T15:00:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own (today is in the trigger's time zone).
+      approver: '{{ "accounts@harbourworks.example" }}'
+      our_name: '{{ "Harbour Works" }}'
+      sign_off: '{{ "Dana Brooks, Accounts, Harbour Works" }}'
+      pay_by: '{{ "bank transfer to the account on the invoice, or by card from the invoice link" }}'
+      today: '{{ format_time(scheduled_at, "%Y-%m-%d", "America/Chicago") }}'
+      year_ago: '{{ format_time(add_time(scheduled_at, -365, "days"), "%Y-%m-%d") }}'
+  - name: overdue
+    quickbooks:
+      action: find
+      credential: quickbooks
+      query: '{{ "select * from Invoice where Balance > ''0'' and DueDate < ''" & steps.settings.today & "'' MAXRESULTS 1000" }}'
+    retry: { attempts: 3, wait: 1m }
+  - name: year
+    quickbooks:
+      action: find
+      credential: quickbooks
+      query: '{{ "select * from Invoice where TxnDate >= ''" & steps.settings.year_ago & "'' MAXRESULTS 1000" }}'
+    retry: { attempts: 3, wait: 1m }
+  # By customer, with the tone chosen by rule.
+  - name: customers
+    javascript: |
+      const today = new Date(steps.settings.today + "T00:00:00Z").getTime();
+      const yearCount = {};
+      for (const i of steps.year.Invoice || []) { const c = (i.CustomerRef || {}).value; yearCount[c] = (yearCount[c] || 0) + 1; }
+      const by = {};
+      for (const i of steps.overdue.Invoice || []) {
+        const c = (i.CustomerRef || {}).value;
+        const g = by[c] || (by[c] = { id: c, name: (i.CustomerRef || {}).name || "", email: "", currency: (i.CurrencyRef || {}).value || "", invoices: [] });
+        if (!g.email && i.BillEmail && i.BillEmail.Address) g.email = i.BillEmail.Address;
+        g.invoices.push({ number: i.DocNumber || i.Id, balance: Number(i.Balance) || 0, due: i.DueDate,
+                          days: Math.round((today - new Date(i.DueDate + "T00:00:00Z").getTime()) / 86400000), link: i.InvoiceLink || "" });
+      }
+      const out = Object.values(by).map((g) => {
+        const oldest = Math.max(...g.invoices.map((x) => x.days));
+        const total = g.invoices.reduce((t, x) => t + x.balance, 0);
+        const tone = oldest > 45 ? "final notice" : oldest > 14 || g.invoices.length > 2 ? "firm" : "friendly";
+        return { ...g, oldest, total: Math.round(total * 100) / 100, tone, this_year: yearCount[g.id] || g.invoices.length };
+      }).sort((a, b) => b.oldest - a.oldest);
+      return { send: out.filter((g) => g.email).slice(0, 25), no_email: out.filter((g) => !g.email).map((g) => g.name) };
+  - where: "{{ Or(CountRows(steps.customers.send) > 0, CountRows(steps.customers.no_email) > 0) }}"
+  - name: drafts
+    for_each:
+      items: "{{ steps.customers.send }}"
+      steps:
+        - name: words
+          ai:
+            credential: model
+            system: >-
+              {{ "You write a payment reminder for " & steps.settings.our_name & ", the body only - no greeting and no
+              sign-off, both are added. Tone: friendly is a polite nudge that assumes an oversight; firm is clear that
+              payment is late and asks for a date; final notice says it is the last reminder before the account is
+              put on hold and asks them to pay or call within seven days. Never threaten legal action, never add fees
+              or interest. List each invoice with its number, amount and due date. How to pay: " & steps.settings.pay_by &
+              ". Under 150 words." }}
+            prompt: >-
+              {{ "Tone: " & item.tone & Char(10) & "Invoices overdue:" & Char(10) &
+                 Concat(item.invoices, "- " & number & ": " & fixed(balance, 2) & " " & item.currency & ", due " & due & " (" & days & " days ago)", Char(10)) & Char(10) &
+                 "Total: " & fixed(item.total, 2) & " " & item.currency & Char(10) & "Invoices this customer had this year: " & item.this_year }}
+            max_tokens: 500
+          retry: { attempts: 2, wait: 30s }
+        - name: reminder
+          set:
+            label: '{{ item.name & " - " & fixed(item.total, 2) & " " & item.currency & ", " & CountRows(item.invoices) & " invoice(s), oldest " & item.oldest & " days (" & item.tone & ")" }}'
+            to: "{{ item.email }}"
+            subject: >-
+              {{ If(item.tone = "final notice", "Final notice: ", If(item.tone = "firm", "Overdue: ", "Reminder: ")) &
+                 If(CountRows(item.invoices) = 1, "invoice " & First(item.invoices).number, CountRows(item.invoices) & " invoices") & " from " & steps.settings.our_name }}
+            text: >-
+              {{ "Hello " & item.name & "," & Char(10) & Char(10) & Coalesce(steps.words.text, "") & Char(10) & Char(10) &
+                 If(IsBlank(First(item.invoices).link), "", "Pay online: " & First(item.invoices).link & Char(10) & Char(10)) & steps.settings.sign_off }}
+  - name: none_to_send
+    if:
+      when: "{{ CountRows(steps.drafts) = 0 }}"
+      then:
+        - name: tell
+          gmail:
+            action: send_email
+            credential: gmail
+            to: "{{ steps.settings.approver }}"
+            subject: Overdue invoices with no billing email
+            text: '{{ "These customers have overdue invoices but no billing email in QuickBooks, so no reminder was written: " & Concat(steps.customers.no_email, Value, ", ") }}'
+        - stop: {}
+  - name: ask
+    gmail:
+      action: send_email
+      credential: gmail
+      to: "{{ steps.settings.approver }}"
+      subject: '{{ CountRows(steps.drafts) & " payment reminders to check before they are sent" }}'
+      text: >-
+        {{ "Tick the reminders to send here: " & links.pick & Char(10) & Char(10) &
+           If(CountRows(steps.customers.no_email) = 0, "", "Overdue with no billing email in QuickBooks (not reminded): " & Concat(steps.customers.no_email, Value, ", ") & Char(10) & Char(10)) &
+           Concat(steps.drafts, "=== " & reminder.label & Char(10) & "To: " & reminder.to & Char(10) & "Subject: " & reminder.subject & Char(10) & Char(10) & reminder.text, Char(10) & Char(10)) &
+           Char(10) & Char(10) & "The reminders' wording is a model's; the invoices and amounts are QuickBooks'." }}
+    retry: { attempts: 3, wait: 30s }
+  - name: pick
+    form:
+      title: Payment reminders to send
+      description: Each ticked reminder is sent as it was in the email. Nothing else is sent.
+      fields:
+        - { name: send, label: Send these, type: checkbox, options: "{{ ForAll(steps.drafts, reminder.label) }}" }
+      timeout: 3d
+      on_timeout: continue
+  - name: sent
+    for_each:
+      items: '{{ Filter(steps.drafts, And(Not(steps.pick.timed_out), reminder.label in Coalesce(steps.pick.send, []))) }}'
+      steps:
+        - name: email
+          gmail:
+            action: send_email
+            credential: gmail
+            to: "{{ item.reminder.to }}"
+            subject: "{{ item.reminder.subject }}"
+            text: "{{ item.reminder.text }}"
+          retry: { attempts: 3, wait: 30s }

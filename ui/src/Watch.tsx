@@ -6,7 +6,8 @@
 
 import { Fragment, useEffect, useMemo, useState, type ReactNode } from "react";
 import { api, type LogLine, type WorkspaceRun } from "./api";
-import { RunView } from "./Editor";
+import { RunData, RunView } from "./Editor";
+import { statusWords } from "./HoldNotice";
 
 // forms-and-resume: "waiting"
 const STATUSES = ["all", "done", "failed", "skipped", "waiting"] as const;
@@ -28,6 +29,18 @@ function triggerOf(run: WorkspaceRun): string {
   return typeof t === "string" ? t : "";
 }
 
+/** The words of a search that name a run's data (`order=A-1`, `customer:c-9`), and the rest. */
+export function dataWanted(query: string): { data: Record<string, string>; words: string[] } {
+  const data: Record<string, string> = {};
+  const words: string[] = [];
+  for (const word of query.split(/\s+/).filter(Boolean)) {
+    const m = /^([A-Za-z][\w-]{0,49})[=:](.+)$/.exec(word);
+    if (m) data[m[1]!] = m[2]!;
+    else words.push(word.toLowerCase());
+  }
+  return { data, words };
+}
+
 export function Runs(props: { onOpen: (id: string) => void }) {
   const [runs, setRuns] = useState<WorkspaceRun[] | null>(null);
   const [trouble, setTrouble] = useState("");
@@ -36,11 +49,14 @@ export function Runs(props: { onOpen: (id: string) => void }) {
   const [open, setOpen] = useState<string | null>(null);
   const [page, setPage] = useState(0);
   useEffect(() => setPage(0), [status, query]);
+  // A run's data is looked for by the studio, through more of the history than the newest runs.
+  const { data: wantedData, words } = dataWanted(query);
+  const wantedKey = JSON.stringify(wantedData);
   useEffect(() => {
     let live = true;
     const load = () =>
       api
-        .allRuns()
+        .allRuns(JSON.parse(wantedKey) as Record<string, string>)
         .then((r) => live && (setRuns(r), setTrouble("")))
         .catch((e: Error) => live && setTrouble(e.message));
     load();
@@ -49,10 +65,11 @@ export function Runs(props: { onOpen: (id: string) => void }) {
       live = false;
       clearInterval(every);
     };
-  }, []);
-  const words = query.toLowerCase().split(/\s+/).filter(Boolean);
+  }, [wantedKey]);
   const shown = (runs ?? []).filter(
-    (r) => (status === "all" || r.status === status) && words.every((w) => `${r.workflow.name} ${triggerOf(r)} ${r.error ?? ""}`.toLowerCase().includes(w)),
+    (r) =>
+      (status === "all" || r.status === status) &&
+      words.every((w) => `${r.workflow.name} ${triggerOf(r)} ${r.error ?? ""} ${Object.values(r.data ?? {}).join(" ")}`.toLowerCase().includes(w)),
   );
   const count = (s: string) => (runs ?? []).filter((r) => s === "all" || r.status === s).length;
   const pages = Math.max(1, Math.ceil(shown.length / PAGE));
@@ -70,7 +87,15 @@ export function Runs(props: { onOpen: (id: string) => void }) {
             </button>
           ))}
         </div>
-        <input className="search" type="search" placeholder="Search runs" aria-label="Search runs" value={query} onChange={(e) => setQuery(e.target.value)} />
+        <input
+          className="search"
+          type="search"
+          placeholder="Search runs, or order=A-1 for their data"
+          title="Words find runs by workflow, trigger and error; name=value finds runs whose run_data saved that value"
+          aria-label="Search runs"
+          value={query}
+          onChange={(e) => setQuery(e.target.value)}
+        />
       </div>
       {trouble && <p className="error banner">{trouble}</p>}
       {runs === null && !trouble && <p className="hint empty-note">Reading the runs…</p>}
@@ -94,7 +119,7 @@ export function Runs(props: { onOpen: (id: string) => void }) {
                 <Fragment key={key}>
                   <tr className={open === key ? "open" : ""} onClick={() => setOpen(open === key ? null : key)}>
                     <td>
-                      <span className={`status ${r.status}`}>{r.status}</span>
+                      <span className={`status ${r.status}`}>{statusWords(r.status)}</span>
                     </td>
                     <td>
                       <a
@@ -113,7 +138,10 @@ export function Runs(props: { onOpen: (id: string) => void }) {
                       {ago(r.at)}
                     </td>
                     <td className="num muted">{r.ms} ms</td>
-                    <td className={r.error ? "error-text one-line" : "muted one-line"}>{r.error ?? `${r.steps.length} step${r.steps.length === 1 ? "" : "s"}`}</td>
+                    <td className={r.error ? "error-text one-line" : "muted one-line"}>
+                      {r.error ?? `${r.steps.length} step${r.steps.length === 1 ? "" : "s"}`}
+                      {r.data && <RunData data={r.data} />}
+                    </td>
                   </tr>
                   {open === key && (
                     <tr className="detail">

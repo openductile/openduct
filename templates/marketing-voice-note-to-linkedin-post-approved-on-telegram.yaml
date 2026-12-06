@@ -1,0 +1,75 @@
+format: 2
+name: A LinkedIn post drafted from your voice note, approved on Telegram
+description: >-
+  Talk to your Telegram bot for a minute - a lesson from this week, a customer story, an opinion - and a LinkedIn post
+  comes back in your own voice: the note is written out, and a model turns it into a post of a few short paragraphs
+  with a first line that makes people stop, keeping your words and your examples, adding nothing you did not say.
+  You get a link on Telegram to read it, change anything, and choose: post it, or not. Nothing goes on LinkedIn
+  without that choice. Only the people you list may use the bot. Needs: a Telegram credential called telegram (a bot
+  from @BotFather), a Deepgram credential called deepgram, an AI credential called model, and a LinkedIn sign-in
+  called linkedin.
+category: Marketing
+trigger:
+  telegram: { when: new_message, credential: telegram }
+# What a test runs on: a voice note as Telegram gives it.
+sample:
+  message_id: 514
+  date: 1796461200
+  chat: { id: 50123456, type: private }
+  from: { id: 50123456, is_bot: false, first_name: Ines }
+  voice: { file_id: AwACAgIAAxkBAAIBY2Z, duration: 74, mime_type: audio/ogg, file_size: 61200 }
+steps:
+  - name: settings
+    set:
+      # Change these to your own: who may use the bot, and how you write.
+      allowed: "{{ [50123456] }}"
+      style: '{{ "Plain words, short sentences, first person, no emojis, at most three hashtags at the end." }}'
+  - where: "{{ And(from.id in steps.settings.allowed, Not(IsBlank(voice))) }}"
+  - name: file
+    telegram: { action: get_file, credential: telegram, file_id: "{{ voice.file_id }}" }
+    retry: { attempts: 3, wait: 10s }
+  - name: voice_note
+    telegram: { action: download_file, credential: telegram, file_path: "{{ steps.file.file_path }}" }
+    retry: { attempts: 3, wait: 10s }
+  - name: heard
+    deepgram: { action: transcribe_file, credential: deepgram, file: "{{ steps.voice_note }}" }
+    retry: { attempts: 2, wait: 30s }
+  - name: draft
+    ai:
+      credential: model
+      system: >-
+        You turn what someone said into a LinkedIn post in their own voice. Keep their words, examples and opinion;
+        add no facts, numbers or names they did not say. A first line that makes people stop, then three to six short
+        paragraphs, 600 to 1,300 characters in all. {{ steps.settings.style }}
+      prompt: "{{ steps.heard.text }}"
+      max_tokens: 800
+    retry: { attempts: 2, wait: 30s }
+  - name: ask
+    telegram:
+      action: send
+      credential: telegram
+      chat_id: "{{ chat.id }}"
+      text: '{{ "Your post is ready to read and change: " & links.review }}'
+    retry: { attempts: 3, wait: 10s }
+  - name: review
+    form:
+      title: Your LinkedIn post
+      description: Change anything, then choose. What you said is below the post.
+      fields:
+        - { name: post, label: The post, type: long_text, required: true, max_length: 3000, default: "{{ Coalesce(steps.draft.text, steps.heard.text) }}" }
+        - { name: said, label: "What you said (for reference)", type: long_text, default: "{{ steps.heard.text }}" }
+        - { name: decision, label: Decision, type: dropdown, required: true, options: [Post it, Do not post], default: Post it }
+      timeout: 2d
+      on_timeout: continue
+  - name: chosen
+    if:
+      when: '{{ And(Not(steps.review.timed_out), steps.review.decision = "Post it") }}'
+      then:
+        - name: posted
+          linkedin:
+            action: post
+            credential: linkedin
+            # LinkedIn takes at most 3,000 characters.
+            text: '{{ If(Len(steps.review.post) > 3000, Left(steps.review.post, 2990) & "...", steps.review.post) }}'
+          retry: { attempts: 3, wait: 1m }
+        - telegram: { action: send, credential: telegram, chat_id: "{{ chat.id }}", text: Posted on LinkedIn. }

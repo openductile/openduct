@@ -1,0 +1,108 @@
+format: 2
+name: A Dify app fills in new HubSpot contacts, with a person approving address changes
+description: >-
+  Each new contact in HubSpot is sent to your own Dify workflow app - the one that looks up a company's industry, city
+  and country, or tidies a job title - and its suggested changes are written back to the contact. Changes to the
+  fields that matter most (address, city, country, phone, email, names) are not written on the app's word: the team is
+  asked in Slack with an Approve link, and they are written only once a person approves; a refusal, or no answer in
+  three days, leaves the contact as it was, with a note. The contact gets a note of every change, old value and new.
+  Only the company's name, website, industry, city and country and the person's job title go to the Dify app - never
+  their name, email or phone. Needs: a HubSpot credential called hubspot, a Dify credential called dify (the workflow
+  app's API key; the app takes company, website, jobtitle, industry, city and country, each optional, and gives back
+  changes, an object of HubSpot property names and new values, and reason) and a Slack credential called slack.
+category: AI
+trigger:
+  hubspot: { when: new_contact, credential: hubspot }
+# What a test runs on: a new contact as HubSpot gives it.
+sample:
+  id: "151"
+  properties: { email: ana@beispielbau.example, firstname: Ana, lastname: Beispiel, phone: "+4915100000000", company: Beispiel Bau GmbH, createdate: "2026-12-04T09:12:44.120Z" }
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the fields a person approves before they change, and where they are asked.
+      protected: '{{ ["address", "city", "state", "zip", "country", "phone", "mobilephone", "email", "firstname", "lastname"] }}'
+      channel: '{{ "#crm-review" }}'
+  - name: read
+    hubspot:
+      action: get_contacts
+      credential: hubspot
+      ids: "{{ [id] }}"
+      properties: company,jobtitle,website,industry,city,state,country,address,zip,lifecyclestage
+    retry: { attempts: 3, wait: 30s }
+  - name: contact
+    set:
+      now: "{{ Coalesce(First(Coalesce(steps.read, [])).properties, properties) }}"
+  # Company facts and the job title only: no name, email or phone goes to the app.
+  - name: suggested
+    dify:
+      action: run_workflow
+      credential: dify
+      user: hubspot-new-contacts
+      inputs: >-
+        {{ { company: Coalesce(steps.contact.now.company, ""), website: Coalesce(steps.contact.now.website, ""),
+        jobtitle: Coalesce(steps.contact.now.jobtitle, ""), industry: Coalesce(steps.contact.now.industry, ""),
+        city: Coalesce(steps.contact.now.city, ""), country: Coalesce(steps.contact.now.country, "") } }}
+    retry: { attempts: 2, wait: 30s }
+  # Only real changes: a field with a new value that is not the one it has.
+  - name: changes
+    set:
+      fields: >-
+        {{ Filter(keys(Coalesce(steps.suggested.outputs.changes, {})) As k,
+        And(Not(IsBlank(get(steps.suggested.outputs.changes, k))),
+        Text(get(steps.suggested.outputs.changes, k)) <> Text(Coalesce(get(steps.contact.now, k), "")))) }}
+  - where: "{{ CountRows(steps.changes.fields) > 0 }}"
+  - name: plan
+    set:
+      new: "{{ steps.suggested.outputs.changes }}"
+      asked: "{{ Filter(steps.changes.fields As k, k in steps.settings.protected) }}"
+      listed: >-
+        {{ Concat(steps.changes.fields As k, k & ": " & Coalesce(Text(get(steps.contact.now, k)), "(empty)") & " -> " &
+        Text(get(steps.suggested.outputs.changes, k)), "; ") }}
+  - name: approval_needed
+    if:
+      when: "{{ CountRows(steps.plan.asked) > 0 }}"
+      then:
+        - name: ask
+          slack:
+            action: send
+            credential: slack
+            channel: "{{ steps.settings.channel }}"
+            text: >-
+              {{ "The Dify app suggests changing " & Concat(steps.plan.asked, Value, ", ") & " on a new contact at " &
+              Coalesce(steps.contact.now.company, "an unnamed company") & " (" & steps.plan.listed & "). Reason: " &
+              regex_replace(Coalesce(steps.suggested.outputs.reason, "none given"), "[.]+$", "") & ". Approve or reject: " & links.decide }}
+          retry: { attempts: 3, wait: 30s }
+        - name: decide
+          approval:
+            title: '{{ "Change " & Concat(steps.plan.asked, Value, ", ") & " on the contact at " & Coalesce(steps.contact.now.company, "an unnamed company") & "?" }}'
+            comment: true
+            timeout: 3d
+            on_timeout: continue
+  - name: go
+    set:
+      all: "{{ Or(CountRows(steps.plan.asked) = 0, Coalesce(steps.decide.approved, false)) }}"
+      # Without approval, only the fields that need none.
+      fields: "{{ If(Or(CountRows(steps.plan.asked) = 0, Coalesce(steps.decide.approved, false)), steps.changes.fields, Filter(steps.changes.fields As k, Not(k in steps.settings.protected))) }}"
+  - name: written
+    if:
+      when: "{{ CountRows(steps.go.fields) > 0 }}"
+      then:
+        - name: update
+          hubspot:
+            action: update_contact
+            credential: hubspot
+            contact_id: "{{ id }}"
+            properties: "{{ pick(steps.plan.new, steps.go.fields) }}"
+          retry: { attempts: 3, wait: 30s }
+  - name: noted
+    hubspot:
+      action: add_contact_note
+      credential: hubspot
+      contact_id: "{{ id }}"
+      body: >-
+        {{ If(CountRows(steps.go.fields) > 0, "Filled in by the Dify app: " &
+        Concat(steps.go.fields As k, k & ": " & Coalesce(Text(get(steps.contact.now, k)), "(empty)") & " -> " & Text(get(steps.plan.new, k)), "; ") & ".", "") &
+        If(steps.go.all, "", " Not changed, without a person's approval: " & Concat(steps.plan.asked, Value, ", ") & " (" &
+        If(Coalesce(steps.decide.decision, "") = "rejected", "rejected", "no answer in three days") & ").") }}
+    retry: { attempts: 3, wait: 30s }

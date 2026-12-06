@@ -1,0 +1,475 @@
+format: 2
+name: Contractor pay cycle - checked, rates locked, payslips and payment advices as Gmail drafts
+description: >-
+  A recruitment agency's pay cycle, from its Google Sheet to a Gmail draft for every contractor, with nothing sent
+  until a person sends it. Someone opens this workflow's form (it asks for a password), names the cycle and the
+  payment date. Three tabs of the pay sheet are read: Contractors (contractor_id, name, email, pay_currency),
+  Clients (client, and approved_units: the hours or days the client signed off for this cycle) and the cycle's own
+  tab, named as the cycle is, a row for each piece of work (contractor_id, client, units: hours or days, worked,
+  pay_rate, bill_rate, rate_currency: the currency the rates and deductions are agreed in, deductions,
+  deduction_note). Before anything is made, every row is checked: a contractor and a client that are on their tabs,
+  an email address and a three-letter pay currency, hours or days that are numbers above zero and within your
+  limits, pay and bill rates present, within your limit for that currency and the bill rate not below the pay rate,
+  deductions that are numbers and not above the gross pay; and each client's rows must add up to what the client
+  approved. The exchange rates the cycle needs are taken from Wise once, each with its time, and locked for this run;
+  one that moved more than you allow since the last cycle stops the run too, as does any rate Wise does not give.
+  Any problem stops the cycle before a single document is made, and the list goes to Slack. When all is well,
+  Slack gets the totals and the locked rates with a link: a person approves (or stops the cycle), and only then is
+  each contractor's branded PDF payslip made (every line, the exchange rate used, gross, deductions, net), with a
+  PDF payment advice (amount, currency, payment date, reference), and a Gmail draft to the contractor with both
+  attached. Nothing is sent: the team reads each draft and sends it. The rates go in the pay_cycle_rates data table
+  and each contractor's figures, draft and any error in pay_cycle_log, so every figure can be checked later; Slack
+  hears what was made and what failed. Running a cycle again makes drafts only for contractors who have none yet
+  (to make one again, delete its draft and its pay_cycle_log row). A run that fails outright - the sheet, Wise or
+  Slack down after three tries - is kept in CatchErr, and the workspace's alerts say so. The PDFs are printed from
+  HTML by Gotenberg, a free program you run yourself (docker run gotenberg/gotenberg:9), so pay figures go to no
+  outside document service; on your own network it needs OpenDuct started with --allow-private-network. (A hosted
+  PDF service, such as the apitemplate app's Make a PDF from HTML, can take the two PDF steps' place, for a fee.)
+  Nothing is sent to a model. Make the two tables once, under Tables - pay_cycle_rates: run, cycle, pair, source,
+  target, provider, rate_time (text), rate (number), locked_at (datetime); pay_cycle_log: run, cycle, kind,
+  contractor_id, name, currency, rates, reference, draft_id, status, detail (text), gross, deductions, net (number),
+  at (datetime). Needs: a Google Sheets sign-in called sheets, a Wise personal API token called wise, a basic
+  credential called pdf_service (the user name and password Gotenberg was started with, if it asks for one), a
+  Gmail sign-in called gmail (it makes drafts: the gmail.compose permission) and a Slack bot token called slack.
+category: Finance
+trigger:
+  form:
+    title: Run a pay cycle
+    description: >-
+      The cycle's tab in the pay sheet is checked and the exchange rates are locked; once a person approves in Slack,
+      a payslip and a payment advice are made for every contractor, each as a Gmail draft. Nothing is sent.
+    # Change this to your own.
+    password: change-this-password
+    fields:
+      - { name: cycle, label: "The cycle, as its tab in the pay sheet is named", type: text, required: true, max_length: 40, placeholder: "2026-12-A" }
+      - { name: payment_date, label: "The payment date", type: date, required: true }
+    thanks: The cycle is being checked - what happens next is posted in Slack.
+# What a test runs on: the form's answer.
+sample:
+  cycle: 2026-12-A
+  payment_date: "2026-12-11"
+steps:
+  - name: settings
+    set:
+      # Change these to your own.
+      # The pay sheet (the id in its address) and its two standing tabs.
+      spreadsheet_id: '{{ "1PayCycleSheetId-change-me" }}'
+      contractors_tab: '{{ "Contractors" }}'
+      clients_tab: '{{ "Clients" }}'
+      # Where the team hears about the cycle (a channel the Slack app is in).
+      channel: '{{ "#payroll" }}'
+      # Your Gotenberg's address.
+      pdf_service: '{{ "https://pdf.brightpath.example" }}'
+      # What the documents show.
+      company: '{{ "Brightpath Staffing Ltd" }}'
+      company_address: '{{ "12 Harbour Street, Bristol BS1 4AA, United Kingdom" }}'
+      company_email: '{{ "payroll@brightpath.example" }}'
+      brand_colour: '{{ "#0b5fbf" }}'
+      # An https address of your logo, or leave it empty.
+      logo_url: '{{ "" }}'
+      # The most one row may hold, and the highest pay or bill rate for each currency the rates are agreed in.
+      max_hours: "{{ 220 }}"
+      max_days: "{{ 23 }}"
+      rate_limits: "{{ { GBP: { hours: 250, days: 2000 }, EUR: { hours: 300, days: 2400 }, USD: { hours: 300, days: 2400 } } }}"
+      # How far an exchange rate may move from the one locked for the last cycle (0.05 is 5%).
+      max_rate_move: "{{ 0.05 }}"
+      # Currencies paid in whole units.
+      whole_currencies: '{{ ["JPY", "KRW", "ISK", "CLP", "VND", "UGX", "XAF", "XOF"] }}'
+  - name: run
+    set:
+      id: "{{ Left(uuid(), 8) }}"
+      at: "{{ Now() }}"
+      paid_on: '{{ Text(DateValue(value.payment_date), "d MMMM yyyy") }}'
+  - name: contractor_rows
+    google_sheets: { action: read_rows, credential: sheets, spreadsheet_id: "{{ steps.settings.spreadsheet_id }}", range: "{{ steps.settings.contractors_tab }}", render: UNFORMATTED_VALUE }
+    retry: { attempts: 3, wait: 30s }
+  - name: client_rows
+    google_sheets: { action: read_rows, credential: sheets, spreadsheet_id: "{{ steps.settings.spreadsheet_id }}", range: "{{ steps.settings.clients_tab }}", render: UNFORMATTED_VALUE }
+    retry: { attempts: 3, wait: 30s }
+  - name: cycle_rows
+    google_sheets: { action: read_rows, credential: sheets, spreadsheet_id: "{{ steps.settings.spreadsheet_id }}", range: "{{ value.cycle }}", render: UNFORMATTED_VALUE }
+    retry: { attempts: 3, wait: 30s }
+  # Each tab's rows as records named by its header row (Pay Rate is pay_rate), each cycle row with its contractor and
+  # client. Only reading and matching here: every sum of money is worked out further down, in exact decimals.
+  - name: sheet
+    javascript: |
+      const text = (v) => (v === undefined || v === null ? "" : String(v).trim());
+      const whole = (re, t) => { const m = re.exec(t); return !!m && m.index === 0 && m[0] === t; };
+      const number = (v) => (typeof v === "number" ? v : whole(/-?[0-9]+([.][0-9]+)?/, text(v)) ? Number(text(v)) : null);
+      const records = (rows) => {
+        const all = rows || [];
+        const head = (all[0] || []).map((h) => text(h).toLowerCase().replace(/[^a-z0-9]+/g, "_"));
+        const out = [];
+        all.slice(1).forEach((row, i) => {
+          if (!row || row.every((c) => text(c) === "")) return;
+          const r = { row_number: i + 2 };
+          head.forEach((h, k) => { if (h) r[h] = k < row.length ? row[k] : ""; });
+          out.push(r);
+        });
+        return out;
+      };
+      const contractors = records(steps.contractor_rows);
+      const clients = records(steps.client_rows).map((f) => ({ client: text(f.client), approved_units: number(f.approved_units) }));
+      const lines = records(steps.cycle_rows).map((l) => {
+        const id = text(l.contractor_id);
+        const who = id ? contractors.find((c) => text(c.contractor_id) === id) : undefined;
+        const firm = text(l.client) ? clients.find((f) => f.client.toLowerCase() === text(l.client).toLowerCase()) : undefined;
+        return {
+          row: l.row_number, label: "Row " + l.row_number + (id ? " (" + id + ")" : "") + ": ", contractor_id: id, known: !!who,
+          name: who ? text(who.name) : "", email: who ? text(who.email).toLowerCase() : "", pay_currency: who ? text(who.pay_currency).toUpperCase() : "",
+          client: firm ? firm.client : text(l.client), client_known: !!firm, units: text(l.units).toLowerCase(),
+          worked: number(l.worked), pay_rate: number(l.pay_rate), bill_rate: number(l.bill_rate), rate_currency: text(l.rate_currency).toUpperCase(),
+          deductions: text(l.deductions) === "" ? 0 : number(l.deductions), deduction_note: text(l.deduction_note)
+        };
+      });
+      const code = { test: (c) => whole(/[A-Z]{3}/, c) };
+      const pairs = [...new Set(lines.filter((l) => code.test(l.rate_currency) && code.test(l.pay_currency) && l.rate_currency !== l.pay_currency)
+        .map((l) => l.rate_currency + ">" + l.pay_currency))];
+      const ids = contractors.map((c) => text(c.contractor_id)).filter((id) => id);
+      return { clients, lines, pairs, twice: [...new Set(ids.filter((id, i) => ids.indexOf(id) !== i))] };
+  # The rates this cycle needs, from Wise, each with its time; and the one locked for the cycle before.
+  - name: rates
+    for_each:
+      items: "{{ steps.sheet.pairs }}"
+      steps:
+        - name: live
+          wise: { action: get_rates, credential: wise, source: "{{ Left(item, 3) }}", target: "{{ Right(item, 3) }}" }
+          retry: { attempts: 3, wait: 30s }
+          on_error: continue
+        - name: before
+          table: { name: pay_cycle_rates, action: get, where: { pair: "{{ item }}" }, sort: -locked_at, limit: 1 }
+        - name: fx
+          set:
+            pair: "{{ item }}"
+            source: "{{ Left(item, 3) }}"
+            target: "{{ Right(item, 3) }}"
+            rate: "{{ If(IsBlank(steps.live.error), Value(First(steps.live).rate), Blank()) }}"
+            time: "{{ If(IsBlank(steps.live.error), First(steps.live).time, Blank()) }}"
+            error: "{{ steps.live.error }}"
+            last_rate: "{{ First(steps.before).rate }}"
+            last_cycle: "{{ First(steps.before).cycle }}"
+  - name: locked
+    set:
+      list: "{{ ForAll(steps.rates As r, r.fx) }}"
+  # What would put a wrong figure on a payslip: anything found stops the cycle below, before a document is made.
+  - name: checks
+    javascript: |
+      const whole = (re, t) => { const m = re.exec(t); return !!m && m.index === 0 && m[0] === t; };
+      const s = steps.settings, lines = steps.sheet.lines, code = { test: (c) => whole(/[A-Z]{3}/, c) }, found = [];
+      if (!lines.length) found.push("The tab " + value.cycle + " has no rows under its header row, or is not in the sheet.");
+      lines.forEach((l) => {
+        const at = l.label, limit = ((s.rate_limits || {})[l.rate_currency] || {})[l.units];
+        if (!l.contractor_id) found.push(at + "no contractor_id.");
+        else if (!l.known) found.push(at + "not on the " + s.contractors_tab + " tab.");
+        else {
+          if (!l.name) found.push(at + "the contractor has no name.");
+          if (!whole(/[^@ ]+@[^@ ]+[.][^@ ]+/, l.email)) found.push(at + "the contractor's email is missing or not an email address.");
+          if (!code.test(l.pay_currency)) found.push(at + "the contractor's pay_currency is not a three-letter code (EUR).");
+        }
+        if (!l.client) found.push(at + "no client.");
+        else if (!l.client_known) found.push(at + "the client " + l.client + " is not on the " + s.clients_tab + " tab.");
+        if (l.units !== "hours" && l.units !== "days") found.push(at + "units must be hours or days.");
+        if (l.worked === null || l.worked <= 0) found.push(at + "worked is not a number above 0.");
+        else if (l.units === "hours" && l.worked > s.max_hours) found.push(at + l.worked + " hours is more than " + s.max_hours + ".");
+        else if (l.units === "days" && l.worked > s.max_days) found.push(at + l.worked + " days is more than " + s.max_days + ".");
+        if (l.pay_rate === null || l.pay_rate <= 0) found.push(at + "pay_rate is missing.");
+        if (l.bill_rate === null || l.bill_rate <= 0) found.push(at + "bill_rate is missing.");
+        else if (l.pay_rate > 0 && l.bill_rate < l.pay_rate) found.push(at + "bill_rate " + l.bill_rate + " is below pay_rate " + l.pay_rate + ".");
+        if (!code.test(l.rate_currency)) found.push(at + "rate_currency is not a three-letter code (GBP).");
+        else if (l.units === "hours" || l.units === "days") {
+          if (limit === undefined) found.push(at + "no rate limit is set for " + l.rate_currency + " " + l.units + " in the settings.");
+          else if (l.pay_rate > limit || l.bill_rate > limit) found.push(at + "a rate above the limit of " + limit + " " + l.rate_currency + " for " + l.units + ".");
+        }
+        if (l.deductions === null || l.deductions < 0) found.push(at + "deductions is not a number of 0 or more.");
+        else if (l.worked > 0 && l.pay_rate > 0 && l.deductions > l.worked * l.pay_rate) found.push(at + "deductions are more than the gross pay.");
+      });
+      // Each client's rows must add up to what the client signed off for this cycle.
+      [...new Set(lines.filter((l) => l.client_known).map((l) => l.client))].forEach((name) => {
+        const firm = steps.sheet.clients.find((f) => f.client === name);
+        const total = lines.filter((l) => l.client === name).reduce((t, l) => t + (l.worked || 0), 0);
+        if (firm.approved_units === null) found.push("Client " + name + ": no approved_units on the " + s.clients_tab + " tab.");
+        else if (Math.abs(total - firm.approved_units) > 0.001) found.push("Client " + name + ": its rows add up to " + total + " but the client approved " + firm.approved_units + ".");
+      });
+      steps.sheet.twice.forEach((id) => found.push("Contractor " + id + " is on the " + s.contractors_tab + " tab more than once."));
+      steps.locked.list.forEach((x) => {
+        if (x.error) found.push("No exchange rate from Wise for " + x.source + " to " + x.target + ": " + x.error);
+        else if (!(x.rate > 0)) found.push("Wise gave no usable rate for " + x.source + " to " + x.target + ".");
+        else if (x.last_rate > 0 && Math.abs(x.rate / x.last_rate - 1) > s.max_rate_move)
+          found.push(x.source + " to " + x.target + " is " + x.rate + ", " + (Math.abs(x.rate / x.last_rate - 1) * 100).toFixed(1) + "% away from " + x.last_rate + " locked for cycle " + x.last_cycle + ".");
+      });
+      return { problems: found };
+  # Any problem: the cycle stops here, before a document is made.
+  - name: stop_on_problems
+    if:
+      when: "{{ CountRows(steps.checks.problems) > 0 }}"
+      then:
+        - name: problems_told
+          slack:
+            action: send
+            credential: slack
+            channel: "{{ steps.settings.channel }}"
+            text: >-
+              {{ ":warning: Pay cycle " & value.cycle & " stopped before anything was made - " & CountRows(steps.checks.problems) &
+              If(CountRows(steps.checks.problems) = 1, " thing", " things") & " to put right:" & Char(10) &
+              Concat(FirstN(steps.checks.problems, 30) As p, "- " & p, Char(10)) &
+              If(CountRows(steps.checks.problems) > 30, Char(10) & "...and " & (CountRows(steps.checks.problems) - 30) & " more (in pay_cycle_log).", "") &
+              Char(10) & "Fix them and run the cycle again from its form." }}
+          retry: { attempts: 3, wait: 30s }
+        - name: problems_logged
+          table:
+            name: pay_cycle_log
+            action: insert
+            row:
+              run: "{{ steps.run.id }}"
+              cycle: "{{ value.cycle }}"
+              kind: cycle
+              status: stopped by the checks
+              detail: "{{ Concat(steps.checks.problems As p, p, Char(10)) }}"
+              at: "{{ steps.run.at }}"
+        - stop: {}
+  # Every line converted at the rate locked for this run, and rounded to the cent (or the whole unit).
+  - name: amounts
+    set:
+      list: >-
+        {{ ForAll(steps.sheet.lines As m, With({ x: First(Filter(steps.locked.list As f, f.pair = m.rate_currency & ">" & m.pay_currency)),
+             dp: If(m.pay_currency in steps.settings.whole_currencies, 0, 2) },
+           With({ fx: If(m.rate_currency = m.pay_currency, 1, x.rate) },
+             Patch(m, { fx: fx, dp: dp, amount: Round(m.worked * m.pay_rate, 2), paid: Round(m.worked * m.pay_rate * fx, dp), deducted: Round(m.deductions * fx, dp),
+               fx_text: If(fx = 1, "", "1 " & m.rate_currency & " = " & Text(fx, "0.000000") & " " & m.pay_currency & " (Wise, " & x.time & ")") })))) }}
+  # Contractors whose draft an earlier run of this cycle made: left as they are, never made twice.
+  - name: made_before
+    table: { name: pay_cycle_log, action: get, where: { cycle: "{{ value.cycle }}", kind: contractor, status: draft made }, limit: 10000 }
+  # Each contractor's payslip: their lines, gross, deductions and net in their own currency.
+  - name: pay
+    set:
+      list: >-
+        {{ ForAll(Filter(Distinct(ForAll(steps.amounts.list As a, a.contractor_id)) As id0, Not(id0 in ForAll(steps.made_before As r, r.contractor_id))) As id,
+           With({ rows: Filter(steps.amounts.list As b, b.contractor_id = id) }, {
+             contractor_id: id, name: First(rows).name, first_name: First(Split(First(rows).name, " ")), email: First(rows).email,
+             currency: First(rows).pay_currency, format: If(First(rows).dp = 0, "#,##0", "#,##0.00"), lines: rows,
+             gross: Sum(rows As g, g.paid), deductions: Sum(rows As d, d.deducted), net: Sum(rows As g2, g2.paid) - Sum(rows As d2, d2.deducted),
+             notes: Concat(Filter(rows As n, n.deduction_note <> "") As n2, n2.deduction_note, "; "),
+             rates: Concat(Distinct(ForAll(Filter(rows As q, q.fx_text <> "") As q2, q2.fx_text)) As t, t, "; "),
+             reference: Upper("PAY-" & regex_replace(value.cycle, "[^A-Za-z0-9]+", "") & "-" & regex_replace(id, "[^A-Za-z0-9]+", "")) })) }}
+  - name: summary
+    set:
+      text: >-
+        {{ CountRows(steps.pay.list) & " contractor" & If(CountRows(steps.pay.list) = 1, "", "s") & ", paid on " & steps.run.paid_on & "." &
+        If(CountRows(steps.made_before) = 0, "", " " & CountRows(steps.made_before) & If(CountRows(steps.made_before) = 1, " more already has", " more already have") & " a draft from an earlier run: left as it is.") & Char(10) &
+        "Net pay: " & Concat(Distinct(ForAll(steps.pay.list As a, a.currency)) As cur, With({ mine: Filter(steps.pay.list As b, b.currency = cur) },
+          Text(Sum(mine As m, m.net), First(mine).format) & " " & cur & " (" & CountRows(mine) & ")"), ", ") & Char(10) &
+        "Rates locked for this run: " & If(CountRows(steps.locked.list) = 0, "none needed - every contractor is paid in the rates' own currency.",
+          Concat(steps.locked.list As x, "1 " & x.source & " = " & Text(x.rate, "0.000000") & " " & x.target & " (Wise, " & x.time & ")", "; ")) }}
+  - name: stop_if_nothing_left
+    if:
+      when: "{{ CountRows(steps.pay.list) = 0 }}"
+      then:
+        - name: nothing_left_told
+          slack:
+            action: send
+            credential: slack
+            channel: "{{ steps.settings.channel }}"
+            text: "Pay cycle {{ value.cycle }}: every contractor already has a draft from an earlier run - nothing new to make."
+          retry: { attempts: 3, wait: 30s }
+        - stop: {}
+  - name: approval_asked
+    slack:
+      action: send
+      credential: slack
+      channel: "{{ steps.settings.channel }}"
+      text: >-
+        {{ ":receipt: Pay cycle " & value.cycle & " passed its checks." & Char(10) & steps.summary.text & Char(10) &
+        "Approve to make every payslip, payment advice and Gmail draft (nothing is sent): " & links.approve }}
+    retry: { attempts: 3, wait: 30s }
+  - name: approve
+    approval:
+      title: "Make the payslips and Gmail drafts for pay cycle {{ value.cycle }}?"
+      description: "{{ steps.summary.text }}"
+      comment: true
+      approve: Make them
+      reject: Stop the cycle
+      timeout: 2d
+      on_timeout: continue
+  - name: stop_unless_approved
+    if:
+      when: "{{ Not(steps.approve.approved) }}"
+      then:
+        - name: not_approved_told
+          slack:
+            action: send
+            credential: slack
+            channel: "{{ steps.settings.channel }}"
+            text: >-
+              {{ "Pay cycle " & value.cycle & If(steps.approve.decision = "timed_out", " had no answer in two days", " was not approved") &
+              ": nothing was made." & If(IsBlank(steps.approve.comment), "", " Note: " & steps.approve.comment) }}
+          retry: { attempts: 3, wait: 30s }
+        - name: not_approved_logged
+          table:
+            name: pay_cycle_log
+            action: insert
+            row: { run: "{{ steps.run.id }}", cycle: "{{ value.cycle }}", kind: cycle, status: "{{ If(steps.approve.decision = \"timed_out\", \"no answer\", \"not approved\") }}", detail: "{{ steps.approve.comment }}", at: "{{ steps.run.at }}" }
+        - stop: {}
+  # The rates, kept as locked: what every figure below was worked out with.
+  - name: rates_kept
+    table:
+      name: pay_cycle_rates
+      action: insert
+      rows: >-
+        {{ ForAll(steps.locked.list As x, { run: steps.run.id, cycle: value.cycle, pair: x.pair, source: x.source, target: x.target,
+           provider: "Wise", rate: x.rate, rate_time: x.time, locked_at: steps.run.at }) }}
+  - name: documents
+    for_each:
+      items: "{{ steps.pay.list }}"
+      steps:
+        - name: page
+          set:
+            head: >-
+              {{ "<!doctype html><html><head><meta charset=""utf-8""><style>@page { size: A4; margin: 16mm } " &
+              "body { font-family: Helvetica, Arial, sans-serif; color: #1d2733; font-size: 10.5pt; -webkit-print-color-adjust: exact; print-color-adjust: exact } " &
+              ".bar { background: " & steps.settings.brand_colour & "; color: #fff; padding: 14px 18px; display: flex; justify-content: space-between; align-items: center } " &
+              ".bar h1 { margin: 0; font-size: 18pt } .bar img { height: 34px; margin-right: 12px; vertical-align: middle } .from { text-align: right; font-size: 9pt } " &
+              "table { width: 100%; border-collapse: collapse; margin-top: 16px } th { text-align: left; border-bottom: 2px solid " & steps.settings.brand_colour & "; padding: 6px 4px; font-size: 9pt } " &
+              "td { border-bottom: 1px solid #dde3ea; padding: 6px 4px; vertical-align: top } .num { text-align: right; white-space: nowrap } .meta td { border: none; padding: 2px 4px } " &
+              ".total td { font-weight: bold; border-bottom: none } .small { color: #5b6878; font-size: 8.5pt; margin-top: 18px }</style></head><body>" }}
+            brand: >-
+              {{ "<div class=""from""><b>" & htmlencode(steps.settings.company) & "</b><br>" & htmlencode(steps.settings.company_address) & "<br>" & htmlencode(steps.settings.company_email) & "</div>" }}
+            logo: '{{ If(IsBlank(steps.settings.logo_url), "", "<img src=""" & htmlencode(steps.settings.logo_url) & """ alt="""">") }}'
+            who: >-
+              {{ "<table class=""meta""><tr><td>Contractor<br><b>" & htmlencode(item.name) & "</b> (" & htmlencode(item.contractor_id) & ")</td><td>Pay cycle<br><b>" &
+              htmlencode(value.cycle) & "</b></td><td>Payment date<br><b>" & steps.run.paid_on & "</b></td><td>Reference<br><b>" & item.reference & "</b></td></tr></table>" }}
+            lines: >-
+              {{ Concat(item.lines As l, "<tr><td>" & htmlencode(l.client) & "</td><td class=""num"">" & Text(l.worked, "#,##0.##") & " " & l.units & " x " & Text(l.pay_rate, "#,##0.00") & " " & l.rate_currency &
+              "</td><td class=""num"">" & Text(l.amount, "#,##0.00") & " " & l.rate_currency & "</td><td class=""num"">" & If(l.fx = 1, "-", Text(l.fx, "0.000000")) &
+              "</td><td class=""num"">" & Text(l.paid, item.format) & " " & item.currency & "</td></tr>", "") }}
+        - name: payslip_html
+          convert:
+            format: html
+            name: index.html
+            text: >-
+              {{ steps.page.head }}<div class="bar"><div>{{ steps.page.logo }}<h1>Payslip</h1></div></div>{{ steps.page.brand }}{{ steps.page.who }}
+              <table><tr><th>Work</th><th class="num">Worked x rate</th><th class="num">Amount</th><th class="num">Exchange rate</th><th class="num">In {{ item.currency }}</th></tr>
+              {{ steps.page.lines }}
+              <tr class="total"><td colspan="4">Gross pay</td><td class="num">{{ Text(item.gross, item.format) }} {{ item.currency }}</td></tr>
+              <tr><td colspan="4">Deductions{{ If(item.notes = "", "", ": " & htmlencode(item.notes)) }}</td><td class="num">{{ If(item.deductions = 0, "0", "- " & Text(item.deductions, item.format)) }} {{ item.currency }}</td></tr>
+              <tr class="total"><td colspan="4">Net pay</td><td class="num">{{ Text(item.net, item.format) }} {{ item.currency }}</td></tr></table>
+              <p class="small">{{ If(item.rates = "", "No exchange rate was needed: the rates are agreed in " & item.currency & ".", "Exchange rates used, locked when this cycle was run: " & item.rates & ". Each line is converted at that rate and rounded.") }}
+              Questions about this payslip: {{ htmlencode(steps.settings.company_email) }}.</p></body></html>
+        - name: advice_html
+          convert:
+            format: html
+            name: index.html
+            text: >-
+              {{ steps.page.head }}<div class="bar"><div>{{ steps.page.logo }}<h1>Payment advice</h1></div></div>{{ steps.page.brand }}
+              <table class="meta"><tr><td>Paid to<br><b>{{ htmlencode(item.name) }}</b> ({{ htmlencode(item.contractor_id) }})</td><td>Pay cycle<br><b>{{ htmlencode(value.cycle) }}</b></td></tr></table>
+              <table><tr><th>Amount</th><th>Currency</th><th>Payment date</th><th>Reference</th></tr>
+              <tr class="total"><td>{{ Text(item.net, item.format) }}</td><td>{{ item.currency }}</td><td>{{ steps.run.paid_on }}</td><td>{{ item.reference }}</td></tr></table>
+              <p class="small">This is the net pay on your payslip for pay cycle {{ htmlencode(value.cycle) }}. Quote the reference in any question about it: {{ htmlencode(steps.settings.company_email) }}.</p></body></html>
+        - name: payslip_pdf
+          http:
+            method: POST
+            url: "{{ steps.settings.pdf_service }}/forms/chromium/convert/html"
+            credential: pdf_service
+            multipart:
+              files: { file: "{{ steps.payslip_html }}", name: index.html }
+              preferCssPageSize: "true"
+              printBackground: "true"
+            response: file
+            fail_on_status: true
+            timeout: 60s
+            # What a test reads instead of the PDF.
+            sample: "%PDF-1.7 payslip"
+          retry: { attempts: 3, wait: 30s }
+          on_error: continue
+        - name: advice_pdf
+          http:
+            method: POST
+            url: "{{ steps.settings.pdf_service }}/forms/chromium/convert/html"
+            credential: pdf_service
+            multipart:
+              files: { file: "{{ steps.advice_html }}", name: index.html }
+              preferCssPageSize: "true"
+              printBackground: "true"
+            response: file
+            fail_on_status: true
+            timeout: 60s
+            sample: "%PDF-1.7 payment advice"
+          retry: { attempts: 3, wait: 30s }
+          on_error: continue
+        - name: email
+          if:
+            when: "{{ And(IsBlank(steps.payslip_pdf.error), IsBlank(steps.advice_pdf.error)) }}"
+            then:
+              - name: payslip_base64
+                extract_file: { file: "{{ steps.payslip_pdf.body }}", format: base64 }
+              - name: advice_base64
+                extract_file: { file: "{{ steps.advice_pdf.body }}", format: base64 }
+              - name: draft
+                gmail:
+                  action: create_draft
+                  credential: gmail
+                  to: "{{ item.email }}"
+                  subject: "Your payslip and payment advice for pay cycle {{ value.cycle }}"
+                  text: >-
+                    {{ "Hello " & item.first_name & "," & Char(10) & Char(10) &
+                    "Your payslip and payment advice for pay cycle " & value.cycle & " are attached." & Char(10) & Char(10) &
+                    "Net pay: " & Text(item.net, item.format) & " " & item.currency & ", paid on " & steps.run.paid_on & " (reference " & item.reference & ")." & Char(10) & Char(10) &
+                    "If anything looks wrong, reply before the payment date." & Char(10) & Char(10) & steps.settings.company }}
+                  attachments: >-
+                    {{ [{ name: "Payslip " & item.reference & ".pdf", type: "application/pdf", base64: steps.payslip_base64.base64 },
+                        { name: "Payment advice " & item.reference & ".pdf", type: "application/pdf", base64: steps.advice_base64.base64 }] }}
+                retry: { attempts: 3, wait: 30s }
+                on_error: continue
+        - name: outcome
+          set:
+            contractor_id: "{{ item.contractor_id }}"
+            name: "{{ item.name }}"
+            draft_id: "{{ steps.draft.id }}"
+            error: "{{ Coalesce(steps.payslip_pdf.error, steps.advice_pdf.error, steps.draft.error) }}"
+        - name: logged
+          table:
+            name: pay_cycle_log
+            action: insert
+            row:
+              run: "{{ steps.run.id }}"
+              cycle: "{{ value.cycle }}"
+              kind: contractor
+              contractor_id: "{{ item.contractor_id }}"
+              name: "{{ item.name }}"
+              currency: "{{ item.currency }}"
+              gross: "{{ item.gross }}"
+              deductions: "{{ item.deductions }}"
+              net: "{{ item.net }}"
+              rates: "{{ item.rates }}"
+              reference: "{{ item.reference }}"
+              draft_id: "{{ steps.outcome.draft_id }}"
+              status: '{{ If(IsBlank(steps.outcome.error), "draft made", "failed") }}'
+              detail: "{{ steps.outcome.error }}"
+              at: "{{ Now() }}"
+  - name: done
+    set:
+      made: "{{ Filter(ForAll(steps.documents As d, d.outcome) As o, IsBlank(o.error)) }}"
+      failed: "{{ Filter(ForAll(steps.documents As d, d.outcome) As o, Not(IsBlank(o.error))) }}"
+  - name: done_told
+    slack:
+      action: send
+      credential: slack
+      channel: "{{ steps.settings.channel }}"
+      text: >-
+        {{ If(CountRows(steps.done.failed) = 0, ":white_check_mark: ", ":warning: ") & "Pay cycle " & value.cycle & ": " & CountRows(steps.done.made) &
+        " Gmail draft" & If(CountRows(steps.done.made) = 1, "", "s") & " with a payslip and a payment advice, waiting in Drafts to be read and sent." &
+        If(CountRows(steps.done.failed) = 0, "", Char(10) & "Not made (" & CountRows(steps.done.failed) & "): " &
+          Concat(steps.done.failed As f, f.name & " (" & f.contractor_id & "): " & Left(f.error, 160), "; ") & ". Run the cycle again once fixed, or make these by hand.") &
+        Char(10) & "Approved by the Slack link" & If(IsBlank(steps.approve.comment), "", " (" & steps.approve.comment & ")") & ". Rates and figures: pay_cycle_rates and pay_cycle_log, run " & steps.run.id & "." }}
+    retry: { attempts: 3, wait: 30s }
+  - name: cycle_logged
+    table:
+      name: pay_cycle_log
+      action: insert
+      row:
+        run: "{{ steps.run.id }}"
+        cycle: "{{ value.cycle }}"
+        kind: cycle
+        rates: "{{ Concat(steps.locked.list As x, x.pair & \" \" & x.rate & \" at \" & x.time, \"; \") }}"
+        status: '{{ If(CountRows(steps.done.failed) = 0, "drafts made", "drafts made, some failed") }}'
+        detail: '{{ CountRows(steps.done.made) & " made, " & CountRows(steps.done.failed) & " failed" }}'
+        at: "{{ steps.run.at }}"

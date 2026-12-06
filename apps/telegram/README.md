@@ -16,6 +16,9 @@ chat (or channel) it writes to.
   `file_id` Telegram already has, with a caption and buttons.
 - **Edit a message** (`edit_message`): its text and buttons (an empty list takes them away).
 - **Answer a button press** (`answer_button`): Telegram waits for it after each press - a notice, or an alert.
+- **Look up a file** (`get_file`): a voice note, photo or document someone sent, by its `file_id` - its size and path.
+- **Download a file** (`download_file`): the file at that path, kept by the run as a file for the steps after it (a
+  voice note to transcribe, a document to read). Bots may download files of up to 20 MB.
 
 ## Triggers
 
@@ -32,5 +35,7 @@ webhook one is on, Telegram refuses the polled one).
 
 ## Tested
 
-Recorded exchanges (`tests/`), and OpenDuct's own workflow and alert tests. Triggers are tested with recorded
-exchanges and deliveries carrying the secret as Telegram documents it. None was run against a live bot.
+Not run against a live account; tested against recorded exchanges.
+
+Recorded exchanges (`tests/`), and OpenDuct's own workflow and alert tests. Triggers are tested with recorded exchanges
+and deliveries carrying the secret as Telegram documents it.

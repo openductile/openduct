@@ -1,0 +1,60 @@
+format: 2
+name: List the Housecall Pro jobs finished but not invoiced, each evening on Slack
+description: >-
+  Each evening the office's Slack channel gets the jobs your technicians finished over the last days whose invoice
+  has not gone out yet - "#1042 Bo Jensen - Leak check and repair - finished Thu 03 Dec - 185.00" - so no
+  finished work waits unbilled because nobody pressed Send. A job counts as invoiced once one of its invoices has been
+  sent or paid (a job paid on the spot included); evenings with none left send nothing. Jobs come from Housecall Pro's
+  completed jobs scheduled within the days you choose. Nothing is sent to a model. Needs: a Housecall Pro credential
+  called housecall_pro (an API key, MAX plan), and a Slack credential called slack.
+category: Finance
+trigger:
+  schedule: { every: weekday, at: "18:00", timezone: America/Los_Angeles }
+# What a test runs on: an event as this trigger gives it.
+sample:
+  scheduled_at: "2026-12-04T02:00:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the Slack channel, how many days back to look, and your time zone.
+      channel: '{{ "#office" }}'
+      days: "{{ 7 }}"
+      zone: '{{ "America/Los_Angeles" }}'
+  - name: jobs
+    housecall_pro:
+      action: list_jobs
+      credential: housecall_pro
+      work_status: completed
+      starts_from: '{{ format_time(add_time(Now(), -1 * steps.settings.days, "days"), "%Y-%m-%dT00:00:00Z") }}'
+    retry: { attempts: 3, wait: 30s }
+  - name: checks
+    for_each:
+      # Finished jobs not paid in full already.
+      items: >-
+        {{ filter(coalesce(steps.jobs, []), j -> And(Not(IsBlank(j.work_timestamps.completed_at)),
+             Not(And(coalesce(j.total_amount, 0) > 0, coalesce(j.outstanding_balance, 0) = 0)))) }}
+      steps:
+        - name: invoices
+          housecall_pro: { action: list_job_invoices, credential: housecall_pro, job_id: "{{ item.id }}" }
+          retry: { attempts: 3, wait: 30s }
+        - name: job
+          set:
+            line: >-
+              {{ If(CountRows(filter(coalesce(steps.invoices, []), v -> Or(Not(IsBlank(v.sent_at)), Not(IsBlank(v.paid_at)), lower(coalesce(v.status, "")) = "paid"))) > 0, Blank(),
+                   "#" & item.invoice_number & " " & trim(coalesce(item.customer.first_name, "") & " " & coalesce(item.customer.last_name, "")) &
+                   If(IsBlank(item.description), "", " - " & item.description) &
+                   " - finished " & format_time(parse_time(item.work_timestamps.completed_at), "%a %d %b", steps.settings.zone) &
+                   " - " & fixed(coalesce(item.total_amount, 0) / 100, 2)) }}
+  - name: unbilled
+    set:
+      lines: "{{ filter(map(steps.checks, r -> r.job.line), l -> Not(IsBlank(l))) }}"
+  - where: "{{ CountRows(steps.unbilled.lines) > 0 }}"
+  - name: posted
+    slack:
+      action: send
+      credential: slack
+      channel: "{{ steps.settings.channel }}"
+      text: >-
+        {{ CountRows(steps.unbilled.lines) & If(CountRows(steps.unbilled.lines) = 1, " finished job has", " finished jobs have") &
+           " no invoice sent yet:" & Char(10) & join(steps.unbilled.lines, Char(10)) }}
+    retry: { attempts: 3, wait: 30s }

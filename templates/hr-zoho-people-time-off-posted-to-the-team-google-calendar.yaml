@@ -1,0 +1,86 @@
+format: 2
+name: Post approved time off in Zoho People to the team's Google Calendar
+description: >-
+  Each time a leave request is approved in Zoho People, it goes on your team's Google Calendar as an all-day event -
+  "Ana Lind - Annual Leave", from the first day off to the last - shown as free, so it blocks nobody's diary, with a
+  half day or the hours marked in the title. When an approved request is later cancelled or rejected, its event is
+  taken off the calendar again. Requests still waiting for approval are not shown. Zoho People is asked for new and
+  changed requests every 10 minutes. Nothing is sent to a model. Needs: a Zoho People credential called zoho_people
+  (signed in as an admin or HR manager, who sees everyone's leave), a Google Calendar credential called
+  google_calendar, and a data table called zoho_leave_on_calendar (leave_id, event_id, employee, from, to).
+category: HR
+trigger:
+  zoho_people: { when: leave_request, credential: zoho_people, whose: ALL }
+# What a test runs on: a leave request as Zoho People gives it.
+sample:
+  Zoho.ID: 140333000000564013
+  From: '2026-12-21'
+  To: '2026-12-23'
+  Leavetype.ID: 140333000000511001
+  Unit: Days
+  ApprovalStatus: Approved
+  Reason: Family visit
+  Type: PAID
+  Employee: Ana Lind
+  Leavetype: Annual Leave
+  Days:
+    '2026-12-21':
+      LeaveCount: '1.0'
+    '2026-12-22':
+      LeaveCount: '1.0'
+    '2026-12-23':
+      LeaveCount: '1.0'
+  DateOfRequest: '2026-12-04'
+  ZUID: 79330419
+  Employee.ID: 140333000000326003
+steps:
+  - name: settings
+    set:
+      # Change this to your team calendar's id (Google Calendar: the calendar's Settings → Integrate calendar).
+      calendar: '{{ "team@group.calendar.google.com" }}'
+  - name: leave
+    # Zoho People's request, in the shape Google Calendar takes.
+    set:
+      id: '{{ Text(get(value, "Zoho.ID")) }}'
+      status: '{{ Lower(Coalesce(value.ApprovalStatus, "")) }}'
+      first_day: >-
+        {{ With({ d: Trim(Coalesce(value.From, "")) }, If(regex_match(d, "^[0-9]{4}-"), d, format_time(parse_time(d & " 12:00", "%d-%b-%Y %H:%M"), "%Y-%m-%d"))) }}
+      last_day: >-
+        {{ With({ d: Trim(Coalesce(value.To, value.From, "")) }, If(regex_match(d, "^[0-9]{4}-"), d, format_time(parse_time(d & " 12:00", "%d-%b-%Y %H:%M"), "%Y-%m-%d"))) }}
+      title: >-
+        {{ With({ days: values(Coalesce(value.Days, {})) },
+        Trim(Coalesce(value.Employee, "Someone")) & " - " & Trim(Coalesce(value.Leavetype, "Time off")) &
+        If(value.Unit = "Hours", " (" & Coalesce(First(days).StartTime, "") & "-" & Coalesce(First(days).EndTime, "") & ")",
+          If(And(CountRows(days) = 1, Value(Coalesce(First(days).LeaveCount, "1")) < 1), " (half day)", ""))) }}
+  - name: kept
+    table: { name: zoho_leave_on_calendar, action: get, where: { leave_id: "{{ steps.leave.id }}" }, limit: 1 }
+  - name: approved
+    if:
+      when: '{{ And(steps.leave.status = "approved", CountRows(steps.kept) = 0) }}'
+      then:
+        - name: event
+          google_calendar:
+            action: add_all_day_event
+            credential: google_calendar
+            calendar_id: "{{ steps.settings.calendar }}"
+            title: "{{ steps.leave.title }}"
+            first_day: "{{ steps.leave.first_day }}"
+            last_day: "{{ steps.leave.last_day }}"
+            description: '{{ "Approved in Zoho People" & If(IsBlank(value.Reason), "", ": " & value.Reason) }}'
+          retry: { attempts: 3, wait: 30s }
+        - table:
+            name: zoho_leave_on_calendar
+            action: insert
+            row: { leave_id: "{{ steps.leave.id }}", event_id: "{{ steps.event.id }}", employee: "{{ value.Employee }}", from: "{{ steps.leave.first_day }}", to: "{{ steps.leave.last_day }}" }
+  - name: withdrawn
+    if:
+      when: '{{ And(Or(steps.leave.status = "cancelled", steps.leave.status = "rejected"), CountRows(steps.kept) > 0) }}'
+      then:
+        - name: removed
+          google_calendar:
+            action: delete_event
+            credential: google_calendar
+            calendar_id: "{{ steps.settings.calendar }}"
+            event_id: "{{ First(steps.kept).event_id }}"
+          on_error: continue
+        - table: { name: zoho_leave_on_calendar, action: delete, where: { leave_id: "{{ steps.leave.id }}" } }

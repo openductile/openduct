@@ -1,0 +1,160 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Gitea: written by hand from its API description (templates/swagger/v1_json.tmpl in go-gitea/gitea, the one each
+# Gitea serves at /api/swagger) and its documentation (https://docs.gitea.com/development/api-usage and
+# /usage/webhooks), read 2026-12-04: Authorization: token <token>; /api/v1; GET /repos/search ({ok, data}), GET
+# /repos/{owner}/{repo}, GET and POST /repos/{owner}/{repo}/issues, POST .../issues/{index}/comments, POST
+# .../statuses/{sha}, POST and DELETE .../hooks (type gitea, config {url, content_type, secret}, events,
+# branch_filter, active); refusals {message, url}; a push delivery {ref, before, after, compare_url, commits,
+# total_commits, head_commit, repository, pusher, sender} signed in X-Gitea-Signature (hex HMAC-SHA256 of the body).
+format: 2
+app: gitea
+name: Gitea
+category: developer
+description: "Gitea, the self-hosted Git service, on gitea.com or your own server: repositories found and read, issues listed, opened and commented on, a commit's status set, and a run for each push to a branch."
+docs: https://docs.gitea.com/development/api-usage
+hosts: [gitea.com]
+base_url: https://gitea.com
+# A Gitea of your own, given in the credential, takes the place of gitea.com.
+base_url_field: address
+sign_in:
+  - id: gitea
+    label: An access token
+    fields:
+      - { name: token, label: "An access token (Settings → Applications), allowed the repository and issues it should reach", secret: true }
+      - { name: address, label: "Your own Gitea's address, such as https://git.example.com (gitea.com when empty)", optional: true }
+    headers: { Authorization: "token {{ credential.token }}" }
+# Gitea refuses with {message, url}.
+error: "status >= 400 && type(value) == map && has(value.message) ? value.message : null"
+actions:
+  search_repos:
+    label: Find repositories
+    description: "Repositories you can see whose name (or description) holds the words given, each with its full name, description, default branch, links and whether it is private; up to 250."
+    method: GET
+    path: /api/v1/repos/search
+    inputs:
+      - { name: query, label: "Words in the name" }
+      - { name: in_description, label: "Look in the description too", kind: boolean }
+    query: { q: "{{ input.query }}", includeDesc: "{{ input.in_description }}", limit: "50" }
+    items: value.data
+    next: "size(value.data) < 50 ? null : {'page': string((page == null ? 1 : int(page.page)) + 1)}"
+    max_pages: 5
+    output: &repo { id: number, name: text, full_name: text, description: text, owner: record, private: boolean, fork: boolean, archived: boolean, default_branch: text, html_url: text, clone_url: text, ssh_url: text, open_issues_count: number, stars_count: number, updated_at: text }
+  get_repo:
+    label: Get a repository
+    description: "One repository by its owner and name: description, default branch, links, and counts of open issues and stars."
+    method: GET
+    path: "/api/v1/repos/{{ input.owner }}/{{ input.repo }}"
+    inputs:
+      - &owner { name: owner, label: "Its owner (a user or organization)", required: true }
+      - &repo_name { name: repo, label: "The repository's name", required: true }
+    output: *repo
+  list_issues:
+    label: List issues
+    description: "A repository's issues (or pull requests) - open, closed or all - with labels, words, or changed since a time; each with its number, title, body, labels, who opened it and when; up to 250."
+    method: GET
+    path: "/api/v1/repos/{{ input.owner }}/{{ input.repo }}/issues"
+    inputs:
+      - *owner
+      - *repo_name
+      - { name: state, label: "open (by default), closed or all" }
+      - { name: labels, label: "With any of these labels, separated by commas" }
+      - { name: query, label: "Words in them" }
+      - { name: type, label: "issues or pulls (both when empty)" }
+      - { name: since, label: "Changed after (such as 2026-12-01T00:00:00Z)" }
+    query:
+      state: "{{ input.state }}"
+      labels: "{{ input.labels }}"
+      q: "{{ input.query }}"
+      type: "{{ input.type }}"
+      since: "{{ input.since }}"
+      limit: "50"
+    items: value
+    next: "size(value) < 50 ? null : {'page': string((page == null ? 1 : int(page.page)) + 1)}"
+    max_pages: 5
+    output: &issue { id: number, number: number, title: text, body: text, state: text, labels: list, user: record, assignees: list, comments: number, html_url: text, pull_request: record, created_at: text, updated_at: text, closed_at: text }
+  create_issue:
+    label: Open an issue
+    description: "A new issue in a repository, with its text, the people it is assigned to (user names), labels (ids) and a due date."
+    write: true
+    method: POST
+    path: "/api/v1/repos/{{ input.owner }}/{{ input.repo }}/issues"
+    inputs:
+      - *owner
+      - *repo_name
+      - { name: title, label: Title, required: true }
+      - { name: body, label: "Its text (Markdown)" }
+      - { name: assignees, label: "Assigned to (user names, a list)", kind: list }
+      - { name: labels, label: "Labels (their ids, a list)", kind: list }
+      - { name: due_date, label: "Due (such as 2026-12-20T00:00:00Z)" }
+    send:
+      title: "{{ input.title }}"
+      body: "{{ input.body }}"
+      assignees: "{{ input.assignees }}"
+      labels: "{{ input.labels }}"
+      due_date: "{{ input.due_date }}"
+    output: *issue
+  comment:
+    label: Comment on an issue
+    description: "A comment on an issue or pull request, by its number."
+    write: true
+    method: POST
+    path: "/api/v1/repos/{{ input.owner }}/{{ input.repo }}/issues/{{ input.number }}/comments"
+    inputs:
+      - *owner
+      - *repo_name
+      - { name: number, label: "The issue's or pull request's number", kind: number, required: true }
+      - { name: body, label: "The comment (Markdown)", required: true }
+    send: { body: "{{ input.body }}" }
+    output: { id: number, body: text, html_url: text, user: record, created_at: text }
+  set_commit_status:
+    label: Set a commit's status
+    description: "Marks a commit pending, success, error, failure, warning or skipped under a name (such as deploy), with a description and a link - shown beside the commit and its pull requests."
+    write: true
+    method: POST
+    path: "/api/v1/repos/{{ input.owner }}/{{ input.repo }}/statuses/{{ input.sha }}"
+    inputs:
+      - *owner
+      - *repo_name
+      - { name: sha, label: "The commit's SHA", required: true }
+      - { name: state, label: "pending, success, error, failure, warning or skipped", required: true }
+      - { name: context, label: "Its name, such as deploy" }
+      - { name: description, label: "A short description" }
+      - { name: target_url, label: "A link, such as the deployment's page" }
+    send:
+      state: "{{ input.state }}"
+      context: "{{ input.context }}"
+      description: "{{ input.description }}"
+      target_url: "{{ input.target_url }}"
+    output: { id: number, status: text, context: text, description: text, target_url: text, created_at: text }
+triggers:
+  push:
+    label: A push to a branch
+    description: >-
+      Each push to a repository - to the branches matching a filter (such as main), or to any - with ref
+      (refs/heads/main), before, after (the new commit's SHA), compare_url, commits, total_commits, head_commit,
+      repository and pusher. Turning the workflow on adds a signed webhook to the repository, and turning it off
+      removes it.
+    inputs:
+      - *owner
+      - *repo_name
+      - { name: branches, label: "Only pushes to branches matching this (such as main, or release/*); every branch when empty" }
+    webhook:
+      signature: { header: x-gitea-signature, encoding: hex }
+      secret: webhook_secret
+      id: "value.ref + ':' + value.after"
+      only: "has(value.ref) && has(value.after) && has(value.commits)"
+      register:
+        - method: POST
+          path: "/api/v1/repos/{{ input.owner }}/{{ input.repo }}/hooks"
+          send:
+            type: gitea
+            active: true
+            events: [push]
+            branch_filter: "{{ input.branches }}"
+            config: { url: "{{ input.address }}", content_type: json, secret: "{{ input.secret }}" }
+      keep:
+        webhook_secret: input.secret
+        webhook_id: string(value.id)
+      unregister:
+        - { method: DELETE, path: "/api/v1/repos/{{ input.owner }}/{{ input.repo }}/hooks/{{ input.registered.webhook_id }}" }

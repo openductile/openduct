@@ -115,12 +115,52 @@ pub fn records_batch(records: &[(Option<&str>, Option<&str>)], timestamp: i64) -
     Bytes::from(b)
 }
 
+/// A port a broker can be stopped on and started on again. Never one the system gives an outgoing connection
+/// (from 32768 on Linux, from 49152 on macOS): while a broker is down, a connection another broker makes can be
+/// given its port, and the start again fails with "address already in use".
 pub fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    const FIRST: u32 = 20_000;
+    const PORTS: u32 = 12_000;
+    loop {
+        // Each test program starts somewhere of its own, so two running at once seldom meet.
+        let step = std::process::id()
+            .wrapping_mul(97)
+            .wrapping_add(NEXT.fetch_add(1, Ordering::Relaxed));
+        let port = u16::try_from(FIRST + step % PORTS).unwrap();
+        if TcpListener::bind(("127.0.0.1", port)).is_ok() {
+            return port;
+        }
+    }
+}
+
+/// With OPENDUCT_TEST_LOG_DIR set (CI sets it and keeps the directory when a test fails), what the brokers of this
+/// test program log at info - elections, hand-overs, copies set aside and rebuilt - goes into one file there. The
+/// brokers of a drill run inside the test program, so the lines of all three are in it, in the order they happened.
+/// A drill that fails only on a loaded machine can then be read, not guessed.
+pub fn keep_logs() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let Ok(dir) = std::env::var("OPENDUCT_TEST_LOG_DIR") else {
+            return;
+        };
+        let program = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.file_stem().map(|s| s.to_string_lossy().into_owned()))
+            .unwrap_or_else(|| "raft-test".to_owned());
+        let path = std::path::Path::new(&dir).join(format!("raft-{program}-{}.log", std::process::id()));
+        let Ok(file) = std::fs::File::create(&path) else {
+            return;
+        };
+        let filter = tracing_subscriber::EnvFilter::try_from_env("OPENDUCT_TEST_LOG")
+            .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter(filter)
+            .with_ansi(false)
+            .with_writer(std::sync::Mutex::new(file))
+            .try_init();
+    });
 }
 
 pub fn topic(partitions: i32) -> TopicConfig {
@@ -152,6 +192,7 @@ pub struct Cluster {
 
 impl Cluster {
     pub fn new(n: u64, replication_factor: usize, snapshot_every: u64) -> Self {
+        keep_logs();
         let mut brokers = BTreeMap::new();
         let mut listen = BTreeMap::new();
         for id in 1..=n {

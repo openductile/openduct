@@ -1,3 +1,4 @@
+format: 2
 name: The day's weather in your Discord channel each morning
 description: >-
   Each morning at 6:45, Chicago time, ask Open-Meteo's free forecast API for the day ahead where you are - the high and
@@ -35,22 +36,20 @@ steps:
     retry: { attempts: 3, wait: 1m }
   - name: today
     set:
-      high: round(steps.forecast.body.daily.temperature_2m_max[0])
-      low: round(steps.forecast.body.daily.temperature_2m_min[0])
-      rain: steps.forecast.body.daily.precipitation_probability_max[0]
-      wind: round(steps.forecast.body.daily.wind_speed_10m_max[0])
+      high: '{{ Round(steps.forecast.body.daily.temperature_2m_max[0], 0) }}'
+      low: '{{ Round(steps.forecast.body.daily.temperature_2m_min[0], 0) }}'
+      rain: '{{ steps.forecast.body.daily.precipitation_probability_max[0] }}'
+      wind: '{{ Round(steps.forecast.body.daily.wind_speed_10m_max[0], 0) }}'
       # The forecast's weather code, in words (WMO codes, as Open-Meteo gives them).
       sky: >-
-        cel.bind(c, int(steps.forecast.body.daily.weather_code[0]),
-          c == 0 ? 'clear' : c <= 3 ? 'partly cloudy' : c <= 48 ? 'foggy' : c <= 57 ? 'drizzle'
-          : c <= 67 ? 'rain' : c <= 77 ? 'snow' : c <= 82 ? 'showers' : c <= 86 ? 'snow showers' : 'thunderstorms')
+        {{ With({ c: Value(steps.forecast.body.daily.weather_code[0]) }, Ifs(c = 0, "clear", c <= 3,
+        "partly cloudy", c <= 48, "foggy", c <= 57, "drizzle", c <= 67, "rain", c <= 77, "snow", c <= 82, "showers",
+        c <= 86, "snow showers", true, "thunderstorms")) }}
   - name: post
     discord:
       credential: discord
       username: Weather
       text: >-
         Today: {{ steps.today.sky }}, {{ steps.today.low }} to {{ steps.today.high }}°F, {{ steps.today.rain }}% chance
-        of rain or snow, wind up to {{ steps.today.wind }} mph.{{ steps.today.sky in ['rain', 'snow', 'showers', 'snow showers',
-        'thunderstorms'] ? ' Bring a coat and plan for slow roads.' : '' }}{{ steps.today.wind >= 30 ? ' Strong wind:
-        tie down anything loose.' : '' }}
+        of rain or snow, wind up to {{ steps.today.wind }} mph.{{ If((steps.today.sky exactin ["rain", "snow", "showers", "snow showers", "thunderstorms"]), " Bring a coat and plan for slow roads.", "") }}{{ If((steps.today.wind >= 30), " Strong wind: tie down anything loose.", "") }}
     retry: { attempts: 3, wait: 30s }

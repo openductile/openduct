@@ -47,8 +47,10 @@ are signed with a key the service publishes rather than a shared secret; they ar
 
 ## Tested
 
-Recorded exchanges from the requests and answers the reference documents (`tests/`), with made-up values: a list
-over two pages, a build started by slug and by id, the trigger's poll. Not run against a live account.
+Not run against a live account; tested against recorded exchanges.
+
+Recorded exchanges from the requests and answers the reference documents (`tests/`), with made-up values: a list over
+two pages, a build started by slug and by id, the trigger's poll.
 
 ```sh
 openduct app check apps/travis_ci --bar 80

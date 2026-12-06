@@ -1,0 +1,82 @@
+format: 2
+name: Flag Google Ads campaigns that spend without any conversions
+description: >-
+  Each morning, every running Google Ads campaign's spend and conversions over the last seven days are read; those
+  that spent more than your limit and brought no conversion at all are posted to a Slack channel, the biggest spend
+  first, with their clicks - so money stops going where nothing comes back. If you choose, they are paused at the
+  same time and the message says so; campaigns you name (brand awareness, say) are left out. Nothing is sent to a
+  model. Needs: a Google Ads credential called google_ads, your Google Ads developer token in the settings (keep the
+  job to people who may see it), and a Slack credential called slack (a bot in the channel).
+category: Marketing
+trigger:
+  schedule: { cron: "0 9 * * *", timezone: Europe/London }
+# What a test runs on: the time the run was due.
+sample:
+  scheduled_at: "2026-12-03T09:00:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the account (as Google Ads shows it), the developer token (Admin, API Center of a
+      # manager account), the manager account's id when you reach the account through one, the most a campaign may
+      # spend in seven days with no conversion (in the account's currency), campaigns to leave out by name, whether
+      # to pause them, and the channel.
+      customer: '{{ "123-456-7890" }}'
+      developer_token: '{{ "your-developer-token" }}'
+      manager: '{{ "" }}'
+      limit: "{{ 50 }}"
+      leave_out: '{{ ["Brand awareness"] }}'
+      pause: "{{ false }}"
+      channel: '{{ "#marketing" }}'
+  - name: week
+    google_ads:
+      action: search
+      credential: google_ads
+      customer_id: "{{ steps.settings.customer }}"
+      developer_token: "{{ steps.settings.developer_token }}"
+      login_customer_id: '{{ If(IsBlank(steps.settings.manager), Blank(), steps.settings.manager) }}'
+      query: >-
+        SELECT campaign.id, campaign.name, customer.currency_code, metrics.cost_micros, metrics.clicks,
+        metrics.conversions FROM campaign WHERE segments.date DURING LAST_7_DAYS AND campaign.status = 'ENABLED'
+        AND metrics.cost_micros > 0
+    retry: { attempts: 3, wait: 1m }
+  - name: flagged
+    javascript: |
+      const out = new Set(steps.settings.leave_out.map((n) => String(n).trim().toLowerCase()));
+      const by = {};
+      let currency = "";
+      for (const r of steps.week || []) {
+        const c = r.campaign || {}, m = r.metrics || {};
+        if (!c.id || out.has(String(c.name || "").trim().toLowerCase())) continue;
+        currency = currency || (r.customer || {}).currencyCode || "";
+        const t = by[c.id] || (by[c.id] = { id: String(c.id), name: c.name || c.id, spend: 0, clicks: 0, conversions: 0 });
+        t.spend += (Number(m.costMicros) || 0) / 1e6; t.clicks += Number(m.clicks) || 0; t.conversions += Number(m.conversions) || 0;
+      }
+      const list = Object.values(by).filter((t) => t.spend > steps.settings.limit && t.conversions === 0).sort((a, b) => b.spend - a.spend);
+      const money = (n) => "" + n.toFixed(2) + (currency ? " " + currency : "");
+      const total = list.reduce((s, t) => s + t.spend, 0);
+      const lines = list.map((t) => "- " + t.name + ": " + money(t.spend) + " spent, " + t.clicks + " clicks, no conversions");
+      const [them, their] = list.length === 1 ? ["it", "its"] : ["them", "their"];
+      const what = steps.settings.pause ? "Paused now - start " + them + " again in Google Ads once fixed." : "Pause " + them + " or change " + their + " targeting in Google Ads.";
+      return { campaigns: list, text: "*Google Ads: " + (list.length === 1 ? "one campaign" : list.length + " campaigns") + " spent " + money(total) + " in the last 7 days with no conversions*\n" + lines.join("\n") + "\n" + what };
+  - where: "{{ CountRows(steps.flagged.campaigns) > 0 }}"
+  - name: pausing
+    if:
+      when: "{{ steps.settings.pause }}"
+      then:
+        - name: paused
+          for_each:
+            items: "{{ steps.flagged.campaigns }}"
+            steps:
+              - name: pause_one
+                google_ads:
+                  action: set_campaign_status
+                  credential: google_ads
+                  customer_id: "{{ steps.settings.customer }}"
+                  campaign_id: "{{ item.id }}"
+                  status: PAUSED
+                  developer_token: "{{ steps.settings.developer_token }}"
+                  login_customer_id: '{{ If(IsBlank(steps.settings.manager), Blank(), steps.settings.manager) }}'
+                retry: { attempts: 3, wait: 1m }
+  - name: posted
+    slack: { action: send, credential: slack, channel: "{{ steps.settings.channel }}", text: "{{ steps.flagged.text }}" }
+    retry: { attempts: 3, wait: 1m }

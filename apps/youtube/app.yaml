@@ -1,5 +1,6 @@
 # Copyright 2026 Ductile AI, Inc
 # SPDX-License-Identifier: Apache-2.0
+format: 2
 app: youtube
 name: YouTube
 category: social
@@ -17,6 +18,16 @@ sign_in:
       extra: { access_type: offline, prompt: consent }
     headers:
       Authorization: "Bearer {{ credential.access_token }}"
+  - id: youtube_captions
+    label: Sign in with Google, with your videos' captions and comments
+    oauth2:
+      authorize: https://accounts.google.com/o/oauth2/v2/auth
+      token: https://oauth2.googleapis.com/token
+      # YouTube gives captions only to this wider permission: it lets the sign-in read and change captions and comments.
+      scopes: [https://www.googleapis.com/auth/youtube, https://www.googleapis.com/auth/youtube.force-ssl]
+      extra: { access_type: offline, prompt: consent }
+    headers:
+      Authorization: "Bearer {{ credential.access_token }}"
 error: value.error.message
 default_action: get_video
 actions:
@@ -30,7 +41,7 @@ actions:
       - { name: parts, label: "What to give, with commas (snippet,contentDetails,statistics when empty)" }
     query:
       id: "{{ input.video_id }}"
-      part: "{{ has(input.parts) && input.parts != null ? input.parts : 'snippet,contentDetails,statistics' }}"
+      part: '{{ If(And(Not(IsMissing(input.parts)), (input.parts <> Blank())), input.parts, "snippet,contentDetails,statistics") }}'
     result: "size(value.items) == 0 ? null : value.items[0]"
   find_videos:
     label: Find videos
@@ -123,7 +134,7 @@ actions:
       - { name: privacy, label: "public, unlisted or private (the default)" }
     send:
       snippet: { title: "{{ input.title }}", description: "{{ input.description }}" }
-      status: { privacyStatus: "{{ has(input.privacy) && input.privacy != null ? input.privacy : 'private' }}" }
+      status: { privacyStatus: '{{ If(And(Not(IsMissing(input.privacy)), (input.privacy <> Blank())), input.privacy, "private") }}' }
   get_channel:
     label: Look up a channel
     description: A channel's name, its counts of subscribers, views and videos, and its uploads playlist; your own when no id is given.
@@ -134,5 +145,76 @@ actions:
     query:
       part: "snippet,statistics,contentDetails"
       id: "{{ input.channel_id }}"
-      mine: "{{ has(input.channel_id) && input.channel_id != null ? null : 'true' }}"
+      mine: '{{ If(And(Not(IsMissing(input.channel_id)), (input.channel_id <> Blank())), Blank(), "true") }}'
     result: "!has(value.items) || size(value.items) == 0 ? null : value.items[0]"
+  list_comments:
+    label: List a video's comments
+    description: >-
+      A video's comments, the newest first - each its id, text (plain), who wrote it (their channel's name), its likes,
+      its number of replies and when it was written - up to 500. Replies are not listed, only counted.
+    method: GET
+    path: /commentThreads
+    inputs:
+      - { name: video_id, label: "The video's id (the v= of its address)", required: true }
+    query: { part: snippet, videoId: "{{ input.video_id }}", maxResults: "100", order: time, textFormat: plainText }
+    items: >-
+      value.items.map(t, {'id': t.id, 'video_id': t.snippet.videoId, 'text': t.snippet.topLevelComment.snippet.textDisplay,
+      'author': t.snippet.topLevelComment.snippet.authorDisplayName, 'likes': t.snippet.topLevelComment.snippet.likeCount,
+      'replies': t.snippet.totalReplyCount, 'published_at': t.snippet.topLevelComment.snippet.publishedAt})
+    next: "has(value.nextPageToken) ? {'pageToken': value.nextPageToken} : null"
+    output: { id: text, video_id: text, text: text, author: text, likes: number, replies: number, published_at: text }
+  list_captions:
+    label: List a video's captions
+    description: >-
+      The caption tracks of a video on your own channel: each its id, language, name and kind - standard (added by
+      you) or asr (made by YouTube's speech recognition). YouTube gives captions only to the video's owner, signed in
+      with captions.
+    method: GET
+    path: /captions
+    inputs:
+      - { name: video_id, label: "The video's id (the v= of its address)", required: true }
+    query: { part: snippet, videoId: "{{ input.video_id }}" }
+    result: "value.items.map(c, {'id': c.id, 'language': c.snippet.language, 'name': c.snippet.name, 'kind': c.snippet.trackKind, 'updated': c.snippet.lastUpdated})"
+    output: { id: text, language: text, name: text, kind: text, updated: text }
+  download_captions:
+    label: Download a video's captions
+    description: >-
+      One caption track of a video on your own channel (List a video's captions gives its id), as a file - SubRip (srt)
+      with each line's time by default, or WebVTT (vtt) or SBV. Extract from a file reads it as text.
+    method: GET
+    path: "/captions/{{ input.caption_id }}"
+    inputs:
+      - { name: caption_id, label: "The caption track's id", required: true }
+      - { name: format, label: "srt (when empty), vtt or sbv" }
+    query: { tfmt: '{{ If(IsBlank(input.format), "srt", Lower(input.format)) }}' }
+    response: file
+triggers:
+  new_video:
+    label: A new video
+    description: >-
+      Each video a channel makes public: its uploads asked for every few minutes. Private, unlisted and scheduled videos
+      are passed over until they go public. The run gets the video's id, title, description, address, thumbnail, when
+      it went public and the channel.
+    inputs:
+      - { name: channel_id, label: "The channel's id (UC..., from Look up a channel)", required: true }
+    poll:
+      method: GET
+      path: /playlistItems
+      # A channel's uploads are a playlist: its id is the channel's, starting UU instead of UC.
+      query:
+        part: "snippet,contentDetails,status"
+        playlistId: '{{ "UU" & Right(input.channel_id, Len(input.channel_id) - 2) }}'
+        maxResults: "50"
+      items: "has(value.items) ? value.items : []"
+      newest_first: true
+      id: "has(item.status) && item.status.privacyStatus == 'public' && has(item.contentDetails.videoId) ? item.contentDetails.videoId : null"
+      event: >-
+        {'id': item.contentDetails.videoId,
+         'title': has(item.snippet.title) ? item.snippet.title : '',
+         'description': has(item.snippet.description) ? item.snippet.description : '',
+         'url': 'https://www.youtube.com/watch?v=' + item.contentDetails.videoId,
+         'thumbnail': has(item.snippet.thumbnails) && has(item.snippet.thumbnails.high) ? item.snippet.thumbnails.high.url : (has(item.snippet.thumbnails) && 'default' in item.snippet.thumbnails ? item.snippet.thumbnails['default'].url : ''),
+         'published_at': has(item.contentDetails.videoPublishedAt) ? item.contentDetails.videoPublishedAt : item.snippet.publishedAt,
+         'channel': has(item.snippet.channelTitle) ? item.snippet.channelTitle : '',
+         'channel_id': has(item.snippet.channelId) ? item.snippet.channelId : ''}
+      every: 15m

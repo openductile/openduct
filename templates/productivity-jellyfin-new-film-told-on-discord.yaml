@@ -1,0 +1,43 @@
+format: 2
+name: Tell the family on Discord when a new film is added to Jellyfin
+description: >-
+  When a film is added to your Jellyfin library, the family's Discord channel gets a message - "New: The Lighthouse
+  Keeper (2024)" - with its genres and a line about what it is, so everyone knows what is ready for film night.
+  Jellyfin is asked every 15 minutes; the first look only notes what is already there, so the existing library is
+  not announced. Films of genres you would rather not announce (such as Horror) are left out. Nothing is sent to a
+  model. Needs: a Jellyfin credential called jellyfin (its address and an API key, from the dashboard's API keys)
+  and a Discord webhook credential called discord (the channel's webhook address).
+category: Productivity
+trigger:
+  jellyfin: { when: new_item, credential: jellyfin, kinds: Movie }
+# What a test runs on: a film as Jellyfin lists it.
+sample:
+  Id: 4a7d2c1e9b8f4e6a8c3d5b7f1e2a9c0d
+  Name: The Lighthouse Keeper
+  Type: Movie
+  ProductionYear: 2024
+  DateCreated: "2026-12-03T20:14:09.0000000Z"
+  Overview: A keeper on a remote island waits for a ship that never comes, until a stranger washes ashore with a map.
+  Genres: [Drama, Mystery]
+steps:
+  - name: settings
+    set:
+      # Change these to your own: genres not to announce, and the name the message is posted under.
+      skip_genres: '{{ ["Horror"] }}'
+      posted_as: '{{ "Film night" }}'
+  - where: '{{ CountRows(Filter(Coalesce(value.Genres, []) As g, g in steps.settings.skip_genres)) = 0 }}'
+  - name: film
+    set:
+      # "New: name (year)", then the genres and the first sentence of the overview.
+      headline: '{{ "New: " & value.Name & If(IsBlank(value.ProductionYear), "", " (" & value.ProductionYear & ")") }}'
+      genres: '{{ Concat(Coalesce(value.Genres, []) As g, g, ", ") }}'
+      about: '{{ Left(Coalesce(regex_extract(Coalesce(value.Overview, ""), "^[^.!?]+[.!?]", 0), value.Overview, ""), 300) }}'
+  - name: posted
+    discord:
+      action: send
+      credential: discord
+      username: "{{ steps.settings.posted_as }}"
+      text: >-
+        {{ "**" & steps.film.headline & "**" & If(steps.film.genres = "", "", " - " & steps.film.genres) &
+        If(steps.film.about = "", "", Char(10) & steps.film.about) }}
+    retry: { attempts: 3, wait: 30s }

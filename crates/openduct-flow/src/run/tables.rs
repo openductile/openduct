@@ -56,7 +56,7 @@ fn number(n: usize) -> Value {
     Value::number(Decimal::from(n))
 }
 
-/// A `table` step's result, the run's tables reached through `access`. // test runs: or a stand-in's
+/// A `table` step's result, the run's tables reached through `access` (in a test run, a stand-in's).
 pub(super) async fn table_in(access: Access<'_>, step: &TableStep, env: &Env<'_>) -> Result<Value, String> {
     match &step.action {
         TableAction::Get {
@@ -364,7 +364,7 @@ fn compare(op: Op, cell: &Value, wanted: &Value) -> bool {
 }
 
 /// Whether two values are the same: numbers by size, times by when, anything else by its JSON.
-fn equal(a: &Value, b: &Value) -> bool {
+pub(super) fn equal(a: &Value, b: &Value) -> bool {
     match (a, b) {
         (Value::Number(x), Value::Number(y)) => x == y,
         (Value::Time(x), Value::Time(y)) => x == y,
@@ -494,6 +494,7 @@ pub(super) async fn script(
                 code: code.to_owned(),
                 names: given,
                 time,
+                runtime: None,
             })
             .await?;
         let Value::Record(fields) = answer else {

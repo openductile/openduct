@@ -1,3 +1,4 @@
+format: 2
 name: What customers said this week, in themes, by email
 description: >-
   For product and support teams who collect feedback in a Google Sheet (the day in column A, the customer in B, where it
@@ -15,8 +16,8 @@ steps:
   - name: settings
     set:
       # Change these to your own.
-      spreadsheet: "'your-spreadsheet-id'"
-      send_to: "'product@example.com'"
+      spreadsheet: '{{ "your-spreadsheet-id" }}'
+      send_to: '{{ "product@example.com" }}'
   - name: feedback
     google_sheets:
       credential: sheets
@@ -42,11 +43,11 @@ steps:
         .filter(r => r.said && r.day >= since && r.day < until);
       const unread = (steps.feedback || []).filter(r => r[3] && Number.isNaN(read(r[0]))).length;
       // One line each, cut short, so a busy week still fits one request.
-      const lines = rows.map(r => `[${r.from || "?"}] ${r.said.slice(0, 500)}`);
+      const lines = rows.map(r => "[" + (r.from || "?") + "] " + r.said.slice(0, 500));
       return { count: rows.length, unread, text: lines.join("\n").slice(0, 150000) };
   - name: themes
     if:
-      when: steps.this_week.count > 0
+      when: '{{ steps.this_week.count > 0 }}'
       then:
         - name: grouped
           ai:
@@ -77,16 +78,17 @@ steps:
         - name: report
           set:
             text: >-
-              steps.grouped.json.themes == null ? steps.grouped.text :
-              steps.grouped.json.themes.map(t, '- ' + t.theme + ' (' + string(t.count) + '): "' + t.quote + '"').join('\n')
-              + '\n\nPraised: ' + steps.grouped.json.praised + '\nAsked for: ' + steps.grouped.json.asked_for
+              {{ If(steps.grouped.json.themes = Blank(), steps.grouped.text,
+              (((Concat(ForAll(steps.grouped.json.themes As t, ((((("- " & t.theme) & " (") & Text(t.count)) &
+              "): """) & t.quote) & """"), Value, Char(10)) & Char(10) & Char(10) & "Praised: ") &
+              steps.grouped.json.praised) & Char(10) & "Asked for: ") & steps.grouped.json.asked_for) }}
         - name: send
           gmail:
             credential: gmail
             action: send_email
             to: "{{ steps.settings.send_to }}"
             subject: "Customer feedback this week: {{ steps.this_week.count }} messages"
-            text: "{{ steps.report.text }}{{ steps.this_week.unread > 0 ? '\\n\\n(' + string(steps.this_week.unread) + ' rows with a day that could not be read were left out.)' : '' }}"
+            text: '{{ steps.report.text }}{{ If((steps.this_week.unread > 0), ((Char(10) & Char(10) & "(" & Text(steps.this_week.unread)) & " rows with a day that could not be read were left out.)"), "") }}'
           retry: { attempts: 3, wait: 30s }
       else:
         - name: quiet

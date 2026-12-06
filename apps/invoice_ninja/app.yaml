@@ -1,0 +1,917 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+#
+# Started with `openduct app from-openapi` from Invoice Ninja's own API description
+# (https://github.com/invoiceninja/invoiceninja/blob/15ea35ea63f367eba33c04b7acd9ab1227853537/openapi/api-docs.yaml,
+# Elastic License 2.0); labels and descriptions are our own words; finished by hand.
+app: invoice_ninja
+name: "Invoice Ninja"
+category: accounting
+description: Clients, invoices, quotes, payments, products and tasks in Invoice Ninja, hosted or on your own server.
+docs: https://api-docs.invoicing.co/
+hosts: [invoicing.co]
+base_url: https://invoicing.co
+# An Invoice Ninja of your own: the credential's address takes the place of invoicing.co.
+base_url_field: base_url
+sign_in:
+  - id: invoice_ninja
+    label: An API token
+    fields:
+      - { name: api_token, label: "The API token (Settings, Account Management, Integrations, API tokens)", secret: true }
+      - { name: base_url, label: "Your own Invoice Ninja's address, such as https://invoices.example.com (empty for the hosted invoicing.co)", optional: true }
+    headers:
+      X-API-TOKEN: "{{ credential.api_token }}"
+      X-Requested-With: XMLHttpRequest
+error: value.message
+actions:
+  list_clients:
+    label: "Find clients"
+    description: "Clients, all of them or those matching a name, an email or some words."
+    method: GET
+    path: "/api/v1/clients"
+    inputs:
+      - { name: sort, label: "The order, such as id|desc or number|asc" }
+      - { name: name, label: "Only those with this name" }
+      - { name: email, label: "Only those with this email" }
+      - { name: filter, label: "Only those matching these words" }
+    query:
+      sort: "{{ input.sort }}"
+      name: "{{ input.name }}"
+      email: "{{ input.email }}"
+      filter: "{{ input.filter }}"
+      per_page: "100"
+    items: value.data
+    next: "size(value.data) < 100 ? null : {'page': (page == null ? 1 : int(page['page'])) + 1}"
+    output: &client
+      id: text
+      contacts: list
+      user_id: text
+      assigned_user_id: text
+      name: text
+      website: text
+      private_notes: text
+      client_hash: text
+      industry_id: number
+      size_id: number
+      address1: text
+      address2: text
+      city: text
+      state: text
+      postal_code: text
+      phone: text
+      country_id: number
+      custom_value1: text
+      custom_value2: text
+      custom_value3: text
+      custom_value4: text
+      vat_number: text
+      id_number: text
+      number: text
+      shipping_address1: text
+      shipping_address2: text
+      shipping_city: text
+      shipping_state: text
+      shipping_postal_code: text
+      shipping_country_id: number
+      is_deleted: boolean
+      balance: number
+      paid_to_date: number
+      credit_balance: number
+      last_login: number
+      created_at: number
+      updated_at: number
+      group_settings_id: text
+      routing_id: text
+      is_tax_exempt: boolean
+      has_valid_vat_number: boolean
+      payment_balance: number
+      settings: record
+      classification: text
+      public_notes: text
+  get_client:
+    label: "Look up a client"
+    description: "One client with its contacts, by its id."
+    method: GET
+    path: "/api/v1/clients/{{ input.id }}"
+    inputs: [{ name: id, label: "The client's id", required: true }]
+    result: "has(value.data) ? value.data : value"
+    output: *client
+  create_client:
+    label: "Create a client"
+    description: "Adds a client with a first contact."
+    write: true
+    method: POST
+    path: "/api/v1/clients"
+    inputs:
+      - { name: name, label: "The client's name (a company or a person)" }
+      - { name: website, label: "Website" }
+      - { name: private_notes, label: "Notes for your team" }
+      - { name: address1, label: "Address: street" }
+      - { name: address2, label: "Address: second line" }
+      - { name: city, label: "City" }
+      - { name: state, label: "State or province" }
+      - { name: postal_code, label: "Postal code" }
+      - { name: phone, label: "Phone" }
+      - { name: country_id, label: "The country's id in Invoice Ninja", required: true, kind: number }
+      - { name: vat_number, label: "VAT number" }
+      - { name: id_number, label: "Its id number (a company registration, for one)" }
+      - { name: number, label: "A client number of your own (Invoice Ninja makes one when empty)" }
+      - { name: contact_first_name, label: "The contact's first name" }
+      - { name: contact_last_name, label: "The contact's last name" }
+      - { name: contact_email, label: "The contact's email (invoices are sent to it)" }
+      - { name: contact_phone, label: "The contact's phone" }
+    send:
+      name: "{{ input.name }}"
+      website: "{{ input.website }}"
+      private_notes: "{{ input.private_notes }}"
+      address1: "{{ input.address1 }}"
+      address2: "{{ input.address2 }}"
+      city: "{{ input.city }}"
+      state: "{{ input.state }}"
+      postal_code: "{{ input.postal_code }}"
+      phone: "{{ input.phone }}"
+      country_id: "{{ input.country_id }}"
+      vat_number: "{{ input.vat_number }}"
+      id_number: "{{ input.id_number }}"
+      number: "{{ input.number }}"
+      contacts:
+        - first_name: "{{ input.contact_first_name }}"
+          last_name: "{{ input.contact_last_name }}"
+          email: "{{ input.contact_email }}"
+          phone: "{{ input.contact_phone }}"
+    result: "has(value.data) ? value.data : value"
+    output: *client
+  update_client:
+    label: "Update a client"
+    description: "Changes a client's details; Invoice Ninja wants its contacts sent again."
+    write: true
+    method: PUT
+    path: "/api/v1/clients/{{ input.id }}"
+    inputs:
+      - { name: id, label: "The client's id", required: true }
+      - { name: contacts, label: "Its contacts, all of them: a list of records with first_name, last_name, email and phone (and each one's id, to keep it)", required: true, kind: list }
+      - { name: name, label: "The client's name (a company or a person)" }
+      - { name: website, label: "Website" }
+      - { name: private_notes, label: "Notes for your team" }
+      - { name: address1, label: "Address: street" }
+      - { name: address2, label: "Address: second line" }
+      - { name: city, label: "City" }
+      - { name: state, label: "State or province" }
+      - { name: postal_code, label: "Postal code" }
+      - { name: phone, label: "Phone" }
+      - { name: country_id, label: "The country's id in Invoice Ninja", required: true, kind: number }
+      - { name: vat_number, label: "VAT number" }
+      - { name: id_number, label: "Its id number (a company registration, for one)" }
+      - { name: number, label: "A client number of your own" }
+    send:
+      contacts: "{{ input.contacts }}"
+      name: "{{ input.name }}"
+      website: "{{ input.website }}"
+      private_notes: "{{ input.private_notes }}"
+      address1: "{{ input.address1 }}"
+      address2: "{{ input.address2 }}"
+      city: "{{ input.city }}"
+      state: "{{ input.state }}"
+      postal_code: "{{ input.postal_code }}"
+      phone: "{{ input.phone }}"
+      country_id: "{{ input.country_id }}"
+      vat_number: "{{ input.vat_number }}"
+      id_number: "{{ input.id_number }}"
+      number: "{{ input.number }}"
+    result: "has(value.data) ? value.data : value"
+    output: *client
+  list_invoices:
+    label: "Find invoices"
+    description: "Invoices, all of them or those of a client, a number, a payment status or matching some words."
+    method: GET
+    path: "/api/v1/invoices"
+    inputs:
+      - { name: sort, label: "The order, such as id|desc or number|asc" }
+      - { name: client_id, label: "Only this client's (an id)" }
+      - { name: client_status, label: "Only these, with commas: all, draft, paid, unpaid, overdue" }
+      - { name: number, label: "Only the one with this number" }
+      - { name: filter, label: "Only those matching these words" }
+    query:
+      sort: "{{ input.sort }}"
+      client_id: "{{ input.client_id }}"
+      client_status: "{{ input.client_status }}"
+      number: "{{ input.number }}"
+      filter: "{{ input.filter }}"
+      per_page: "100"
+    items: value.data
+    next: "size(value.data) < 100 ? null : {'page': (page == null ? 1 : int(page['page'])) + 1}"
+    output: &invoice
+      id: text
+      user_id: text
+      assigned_user_id: text
+      client_id: text
+      status_id: text
+      number: text
+      po_number: text
+      terms: text
+      public_notes: text
+      private_notes: text
+      footer: text
+      custom_value1: text
+      custom_value2: text
+      custom_value3: text
+      custom_value4: text
+      tax_name1: text
+      tax_name2: text
+      tax_rate1: number
+      tax_rate2: number
+      tax_name3: text
+      tax_rate3: number
+      total_taxes: number
+      line_items: list
+      invitations: list
+      amount: number
+      balance: number
+      paid_to_date: number
+      discount: number
+      partial: number
+      is_amount_discount: boolean
+      is_deleted: boolean
+      uses_inclusive_taxes: boolean
+      date: text
+      last_sent_date: text
+      next_send_date: text
+      partial_due_date: text
+      due_date: text
+      last_viewed: number
+      updated_at: number
+      archived_at: number
+      custom_surcharge1: number
+      custom_surcharge2: number
+      custom_surcharge3: number
+      custom_surcharge4: number
+      custom_surcharge_tax1: boolean
+      custom_surcharge_tax2: boolean
+      custom_surcharge_tax3: boolean
+      custom_surcharge_tax4: boolean
+      project_id: text
+      auto_bill_tries: number
+      auto_bill_enabled: boolean
+      subscription_id: text
+      location_id: text
+      design_id: text
+      e_invoice: record
+      exchange_rate: number
+      vendor_id: text
+  get_invoice:
+    label: "Look up an invoice"
+    description: "One invoice with its lines, by its id."
+    method: GET
+    path: "/api/v1/invoices/{{ input.id }}"
+    inputs: [{ name: id, label: "The invoice's id", required: true }]
+    result: "has(value.data) ? value.data : value"
+    output: *invoice
+  create_invoice:
+    label: "Create an invoice"
+    description: "Makes a draft invoice for a client; Send, mark or archive invoices sends it."
+    write: true
+    method: POST
+    path: "/api/v1/invoices"
+    inputs:
+      - { name: client_id, label: "The client's id", required: true }
+      - { name: number, label: "An invoice number of your own (Invoice Ninja makes one when empty)" }
+      - { name: po_number, label: "Purchase order number" }
+      - { name: terms, label: "Terms" }
+      - { name: public_notes, label: "Notes the client sees" }
+      - { name: private_notes, label: "Notes for your team" }
+      - { name: footer, label: "Footer" }
+      - { name: line_items, label: "Its lines: a list of records with product_key, notes, cost and quantity", kind: list }
+      - { name: discount, label: "A discount on the whole of it", kind: number }
+      - { name: partial, label: "A deposit asked for first", kind: number }
+      - { name: date, label: "Its date (YYYY-MM-DD)" }
+      - { name: due_date, label: "When it is due (YYYY-MM-DD)" }
+    send:
+      client_id: "{{ input.client_id }}"
+      number: "{{ input.number }}"
+      po_number: "{{ input.po_number }}"
+      terms: "{{ input.terms }}"
+      public_notes: "{{ input.public_notes }}"
+      private_notes: "{{ input.private_notes }}"
+      footer: "{{ input.footer }}"
+      line_items: "{{ input.line_items }}"
+      discount: "{{ input.discount }}"
+      partial: "{{ input.partial }}"
+      date: "{{ input.date }}"
+      due_date: "{{ input.due_date }}"
+    result: "has(value.data) ? value.data : value"
+    output: *invoice
+  update_invoice:
+    label: "Update an invoice"
+    description: "Changes an invoice's dates, notes or lines."
+    write: true
+    method: PUT
+    path: "/api/v1/invoices/{{ input.id }}"
+    inputs:
+      - { name: id, label: "The invoice's id", required: true }
+      - { name: number, label: "An invoice number of your own" }
+      - { name: po_number, label: "Purchase order number" }
+      - { name: date, label: "Its date (YYYY-MM-DD)" }
+      - { name: due_date, label: "When it is due (YYYY-MM-DD)" }
+      - { name: public_notes, label: "Notes the client sees" }
+      - { name: private_notes, label: "Notes for your team" }
+      - { name: terms, label: "Terms" }
+      - { name: footer, label: "Footer" }
+      - { name: discount, label: "A discount on the whole of it", kind: number }
+      - { name: partial, label: "A deposit asked for first", kind: number }
+      - { name: line_items, label: "Its lines: a list of records with product_key, notes, cost and quantity (they take the place of the lines it has)", kind: list }
+    send:
+      number: "{{ input.number }}"
+      po_number: "{{ input.po_number }}"
+      date: "{{ input.date }}"
+      due_date: "{{ input.due_date }}"
+      public_notes: "{{ input.public_notes }}"
+      private_notes: "{{ input.private_notes }}"
+      terms: "{{ input.terms }}"
+      footer: "{{ input.footer }}"
+      discount: "{{ input.discount }}"
+      partial: "{{ input.partial }}"
+      line_items: "{{ input.line_items }}"
+    result: "has(value.data) ? value.data : value"
+    output: *invoice
+  invoice_action:
+    label: "Send, mark or archive invoices"
+    description: "Does one thing to one or more invoices - emails them, marks them sent or paid, archives, restores, cancels or deletes them."
+    write: true
+    method: POST
+    path: "/api/v1/invoices/bulk"
+    inputs:
+      - { name: email_type, label: "For send_email: which email, such as invoice, reminder1 or payment" }
+      - { name: action_field, label: "What to do: email, send_email, mark_sent, mark_paid, auto_bill, archive, restore, cancel or delete", required: true }
+      - { name: ids, label: "The invoices' ids, as a list", required: true, kind: list }
+    send: { email_type: "{{ input.email_type }}", action: "{{ input.action_field }}", ids: "{{ input.ids }}" }
+    result: "has(value.data) ? value.data : value"
+  list_payments:
+    label: "Find payments"
+    description: "Payments, all of them or those of a client, a number or matching some words."
+    method: GET
+    path: "/api/v1/payments"
+    inputs:
+      - { name: sort, label: "The order, such as id|desc or number|asc" }
+      - { name: client_id, label: "Only this client's (an id)" }
+      - { name: filter, label: "Only those matching these words" }
+      - { name: number, label: "Only the one with this number" }
+    query:
+      sort: "{{ input.sort }}"
+      client_id: "{{ input.client_id }}"
+      filter: "{{ input.filter }}"
+      number: "{{ input.number }}"
+      per_page: "100"
+    items: value.data
+    next: "size(value.data) < 100 ? null : {'page': (page == null ? 1 : int(page['page'])) + 1}"
+    output: &payment
+      id: text
+      client_id: text
+      invitation_id: text
+      client_contact_id: text
+      user_id: text
+      type_id: text
+      date: text
+      transaction_reference: text
+      assigned_user_id: text
+      private_notes: text
+      is_manual: boolean
+      is_deleted: boolean
+      amount: number
+      refunded: number
+      updated_at: number
+      archived_at: number
+      company_gateway_id: text
+      paymentables: record
+      invoices: list
+      credits: list
+      number: text
+      category_id: text
+      custom_value1: text
+      custom_value2: text
+      custom_value3: text
+      custom_value4: text
+      exchange_currency_id: text
+      exchange_rate: number
+      idempotency_key: text
+  get_payment:
+    label: "Look up a payment"
+    description: "One payment, by its id."
+    method: GET
+    path: "/api/v1/payments/{{ input.id }}"
+    inputs: [{ name: id, label: "The payment's id", required: true }]
+    result: "has(value.data) ? value.data : value"
+    output: *payment
+  create_payment:
+    label: "Record a payment"
+    description: "Records money received from a client, against invoices when given."
+    write: true
+    method: POST
+    path: "/api/v1/payments"
+    inputs:
+      - { name: client_id, label: "The client's id" }
+      - { name: type_id, label: "How it was paid: a payment type's id in Invoice Ninja" }
+      - { name: date, label: "When it was paid (YYYY-MM-DD)" }
+      - { name: transaction_reference, label: "The bank's or the processor's reference" }
+      - { name: private_notes, label: "Notes for your team" }
+      - { name: amount, label: "How much was paid", kind: number }
+      - { name: invoices, label: "The invoices it pays: a list of records with invoice_id and amount", kind: list }
+      - { name: number, label: "A payment number of your own" }
+    send:
+      client_id: "{{ input.client_id }}"
+      type_id: "{{ input.type_id }}"
+      date: "{{ input.date }}"
+      transaction_reference: "{{ input.transaction_reference }}"
+      private_notes: "{{ input.private_notes }}"
+      amount: "{{ input.amount }}"
+      invoices: "{{ input.invoices }}"
+      number: "{{ input.number }}"
+    result: "has(value.data) ? value.data : value"
+    output: *payment
+  list_products:
+    label: "Find products"
+    description: "Products, all of them or those of a product key or matching some words."
+    method: GET
+    path: "/api/v1/products"
+    inputs:
+      - { name: sort, label: "The order, such as id|desc or number|asc" }
+      - { name: filter, label: "Only those matching these words" }
+      - { name: product_key, label: "Only the one with this product key" }
+    query:
+      sort: "{{ input.sort }}"
+      filter: "{{ input.filter }}"
+      product_key: "{{ input.product_key }}"
+      per_page: "100"
+    items: value.data
+    next: "size(value.data) < 100 ? null : {'page': (page == null ? 1 : int(page['page'])) + 1}"
+    output: &product
+      id: text
+      user_id: text
+      assigned_user_id: text
+      project_id: text
+      vendor_id: text
+      custom_value1: text
+      custom_value2: text
+      custom_value3: text
+      custom_value4: text
+      product_key: text
+      notes: text
+      cost: number
+      price: number
+      quantity: number
+      tax_name1: text
+      tax_rate1: number
+      tax_name2: text
+      tax_rate2: number
+      tax_name3: text
+      tax_rate3: number
+      archived_at: number
+      created_at: number
+      updated_at: number
+      is_deleted: boolean
+      in_stock_quantity: number
+      stock_notification: boolean
+      stock_notification_threshold: number
+      max_quantity: number
+      product_image: text
+      tax_id: text
+      income_account_id: text
+  create_product:
+    label: "Create a product"
+    description: "Adds a product or service to put on invoices and quotes."
+    write: true
+    method: POST
+    path: "/api/v1/products"
+    inputs:
+      - { name: product_key, label: "Its name on a line (the product key)" }
+      - { name: notes, label: "Its description on a line" }
+      - { name: cost, label: "What it costs you", kind: number }
+      - { name: price, label: "What you sell it for", kind: number }
+      - { name: quantity, label: "The quantity put on a line by default", kind: number }
+      - { name: tax_name1, label: "A tax's name, such as VAT" }
+      - { name: tax_rate1, label: "That tax's rate, as a percentage", kind: number }
+    send:
+      product_key: "{{ input.product_key }}"
+      notes: "{{ input.notes }}"
+      cost: "{{ input.cost }}"
+      price: "{{ input.price }}"
+      quantity: "{{ input.quantity }}"
+      tax_name1: "{{ input.tax_name1 }}"
+      tax_rate1: "{{ input.tax_rate1 }}"
+    result: "has(value.data) ? value.data : value"
+    output: *product
+  update_product:
+    label: "Update a product"
+    description: "Changes a product's name, description, prices or tax."
+    write: true
+    method: PUT
+    path: "/api/v1/products/{{ input.id }}"
+    inputs:
+      - { name: id, label: "The product's id", required: true }
+      - { name: product_key, label: "Its name on a line (the product key)" }
+      - { name: notes, label: "Its description on a line" }
+      - { name: cost, label: "What it costs you", kind: number }
+      - { name: price, label: "What you sell it for", kind: number }
+      - { name: quantity, label: "The quantity put on a line by default", kind: number }
+      - { name: tax_name1, label: "A tax's name, such as VAT" }
+      - { name: tax_rate1, label: "That tax's rate, as a percentage", kind: number }
+    send:
+      product_key: "{{ input.product_key }}"
+      notes: "{{ input.notes }}"
+      cost: "{{ input.cost }}"
+      price: "{{ input.price }}"
+      quantity: "{{ input.quantity }}"
+      tax_name1: "{{ input.tax_name1 }}"
+      tax_rate1: "{{ input.tax_rate1 }}"
+    result: "has(value.data) ? value.data : value"
+    output: *product
+  list_quotes:
+    label: "Find quotes"
+    description: "Quotes, all of them or those of a client, a number or matching some words."
+    method: GET
+    path: "/api/v1/quotes"
+    inputs:
+      - { name: sort, label: "The order, such as id|desc or number|asc" }
+      - { name: client_id, label: "Only this client's (an id)" }
+      - { name: filter, label: "Only those matching these words" }
+      - { name: number, label: "Only the one with this number" }
+    query:
+      sort: "{{ input.sort }}"
+      client_id: "{{ input.client_id }}"
+      filter: "{{ input.filter }}"
+      number: "{{ input.number }}"
+      per_page: "100"
+    items: value.data
+    next: "size(value.data) < 100 ? null : {'page': (page == null ? 1 : int(page['page'])) + 1}"
+    output: &quote
+      id: text
+      user_id: text
+      assigned_user_id: text
+      client_id: text
+      status_id: text
+      number: text
+      po_number: text
+      terms: text
+      public_notes: text
+      private_notes: text
+      footer: text
+      custom_value1: text
+      custom_value2: text
+      custom_value3: text
+      custom_value4: text
+      tax_name1: text
+      tax_name2: text
+      tax_rate1: number
+      tax_rate2: number
+      tax_name3: text
+      tax_rate3: number
+      total_taxes: number
+      line_items: list
+      amount: number
+      balance: number
+      paid_to_date: number
+      discount: number
+      partial: number
+      is_amount_discount: boolean
+      is_deleted: boolean
+      uses_inclusive_taxes: boolean
+      date: text
+      last_sent_date: text
+      next_send_date: text
+      partial_due_date: text
+      due_date: text
+      settings: record
+      last_viewed: number
+      updated_at: number
+      archived_at: number
+      custom_surcharge1: number
+      custom_surcharge2: number
+      custom_surcharge3: number
+      custom_surcharge4: number
+      custom_surcharge_tax1: boolean
+      custom_surcharge_tax2: boolean
+      custom_surcharge_tax3: boolean
+      custom_surcharge_tax4: boolean
+      location_id: text
+      design_id: text
+      exchange_rate: number
+      project_id: text
+      subscription_id: text
+      vendor_id: text
+  get_quote:
+    label: "Look up a quote"
+    description: "One quote with its lines, by its id."
+    method: GET
+    path: "/api/v1/quotes/{{ input.id }}"
+    inputs: [{ name: id, label: "The quote's id", required: true }]
+    result: "has(value.data) ? value.data : value"
+    output: *quote
+  create_quote:
+    label: "Create a quote"
+    description: "Makes a draft quote for a client; Send, approve or convert quotes sends it."
+    write: true
+    method: POST
+    path: "/api/v1/quotes"
+    inputs:
+      - { name: client_id, label: "The client's id", required: true }
+      - { name: date, label: "Its date (YYYY-MM-DD)", required: true }
+      - { name: due_date, label: "Valid until (YYYY-MM-DD)", required: true }
+      - { name: private_notes, label: "Notes for your team" }
+      - { name: public_notes, label: "Notes the client sees" }
+      - { name: line_items, label: "Its lines: a list of records with product_key, notes, cost and quantity", kind: list }
+    send:
+      client_id: "{{ input.client_id }}"
+      date: "{{ input.date }}"
+      due_date: "{{ input.due_date }}"
+      private_notes: "{{ input.private_notes }}"
+      public_notes: "{{ input.public_notes }}"
+      line_items: "{{ input.line_items }}"
+    result: "has(value.data) ? value.data : value"
+    output: *quote
+  quote_action:
+    label: "Send, approve or convert quotes"
+    description: "Does one thing to one or more quotes - emails them, marks them sent, approves them, converts them to invoices, archives, restores or deletes them."
+    write: true
+    method: POST
+    path: "/api/v1/quotes/bulk"
+    inputs: [{ name: action_field, label: "What to do: send_email, mark_sent, approve, convert, archive, restore or delete" }, { name: ids, label: "The quotes' ids, as a list", required: true, kind: list }]
+    send: { action: "{{ input.action_field }}", ids: "{{ input.ids }}" }
+    result: "has(value.data) ? value.data : value"
+    output: *quote
+  list_vendors:
+    label: "List vendors"
+    description: "The vendors (suppliers) of the company."
+    method: GET
+    path: "/api/v1/vendors"
+    query:
+      sort: "{{ input.sort }}"
+      per_page: "100"
+    items: value.data
+    next: "size(value.data) < 100 ? null : {'page': (page == null ? 1 : int(page['page'])) + 1}"
+    output: &vendor
+      id: text
+      user_id: text
+      assigned_user_id: text
+      contacts: list
+      name: text
+      classification: text
+      website: text
+      private_notes: text
+      industry_id: text
+      size_id: text
+      address1: text
+      address2: text
+      city: text
+      state: text
+      postal_code: text
+      phone: text
+      country_id: text
+      currency_id: text
+      custom_value1: text
+      custom_value2: text
+      custom_value3: text
+      custom_value4: text
+      vat_number: text
+      id_number: text
+      number: text
+      is_deleted: boolean
+      language_id: text
+      vendor_hash: text
+      transaction_name: text
+      last_login: number
+      created_at: number
+      updated_at: number
+      display_name: text
+      is_tax_exempt: boolean
+      public_notes: text
+      routing_id: text
+  create_vendor:
+    label: "Create a vendor"
+    description: "Adds a vendor (a supplier)."
+    write: true
+    method: POST
+    path: "/api/v1/vendors"
+    inputs:
+      - { name: name, label: "The vendor's name", required: true }
+      - { name: address1, label: "Address: street" }
+      - { name: address2, label: "Address: second line" }
+      - { name: city, label: "City" }
+      - { name: state, label: "State or province" }
+      - { name: postal_code, label: "Postal code" }
+      - { name: country_id, label: "The country's id in Invoice Ninja" }
+      - { name: phone, label: "Phone" }
+      - { name: email, label: "Email" }
+      - { name: website, label: "Website" }
+    send:
+      name: "{{ input.name }}"
+      address1: "{{ input.address1 }}"
+      address2: "{{ input.address2 }}"
+      city: "{{ input.city }}"
+      state: "{{ input.state }}"
+      postal_code: "{{ input.postal_code }}"
+      country_id: "{{ input.country_id }}"
+      phone: "{{ input.phone }}"
+      email: "{{ input.email }}"
+      website: "{{ input.website }}"
+    result: "has(value.data) ? value.data : value"
+    output: *vendor
+  list_projects:
+    label: "List projects"
+    description: "The projects of the company."
+    method: GET
+    path: "/api/v1/projects"
+    query:
+      sort: "{{ input.sort }}"
+      per_page: "100"
+    items: value.data
+    next: "size(value.data) < 100 ? null : {'page': (page == null ? 1 : int(page['page'])) + 1}"
+    output:
+      id: text
+      user_id: text
+      assigned_user_id: text
+      client_id: text
+      name: text
+      task_rate: number
+      due_date: text
+      private_notes: text
+      budgeted_hours: number
+      custom_value1: text
+      custom_value2: text
+      custom_value3: text
+      custom_value4: text
+      created_at: number
+      updated_at: number
+      archived_at: number
+      public_notes: text
+      is_deleted: boolean
+      number: text
+      color: text
+      tags: list
+  list_tasks:
+    label: "List tasks"
+    description: "The tasks (time worked) of the company."
+    method: GET
+    path: "/api/v1/tasks"
+    query:
+      sort: "{{ input.sort }}"
+      per_page: "100"
+    items: value.data
+    next: "size(value.data) < 100 ? null : {'page': (page == null ? 1 : int(page['page'])) + 1}"
+    output: &task
+      id: text
+      user_id: text
+      assigned_user_id: text
+      client_id: text
+      invoice_id: text
+      project_id: text
+      number: text
+      time_log: text
+      is_running: boolean
+      is_deleted: boolean
+      task_status_id: text
+      description: text
+      duration: number
+      task_status_order: number
+      rate: number
+      custom_value1: text
+      custom_value2: text
+      custom_value3: text
+      custom_value4: text
+      is_date_based: boolean
+      calculated_start_date: text
+      invoice_documents: boolean
+      created_at: number
+      updated_at: number
+      archived_at: number
+      hash: text
+      meta: record
+      status_id: text
+      status_order: number
+      status_sort_order: number
+      tags: list
+  create_task:
+    label: "Create a task"
+    description: "Adds a task - work done for a client or a project, with its time when given."
+    write: true
+    method: POST
+    path: "/api/v1/tasks"
+    inputs:
+      - { name: description, label: "What was done", required: true }
+      - { name: client_id, label: "The client's id" }
+      - { name: project_id, label: "The project's id" }
+      - { name: time_log, label: "The time worked: a JSON list of [start, end] Unix times, as text" }
+      - { name: due_date, label: "When it is due (YYYY-MM-DD)" }
+    send:
+      description: "{{ input.description }}"
+      client_id: "{{ input.client_id }}"
+      project_id: "{{ input.project_id }}"
+      time_log: "{{ input.time_log }}"
+      due_date: "{{ input.due_date }}"
+    result: "has(value.data) ? value.data : value"
+    output: *task
+  list_recurring_invoices:
+    label: "Find recurring invoices"
+    description: "Invoices sent again and again, all of them or those of a client or matching some words."
+    method: GET
+    path: "/api/v1/recurring_invoices"
+    inputs:
+      - { name: sort, label: "The order, such as id|desc or number|asc" }
+      - { name: client_id, label: "Only this client's (an id)" }
+      - { name: filter, label: "Only those matching these words" }
+    query:
+      sort: "{{ input.sort }}"
+      client_id: "{{ input.client_id }}"
+      filter: "{{ input.filter }}"
+      per_page: "100"
+    items: value.data
+    next: "size(value.data) < 100 ? null : {'page': (page == null ? 1 : int(page['page'])) + 1}"
+    output:
+      id: text
+      user_id: text
+      assigned_user_id: text
+      client_id: text
+      status_id: text
+      frequency_id: number
+      remaining_cycles: number
+      number: text
+      po_number: text
+      terms: text
+      public_notes: text
+      private_notes: text
+      footer: text
+      custom_value1: text
+      custom_value2: text
+      custom_value3: text
+      custom_value4: text
+      tax_name1: text
+      tax_name2: text
+      tax_rate1: number
+      tax_rate2: number
+      tax_name3: text
+      tax_rate3: number
+      total_taxes: number
+      line_items: record
+      amount: number
+      balance: number
+      paid_to_date: number
+      discount: number
+      partial: number
+      is_amount_discount: boolean
+      is_deleted: boolean
+      uses_inclusive_taxes: boolean
+      date: text
+      last_sent_date: text
+      next_send_date: text
+      partial_due_date: text
+      due_date: text
+      settings: record
+      last_viewed: number
+      updated_at: number
+      archived_at: number
+      custom_surcharge1: number
+      custom_surcharge2: number
+      custom_surcharge3: number
+      custom_surcharge4: number
+      custom_surcharge_tax1: boolean
+      custom_surcharge_tax2: boolean
+      custom_surcharge_tax3: boolean
+      custom_surcharge_tax4: boolean
+      location_id: text
+      auto_bill: text
+      auto_bill_enabled: boolean
+      design_id: text
+      due_date_days: number
+      e_invoice: record
+      exchange_rate: number
+      next_send_date_client: text
+      project_id: text
+      vendor_id: text
+triggers:
+  new_invoice:
+    label: A new invoice
+    description: Each invoice made, the newest asked for every few minutes.
+    inputs:
+      - { name: client_id, label: "Only this client's (an id)" }
+    poll:
+      action: list_invoices
+      input: { client_id: "{{ input.client_id }}", sort: "id|desc" }
+      newest_first: true
+      id: item.id
+      every: 5m
+  new_payment:
+    label: A new payment
+    description: Each payment recorded or received, the newest asked for every few minutes.
+    poll:
+      action: list_payments
+      input: { sort: "id|desc" }
+      newest_first: true
+      id: item.id
+      every: 5m
+  new_client:
+    label: A new client
+    description: Each client added, the newest asked for every few minutes.
+    poll:
+      action: list_clients
+      input: { sort: "id|desc" }
+      newest_first: true
+      id: item.id
+      every: 5m

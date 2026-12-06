@@ -1,0 +1,61 @@
+format: 2
+name: Answer new questions in your Discourse forum from your docs, marked as an AI draft
+description: >-
+  Each new topic in your forum's help categories is answered within a minute from your documentation, kept in a
+  Qdrant collection: the question is matched to the closest passages, a model answers from those alone, and the
+  answer is posted as a reply that says it was drafted by an AI agent and which pages it rests on - so the person
+  asking gets help at once and knows what it is, and your team corrects or confirms it. When the docs hold no answer,
+  nothing is posted and the topic waits for a person as before. Needs: a Discourse credential called discourse (an
+  API key for a bot user), a Qdrant credential called vectors with your docs in a docs collection (see "Keep
+  documents for answers"), and an AI credential called model.
+category: Support
+trigger:
+  discourse: { when: new_topic, credential: discourse }
+# What a test runs on: a topic as this trigger gives it.
+sample:
+  id: 503
+  title: How do I export last month's orders as a CSV?
+  slug: how-do-i-export-last-months-orders-as-a-csv
+  category_id: 4
+  posts_count: 1
+  created_at: "2026-12-04T09:12:00.000Z"
+  last_poster_username: mei_t
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the categories answered (their ids, in each category's address).
+      categories: "{{ [4, 7] }}"
+  - where: "{{ And(category_id in steps.settings.categories, posts_count = 1) }}"
+  - name: topic
+    discourse: { action: get_topic, credential: discourse, id: "{{ id }}" }
+    retry: { attempts: 3, wait: 15s }
+  - name: question
+    set:
+      text: >-
+        {{ title & Char(10) & Left(regex_replace(Coalesce(First(steps.topic.post_stream.posts).cooked, ""), "<[^>]+>", " "), 3000) }}
+  - name: answer
+    ask_documents:
+      store: qdrant
+      credential: vectors
+      collection: docs
+      embed_with: model
+      question: "{{ steps.question.text }}"
+      top_k: 5
+      min_score: 0.35
+      instructions: >-
+        You answer a question in a product's community forum. Use the passages only; if they do not answer it, say
+        you cannot. Steps as a numbered list when there are steps. Friendly, plain words, no greeting.
+      max_tokens: 700
+    retry: { attempts: 2, wait: 30s }
+  - where: "{{ And(steps.answer.answered, Not(IsBlank(steps.answer.text))) }}"
+  - name: replied
+    discourse:
+      action: reply
+      credential: discourse
+      topic_id: "{{ id }}"
+      raw: >-
+        {{ steps.answer.text & Char(10) & Char(10) & "---" & Char(10) & "_Drafted by an AI agent from our docs" &
+        If(CountRows(Filter(Coalesce(steps.answer.sources, []), cited)) = 0, "",
+        ": " & Concat(Distinct(ForAll(Filter(Coalesce(steps.answer.sources, []), cited) As s, Coalesce(s.metadata.title, s.source)), Value), Value, ", ")) &
+        ". A person from the team will confirm or correct it._" }}
+    retry: { attempts: 3, wait: 30s }

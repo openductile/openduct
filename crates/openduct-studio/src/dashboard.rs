@@ -89,6 +89,36 @@ fn alert(key: String, level: &str, title: String, detail: String, label: &str, p
     json!({ "key": key, "level": level, "title": title, "detail": detail, "action": { "label": label, "path": path } })
 }
 
+/// The alert for a workflow that is on and should have started a run by now and has not: its schedule's time
+/// passed, or the longest it is expected to go between runs (`expect_run_every`). Counted from its last run, or -
+/// never having run - from when it was last saved or turned on.
+fn not_started(w: &WorkflowRecord, definition: &Value, last_at: Option<i64>, now: i64) -> Option<Value> {
+    let workflow = openduct_flow::Workflow::from_json(definition, Some(&w.id)).ok()?;
+    let expect = openduct_flow::watch::expected(definition.get("expect_run_every")).ok()?;
+    let saved = i64::try_from(w.updated).unwrap_or(0).saturating_mul(1000);
+    let since = last_at.unwrap_or(0).max(saved);
+    let late = openduct_flow::watch::late(&workflow.trigger, expect, since, now)?;
+    let due = openduct_flow::runner::iso(late.due);
+    let before = match last_at {
+        Some(t) => format!("Its last run started {}.", openduct_flow::runner::iso(t)),
+        None => "It has not run yet.".to_owned(),
+    };
+    let detail = if late.scheduled {
+        format!("Its schedule had a run due {due}, and none started. {before}")
+    } else {
+        format!("It is expected to run at least every so often, and the latest was due by {due}. {before}")
+    };
+    Some(alert(
+        // The time is in the key: a workflow still stopped at its next due time is said again.
+        format!("not-started/{}/{}", w.id, late.due),
+        "critical",
+        format!("{} did not start when it should have", w.name),
+        detail,
+        "Open it",
+        format!("/workflows/{}", w.id),
+    ))
+}
+
 /// How a workspace is doing over `range`, and what needs its people.
 async fn summary(state: &State, workspace: &str, range: Range, admin: bool) -> Value {
     let now = now_ms();
@@ -117,14 +147,15 @@ async fn summary(state: &State, workspace: &str, range: Range, admin: bool) -> V
     let buckets = usize::try_from(range.ms / range.bucket_ms).unwrap_or(1).max(1);
     let mut by_bucket = vec![[0u64; 3]; buckets];
     let (mut done, mut failed, mut skipped, mut waiting_all, mut never) = (0u64, 0u64, 0u64, 0u64, 0u64);
+    let mut saved_all = 0u64; // time saved: what the runs that ended well saved people, in milliseconds
     let mut per_workflow = Vec::with_capacity(workflows.len());
     let mut recent: Vec<Value> = Vec::new();
     let mut alerts: Vec<Value> = Vec::new();
     for w in &workflows {
-        let runs = last(state, &w.id, Topics::of(&w.id).runs, MEASURED, 0)
-            .await
-            .map(|found| runs_of(&found))
-            .unwrap_or_default();
+        let history = last(state, &w.id, Topics::of(&w.id).runs, MEASURED, 0).await;
+        // A history that could not be read says nothing about whether the workflow ran.
+        let history_read = history.is_ok();
+        let runs = history.map(|found| runs_of(&found)).unwrap_or_default();
         if runs.is_empty() {
             never += 1;
         }
@@ -138,14 +169,17 @@ async fn summary(state: &State, workspace: &str, range: Range, admin: bool) -> V
         .await
         .map_or(0, |found| u64::try_from(found.len()).unwrap_or(0));
         waiting_all += waiting;
-        let (mut w_runs, mut w_failed) = (0u64, 0u64);
+        let (mut w_runs, mut w_failed, mut w_saved) = (0u64, 0u64, 0u64);
+        let hidden = crate::run_views::hides(&crate::workflows::definition_of(state, w).await);
         // Newest first, as the history gives them.
         for run in &runs {
             let when = at(run, "/at").as_i64().unwrap_or(0);
-            if when < from {
+            // installation: a scheduled time not run while runs were held is no run.
+            if when < from || at(run, "/status") == "held" {
                 continue;
             }
             w_runs += 1;
+            w_saved = w_saved.saturating_add(at(run, "/saved_ms").as_u64().unwrap_or(0));
             let column = match at(run, "/status").as_str() {
                 Some("done") => {
                     done += 1;
@@ -169,7 +203,7 @@ async fn summary(state: &State, workspace: &str, range: Range, admin: bool) -> V
             {
                 *c += 1;
             }
-            let mut shown = run.clone();
+            let mut shown = crate::run_views::shown(run.clone(), hidden);
             if let Some(fields) = shown.as_object_mut() {
                 fields.remove("steps");
                 fields.remove("event");
@@ -178,9 +212,10 @@ async fn summary(state: &State, workspace: &str, range: Range, admin: bool) -> V
             recent.push(shown);
         }
         let latest = runs.first();
+        saved_all = saved_all.saturating_add(w_saved);
         per_workflow.push(json!({
             "id": w.id, "name": w.name, "active": w.active,
-            "runs": w_runs, "failed": w_failed, "waiting": waiting,
+            "runs": w_runs, "failed": w_failed, "waiting": waiting, "time_saved_ms": w_saved,
             "last_at": latest.and_then(|r| at(r, "/at").as_i64()),
             "last_status": latest.and_then(|r| at(r, "/status").as_str()),
         }));
@@ -215,6 +250,13 @@ async fn summary(state: &State, workspace: &str, range: Range, admin: bool) -> V
         let mut named = BTreeSet::new();
         if let Some(definition) = state.model.definition(&w.workspace, &w.hash).await {
             credentials_named(&definition, &mut named);
+            let last_at = latest.and_then(|r| at(r, "/at").as_i64());
+            if w.active
+                && history_read
+                && let Some(found) = not_started(w, &definition, last_at, now)
+            {
+                alerts.push(found);
+            }
         }
         for missing in named.difference(&credentials) {
             alerts.push(alert(
@@ -277,6 +319,7 @@ async fn summary(state: &State, workspace: &str, range: Range, admin: bool) -> V
             "buckets": by_bucket.iter().map(|b| json!({ "done": b[0], "failed": b[1], "skipped": b[2] })).collect::<Vec<_>>(),
         },
         "success_percent": success,
+        "time_saved_ms": saved_all,
         "waiting": waiting_all,
         "per_workflow": per_workflow,
         "recent": bad,
@@ -339,6 +382,7 @@ pub(crate) async fn overview(state: &State, call: &Call) -> Answer {
             "health": at(&s, "/health"),
             "workflows": at(&s, "/workflows"),
             "runs": { "total": at(&s, "/runs/total"), "failed": at(&s, "/runs/failed") },
+            "time_saved_ms": at(&s, "/time_saved_ms"),
             "success_percent": at(&s, "/success_percent"),
             "waiting": at(&s, "/waiting"),
             "alerts": at(&s, "/alerts"),
@@ -367,6 +411,57 @@ pub(crate) async fn overview(state: &State, call: &Call) -> Answer {
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+
+    fn record(updated: u64) -> WorkflowRecord {
+        serde_json::from_value(json!({
+            "schema": 1, "id": "w1", "workspace": "ws", "environment": "production", "name": "Nightly export",
+            "version": 1, "hash": "h", "active": true, "hook": "x", "created": updated, "updated": updated,
+            "by": "u",
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn a_workflow_that_should_have_started_and_did_not_is_an_alert() {
+        // Friday 27 November 2026, 10:00 UTC.
+        let now: i64 = 1_795_773_600_000;
+        let hour = 3_600_000;
+        let nightly = json!({
+            "name": "Nightly export", "steps": [],
+            "trigger": { "schedule": { "every": "day", "at": "02:00", "timezone": "UTC" } },
+        });
+        // Saved two days ago, last ran yesterday at 02:00: today's 02:00 run never started.
+        let w = record(u64::try_from((now - 56 * hour) / 1000).unwrap());
+        let found = not_started(&w, &nightly, Some(now - 32 * hour), now).unwrap();
+        assert_eq!(found["level"], "critical");
+        assert_eq!(found["title"], "Nightly export did not start when it should have");
+        assert_eq!(
+            found["detail"],
+            "Its schedule had a run due 2026-11-27T02:00:00Z, and none started. \
+             Its last run started 2026-11-26T02:00:00Z."
+        );
+        assert_eq!(found["key"], format!("not-started/w1/{}", now - 8 * hour));
+        // It ran today at 02:00: nothing to say.
+        assert!(not_started(&w, &nightly, Some(now - 8 * hour + 900), now).is_none());
+        // Saved an hour ago, never ran: its first run is not due yet.
+        let fresh = record(u64::try_from((now - hour) / 1000).unwrap());
+        assert!(not_started(&fresh, &nightly, None, now).is_none());
+
+        // A webhook says nothing by itself; with `expect_run_every` a quiet day too long is said.
+        let hook = json!({ "name": "Orders in", "trigger": { "webhook": {} }, "steps": [] });
+        assert!(not_started(&w, &hook, Some(now - 40 * hour), now).is_none());
+        let mut expecting = hook.clone();
+        expecting["expect_run_every"] = json!("1d");
+        let found = not_started(&w, &expecting, Some(now - 40 * hour), now).unwrap();
+        assert!(
+            found["detail"]
+                .as_str()
+                .unwrap()
+                .contains("due by 2026-11-26T18:00:00Z"),
+            "{found}"
+        );
+        assert!(not_started(&w, &expecting, Some(now - 20 * hour), now).is_none());
+    }
 
     #[test]
     fn every_credential_a_definition_names_is_found_wherever_its_step_is() {

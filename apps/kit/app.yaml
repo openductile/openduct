@@ -1,0 +1,420 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Kit (formerly ConvertKit): hosts, paths and fields from Kit's API description,
+# https://developers.kit.com/api-reference/v4.json (Kit API 4.0, OpenAPI 3.0; fetched 2026-11-28), and for the trigger
+# its pages on webhooks under https://developers.kit.com/webhooks/. They state no licence, so the labels and
+# descriptions here are our own words. Written by hand after `openduct app from-openapi` showed the operations.
+format: 2
+app: kit
+name: Kit
+category: email
+description: Subscribers, tags, forms, sequences and broadcasts in Kit (formerly ConvertKit).
+docs: https://developers.kit.com/api-reference/overview
+hosts: [api.kit.com]
+base_url: https://api.kit.com/v4
+sign_in:
+  - id: kit
+    label: An API key
+    fields:
+      - { name: api_key, label: "The API key (a V4 key, from the developer settings of your Kit account)", secret: true }
+    headers: { X-Kit-Api-Key: '{{ credential.api_key }}' }
+  - id: kit_oauth
+    label: Sign in with Kit
+    oauth2:
+      authorize: https://api.kit.com/v4/oauth/authorize
+      token: https://api.kit.com/v4/oauth/token
+      scopes: [public]
+    headers: { Authorization: 'Bearer {{ credential.access_token }}' }
+# Kit answers a refusal with a list of sentences.
+error: "status < 400 ? null : (type(value) == map && has(value.errors) ? value.errors.join('; ') : null)"
+actions:
+  get_account:
+    label: Look up the account
+    description: The Kit account the credential belongs to - its name, plan, main address and time zone - and its user.
+    method: GET
+    path: /account
+    output: { user: record, account: record }
+  list_subscribers:
+    label: List subscribers
+    description: >-
+      The account's subscribers - the active ones unless another status is asked for - or the one with an exact email
+      address, or those made or changed between two dates.
+    method: GET
+    path: /subscribers
+    inputs:
+      - { name: email_address, label: "Only the subscriber with exactly this email" }
+      - { name: status, label: "Which: active (when empty), inactive, bounced, complained, cancelled or all" }
+      - { name: created_after, label: "Only those made after this day (yyyy-mm-dd)" }
+      - { name: created_before, label: "Only those made before this day (yyyy-mm-dd)" }
+      - { name: updated_after, label: "Only those changed after this day (yyyy-mm-dd)" }
+      - { name: updated_before, label: "Only those changed before this day (yyyy-mm-dd)" }
+      - { name: include, label: "More about each, with commas: attribution, tags, location, canceled_at" }
+      - { name: sort_field, label: "Order by: id (when empty), created_at, updated_at or cancelled_at" }
+      - { name: sort_order, label: "asc or desc" }
+    query:
+      email_address: '{{ input.email_address }}'
+      status: '{{ input.status }}'
+      created_after: '{{ input.created_after }}'
+      created_before: '{{ input.created_before }}'
+      updated_after: '{{ input.updated_after }}'
+      updated_before: '{{ input.updated_before }}'
+      include: '{{ input.include }}'
+      sort_field: '{{ input.sort_field }}'
+      sort_order: '{{ input.sort_order }}'
+      per_page: "500"
+    items: value.subscribers
+    next: &next "value.pagination.has_next_page ? {'after': value.pagination.end_cursor} : null"
+    max_pages: 20
+    output: &subscriber { id: number, first_name: text, email_address: text, state: text, created_at: text, fields: record, tags: list, location: record, attribution: record, canceled_at: text }
+  get_subscriber:
+    label: Look up a subscriber
+    description: One subscriber by id, with their name, email, state and the values of their custom fields.
+    method: GET
+    path: '/subscribers/{{ input.subscriber_id }}'
+    inputs: [{ name: subscriber_id, label: "The subscriber's id", required: true }]
+    result: value.subscriber
+    output: *subscriber
+  save_subscriber:
+    label: Add or change a subscriber
+    description: >-
+      A subscriber made with this email address, or - when one is there already - their first name and custom fields
+      changed. A custom field must exist in the account before a value is given for it.
+    write: true
+    method: POST
+    path: /subscribers
+    inputs:
+      - { name: email_address, label: Email, required: true }
+      - { name: first_name, label: First name }
+      - { name: state, label: "Their state when new: active (when empty), cancelled, bounced, complained or inactive" }
+      - { name: fields, label: "Custom field values (as JSON), such as {\"last_name\": \"Lee\"}", kind: record }
+    send:
+      email_address: '{{ input.email_address }}'
+      first_name: '{{ input.first_name }}'
+      state: '{{ input.state }}'
+      fields: '{{ input.fields }}'
+    result: value.subscriber
+    output: *subscriber
+  update_subscriber:
+    label: Change a subscriber
+    description: A subscriber's email address, first name or custom field values changed, by id.
+    write: true
+    method: PUT
+    path: '/subscribers/{{ input.subscriber_id }}'
+    inputs:
+      - { name: subscriber_id, label: "The subscriber's id", required: true }
+      - { name: email_address, label: "Their email (the same one, or a new one)", required: true }
+      - { name: first_name, label: First name }
+      - { name: fields, label: "Custom field values (as JSON), such as {\"last_name\": \"Lee\"}", kind: record }
+    send:
+      email_address: '{{ input.email_address }}'
+      first_name: '{{ input.first_name }}'
+      fields: '{{ input.fields }}'
+    result: value.subscriber
+    output: *subscriber
+  unsubscribe_subscriber:
+    label: Unsubscribe a subscriber
+    description: >-
+      The subscriber gets no more emails, as if they had clicked unsubscribe themselves; their record, history and
+      tags stay.
+    write: true
+    method: POST
+    path: '/subscribers/{{ input.subscriber_id }}/unsubscribe'
+    body: none
+    inputs: [{ name: subscriber_id, label: "The subscriber's id", required: true }]
+    result: "{'unsubscribed': true}"
+    output: { unsubscribed: boolean }
+  list_subscriber_tags:
+    label: List a subscriber's tags
+    description: The tags a subscriber has now, with when each was given.
+    method: GET
+    path: '/subscribers/{{ input.subscriber_id }}/tags'
+    inputs: [{ name: subscriber_id, label: "The subscriber's id", required: true }]
+    query: { per_page: "500" }
+    items: value.tags
+    next: *next
+    output: { id: number, name: text, tagged_at: text }
+  list_tags:
+    label: List tags
+    description: Every tag of the account, with how many subscribers have each.
+    method: GET
+    path: /tags
+    query: { include: subscriber_count, per_page: "500" }
+    items: value.tags
+    next: *next
+    output: { id: number, name: text, created_at: text, subscriber_count: number }
+  create_tag:
+    label: Add a tag
+    description: A tag made with this name; when one of that name is there already, Kit gives that one back.
+    write: true
+    method: POST
+    path: /tags
+    inputs: [{ name: name, label: "The tag's name", required: true }]
+    send: { name: '{{ input.name }}' }
+    result: value.tag
+    output: { id: number, name: text, created_at: text }
+  tag_subscriber:
+    label: Tag a subscriber
+    description: A tag given to the subscriber with this email address, who must be in the account already.
+    write: true
+    method: POST
+    path: '/tags/{{ input.tag_id }}/subscribers'
+    inputs:
+      - { name: tag_id, label: "The tag's id", required: true }
+      - { name: email_address, label: "The subscriber's email", required: true }
+    send: { email_address: '{{ input.email_address }}' }
+    result: value.subscriber
+    output: &tagged { id: number, first_name: text, email_address: text, state: text, created_at: text, tagged_at: text, fields: record }
+  untag_subscriber:
+    label: Take a tag off a subscriber
+    description: The tag removed from the subscriber with this email address; they stay in the account with their other tags.
+    write: true
+    method: DELETE
+    path: '/tags/{{ input.tag_id }}/subscribers'
+    inputs:
+      - { name: tag_id, label: "The tag's id", required: true }
+      - { name: email_address, label: "The subscriber's email", required: true }
+    query: { email_address: '{{ input.email_address }}' }
+    result: "{'removed': true}"
+    output: { removed: boolean }
+  list_tag_subscribers:
+    label: List a tag's subscribers
+    description: The subscribers who have a tag - the active ones unless another status is asked for - with when each got it.
+    method: GET
+    path: '/tags/{{ input.tag_id }}/subscribers'
+    inputs:
+      - { name: tag_id, label: "The tag's id", required: true }
+      - { name: status, label: "Which: active (when empty), inactive, bounced, complained, cancelled or all" }
+      - { name: tagged_after, label: "Only those tagged after this day (yyyy-mm-dd)" }
+      - { name: tagged_before, label: "Only those tagged before this day (yyyy-mm-dd)" }
+    query:
+      status: '{{ input.status }}'
+      tagged_after: '{{ input.tagged_after }}'
+      tagged_before: '{{ input.tagged_before }}'
+      per_page: "500"
+    items: value.subscribers
+    next: *next
+    max_pages: 20
+    output: *tagged
+  list_forms:
+    label: List forms and landing pages
+    description: The account's sign-up forms and landing pages, with how many subscribers each has.
+    method: GET
+    path: /forms
+    inputs:
+      - { name: type, label: "Only: embed (forms) or hosted (landing pages)" }
+      - { name: status, label: "Which: active (when empty), archived, trashed or all" }
+    query: { type: '{{ input.type }}', status: '{{ input.status }}', include: subscriber_count, per_page: "500" }
+    items: value.forms
+    next: *next
+    output: { id: number, name: text, created_at: text, type: text, format: text, embed_js: text, embed_url: text, archived: boolean, uid: text, subscriber_count: number }
+  add_to_form:
+    label: Add a subscriber to a form
+    description: >-
+      The subscriber with this email address, who must be in the account already, joins a form as if they had filled
+      it in - which may send the form's confirmation email.
+    write: true
+    method: POST
+    path: '/forms/{{ input.form_id }}/subscribers'
+    inputs:
+      - { name: form_id, label: "The form's id", required: true }
+      - { name: email_address, label: "The subscriber's email", required: true }
+      - { name: referrer, label: "The page they came from (a web address)" }
+    send: { email_address: '{{ input.email_address }}', referrer: '{{ input.referrer }}' }
+    result: value.subscriber
+    output: { id: number, first_name: text, email_address: text, state: text, created_at: text, added_at: text, fields: record, referrer: text, referrer_utm_parameters: record }
+  list_sequences:
+    label: List sequences
+    description: The account's sequences - sets of emails a subscriber gets one after another - with their sending days and hour.
+    method: GET
+    path: /sequences
+    query: { per_page: "500" }
+    items: value.sequences
+    next: *next
+    output: { id: number, name: text, hold: boolean, repeat: boolean, created_at: text, updated_at: text, email_address: text, email_template_id: number, send_days: list, send_hour: number, time_zone: text, active: boolean, email_count: number, subscriber_count: number }
+  add_to_sequence:
+    label: Add a subscriber to a sequence
+    description: The subscriber with this email address, who must be in the account already, starts getting a sequence's emails.
+    write: true
+    method: POST
+    path: '/sequences/{{ input.sequence_id }}/subscribers'
+    inputs:
+      - { name: sequence_id, label: "The sequence's id", required: true }
+      - { name: email_address, label: "The subscriber's email", required: true }
+    send: { email_address: '{{ input.email_address }}' }
+    result: value.subscriber
+    output: { id: number, first_name: text, email_address: text, state: text, created_at: text, added_at: text, fields: record }
+  list_broadcasts:
+    label: List broadcasts
+    description: The account's broadcasts - one-off emails to all or some subscribers - of any status or one, or sent between two days.
+    method: GET
+    path: /broadcasts
+    inputs:
+      - { name: status, label: "Only: draft, scheduled, sending, completed or aborted" }
+      - { name: sent_after, label: "Only those sent after this day (yyyy-mm-dd)" }
+      - { name: sent_before, label: "Only those sent before this day (yyyy-mm-dd)" }
+      - { name: slim, label: "Leave out each one's content and who it goes to (faster)", kind: boolean }
+    query:
+      status: '{{ input.status }}'
+      sent_after: '{{ input.sent_after }}'
+      sent_before: '{{ input.sent_before }}'
+      slim: '{{ input.slim }}'
+      per_page: "500"
+    items: value.broadcasts
+    next: *next
+    output: &broadcast { id: number, publication_id: number, created_at: text, subject: text, preview_text: text, description: text, content: text, public: boolean, published_at: text, send_at: text, thumbnail_alt: text, thumbnail_url: text, public_url: text, email_address: text, email_template: record, subscriber_filter: list, status: text }
+  get_broadcast:
+    label: Look up a broadcast
+    description: One broadcast with its subject, content, who it goes to and when it is sent.
+    method: GET
+    path: '/broadcasts/{{ input.broadcast_id }}'
+    inputs: [{ name: broadcast_id, label: "The broadcast's id", required: true }]
+    result: value.broadcast
+    output: *broadcast
+  create_broadcast:
+    label: Write a broadcast
+    description: >-
+      A broadcast saved as a draft, or - with a sending time - scheduled to go to all subscribers or to those of some
+      tags or segments. It can also be published to the web.
+    write: true
+    method: POST
+    path: /broadcasts
+    inputs:
+      - { name: subject, label: Subject, required: true }
+      - { name: content, label: "The email (HTML)", required: true }
+      - { name: preview_text, label: "The preview line shown in an inbox" }
+      - { name: description, label: "A note for yourself about it" }
+      - { name: send_at, label: "When to send it (ISO 8601, such as 2026-12-01T09:00:00Z); a draft when empty" }
+      - { name: public, label: "Publish it to the web too", kind: boolean }
+      - { name: published_at, label: "The date shown on the web (ISO 8601)" }
+      - { name: email_address, label: "The sending address (the account's default when empty)" }
+      - { name: email_template_id, label: "The email template's id", kind: number }
+      - { name: thumbnail_url, label: "A picture for its web page (a web address)" }
+      - { name: thumbnail_alt, label: "The picture's description" }
+      - name: subscriber_filter
+        label: "Who gets it (as JSON), such as [{\"all\": [{\"type\": \"tag\", \"ids\": [42]}], \"any\": [], \"none\": []}]; everyone when empty"
+        kind: list
+    send:
+      subject: '{{ input.subject }}'
+      content: '{{ input.content }}'
+      preview_text: '{{ input.preview_text }}'
+      description: '{{ input.description }}'
+      send_at: '{{ input.send_at }}'
+      public: '{{ input.public }}'
+      published_at: '{{ input.published_at }}'
+      email_address: '{{ input.email_address }}'
+      email_template_id: '{{ input.email_template_id }}'
+      thumbnail_url: '{{ input.thumbnail_url }}'
+      thumbnail_alt: '{{ input.thumbnail_alt }}'
+      subscriber_filter: '{{ input.subscriber_filter }}'
+    result: value.broadcast
+    output: *broadcast
+  get_broadcast_stats:
+    label: Look up a broadcast's figures
+    description: How a broadcast did - how many got it, opened it, clicked and unsubscribed - and how far its sending is.
+    method: GET
+    path: '/broadcasts/{{ input.broadcast_id }}/stats'
+    inputs: [{ name: broadcast_id, label: "The broadcast's id", required: true }]
+    result: "{'id': value.broadcast.id, 'recipients': value.broadcast.stats.recipients, 'open_rate': value.broadcast.stats.open_rate, 'emails_opened': value.broadcast.stats.emails_opened, 'click_rate': value.broadcast.stats.click_rate, 'total_clicks': value.broadcast.stats.total_clicks, 'unsubscribe_rate': value.broadcast.stats.unsubscribe_rate, 'unsubscribes': value.broadcast.stats.unsubscribes, 'status': value.broadcast.stats.status, 'progress': value.broadcast.stats.progress}"
+    output: { id: number, recipients: number, open_rate: number, emails_opened: number, click_rate: number, total_clicks: number, unsubscribe_rate: number, unsubscribes: number, status: text, progress: number }
+  list_custom_fields:
+    label: List custom fields
+    description: The extra fields the account keeps for each subscriber, with the key each is filled in by.
+    method: GET
+    path: /custom_fields
+    query: { per_page: "500" }
+    items: value.custom_fields
+    next: *next
+    output: &field { id: number, name: text, key: text, label: text }
+  create_custom_field:
+    label: Add a custom field
+    description: A new field every subscriber can have a value for, such as a last name or a company.
+    write: true
+    method: POST
+    path: /custom_fields
+    inputs: [{ name: label, label: "The field's name, as people see it", required: true }]
+    send: { label: '{{ input.label }}' }
+    result: value.custom_field
+    output: *field
+  list_segments:
+    label: List segments
+    description: The account's segments - saved groups of subscribers, made in Kit itself - for sending a broadcast to.
+    method: GET
+    path: /segments
+    query: { per_page: "500" }
+    items: value.segments
+    next: *next
+    output: { id: number, name: text, created_at: text }
+  list_purchases:
+    label: List purchases
+    description: The purchases recorded in the account, with who bought, the amounts and the products. Kit lets only a sign-in with Kit read them, not an API key.
+    method: GET
+    path: /purchases
+    query: { per_page: "500" }
+    items: value.purchases
+    next: *next
+    output: &purchase { id: number, transaction_id: text, subscriber_id: number, status: text, email_address: text, currency: text, transaction_time: text, subtotal: number, discount: number, tax: number, total: number, products: list, source: text }
+  create_purchase:
+    label: Record a purchase
+    description: >-
+      A purchase noted for the subscriber with this email address (made, if they are new), so it shows on their profile
+      and can start automations. Kit lets only a sign-in with Kit record one, not an API key.
+    write: true
+    method: POST
+    path: /purchases
+    inputs:
+      - { name: email_address, label: "The buyer's email", required: true }
+      - { name: transaction_id, label: "Your own id for the order", required: true }
+      - { name: status, label: "Its status, such as paid", required: true }
+      - { name: currency, label: "The currency (three letters, such as USD)", required: true }
+      - { name: transaction_time, label: "When it was bought (ISO 8601)", required: true }
+      - { name: subtotal, label: "Before tax, shipping and discount", kind: number, required: true }
+      - { name: tax, label: Tax, kind: number }
+      - { name: shipping, label: Shipping, kind: number }
+      - { name: discount, label: Discount, kind: number }
+      - { name: total, label: Total, kind: number, required: true }
+      - name: products
+        label: "What was bought (as JSON), each with name, pid (your product id), lid (your line id), quantity, unit_price and sku"
+        kind: list
+        required: true
+    send:
+      purchase:
+        email_address: '{{ input.email_address }}'
+        transaction_id: '{{ input.transaction_id }}'
+        status: '{{ input.status }}'
+        currency: '{{ input.currency }}'
+        transaction_time: '{{ input.transaction_time }}'
+        subtotal: '{{ input.subtotal }}'
+        tax: '{{ input.tax }}'
+        shipping: '{{ input.shipping }}'
+        discount: '{{ input.discount }}'
+        total: '{{ input.total }}'
+        products: '{{ input.products }}'
+    result: value.purchase
+    output: *purchase
+triggers:
+  subscriber_event:
+    label: Something happens to a subscriber
+    description: >-
+      Each event Kit sends, signed, as it happens: a new subscriber (unless other events are named), one who
+      unsubscribes, joins a form, gets a tag and more. Turning the workflow on adds a webhook endpoint to the account
+      for its address, and turning it off removes it.
+    inputs:
+      - name: events
+        label: "Which, with commas: subscriber.created (when empty), subscriber.activated, subscriber.unsubscribed, subscriber.bounced, subscriber.complained, subscriber.subscribed_to_form, subscriber.added_to_sequence, subscriber.sequence_completed, subscriber.tag_added, subscriber.tag_removed, subscriber.custom_field_value_updated, broadcast.sent, post.published"
+    webhook:
+      signature: { header: x-kit-signature, pairs: { signature: v1, time: t }, signed: "{time}.{body}", tolerance: 5m }
+      secret: webhook_secret
+      # A retry carries the same delivery_id; one delivery holds 1 to 100 events of one kind, each a run.
+      id: "string(value.delivery_id)"
+      events: "value.events.map(e, {'id': e.id, 'type': e.type, 'created': e.created, 'data': e.data})"
+      register:
+        - method: POST
+          path: /webhook_endpoints
+          send:
+            url: '{{ input.address }}'
+            events: '{{ If((input.events = Blank()), ["subscriber.created"], If(IsBlank(input.events), Blank(), ForAll(Split(input.events, ",") As e, TrimEnds(e)))) }}'
+            name: '{{ If(IsBlank(input.workflow), Blank(), "OpenDuct workflow " & input.workflow) }}'
+      # Kit makes the signing secret and says it once, in this answer.
+      keep: { webhook_secret: value.webhook_endpoint.secret, webhook_id: "string(value.webhook_endpoint.id)" }
+      unregister:
+        - { method: DELETE, path: '/webhook_endpoints/{{ input.registered.webhook_id }}' }

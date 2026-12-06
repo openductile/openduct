@@ -47,8 +47,10 @@ and finished by hand. The vendor's API reference: <https://developer.lemlist.com
 
 ## Tested
 
+Not run against a live account; tested against recorded exchanges.
+
 Recorded exchanges built from the API description's requests and answers (`tests/`), with made-up people on reserved
-domains. Not run against a live lemlist account.
+domains.
 
 ```sh
 openduct app check apps/lemlist

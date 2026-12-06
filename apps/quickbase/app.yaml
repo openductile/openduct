@@ -1,0 +1,204 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Quickbase: written by hand from Quickbase's own API description (Quickbase RESTful JSON API 1.0.0, OpenAPI 3.0.1),
+# as its developer portal carries it (https://developer.quickbase.com, the portal's api-docs 0.1.722, fetched
+# 2026-11-28). It states no licence, so the labels and descriptions are our own words.
+format: 2
+app: quickbase
+name: Quickbase
+category: database
+description: "Records of Quickbase tables - found, added, changed and removed - and an app's tables, fields and reports."
+docs: "https://developer.quickbase.com"
+hosts: [api.quickbase.com]
+base_url: "https://api.quickbase.com/v1"
+sign_in:
+  - id: quickbase
+    label: "A user token"
+    fields:
+      - { name: user_token, label: "The user token (Quickbase, My preferences, Manage my user tokens)", secret: true }
+      - { name: realm, label: "Your Quickbase address, such as example.quickbase.com" }
+    headers:
+      Authorization: 'QB-USER-TOKEN {{ credential.user_token }}'
+      QB-Realm-Hostname: '{{ credential.realm }}'
+error: >-
+  status < 400 || !has(value.message) ? null
+  : (has(value.description) && value.description != null && value.description != '' ? value.message + ': ' + value.description : value.message)
+default_action: query_records
+actions:
+  query_records:
+    label: "Find records"
+    description: "The records of a table that a Quickbase query holds for, every page; each record gives its fields by their ids."
+    method: POST
+    path: /records/query
+    inputs:
+      - &table_id { name: table_id, label: "The table's id (in its address after /db/ or /table/, such as bck7gp3q2)", required: true }
+      - { name: where, label: "Only records this Quickbase query holds for, such as {6.CT.'hello'} (all when empty)" }
+      - { name: select, label: "Only these fields: their ids, as a list such as [3, 6, 7] (the table's default columns when empty)", kind: list }
+      - { name: sort_by, label: "In what order: a list such as [{fieldId: 6, order: ASC}]", kind: list }
+    send:
+      from: '{{ input.table_id }}'
+      where: '{{ input.where }}'
+      select: '{{ input.select }}'
+      sortBy: '{{ input.sort_by }}'
+    items: value.data
+    next: "value.metadata.skip + value.metadata.numRecords < value.metadata.totalRecords ? {'options': {'skip': value.metadata.skip + value.metadata.numRecords}} : null"
+    page_in: body
+    max_pages: 50
+  upsert_records:
+    label: "Add or change records"
+    description: "Records added to a table - or, where the key field (or the merge field) matches one already there, changed."
+    write: true
+    method: POST
+    path: /records
+    inputs:
+      - *table_id
+      - name: records
+        label: "The records, as a list; each gives its fields by their ids, such as {\"6\": {value: Ann}, \"7\": {value: 10}}"
+        required: true
+        kind: list
+      - { name: merge_field_id, label: "Match records already there by this unique field (its id) rather than the key field", kind: number }
+      - { name: fields_to_return, label: "Give back these fields of each record: their ids, as a list", kind: list }
+    send:
+      to: '{{ input.table_id }}'
+      data: '{{ input.records }}'
+      mergeFieldId: '{{ input.merge_field_id }}'
+      fieldsToReturn: '{{ input.fields_to_return }}'
+    output: { metadata: record, data: list }
+  delete_records:
+    label: "Delete records"
+    description: "Every record of a table that a Quickbase query holds for, removed; says how many."
+    write: true
+    method: DELETE
+    path: /records
+    inputs:
+      - *table_id
+      - { name: where, label: "Which records: a Quickbase query such as {3.EX.'12'} (record 12) or {6.EX.'hello'}", required: true }
+    send: { from: '{{ input.table_id }}', where: '{{ input.where }}' }
+    output: { numberDeleted: number }
+  list_changes:
+    label: "List records changed since a time"
+    description: "Which records of a table were added, changed or removed after a time: their ids, when, and which of the three."
+    write: true
+    method: POST
+    path: /records/modifiedSince
+    inputs:
+      - *table_id
+      - { name: after, label: "After this time, such as 2026-11-28T09:00:00Z", required: true }
+      - { name: field_list, label: "Only changes to these fields: their ids, as a list", kind: list }
+    send: { from: '{{ input.table_id }}', after: '{{ input.after }}', fieldList: '{{ input.field_list }}', includeDetails: true }
+    items: "has(value.changes) && value.changes != null ? value.changes : []"
+    output: &change { recordId: number, timestamp: text, changeType: text }
+  run_report:
+    label: "Run a report"
+    description: "The rows of one of a table's reports, filtered and sorted as it is, every page."
+    write: true
+    method: POST
+    path: '/reports/{{ input.report_id }}/run'
+    body: none
+    inputs:
+      - *table_id
+      - &report_id { name: report_id, label: "The report's id (from List reports, or qid= in its address)", required: true }
+    query: { tableId: '{{ input.table_id }}' }
+    items: value.data
+    next: "value.metadata.skip + value.metadata.numRecords < value.metadata.totalRecords ? {'skip': string(value.metadata.skip + value.metadata.numRecords)} : null"
+    max_pages: 50
+  list_reports:
+    label: "List reports"
+    description: "The reports of a table, with their ids, kinds and what they filter by."
+    method: GET
+    path: /reports
+    inputs: [*table_id]
+    query: { tableId: '{{ input.table_id }}' }
+    items: value
+    output: &report { id: text, name: text, type: text, description: text, ownerId: number, query: record, properties: record, usedLast: text, usedCount: number }
+  get_report:
+    label: "Look up a report"
+    description: "One report of a table: its kind, columns, filter and order."
+    method: GET
+    path: '/reports/{{ input.report_id }}'
+    inputs: [*table_id, *report_id]
+    query: { tableId: '{{ input.table_id }}' }
+    output: *report
+  list_tables:
+    label: "List tables"
+    description: "The tables of an app, with their ids and what a record of each is called."
+    method: GET
+    path: /tables
+    inputs:
+      - &app_id { name: app_id, label: "The app's id (in its address after /db/ or /app/)", required: true }
+    query: { appId: '{{ input.app_id }}' }
+    items: value
+    output: &table
+      id: text
+      name: text
+      alias: text
+      description: text
+      created: text
+      updated: text
+      nextRecordId: number
+      keyFieldId: number
+      singleRecordName: text
+      pluralRecordName: text
+      spaceUsed: text
+  get_table:
+    label: "Look up a table"
+    description: "One table of an app: its name, key field and size."
+    method: GET
+    path: '/tables/{{ input.table_id }}'
+    inputs: [*app_id, *table_id]
+    query: { appId: '{{ input.app_id }}' }
+    output: *table
+  list_fields:
+    label: "List a table's fields"
+    description: "The fields of a table: each one's id (what records name it by), label and kind."
+    method: GET
+    path: /fields
+    inputs: [*table_id]
+    query: { tableId: '{{ input.table_id }}' }
+    items: value
+    output: &field { id: number, label: text, fieldType: text, mode: text, required: boolean, unique: boolean, fieldHelp: text, properties: record }
+  get_field:
+    label: "Look up a field"
+    description: "One field of a table: its label, kind and settings."
+    method: GET
+    path: '/fields/{{ input.field_id }}'
+    inputs:
+      - *table_id
+      - { name: field_id, label: "The field's id (a number)", required: true, kind: number }
+    query: { tableId: '{{ input.table_id }}' }
+    output: *field
+  get_app:
+    label: "Look up an app"
+    description: "An app's name, description, time zone and when it was made and last changed."
+    method: GET
+    path: '/apps/{{ input.app_id }}'
+    inputs: [*app_id]
+    output: { id: text, name: text, description: text, created: text, updated: text, dateFormat: text, timeZone: text, variables: list }
+triggers:
+  new_record:
+    label: "A new record"
+    description: "Each record added to a table, asked for every few minutes; a run gets the record's id and when."
+    inputs: [*table_id]
+    poll:
+      method: POST
+      path: /records/modifiedSince
+      send: &since
+        from: '{{ input.table_id }}'
+        after: '{{ If((input.cursor = Blank()), input.now, If(IsBlank(input.cursor), Blank(), Text(DateAdd(DateTimeValue(input.cursor), -2, "minutes")))) }}'
+        includeDetails: true
+      items: "has(value.changes) && value.changes != null ? value.changes.filter(c, c.changeType == 'CREATE') : []"
+      id: "string(item.recordId)"
+      cursor: input.now
+      every: 5m
+  record_changed:
+    label: "A record added, changed or removed"
+    description: "Each change to a table's records, asked for every few minutes; a run gets the record's id, when, and which kind of change."
+    inputs: [*table_id]
+    poll:
+      method: POST
+      path: /records/modifiedSince
+      send: *since
+      items: "has(value.changes) && value.changes != null ? value.changes : []"
+      id: "string(item.recordId) + '@' + item.timestamp"
+      cursor: input.now
+      every: 5m

@@ -1,0 +1,148 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Smartcar: written by hand from Smartcar's Vehicle API v3 description (https://smartcar.com/docs/specs/full-vehicle.yaml,
+# "Smartcar Vehicle API (Complete)" 3.0.0, read 2026-12-04) - the server https://vehicle.api.smartcar.com/v3; GET
+# /connections (filter[...], page[number], page[size], meta.totalCount), GET /vehicles/{id}, GET /vehicles/{id}/signals
+# and /signals/{code} with the sc-user-id header; POST /vehicles/{id}/commands/charge/start, charge/stop,
+# security/lock and security/unlock; refusals as {errors: [{status, type, code, title, detail}]} - and its application
+# access token ("Application Access Token", https://smartcar.com/docs/api-reference/authorization/request-access-token.md:
+# the client credentials grant at https://iam.smartcar.com/oauth2/token, valid an hour).
+format: 2
+app: smartcar
+name: Smartcar
+category: mobility
+description: "Connected cars through Smartcar: the vehicles connected to your application with their owners and health, each vehicle's make and model, its signals read - battery charge and range, whether it is plugged in or charging, odometer, location, fuel and more - charging started and stopped, doors locked and unlocked, and a run for each vehicle connected or whose connection changes."
+docs: https://smartcar.com/docs/api-reference/intro
+hosts: [vehicle.api.smartcar.com, iam.smartcar.com]
+base_url: "https://vehicle.api.smartcar.com/v3"
+sign_in:
+  - id: smartcar
+    label: Your application's API credentials
+    fields:
+      - { name: client_id, label: "Client ID (Smartcar Dashboard → your application → API Credentials)" }
+      - { name: client_secret, label: "Client secret", secret: true }
+    oauth2: { grant: client_credentials, token: "https://iam.smartcar.com/oauth2/token" }
+    headers: { Authorization: "Bearer {{ credential.access_token }}" }
+# Smartcar refuses with {errors: [{status, type, code, title, detail}]}.
+error: >-
+  status >= 400 && type(value) == map && has(value.errors) && type(value.errors) == list && size(value.errors) > 0
+  ? value.errors.map(e, (has(e.code) ? string(e.code) + ': ' : '') + (has(e.detail) ? string(e.detail) : (has(e.title) ? string(e.title) : ''))).join('; ')
+  : null
+actions:
+  list_connections:
+    label: List connected vehicles
+    description: >-
+      The vehicles connected to your application, newest first - all, one owner's, one vehicle's, or those whose
+      connection is ACTIVE, DEGRADED or DISABLED (the owner must sign in again) - each with the vehicle's id, make,
+      model, year and powertrain, the owner's user id (the one reading a vehicle's signals needs), the permissions
+      granted and the connection's health; up to 1,000.
+    method: GET
+    path: /connections
+    inputs:
+      - { name: user_id, label: "Only this owner's (their user id)" }
+      - { name: vehicle_id, label: "Only this vehicle's" }
+      - { name: status, label: "Only connections that are ACTIVE, DEGRADED or DISABLED" }
+      - { name: simulated, label: "Simulated vehicles instead of live ones", kind: boolean }
+    query:
+      "filter[userId]": "{{ input.user_id }}"
+      "filter[vehicleId]": "{{ input.vehicle_id }}"
+      "filter[status.name]": "{{ input.status }}"
+      "filter[vehicle.mode]": '{{ If(Coalesce(input.simulated, false), "simulated", Blank()) }}'
+      "page[size]": "50"
+      "page[number]": "1"
+    items: "has(value.data) ? value.data : []"
+    next: "has(value.meta) && value.meta.pageNumber * value.meta.pageSize < value.meta.totalCount ? {'page[number]': string(value.meta.pageNumber + 1)} : null"
+    max_pages: 20
+    output: { id: text, attributes: record, relationships: record, meta: record }
+  get_vehicle:
+    label: Get a vehicle
+    description: "One vehicle: its make, model, year, powertrain (BEV, PHEV, HEV, ICE) and whether it is live or simulated."
+    method: GET
+    path: "/vehicles/{{ input.vehicle_id }}"
+    inputs:
+      - &vehicle { name: vehicle_id, label: "The vehicle's id (from List connected vehicles)", required: true }
+    result: value.data
+    output: { id: text, attributes: record }
+  read_signals:
+    label: Read a vehicle's signals
+    description: >-
+      Everything the vehicle shares, as signals - each with its code (tractionbattery-stateofcharge,
+      tractionbattery-range, charge-ischargingcableconnected, charge-ischarging, odometer-traveleddistance,
+      location-preciselocation, internalcombustionengine-fuellevel...), its value and unit, whether it could be read,
+      and when.
+    method: GET
+    path: "/vehicles/{{ input.vehicle_id }}/signals"
+    headers: { sc-user-id: "{{ input.user_id }}" }
+    inputs:
+      - *vehicle
+      - &user { name: user_id, label: "The owner's user id (from List connected vehicles)", required: true }
+    items: "has(value.data) ? value.data.map(s, {'code': s.attributes.code, 'name': s.attributes.name, 'group': s.attributes.group, 'status': s.attributes.status.value, 'value': has(s.attributes.body) && type(s.attributes.body) == map && has(s.attributes.body.value) ? s.attributes.body.value : null, 'unit': has(s.attributes.body) && type(s.attributes.body) == map && has(s.attributes.body.unit) ? s.attributes.body.unit : null, 'body': has(s.attributes.body) ? s.attributes.body : null, 'retrieved_at': has(s.meta) && has(s.meta.retrievedAt) ? s.meta.retrievedAt : null}) : []"
+    output: { code: text, name: text, group: text, status: text, value: text, unit: text, body: record, retrieved_at: text }
+  read_signal:
+    label: Read one signal
+    description: "One signal of a vehicle by its code - such as tractionbattery-stateofcharge (percent) or tractionbattery-range (km) - with its value, unit, whether it could be read, and when."
+    method: GET
+    path: "/vehicles/{{ input.vehicle_id }}/signals/{{ input.code }}"
+    headers: { sc-user-id: "{{ input.user_id }}" }
+    inputs:
+      - *vehicle
+      - *user
+      - { name: code, label: "The signal's code (such as tractionbattery-stateofcharge)", required: true }
+    result: "{'code': value.attributes.code, 'status': value.attributes.status.value, 'value': has(value.attributes.body) && has(value.attributes.body.value) ? value.attributes.body.value : null, 'unit': has(value.attributes.body) && has(value.attributes.body.unit) ? value.attributes.body.unit : null, 'body': has(value.attributes.body) ? value.attributes.body : null, 'retrieved_at': has(value.meta) && has(value.meta.retrievedAt) ? value.meta.retrievedAt : null}"
+    output: { code: text, status: text, value: text, unit: text, body: record, retrieved_at: text }
+  start_charging:
+    label: Start charging
+    description: "The vehicle starts charging (it must be plugged in); the command's state: SUCCESS, PENDING while the car answers, or its error."
+    write: true
+    method: POST
+    path: "/vehicles/{{ input.vehicle_id }}/commands/charge/start"
+    headers: { sc-user-id: "{{ input.user_id }}" }
+    inputs: [*vehicle, *user]
+    result: &command "{'id': value.data.id, 'command': value.data.attributes.commandType, 'status': value.data.attributes.status.value}"
+    output: &command_out { id: text, command: text, status: text }
+  stop_charging:
+    label: Stop charging
+    description: "The vehicle stops charging; the command's state."
+    write: true
+    method: POST
+    path: "/vehicles/{{ input.vehicle_id }}/commands/charge/stop"
+    headers: { sc-user-id: "{{ input.user_id }}" }
+    inputs: [*vehicle, *user]
+    result: *command
+    output: *command_out
+  lock_doors:
+    label: Lock the doors
+    description: "The vehicle's doors locked; the command's state."
+    write: true
+    method: POST
+    path: "/vehicles/{{ input.vehicle_id }}/commands/security/lock"
+    headers: { sc-user-id: "{{ input.user_id }}" }
+    inputs: [*vehicle, *user]
+    result: *command
+    output: *command_out
+  unlock_doors:
+    label: Unlock the doors
+    description: "The vehicle's doors unlocked; the command's state."
+    write: true
+    method: POST
+    path: "/vehicles/{{ input.vehicle_id }}/commands/security/unlock"
+    headers: { sc-user-id: "{{ input.user_id }}" }
+    inputs: [*vehicle, *user]
+    result: *command
+    output: *command_out
+triggers:
+  connection:
+    label: A vehicle connected, or its connection's health changed
+    description: >-
+      Each vehicle newly connected to your application, and each connection whose health changes (ACTIVE, DEGRADED,
+      or DISABLED when the owner must sign in again), found by asking Smartcar every 15 minutes. Smartcar's webhooks
+      are not used: their address check must be answered with an HMAC of a challenge, which app files cannot make.
+    poll:
+      method: GET
+      path: /connections
+      query: { "page[size]": "50", "page[number]": "1" }
+      items: "has(value.data) ? value.data : []"
+      next: "has(value.meta) && value.meta.pageNumber * value.meta.pageSize < value.meta.totalCount ? {'page[number]': string(value.meta.pageNumber + 1)} : null"
+      id: item.id
+      version: "item.attributes.status.name"
+      every: 15m

@@ -1,0 +1,49 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+
+# THE BUILD CACHE ON main. Pull requests read the cache main saves (ci.yml, lint and unit) and do not save their
+# own: one busy pull request's caches would push main's out of the repository's 10 GB, and every run would compile
+# from nothing. A merge to main mostly runs no checks (.github/scripts/same-code.sh carries its pull request's), so
+# this saves main's cache on every push to it: the dependencies compiled for lint and for the unit tests, under
+# their key and environment. When main's cache already matches this Cargo.lock and toolchain, it stops at the
+# restore. Its own workflow, not a job of ci.yml: a job that ran only on main would be skipped on every pull request,
+# and same-code.sh carries a pull request's run only when every job in it passed.
+name: Build cache
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-cache
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  warm:
+    name: The build cache on main
+    runs-on: ubuntu-latest
+    # The same as ci.yml's lint and unit jobs: the variables named CARGO_* are part of the cache's key.
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Room on the disk
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          df -h /
+      - run: rustup show active-toolchain || rustup toolchain install
+      - id: cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: check
+      - if: steps.cache.outputs.cache-hit != 'true'
+        run: cargo clippy --workspace --all-targets --locked
+      - if: steps.cache.outputs.cache-hit != 'true'
+        run: cargo test --workspace --locked --no-run

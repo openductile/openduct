@@ -1,0 +1,106 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Lightspeed Retail (X-Series): written by hand from Lightspeed's X-Series API pages, read 2026-12-04:
+# https://x-series-api.lightspeedhq.com/docs/authorization (personal tokens, made by admin users on the Plus plan,
+# sent as Authorization: Bearer; the store's domain prefix in https://{domain_prefix}.retail.lightspeed.app), the
+# 2026-10 API reference (https://x-series-api.lightspeedhq.com/llms.txt): POST /inventory_levels (location_ids,
+# supplier_ids, include_inactive, to_be_procured_only, size, offset, sort_type, sort_direction; answered with a list of
+# levels with current_inventory_level, reorder_threshold, reorder_amount, reorder_target, supplier_id, location_id),
+# GET /products (after, page_size; data and version.max), GET /products/{id}, GET /suppliers/{supplier_id} (data.contact
+# with the supplier's email), and https://x-series-api.lightspeedhq.com/docs/webhooks (deliveries signed only for
+# OAuth apps, and polling recommended to stay in step).
+format: 2
+app: lightspeed_retail
+name: Lightspeed Retail (X-Series)
+category: commerce
+description: "Stock in Lightspeed Retail (X-Series): inventory levels against reorder points by outlet and supplier, products, suppliers with their contact details, and items as they drop under their reorder point."
+docs: https://x-series-api.lightspeedhq.com/docs/authorization
+hosts: ["*.retail.lightspeed.app"]
+base_url: "https://{{ credential.domain_prefix }}.retail.lightspeed.app/api/2026-10"
+sign_in:
+  - id: lightspeed_retail
+    label: A personal token
+    fields:
+      - { name: domain_prefix, label: "The store's domain prefix (the part before .retail.lightspeed.app)" }
+      - { name: token, label: "A personal token (made by an admin user; Plus plan)", secret: true }
+    headers:
+      Authorization: "Bearer {{ credential.token }}"
+actions:
+  list_inventory_levels:
+    label: List inventory levels
+    description: >-
+      Stock by product and outlet: on hand, the reorder point and amount, the target, the supplier and what is still
+      to buy; for some outlets or suppliers, or only what needs buying, if asked.
+    method: POST
+    path: /inventory_levels
+    inputs:
+      - { name: outlet_ids, label: "Only these outlets (their ids)", kind: list }
+      - { name: supplier_ids, label: "Only these suppliers (their ids)", kind: list }
+      - { name: to_buy_only, label: "Only what still needs buying for orders", kind: boolean }
+      - { name: include_inactive, label: "Inactive products too", kind: boolean }
+    send:
+      location_ids: '{{ If(CountRows(Coalesce(input.outlet_ids, [])) = 0, Blank(), input.outlet_ids) }}'
+      supplier_ids: '{{ If(CountRows(Coalesce(input.supplier_ids, [])) = 0, Blank(), input.supplier_ids) }}'
+      to_be_procured_only: '{{ If(input.to_buy_only = true, true, Blank()) }}'
+      include_inactive: '{{ If(input.include_inactive = true, true, Blank()) }}'
+      size: 500
+    page_in: body
+    items: value
+    next: "size(value) < 500 ? null : {'offset': (page == null ? 0 : int(page.offset)) + size(value)}"
+    max_pages: 10
+    output: &level { product_id: text, root_product_id: text, name: text, location_id: text, supplier_id: text, current_inventory_level: number, reorder_threshold: number, reorder_amount: number, reorder_target: number, reorder_method: text, quantity_to_procure: number }
+  list_products:
+    label: List products
+    description: "Products, a page at a time in the order they last changed: id, SKU, variant name, whether active, prices and suppliers."
+    method: GET
+    path: /products
+    inputs:
+      - { name: sku, label: "Only the product with this SKU" }
+    query:
+      sku: "{{ input.sku }}"
+      page_size: "200"
+    items: value.data
+    next: "size(value.data) == 0 || !has(value.version) ? null : {'after': string(value.version.max)}"
+    max_pages: 10
+    output: &product { id: text, sku: text, variant_name: text, family_id: text, active: boolean, prices: record, suppliers: list, codes: list, version: number, updated_at: text }
+  get_product:
+    label: Get a product
+    description: "One product by its id."
+    method: GET
+    path: "/products/{{ input.product_id }}"
+    inputs:
+      - { name: product_id, label: "The product's id", required: true }
+    result: value.data
+    output: *product
+  get_supplier:
+    label: Get a supplier
+    description: "A supplier by its id, with its contact: company, contact person, email, phones and address."
+    method: GET
+    path: "/suppliers/{{ input.supplier_id }}"
+    inputs:
+      - { name: supplier_id, label: "The supplier's id", required: true }
+    result: value.data
+    output: { id: text, name: text, description: text, contact: record }
+triggers:
+  below_reorder_point:
+    label: An item drops under its reorder point
+    description: >-
+      Each product at an outlet whose stock goes under its reorder point (or comes back over it - the run says which,
+      in below), found by asking Lightspeed for inventory levels every 15 minutes.
+    poll:
+      method: POST
+      path: /inventory_levels
+      send: { size: 500 }
+      page_in: body
+      items: "value.filter(l, has(l.reorder_threshold) && l.reorder_threshold != null)"
+      next: "size(value) < 500 ? null : {'offset': (page == null ? 0 : int(page.offset)) + size(value)}"
+      max_pages: 10
+      id: "item.product_id + ' ' + item.location_id"
+      version: "double(item.current_inventory_level) < double(item.reorder_threshold)"
+      event: >-
+        {'product_id': item.product_id, 'name': item.name, 'location_id': item.location_id,
+         'supplier_id': has(item.supplier_id) ? item.supplier_id : '',
+         'on_hand': item.current_inventory_level, 'reorder_point': item.reorder_threshold,
+         'reorder_amount': has(item.reorder_amount) ? item.reorder_amount : 0,
+         'below': double(item.current_inventory_level) < double(item.reorder_threshold)}
+      every: 15m

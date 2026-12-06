@@ -52,8 +52,10 @@ viewed, 7 My eBooks, 8 Books for you; a shelf of your own is above 1000.
 
 ## Tested
 
+Not run against a live account; tested against recorded exchanges.
+
 Recorded exchanges from the requests and answers Google documents (`tests/`), with made-up values: both sign-ins, a
-search over two pages and one that finds nothing, the trigger's poll. Not run against a live account.
+search over two pages and one that finds nothing, the trigger's poll.
 
 ```sh
 openduct app check apps/google_books --bar 80

@@ -1,0 +1,138 @@
+format: 2
+name: Group the week's Intercom feedback into themes and file each one in Linear
+description: >-
+  Every Friday the Intercom conversations tagged as feedback this week are read, and a model groups them into themes
+  - by what customers ask for or struggle with - setting each beside the open feedback issues already in Linear. A
+  theme already there gets a comment with this week's count and a few customers' words; a new one becomes an issue
+  with its count, quotes and links to the conversations. The counts and quotes come from the conversations
+  themselves; the model only says which conversation belongs to which theme. It reads the conversations' first
+  messages with email addresses, phone numbers, greetings and signatures taken out. Needs: an Intercom credential
+  called intercom, a Linear credential called linear, and an AI credential called model.
+category: Support
+trigger:
+  schedule: { every: week, on: [friday], at: "15:00", timezone: Europe/Dublin }
+# What a test runs on: an event as this trigger gives it.
+sample:
+  scheduled_at: "2026-12-04T15:00:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the Intercom tag's id and your workspace's id (both in Intercom's addresses), and
+      # the Linear team's key and the label your feedback issues carry.
+      tag_id: '{{ "7102345" }}'
+      workspace: '{{ "abcd1234" }}'
+      team_key: '{{ "PRD" }}'
+      label: '{{ "Feedback" }}'
+  - name: conversations
+    intercom:
+      action: search_conversation
+      credential: intercom
+      query: >-
+        {{ { operator: "AND", value: [ { field: "updated_at", operator: ">", value: to_unix(add_time(scheduled_at, -7, "days")) },
+                                       { field: "tag_ids", operator: "IN", value: [steps.settings.tag_id] } ] } }}
+      pagination: { per_page: 150 }
+    retry: { attempts: 3, wait: 1m }
+  # Numbered, cleaned first messages: what the model reads, and where the quotes come from.
+  - name: feedback
+    javascript: |
+      const clean = (html) => {
+        let t = String(html || "").replace(/<br\s*\/?>|<\/p>/gi, "\n").replace(/<[^>]+>/g, " ").replace(/&nbsp;/g, " ").replace(/&amp;/g, "&").replace(/&#39;/g, "'").replace(/&quot;/g, '"');
+        let lines = t.split(/\n/).map((l) => l.trim()).filter(Boolean);
+        if (lines.length && /^(hi|hello|dear|hey|good (morning|afternoon)|hallo|bonjour|hola)\b/i.test(lines[0])) lines = lines.slice(1);
+        const end = lines.findIndex((l) => /^(regards|best|kind regards|best regards|many thanks|thanks|thank you|cheers|sincerely)\b/i.test(l));
+        if (end > 0) lines = lines.slice(0, end);
+        return lines.join(" ").replace(/[\w.+-]+@[\w-]+(\.[\w-]+)+/g, "[email]").replace(/\+?\d[\d\s().-]{7,}\d/g, "[phone]").trim();
+      };
+      return (steps.conversations.conversations || [])
+        .map((c) => ({ id: c.id, text: clean((c.source || {}).body).slice(0, 800) }))
+        .filter((c) => c.text.length > 15)
+        .slice(0, 150)
+        .map((c, i) => ({ n: i + 1, ...c }));
+  - where: "{{ CountRows(steps.feedback) > 0 }}"
+  - name: teams
+    linear: { action: list_teams, credential: linear }
+  - name: labels
+    linear: { action: list_labels, credential: linear }
+  - name: existing
+    linear: { action: list_issues, credential: linear, team: "{{ steps.settings.team_key }}", label: "{{ steps.settings.label }}" }
+    retry: { attempts: 3, wait: 30s }
+  - name: known
+    set:
+      team_id: "{{ LookUp(Coalesce(steps.teams, []), key = steps.settings.team_key).id }}"
+      label_id: "{{ LookUp(Coalesce(steps.labels, []), Lower(name) = Lower(steps.settings.label)).id }}"
+      open: '{{ FirstN(Filter(Coalesce(steps.existing, []), Not(state.type in ["completed", "canceled"])), 60) }}'
+  - name: themes
+    ai:
+      credential: model
+      system: >-
+        You group customer feedback into themes for a product team: each theme one thing customers ask for or struggle
+        with, named in a few plain words. Put every piece of feedback in at most one theme, by its number. When a theme
+        is the same as an open issue listed, give that issue's identifier. Leave out what is not product feedback.
+      prompt: >-
+        {{ "Open issues:" & Char(10) & If(CountRows(steps.known.open) = 0, "none", Concat(steps.known.open, identifier & ": " & title, Char(10))) & Char(10) & Char(10) &
+           "Feedback:" & Char(10) & Concat(steps.feedback, n & ". " & text, Char(10)) }}
+      schema:
+        type: object
+        properties:
+          themes:
+            type: array
+            maxItems: 15
+            items:
+              type: object
+              properties:
+                title: { type: string, maxLength: 80 }
+                summary: { type: string, maxLength: 300 }
+                numbers: { type: array, items: { type: integer } }
+                issue: { type: [string, "null"] }
+              required: [title, summary, numbers]
+        required: [themes]
+      max_tokens: 2000
+      temperature: 0
+    retry: { attempts: 2, wait: 30s }
+  # Counts and quotes from the conversations; an issue only when it is one of the open ones.
+  - name: plan
+    javascript: |
+      const byN = Object.fromEntries(steps.feedback.map((f) => [f.n, f]));
+      const open = Object.fromEntries((steps.known.open || []).map((i) => [i.identifier, i]));
+      const used = new Set();
+      return (((steps.themes.json || {}).themes) || []).map((t) => {
+        const items = (t.numbers || []).filter((n) => byN[n] && !used.has(n));
+        items.forEach((n) => used.add(n));
+        const link = (f) => "https://app.intercom.com/a/inbox/" + steps.settings.workspace + "/inbox/conversation/" + f.id;
+        return {
+          title: t.title, summary: t.summary, count: items.length,
+          issue: t.issue && open[t.issue] ? open[t.issue].id : null,
+          quotes: items.slice(0, 3).map((n) => "> " + byN[n].text.slice(0, 220)),
+          links: items.slice(0, 20).map((n) => link(byN[n])),
+        };
+      }).filter((t) => t.count > 0);
+  - name: file
+    for_each:
+      items: "{{ steps.plan }}"
+      steps:
+        - name: where_it_goes
+          if:
+            when: "{{ Not(IsBlank(item.issue)) }}"
+            then:
+              - name: comment
+                linear:
+                  action: add_comment
+                  credential: linear
+                  issue: "{{ item.issue }}"
+                  body: >-
+                    {{ "This week: " & item.count & " more conversation(s) about this." & Char(10) & Char(10) &
+                       Concat(item.quotes, Value, Char(10) & Char(10)) & Char(10) & Char(10) & Concat(item.links, "- " & Value, Char(10)) }}
+                retry: { attempts: 3, wait: 30s }
+            else:
+              - name: issue
+                linear:
+                  action: create_issue
+                  credential: linear
+                  team_id: "{{ steps.known.team_id }}"
+                  title: "{{ item.title }}"
+                  label_ids: "{{ steps.known.label_id }}"
+                  description: >-
+                    {{ item.summary & Char(10) & Char(10) & "**" & item.count & " conversation(s) this week.** Customers' words:" & Char(10) & Char(10) &
+                       Concat(item.quotes, Value, Char(10) & Char(10)) & Char(10) & Char(10) & "Conversations:" & Char(10) & Concat(item.links, "- " & Value, Char(10)) &
+                       Char(10) & Char(10) & "_Grouped by a model; the counts and quotes are the conversations' own._" }}
+                retry: { attempts: 3, wait: 30s }

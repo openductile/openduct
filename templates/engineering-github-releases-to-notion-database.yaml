@@ -1,0 +1,71 @@
+format: 2
+name: Keep a Notion page for each GitHub release
+description: >-
+  Each release you publish on GitHub gets a page in your Notion releases database: named with the repository and
+  version, with its tag, the day, whether it is a pre-release and a link to it, and the release notes themselves -
+  headings, lists, code and quotes as Notion shows them - so product, support and sales read what shipped where they
+  work. Drafts wait until published. Nothing is sent to a model. Needs: a GitHub credential called github (a token
+  that may manage the repository's webhooks), and a Notion credential called notion (an integration the database is
+  shared with, whose properties are named as below).
+category: Engineering
+trigger:
+  github: { when: release_published, credential: github, owner: harbourworks, repo: shop }
+# What a test runs on: a release as this trigger gives it.
+sample:
+  tag: v2.4.0
+  name: "Spring cleaning"
+  body: "## New\n- Faster checkout: **30% quicker** on mobile\n- Dark mode ([#412](https://github.com/harbourworks/shop/pull/412))\n\n## Fixed\n1. Totals rounded wrongly in GBP\n2. Search lost its filters\n\n```\nnpm i @harbourworks/shop@2.4.0\n```\n> Thanks to everyone who reported bugs."
+  prerelease: false
+  author: lee-park
+  published_at: "2026-12-03T11:00:00Z"
+  url: https://github.com/harbourworks/shop/releases/tag/v2.4.0
+  owner: harbourworks
+  repo: shop
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the Notion database (its id, in its address). Its properties: Name (title), Tag
+      # (text), Published (date), Pre-release (checkbox), Link (URL) and Repository (select).
+      database: '{{ "d9824bdc0000400080000000000000b2" }}'
+  - name: page
+    javascript: |
+      // Markdown's marks taken off, links kept as their text, each piece at most 2,000 characters (Notion's limit).
+      const plain = (t) => String(t).replace(/\[([^\]]+)\]\([^)]+\)/g, "$1").replace(/(\*\*|__)(.+?)\1/g, "$2").replace(/`([^`]+)`/g, "$1").trim();
+      const rt = (t) => [{ type: "text", text: { content: plain(t).slice(0, 2000) } }];
+      const block = (type, t) => ({ object: "block", type, [type]: { rich_text: rt(t) } });
+      const blocks = [];
+      const lines = String(value.body || "").replace(/\r/g, "").split("\n");
+      for (let i = 0; i < lines.length; i++) {
+        const l = lines[i];
+        if (/^```/.test(l)) {
+          const code = [];
+          while (++i < lines.length && !/^```/.test(lines[i])) code.push(lines[i]);
+          blocks.push({ object: "block", type: "code", code: { language: "plain text", rich_text: [{ type: "text", text: { content: code.join("\n").slice(0, 2000) } }] } });
+          continue;
+        }
+        let m;
+        if (!l.trim()) continue;
+        if ((m = l.match(/^(#{1,3})\s+(.*)/))) blocks.push(block("heading_" + m[1].length, m[2]));
+        else if ((m = l.match(/^\s*[-*+]\s+(.*)/))) blocks.push(block("bulleted_list_item", m[1]));
+        else if ((m = l.match(/^\s*\d+[.)]\s+(.*)/))) blocks.push(block("numbered_list_item", m[1]));
+        else if ((m = l.match(/^>\s?(.*)/))) blocks.push(block("quote", m[1]));
+        else blocks.push(block("paragraph", l));
+      }
+      if (blocks.length === 0) blocks.push(block("paragraph", "No release notes."));
+      const kept = blocks.slice(0, 99);
+      if (blocks.length > 99) kept.push(block("paragraph", "More in the release on GitHub: " + value.url));
+      const title = value.repo + " " + value.tag + (value.name && value.name !== value.tag ? " - " + value.name : "");
+      return {
+        content: kept,
+        properties: {
+          Name: { title: rt(title) },
+          Tag: { rich_text: rt(value.tag) },
+          Published: { date: { start: String(value.published_at || "").slice(0, 10) } },
+          "Pre-release": { checkbox: !!value.prerelease },
+          Link: { url: value.url },
+          Repository: { select: { name: (value.owner + "/" + value.repo).slice(0, 100) } },
+        },
+      };
+  - name: added
+    notion: { action: add_page, credential: notion, database_id: "{{ steps.settings.database }}", properties: "{{ steps.page.properties }}", content: "{{ steps.page.content }}" }
+    retry: { attempts: 3, wait: 1m }

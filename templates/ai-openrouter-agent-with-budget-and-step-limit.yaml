@@ -1,0 +1,117 @@
+format: 2
+name: Run an AI agent on a task with a spending limit and a step limit, through OpenRouter
+description: >-
+  Send a task to this workflow's address ({"task": "...", "budget_usd": 0.20, "max_steps": 6}) and an AI agent
+  works on it through OpenRouter, reading web pages, Wikipedia and Hacker News as it needs. It stops when it is done,
+  when it has taken its steps (then it answers with what it has), or once it has used the budget's worth of tokens -
+  worked out from the budget and the model's prices, every token priced as the dearer kind; the turn it is on
+  finishes first, so it may go a little past. The answer says what it found, what it spent, how many steps it took
+  and why it stopped. Budgets and steps are capped by your settings, whatever a caller asks. Needs: an AI credential called openrouter (OpenRouter's address and your key).
+category: AI
+trigger:
+  # Left empty here: each workflow made from the template is given a token of its own, for the caller to send.
+  webhook: { token: "" }
+# What a test runs on: an event as this trigger gives it.
+sample:
+  task: Find out what a heat pump for a 120 square metre office costs to run, and what to ask an installer.
+  budget_usd: 0.2
+  max_steps: 6
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the model (as OpenRouter names it) and its prices in dollars per million tokens,
+      # from its page on OpenRouter; the budget and steps a task gets when it asks for none; and the most any task gets.
+      model: '{{ "anthropic/claude-haiku-4.5" }}'
+      input_price: "{{ 1 }}"
+      output_price: "{{ 5 }}"
+      default_budget: "{{ 0.1 }}"
+      default_steps: "{{ 6 }}"
+      most_budget: "{{ 1 }}"
+      most_steps: "{{ 20 }}"
+  - where: '{{ Len(TrimEnds(Coalesce(task, ""))) > 5 }}'
+  - name: limits
+    javascript: |
+      const s = steps.settings;
+      const num = (v, d) => (typeof v === "number" && isFinite(v) && v > 0 ? v : d);
+      const budget = Math.min(num(value.budget_usd, s.default_budget), s.most_budget);
+      const steps_ = Math.max(1, Math.min(Math.floor(num(value.max_steps, s.default_steps)), s.most_steps));
+      // Every token priced as the dearer kind. The total is checked before each turn, so the last may go a little past.
+      const tokens = Math.max(1000, Math.min(200000, Math.floor((budget / Math.max(s.input_price, s.output_price)) * 1e6)));
+      return { budget, steps: steps_, tokens };
+  - name: worker
+    agent:
+      credential: openrouter
+      model: "{{ steps.settings.model }}"
+      instructions: >-
+        You work on a task for a business owner, using the tools to read what you need - only pages that matter to
+        the task. Keep notes short. When you have enough, or you are told to answer, give the answer in plain words
+        with the links you used. If you could not finish, say what is left to do.
+      input: "{{ task }}"
+      tools:
+        - name: read_page
+          description: A web page's readable text, by its address.
+          parameters:
+            type: object
+            properties: { url: { type: string, description: "The page's full address, https://..." } }
+            required: [url]
+          web: { url: "{{ args.url }}", format: text, max_chars: 12000 }
+        - name: wikipedia_summary
+          description: The summary of a Wikipedia article, by its title (as Heat pump).
+          parameters:
+            type: object
+            properties: { title: { type: string } }
+            required: [title]
+          http:
+            method: GET
+            url: 'https://en.wikipedia.org/api/rest_v1/page/summary/{{ Substitute(TrimEnds(args.title), " ", "_") }}'
+            # Wikipedia asks every program to say who it is: put your own name and address here.
+            headers: { User-Agent: "YourCompanyAgent/1.0 (agent@example.com)" }
+            timeout: 20s
+        - name: hacker_news_search
+          description: Recent Hacker News stories about some words, with their links.
+          parameters:
+            type: object
+            properties: { words: { type: string } }
+            required: [words]
+          http:
+            method: GET
+            url: https://hn.algolia.com/api/v1/search
+            query: { query: "{{ args.words }}", tags: story, hitsPerPage: "8" }
+            timeout: 20s
+      allow: [read_page, wikipedia_summary, hacker_news_search]
+      max_tool_calls: "{{ steps.limits.steps }}"
+      max_turns: "{{ steps.limits.steps + 2 }}"
+      max_total_tokens: "{{ steps.limits.tokens }}"
+      max_tokens: 1500
+      timeout: 10m
+    on_error: continue
+  - name: report
+    javascript: |
+      const w = steps.worker || {};
+      const s = steps.settings;
+      const err = String(w.error || "");
+      const u = w.usage || {};
+      const spent = ((u.prompt_tokens || 0) * s.input_price + (u.completion_tokens || 0) * s.output_price) / 1e6;
+      const calls = Array.isArray(w.calls) ? w.calls.length : null;
+      let stopped = "done";
+      if (/max_total_tokens/.test(err)) stopped = "budget";
+      else if (/max_turns/.test(err)) stopped = "steps";
+      else if (/timeout/.test(err)) stopped = "time";
+      else if (err) stopped = "error";
+      else if (calls !== null && calls >= steps.limits.steps) stopped = "steps";
+      return {
+        status: err ? "stopped" : "done",
+        stopped_by: stopped,
+        answer: err ? "" : String(w.text || ""),
+        why: err && stopped === "error" ? "The agent could not go on: " + err.slice(0, 300) : "",
+        spent_usd: err ? null : Math.round(spent * 10000) / 10000,
+        spent_note: stopped === "budget" ? "Stopped at its budget: about the budget, its last turn's tokens past it at most."
+          : err ? "Stopped before it finished: less than the budget." : "Worked out from the tokens used and the prices in the settings.",
+        budget_usd: steps.limits.budget,
+        steps_taken: calls,
+        max_steps: steps.limits.steps,
+      };
+  - name: reply
+    respond:
+      status: 200
+      body: "{{ steps.report }}"

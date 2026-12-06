@@ -1,0 +1,97 @@
+format: 2
+name: Buy each parcel's label from the cheapest courier that still meets its delivery date, in Shippo
+description: >-
+  Your shop, warehouse or order system sends each parcel to this workflow's address with where it goes, its size and
+  weight, and the date it must arrive by (or how many days it may take). Shippo is asked for every courier's rate, the
+  ones that would arrive too late are left out, and the label is bought from the cheapest of the rest - USPS today, UPS
+  tomorrow, whichever is cheapest for that parcel and date. The answer to the call carries the courier, the service,
+  the price, the tracking number and the label to print. When no courier can make the date, nothing is bought: the
+  answer says so and your shipping channel in Slack is told, with the fastest option there is, so someone can decide.
+  Nothing is sent to a model. Needs: a Shippo credential called shippo, a Slack credential called slack, and this
+  workflow's webhook address with its token given to the system that sends the parcels.
+category: E-commerce
+trigger:
+  webhook: { token: "" }
+# What a test runs on: a parcel as the order system sends it.
+sample:
+  order: "1042"
+  max_days: 2
+  deliver_by: "2026-12-09"
+  to: { name: Bo Lind, street1: 40 Harbor Road, city: Seattle, state: WA, zip: "98101", country: US, email: bo@mailbox.example }
+  parcel: { length: "30", width: "20", height: "10", distance_unit: cm, weight: "1.2", mass_unit: kg }
+steps:
+  - name: settings
+    set:
+      # Change these to your own.
+      ship_from: >-
+        {{ { name: "Harbour Supply", street1: "12 Mill Lane", city: "Portland", state: "OR", zip: "97205", country: "US",
+        phone: "+4915100000000", email: "shipping@shop.example" } }}
+      label_format: '{{ "PDF_4x6" }}'
+      channel: '{{ "#shipping" }}'
+  # How many days the parcel may take: as sent, or the days left until the date it must arrive by.
+  - name: order
+    set:
+      max_days: >-
+        {{ If(Not(IsBlank(value.max_days)), Value(value.max_days),
+        diff_time(parse_time(value.deliver_by & "T23:59:00Z"), Now(), "days")) }}
+      note: '{{ Left("Order " & value.order, 100) }}'
+  - name: rates
+    shippo:
+      action: get_rates
+      credential: shippo
+      address_from: "{{ steps.settings.ship_from }}"
+      address_to: "{{ value.to }}"
+      parcels: "{{ [value.parcel] }}"
+      metadata: "{{ steps.order.note }}"
+    retry: { attempts: 3, wait: 30s }
+  - name: pick
+    set:
+      on_time: >-
+        {{ Sort(Filter(Coalesce(steps.rates.rates, []) As r, And(Not(IsBlank(r.estimated_days)), r.estimated_days <= steps.order.max_days)) As r,
+        Value(r.amount)) }}
+      fastest: >-
+        {{ First(Sort(Filter(Coalesce(steps.rates.rates, []) As r, Not(IsBlank(r.estimated_days))) As r, r.estimated_days)) }}
+  - name: choose
+    if:
+      when: "{{ CountRows(steps.pick.on_time) > 0 }}"
+      then:
+        - name: label
+          shippo:
+            action: buy_label
+            credential: shippo
+            rate: "{{ First(steps.pick.on_time).object_id }}"
+            label_file_type: "{{ steps.settings.label_format }}"
+            metadata: "{{ steps.order.note }}"
+          retry: { attempts: 3, wait: 30s }
+        - name: answer
+          respond:
+            status: 200
+            body:
+              bought: true
+              order: "{{ value.order }}"
+              carrier: "{{ First(steps.pick.on_time).provider }}"
+              service: "{{ First(steps.pick.on_time).servicelevel.name }}"
+              days: "{{ First(steps.pick.on_time).estimated_days }}"
+              price: "{{ First(steps.pick.on_time).amount }}"
+              currency: "{{ First(steps.pick.on_time).currency }}"
+              tracking_number: "{{ steps.label.tracking_number }}"
+              tracking_url: "{{ steps.label.tracking_url_provider }}"
+              label_url: "{{ steps.label.label_url }}"
+      else:
+        - name: too_late
+          slack:
+            action: send
+            credential: slack
+            channel: "{{ steps.settings.channel }}"
+            text: >-
+              {{ ":warning: No courier can get order " & value.order & " to " & Coalesce(value.to.city, "the customer") & " within " &
+              steps.order.max_days & " day" & If(steps.order.max_days = 1, "", "s") & ", so no label was bought." &
+              If(IsBlank(steps.pick.fastest), " Shippo gave no rates" & If(CountRows(Coalesce(steps.rates.messages, [])) = 0, ".",
+                ": " & Concat(steps.rates.messages As m, Coalesce(m.text, ""), "; ")),
+              " The fastest is " & steps.pick.fastest.provider & " " & steps.pick.fastest.servicelevel.name & ", " &
+              steps.pick.fastest.estimated_days & " days, " & steps.pick.fastest.amount & " " & steps.pick.fastest.currency & ".") }}
+          retry: { attempts: 3, wait: 30s }
+        - name: answer_late
+          respond:
+            status: 200
+            body: { bought: false, order: "{{ value.order }}", reason: '{{ "No courier can deliver within " & steps.order.max_days & If(steps.order.max_days = 1, " day.", " days.") }}' }

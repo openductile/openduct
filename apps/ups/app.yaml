@@ -1,0 +1,281 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# UPS: written by hand from UPS's own OpenAPI descriptions (github.com/UPS-API/api-documentation, last changed
+# 2026-11-30, read 2026-12-04), which developer.ups.com/api/reference publishes: OAuthClientCredentials.yaml (POST
+# /security/v1/oauth/token, the client id and secret as HTTP basic, grant_type=client_credentials), Rating.yaml (POST
+# /api/rating/v2409/{Rate|Shop|Ratetimeintransit|Shoptimeintransit}), Shipping.yaml (POST /api/shipments/v2409/ship,
+# DELETE /api/shipments/v2409/void/cancel/{id}), Tracking.yaml (GET /api/track/v1/details/{inquiryNumber}, the
+# transId and transactionSrc headers) and AddressValidation.yaml (POST /api/addressvalidation/v2/3); refusals
+# {response: {errors: [{code, message}]}}. Production is onlinetools.ups.com, the test environment (CIE)
+# wwwcie.ups.com. Labels and descriptions are our own words.
+format: 2
+app: ups
+name: UPS
+category: commerce
+description: "UPS shipping: rates and transit days for a parcel, a label bought on the account, a label voided, a parcel tracked, and an address checked."
+docs: https://developer.ups.com/api/reference
+hosts: [onlinetools.ups.com, wwwcie.ups.com]
+base_url: https://onlinetools.ups.com/api
+sign_in:
+  - id: ups
+    label: "An app's client ID and secret, and the UPS account number"
+    fields:
+      - { name: client_id, label: "Client ID (developer.ups.com → Apps → your app)" }
+      - { name: client_secret, label: "Client secret", secret: true }
+      - { name: account_number, label: "Your 6-character UPS account number (shipper number): needed for labels and your own rates", optional: true }
+    oauth2: { grant: client_credentials, token: "https://onlinetools.ups.com/security/v1/oauth/token", client_auth: basic }
+    headers:
+      Authorization: "Bearer {{ credential.access_token }}"
+      transId: '{{ regex_replace(uuid(), "-", "") }}'
+      transactionSrc: openduct
+  - id: ups_test
+    label: "An app's client ID and secret, in UPS's test environment"
+    base_url: https://wwwcie.ups.com/api
+    fields:
+      - { name: client_id, label: "Client ID (developer.ups.com → Apps → your app)" }
+      - { name: client_secret, label: "Client secret", secret: true }
+      - { name: account_number, label: "Your 6-character UPS account number (shipper number)", optional: true }
+    oauth2: { grant: client_credentials, token: "https://wwwcie.ups.com/security/v1/oauth/token", client_auth: basic }
+    headers:
+      Authorization: "Bearer {{ credential.access_token }}"
+      transId: '{{ regex_replace(uuid(), "-", "") }}'
+      transactionSrc: openduct
+# UPS says what is wrong in response.errors (the Track API's not-found too); a shipment it could not track comes back
+# with warnings.
+error: >-
+  status < 400 ? null
+  : (has(value.response) && has(value.response.errors) && size(value.response.errors) > 0
+    ? value.response.errors.map(e, e.code + ': ' + e.message).join('; ')
+    : (has(value.errors) && size(value.errors) > 0 ? value.errors.map(e, e.code + ': ' + e.message).join('; ') : null))
+actions:
+  get_rates:
+    label: Get rates for a parcel
+    description: >-
+      What UPS charges to send one parcel from one address to another, for every service (or the one named), with the
+      business days in transit and the day it arrives. With the account number, the account's own (negotiated)
+      rates. Nothing is bought.
+    method: POST
+    path: '/rating/v2409/{{ If(IsBlank(input.service), "Shoptimeintransit", "Ratetimeintransit") }}'
+    inputs:
+      - { name: ship_from, label: "From: name, phone, address1, address2, city, state, postal_code, country (two letters)", kind: record, required: true }
+      - { name: ship_to, label: "To: name, phone, address1, address2, city, state, postal_code, country, residential (true or false)", kind: record, required: true }
+      - { name: weight, label: "The parcel's weight", kind: number, required: true }
+      - { name: weight_unit, label: "LBS or KGS (LBS when empty)" }
+      - { name: dimensions, label: "Its size: length, width, height, unit (IN or CM)", kind: record }
+      - { name: service, label: "Only this service, by its code (03 Ground, 02 2nd Day Air, 01 Next Day Air, 11 Standard, 65 Saver...); every service when empty" }
+      - { name: packaging, label: "The packaging's code (02 your own box when empty; 01 UPS Letter, 04 PAK...)" }
+      - { name: reference, label: "A reference of your own, echoed back" }
+    send:
+      RateRequest:
+        Request: { TransactionReference: { CustomerContext: '{{ Coalesce(input.reference, "OpenDuct") }}' } }
+        Shipment:
+          Shipper:
+            Name: "{{ Coalesce(input.ship_from.name, input.ship_from.company) }}"
+            ShipperNumber: "{{ If(IsBlank(credential.account_number), Blank(), credential.account_number) }}"
+            Address: &from_address
+              AddressLine: '{{ If(IsBlank(input.ship_from.address2), [input.ship_from.address1], [input.ship_from.address1, input.ship_from.address2]) }}'
+              City: "{{ input.ship_from.city }}"
+              StateProvinceCode: "{{ If(IsBlank(input.ship_from.state), Blank(), input.ship_from.state) }}"
+              PostalCode: "{{ If(IsBlank(input.ship_from.postal_code), Blank(), input.ship_from.postal_code) }}"
+              CountryCode: "{{ input.ship_from.country }}"
+          ShipTo:
+            Name: "{{ Coalesce(input.ship_to.name, input.ship_to.company) }}"
+            Address:
+              AddressLine: '{{ If(IsBlank(input.ship_to.address2), [input.ship_to.address1], [input.ship_to.address1, input.ship_to.address2]) }}'
+              City: "{{ input.ship_to.city }}"
+              StateProvinceCode: "{{ If(IsBlank(input.ship_to.state), Blank(), input.ship_to.state) }}"
+              PostalCode: "{{ If(IsBlank(input.ship_to.postal_code), Blank(), input.ship_to.postal_code) }}"
+              CountryCode: "{{ input.ship_to.country }}"
+              ResidentialAddressIndicator: '{{ If(Coalesce(input.ship_to.residential, false), "Y", Blank()) }}'
+          ShipFrom:
+            Name: "{{ Coalesce(input.ship_from.name, input.ship_from.company) }}"
+            Address: *from_address
+          Service: { Code: "{{ If(IsBlank(input.service), Blank(), input.service) }}" }
+          Package:
+            - PackagingType: { Code: '{{ Coalesce(input.packaging, "02") }}' }
+              Dimensions:
+                UnitOfMeasurement: { Code: '{{ If(IsBlank(input.dimensions), Blank(), Upper(Coalesce(input.dimensions.unit, "IN"))) }}' }
+                Length: "{{ If(IsBlank(input.dimensions), Blank(), Text(input.dimensions.length)) }}"
+                Width: "{{ If(IsBlank(input.dimensions), Blank(), Text(input.dimensions.width)) }}"
+                Height: "{{ If(IsBlank(input.dimensions), Blank(), Text(input.dimensions.height)) }}"
+              PackageWeight:
+                UnitOfMeasurement: { Code: '{{ Upper(Coalesce(input.weight_unit, "LBS")) }}', Description: '{{ If(Upper(Coalesce(input.weight_unit, "LBS")) = "KGS", "Kilograms", "Pounds") }}' }
+                Weight: "{{ Text(input.weight) }}"
+          ShipmentRatingOptions: { NegotiatedRatesIndicator: '{{ If(IsBlank(credential.account_number), Blank(), "Y") }}' }
+          DeliveryTimeInformation: { PackageBillType: "03" }
+    # One rate for each service: the account's own price when UPS gives one, else the published one.
+    result: >-
+      value.RateResponse.RatedShipment.map(r, cel.bind(names, {'01': 'UPS Next Day Air', '02': 'UPS 2nd Day Air',
+      '03': 'UPS Ground', '07': 'UPS Worldwide Express', '08': 'UPS Worldwide Expedited', '11': 'UPS Standard',
+      '12': 'UPS 3 Day Select', '13': 'UPS Next Day Air Saver', '14': 'UPS Next Day Air Early',
+      '54': 'UPS Worldwide Express Plus', '59': 'UPS 2nd Day Air A.M.', '65': 'UPS Saver', '93': 'UPS Ground Saver'},
+      cel.bind(arrival, has(r.TimeInTransit) && has(r.TimeInTransit.ServiceSummary) && has(r.TimeInTransit.ServiceSummary.EstimatedArrival)
+        ? r.TimeInTransit.ServiceSummary.EstimatedArrival : null, {
+      'carrier': 'UPS',
+      'service': r.Service.Code,
+      'service_name': r.Service.Code in names ? names[r.Service.Code] : (has(r.Service.Description) ? r.Service.Description : r.Service.Code),
+      'amount': has(r.NegotiatedRateCharges) && has(r.NegotiatedRateCharges.TotalCharge)
+        ? double(r.NegotiatedRateCharges.TotalCharge.MonetaryValue) : double(r.TotalCharges.MonetaryValue),
+      'list_amount': double(r.TotalCharges.MonetaryValue),
+      'currency': r.TotalCharges.CurrencyCode,
+      'days': arrival != null && has(arrival.BusinessDaysInTransit) ? int(arrival.BusinessDaysInTransit)
+        : (has(r.GuaranteedDelivery) && has(r.GuaranteedDelivery.BusinessDaysInTransit) ? int(r.GuaranteedDelivery.BusinessDaysInTransit) : null),
+      'delivery_date': arrival != null && has(arrival.Arrival) && size(arrival.Arrival.Date) == 8
+        ? arrival.Arrival.Date.substring(0, 4) + '-' + arrival.Arrival.Date.substring(4, 6) + '-' + arrival.Arrival.Date.substring(6, 8) : null,
+      'guaranteed': has(r.GuaranteedDelivery)})))
+    output: { carrier: text, service: text, service_name: text, amount: number, list_amount: number, currency: text, days: number, delivery_date: text, guaranteed: boolean }
+  create_shipment:
+    label: Buy a label
+    description: >-
+      A shipment on the account's UPS account for one parcel and one service: its tracking number, the label (Base64,
+      GIF for printing on paper or ZPL/EPL for a label printer) and what it costs. It is charged to the account.
+    write: true
+    method: POST
+    path: /shipments/v2409/ship
+    inputs:
+      - { name: ship_from, label: "From (you): name, phone, address1, address2, city, state, postal_code, country", kind: record, required: true }
+      - { name: ship_to, label: "To: name, phone, email, address1, address2, city, state, postal_code, country, residential (true or false)", kind: record, required: true }
+      - { name: weight, label: "The parcel's weight", kind: number, required: true }
+      - { name: weight_unit, label: "LBS or KGS (LBS when empty)" }
+      - { name: dimensions, label: "Its size: length, width, height, unit (IN or CM)", kind: record }
+      - { name: service, label: "The service's code (03 Ground when empty; 02 2nd Day Air, 01 Next Day Air, 11 Standard, 65 Saver...)" }
+      - { name: packaging, label: "The packaging's code (02 your own box when empty)" }
+      - { name: description, label: "What is in it (needed for some services and abroad)" }
+      - { name: reference, label: "A reference printed on the label, such as the order number" }
+      - { name: label_format, label: "GIF (when empty), ZPL, EPL or SPL" }
+    send:
+      ShipmentRequest:
+        Request: { RequestOption: validate }
+        Shipment:
+          Description: "{{ If(IsBlank(input.description), Blank(), input.description) }}"
+          Shipper:
+            Name: "{{ Coalesce(input.ship_from.name, input.ship_from.company) }}"
+            Phone: { Number: "{{ If(IsBlank(input.ship_from.phone), Blank(), input.ship_from.phone) }}" }
+            ShipperNumber: "{{ credential.account_number }}"
+            Address: &ship_from_address
+              AddressLine: '{{ If(IsBlank(input.ship_from.address2), [input.ship_from.address1], [input.ship_from.address1, input.ship_from.address2]) }}'
+              City: "{{ input.ship_from.city }}"
+              StateProvinceCode: "{{ If(IsBlank(input.ship_from.state), Blank(), input.ship_from.state) }}"
+              PostalCode: "{{ If(IsBlank(input.ship_from.postal_code), Blank(), input.ship_from.postal_code) }}"
+              CountryCode: "{{ input.ship_from.country }}"
+          ShipTo:
+            Name: "{{ Coalesce(input.ship_to.name, input.ship_to.company) }}"
+            AttentionName: "{{ If(IsBlank(input.ship_to.name), Blank(), input.ship_to.name) }}"
+            Phone: { Number: "{{ If(IsBlank(input.ship_to.phone), Blank(), input.ship_to.phone) }}" }
+            EMailAddress: "{{ If(IsBlank(input.ship_to.email), Blank(), input.ship_to.email) }}"
+            Address:
+              AddressLine: '{{ If(IsBlank(input.ship_to.address2), [input.ship_to.address1], [input.ship_to.address1, input.ship_to.address2]) }}'
+              City: "{{ input.ship_to.city }}"
+              StateProvinceCode: "{{ If(IsBlank(input.ship_to.state), Blank(), input.ship_to.state) }}"
+              PostalCode: "{{ If(IsBlank(input.ship_to.postal_code), Blank(), input.ship_to.postal_code) }}"
+              CountryCode: "{{ input.ship_to.country }}"
+              ResidentialAddressIndicator: '{{ If(Coalesce(input.ship_to.residential, false), "Y", Blank()) }}'
+          ShipFrom:
+            Name: "{{ Coalesce(input.ship_from.name, input.ship_from.company) }}"
+            Address: *ship_from_address
+          PaymentInformation:
+            ShipmentCharge: [{ Type: "01", BillShipper: { AccountNumber: "{{ credential.account_number }}" } }]
+          Service: { Code: '{{ Coalesce(input.service, "03") }}' }
+          # A reference goes on the shipment, or on the package for a parcel within the US (as UPS asks).
+          ReferenceNumber: '{{ If(Or(IsBlank(input.reference), And(input.ship_from.country = "US", input.ship_to.country = "US")), Blank(), [{Value: input.reference}]) }}'
+          Package:
+            - Packaging: { Code: '{{ Coalesce(input.packaging, "02") }}' }
+              Dimensions:
+                UnitOfMeasurement: { Code: '{{ If(IsBlank(input.dimensions), Blank(), Upper(Coalesce(input.dimensions.unit, "IN"))) }}' }
+                Length: "{{ If(IsBlank(input.dimensions), Blank(), Text(input.dimensions.length)) }}"
+                Width: "{{ If(IsBlank(input.dimensions), Blank(), Text(input.dimensions.width)) }}"
+                Height: "{{ If(IsBlank(input.dimensions), Blank(), Text(input.dimensions.height)) }}"
+              PackageWeight:
+                UnitOfMeasurement: { Code: '{{ Upper(Coalesce(input.weight_unit, "LBS")) }}' }
+                Weight: "{{ Text(input.weight) }}"
+              ReferenceNumber: '{{ If(And(Not(IsBlank(input.reference)), input.ship_from.country = "US", input.ship_to.country = "US"), [{Value: input.reference}], Blank()) }}'
+        LabelSpecification:
+          LabelImageFormat: { Code: '{{ Upper(Coalesce(input.label_format, "GIF")) }}' }
+          LabelStockSize: { Height: "6", Width: "4" }
+    result: >-
+      cel.bind(s, value.ShipmentResponse.ShipmentResults, {
+      'shipment_id': s.ShipmentIdentificationNumber,
+      'tracking_number': s.PackageResults[0].TrackingNumber,
+      'tracking_numbers': s.PackageResults.map(p, p.TrackingNumber),
+      'label_format': s.PackageResults[0].ShippingLabel.ImageFormat.Code,
+      'label_base64': s.PackageResults[0].ShippingLabel.GraphicImage,
+      'amount': has(s.NegotiatedRateCharges) && has(s.NegotiatedRateCharges.TotalCharge)
+        ? double(s.NegotiatedRateCharges.TotalCharge.MonetaryValue) : double(s.ShipmentCharges.TotalCharges.MonetaryValue),
+      'currency': s.ShipmentCharges.TotalCharges.CurrencyCode,
+      'billing_weight': double(s.BillingWeight.Weight)})
+    output: { shipment_id: text, tracking_number: text, tracking_numbers: list, label_format: text, label_base64: text, amount: number, currency: text, billing_weight: number }
+  void_shipment:
+    label: Void a label
+    description: "A label bought and not yet used, voided so it is not charged (on the day it was made, before UPS has the parcel)."
+    write: true
+    method: DELETE
+    path: "/shipments/v2409/void/cancel/{{ input.shipment_id }}"
+    inputs:
+      - { name: shipment_id, label: "The shipment's id (its first 1Z tracking number)", required: true }
+    result: "{'status': value.VoidShipmentResponse.SummaryResult.Status.Description, 'code': value.VoidShipmentResponse.SummaryResult.Status.Code}"
+    output: { status: text, code: text }
+  track_parcel:
+    label: Track a parcel
+    description: >-
+      Where a UPS parcel is: its status now, whether it was delivered and when, the scheduled delivery date, the last
+      scan (when and where) and every scan, newest first.
+    method: GET
+    path: "/track/v1/details/{{ input.tracking_number }}"
+    query: { locale: '{{ Coalesce(input.locale, "en_US") }}' }
+    inputs:
+      - { name: tracking_number, label: "The tracking number (1Z...)", required: true }
+      - { name: locale, label: "The language of the descriptions (en_US when empty; de_DE, fr_FR...)" }
+    # Dates come as YYYYMMDD and times as HHMMSS, each in the place's own time.
+    result: >-
+      !has(value.trackResponse.shipment[0].package) || size(value.trackResponse.shipment[0].package) == 0
+      ? {'tracking_number': value.trackResponse.shipment[0].inquiryNumber, 'found': false, 'delivered': false, 'activity': [],
+         'status': has(value.trackResponse.shipment[0].warnings) ? value.trackResponse.shipment[0].warnings[0].message : 'Not found'}
+      : cel.bind(p, value.trackResponse.shipment[0].package[0], {
+      'tracking_number': p.trackingNumber,
+      'found': true,
+      'status': has(p.currentStatus) ? p.currentStatus.description : null,
+      'status_type': has(p.currentStatus) ? p.currentStatus.type : null,
+      'delivered': has(p.deliveryDate) && p.deliveryDate.exists(d, d.type == 'DEL'),
+      'delivery_date': has(p.deliveryDate) && size(p.deliveryDate) > 0 && size(p.deliveryDate[0].date) == 8
+        ? p.deliveryDate[0].date.substring(0, 4) + '-' + p.deliveryDate[0].date.substring(4, 6) + '-' + p.deliveryDate[0].date.substring(6, 8) : null,
+      'last_scan_at': has(p.activity) && size(p.activity) > 0 && size(p.activity[0].date) == 8 && size(p.activity[0].time) == 6
+        ? p.activity[0].date.substring(0, 4) + '-' + p.activity[0].date.substring(4, 6) + '-' + p.activity[0].date.substring(6, 8) + 'T'
+          + p.activity[0].time.substring(0, 2) + ':' + p.activity[0].time.substring(2, 4) + ':' + p.activity[0].time.substring(4, 6) : null,
+      'last_scan_location': has(p.activity) && size(p.activity) > 0 && has(p.activity[0].location) ? p.activity[0].location.address : null,
+      'activity': has(p.activity) ? p.activity.map(a, {'date': a.date, 'time': a.time, 'status': a.status.description,
+        'type': a.status.type, 'location': has(a.location) ? a.location.address : null}) : []})
+    output: { tracking_number: text, found: boolean, status: text, status_type: text, delivered: boolean, delivery_date: text, last_scan_at: text, last_scan_location: record, activity: list }
+  validate_address:
+    label: Check an address
+    description: >-
+      Whether UPS knows a street address (US and Puerto Rico): valid, ambiguous (with the addresses it could be) or
+      not found, and whether it is a business or a home. Its candidates are written as UPS would deliver to them.
+    method: POST
+    path: /addressvalidation/v2/3
+    query: { maximumcandidatelistsize: "5" }
+    inputs:
+      - { name: address, label: "The address: name, address1, address2, city, state, postal_code, country (US when empty)", kind: record, required: true }
+    send:
+      XAVRequest:
+        AddressKeyFormat:
+          ConsigneeName: "{{ If(IsBlank(input.address.name), Blank(), input.address.name) }}"
+          AddressLine: '{{ If(IsBlank(input.address.address2), [input.address.address1], [input.address.address1, input.address.address2]) }}'
+          PoliticalDivision2: "{{ If(IsBlank(input.address.city), Blank(), input.address.city) }}"
+          PoliticalDivision1: "{{ If(IsBlank(input.address.state), Blank(), input.address.state) }}"
+          PostcodePrimaryLow: "{{ If(IsBlank(input.address.postal_code), Blank(), Left(input.address.postal_code, 5)) }}"
+          CountryCode: '{{ Coalesce(input.address.country, "US") }}'
+    result: >-
+      cel.bind(x, value.XAVResponse, cel.bind(c, has(x.Candidate) ? x.Candidate : [], {
+      'valid': has(x.ValidAddressIndicator),
+      'ambiguous': has(x.AmbiguousAddressIndicator),
+      'not_found': has(x.NoCandidatesIndicator),
+      'classification': has(x.AddressClassification) ? x.AddressClassification.Description : null,
+      'candidates': c.map(k, {
+        'address1': has(k.AddressKeyFormat.AddressLine) ? (type(k.AddressKeyFormat.AddressLine) == list ? k.AddressKeyFormat.AddressLine[0] : k.AddressKeyFormat.AddressLine) : null,
+        'city': has(k.AddressKeyFormat.PoliticalDivision2) ? k.AddressKeyFormat.PoliticalDivision2 : null,
+        'state': has(k.AddressKeyFormat.PoliticalDivision1) ? k.AddressKeyFormat.PoliticalDivision1 : null,
+        'postal_code': has(k.AddressKeyFormat.PostcodePrimaryLow) ? k.AddressKeyFormat.PostcodePrimaryLow
+          + (has(k.AddressKeyFormat.PostcodeExtendedLow) ? '-' + k.AddressKeyFormat.PostcodeExtendedLow : '') : null,
+        'country': k.AddressKeyFormat.CountryCode,
+        'classification': has(k.AddressClassification) ? k.AddressClassification.Description : null})}))
+    output: { valid: boolean, ambiguous: boolean, not_found: boolean, classification: text, candidates: list }

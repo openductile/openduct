@@ -1,5 +1,6 @@
 # Copyright 2026 Ductile AI, Inc
 # SPDX-License-Identifier: Apache-2.0
+format: 2
 app: discord
 name: Discord
 category: messaging
@@ -134,6 +135,40 @@ actions:
       - { name: guild_id, label: "The server's id", required: true }
     items: value
     output: { id: text, name: text, type: number, parent_id: text, position: number }
+  list_members:
+    label: List a server's members
+    description: >-
+      Everyone in a server, with when each joined, their user name, the name shown and their roles; every page (1,000
+      a page). The bot needs the Server Members intent, turned on in the developer portal.
+    method: GET
+    path: "/guilds/{{ input.guild_id }}/members"
+    inputs:
+      - { name: guild_id, label: "The server's id", required: true }
+    query: { limit: "1000" }
+    items: >-
+      value.map(m, {'id': m.user.id, 'username': m.user.username,
+      'name': has(m.nick) && m.nick != null ? m.nick : (has(m.user.global_name) && m.user.global_name != null ? m.user.global_name : m.user.username),
+      'joined_at': m.joined_at, 'bot': has(m.user.bot) && m.user.bot == true, 'roles': m.roles})
+    next: "size(value) == 1000 ? {'after': value[size(value) - 1].user.id} : null"
+    max_pages: 50
+    output: { id: text, username: text, name: text, joined_at: text, bot: boolean, roles: list }
+  list_messages:
+    label: List a channel's messages
+    description: >-
+      A channel's messages, the newest first, each with who wrote it and when; 100 a page, up to 10 pages - those
+      before a given message when asked. Their text comes with the Message Content intent turned on for the bot.
+    method: GET
+    path: "/channels/{{ input.channel_id }}/messages"
+    inputs:
+      - { name: channel_id, label: "The channel's id", required: true }
+      - { name: before, label: "Only messages before this one (its id)" }
+    query: { limit: "100", before: "{{ input.before }}" }
+    items: >-
+      value.map(m, {'id': m.id, 'author_id': m.author.id, 'author': m.author.username,
+      'bot': has(m.author.bot) && m.author.bot == true, 'content': m.content, 'timestamp': m.timestamp, 'type': m.type})
+    next: "size(value) == 100 ? {'before': value[size(value) - 1].id} : null"
+    max_pages: 10
+    output: { id: text, author_id: text, author: text, bot: boolean, content: text, timestamp: text, type: number }
   add_role:
     label: Give a member a role
     description: A role added to a member of a server (the bot needs Manage Roles, and a role above it).
@@ -189,9 +224,30 @@ actions:
       - { name: private, label: Only the person who asked sees it, kind: boolean }
     send:
       content: "{{ input.text }}"
-      flags: "{{ has(input.private) && input.private == true ? 64 : null }}"
+      flags: "{{ If(And(Not(IsMissing(input.private)), (input.private = true)), 64, Blank()) }}"
     output: { id: text, content: text, flags: number }
 triggers:
+  member_joined:
+    label: A member joined
+    description: >-
+      Each person who joins the server, from the join messages Discord posts in its system channel (Server Settings,
+      Engagement: "Send a random welcome message when someone joins this server"), asked for every few minutes. With a
+      bot that may view that channel and read its history. The run gets the member's id, name and when they joined.
+    inputs:
+      - { name: channel_id, label: "The system channel's id (where Discord says someone joined)", required: true }
+    poll:
+      method: GET
+      path: "/channels/{{ input.channel_id }}/messages"
+      query: { limit: "100" }
+      # Discord's join messages are type 7 (USER_JOIN), newest first.
+      items: "type(value) == list ? value.filter(m, m.type == 7 && !(has(m.author.bot) && m.author.bot == true)) : []"
+      newest_first: true
+      id: item.id
+      event: >-
+        {'user_id': item.author.id, 'username': item.author.username,
+         'name': has(item.author.global_name) && item.author.global_name != null ? item.author.global_name : item.author.username,
+         'joined_at': item.timestamp, 'channel_id': item.channel_id, 'message_id': item.id}
+      every: 5m
   interaction:
     label: A slash command or a button used
     description: >-

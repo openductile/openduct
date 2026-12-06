@@ -18,6 +18,12 @@
 //! other `headers` its service asks for (a JSON record), and its `api` - `chat_completions`, the standard, or
 //! `messages`, the other shape some services use (a `system` beside the messages, `max_tokens` required), into which
 //! the standard request is translated and from which the answer is translated back.
+//!
+//! `max_tokens` is the answer's. A `messages` service may let its model think before it answers and count that
+//! against the same limit, so a short limit gave a cut answer, or none (found 2026-11-30: 28 words for 400 tokens,
+//! and an empty text for 800). So the step asks for no thinking unless it says `thinking: true`; a service that
+//! names another way to say so, or takes none, is asked again its way ([`refused`]). An answer that still ends at
+//! the limit with no text is an error that says what to raise, never an empty success.
 
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -72,6 +78,20 @@ fn messages_api(credential: &Credential) -> bool {
 }
 
 /// Whether the step asks for JSON.
+/// The words a step may give `thinking`: none (no thinking asked for), `true` (the service's own default), or the
+/// name of a mode the service asked for instead.
+fn thinking(fields: &BTreeMap<String, Value>) -> Option<Json> {
+    let said = text(fields, "thinking");
+    match said.trim() {
+        "" | "false" | "off" => Some(json!({ "type": "disabled" })),
+        "true" | "on" | "default" => None,
+        mode if mode.len() <= 32 && mode.chars().all(|c| c.is_ascii_lowercase() || c == '_') => {
+            Some(json!({ "type": mode }))
+        }
+        _ => None,
+    }
+}
+
 fn wants_json(fields: &BTreeMap<String, Value>) -> bool {
     let by_format = match fields.get("response_format").map(as_json) {
         Some(Json::String(s)) => matches!(s.as_str(), "json" | "json_object"),
@@ -125,7 +145,7 @@ fn messages(fields: &BTreeMap<String, Value>) -> Result<Vec<Json>, String> {
 }
 
 /// Where the credential's service is.
-fn base(credential: &Credential) -> Result<String, String> {
+pub(crate) fn base(credential: &Credential) -> Result<String, String> {
     let base = credential
         .fields
         .get("base_url")
@@ -143,7 +163,7 @@ fn base(credential: &Credential) -> Result<String, String> {
 }
 
 /// The headers the credential's service takes: its key (as `key_header` says), then its own `headers`.
-fn headers(credential: &Credential) -> Result<Vec<(String, String)>, String> {
+pub(crate) fn headers(credential: &Credential) -> Result<Vec<(String, String)>, String> {
     let mut out = Vec::new();
     let key = credential
         .fields
@@ -287,6 +307,9 @@ pub(crate) fn chat_request(
             let list = if stop.is_array() { stop } else { json!([stop]) };
             put(&mut body, "stop_sequences", list);
         }
+        if let Some(mode) = thinking(fields) {
+            put(&mut body, "thinking", mode);
+        }
         return Ok(post(format!("{base}/messages"), headers, &body, TIMEOUT));
     }
     let mut body = json!({ "model": model, "messages": messages, "max_tokens": max_tokens });
@@ -353,6 +376,12 @@ pub(crate) fn chat_answer(
     };
     if text.is_empty() && finish == "stop" {
         return Err("the model gave no text".to_owned());
+    }
+    if text.is_empty() && finish == "length" {
+        return Err(format!(
+            "the model reached max_tokens ({}) before it wrote any of its answer: raise max_tokens",
+            completion_tokens.map_or_else(|| "its limit".to_owned(), |c| c.to_string())
+        ));
     }
     crate::meters::ai_call(prompt_tokens, completion_tokens);
     let total = prompt_tokens.zip(completion_tokens).map(|(p, c)| p + c);
@@ -485,11 +514,179 @@ pub(crate) fn refused_settings(answer: &Value) -> Vec<&'static str> {
         .collect()
 }
 
+/// What a model's service refused of the request, taken out of `fields` so the step can ask again, once: a sampling
+/// setting it no longer takes is left out ([`refused_settings`]), and a way of saying "no thinking" it does not take
+/// is replaced by the one its answer names - or, when it names none, by its own default.
+pub(crate) fn refused(answer: &Value, fields: &mut BTreeMap<String, Value>) -> Vec<&'static str> {
+    let mut changed = refused_settings(answer);
+    for setting in &changed {
+        fields.remove(*setting);
+    }
+    if let Some(mode) = refused_thinking(answer) {
+        fields.insert("thinking".to_owned(), Value::text(mode.as_str()));
+        changed.push("thinking");
+    }
+    changed
+}
+
+/// A 400 about `thinking`: the mode its message names instead (`send "thinking": {"type": "between_tools"}`), or
+/// `default` when it names none.
+pub(crate) fn refused_thinking(answer: &Value) -> Option<String> {
+    let json = as_json(answer);
+    if json.get("status").and_then(Json::as_u64) != Some(400) {
+        return None;
+    }
+    let said = json.get("body").map(|b| {
+        b.pointer("/error/message")
+            .and_then(Json::as_str)
+            .map_or_else(|| b.to_string(), str::to_owned)
+    })?;
+    if !said.to_lowercase().contains("thinking") {
+        return None;
+    }
+    // The first `{"type": "<mode>"}` after the word, when it is not the one that was refused.
+    let named = said.split("\"type\"").skip(1).find_map(|rest| {
+        let mode: String = rest
+            .trim_start_matches([':', ' '])
+            .trim_start_matches('"')
+            .chars()
+            .take_while(|c| c.is_ascii_lowercase() || *c == '_')
+            .collect();
+        (!mode.is_empty() && mode != "disabled" && mode.len() <= 32).then_some(mode)
+    });
+    Some(named.unwrap_or_else(|| "default".to_owned()))
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    fn messages_credential() -> Credential {
+        Credential {
+            kind: "ai".to_owned(),
+            fields: [
+                ("base_url", "https://api.example.com/v1"),
+                ("api", "messages"),
+                ("model", "small-1"),
+            ]
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect(),
+        }
+    }
+
+    fn fields_of(pairs: &[(&str, Json)]) -> BTreeMap<String, Value> {
+        pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), Value::from_json(v)))
+            .collect()
+    }
+
+    fn body_of(request: HttpRequest) -> Json {
+        serde_json::from_slice(&request.body.unwrap().1).unwrap()
+    }
+
+    #[test]
+    fn a_messages_service_is_asked_for_no_thinking_unless_the_step_says_otherwise() {
+        let credential = messages_credential();
+        let plain = body_of(chat_request(&credential, &fields_of(&[("prompt", json!("Hi"))])).unwrap());
+        assert_eq!(plain["thinking"], json!({ "type": "disabled" }));
+        let on = fields_of(&[("prompt", json!("Hi")), ("thinking", json!(true))]);
+        assert!(
+            body_of(chat_request(&credential, &on).unwrap())
+                .get("thinking")
+                .is_none()
+        );
+        let named = fields_of(&[("prompt", json!("Hi")), ("thinking", json!("between_tools"))]);
+        assert_eq!(
+            body_of(chat_request(&credential, &named).unwrap())["thinking"],
+            json!({ "type": "between_tools" })
+        );
+        // Words that are not a mode's name are not sent on.
+        let odd = fields_of(&[("prompt", json!("Hi")), ("thinking", json!("{\"type\": 1}"))]);
+        assert!(
+            body_of(chat_request(&credential, &odd).unwrap())
+                .get("thinking")
+                .is_none()
+        );
+        // The standard's shape has no such setting: nothing is added to it.
+        let mut standard = messages_credential();
+        standard
+            .fields
+            .insert("api".to_owned(), "chat_completions".to_owned());
+        let sent = body_of(chat_request(&standard, &fields_of(&[("prompt", json!("Hi"))])).unwrap());
+        assert!(sent.get("thinking").is_none());
+    }
+
+    #[test]
+    fn a_service_that_wants_no_thinking_said_another_way_is_asked_again_its_way() {
+        let refusal = |message: &str| {
+            Value::from_json(&json!({ "status": 400, "body": { "error": { "message": message } } }))
+        };
+        let named = refusal(
+            "To turn thinking off on this model, send \"thinking\": {\"type\": \"between_tools\"} instead of {\"type\": \"disabled\"}.",
+        );
+        assert_eq!(refused_thinking(&named).as_deref(), Some("between_tools"));
+        let mut fields = fields_of(&[("prompt", json!("Hi")), ("temperature", json!(0.2))]);
+        assert_eq!(refused(&named, &mut fields), vec!["thinking"]);
+        assert_eq!(text(&fields, "thinking"), "between_tools");
+        assert!(
+            fields.contains_key("temperature"),
+            "a setting it did not refuse is kept"
+        );
+        // It names nothing else: the service's own default, and no thinking setting is sent again.
+        let bare = refusal("thinking: Extra inputs are not permitted");
+        assert_eq!(refused_thinking(&bare).as_deref(), Some("default"));
+        let mut fields = fields_of(&[("prompt", json!("Hi"))]);
+        refused(&bare, &mut fields);
+        assert!(
+            body_of(chat_request(&messages_credential(), &fields).unwrap())
+                .get("thinking")
+                .is_none()
+        );
+        // Another refusal, and an answer that is not one, change nothing about thinking.
+        assert_eq!(
+            refused_thinking(&refusal("temperature is deprecated for this model")),
+            None
+        );
+        let fine = Value::from_json(
+            &json!({ "status": 200, "body": { "content": [{ "type": "text", "text": "thinking about it" }] } }),
+        );
+        assert_eq!(refused_thinking(&fine), None);
+        let mut fields = fields_of(&[("prompt", json!("Hi")), ("temperature", json!(0.2))]);
+        assert_eq!(
+            refused(&refusal("temperature is deprecated for this model"), &mut fields),
+            vec!["temperature"]
+        );
+        assert!(!fields.contains_key("temperature") && !fields.contains_key("thinking"));
+    }
+
+    #[test]
+    fn an_answer_cut_off_before_any_text_is_an_error_that_says_what_to_raise() {
+        let credential = messages_credential();
+        let fields = fields_of(&[("prompt", json!("Hi")), ("max_tokens", json!(800))]);
+        let empty = json!({
+            "model": "small-1", "stop_reason": "max_tokens",
+            "content": [{ "type": "thinking", "thinking": "" }],
+            "usage": { "input_tokens": 236, "output_tokens": 800 }
+        });
+        let e = chat_answer(&credential, &fields, &empty, 10).unwrap_err();
+        assert_eq!(
+            e,
+            "the model reached max_tokens (800) before it wrote any of its answer: raise max_tokens"
+        );
+        // Cut off after some text: the text is given, and its finish_reason says it was cut.
+        let cut = json!({
+            "model": "small-1", "stop_reason": "max_tokens",
+            "content": [{ "type": "thinking", "thinking": "" }, { "type": "text", "text": "Hi Sam, thanks" }],
+            "usage": { "input_tokens": 100, "output_tokens": 400 }
+        });
+        let answer = as_json(&chat_answer(&credential, &fields, &cut, 10).unwrap());
+        assert_eq!(answer["text"], "Hi Sam, thanks");
+        assert_eq!(answer["finish_reason"], "length");
+    }
 
     #[test]
     fn a_step_naming_no_model_asks_its_credential_s() {

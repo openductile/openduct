@@ -56,8 +56,10 @@ Leads and sequences:
 
 ## Tested
 
+Not run against a live account; tested against recorded exchanges.
+
 Recorded exchanges built from Hunter's API reference (`tests/`): what each request sends, answers of the documented
-shape, refusals in Hunter's error format, and the two polls. Not run against a live Hunter account.
+shape, refusals in Hunter's error format, and the two polls.
 
 ```sh
 openduct app check apps/hunter --bar 80

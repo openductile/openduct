@@ -1,0 +1,45 @@
+format: 2
+name: What Stripe took today, told to finance in Slack every evening
+description: >-
+  Every evening at 6:00 the day's Stripe payments are read, the ones that succeeded are counted and totalled by
+  currency, and #finance in Slack gets one line: how many payments, and how much. A day with no payments says so.
+  Needs: stripe_key (a bearer credential holding a restricted Stripe key that may read payments), slack.
+category: Finance
+trigger:
+  # Choose your own time zone: "today" starts at its midnight.
+  schedule: { every: day, at: "18:00", timezone: Europe/Dublin }
+# What a test runs on: an event as this trigger gives it.
+sample:
+  scheduled_at: '2026-11-27T18:00:00Z'
+steps:
+  # 18 hours before 18:00 is the day's midnight.
+  - name: midnight
+    datetime: { value: '{{ value.scheduled_at }}', subtract: 18h }
+  - name: payments
+    http:
+      url: https://api.stripe.com/v1/payment_intents
+      credential: stripe_key
+      # The latest 100 payments since midnight: a busier day needs Stripe's next page.
+      query: { limit: "100", "created[gte]": '{{ Value(DateTimeValue(steps.midnight.iso)) }}' }
+      sample:
+        object: list
+        has_more: false
+        data:
+          - { id: pi_example0001, amount: 12900, currency: eur, status: succeeded, created: 1795773000 }
+          - { id: pi_example0002, amount: 4550, currency: eur, status: succeeded, created: 1795776600 }
+          - { id: pi_example0003, amount: 9900, currency: eur, status: requires_payment_method, created: 1795780200 }
+    retry: { attempts: 3, wait: 30s }
+  # Stripe counts in the currency's smallest unit: cents become whole units here.
+  - name: taken
+    group:
+      items: '{{ Filter(steps.payments.body.data As p, p.status = "succeeded") }}'
+      by: '{{ Upper(item.currency) }}'
+      sum: { total: '{{ item.amount / 100 }}' }
+  - name: tell
+    slack:
+      action: send
+      credential: slack
+      channel: "#finance"
+      text: >-
+        {{ If((Len(steps.taken) = 0), "Stripe took no payments today.", (("Stripe today: " & Concat(ForAll(steps.taken As c, ((((Text(c.count) & If((c.count = 1), " payment, ", " payments, ")) & Text(c.total, "0.00")) & " ") & c.key)), Value, "; ")) & ".")) }}
+    retry: { attempts: 3, wait: 10s }

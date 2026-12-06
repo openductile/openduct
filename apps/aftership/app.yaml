@@ -1,0 +1,181 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# AfterShip: written by hand from AfterShip's Tracking API, version 2026-07 (read 2026-12-04). AfterShip's pages
+# (https://www.aftership.com/docs/tracking/2026-07) refuse scripted reading, so the requests follow AfterShip's own
+# Tracking SDK for that version (github.com/AfterShip/tracking-sdk-python, branch 2026-07: tracking/api/tracking.py,
+# its models, auth.py with the as-api-key header, response.py with the {meta: {code, message, type}, data} answer)
+# and the webhook pages as AfterShip's search results quote them: Webhook Signature (aftership-hmac-sha256, a base64
+# HMAC-SHA256 of the body with the account's webhook secret, under Settings - Notifications) and Webhook
+# Specifications (event, event_id, msg - the tracking - and ts).
+format: 2
+app: aftership
+name: AfterShip
+category: e-commerce
+description: "Shipment tracking in AfterShip: trackings added, looked up, changed, re-tracked and marked done, and each status update as a trigger."
+docs: https://www.aftership.com/docs/tracking/2026-07
+hosts: [api.aftership.com]
+base_url: https://api.aftership.com/tracking/2026-07
+sign_in:
+  - id: aftership
+    label: An API key
+    fields:
+      - { name: api_key, label: "The API key (AfterShip's Settings - API keys)", secret: true }
+      - { name: webhook_secret, label: "The webhook secret, for status updates (Settings - Notifications - Webhooks)", secret: true, optional: true }
+    headers: { as-api-key: "{{ credential.api_key }}" }
+error: "status < 400 ? null : (has(value.meta) && has(value.meta.message) ? value.meta.message : null)"
+actions:
+  list_trackings:
+    label: List trackings
+    description: "Trackings - by status (tag), courier, tracking numbers, order or words in them, or changed since a time - with each one's status, courier, customers, estimated delivery and checkpoints; up to 1,000."
+    method: GET
+    path: /trackings
+    inputs:
+      - { name: tag, label: "Only this status: Pending, InfoReceived, InTransit, OutForDelivery, AttemptFail, Delivered, AvailableForPickup, Exception or Expired" }
+      - { name: tracking_numbers, label: "Only these tracking numbers (up to 50, with commas)" }
+      - { name: slug, label: "Only this courier (its code, such as dhl or ups)" }
+      - { name: order_id, label: "Only this order's" }
+      - { name: keyword, label: "Words in its number, title, order, customer or custom fields" }
+      - { name: updated_since, label: "Changed since (such as 2026-12-01T00:00:00Z)" }
+      - { name: created_since, label: "Added since (such as 2026-12-01T00:00:00Z)" }
+    query:
+      tag: "{{ input.tag }}"
+      tracking_numbers: "{{ input.tracking_numbers }}"
+      slug: "{{ input.slug }}"
+      order_id: "{{ input.order_id }}"
+      keyword: "{{ input.keyword }}"
+      updated_at_min: "{{ input.updated_since }}"
+      created_at_min: "{{ input.created_since }}"
+      limit: "200"
+    items: "has(value.data) && has(value.data.trackings) ? value.data.trackings : []"
+    next: "has(value.data.pagination) && value.data.pagination.has_next_page == true ? {'cursor': value.data.pagination.next_cursor} : null"
+    max_pages: 5
+    output: &tracking
+      id: text
+      tracking_number: text
+      slug: text
+      tag: text
+      subtag: text
+      subtag_message: text
+      title: text
+      order_id: text
+      order_number: text
+      customers: list
+      courier_tracking_link: text
+      aftership_tracking_url: text
+      shipment_delivery_date: text
+      latest_estimated_delivery: record
+      destination_country_region: text
+      checkpoints: list
+      shipment_tags: list
+      active: boolean
+      created_at: text
+      updated_at: text
+  create_tracking:
+    label: Add a tracking
+    description: "A shipment to track, by its tracking number (and courier, when known), with its order and the customer who hears of it."
+    write: true
+    method: POST
+    path: /trackings
+    inputs:
+      - { name: tracking_number, label: Tracking number, required: true }
+      - { name: slug, label: "The courier's code (such as dhl; found from the number when empty)" }
+      - { name: title, label: "A title (such as the product)" }
+      - { name: order_id, label: "The order's id" }
+      - { name: order_number, label: "The order's number, as the customer knows it" }
+      - { name: customer_name, label: "The customer's name" }
+      - { name: customer_email, label: "The customer's email" }
+      - { name: customer_phone, label: "The customer's phone (such as +4479460000)" }
+      - { name: language, label: "The customer's language (such as en)" }
+      - { name: shipment_tags, label: "Tags of your own", kind: list }
+    send:
+      tracking_number: "{{ input.tracking_number }}"
+      slug: "{{ input.slug }}"
+      title: "{{ input.title }}"
+      order_id: "{{ input.order_id }}"
+      order_number: "{{ input.order_number }}"
+      language: "{{ input.language }}"
+      shipment_tags: "{{ input.shipment_tags }}"
+      customers: '{{ If(IsBlank(input.customer_email) && IsBlank(input.customer_phone) && IsBlank(input.customer_name), Blank(), [{ role: "buyer", name: input.customer_name, email: input.customer_email, phone_number: input.customer_phone }]) }}'
+    result: value.data
+    output: *tracking
+  get_tracking:
+    label: Get a tracking
+    description: "One tracking by its AfterShip id: its status, courier, customers, estimated delivery and every checkpoint."
+    method: GET
+    path: "/trackings/{{ input.id }}"
+    inputs:
+      - &id { name: id, label: "The tracking's AfterShip id", required: true }
+    result: value.data
+    output: *tracking
+  update_tracking:
+    label: Change a tracking
+    description: "A tracking's title, order, note, courier or customers changed."
+    write: true
+    method: PUT
+    path: "/trackings/{{ input.id }}"
+    inputs:
+      - *id
+      - { name: title, label: Title }
+      - { name: order_id, label: "The order's id" }
+      - { name: order_number, label: "The order's number" }
+      - { name: note, label: A note }
+      - { name: slug, label: "The courier's code" }
+      - { name: customers, label: "Its customers: each with role (buyer), name, email and phone_number", kind: list }
+    send:
+      title: "{{ input.title }}"
+      order_id: "{{ input.order_id }}"
+      order_number: "{{ input.order_number }}"
+      note: "{{ input.note }}"
+      slug: "{{ input.slug }}"
+      customers: "{{ input.customers }}"
+    result: value.data
+    output: *tracking
+  retrack:
+    label: Track again
+    description: "An expired tracking (no update for a while) tracked again; a tracking can be re-tracked once."
+    write: true
+    method: POST
+    path: "/trackings/{{ input.id }}/retrack"
+    inputs:
+      - *id
+    body: none
+    result: value.data
+    output: *tracking
+  mark_completed:
+    label: Mark a tracking done
+    description: "A tracking marked done - DELIVERED, LOST or RETURNED_TO_SENDER - so AfterShip stops tracking it."
+    write: true
+    method: POST
+    path: "/trackings/{{ input.id }}/mark-as-completed"
+    inputs:
+      - *id
+      - { name: reason, label: "DELIVERED, LOST or RETURNED_TO_SENDER", required: true }
+      - { name: at, label: "When it happened (such as 2026-12-03T14:00:00Z)" }
+    send: { reason: "{{ input.reason }}", event_datetime: "{{ input.at }}" }
+    result: value.data
+    output: *tracking
+  delete_tracking:
+    label: Delete a tracking
+    description: "A tracking deleted from AfterShip."
+    write: true
+    method: DELETE
+    path: "/trackings/{{ input.id }}"
+    inputs:
+      - *id
+    result: "{'deleted': true, 'id': has(value.data) && has(value.data.id) ? value.data.id : null}"
+    output: { deleted: boolean, id: text }
+triggers:
+  tracking_update:
+    label: A shipment's status changed
+    description: "Each status update AfterShip sends for a tracking - in transit, out for delivery, delivered, a failed attempt or an exception - signed with the account's webhook secret; a run gets the tracking and the event."
+    inputs:
+      - { name: tags, label: "Only these statuses, with commas (such as OutForDelivery, Delivered)", description: "Every status when empty" }
+    webhook:
+      setup: >-
+        In AfterShip's Settings - Notifications - Webhooks, add this address as a webhook URL and choose the updates to
+        send, then copy the webhook secret shown there into the AfterShip credential's webhook secret.
+      signature: { header: aftership-hmac-sha256, encoding: base64 }
+      secret: webhook_secret
+      id: "has(value.event_id) ? value.event_id : value.msg.id + '/' + value.msg.tag + '/' + string(value.ts)"
+      only: "has(value.msg) && (input.tags == null || input.tags == '' || input.tags.split(',').map(t, t.trim()).exists(t, t == value.msg.tag))"
+      event: "{'event': value.event, 'event_id': has(value.event_id) ? value.event_id : null, 'first_of_its_status': has(value.is_tracking_first_tag) ? value.is_tracking_first_tag : null, 'at': has(value.ts) ? value.ts : null, 'tracking': value.msg}"

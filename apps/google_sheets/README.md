@@ -22,8 +22,12 @@ token and renews it as it runs out.
 ## Actions
 
 - **Add a row** (`add_row`): at the end of a sheet, its values in order, read as if typed (`=SUM(...)` works).
-- **Read rows** (`read_rows`): a range such as `Sheet1!A1:F100`, or a whole sheet.
+- **Add rows** (`add_rows`): several at the end of a sheet in one request, each a list of its values. Tested with a
+  recorded exchange only (added 2026-12-03).
+- **Read rows** (`read_rows`): a range such as `Sheet1!A1:F100`, or a whole sheet. With `render: UNFORMATTED_VALUE`,
+  numbers come as numbers rather than as the sheet shows them (added 2026-12-04, tested with a recorded exchange only).
 - **Write over rows** (`set_rows`): a range, with a list of rows.
+- **Clear rows** (`clear_range`): empties a range's values (its formatting stays), such as a tab rewritten each time.
 
 A spreadsheet's id is the long part of its address: `docs.google.com/spreadsheets/d/<id>/edit`.
 
@@ -35,8 +39,10 @@ A spreadsheet's id is the long part of its address: `docs.google.com/spreadsheet
 
 ## Tested
 
+Run against a live test account on 2026-11-16 (a Google account): the sign-in worked, and a spreadsheet that does not
+exist was refused in Google's words. Reading and writing rows, and the triggers, are tested against recorded exchanges
+only.
+
 Recorded exchanges from Google's documented requests and answers (`tests/`).
 
-Tried against a Google account on 2026-11-16: its sign-in worked, and a spreadsheet that does not exist was refused in Google's words; the account had no spreadsheet, so reading and writing rows were not tried live.
-
-Triggers are tested with recorded exchanges and signed deliveries (`tests/trigger_*.yaml`), signatures made as the app documents them; none was run against a live account.
+Triggers are tested with recorded exchanges and signed deliveries (`tests/trigger_*.yaml`), signatures made as the app documents them.

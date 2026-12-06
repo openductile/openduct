@@ -1,0 +1,104 @@
+format: 2
+name: An assistant in your app that remembers what each user told it, with Mem0
+description: >-
+  A chat assistant for the people who use your app or portal that remembers, from one conversation to the next, what
+  each of them told it about themselves - "I'm vegetarian", "we are a team of 12", "I prefer short answers" - and
+  uses it when it helps, for that person only. Each answer is written with the few memories closest to the question;
+  what the person states about themselves that will still matter later is kept in Mem0, without names or contact
+  details. A person who writes "forget what you know about me" is forgotten at once. The chat is reached through
+  your app's back end, which sends the chat's password and the signed-in person's id with each message, so nobody
+  can read another person's memories; without an id it answers and remembers nothing. The person's messages go to
+  the model with email addresses and phone numbers hidden, with the memories found for them. Needs: an AI credential
+  called model, and a Mem0 credential called mem0.
+category: AI
+# Your back end posts each message to /chat/<hook>/messages with
+#   authorization: Bearer <the password below>
+#   {"message": "...", "session": "<one per conversation>", "person": {"id": "<the signed-in person's id in your app>"}}
+trigger:
+  chat:
+    texts: { title: Assistant, welcome: "Hi! How can I help?", placeholder: Ask anything }
+    origins: []
+    # Set a password of your own, known only to your app's back end.
+    password: change-this-password
+    history: 10
+    limits: { message: 2000, per_session: 30, per_address: 0 }
+# What a test runs on: a message as this trigger gives it.
+sample:
+  message: "We're planning a team lunch for 12 next Friday. I'm vegetarian, by the way - any ideas near the harbour?"
+  session: c1a9e0f47b3d4e2a9b8c7d6e5f4a3b2c
+  history: []
+  person: { id: "user-48213" }
+steps:
+  - name: settings
+    set:
+      # Change these to your own: what the assistant is for, and what is worth remembering about a person.
+      purpose: '{{ "You are the assistant of Harbour Works, a coworking space by the harbour: you help members with bookings, events, food nearby and the building." }}'
+      worth_keeping: '{{ "their diet, team size, the rooms or times they usually book, how they like answers (short, detailed, a language), what they asked you to avoid" }}'
+  - name: who
+    set:
+      # Mem0 gets a fingerprint of your app's id for the person, not the id itself.
+      known: "{{ Not(IsBlank(value.person.id)) }}"
+      user_id: '{{ If(IsBlank(value.person.id), Blank(), "u-" & Left(sha256("harbourworks:" & value.person.id), 32)) }}'
+  # "Forget what you know about me": every memory of the person is deleted.
+  - name: forget
+    if:
+      when: '{{ And(steps.who.known, regex_match(Lower(value.message), "forget (what you know|everything you know|everything) about me|delete (my memories|what you know about me)")) }}'
+      then:
+        - mem0: { action: forget_user, credential: mem0, user_id: "{{ steps.who.user_id }}" }
+          retry: { attempts: 3, wait: 10s }
+        - respond:
+            body: { text: "Done - I have forgotten what you told me in earlier conversations. It may take a minute to be gone everywhere." }
+        - stop: {}
+  - name: masked
+    set:
+      message: >-
+        {{ regex_replace(regex_replace(value.message, "[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+[.][A-Za-z]{2,}", "[email]"),
+        "[+]?[0-9][0-9 ()/-]{7,}[0-9]", "[number]") }}
+      history: >-
+        {{ ForAll(Coalesce(value.history, []) As h, { role: h.role, content:
+        regex_replace(regex_replace(h.content, "[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+[.][A-Za-z]{2,}", "[email]"), "[+]?[0-9][0-9 ()/-]{7,}[0-9]", "[number]") }) }}
+  - name: recall
+    if:
+      when: "{{ steps.who.known }}"
+      then:
+        - name: found
+          mem0: { action: search_memories, credential: mem0, query: "{{ steps.masked.message }}", user_id: "{{ steps.who.user_id }}", top_k: 6, threshold: 0.3 }
+          retry: { attempts: 2, wait: 5s }
+          on_error: continue
+  - name: memories
+    set:
+      list: "{{ ForAll(Filter(Coalesce(steps.found, []) As m, Not(IsBlank(m.memory))) As m, m.memory) }}"
+  - name: answer
+    ai:
+      credential: model
+      system: >-
+        {{ steps.settings.purpose & " Answer kindly and briefly. " &
+        "What you remember about this person from earlier conversations (use it when it helps; do not list it back unless asked):" & Char(10) &
+        If(CountRows(steps.memories.list) = 0, "(nothing yet)", Concat(steps.memories.list As m, "- " & m, Char(10))) & Char(10) & Char(10) &
+        "Besides your answer, give in remember the things the person stated about themselves in their last message that will
+        still matter in later conversations - " & steps.settings.worth_keeping & " - each as one short sentence in the third
+        person, such as: Is vegetarian. Leave out what you already remember, one-off requests, names, contact details, payment
+        details, health beyond diet, and anything sensitive. Usually there is nothing to remember: give an empty list." }}
+      messages: "{{ steps.masked.history }}"
+      prompt: "{{ steps.masked.message }}"
+      schema:
+        type: object
+        properties:
+          answer: { type: string, maxLength: 3000 }
+          remember: { type: array, maxItems: 3, items: { type: string, maxLength: 160 } }
+        required: [answer, remember]
+    retry: { attempts: 2, wait: 10s }
+  - name: keep
+    set:
+      list: >-
+        {{ ForAll(Filter(Coalesce(steps.answer.json.remember, []) As r, Not(IsBlank(r))) As r,
+        { role: "user", content: regex_replace(regex_replace(r, "[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+[.][A-Za-z]{2,}", "[email]"), "[+]?[0-9][0-9 ()/-]{7,}[0-9]", "[number]") }) }}
+  - name: kept
+    if:
+      when: "{{ And(steps.who.known, CountRows(steps.keep.list) > 0) }}"
+      then:
+        - mem0: { action: add_memories, credential: mem0, user_id: "{{ steps.who.user_id }}", messages: "{{ steps.keep.list }}", infer: false, metadata: '{{ { source: "chat" } }}' }
+          retry: { attempts: 2, wait: 5s }
+          on_error: continue
+  - respond:
+      body: { text: '{{ Coalesce(steps.answer.json.answer, "Sorry - I could not answer that just now. Please try again in a moment.") }}' }

@@ -1,5 +1,6 @@
 # Copyright 2026 Ductile AI, Inc
 # SPDX-License-Identifier: Apache-2.0
+format: 2
 app: google_chat
 name: Google Chat
 category: messaging
@@ -22,6 +23,15 @@ sign_in:
       extra: { access_type: offline, prompt: consent }
     headers:
       Authorization: "Bearer {{ credential.access_token }}"
+  - id: google_chat_spaces
+    label: Sign in with Google, to make spaces too
+    oauth2:
+      authorize: https://accounts.google.com/o/oauth2/v2/auth
+      token: https://oauth2.googleapis.com/token
+      scopes: [https://www.googleapis.com/auth/chat.messages.create, https://www.googleapis.com/auth/chat.spaces.create]
+      extra: { access_type: offline, prompt: consent }
+    headers:
+      Authorization: "Bearer {{ credential.access_token }}"
 default_action: send
 error: value.error.message
 actions:
@@ -30,13 +40,33 @@ actions:
     description: A message in a space - with a webhook to its own, signed in to the space given.
     write: true
     method: POST
-    path: "/{{ input.space.startsWith('spaces/') ? input.space : 'spaces/' + input.space }}/messages"
+    path: '/{{ If(IsBlank(input.space), Blank(), If(StartsWith(input.space, "spaces/"), input.space, If(IsBlank(input.space), Blank(), "spaces/" & input.space))) }}/messages'
     inputs:
       - { name: text, label: The message, required: true }
       - { name: space, label: "The space, as spaces/AAAA (signed in only)" }
     send: { text: "{{ input.text }}" }
     result: "{'sent': true, 'answer': value}"
     output: { sent: boolean, answer: record }
+  setup_space:
+    label: Make a space with its members
+    description: >-
+      A new named space, with the people given (by their email, up to 49) and you in it - signed in with "to make
+      spaces too". Asked again with the same key, it gives the space made the first time instead of a second one.
+    write: true
+    method: POST
+    path: /spaces:setup
+    inputs:
+      - { name: name, label: "The space's name", required: true }
+      - { name: members, label: "Who is in it: their emails", kind: list }
+      - { name: description, label: "What it is for" }
+      - { name: key, label: "A key of this space's own (a random one when empty)" }
+    send:
+      requestId: "{{ input.key }}"
+      space: >-
+        {{ { spaceType: "SPACE", displayName: input.name, spaceDetails: If(IsBlank(input.description), Blank(), { description: input.description }) } }}
+      memberships: '{{ ForAll(Coalesce(input.members, []) As m, { member: { name: "users/" & Lower(Trim(m)), type: "HUMAN" } }) }}'
+    result: "{'name': value.name, 'display_name': value.displayName, 'url': has(value.spaceUri) ? value.spaceUri : ''}"
+    output: { name: text, display_name: text, url: text }
   reply_in_thread:
     label: Reply in a thread
     description: >-
@@ -44,7 +74,7 @@ actions:
       the thread's name; a thread not found starts a new one.
     write: true
     method: POST
-    path: "/{{ input.space.startsWith('spaces/') ? input.space : 'spaces/' + input.space }}/messages"
+    path: '/{{ If(IsBlank(input.space), Blank(), If(StartsWith(input.space, "spaces/"), input.space, If(IsBlank(input.space), Blank(), "spaces/" & input.space))) }}/messages'
     inputs:
       - { name: text, label: The message, required: true }
       - { name: thread_key, label: "The thread's key (yours: such as order-A-100)" }
@@ -53,7 +83,7 @@ actions:
     query: { messageReplyOption: REPLY_MESSAGE_FALLBACK_TO_NEW_THREAD }
     send:
       text: "{{ input.text }}"
-      thread: "{{ has(input.thread) && input.thread != null ? {'name': input.thread} : {'threadKey': input.thread_key} }}"
+      thread: "{{ If(And(Not(IsMissing(input.thread)), (input.thread <> Blank())), If(IsBlank(input.thread), Blank(), { name: input.thread }), If(IsBlank(input.thread_key), Blank(), { threadKey: input.thread_key })) }}"
     output: { name: text, text: text, thread: record, createTime: text }
   send_card:
     label: Post a card
@@ -62,16 +92,16 @@ actions:
       thread when a key is given.
     write: true
     method: POST
-    path: "/{{ input.space.startsWith('spaces/') ? input.space : 'spaces/' + input.space }}/messages"
+    path: '/{{ If(IsBlank(input.space), Blank(), If(StartsWith(input.space, "spaces/"), input.space, If(IsBlank(input.space), Blank(), "spaces/" & input.space))) }}/messages'
     inputs:
       - { name: card, label: "The card (its JSON)", required: true, kind: record }
       - { name: text, label: Text shown above it }
       - { name: thread_key, label: "A thread's key, to post it in that thread" }
       - { name: space, label: "The space, as spaces/AAAA (signed in only)" }
     query:
-      messageReplyOption: "{{ has(input.thread_key) && input.thread_key != null ? 'REPLY_MESSAGE_FALLBACK_TO_NEW_THREAD' : '' }}"
+      messageReplyOption: '{{ If(And(Not(IsMissing(input.thread_key)), (input.thread_key <> Blank())), "REPLY_MESSAGE_FALLBACK_TO_NEW_THREAD", "") }}'
     send:
       text: "{{ input.text }}"
       cardsV2: [{ cardId: card, card: "{{ input.card }}" }]
-      thread: "{{ has(input.thread_key) && input.thread_key != null ? {'threadKey': input.thread_key} : null }}"
+      thread: "{{ If(And(Not(IsMissing(input.thread_key)), (input.thread_key <> Blank())), If(IsBlank(input.thread_key), Blank(), { threadKey: input.thread_key }), Blank()) }}"
     output: { name: text, cardsV2: list, thread: record, createTime: text }

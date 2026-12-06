@@ -1,0 +1,169 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Pushcut: written by hand from Pushcut's own API description, https://api.pushcut.io/openapi.yaml (OpenAPI 3.0,
+# version v1, with the files it refers to; fetched 2026-11-28; no licence named). Labels and descriptions are our
+# own words.
+format: 2
+app: pushcut
+name: Pushcut
+category: messaging
+description: Notifications on a person's iPhone or iPad through Pushcut that can run a shortcut or open a link when tapped; shortcuts and HomeKit scenes run on a Pushcut Automation Server; and widgets updated.
+docs: https://www.pushcut.io/webapi.html
+hosts: [api.pushcut.io]
+base_url: https://api.pushcut.io/v1
+sign_in:
+  - id: pushcut
+    label: An API key
+    fields:
+      - { name: api_key, label: "The API key (Pushcut app: Account → API keys)", secret: true }
+    headers: { API-Key: '{{ credential.api_key }}' }
+error: "status >= 400 && value != null && has(value.error) ? value.error : null"
+default_action: send_notification
+actions:
+  send_notification:
+    label: Send a notification
+    description: One of the notifications defined in the Pushcut app is sent to the devices - with its own text, title, picture, sound and buttons when given; now, after a delay, or at a set time.
+    write: true
+    method: POST
+    path: '/notifications/{{ input.notification }}'
+    inputs:
+      - { name: notification, label: "The notification's name, as defined in the Pushcut app (List notifications gives them)", required: true }
+      - { name: title, label: "A title, in place of the defined one" }
+      - { name: text, label: "A text, in place of the defined one" }
+      - { name: input, label: "A value handed to the shortcut the notification runs" }
+      - { name: image, label: "A picture: the name of one imported in the app, or an https address" }
+      - { name: sound, label: "A sound: none, vibrateOnly, system, subtle, question, jobDone, problem, loud, lasers, or one of your own" }
+      - { name: devices, label: "Only to these devices, by name (a list; all of them when left out)", kind: list }
+      - { name: actions, label: "Buttons added to it: a list of {name, url | shortcut | homekit | online, input}", kind: list }
+      - { name: default_action, label: "What a tap on it does: {name, url | shortcut | homekit | online, input}", kind: record }
+      - { name: id, label: "An id of your own: a notification with the same id is replaced" }
+      - { name: thread_id, label: "A group to show it under with related notifications" }
+      - { name: interruption_level, label: "How it interrupts: active, passive or timeSensitive" }
+      - { name: delay, label: "Send it after this long, such as 10s, 15m or 6h (needs Pushcut's Server Extended plan)" }
+      - { name: schedule_timestamp, label: "Send it at this time (milliseconds since 1970)", kind: number }
+    send:
+      title: '{{ input.title }}'
+      text: '{{ input.text }}'
+      input: '{{ input.input }}'
+      image: '{{ input.image }}'
+      sound: '{{ input.sound }}'
+      devices: '{{ input.devices }}'
+      actions: '{{ input.actions }}'
+      defaultAction: '{{ input.default_action }}'
+      id: '{{ input.id }}'
+      threadId: '{{ input.thread_id }}'
+      interruptionLevel: '{{ input.interruption_level }}'
+      delay: '{{ input.delay }}'
+      scheduleTimestamp: '{{ input.schedule_timestamp }}'
+    output: { id: text, scheduleTimestamp: number }
+  cancel_notification:
+    label: Take back a notification
+    description: A notification that was sent or is waiting to be sent is removed from the devices, by its id.
+    write: true
+    method: DELETE
+    path: '/submittedNotifications/{{ input.id }}'
+    inputs:
+      - { name: id, label: "The notification's id, which Send a notification gave", required: true }
+      - { name: devices, label: "Only on these devices (names, with commas)" }
+      - { name: only_scheduled, label: "Only if it has not been delivered yet", kind: boolean }
+    query: { devices: '{{ input.devices }}', onlyScheduled: '{{ input.only_scheduled }}' }
+    result: "{'cancelled': true}"
+    output: { cancelled: boolean }
+  list_notifications:
+    label: List notifications
+    description: The notifications defined in the Pushcut app, by name, with their titles.
+    method: GET
+    path: /notifications
+    items: value
+    output: { id: text, title: text }
+  list_devices:
+    label: List devices
+    description: The account's active devices, by name.
+    method: GET
+    path: /devices
+    items: value
+    output: { id: text }
+  run_action:
+    label: Run a shortcut or a HomeKit scene
+    description: A shortcut, or a HomeKit scene, is run on a Pushcut Automation Server - now, or after a delay.
+    write: true
+    method: POST
+    path: /execute
+    inputs:
+      - { name: shortcut, label: "The shortcut to run, by name (or give a HomeKit scene)" }
+      - { name: homekit, label: "The HomeKit scene to set, by name" }
+      - { name: input, label: "A value handed to the shortcut" }
+      - { name: timeout, label: "How many seconds to wait for it, or nowait" }
+      - { name: delay, label: "Run it after this long, such as 10s, 15m or 6h" }
+      - { name: identifier, label: "A name for a delayed run, to replace or cancel it later" }
+      - { name: server_id, label: "Which Automation Server runs it, by id or name" }
+    send:
+      shortcut: '{{ input.shortcut }}'
+      homekit: '{{ input.homekit }}'
+      input: '{{ input.input }}'
+      timeout: '{{ input.timeout }}'
+      delay: '{{ input.delay }}'
+      identifier: '{{ input.identifier }}'
+      serverId: '{{ input.server_id }}'
+    result: "{'scheduled': status == 202, 'answer': value}"
+    output: { scheduled: boolean, answer: record }
+  cancel_run:
+    label: Cancel a delayed run
+    description: A shortcut or scene set to run later is called off, by the name it was given.
+    write: true
+    method: POST
+    path: /cancelExecution
+    body: none
+    inputs: [{ name: identifier, label: "The name the delayed run was given", required: true }]
+    query: { identifier: '{{ input.identifier }}' }
+    result: "{'cancelled': true}"
+    output: { cancelled: boolean }
+  list_subscriptions:
+    label: List online actions
+    description: The online actions this API key has registered - each a name in the Pushcut app that calls an address when run.
+    method: GET
+    path: /subscriptions
+    items: value
+    output: { id: text, serviceName: text, actionName: text, url: text, isLocalUrl: boolean }
+  create_subscription:
+    label: Register an online action
+    description: An online action under a name of your choice; when someone runs it in Pushcut, Pushcut posts to the address.
+    write: true
+    method: POST
+    path: /subscriptions
+    inputs:
+      - { name: action_name, label: "The action's name, as it will show in Pushcut", required: true }
+      - { name: url, label: "The address Pushcut posts to when it is run", required: true }
+      - { name: is_local_url, label: "The device calls the address on its own network", kind: boolean }
+    send: { actionName: '{{ input.action_name }}', url: '{{ input.url }}', isLocalUrl: '{{ input.is_local_url }}' }
+    output: { id: text }
+  delete_subscription:
+    label: Remove an online action
+    description: A registered online action is removed, by its id.
+    write: true
+    method: DELETE
+    path: '/subscriptions/{{ input.subscription_id }}'
+    inputs: [{ name: subscription_id, label: "Its id, which registering it gave", required: true }]
+    result: "{'deleted': true}"
+    output: { deleted: boolean }
+  list_widgets:
+    label: List widgets
+    description: The account's widgets, by name.
+    method: GET
+    path: /widgets
+    items: value
+    output: { id: text }
+  update_widget:
+    label: Update a widget
+    description: What a home-screen widget shows - its design, the values of its inputs, and what a tap does (needs Pushcut Pro).
+    write: true
+    method: POST
+    path: '/widgets/{{ input.widget }}'
+    inputs:
+      - { name: widget, label: "The widget's name, as shown in the Pushcut app", required: true }
+      - { name: content, label: "The widget design to show, by name" }
+      - { name: inputs, label: "Values for the design's inputs, such as {\"input0\": \"12 orders\"}", kind: record }
+      - { name: devices, label: "Only on these devices, by name (a list)", kind: list }
+      - { name: on_tap, label: "What a tap does, such as {\"action\": \"openURL\", \"url\": \"https://...\"}", kind: record }
+    send: { content: '{{ input.content }}', inputs: '{{ input.inputs }}', devices: '{{ input.devices }}', onTap: '{{ input.on_tap }}' }
+    output: { message: text }

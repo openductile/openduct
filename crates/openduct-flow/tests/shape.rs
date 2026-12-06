@@ -186,6 +186,72 @@ steps:
 }
 
 #[test]
+fn a_merge_pairs_combines_matches_and_chooses_the_branch_that_ran() {
+    let w = Workflow::parse(
+        r#"
+name: Matching
+format: 2
+steps:
+  - name: orders
+    set:
+      list: '{{ [{customer: "c1", total: 5}, {customer: "c2", total: 7}, {customer: "c9", total: 1}] }}'
+  - name: customers
+    set:
+      list: '{{ [{id: "c1", email: "ana@example.com"}, {id: "c2", email: "bo@example.com"}, {id: "c3", email: "cy@example.com"}] }}'
+  - name: enriched
+    merge: { of: ["{{ steps.orders.list }}", "{{ steps.customers.list }}"], mode: match, on: { customer: id }, join: left }
+  - name: no_customer
+    merge: { of: ["{{ steps.orders.list }}", "{{ steps.customers.list }}"], mode: match, on: { customer: id }, join: anti }
+  - name: no_orders
+    merge: { of: ["{{ steps.orders.list }}", "{{ steps.customers.list }}"], mode: match, on: { customer: id }, join: right }
+  - name: paired
+    merge: { of: ["{{ steps.orders.list }}", "{{ [{n: 1}, {n: 2}] }}"], mode: position }
+  - name: sizes
+    merge: { of: ['{{ [{shirt: "tee"}] }}', '{{ [{size: "S"}, {size: "M"}] }}'], mode: combinations }
+  - name: big
+    if:
+      when: "{{ value.total > 100 }}"
+      then:
+        - name: big_note
+          set: { note: '{{ "big" }}' }
+      else:
+        - name: small_note
+          set: { note: '{{ "small" }}' }
+  - name: note
+    merge: { of: ["{{ steps.big_note }}", "{{ steps.small_note }}"], mode: choose }
+"#,
+    )
+    .unwrap();
+    let record = go(&w, &event(r#"{"total": 20}"#), &DryRun::default());
+    assert_eq!(
+        result(&record, "enriched"),
+        json!([
+            { "customer": "c1", "total": 5, "id": "c1", "email": "ana@example.com" },
+            { "customer": "c2", "total": 7, "id": "c2", "email": "bo@example.com" },
+            { "customer": "c9", "total": 1 },
+        ])
+    );
+    assert_eq!(
+        result(&record, "no_customer"),
+        json!([{ "customer": "c9", "total": 1 }])
+    );
+    assert_eq!(result(&record, "no_orders").as_array().unwrap().len(), 3);
+    assert_eq!(
+        result(&record, "no_orders")[2],
+        json!({ "id": "c3", "email": "cy@example.com" })
+    );
+    assert_eq!(
+        result(&record, "paired"),
+        json!([{ "customer": "c1", "total": 5, "n": 1 }, { "customer": "c2", "total": 7, "n": 2 }])
+    );
+    assert_eq!(
+        result(&record, "sizes"),
+        json!([{ "shirt": "tee", "size": "S" }, { "shirt": "tee", "size": "M" }])
+    );
+    assert_eq!(result(&record, "note"), json!({ "note": "small" }));
+}
+
+#[test]
 fn a_date_is_read_moved_and_written_in_a_time_zone_and_a_form() {
     let w = Workflow::parse(
         r#"
@@ -251,6 +317,54 @@ steps:
         result(&record, "answer"),
         json!({ "status": 201, "headers": { "x-order": "7" }, "body": { "ok": true, "id": 7, "lines": [1, 2] } })
     );
+}
+
+#[test]
+fn a_respond_step_answers_with_a_file_a_step_made() {
+    let w = Workflow::parse(
+        r#"
+format: 2
+name: Sheet
+trigger: webhook
+steps:
+  - name: sheet
+    convert: { format: csv, rows: "{{ value.rows }}", name: back.csv }
+  - name: answer
+    respond:
+      file: "{{ steps.sheet }}"
+      disposition: inline
+      within: 2m
+      headers: { x-rows: "{{ CountRows(value.rows) }}" }
+"#,
+    )
+    .unwrap();
+    let record = go(
+        &w,
+        &event(r#"{"rows": [{"a": 1}, {"a": 2}]}"#),
+        &DryRun::default(),
+    );
+    let answer = result(&record, "answer");
+    assert_eq!(answer["status"], 200);
+    assert_eq!(answer["headers"], json!({ "x-rows": "2" }));
+    assert_eq!(answer["inline"], true);
+    assert_eq!(answer["file"], result(&record, "sheet"));
+    assert!(answer.get("body").is_none());
+    // What is not a file is said so.
+    let w = Workflow::parse(
+        "format: 2
+name: Not
+trigger: webhook
+steps:
+  - name: answer
+    respond: { file: \"{{ value.rows }}\" }
+",
+    )
+    .unwrap();
+    let record = go(&w, &event(r#"{"rows": [1]}"#), &DryRun::default());
+    match &record.outcome {
+        Outcome::Failed { error, .. } => assert!(error.contains("is not a file"), "{error}"),
+        other => panic!("{other:?}"),
+    }
 }
 
 /// The other workflows of a workspace, as a test gives them.
@@ -326,8 +440,13 @@ fn the_failed_trigger_names_another_workflow() {
     let own =
         Workflow::parse("name: Orders\nid: orders\ntrigger: { failed: { workflow: orders } }\nsteps: []\n");
     assert!(own.unwrap_err().contains("not this one"));
+    // With no workflow named: the failed runs every workflow naming it in its on_failure sends it.
+    for written in ["trigger: { failed: {} }", "trigger: failed"] {
+        let all = Workflow::parse(&format!("name: X\n{written}\n")).unwrap();
+        assert_eq!(all.trigger, Trigger::FailedRuns, "{written}");
+    }
     assert!(
-        Workflow::parse("name: X\ntrigger: { failed: {} }\n")
+        Workflow::parse("name: X\ntrigger: { failed: { workflow: 3 } }\n")
             .unwrap_err()
             .contains("failed.workflow")
     );
@@ -339,7 +458,29 @@ fn the_new_steps_say_what_is_wrong_with_them() {
     assert!(wrong("  - switch: { cases: [] }\n").contains("1 to 20 cases"));
     assert!(wrong("  - switch: { cases: [{ steps: [] }] }\n").contains("when"));
     assert!(wrong("  - merge: { of: [value.a], mode: key }\n").contains("joined on"));
-    assert!(wrong("  - merge: { of: [value.a], mode: zip }\n").contains("append, fields or key"));
+    assert!(
+        wrong("  - merge: { of: [value.a], mode: zip }\n")
+            .contains("position, combinations, match or choose")
+    );
+    assert!(wrong("  - merge: { of: [value.a], mode: match, on: id }\n").contains("takes two lists"));
+    assert!(
+        wrong("  - merge: { of: [value.a, value.b], mode: match }\n").contains("the fields records match on")
+    );
+    assert!(
+        wrong("  - merge: { of: [value.a, value.b], mode: match, on: id, join: full }\n")
+            .contains("anti or unmatched")
+    );
+    assert!(
+        wrong("  - merge: { of: [value.a, value.b], mode: match, on: [id, 3] }\n").contains("field names")
+    );
+    assert!(
+        wrong("  - merge: { of: [value.a, value.b], on: id }\n").contains("not a setting of mode append")
+    );
+    assert!(wrong("  - merge: { of: [value.a, value.b], mode: choose, take: 3 }\n").contains("1 to 2"));
+    assert!(
+        wrong("  - merge: { of: [value.a, value.b], mode: position, unpaired: all }\n")
+            .contains("drop or keep")
+    );
     assert!(wrong("  - list: { items: value.a, order: up }\n").contains("asc or desc"));
     assert!(wrong("  - list: { items: value.a, limit: 0 }\n").contains("at least 1"));
     assert!(
@@ -347,7 +488,30 @@ fn the_new_steps_say_what_is_wrong_with_them() {
             .contains("each group's own")
     );
     assert!(wrong("  - respond: { status: 99 }\n").contains("100 to 599"));
+    assert!(wrong("  - respond: { body: x, file: steps.a }\n").contains("body or file"));
+    assert!(wrong("  - respond: { body: x, disposition: inline }\n").contains("for a file"));
+    assert!(wrong("  - respond: { file: steps.a, disposition: open }\n").contains("attachment"));
+    assert!(wrong("  - respond: { within: 10m }\n").contains("at most 5m"));
+    assert!(wrong("  - respond: { within: soon }\n").contains("as 30s or 2m"));
     assert!(wrong("  - datetime: { timezone: Mars/Olympus }\n").contains("not a time zone"));
     assert!(wrong("  - datetime: { add: soon }\n").contains("as 30m"));
     assert!(wrong("  - run_workflow: {}\n").contains("by its id"));
+}
+
+#[test]
+fn every_example_on_the_data_steps_page_is_a_workflow_s_steps() {
+    let page = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../docs/studio/data-steps.md"
+    ))
+    .unwrap();
+    let mut blocks = 0;
+    for block in page.split("```yaml\n").skip(1) {
+        let yaml = block.split("```").next().unwrap();
+        let indented: String = yaml.lines().map(|l| format!("  {l}\n")).collect();
+        let workflow = format!("format: 2\nname: From the page\nsteps:\n{indented}");
+        Workflow::parse(&workflow).unwrap_or_else(|e| panic!("{e}\n{workflow}"));
+        blocks += 1;
+    }
+    assert!(blocks >= 2, "{blocks}");
 }

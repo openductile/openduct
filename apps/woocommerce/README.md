@@ -1,6 +1,6 @@
 # WooCommerce
 
-Orders of a [WooCommerce](https://woocommerce.com) store, on your own site.
+Orders and customers of a [WooCommerce](https://woocommerce.com) store, on your own site.
 
 ## Signing in
 
@@ -13,6 +13,9 @@ only; on the same machine or network as OpenDuct, start OpenDuct with `--allow-p
 - **List orders** (`list_orders`): optionally by status, or since a time; every page.
 - **Look up an order** (`get_order`).
 - **Change an order's status** (`set_order_status`).
+- **List customers** (`list_customers`): optionally those matching some text, with an email, or of a role (customers
+  by default; `all` for every role); every page.
+- **Look up a customer** (`get_customer`): by their id.
 
 ## Triggers
 
@@ -21,10 +24,14 @@ only; on the same machine or network as OpenDuct, start OpenDuct with `--allow-p
 
 ## Tested
 
+Run against a live test account on 2026-11-16 (a WooCommerce 11.3 store, a local one with 105 orders): List orders - all
+105, page after page, by status, and since a time - Look up an order and Change an order's status worked; an order that
+does not exist and a status WooCommerce does not have were refused in its words. The actions added since, and the
+triggers, are tested against recorded exchanges only.
+
 Recorded exchanges from WooCommerce's documented requests and answers (`tests/`).
 
-Run against a WooCommerce 11.3 store on 2026-11-16 (a local one, with 105 orders): List orders - all 105, page after
-page, by status, and since a time - Look up an order and Change an order's status worked; an order that does not
-exist and a status WooCommerce does not have were refused in its words.
+List customers and Look up a customer were added on 2026-11-28 from WooCommerce's REST API reference
+(<https://woocommerce.github.io/woocommerce-rest-api-docs/#customers>, read that day) with recorded exchanges only.
 
-Triggers are tested with recorded exchanges and signed deliveries (`tests/trigger_*.yaml`), signatures made as the app documents them; none was run against a live account.
+Triggers are tested with recorded exchanges and signed deliveries (`tests/trigger_*.yaml`), signatures made as the app documents them.

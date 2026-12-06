@@ -1,0 +1,100 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Typebot: written by hand from Typebot's Builder API description, https://docs.typebot.com/openapi/builder.json
+# (version 1.0.0, read 2026-12-04) - a Bearer API token ("Authentication",
+# https://docs.typebot.com/api-reference/authentication.md), the server https://app.typebot.com/api, GET /v1/workspaces,
+# GET /v1/typebots?workspaceId, GET /v1/typebots/{typebotId}/results (limit up to 500, a numeric cursor and nextCursor,
+# timeFilter), GET .../results/{resultId} and .../results/{resultId}/transcript, and refusals of {code, status,
+# message}. Typebot sends no events of its own (a bot's HTTP request block sends what its maker writes, unsigned), so
+# finished chats are found by polling the results.
+format: 2
+app: typebot
+name: Typebot
+category: chat
+description: "Chatbots built in Typebot: workspaces and bots listed, the chats people had with a bot (its results) found and read with what they answered and the variables collected, a chat's transcript read, and a run for each chat finished."
+docs: https://docs.typebot.com/api-reference/authentication
+hosts: [app.typebot.com]
+base_url: "https://app.typebot.com"
+base_url_field: address
+sign_in:
+  - id: typebot
+    label: An API token
+    fields:
+      - { name: token, label: "API token (Typebot: Settings & Members → My account → API tokens → Create)", secret: true }
+      - { name: address, label: "Your own Typebot builder's address, such as https://typebot.example.com (Typebot's cloud when empty)", optional: true }
+    headers: { Authorization: "Bearer {{ credential.token }}" }
+# Typebot refuses with {code, status, message}.
+error: "status >= 400 && type(value) == map && has(value.message) ? (has(value.code) ? string(value.code) + ': ' : '') + string(value.message) : null"
+actions:
+  list_workspaces:
+    label: List workspaces
+    description: "The workspaces the token can reach, each with its id (the one List bots needs), name and plan."
+    method: GET
+    path: /api/v1/workspaces
+    items: value.workspaces
+    output: { id: text, name: text, plan: text }
+  list_bots:
+    label: List bots
+    description: "A workspace's bots (typebots), or a folder's: each with its id (the one its chats are read by), name, public id and when it was made."
+    method: GET
+    path: /api/v1/typebots
+    inputs:
+      - { name: workspace_id, label: "The workspace's id (Settings & Members → Workspace → Settings, or List workspaces)", required: true }
+      - { name: folder_id, label: "Only this folder's" }
+    query: { workspaceId: "{{ input.workspace_id }}", folderId: "{{ input.folder_id }}" }
+    items: value.typebots
+    output: { id: text, name: text, publishedTypebotId: text, createdAt: text, accessRight: text }
+  find_chats:
+    label: Find chats
+    description: >-
+      The chats people had with a bot (its results), newest first, from today, the last 7 or 30 days, this month, last
+      month, this year or all time: each with its id, when it started, whether it was finished, what the person
+      answered and the variables it collected (name and value); up to 1,000.
+    method: GET
+    path: "/api/v1/typebots/{{ input.bot_id }}/results"
+    inputs:
+      - &bot { name: bot_id, label: "The bot's id (in its address in the editor, or from List bots)", required: true }
+      - { name: period, label: "From when: today, last7Days, last30Days, monthToDate, lastMonth, yearToDate or allTime", description: "last7Days when empty" }
+      - { name: time_zone, label: "The time zone the period is counted in (such as Europe/Paris)" }
+    query: { limit: "100", timeFilter: "{{ input.period }}", timeZone: "{{ input.time_zone }}" }
+    items: value.results
+    next: "has(value.nextCursor) && value.nextCursor != null ? {'cursor': string(value.nextCursor)} : null"
+    max_pages: 10
+    output: { id: text, createdAt: text, isCompleted: boolean, hasStarted: boolean, lastChatSessionId: text, variables: list, answers: list }
+  get_chat:
+    label: Get a chat
+    description: "One chat with a bot (a result), by its id: when it started, whether it was finished, what the person answered and the variables it collected (name and value)."
+    method: GET
+    path: "/api/v1/typebots/{{ input.bot_id }}/results/{{ input.chat_id }}"
+    inputs:
+      - *bot
+      - &chat { name: chat_id, label: "The chat's id (its result id: the bot's Result ID variable, or from Find chats)", required: true }
+    result: value.result
+    output: { id: text, createdAt: text, isCompleted: boolean, hasStarted: boolean, lastChatSessionId: text, variables: list, answers: list }
+  get_transcript:
+    label: Get a chat's transcript
+    description: "What the bot and the person said in one chat, in order: each message's role (bot or user), kind (text, image, video, audio) and its text or link."
+    method: GET
+    path: "/api/v1/typebots/{{ input.bot_id }}/results/{{ input.chat_id }}/transcript"
+    inputs:
+      - *bot
+      - *chat
+    items: value.transcript
+    output: { role: text, type: text, text: text, image: text, video: text, audio: text }
+triggers:
+  chat_finished:
+    label: A chat finished
+    description: >-
+      Each chat with a bot that reached its end, found by asking Typebot every few minutes (Typebot sends no events of
+      its own): its id, when it started, what the person answered and the variables it collected.
+    inputs:
+      - *bot
+    poll:
+      method: GET
+      path: "/api/v1/typebots/{{ input.bot_id }}/results"
+      query: { limit: "100", timeFilter: last7Days }
+      items: "value.results.filter(r, r.isCompleted)"
+      next: "has(value.nextCursor) && value.nextCursor != null ? {'cursor': string(value.nextCursor)} : null"
+      newest_first: true
+      id: item.id
+      every: 5m

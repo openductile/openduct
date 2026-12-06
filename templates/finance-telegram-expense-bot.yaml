@@ -1,3 +1,4 @@
+format: 2
 name: A Telegram bot that keeps your expenses in a sheet
 description: >-
   Message your Telegram bot what you spent, as you would say it - "lunch 12.50 eur", "taxi 23", "€8.40 coffee": the
@@ -16,7 +17,7 @@ sample:
   from: { id: 123456789, first_name: Ines }
   text: lunch with client 42.80 eur
 steps:
-  - where: has(value.text) && value.text != ''
+  - where: '{{ And(Not(IsMissing(value.text)), value.text <> "") }}'
   # Reads the amount, the currency and what it was for; your home currency is HOME.
   - name: parse
     python: |
@@ -55,7 +56,7 @@ steps:
           }
   - name: unclear
     if:
-      when: "!steps.parse.ok"
+      when: '{{ Not(steps.parse.ok) }}'
       then:
         - telegram:
             action: send
@@ -65,7 +66,7 @@ steps:
         - stop: {}
   - name: foreign
     if:
-      when: steps.parse.currency != steps.parse.home
+      when: '{{ steps.parse.currency <> steps.parse.home }}'
       then:
         - name: rate
           http:
@@ -76,9 +77,9 @@ steps:
   - name: expense
     set:
       home_amount: >-
-        steps.parse.currency == steps.parse.home ? steps.parse.amount :
-        round(steps.parse.amount * double(steps.rate.body.rates[steps.parse.home]), 2)
-      day: string(timestamp(int(value.date))).substring(0, 10)
+        {{ If(steps.parse.currency = steps.parse.home, steps.parse.amount, Round(steps.parse.amount *
+        Value(steps.rate.body.rates[steps.parse.home]), 2)) }}
+      day: '{{ Mid(Text(DateTimeValue(Value(value.date))), 1, 10) }}'
   - name: keep
     google_sheets:
       action: add_row
@@ -86,8 +87,7 @@ steps:
       spreadsheet_id: your-spreadsheet-id
       sheet: Expenses
       values: >-
-        {{ [steps.expense.day, value.from.first_name, steps.parse.what, steps.parse.category, steps.parse.amount,
-            steps.parse.currency, steps.expense.home_amount, steps.parse.home] }}
+        {{ [steps.expense.day, value.from.first_name, steps.parse.what, steps.parse.category, steps.parse.amount, steps.parse.currency, steps.expense.home_amount, steps.parse.home] }}
     retry: { attempts: 3, wait: 10s }
   - name: answer
     telegram:
@@ -95,7 +95,5 @@ steps:
       credential: telegram
       chat_id: "{{ value.chat.id }}"
       text: >-
-        Kept: {{ steps.parse.what }}, {{ '%.2f'.format([steps.parse.amount]) }} {{ steps.parse.currency }}{{
-        steps.parse.currency != steps.parse.home ? ' (' + '%.2f'.format([steps.expense.home_amount]) + ' ' +
-        steps.parse.home + ')' : '' }}, as {{ steps.parse.category }}.
+        Kept: {{ steps.parse.what }}, {{ Text(steps.parse.amount, "0.00") }} {{ steps.parse.currency }}{{ If((steps.parse.currency <> steps.parse.home), ((((" (" & Text(steps.expense.home_amount, "0.00")) & " ") & steps.parse.home) & ")"), "") }}, as {{ steps.parse.category }}.
     retry: { attempts: 3, wait: 10s }

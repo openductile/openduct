@@ -33,8 +33,9 @@ our own words.
 
 ## Tested
 
-Recorded exchanges built from the reference's documented requests and answers (`tests/`), with made-up data. Not run
-against a live uProc account.
+Not run against a live account; tested against recorded exchanges.
+
+Recorded exchanges built from the reference's documented requests and answers (`tests/`), with made-up data.
 
 ```sh
 openduct app check apps/uproc

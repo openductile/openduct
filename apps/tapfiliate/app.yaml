@@ -1,0 +1,436 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Tapfiliate: hosts, paths and fields from Tapfiliate's own API description,
+# https://developers.tapfiliate.com/api-reference/openapi.json (REST API 1.6, fetched 2026-11-28; it states no licence,
+# so the labels and descriptions here are our own words). Made with `openduct app from-openapi --choose`, then by hand.
+format: 2
+app: tapfiliate
+name: Tapfiliate
+category: marketing
+description: Affiliate programs in Tapfiliate - affiliates, the sales they brought in, their commissions and what they are owed.
+docs: https://developers.tapfiliate.com/api-reference/introduction
+hosts: [api.tapfiliate.com]
+base_url: https://api.tapfiliate.com/1.6
+sign_in:
+  - id: tapfiliate
+    label: An API key
+    fields:
+      - { name: api_key, label: "The API key (Tapfiliate: your profile settings)", secret: true }
+    # Accept is sent so that a refusal comes back as JSON, as the reference asks.
+    headers: { X-Api-Key: '{{ credential.api_key }}', Accept: application/json }
+# A refusal is a list of errors, or one object with a message.
+error: "status < 400 ? null : (type(value) != map ? null : (has(value.errors) && size(value.errors) > 0 ? value.errors.map(e, e.message).join('; ') : (has(value.message) ? string(value.message) : null)))"
+actions:
+  list_affiliates:
+    label: List affiliates
+    description: The account's affiliates, newest first - or the one with an email or a referral code, or those of a group or under a parent.
+    method: GET
+    path: /affiliates/
+    inputs:
+      - { name: email, label: "Only the one with this email" }
+      - { name: referral_code, label: "Only the one with this referral code (the ref= of their link)" }
+      - { name: affiliate_group_id, label: "Only those in this group" }
+      - { name: parent_id, label: "Only those under this parent affiliate" }
+      - { name: click_id, label: "Only the one this click belongs to" }
+      - { name: source_id, label: "Only the one with this source id" }
+    query:
+      email: '{{ input.email }}'
+      referral_code: '{{ input.referral_code }}'
+      affiliate_group_id: '{{ input.affiliate_group_id }}'
+      parent_id: '{{ input.parent_id }}'
+      click_id: '{{ input.click_id }}'
+      source_id: '{{ input.source_id }}'
+    items: value
+    next: links.next
+    max_pages: 40
+    output: { id: text, firstname: text, lastname: text, email: text, company: record, address: record, meta_data: record, parent_id: text, created_at: text, affiliate_group_id: text, promoted_at: text, promotion_method: text, custom_fields: record }
+  get_affiliate:
+    label: Look up an affiliate
+    description: One affiliate by id, with their company, address and custom fields.
+    method: GET
+    path: '/affiliates/{{ input.affiliate_id }}/'
+    inputs: [{ name: affiliate_id, label: "The affiliate's id", required: true }]
+    output: { id: text, firstname: text, lastname: text, email: text, company: record, address: record, meta_data: record, parent_id: text, created_at: text, affiliate_group_id: text, promoted_at: text, promotion_method: text, custom_fields: record }
+  create_affiliate:
+    label: Add an affiliate
+    description: A new affiliate in the account; they join a program with Add an affiliate to a program.
+    write: true
+    method: POST
+    path: /affiliates/
+    inputs:
+      - { name: firstname, label: First name, required: true }
+      - { name: lastname, label: Last name, required: true }
+      - { name: email, label: Email, required: true }
+      - { name: password, label: "A password for their sign-in" }
+      - { name: company_name, label: Company }
+      - { name: company_description, label: "About the company" }
+      - { name: address, label: Street address }
+      - { name: address_two, label: "Address, second line" }
+      - { name: postal_code, label: Postal code }
+      - { name: city, label: City }
+      - { name: state, label: State }
+      - { name: country_code, label: "Country, as two letters such as US" }
+      - { name: custom_fields, label: "The program's own sign-up fields, by name", kind: record }
+    send:
+      firstname: '{{ input.firstname }}'
+      lastname: '{{ input.lastname }}'
+      email: '{{ input.email }}'
+      password: '{{ input.password }}'
+      company: { name: '{{ input.company_name }}', description: '{{ input.company_description }}' }
+      address:
+        address: '{{ input.address }}'
+        address_two: '{{ input.address_two }}'
+        postal_code: '{{ input.postal_code }}'
+        city: '{{ input.city }}'
+        state: '{{ input.state }}'
+        country: { code: '{{ input.country_code }}' }
+      custom_fields: '{{ input.custom_fields }}'
+    output: { id: text, firstname: text, lastname: text, email: text, company: record, address: record, meta_data: record, parent_id: text, created_at: text, affiliate_group_id: text, promoted_at: text, promotion_method: text, custom_fields: record, password: text }
+  set_affiliate_group:
+    label: Put an affiliate in a group
+    description: The affiliate moved to one of the account's affiliate groups, out of the one they were in.
+    write: true
+    method: PUT
+    path: '/affiliates/{{ input.affiliate_id }}/group/'
+    inputs:
+      - { name: affiliate_id, label: "The affiliate's id", required: true }
+      - { name: group_id, label: "The group's id (ag_...)", required: true }
+    send: { group_id: '{{ input.group_id }}' }
+    # The reference shows no answer body for this.
+    result: "{'updated': true}"
+    output: { updated: boolean }
+  list_programs:
+    label: List programs
+    description: Every program of the account, newest first, the archived ones too.
+    method: GET
+    path: /programs/
+    inputs: [{ name: asset_id, label: "Only the program this asset belongs to" }]
+    query: { asset_id: '{{ input.asset_id }}' }
+    items: value
+    next: links.next
+    output: { id: text, currency: text, title: text, cookie_time: number, default_landing_page_url: text, recurring: boolean, recurring_cap: number, recurring_period_days: number, program_category: record, currency_symbol: text, contact_email: text, status: text }
+  list_program_affiliates:
+    label: List a program's affiliates
+    description: The affiliates of a program - approved, disapproved and still waiting - the latest to join first, each with their referral link and coupon.
+    method: GET
+    path: '/programs/{{ input.program_id }}/affiliates/'
+    inputs:
+      - { name: program_id, label: "The program's id", required: true }
+      - { name: email, label: "Only the one with this email" }
+      - { name: group_id, label: "Only those in this group" }
+      - { name: parent_id, label: "Only those under this parent affiliate" }
+      - { name: source_id, label: "Only the one with this source id" }
+    query: { email: '{{ input.email }}', group_id: '{{ input.group_id }}', parent_id: '{{ input.parent_id }}', source_id: '{{ input.source_id }}' }
+    items: value
+    next: links.next
+    max_pages: 40
+    output: { id: text, firstname: text, lastname: text, email: text, company: record, address: record, meta_data: record, parent_id: text, referral_link: record, coupon: text, approved: boolean, affiliate_group_id: text, created_at: text, applied_at: text, promoted_at: text, promotion_method: text, custom_fields: record }
+  add_affiliate_to_program:
+    label: Add an affiliate to a program
+    description: An affiliate of the account joined to a program, approved at once or left waiting, with a coupon of their own if wanted.
+    write: true
+    method: POST
+    path: '/programs/{{ input.program_id }}/affiliates/'
+    inputs:
+      - { name: program_id, label: "The program's id", required: true }
+      - { name: affiliate_id, label: "The affiliate's id", required: true }
+      - { name: approved, label: "Approve them at once", kind: boolean }
+      - { name: coupon, label: "A coupon code of their own" }
+    send: { affiliate: { id: '{{ input.affiliate_id }}' }, approved: '{{ input.approved }}', coupon: '{{ input.coupon }}' }
+    output: { id: text, firstname: text, lastname: text, email: text, company: record, address: record, meta_data: record, parent_id: text, referral_link: record, coupon: text, approved: boolean, affiliate_group_id: text, created_at: text, applied_at: text, promoted_at: text, promotion_method: text, custom_fields: record }
+  approve_affiliate:
+    label: Approve an affiliate for a program
+    description: The affiliate approved for the program, so their referrals earn.
+    write: true
+    method: PUT
+    path: '/programs/{{ input.program_id }}/affiliates/{{ input.affiliate_id }}/approved/'
+    body: none
+    inputs:
+      - { name: program_id, label: "The program's id", required: true }
+      - { name: affiliate_id, label: "The affiliate's id", required: true }
+    output: { id: text, firstname: text, lastname: text, email: text, company: record, address: record, meta_data: record, parent_id: text, referral_link: record, coupon: text, approved: boolean, affiliate_group_id: text, created_at: text, applied_at: text, promoted_at: text, promotion_method: text, custom_fields: record }
+  disapprove_affiliate:
+    label: Disapprove an affiliate for a program
+    description: The affiliate turned down for the program.
+    write: true
+    method: DELETE
+    path: '/programs/{{ input.program_id }}/affiliates/{{ input.affiliate_id }}/approved/'
+    inputs:
+      - { name: program_id, label: "The program's id", required: true }
+      - { name: affiliate_id, label: "The affiliate's id", required: true }
+    output: { id: text, firstname: text, lastname: text, email: text, company: record, address: record, meta_data: record, parent_id: text, referral_link: record, coupon: text, approved: boolean, affiliate_group_id: text, created_at: text, applied_at: text, promoted_at: text, promotion_method: text, custom_fields: record }
+  list_conversions:
+    label: List conversions
+    description: The sales and sign-ups affiliates brought in, newest first, each with its commissions - or those of one program, affiliate, order id or span of days.
+    method: GET
+    path: /conversions/
+    inputs:
+      - { name: program_id, label: "Only in this program" }
+      - { name: affiliate_id, label: "Only by this affiliate" }
+      - { name: external_id, label: "Only the one with this order id of your own" }
+      - { name: pending, label: "Only those with commissions waiting for approval", kind: boolean }
+      - { name: date_from, label: "From this day (UTC), as 2026-11-01" }
+      - { name: date_to, label: "To this day (UTC)" }
+    query:
+      program_id: '{{ input.program_id }}'
+      affiliate_id: '{{ input.affiliate_id }}'
+      external_id: '{{ input.external_id }}'
+      pending: '{{ input.pending }}'
+      date_from: '{{ input.date_from }}'
+      date_to: '{{ input.date_to }}'
+    items: value
+    next: links.next
+    max_pages: 40
+    output: { id: number, external_id: text, amount: number, click: record, commissions: list, program: record, affiliate: record, customer: record, meta_data: record, created_at: text, warnings: list, affiliate_meta_data: record, tracking_source: text }
+  get_conversion:
+    label: Look up a conversion
+    description: One conversion by its number, with its commissions, customer and the click it came from.
+    method: GET
+    path: '/conversions/{{ input.conversion_id }}/'
+    inputs: [{ name: conversion_id, label: "The conversion's number", required: true, kind: number }]
+    output: { id: number, external_id: text, amount: number, click: record, commissions: list, program: record, affiliate: record, customer: record, meta_data: record, created_at: text, warnings: list, affiliate_meta_data: record, tracking_source: text }
+  create_conversion:
+    label: Record a conversion
+    description: A sale or sign-up credited to an affiliate - by referral code, coupon, click or customer - with the commissions it earns.
+    write: true
+    method: POST
+    path: /conversions/
+    inputs:
+      - { name: referral_code, label: "The affiliate's referral code" }
+      - { name: coupon, label: "Or the coupon the buyer used" }
+      - { name: click_id, label: "Or the id of the affiliate's click" }
+      - { name: tracking_id, label: "Or the tracking id the website's script gave" }
+      - { name: customer_id, label: "Your own id for the customer (for recurring commissions)" }
+      - { name: external_id, label: "Your own id for the sale, such as the order number (one conversion each)" }
+      - { name: amount, label: "The sale's amount", kind: number }
+      - { name: currency, label: "The currency, as three letters such as USD" }
+      - { name: commission_type, label: "The commission type (the program's default when left out)" }
+      - { name: commissions, label: "Several commissions in place of amount and commission type, each {sub_amount, commission_type}", kind: list }
+      - { name: asset_id, label: "With a source id: the asset's id" }
+      - { name: source_id, label: "With an asset id: the source's id" }
+      - { name: program_group, label: "The program group's id" }
+      - { name: meta_data, label: "Details of your own to keep with it, by name", kind: record }
+      - { name: user_agent, label: "The buyer's browser (user agent), for fraud checks" }
+      - { name: ip, label: "The buyer's IP address, for fraud checks" }
+      - { name: override_max_cookie_time, label: "Count it even after the program's cookie time ran out", kind: boolean }
+    query: { override_max_cookie_time: '{{ input.override_max_cookie_time }}' }
+    send:
+      referral_code: '{{ input.referral_code }}'
+      coupon: '{{ input.coupon }}'
+      click_id: '{{ input.click_id }}'
+      tracking_id: '{{ input.tracking_id }}'
+      customer_id: '{{ input.customer_id }}'
+      external_id: '{{ input.external_id }}'
+      amount: '{{ input.amount }}'
+      currency: '{{ input.currency }}'
+      commission_type: '{{ input.commission_type }}'
+      commissions: '{{ input.commissions }}'
+      asset_id: '{{ input.asset_id }}'
+      source_id: '{{ input.source_id }}'
+      program_group: '{{ input.program_group }}'
+      meta_data: '{{ input.meta_data }}'
+      user_agent: '{{ input.user_agent }}'
+      ip: '{{ input.ip }}'
+    output: { id: number, external_id: text, amount: number, click: record, commissions: list, program: record, affiliate: record, customer: record, meta_data: record, created_at: text, warnings: list, affiliate_meta_data: record, tracking_source: text }
+  update_conversion:
+    label: Change a conversion
+    description: A conversion's amount, order id or kept details changed - after a partial refund, say; its commissions follow the new amount.
+    write: true
+    method: PATCH
+    path: '/conversions/{{ input.conversion_id }}/'
+    inputs:
+      - { name: conversion_id, label: "The conversion's number", required: true, kind: number }
+      - { name: amount, label: "The new amount", kind: number }
+      - { name: external_id, label: "Your own id for the sale" }
+      - { name: meta_data, label: "Details of your own to keep with it, by name", kind: record }
+      - { name: recalculate_commissions, label: "Work the commissions out again even when the amount is the same", kind: boolean }
+    query: { recalculate_commissions: '{{ input.recalculate_commissions }}' }
+    send: { amount: '{{ input.amount }}', external_id: '{{ input.external_id }}', meta_data: '{{ input.meta_data }}' }
+    # The reference shows no answer body for this.
+    result: "{'updated': true}"
+    output: { updated: boolean }
+  add_commission:
+    label: Add a commission to a conversion
+    description: One more commission on a conversion, worked out over an amount by a commission type; the answer lists the commissions made, those of parent affiliates too.
+    write: true
+    method: POST
+    path: '/conversions/{{ input.conversion_id }}/commissions/'
+    inputs:
+      - { name: conversion_id, label: "The conversion's number", required: true, kind: number }
+      - { name: conversion_sub_amount, label: "The amount the commission is worked out over", required: true, kind: number }
+      - { name: commission_type, label: "The commission type (the program's default when left out)" }
+      - { name: comment, label: A comment }
+    send: { conversion_sub_amount: '{{ input.conversion_sub_amount }}', commission_type: '{{ input.commission_type }}', comment: '{{ input.comment }}' }
+    result: "{'commissions': value}"
+    output: { commissions: list }
+  list_commissions:
+    label: List commissions
+    description: The account's commissions of every kind, or those of one affiliate or one status; Tapfiliate gives them in no set order.
+    method: GET
+    path: /commissions/
+    inputs:
+      - { name: affiliate_id, label: "Only this affiliate's" }
+      - { name: status, label: "Only: approved, disapproved or pending" }
+      - { name: paid, label: "1 for those in a payout marked paid, 0 for the rest" }
+    query: { affiliate_id: '{{ input.affiliate_id }}', status: '{{ input.status }}', paid: '{{ input.paid }}' }
+    items: value
+    next: links.next
+    max_pages: 40
+    output: { id: number, conversion_sub_amount: number, amount: number, commission_type: text, approved: boolean, affiliate: record, conversion: record, kind: text, currency: text, created_at: text, payout: record, comment: text, final: boolean, finalization_date: text, commission_name: text }
+  get_commission:
+    label: Look up a commission
+    description: One commission by its number, with its affiliate and conversion.
+    method: GET
+    path: '/commissions/{{ input.commission_id }}/'
+    inputs: [{ name: commission_id, label: "The commission's number", required: true, kind: number }]
+    output: { id: number, conversion_sub_amount: number, amount: number, commission_type: text, approved: boolean, affiliate: record, conversion: record, kind: text, currency: text, created_at: text, payout: record, comment: text, final: boolean, finalization_date: text, commission_name: text }
+  approve_commission:
+    label: Approve a commission
+    description: The commission approved, so it counts toward what the affiliate is owed.
+    write: true
+    method: PUT
+    path: '/commissions/{{ input.commission_id }}/approved/'
+    body: none
+    inputs: [{ name: commission_id, label: "The commission's number", required: true, kind: number }]
+    output: { id: number, conversion_sub_amount: number, amount: number, commission_type: text, approved: boolean, affiliate: record, conversion: record, kind: text, currency: text, created_at: text, payout: record, comment: text, final: boolean, finalization_date: text, commission_name: text }
+  disapprove_commission:
+    label: Disapprove a commission
+    description: The commission turned down - for a refunded order, say - whether it was waiting or approved.
+    write: true
+    method: DELETE
+    path: '/commissions/{{ input.commission_id }}/approved/'
+    inputs: [{ name: commission_id, label: "The commission's number", required: true, kind: number }]
+    output: { id: number, conversion_sub_amount: number, amount: number, commission_type: text, approved: boolean, affiliate: record, conversion: record, kind: text, currency: text, created_at: text, payout: record, comment: text, final: boolean, finalization_date: text, commission_name: text }
+  list_customers:
+    label: List customers
+    description: The customers affiliates referred, newest first - or those of one program or affiliate, or the one with your own id.
+    method: GET
+    path: /customers/
+    inputs:
+      - { name: customer_id, label: "Only the one with this id of your own" }
+      - { name: program_id, label: "Only in this program" }
+      - { name: affiliate_id, label: "Only referred by this affiliate" }
+      - { name: date_from, label: "From this day, as 2026-11-01" }
+      - { name: date_to, label: "To this day" }
+    query:
+      customer_id: '{{ input.customer_id }}'
+      program_id: '{{ input.program_id }}'
+      affiliate_id: '{{ input.affiliate_id }}'
+      date_from: '{{ input.date_from }}'
+      date_to: '{{ input.date_to }}'
+    items: value
+    next: links.next
+    max_pages: 40
+    output: { id: text, customer_id: text, status: text, created_at: text, click: record, program: record, affiliate: record, affiliate_meta_data: record, meta_data: record, warnings: list }
+  get_customer:
+    label: Look up a customer
+    description: One customer by Tapfiliate's id for them, with the affiliate who referred them.
+    method: GET
+    path: '/customers/{{ input.id }}/'
+    inputs: [{ name: id, label: "Tapfiliate's id for the customer (cu_...)", required: true }]
+    output: { id: text, customer_id: text, status: text, created_at: text, click: record, program: record, affiliate: record, affiliate_meta_data: record, meta_data: record, warnings: list }
+  create_customer:
+    label: Add a customer
+    description: A customer - a trial or a lead, say - credited to an affiliate by referral code, coupon or click, so that their later payments earn the affiliate commissions.
+    write: true
+    method: POST
+    path: /customers/
+    inputs:
+      - { name: customer_id, label: "Your own id for the customer (one customer each)", required: true }
+      - { name: referral_code, label: "The affiliate's referral code" }
+      - { name: coupon, label: "Or the coupon the customer used" }
+      - { name: click_id, label: "Or the id of the affiliate's click" }
+      - { name: tracking_id, label: "Or the tracking id the website's script gave" }
+      - { name: status, label: "new, trial or lead" }
+      - { name: asset_id, label: "With a source id: the asset's id" }
+      - { name: source_id, label: "With an asset id: the source's id" }
+      - { name: meta_data, label: "Details of your own to keep with them, by name", kind: record }
+      - { name: user_agent, label: "The customer's browser (user agent), for fraud checks" }
+      - { name: ip, label: "The customer's IP address, for fraud checks" }
+      - { name: override_max_cookie_time, label: "Count it even after the program's cookie time ran out", kind: boolean }
+    query: { override_max_cookie_time: '{{ input.override_max_cookie_time }}' }
+    send:
+      customer_id: '{{ input.customer_id }}'
+      referral_code: '{{ input.referral_code }}'
+      coupon: '{{ input.coupon }}'
+      click_id: '{{ input.click_id }}'
+      tracking_id: '{{ input.tracking_id }}'
+      status: '{{ input.status }}'
+      asset_id: '{{ input.asset_id }}'
+      source_id: '{{ input.source_id }}'
+      meta_data: '{{ input.meta_data }}'
+      user_agent: '{{ input.user_agent }}'
+      ip: '{{ input.ip }}'
+    output: { id: text, customer_id: text, status: text, created_at: text, click: record, program: record, affiliate: record, affiliate_meta_data: record, meta_data: record, warnings: list }
+  cancel_customer:
+    label: Cancel a customer
+    description: The customer marked as having left, which stops the recurring commissions for them.
+    write: true
+    method: DELETE
+    path: '/customers/{{ input.id }}/status/'
+    inputs: [{ name: id, label: "Tapfiliate's id for the customer (cu_...)", required: true }]
+    output: { id: text, customer_id: text, status: text, created_at: text, click: record, program: record, affiliate: record, affiliate_meta_data: record, meta_data: record, warnings: list }
+  list_balances:
+    label: List what affiliates are owed
+    description: For each affiliate owed anything, the amount in each currency - approved commissions less the payments made.
+    method: GET
+    path: /balances/
+    inputs: [{ name: include_fraud, label: "false leaves out affiliates marked as fraud", kind: boolean }]
+    query: { include_fraud: '{{ input.include_fraud }}' }
+    items: value
+    next: links.next
+    output: { affiliate_id: text, balances: record }
+  list_payments:
+    label: List payments
+    description: The payments recorded to affiliates and not canceled, newest first.
+    method: GET
+    path: /payments/
+    items: value
+    next: links.next
+    max_pages: 40
+    output: { id: text, created_at: text, affiliate: record, amount: number, currency: text }
+  create_payment:
+    label: Record a payment to an affiliate
+    description: A payment made to an affiliate noted against what they are owed; Tapfiliate sends no money by this.
+    write: true
+    method: POST
+    path: /payments/
+    inputs:
+      - { name: affiliate_id, label: "The affiliate's id", required: true }
+      - { name: amount, label: "The amount paid", required: true, kind: number }
+      - { name: currency, label: "The currency, as three letters such as USD", required: true }
+    send: { affiliate_id: '{{ input.affiliate_id }}', amount: '{{ input.amount }}', currency: '{{ input.currency }}' }
+    result: "value[0]"
+    output: { id: text, created_at: text, affiliate: record, amount: number, currency: text }
+triggers:
+  new_conversion:
+    label: A new conversion
+    description: Each new sale or sign-up an affiliate brought in, of the account or of one program or affiliate, asked for every few minutes.
+    inputs:
+      - { name: program_id, label: "Only in this program" }
+      - { name: affiliate_id, label: "Only by this affiliate" }
+    poll:
+      action: list_conversions
+      input: { program_id: '{{ input.program_id }}', affiliate_id: '{{ input.affiliate_id }}' }
+      newest_first: true
+      id: string(item.id)
+      every: 5m
+  new_affiliate:
+    label: A new affiliate
+    description: Each affiliate who signs up or is added, asked for every few minutes.
+    poll:
+      action: list_affiliates
+      newest_first: true
+      id: item.id
+      every: 5m
+  new_customer:
+    label: A new customer
+    description: Each new customer an affiliate referred, of the account or of one program, asked for every few minutes.
+    inputs:
+      - { name: program_id, label: "Only in this program" }
+    poll:
+      action: list_customers
+      input: { program_id: '{{ input.program_id }}' }
+      newest_first: true
+      id: item.id
+      every: 5m

@@ -1,0 +1,102 @@
+format: 2
+name: Open a Jira ticket from a Grafana alert, with the panel link, and comment when it resolves
+description: >-
+  When a Grafana alert fires, a Jira ticket is opened for it with the rule's name, the value that tripped it, the
+  labels (host, zone, service), the panel's link and the runbook's link, so whoever picks it up starts from the
+  graph and the fix rather than from a chat thread. Grafana repeats a firing alert every few hours: the same alert
+  gets no second ticket while its first is open. When the alert resolves, the ticket gets a comment saying when, and
+  is left for a person to close. Nothing is sent to a model. Needs: a Jira credential called jira, and a Grafana
+  webhook contact point pointed at this workflow's address, with its token as the Authorization header's
+  credentials (scheme Bearer).
+category: Engineering
+trigger:
+  webhook: { token: "" }
+# What a test runs on: a notification as Grafana's webhook contact point sends it.
+sample:
+  receiver: ops-jira
+  status: firing
+  orgId: 1
+  alerts:
+    - status: firing
+      labels: { alertname: High memory usage, team: platform, zone: eu-1, instance: web-03 }
+      annotations:
+        summary: Memory on web-03 above 90% for 10 minutes
+        runbook_url: https://wiki.example.com/runbooks/memory
+      startsAt: "2026-12-04T09:51:03Z"
+      endsAt: "0001-01-01T00:00:00Z"
+      generatorURL: https://grafana.example.com/alerting/grafana/aef12b/view
+      fingerprint: c6eadffa33fcdf37
+      silenceURL: https://grafana.example.com/alerting/silence/new?matcher=alertname%3DHigh+memory+usage
+      dashboardURL: https://grafana.example.com/d/node01
+      panelURL: https://grafana.example.com/d/node01?viewPanel=4
+      values: { B: 93.41279, C: 1 }
+  groupLabels: { alertname: High memory usage }
+  commonLabels: { team: platform }
+  externalURL: https://grafana.example.com/
+  version: "1"
+  state: alerting
+  title: "[FIRING:1] High memory usage"
+steps:
+  - name: settings
+    set:
+      # Change these to your own.
+      project: '{{ "OPS" }}'
+      issue_type: '{{ "Task" }}'
+      # The query (or expression) whose value the alert is about: B in Grafana's default rule.
+      value_of: '{{ "B" }}'
+      labels: '{{ ["grafana-alert"] }}'
+  - name: alerts
+    for_each:
+      items: "{{ Coalesce(value.alerts, []) }}"
+      steps:
+        - name: alert
+          set:
+            rule: '{{ Coalesce(item.labels.alertname, "Grafana alert") }}'
+            value: '{{ Coalesce(get(item.values, steps.settings.value_of), First(values(Coalesce(item.values, {})))) }}'
+            where: '{{ Concat(Filter(ForAll(keys(Coalesce(item.labels, {})) As k, k & "=" & get(item.labels, k)), Not(StartsWith(Value, "alertname="))), Value, ", ") }}'
+        - name: known
+          table: { name: grafana_alert_tickets, action: get, where: { fingerprint: "{{ item.fingerprint }}" }, limit: 1 }
+        - name: what
+          if:
+            when: '{{ And(item.status = "firing", CountRows(Coalesce(steps.known, [])) = 0) }}'
+            then:
+              - name: ticket
+                jira:
+                  action: open_issue
+                  credential: jira
+                  project: "{{ steps.settings.project }}"
+                  issue_type: "{{ steps.settings.issue_type }}"
+                  summary: '{{ Left(steps.alert.rule & ": " & If(IsBlank(steps.alert.value), "firing", fixed(steps.alert.value, 2)) & If(IsBlank(item.labels.instance), "", " on " & item.labels.instance), 250) }}'
+                  labels: "{{ steps.settings.labels }}"
+                  description: >-
+                    {{ steps.alert.rule & ": " & If(IsBlank(steps.alert.value), "firing", fixed(steps.alert.value, 2)) & " - " & Coalesce(item.panelURL, item.dashboardURL, item.generatorURL) &
+                    Char(10) & Char(10) & Coalesce(item.annotations.summary, item.annotations.description, "") &
+                    Char(10) & Char(10) & "Labels: " & steps.alert.where &
+                    Char(10) & "Firing since: " & item.startsAt &
+                    Char(10) & "Panel: " & Coalesce(item.panelURL, "none set on the rule") &
+                    Char(10) & "Runbook: " & Coalesce(item.annotations.runbook_url, "none set on the rule") &
+                    Char(10) & "Rule: " & item.generatorURL &
+                    Char(10) & "Silence it: " & item.silenceURL }}
+                retry: { attempts: 3, wait: 30s }
+              - name: remembered
+                table:
+                  name: grafana_alert_tickets
+                  action: upsert
+                  key: fingerprint
+                  row: { fingerprint: "{{ item.fingerprint }}", issue: "{{ steps.ticket.key }}", rule: "{{ steps.alert.rule }}", opened_at: "{{ Now() }}" }
+        - name: resolved
+          if:
+            when: '{{ And(item.status = "resolved", CountRows(Coalesce(steps.known, [])) > 0) }}'
+            then:
+              - name: resolved_comment
+                jira:
+                  action: comment_on_issue
+                  credential: jira
+                  issue: "{{ First(steps.known).issue }}"
+                  text: >-
+                    {{ "Grafana says this alert resolved at " & item.endsAt &
+                    If(IsBlank(steps.alert.value), "", " (last value " & fixed(steps.alert.value, 2) & ")") &
+                    ". Close the ticket once the cause is dealt with." }}
+                retry: { attempts: 3, wait: 30s }
+              - name: forgotten
+                table: { name: grafana_alert_tickets, action: delete, where: { fingerprint: "{{ item.fingerprint }}" } }

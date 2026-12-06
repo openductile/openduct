@@ -1,0 +1,102 @@
+format: 2
+name: Email Guesty guests their check-in instructions the day before they arrive
+description: >-
+  Every morning, each guest with a confirmed Guesty reservation that checks in tomorrow gets an email with everything
+  needed to get in: the address, the check-in time, how to get in (lock box, door code, reception or meeting someone)
+  with the listing's own check-in notes, the reservation's door or key code when there is one, and the check-out
+  time. The words come from the listing and the reservation in Guesty, so changing a listing's check-in notes changes
+  the next emails. Guests with no email address in Guesty are listed in a short note to you instead, to message through
+  the booking channel. Nothing is sent to a model. Needs: a Guesty credential called guesty (an Open API client ID and
+  secret) and a Gmail credential called gmail.
+category: Operations
+trigger:
+  schedule: { every: day, at: "10:00", timezone: Europe/Lisbon }
+# What a test runs on: an event as this trigger gives it.
+sample:
+  scheduled_at: "2026-12-04T10:00:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: who signs the emails, and where the note about guests without an email goes.
+      signed: '{{ "The Harbour Stays team" }}'
+      host_email: '{{ "host@harbourstays.example" }}'
+      tomorrow: '{{ format_time(add_time(scheduled_at, 1, "days"), "%Y-%m-%d") }}'
+      day_after: '{{ format_time(add_time(scheduled_at, 2, "days"), "%Y-%m-%d") }}'
+  - name: arrivals
+    guesty:
+      action: search_reservations
+      credential: guesty
+      check_in_from: "{{ steps.settings.tomorrow }}"
+      check_in_before: "{{ steps.settings.day_after }}"
+      status: confirmed
+    retry: { attempts: 3, wait: 30s }
+  - name: guests
+    for_each:
+      items: "{{ Coalesce(steps.arrivals, []) }}"
+      steps:
+        - name: guest
+          guesty:
+            action: get_guest
+            credential: guesty
+            guest_id: "{{ item.guestId }}"
+          retry: { attempts: 3, wait: 30s }
+        - name: listing
+          guesty:
+            action: get_listing
+            credential: guesty
+            listing_id: "{{ First(item.stay).listingId }}"
+          retry: { attempts: 3, wait: 30s }
+        - name: details
+          set:
+            email: '{{ Coalesce(steps.guest.email, First(Coalesce(steps.guest.emails, []))) }}'
+            name: '{{ Coalesce(steps.listing.nickname, steps.listing.title, "your stay") }}'
+            way_in: >-
+              {{ Switch(Coalesce(steps.listing.checkInInstructions.primaryCheckIn, "OTHER"),
+                "LOCK_BOX", "The keys are in a lock box at the door.",
+                "DOOR_CODE", "The door opens with a code.",
+                "RECEPTION", "Please pick up the keys at reception.",
+                "MEET", "Someone will meet you at the door.",
+                "") }}
+            code: "{{ item.notes.keyCode }}"
+        - name: send
+          if:
+            when: "{{ Not(IsBlank(steps.details.email)) }}"
+            then:
+              - name: email
+                gmail:
+                  action: send_email
+                  credential: gmail
+                  to: "{{ steps.details.email }}"
+                  subject: '{{ "Your check-in tomorrow at " & steps.details.name }}'
+                  text: >-
+                    {{ "Hi " & Coalesce(steps.guest.firstName, "there") & "," & Char(10) & Char(10) &
+                    "we look forward to welcoming you tomorrow at " & steps.details.name &
+                    If(IsBlank(steps.listing.address.full), ".", ", " & steps.listing.address.full & ".") & Char(10) & Char(10) &
+                    "Check-in: from " & Coalesce(steps.listing.defaultCheckInTime, "the afternoon") & Char(10) &
+                    If(IsBlank(steps.details.way_in), "", steps.details.way_in & Char(10)) &
+                    If(IsBlank(steps.listing.checkInInstructions.notes), "", steps.listing.checkInInstructions.notes & Char(10)) &
+                    If(IsBlank(steps.details.code), "", "Your code: " & steps.details.code & Char(10)) &
+                    "Check-out: by " & Coalesce(steps.listing.defaultCheckOutTime, "the morning") & " on " &
+                    format_time(parse_time(item.checkOutDateLocalized & "T12:00:00Z"), "%A %d %B") & Char(10) & Char(10) &
+                    "If anything is unclear, just answer this email." & Char(10) & Char(10) & steps.settings.signed }}
+                retry: { attempts: 3, wait: 30s }
+        - name: line
+          set:
+            missing: '{{ If(IsBlank(steps.details.email), item.confirmationCode & " at " & steps.details.name, "") }}'
+  - name: no_email
+    set:
+      list: '{{ Filter(ForAll(steps.guests As g, g.line.missing) As m, m <> "") }}'
+  - name: tell_host
+    if:
+      when: "{{ CountRows(steps.no_email.list) > 0 }}"
+      then:
+        - name: host_note
+          gmail:
+            action: send_email
+            credential: gmail
+            to: "{{ steps.settings.host_email }}"
+            subject: '{{ "Check-in instructions not sent for " & CountRows(steps.no_email.list) & " arrivals tomorrow" }}'
+            text: >-
+              {{ "These guests arriving tomorrow have no email address in Guesty - send them their check-in instructions
+              through the booking channel:" & Char(10) & Concat(steps.no_email.list As m, "- " & m, Char(10)) }}
+          retry: { attempts: 3, wait: 30s }

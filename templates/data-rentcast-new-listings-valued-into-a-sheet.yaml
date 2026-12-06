@@ -1,0 +1,84 @@
+format: 2
+name: Value each day's new listings with RentCast in a Google Sheet
+description: >-
+  Every morning the homes listed for sale the day before in the zip codes you watch are found with RentCast, each is
+  valued - RentCast's estimate, its low and high range, and how far the asking price is above or below it - and they
+  are added as rows to your Google Sheet: the date, address, type, bedrooms, bathrooms, size, asking price, estimate,
+  low, high, the difference in percent, and the MLS number (a listing RentCast cannot value has its estimate left
+  empty). Sort the sheet by the difference and the listings priced under
+  their value are at the top, for an investor's or a buyer's agent's first calls of the day. A zip code with no new
+  listing is passed over, and at most the number of valuations you set is asked for each day (RentCast counts each
+  request). Nothing is sent to a model. Needs: a RentCast credential called rentcast and a Google Sheets sign-in
+  called google_sheets.
+category: Data
+trigger:
+  schedule: { every: day, at: "07:00", timezone: America/Chicago }
+# What a test runs on: the time the schedule was due.
+sample:
+  scheduled_at: "2026-12-04T13:00:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own.
+      zip_codes: '{{ ["62704", "62702"] }}'
+      # Single Family, Condo, Townhouse, Multi-Family ... (blank for all).
+      property_type: '{{ "Single Family" }}'
+      # At most this many listings valued each day.
+      most: "{{ 25 }}"
+      # The sheet (the long id in its address) and its tab.
+      spreadsheet_id: '{{ "1AbCdEfGhIjKlMnOpQrStUvWxYz0123456789example" }}'
+      sheet: '{{ "New listings" }}'
+      time_zone: '{{ "America/Chicago" }}'
+  - name: areas
+    for_each:
+      items: "{{ steps.settings.zip_codes }}"
+      steps:
+        # RentCast answers "not found" for a zip code with no new listing: that one is passed over.
+        - name: listed
+          rentcast:
+            action: find_listings
+            credential: rentcast
+            zip_code: "{{ item }}"
+            status: Active
+            property_type: "{{ steps.settings.property_type }}"
+            days_old: "1"
+          retry: { attempts: 3, wait: 30s }
+          on_error: continue
+  - name: new
+    set:
+      listings: >-
+        {{ FirstN(Filter(Flatten(ForAll(steps.areas As a, Coalesce(a.listed, []))) As l, And(Not(IsBlank(l.formattedAddress)), Coalesce(l.price, 0) > 0)),
+        steps.settings.most) }}
+  - where: "{{ CountRows(steps.new.listings) > 0 }}"
+  - name: valued
+    for_each:
+      items: "{{ steps.new.listings }}"
+      steps:
+        - name: value
+          rentcast:
+            action: value_estimate
+            credential: rentcast
+            address: "{{ item.formattedAddress }}"
+            property_type: "{{ item.propertyType }}"
+            bedrooms: "{{ item.bedrooms }}"
+            bathrooms: "{{ item.bathrooms }}"
+            square_footage: "{{ item.squareFootage }}"
+            comp_count: 10
+          retry: { attempts: 3, wait: 30s }
+          on_error: continue
+        - name: line
+          set:
+            row: >-
+              {{ [format_time(Now(), "%Y-%m-%d", steps.settings.time_zone), item.formattedAddress, Coalesce(item.propertyType, ""),
+                  Coalesce(item.bedrooms, ""), Coalesce(item.bathrooms, ""), Coalesce(item.squareFootage, ""), item.price,
+                  Coalesce(steps.value.price, ""), Coalesce(steps.value.priceRangeLow, ""), Coalesce(steps.value.priceRangeHigh, ""),
+                  If(Coalesce(steps.value.price, 0) > 0, Round((item.price / steps.value.price - 1) * 100, 1), ""),
+                  Coalesce(item.mlsNumber, "")] }}
+  - name: rows
+    google_sheets:
+      action: add_rows
+      credential: google_sheets
+      spreadsheet_id: "{{ steps.settings.spreadsheet_id }}"
+      sheet: "{{ steps.settings.sheet }}"
+      rows: "{{ ForAll(steps.valued As v, v.line.row) }}"
+    retry: { attempts: 3, wait: 30s }

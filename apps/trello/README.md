@@ -49,8 +49,10 @@ A refusal fails the step in Trello's few words (`invalid id`, `invalid token`), 
 
 ## Tested
 
+Not run against a live account; tested against recorded exchanges.
+
 Recorded exchanges built from the description (`tests/`): each action, refusals as Trello sends them, and the trigger
-over a board's activity. Not run against a live Trello account.
+over a board's activity.
 
 ```sh
 openduct app check apps/trello --bar 80

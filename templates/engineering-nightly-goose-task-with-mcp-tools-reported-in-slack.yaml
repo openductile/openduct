@@ -1,0 +1,112 @@
+format: 2
+name: Run a Goose task with MCP tools every night and post what it changed in Slack
+description: >-
+  Every night Goose, the open-source coding agent, runs one task you wrote in plain words - update the changelog from
+  the day's merged work, bring a dependency up to date, fix what the linter finds - in a checkout of your repository,
+  with the MCP tools you list. Afterwards the files it changed are found with git (only those it changed, not what
+  was already changed before it ran), and the team's Slack channel gets the task, Goose's last words, the files and
+  the lines added and removed. Nothing is committed or pushed: the changes wait in the checkout for a person to look
+  at. Goose sends the task and the files it reads to the model you set for it; nothing else here goes to a model.
+  Needs: OpenDuct started with --allow-commands --command goose=<its path> --command git=<its path> --files-root
+  projects=<the folder holding the checkout>; a credential called goose_model holding the model service's api_key;
+  and a Slack credential called slack.
+category: Engineering
+trigger:
+  schedule: { every: day, at: "01:30", timezone: Europe/Berlin }
+# What a test runs on: an event as this trigger gives it.
+sample:
+  scheduled_at: "2026-12-04T00:30:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the checkout's folder (inside the projects root), the task, the built-in tools and
+      # the MCP servers Goose may use (commands it starts, and addresses of remote ones), the model, and the channel.
+      folder: '{{ "shop-website" }}'
+      task: >-
+        {{ "Read the commits merged into main since yesterday (git log --since=yesterday) and add a short entry for each
+        user-facing change under Unreleased in CHANGELOG.md, in the file's own style. Change no other file." }}
+      builtins: '{{ "developer" }}'
+      extensions: '{{ ["uvx mcp-server-fetch"] }}'
+      remote_extensions: '{{ [] }}'
+      provider: '{{ "anthropic" }}'
+      model: '{{ "claude-sonnet-4-5" }}'
+      channel: '{{ "#dev-nightly" }}'
+  # What was already changed in the checkout before Goose ran, so that it is not counted as Goose's.
+  - name: before
+    command:
+      program: git
+      args: ["status", "--porcelain", "--untracked-files=all"]
+      root: projects
+      folder: "{{ steps.settings.folder }}"
+      timeout: 30s
+      sample: { exit_code: 0, stdout: " M notes/todo.md\n", stderr: "", ms: 41 }
+  - name: goose
+    command:
+      program: goose
+      args: >-
+        {{ Flatten([["run", "--no-session", "--with-builtin", steps.settings.builtins],
+        Flatten(ForAll(steps.settings.extensions As x, ["--with-extension", x])),
+        Flatten(ForAll(steps.settings.remote_extensions As r, ["--with-streamable-http-extension", r])),
+        ["-t", steps.settings.task]]) }}
+      env:
+        GOOSE_PROVIDER: "{{ steps.settings.provider }}"
+        GOOSE_MODEL: "{{ steps.settings.model }}"
+        GOOSE_MODE: auto
+        GOOSE_DISABLE_KEYRING: "1"
+      secrets: { ANTHROPIC_API_KEY: goose_model.api_key }
+      root: projects
+      folder: "{{ steps.settings.folder }}"
+      timeout: 10m
+      fail_on_exit: false
+      sample:
+        exit_code: 0
+        stdout: "Read 6 commits merged since yesterday.\nAdded 3 entries under Unreleased in CHANGELOG.md: the new delivery-slot picker, gift wrap at checkout, and the fixed VAT rounding on invoices.\n"
+        stderr: ""
+        ms: 184220
+  - name: after
+    command:
+      program: git
+      args: ["status", "--porcelain", "--untracked-files=all"]
+      root: projects
+      folder: "{{ steps.settings.folder }}"
+      timeout: 30s
+      sample: { exit_code: 0, stdout: " M notes/todo.md\n M CHANGELOG.md\n", stderr: "", ms: 39 }
+  - name: stat
+    command:
+      program: git
+      args: ["diff", "--numstat"]
+      root: projects
+      folder: "{{ steps.settings.folder }}"
+      timeout: 30s
+      sample: { exit_code: 0, stdout: "3\t0\tCHANGELOG.md\n2\t1\tnotes/todo.md\n", stderr: "", ms: 37 }
+  # Goose's own changes: what is changed now and was not before it ran.
+  - name: changes
+    javascript: |
+      const lines = (t) => String(t || "").split("\n").filter((l) => l.trim().length > 3);
+      const before = new Set(lines(steps.before.stdout));
+      const counts = {};
+      for (const l of lines(steps.stat.stdout)) {
+        const [add, del, file] = l.split("\t");
+        counts[file] = { add, del };
+      }
+      const list = lines(steps.after.stdout).filter((l) => !before.has(l)).map((l) => {
+        const code = l.slice(0, 2).trim();
+        const file = l.slice(3).replace(/^.* -> /, "");
+        const c = counts[file];
+        return { file, kind: code === "??" ? "new" : code.includes("D") ? "deleted" : "changed",
+                 lines: c ? "+" + c.add + " -" + c.del : "" };
+      });
+      return { list };
+  - name: post
+    slack:
+      action: send
+      credential: slack
+      channel: "{{ steps.settings.channel }}"
+      text: >-
+        {{ If(steps.goose.exit_code = 0, ":white_check_mark: ", ":x: ") & "Nightly Goose task in " & steps.settings.folder &
+        If(steps.goose.exit_code = 0, "", " ended with exit code " & steps.goose.exit_code) & Char(10) &
+        "> " & Left(steps.settings.task, 300) & Char(10) & Char(10) &
+        "*What Goose said:*" & Char(10) & Right(regex_replace(Coalesce(steps.goose.stdout, "") & Char(10) & Coalesce(steps.goose.stderr, ""), "^\s+|\s+$", ""), 1500) & Char(10) & Char(10) &
+        If(CountRows(steps.changes.list) = 0, "No file was changed.",
+        "*Files changed* (waiting in the checkout, not committed): " & Concat(steps.changes.list As c, c.file & " (" & c.kind & If(IsBlank(c.lines), "", " " & c.lines) & ")", ", ")) }}
+    retry: { attempts: 3, wait: 30s }

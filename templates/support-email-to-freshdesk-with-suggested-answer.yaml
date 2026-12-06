@@ -1,3 +1,4 @@
+format: 2
 name: Support mail becomes a Freshdesk ticket with a suggested answer
 description: >-
   Every two minutes, new mail to your support address in Gmail becomes a Freshdesk ticket; your help pages (kept in a
@@ -21,9 +22,10 @@ sample:
 steps:
   - name: sender
     set:
-      email: "cel.bind(e, regex.extract(value.from, '<([^>]+)>'), e != null ? e : value.from).trim().lowerAscii()"
-      name: "value.from.contains('<') ? value.from.substring(0, value.from.indexOf('<')).trim() : ''"
-  - where: "!steps.sender.email.matches('(no-?reply|mailer-daemon|postmaster|notifications?)@')"
+      email: '{{ Lower(Trim(Coalesce(regex_extract(value.from, "<([^>]+)>", 1), value.from))) }}'
+      name: '{{ If(contains(value.from, "<"), TrimEnds(Mid(value.from, 1, (Find("<", value.from) - 1) - 0)), "") }}'
+  - where: >-
+      {{ Not(IsMatch(steps.sender.email, "(no-?reply|mailer-daemon|postmaster|notifications?)@", "Contains")) }}
   - name: suggest
     ask_documents:
       credential: docs_db
@@ -52,7 +54,7 @@ steps:
     retry: { attempts: 3, wait: 15s }
   - name: note
     if:
-      when: steps.suggest.answered == true
+      when: '{{ steps.suggest.answered = true }}'
       then:
         - http:
             method: POST
@@ -61,8 +63,8 @@ steps:
             json:
               private: true
               body: >-
-                Suggested answer (check before sending):<br><br>{{ steps.suggest.text.replace('<', '&lt;') }}<br><br>From:
-                {{ steps.suggest.sources.filter(s, s.cited == true).map(s, s.source).join(', ') }}
+                Suggested answer (check before sending):<br><br>{{ Substitute(steps.suggest.text, "<", "&lt;") }}<br><br>From:
+                {{ Concat(ForAll(Filter(steps.suggest.sources As s, (s.cited = true)) As s, s.source), Value, ", ") }}
             sample: { id: 5521, private: true }
           retry: { attempts: 3, wait: 15s }
   - name: ack

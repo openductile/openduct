@@ -47,9 +47,11 @@ none changes anything, so a preview runs it for real. A search Google has no res
 
 ## Tested
 
+Not run against a live account; tested against recorded exchanges.
+
 Recorded exchanges written from the API reference with made-up results (`tests/`): every action, a search with no
 results, the account without its key, an account out of searches refused (429), and the trigger's first poll and new
-articles run oldest first. Not run against a live SerpApi account.
+articles run oldest first.
 
 ```sh
 openduct app check apps/serpapi --bar 80

@@ -1,0 +1,250 @@
+format: 2
+name: The mainframe's nightly customer extract into Salesforce and Snowflake
+description: >-
+  Every night at 3:00 the newest customer extract not loaded before is read from the extracts folder of your SFTP
+  server: fixed-width records of 42 bytes - customer number (7), name (20), state (2), opened date (8, YYYYMMDD) and
+  balance (5 bytes, packed decimal with two decimals) - ended by a trailer record (T and the record count). If the
+  count does not match the trailer, the mainframe team is paged in PagerDuty, the file is moved to extracts/refused
+  and nothing is loaded. Otherwise the
+  packed balances are decoded and each customer checked (a number above zero, a name, a state of two capital
+  letters); rejects are kept with the reason in the mainframe_rejects data table and e-mailed to the data owners.
+  Good customers, one per number, that changed since the last load are upserted to Salesforce accounts by their
+  customer number - a refused call is tried five times, half a minute apart, which is what a rate limit needs, and
+  what still fails is kept in mainframe_load_errors - and merged into Snowflake's customer table in one statement.
+  The load is logged in mainframe_loads and the file moved to extracts/loaded. Make the tables once, under Tables:
+  mainframe_loads (file, status and loaded_at as text; records, rejects and changed as number), mainframe_customers
+  (number and print as text), mainframe_rejects (file, line and reason as text) and mainframe_load_errors (file,
+  number, outcome and error as text). Needs: mainframe_sftp (sftp), salesforce, snowflake, pagerduty, work
+  (microsoft_365).
+category: Data
+trigger:
+  schedule: { every: day, at: "03:00", timezone: America/New_York }
+# What a test runs on: an event as this trigger gives it.
+sample:
+  scheduled_at: '2026-11-27T08:00:00Z'
+steps:
+  - name: extracts
+    storage: { action: list, credential: mainframe_sftp, path: extracts, pattern: "CUSTEXT*.dat" }
+  - name: loads
+    table: { name: mainframe_loads, action: get, where: { status: loaded }, limit: 10000 }
+  # An extract not loaded before: the oldest first, one a night.
+  - name: next
+    list:
+      items: '{{ steps.extracts.files }}'
+      filter: '{{ Not(item.name exactin ForAll(steps.loads As l, l.file)) }}'
+      sort: '{{ item.name }}'
+      limit: 1
+  - where: '{{ Len(steps.next) > 0 }}'
+  - name: file
+    storage: { action: read, credential: mainframe_sftp, path: '{{ steps.next[0].path }}' }
+  # The file's bytes as Base64: a script opens no file, and packed numbers are not text.
+  - name: bytes
+    extract_file: { file: '{{ steps.file }}', format: base64 }
+  # Columns by position, packed amounts decoded, and the trailer's count read.
+  - name: parsed
+    javascript: |
+      const WIDTH = 42;
+      // Base64 to bytes, by hand: the sandbox has no decoder of its own.
+      const ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+      const text = String(steps.bytes.base64 || "").replace(/[^A-Za-z0-9+/]/g, "");
+      const bytes = [];
+      for (let i = 0; i + 1 < text.length; i += 4) {
+        const n = [0, 1, 2, 3].map((k) => (i + k < text.length ? ALPHABET.indexOf(text[i + k]) : -1));
+        bytes.push((n[0] << 2) | (n[1] >> 4));
+        if (n[2] >= 0) bytes.push(((n[1] & 15) << 4) | (n[2] >> 2));
+        if (n[3] >= 0) bytes.push(((n[2] & 3) << 6) | n[3]);
+      }
+      const chars = (from, to) => bytes.slice(from, to).map((b) => String.fromCharCode(b)).join("");
+      // Packed decimal (COMP-3): two digits a byte, the last half-byte the sign (D is minus); two decimals.
+      const packed = (from, to) => {
+        let digits = "";
+        for (let i = from; i < to; i++) {
+          digits += (bytes[i] >> 4).toString();
+          if (i < to - 1) digits += (bytes[i] & 15).toString();
+        }
+        if (!/^[0-9]+$/.test(digits)) return null;
+        const sign = (bytes[to - 1] & 15) === 13 ? -1 : 1;
+        return (sign * Number(digits)) / 100;
+      };
+      const proper = (s) => s.toLowerCase().replace(/(^|[\s'-])([a-z])/g, (m, a, b) => a + b.toUpperCase());
+      const records = [];
+      let trailer = null;
+      for (let at = 0; at + WIDTH <= bytes.length; at += WIDTH) {
+        if (bytes[at] === 84) {                                  // "T": the trailer
+          trailer = Number(chars(at + 1, at + 10));
+          continue;
+        }
+        const opened = chars(at + 29, at + 37);
+        records.push({
+          line: records.length + 1,
+          number: Number(chars(at, at + 7)) || 0,
+          name: proper(chars(at + 7, at + 27).trim()),
+          state: chars(at + 27, at + 29),
+          opened: /^\d{8}$/.test(opened) ? opened.slice(0, 4) + "-" + opened.slice(4, 6) + "-" + opened.slice(6, 8) : "",
+          balance: packed(at + 37, at + 42),
+        });
+      }
+      return { records, counted: records.length, trailer, whole: bytes.length % WIDTH === 0 };
+  # Count matches the trailer?
+  - name: count
+    set:
+      ok: >-
+        {{ And(steps.parsed.trailer <> Blank(), steps.parsed.whole, steps.parsed.counted = steps.parsed.trailer) }}
+  - name: mismatch
+    if:
+      when: '{{ Not(steps.count.ok) }}'
+      then:
+        - name: page
+          pagerduty:
+            action: create_incident
+            credential: pagerduty
+            # Who opens it (a PagerDuty login e-mail) and the mainframe team's service id.
+            from: data-loads@example.com
+            service_id: your-service-id
+            title: 'Customer extract {{ steps.next[0].name }} is incomplete'
+            urgency: high
+            details: 'The file holds {{ steps.parsed.counted }} records; its trailer says {{ If((steps.parsed.trailer = Blank()), "nothing (no trailer record)", Text(steps.parsed.trailer)) }}. Nothing was loaded.'
+            incident_key: 'extract-{{ steps.next[0].name }}'
+          retry: { attempts: 3, wait: 15s }
+        - name: log_mismatch
+          table:
+            name: mainframe_loads
+            action: insert
+            row: { file: '{{ steps.next[0].name }}', status: count mismatch, loaded_at: '{{ value.scheduled_at }}', records: '{{ steps.parsed.counted }}', rejects: 0, changed: 0 }
+        # Out of the way, so tomorrow's extract is not held up behind it.
+        - name: refuse
+          storage: { action: move, credential: mainframe_sftp, path: '{{ steps.next[0].path }}', to: 'extracts/refused/{{ steps.next[0].name }}', overwrite: true }
+        - stop: {}
+  # Valid customer: a number above zero, a name, and a state of two capital letters.
+  - name: checked
+    set:
+      valid: >-
+        {{ Filter(steps.parsed.records As r, And(r.number > 0, Len(r.name) > 0, IsMatch(r.state, "^[A-Z]{2}$",
+        "Contains"))) }}
+      rejects: >-
+        {{ ForAll(Filter(steps.parsed.records As r, Not(And(r.number > 0, Len(r.name) > 0, IsMatch(r.state,
+        "^[A-Z]{2}$", "Contains")))) As r, { file: steps.next[0].name, line: Text(r.line), reason: If(Not(r.number >
+        0), "no customer number", If(Len(r.name) = 0, ("customer " & Text(r.number)) & " has no name",
+        ((("customer " & Text(r.number)) & ": state ") & TrimEnds(r.state)) & " is not two capital letters")) }) }}
+  - name: keep_rejects
+    if:
+      when: '{{ Len(steps.checked.rejects) > 0 }}'
+      then:
+        - name: set_aside
+          table: { name: mainframe_rejects, action: insert, rows: '{{ steps.checked.rejects }}' }
+  # One per customer number, with a print of its values to tell a changed customer from an unchanged one.
+  - name: customers
+    list: { items: '{{ steps.checked.valid }}', unique: '{{ item.number }}' }
+  - name: printed
+    set:
+      rows: >-
+        {{ ForAll(steps.customers As r, { number: Text(r.number), name: r.name, state: r.state, opened: r.opened,
+        balance: r.balance, print: Hash((((((r.name & "|") & r.state) & "|") & r.opened) & "|") & Text(r.balance),
+        "sha256") }) }}
+  - name: known
+    table: { name: mainframe_customers, action: get, limit: 10000 }
+  # Changed since the last load: new, or with another print.
+  - name: changed
+    set:
+      rows: >-
+        {{ Filter(steps.printed.rows As r, Not(((r.number & ":") & r.print) exactin ForAll(steps.known As k,
+        (k.number & ":") & k.print))) }}
+  - name: to_salesforce
+    for_each:
+      items: '{{ steps.changed.rows }}'
+      steps:
+        - name: account
+          salesforce:
+            action: upsert_record
+            credential: salesforce
+            object: Account
+            # Your own external id field, and the fields the extract fills.
+            id_field: Customer_Number__c
+            id_value: '{{ item.number }}'
+            fields:
+              Name: '{{ item.name }}'
+              BillingState: '{{ item.state }}'
+              Customer_Since__c: '{{ item.opened }}'
+              Mainframe_Balance__c: '{{ item.balance }}'
+          # A rate limit passes with waiting: five tries, half a minute apart.
+          retry: { attempts: 5, wait: 30s }
+          on_error: continue
+        # Salesforce's result: ok, still rate limited after the tries, or another error.
+        - name: result
+          set:
+            outcome: >-
+              {{ If(Not(And(IsRecord(steps.account), Not(IsMissing(steps.account.error)))), "ok",
+              If(Or(contains(Text(steps.account.error), "429"), contains(Text(steps.account.error),
+              "REQUEST_LIMIT")), "rate limited", "error")) }}
+        - name: by_result
+          if:
+            when: '{{ steps.result.outcome = "ok" }}'
+            then:
+              - name: remember
+                table:
+                  name: mainframe_customers
+                  action: upsert
+                  key: number
+                  row: { number: '{{ item.number }}', print: '{{ item.print }}' }
+            else:
+              - name: keep_error
+                table:
+                  name: mainframe_load_errors
+                  action: insert
+                  row:
+                    file: '{{ steps.next[0].name }}'
+                    number: '{{ item.number }}'
+                    outcome: '{{ steps.result.outcome }}'
+                    error: '{{ Text(steps.account.error) }}'
+  # Snowflake's customer table, merged in one statement: the changed customers travel as one JSON value.
+  - name: to_snowflake
+    if:
+      when: '{{ Len(steps.changed.rows) > 0 }}'
+      then:
+        - name: payload
+          javascript: |
+            return { json: JSON.stringify(steps.changed.rows.map(({ print, ...customer }) => customer)) };
+        - name: merge
+          snowflake:
+            action: run_sql
+            credential: snowflake
+            statement: >-
+              MERGE INTO customers t USING (SELECT value:number::string AS customer_number, value:name::string AS
+              name, value:state::string AS state, TRY_TO_DATE(value:opened::string) AS opened_on,
+              value:balance::number(11,2) AS balance FROM TABLE(FLATTEN(input => PARSE_JSON(?)))) s ON
+              t.customer_number = s.customer_number WHEN MATCHED THEN UPDATE SET name = s.name, state = s.state,
+              opened_on = s.opened_on, balance = s.balance, updated_at = CURRENT_TIMESTAMP() WHEN NOT MATCHED THEN
+              INSERT (customer_number, name, state, opened_on, balance, updated_at) VALUES (s.customer_number, s.name,
+              s.state, s.opened_on, s.balance, CURRENT_TIMESTAMP())
+            bindings:
+              "1": { type: TEXT, value: '{{ steps.payload.json }}' }
+            query_tag: mainframe-customers
+          retry: { attempts: 3, wait: 30s }
+  - name: refused
+    set:
+      count: '{{ Len(Filter(steps.to_salesforce As r, r.result.outcome <> "ok")) }}'
+  - name: report
+    if:
+      when: '{{ Or(Len(steps.checked.rejects) > 0, steps.refused.count > 0) }}'
+      then:
+        - name: reject_report
+          microsoft_365:
+            action: send_email
+            credential: work
+            to: data-owners@example.com
+            subject: '{{ Len(steps.checked.rejects) }} customer records rejected from {{ steps.next[0].name }}'
+            text: "Last night's mainframe extract {{ steps.next[0].name }} held {{ steps.parsed.counted }} records; {{ Len(steps.checked.rejects) }} were not loaded:\n\n{{ Concat(ForAll(steps.checked.rejects As r, (((\"Record \" & r.line) & \": \") & r.reason)), Value, Char(10)) }}\n\nThey are kept in the mainframe_rejects table. Fix them at the source and they load with the next extract.\n\nSalesforce refused {{ steps.refused.count }} of the {{ Len(steps.changed.rows) }} changed customers (kept, with why, in mainframe_load_errors); they are tried again with the next extract."
+          retry: { attempts: 3, wait: 30s }
+  - name: log
+    table:
+      name: mainframe_loads
+      action: insert
+      row:
+        file: '{{ steps.next[0].name }}'
+        status: loaded
+        loaded_at: '{{ value.scheduled_at }}'
+        records: '{{ steps.parsed.counted }}'
+        rejects: '{{ Len(steps.checked.rejects) }}'
+        changed: '{{ Len(steps.changed.rows) }}'
+  - name: put_away
+    storage: { action: move, credential: mainframe_sftp, path: '{{ steps.next[0].path }}', to: 'extracts/loaded/{{ steps.next[0].name }}', overwrite: true }

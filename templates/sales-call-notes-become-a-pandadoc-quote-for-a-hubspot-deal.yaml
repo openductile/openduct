@@ -1,0 +1,147 @@
+format: 2
+name: Turn a sales call's notes into a PandaDoc quote for the HubSpot deal
+description: >-
+  After a sales call, the notes - "they want the care plan for a year and two landing pages, we agreed 5% off" - are
+  turned into a draft quote in PandaDoc, ready for the salesperson to check and send: the products are picked from
+  your PandaDoc product catalogue by a model, but every price comes from the catalogue itself, and a discount is only
+  given when the notes say one was agreed, never more than your limit. The quote is made from your template for the
+  deal's contact, owned by the deal's owner, and the deal gets a note with the lines, the total and what in the notes
+  matched nothing in the catalogue. To the model go the call notes, with email addresses and phone numbers hidden, and
+  your catalogue's titles, SKUs and prices - not the contact's details. Needs: a HubSpot credential called hubspot, a
+  PandaDoc credential called pandadoc, an AI credential called model, and a webhook to this workflow with the header
+  "Authorization: Bearer <this workflow's token>" posting the deal's id as deal_id and the notes as notes - from a
+  HubSpot deal workflow's Send a webhook action, or any form.
+category: Sales
+trigger:
+  webhook: { token: "" }
+# What a test runs on: what the webhook posts.
+sample:
+  deal_id: "9120"
+  notes: >-
+    Call with Bo (bo@beispielbau.example, +4915100000000). They want the website care plan for the next 12 months,
+    starting January, and one extra landing page for the spring campaign. Asked about a discount for paying the year
+    up front: agreed 5%. Also interested in a logo refresh later, not now.
+steps:
+  - name: settings
+    set:
+      # Change these to your own: your quote template, its recipient role, its pricing table, the most discount a
+      # quote may get (0.15 = 15%), and the variable that holds the company.
+      template: '{{ "A9VkDBdjqn3HvRx7zyME3n" }}'
+      role: '{{ "Client" }}'
+      table: '{{ "Pricing Table 1" }}'
+      max_discount: "{{ 0.15 }}"
+      company_token: '{{ "Client.Company" }}'
+  - name: deal
+    hubspot: { action: get_deal, credential: hubspot, deal_id: "{{ deal_id }}" }
+    retry: { attempts: 3, wait: 30s }
+  - name: contact
+    hubspot:
+      action: get_contacts
+      credential: hubspot
+      ids: "{{ [First(Coalesce(steps.deal.associations.contacts.results, [])).id] }}"
+      properties: email,firstname,lastname,company
+    retry: { attempts: 3, wait: 30s }
+  - name: owners
+    hubspot: { action: list_owners, credential: hubspot }
+    retry: { attempts: 3, wait: 30s }
+  - name: catalogue
+    pandadoc: { action: search_catalog, credential: pandadoc }
+    retry: { attempts: 3, wait: 30s }
+  # Email addresses and phone numbers are hidden before the model reads the notes.
+  - name: masked
+    set:
+      notes: >-
+        {{ regex_replace(regex_replace(Left(Coalesce(notes, ""), 6000), "[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+[.][A-Za-z]{2,}", "[email]"),
+        "[+]?[0-9][0-9 ()/-]{8,}[0-9]", "[phone]") }}
+      prices: >-
+        {{ Concat(FirstN(Filter(Coalesce(steps.catalogue, []) As c, Not(IsBlank(c.sku))), 300) As c,
+        c.sku & " | " & c.title & " | " & Text(c.price, "0.00") & " " & c.currency, Char(10)) }}
+  - name: picked_by_model
+    ai:
+      credential: model
+      system: >-
+        You turn a sales call's notes into the lines of a quote. Use only products from the price list, by their SKU,
+        with the quantity the notes ask for (12 for a monthly plan for a year). Leave out what the customer only
+        mentioned for later. Give a discount, as a fraction (0.05 for 5%), only when the notes say one was agreed;
+        otherwise 0. List in missing what the customer wants that the price list does not have.
+      prompt: '{{ "Price list (SKU | title | price):" & Char(10) & steps.masked.prices & Char(10) & Char(10) & "Call notes:" & Char(10) & steps.masked.notes }}'
+      schema:
+        type: object
+        properties:
+          lines:
+            type: array
+            maxItems: 30
+            items:
+              type: object
+              properties: { sku: { type: string }, qty: { type: number, minimum: 1 } }
+              required: [sku, qty]
+          discount: { type: number, minimum: 0, maximum: 1 }
+          missing: { type: array, items: { type: string } }
+        required: [lines, discount, missing]
+      max_tokens: 600
+    retry: { attempts: 2, wait: 15s }
+  # Prices from the catalogue, never from the model; a discount no higher than the limit.
+  - name: quote
+    set:
+      lines: >-
+        {{ ForAll(Filter(Coalesce(steps.picked_by_model.json.lines, []) As l,
+        And(l.qty >= 1, l.qty <= 10000, CountRows(Filter(Coalesce(steps.catalogue, []) As c, c.sku = l.sku)) > 0)) As l,
+        With({ c: First(Filter(steps.catalogue As c, c.sku = l.sku)) },
+        { sku: l.sku, name: c.title, description: Coalesce(c.description, ""), price: c.price, currency: c.currency, qty: round(l.qty, 0) })) }}
+      discount: "{{ Min(Max(Coalesce(steps.picked_by_model.json.discount, 0), 0), steps.settings.max_discount) }}"
+      missing: "{{ Coalesce(steps.picked_by_model.json.missing, []) }}"
+  - name: totals
+    set:
+      currency: '{{ Coalesce(First(steps.quote.lines).currency, steps.deal.properties.deal_currency_code, "EUR") }}'
+      total: "{{ round(Sum(steps.quote.lines, qty * price) * (1 - steps.quote.discount), 2) }}"
+      person: "{{ First(Coalesce(steps.contact, [])).properties }}"
+      owner: "{{ First(Filter(Coalesce(steps.owners, []) As o, o.id = steps.deal.properties.hubspot_owner_id)).email }}"
+  - name: nothing_matched
+    if:
+      when: "{{ Or(CountRows(steps.quote.lines) = 0, IsBlank(steps.totals.person.email)) }}"
+      then:
+        - name: told
+          hubspot:
+            action: add_note
+            credential: hubspot
+            deal_id: "{{ deal_id }}"
+            body: >-
+              {{ "No quote drafted from the call notes: " & If(CountRows(steps.quote.lines) = 0,
+              "nothing in them matched the PandaDoc catalogue" & If(CountRows(steps.quote.missing) = 0, "", " (asked for: " & Concat(steps.quote.missing, Value, "; ") & ")"),
+              "the deal has no contact with an email to send it to") & "." }}
+          retry: { attempts: 3, wait: 30s }
+        - stop: {}
+  - name: document
+    pandadoc:
+      action: create_document
+      credential: pandadoc
+      template_uuid: "{{ steps.settings.template }}"
+      name: '{{ Left("Quote - " & Coalesce(steps.deal.properties.dealname, steps.totals.person.company, "deal " & deal_id), 200) }}'
+      owner_email: "{{ steps.totals.owner }}"
+      recipients: >-
+        {{ [{ email: steps.totals.person.email, first_name: Coalesce(steps.totals.person.firstname, ""),
+        last_name: Coalesce(steps.totals.person.lastname, ""), role: steps.settings.role }] }}
+      tokens: '{{ [{ name: steps.settings.company_token, value: Coalesce(steps.totals.person.company, "") }] }}'
+      metadata: "{{ { hubspot_deal_id: Text(deal_id) } }}"
+      tags: '{{ ["from-call-notes"] }}'
+      pricing_tables: >-
+        {{ [{ name: steps.settings.table, data_merge: true, options: { currency: steps.totals.currency },
+        sections: [{ title: "Quote", default: true,
+        rows: If(steps.quote.discount > 0,
+          ForAll(steps.quote.lines As l, { options: { optional: false, optional_selected: false, qty_editable: false },
+            data: { Name: l.name, SKU: l.sku, Description: l.description, Price: l.price, QTY: l.qty, Discount: { value: round(steps.quote.discount * 100, 2), type: "percent" } } }),
+          ForAll(steps.quote.lines As l, { options: { optional: false, optional_selected: false, qty_editable: false },
+            data: { Name: l.name, SKU: l.sku, Description: l.description, Price: l.price, QTY: l.qty } })) }] }] }}
+    retry: { attempts: 3, wait: 30s }
+  - name: noted
+    hubspot:
+      action: add_note
+      credential: hubspot
+      deal_id: "{{ deal_id }}"
+      body: >-
+        {{ "Draft quote in PandaDoc, for the salesperson to check and send: https://app.pandadoc.com/a/#/documents/" & steps.document.id &
+        Char(10) & Concat(steps.quote.lines As l, l.qty & " x " & l.name & " at " & Text(l.price, "0.00"), "; ") &
+        If(steps.quote.discount > 0, "; " & round(steps.quote.discount * 100, 2) & "% off", "") &
+        " - total " & Text(steps.totals.total, "0.00") & " " & steps.totals.currency & " before tax." &
+        If(CountRows(steps.quote.missing) = 0, "", Char(10) & "In the notes but not in the catalogue: " & Concat(steps.quote.missing, Value, "; ") & ".") }}
+    retry: { attempts: 3, wait: 30s }

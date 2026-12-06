@@ -1,0 +1,183 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# MSG91: written by hand from the API descriptions MSG91 publishes for each endpoint (OpenAPI 3.0.3, one file each,
+# https://docs.msg91.com/<module>/<endpoint>.openapi.yml, fetched 2026-11-28): sms/send-sms, sms/list-sms-templates,
+# otp/sendotp, otp/verify-otp, otp/resend-otp, whatsapp/template-bulk, whatsapp/send-message-in-text,
+# whatsapp/check-whatsapp-prepaid-balance, email/send-email, email/email-validation. They state no licence, so the
+# labels and descriptions are our own words.
+format: 2
+app: msg91
+name: MSG91
+category: messaging
+description: "Texts from approved templates, one-time codes, WhatsApp messages and emails, with MSG91."
+docs: "https://docs.msg91.com/overview"
+hosts: [control.msg91.com]
+base_url: "https://control.msg91.com/api/v5"
+sign_in:
+  - id: msg91
+    label: "An auth key"
+    fields:
+      - { name: authkey, label: "The auth key (MSG91, your user name at the top, then Authkey)", secret: true }
+    headers: { authkey: '{{ credential.authkey }}', accept: application/json }
+# MSG91 often answers 200 with type: error, or with hasError; both are refusals.
+error: >-
+  has(value.type) && value.type == 'error' ? value.message
+  : (has(value.hasError) && value.hasError == true
+     ? (has(value.message) && value.message != null ? value.message : string(value.errors))
+     : (has(value.error) ? string(value.error) : null))
+default_action: send_sms
+actions:
+  send_sms:
+    label: "Send a text message (SMS)"
+    description: "A text from one of your approved SMS templates, to one number or to many, each with its own values."
+    write: true
+    method: POST
+    path: /flow
+    inputs:
+      - { name: template_id, label: "The SMS template's id (MSG91, SMS, Templates)", required: true }
+      - { name: mobiles, label: "To: the mobile number with its country code, no +, such as 910000000001" }
+      - name: recipients
+        label: "For a template with values, or many people: a list of records, each with mobiles and the template's values by name"
+        kind: list
+      - { name: short_url, label: "Shorten the links in the message: 1 (yes) or 0 (no)" }
+      - { name: schtime, label: "Send it at this later time, as 2026-12-01 14:30:00" }
+    send:
+      template_id: '{{ input.template_id }}'
+      short_url: '{{ input.short_url }}'
+      schtime: '{{ input.schtime }}'
+      recipients: '{{ If(And(Not(IsMissing(input.recipients)), (input.recipients <> Blank())), input.recipients, If(IsBlank(input.mobiles), Blank(), [{ mobiles: input.mobiles }])) }}'
+    output: { message: text, type: text }
+  list_sms_templates:
+    label: "List SMS templates"
+    description: "The account's SMS templates, with the ids a text is sent by."
+    method: GET
+    path: /flows
+    items: value.data
+    output: { flow_id: text, flow_name: text }
+  send_code:
+    label: "Send a one-time code"
+    description: "A one-time code made and sent by text to a mobile number, from one of your OTP templates."
+    write: true
+    method: POST
+    path: /otp
+    inputs:
+      - { name: mobile, label: "The mobile number with its country code, no +", required: true }
+      - { name: template_id, label: "The OTP template's id (MSG91, OTP)", required: true }
+      - { name: otp_length, label: "How many digits the code has (4 to 9; 4 by default)", kind: number }
+      - { name: otp_expiry, label: "How many minutes the code holds (15 by default)", kind: number }
+      - { name: otp, label: "A code of your own to send instead of one MSG91 makes" }
+      - { name: values, label: "The template's other values, by name, as a record (names as in the template)", kind: record }
+    query:
+      mobile: '{{ input.mobile }}'
+      template_id: '{{ input.template_id }}'
+      otp_length: '{{ input.otp_length }}'
+      otp_expiry: '{{ input.otp_expiry }}'
+      otp: '{{ input.otp }}'
+    send: '{{ If(And(Not(IsMissing(input.values)), (input.values <> Blank())), input.values, {  }) }}'
+    output: { type: text, request_id: text }
+  check_code:
+    label: "Check a one-time code"
+    description: "Says whether the code a person typed is the one sent to their number; a wrong one is refused in MSG91's words."
+    write: true
+    method: GET
+    path: /otp/verify
+    inputs:
+      - { name: mobile, label: "The mobile number the code was sent to", required: true }
+      - { name: code, label: "The code the person typed", required: true }
+    query: { mobile: '{{ input.mobile }}', otp: '{{ input.code }}' }
+    output: { type: text, message: text }
+  resend_code:
+    label: "Send a one-time code again"
+    description: "The same code once more to the same number, by a call (by default) or by text."
+    write: true
+    method: GET
+    path: /otp/retry
+    inputs:
+      - { name: mobile, label: "The mobile number the code was sent to", required: true }
+      - { name: retrytype, label: "How: voice (by default) or text" }
+    query: { authkey: '{{ credential.authkey }}', mobile: '{{ input.mobile }}', retrytype: '{{ input.retrytype }}' }
+    output: { type: text, message: text }
+  send_whatsapp_template:
+    label: "Send a WhatsApp template"
+    description: "An approved WhatsApp template with its values filled in, to one number or several - the way to write first."
+    write: true
+    method: POST
+    path: /whatsapp/whatsapp-outbound-message/bulk/
+    inputs:
+      - &wa_number { name: integrated_number, label: "From: your WhatsApp number in MSG91, with its country code", required: true }
+      - { name: to, label: "To: one number with its country code, or several separated by commas", required: true }
+      - { name: template, label: "The template's name", required: true }
+      - { name: language, label: "The template's language code, such as en or en_US", required: true }
+      - name: components
+        label: "The template's values as MSG91 names them, as a record (such as body_1: {type: text, value: Ann})"
+        kind: record
+    send:
+      integrated_number: '{{ input.integrated_number }}'
+      content_type: template
+      payload:
+        messaging_product: whatsapp
+        type: template
+        template:
+          name: '{{ input.template }}'
+          language: { code: '{{ input.language }}', policy: deterministic }
+          to_and_components: '{{ If(IsBlank(input.to), Blank(), [{ to: ForAll(Split(input.to, ",") As n, TrimEnds(n)), components: If(And(Not(IsMissing(input.components)), (input.components <> Blank())), input.components, {  }) }]) }}'
+    output: { status: text, hasError: boolean, data: text, request_id: text }
+  send_whatsapp:
+    label: "Send a WhatsApp message"
+    description: "A WhatsApp text to someone who wrote to your number in the last 24 hours."
+    write: true
+    method: POST
+    path: /whatsapp/whatsapp-outbound-message/
+    body: none
+    inputs:
+      - *wa_number
+      - { name: to, label: "To: the number with its country code", required: true }
+      - { name: text, label: "The message", required: true }
+    query:
+      integrated_number: '{{ input.integrated_number }}'
+      recipient_number: '{{ input.to }}'
+      content_type: text
+      text: '{{ input.text }}'
+    output: { status: text, hasError: boolean, data: text, request_id: text }
+  whatsapp_balance:
+    label: "Look up the WhatsApp balance"
+    description: "What is left of the prepaid balance of one of your WhatsApp numbers, and whether its plan is active."
+    write: true
+    method: POST
+    path: /subscriptions/fetchPrepaidBalance
+    inputs: [*wa_number]
+    send: { integrated_number: '{{ input.integrated_number }}', service: whatsapp }
+    output: { status: text, plan_status: text, number: text, prepaid_balance: number }
+  send_email:
+    label: "Send an email"
+    description: "An email from one of your email templates to one or more people, with the template's values filled in."
+    write: true
+    method: POST
+    path: /email/send
+    inputs:
+      - { name: to, label: "To: one address, or several separated by commas", required: true }
+      - { name: template_id, label: "The email template's id (its unique name in MSG91)", required: true }
+      - { name: from_email, label: "From: an address of your domain, such as hello@example.com", required: true }
+      - { name: from_name, label: "The sender's name" }
+      - { name: domain, label: "Your sending domain as set up in MSG91", required: true }
+      - { name: variables, label: "The template's values, by name, as a record", kind: record }
+      - { name: reply_to, label: "Answers go to this address" }
+    send:
+      recipients: '{{ If(IsBlank(input.to), Blank(), [{ to: ForAll(Split(input.to, ",") As a, { email: TrimEnds(a) }), variables: If(And(Not(IsMissing(input.variables)), (input.variables <> Blank())), input.variables, {  }) }]) }}'
+      from: { name: '{{ input.from_name }}', email: '{{ input.from_email }}' }
+      domain: '{{ input.domain }}'
+      reply_to: '{{ If(And(Not(IsMissing(input.reply_to)), (input.reply_to <> Blank())), If(IsBlank(input.reply_to), Blank(), [{ email: input.reply_to }]), Blank()) }}'
+      template_id: '{{ input.template_id }}'
+    result: "{'unique_id': value.data.unique_id, 'message': value.message, 'status': value.status}"
+    output: { unique_id: text, message: text, status: text }
+  validate_email:
+    label: "Check an email address"
+    description: "Whether an email address can be delivered to, and whether it is a throwaway, a free or a shared one."
+    write: true
+    method: POST
+    path: /email/validate
+    inputs:
+      - { name: email, label: "The email address", required: true }
+    send: { email: '{{ input.email }}' }
+    result: value.data
+    output: { _id: text, email: text, charged: number, result: record, summary: record, created_at: text }

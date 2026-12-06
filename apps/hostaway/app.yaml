@@ -1,0 +1,107 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Hostaway: written by hand from the Hostaway Public API Reference, https://api.hostaway.com/documentation (read
+# 2026-12-04): Authentication (client credentials at POST /v1/accessTokens, scope general, a token lasts 24 months),
+# Retrieve a reservations list (GET /v1/reservations: limit, afterId, sortOrder, listingId, channelId, match,
+# guestEmail, arrivalStartDate/EndDate, departureStartDate/EndDate, dateType with startDate/endDate), the
+# Reservation object, Retrieve a reservation, Retrieve a listing, Retrieve a conversations list for the reservation,
+# Send conversation message (POST /v1/conversations/{id}/messages: body, communicationType), errors
+# ({"status": "fail"} with a message or result) and Recommendations around polling. Labels and descriptions are our own words.
+format: 2
+app: hostaway
+name: Hostaway
+category: property management
+description: "Reservations and listings in Hostaway, the vacation rental software: reservations found by arrival or departure dates, listing, channel or guest, read with their listing's check-in details, guests messaged - and each new reservation as it comes."
+docs: https://api.hostaway.com/documentation
+hosts: [api.hostaway.com]
+base_url: https://api.hostaway.com/v1
+sign_in:
+  - id: hostaway
+    label: "Your Hostaway account ID and an API secret"
+    fields:
+      - { name: client_id, label: "Your Hostaway account ID" }
+      - { name: client_secret, label: "An API secret (made in the Hostaway dashboard's API settings)", secret: true }
+    oauth2: { grant: client_credentials, token: "https://api.hostaway.com/v1/accessTokens", scopes: [general] }
+    headers: { Authorization: "Bearer {{ credential.access_token }}" }
+error: >-
+  type(value) == map && has(value.status) && value.status == 'fail'
+  ? (has(value.message) && value.message != null ? string(value.message)
+    : (has(value.result) && type(value.result) == string ? value.result : 'Hostaway refused the request')) : null
+actions:
+  list_reservations:
+    label: Find reservations
+    description: "Reservations arriving or leaving between two dates, at a listing, from a channel or by the guest's name or email - each with its guest, dates, check-in and check-out hours, guests, price, status and door code; up to 1,000."
+    method: GET
+    path: /reservations
+    inputs:
+      - { name: arrival_from, label: "Arriving on or after (such as 2026-12-05)" }
+      - { name: arrival_to, label: "Arriving on or before" }
+      - { name: departure_from, label: "Leaving on or after" }
+      - { name: departure_to, label: "Leaving on or before" }
+      - { name: listing_id, label: "At this listing (its id)" }
+      - { name: channel_id, label: "From this channel (its Hostaway number, such as 2018 for Airbnb)" }
+      - { name: guest_name, label: "With a guest of this name" }
+      - { name: guest_email, label: "With a guest of this email" }
+      - { name: sort, label: "Sorted by: arrivalDate, arrivalDateDesc, latestActivityDesc or updatedOn (the most recently changed first when empty)" }
+    query:
+      arrivalStartDate: "{{ input.arrival_from }}"
+      arrivalEndDate: "{{ input.arrival_to }}"
+      departureStartDate: "{{ input.departure_from }}"
+      departureEndDate: "{{ input.departure_to }}"
+      listingId: "{{ input.listing_id }}"
+      channelId: "{{ input.channel_id }}"
+      match: "{{ input.guest_name }}"
+      guestEmail: "{{ input.guest_email }}"
+      sortOrder: "{{ input.sort }}"
+      limit: "100"
+    items: value.result
+    next: "type(value.result) == list && size(value.result) >= 100 ? {'afterId': string(value.result[size(value.result) - 1].id)} : null"
+    max_pages: 10
+    output: &reservation { id: number, listingMapId: number, channelName: text, reservationId: text, confirmationCode: text, status: text, guestName: text, guestFirstName: text, guestLastName: text, guestEmail: text, phone: text, numberOfGuests: number, arrivalDate: text, departureDate: text, checkInTime: number, checkOutTime: number, nights: number, totalPrice: number, currency: text, doorCode: text, reservationDate: text }
+  get_reservation:
+    label: Get a reservation
+    description: "One reservation by its Hostaway id: guest, dates, check-in and check-out hours, guests, price, status and door code."
+    method: GET
+    path: "/reservations/{{ input.reservation_id }}"
+    inputs:
+      - &reservation_id { name: reservation_id, label: "The reservation's Hostaway id", required: true }
+    result: value.result
+    output: *reservation
+  get_listing:
+    label: Get a listing
+    description: "A listing's name, address, time zone, check-in and check-out hours, door code, wifi, special instructions and house rules."
+    method: GET
+    path: "/listings/{{ input.listing_id }}"
+    inputs:
+      - { name: listing_id, label: "The listing's id (a reservation's listingMapId)", required: true }
+    result: value.result
+    output: { id: number, name: text, internalListingName: text, address: text, city: text, timeZoneName: text, checkInTimeStart: number, checkInTimeEnd: number, checkOutTime: number, doorSecurityCode: text, wifiUsername: text, wifiPassword: text, specialInstruction: text, houseRules: text, personCapacity: number, bedroomsNumber: number }
+  send_message:
+    label: Message a guest
+    description: "A message in a reservation's guest conversation, sent by email, through the booking channel, by SMS or WhatsApp (attachments are not sent)."
+    write: true
+    method: GET
+    path: "/reservations/{{ input.reservation_id }}/conversations"
+    inputs:
+      - *reservation_id
+      - { name: body, label: The message, required: true }
+      - { name: via, label: "How: email (when empty), channel, sms or whatsapp" }
+    then:
+      - method: POST
+        path: "/conversations/{{ First(input.previous.result).id }}/messages"
+        send:
+          body: "{{ input.body }}"
+          communicationType: "{{ input.via }}"
+        result: value.result
+    output: { id: number, conversationId: number, reservationId: number, body: text, communicationType: text, status: text, date: text }
+triggers:
+  new_reservation:
+    label: A new reservation
+    description: "Each reservation made in the last three days and not seen before, from any channel, asked for every few minutes (it needs Hostaway's newer reservation list, which filters by the day a reservation was made)."
+    poll:
+      method: GET
+      path: /reservations
+      query: { dateType: creation, startDate: "{{ format_time(add_time(input.now, -3, \"days\"), \"%Y-%m-%d\") }}", limit: "100" }
+      items: value.result
+      id: string(item.id)
+      every: 5m

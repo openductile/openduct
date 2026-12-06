@@ -1,0 +1,78 @@
+format: 2
+name: New contacts from your forms in Close, without duplicates
+description: >-
+  Each answer to your Typeform form becomes a lead in Close - the company, or the person's name when there is none -
+  with the person as its contact (name, email, phone) and their answers as a note, so sales can follow up from Close.
+  Someone who fills in the form again is not added twice: their new answers go as a note on the lead made the first
+  time, and the same answer delivered twice is taken once. Nothing is sent to a model. Needs: a Typeform credential
+  called typeform, and a Close credential called close.
+category: Sales
+trigger:
+  typeform: { when: new_answer, credential: typeform, form_id: AbCdEf12 }
+# What a test runs on: an answer as Typeform sends it.
+sample:
+  form_id: AbCdEf12
+  token: a3a12ec67a1365927098a606107fac15
+  submitted_at: "2026-12-04T10:41:07Z"
+  definition:
+    fields:
+      - { id: f1, ref: name, title: Your name, type: short_text }
+      - { id: f2, ref: email, title: Your work email, type: email }
+      - { id: f3, ref: company, title: Your company, type: short_text }
+      - { id: f4, ref: phone, title: A phone number we can reach you on, type: phone_number }
+      - { id: f5, ref: needs, title: "What do you need help with?", type: multiple_choice }
+  answers:
+    - { type: text, text: Ann Berg, field: { id: f1, type: short_text, ref: name } }
+    - { type: email, email: Ann.Berg@harbourworks.example, field: { id: f2, type: email, ref: email } }
+    - { type: text, text: Harbour Works, field: { id: f3, type: short_text, ref: company } }
+    - { type: phone_number, phone_number: "+4915100000000", field: { id: f4, type: phone_number, ref: phone } }
+    - { type: choices, choices: { labels: [Stock, Invoicing] }, field: { id: f5, type: multiple_choice, ref: needs } }
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the questions' references (in Typeform: the question's settings, "Question reference").
+      name_ref: '{{ "name" }}'
+      company_ref: '{{ "company" }}'
+  - name: person
+    set:
+      email: '{{ Lower(Trim(Coalesce(First(Filter(answers, type = "email")).email, ""))) }}'
+      name: '{{ Coalesce(First(Filter(answers, field.ref = steps.settings.name_ref)).text, "") }}'
+      company: '{{ Coalesce(First(Filter(answers, field.ref = steps.settings.company_ref)).text, "") }}'
+      phone: '{{ Coalesce(First(Filter(answers, type = "phone_number")).phone_number, "") }}'
+      # Every answer as "question: answer", for the note.
+      answers: >-
+        {{ Concat(ForAll(answers As a, Coalesce(First(Filter(definition.fields, id = a.field.id)).title, a.field.ref) & ": " &
+        Switch(a.type, "text", a.text, "email", a.email, "phone_number", a.phone_number, "number", Text(a.number),
+        "choice", a.choice.label, "choices", Concat(a.choices.labels, Value, ", "), "boolean", If(a.boolean, "yes", "no"),
+        "date", a.date, "url", a.url, Coalesce(a.text, ""))), Value, Char(10)) }}
+  - where: "{{ Not(IsBlank(steps.person.email)) }}"
+  - name: before
+    table: { name: close_form_leads, action: get, where: { email_key: "{{ sha256(steps.person.email) }}" }, limit: 1 }
+  # The same answer delivered twice: taken once.
+  - where: "{{ Coalesce(First(steps.before).last_token, \"\") <> token }}"
+  - name: new_or_known
+    if:
+      when: "{{ CountRows(steps.before) = 0 }}"
+      then:
+        - name: lead
+          close:
+            action: create_lead
+            credential: close
+            name: '{{ If(IsBlank(steps.person.company), If(IsBlank(steps.person.name), steps.person.email, steps.person.name), steps.person.company) }}'
+            contacts: >-
+              {{ [{ name: If(IsBlank(steps.person.name), steps.person.email, steps.person.name), emails: [{ type: "office", email: steps.person.email }],
+              phones: If(IsBlank(steps.person.phone), [], [{ type: "mobile", phone: steps.person.phone }]) }] }}
+          retry: { attempts: 3, wait: 30s }
+        - name: first_note
+          close: { action: create_note, credential: close, lead_id: "{{ steps.lead.id }}", note: '{{ "From the form, " & Left(submitted_at, 10) & ":" & Char(10) & steps.person.answers }}' }
+          retry: { attempts: 3, wait: 30s }
+        - table: { name: close_form_leads, action: insert, row: { email_key: "{{ sha256(steps.person.email) }}", lead_id: "{{ steps.lead.id }}", last_token: "{{ token }}", at: "{{ Now() }}" } }
+      else:
+        - name: again_note
+          close:
+            action: create_note
+            credential: close
+            lead_id: "{{ First(steps.before).lead_id }}"
+            note: '{{ "Filled in the form again, " & Left(submitted_at, 10) & ":" & Char(10) & steps.person.answers }}'
+          retry: { attempts: 3, wait: 30s }
+        - table: { name: close_form_leads, action: update, where: "{{ row.email_key = sha256(steps.person.email) }}", set: { last_token: "{{ token }}", at: "{{ Now() }}" } }

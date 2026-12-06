@@ -1,0 +1,91 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Kokoro TTS: written by hand from Kokoro-FastAPI's own documentation (remsky/Kokoro-FastAPI, release v0.10.0, read
+# 2026-12-04): its README (the OpenAI-compatible speech address on port 8880, voices, download links, API_KEYS) and,
+# as the README names the OpenAPI page each instance serves at /docs, the code it is generated from:
+# api/src/routers/openai_compatible.py (POST /v1/audio/speech with return_download_link and its X-Download-Path
+# header, GET /v1/download/{filename}, GET /v1/audio/voices), api/src/structures/schemas.py (OpenAISpeechRequest) and
+# api/src/core/auth.py (a bearer key, checked only when API_KEYS is set) and api/src/core/config.py (how long
+# download files are kept). Labels are our own words.
+format: 2
+app: kokoro
+name: Kokoro TTS
+category: ai
+description: "Text read aloud by your own Kokoro text-to-speech server (Kokoro-FastAPI): the audio as a file of the run, or a link other devices can play, and its voices."
+docs: https://github.com/remsky/Kokoro-FastAPI
+base_url_field: url
+sign_in:
+  - id: kokoro
+    label: "Your Kokoro server's address"
+    fields:
+      - { name: url, label: "Its address, such as http://kokoro.home.example:8880" }
+      - { name: api_key, label: "One of its API keys (API_KEYS), when they are set", secret: true, optional: true }
+    headers: { Authorization: "Bearer {{ credential.api_key }}" }
+# FastAPI's refusals: {detail: {error, message, type}}, or {detail: [{msg}]} for a request it cannot read.
+error: >-
+  status >= 400 && type(value) == map && 'detail' in value
+  ? (type(value.detail) == map && 'message' in value.detail ? string(value.detail.message)
+    : (type(value.detail) == string ? value.detail
+    : (type(value.detail) == list && size(value.detail) > 0 && type(value.detail[0]) == map && 'msg' in value.detail[0] ? string(value.detail[0].msg) : 'Kokoro refused it')))
+  : null
+default_action: speak
+actions:
+  speak:
+    label: Read text aloud
+    description: >-
+      The text spoken in a voice, as an audio file of the run (speech.mp3 unless you choose another format) for the
+      steps after it - to attach, upload or send.
+    write: true
+    method: POST
+    path: /v1/audio/speech
+    timeout: 120
+    inputs:
+      - &text { name: text, label: "The text to read aloud", required: true }
+      - &voice { name: voice, label: "The voice, such as af_heart or bm_george (the server's default when empty); af_bella+af_sky mixes two" }
+      - &format { name: format, label: "mp3, wav, opus, flac, aac or pcm (mp3 when empty)" }
+      - &speed { name: speed, label: "How fast, 0.25 to 4 (1 when empty)", kind: number }
+      - &lang { name: lang_code, label: "The language's code when it is not the voice's own, such as e (Spanish) or f (French)" }
+    send:
+      model: kokoro
+      input: "{{ input.text }}"
+      voice: "{{ input.voice }}"
+      response_format: '{{ Coalesce(input.format, "mp3") }}'
+      speed: "{{ input.speed }}"
+      lang_code: "{{ input.lang_code }}"
+      stream: false
+    response: file
+    output: { name: text, type: text, size: number }
+  speak_to_link:
+    label: Read text aloud, as a link
+    description: >-
+      The text spoken in a voice and kept on the Kokoro server, with the link to its audio - for a speaker, a smart
+      home or a phone to play from the server itself. The server keeps such files for an hour, and only its three
+      newest, by default - play it at once.
+    write: true
+    method: POST
+    path: /v1/audio/speech
+    timeout: 120
+    inputs: [*text, *voice, *format, *speed, *lang]
+    send:
+      model: kokoro
+      input: "{{ input.text }}"
+      voice: "{{ input.voice }}"
+      response_format: '{{ Coalesce(input.format, "mp3") }}'
+      speed: "{{ input.speed }}"
+      lang_code: "{{ input.lang_code }}"
+      stream: false
+      return_download_link: true
+    result: >-
+      'x-download-path' in headers
+      ? {'path': '/v1' + headers['x-download-path'],
+         'file': headers['x-download-path'].split('/')[size(headers['x-download-path'].split('/')) - 1],
+         'type': 'content-type' in headers ? headers['content-type'] : null}
+      : {'path': null, 'file': null, 'type': null}
+    output: { path: text, file: text, type: text }
+  list_voices:
+    label: List voices
+    description: "The voices the server has, by name (af_ is American English, a woman; bm_ British English, a man; and so on), with the grade the model's makers gave those they graded."
+    method: GET
+    path: /v1/audio/voices
+    items: "has(value.voices) ? value.voices.map(v, type(v) == map ? v : {'id': v, 'name': v}) : []"
+    output: { id: text, name: text, overall_grade: text, target_quality: text, training_duration: text }

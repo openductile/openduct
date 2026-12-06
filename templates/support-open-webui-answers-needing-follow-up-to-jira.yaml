@@ -1,0 +1,69 @@
+format: 2
+name: Open WebUI answers marked for follow-up become Jira tickets
+description: >-
+  Your team asks your own models in Open WebUI. When an answer is wrong, unsure or needs a person to act, whoever
+  asked presses a "Follow up" button under it, and a Jira ticket is opened at once: the question as its title, the
+  question and the answer in full, the model that answered, who asked, and a link back to the chat - so the gap
+  in your documents or the model's instructions gets fixed, and the person gets a real answer. The button is a
+  small Action function you add to Open WebUI once (its code is at the top of this template). Nothing is sent to a
+  model. Needs: the Action function in Open WebUI with this workflow's address and token, and a Jira credential
+  called jira.
+category: Support
+# The Action function to add in Open WebUI (Admin Panel - Functions - +), with this workflow's address and token in
+# its settings (valves):
+#
+#   import requests
+#   from pydantic import BaseModel
+#
+#   class Action:
+#       class Valves(BaseModel):
+#           address: str = ""
+#           token: str = ""
+#
+#       def __init__(self):
+#           self.valves = self.Valves()
+#
+#       async def action(self, body: dict, __user__=None, __event_emitter__=None, __event_call__=None):
+#           msgs = body.get("messages", [])
+#           at = next((n for n, m in enumerate(msgs) if m.get("id") == body.get("id")), len(msgs) - 1)
+#           question = next((m.get("content", "") for m in reversed(msgs[:at]) if m.get("role") == "user"), "")
+#           user = __user__ or {}
+#           requests.post(self.valves.address, headers={"x-openduct-token": self.valves.token}, timeout=10, json={
+#               "question": question, "answer": msgs[at].get("content", "") if msgs else "",
+#               "model": body.get("model"), "chat_id": body.get("chat_id"), "message_id": body.get("id"),
+#               "user": {"name": user.get("name"), "email": user.get("email")}})
+#           if __event_emitter__:
+#               await __event_emitter__({"type": "status", "data": {"description": "Sent for follow-up", "done": True}})
+trigger:
+  webhook: { token: "" }
+# What a test runs on: what the Action function sends.
+sample:
+  question: Can we ship lithium batteries to Norway by road, and what label do they need?
+  answer: >-
+    Lithium batteries can be shipped by road under ADR. Batteries packed with equipment need the UN3481 lithium
+    battery mark; I am not sure whether Norway asks for more.
+  model: llama3.1:70b
+  chat_id: 6c2f1e3a-9b7d-4a51-8e0c-2d9f4b7a1c55
+  message_id: 0b8e5d2c-41f7-4c6a-9a3e-7d1f2c9b8e40
+  user: { name: Bo Lindqvist, email: bo@freight.example }
+steps:
+  - name: settings
+    set:
+      # Change these to your own.
+      project: '{{ "HELP" }}'
+      open_webui: '{{ "https://chat.freight.example" }}'
+  - where: "{{ Not(IsBlank(question)) }}"
+  - name: ticket
+    jira:
+      action: open_issue
+      credential: jira
+      project: "{{ steps.settings.project }}"
+      issue_type: Task
+      summary: '{{ If(Len(Trim(question)) > 120, Left(Trim(question), 117) & "...", Trim(question)) }}'
+      labels: [open-webui, follow-up]
+      description: >-
+        {{ "Asked by " & Coalesce(user.name, "someone") & If(IsBlank(user.email), "", " (" & user.email & ")") & " in Open WebUI, answered by " & Coalesce(model, "a model") & "." &
+        Char(10) & Char(10) & "Question:" & Char(10) & Left(question, 4000) & Char(10) & Char(10) & "Answer given:" & Char(10) & Left(Coalesce(answer, ""), 8000) &
+        Char(10) & Char(10) & "The chat: " & steps.settings.open_webui & "/c/" & chat_id }}
+    retry: { attempts: 3, wait: 30s }
+  - respond: { status: 200, body: { ticket: "{{ steps.ticket.key }}" } }

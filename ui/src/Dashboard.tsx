@@ -134,6 +134,16 @@ export function AllWorkspaces(props: { current: string; onOpenAt: (id: string, p
   );
 }
 
+/** Time saved, as a person says it: 3 h 20 min, 45 min, 2 days 4 h. */
+export function savedText(ms: number | undefined): string {
+  const minutes = Math.round((ms ?? 0) / 60000);
+  if (minutes < 60) return `${minutes} min`;
+  const hours = Math.floor(minutes / 60);
+  if (hours < 48) return minutes % 60 ? `${hours} h ${minutes % 60} min` : `${hours} h`;
+  const days = Math.floor(hours / 24);
+  return hours % 24 ? `${days} days ${hours % 24} h` : `${days} days`;
+}
+
 function Tile(props: { label: string; value: ReactNode; note?: ReactNode; tone?: "good" | "bad" | "warn"; children?: ReactNode }) {
   return (
     <div className={`tile${props.tone ? ` ${props.tone}` : ""}`}>
@@ -349,6 +359,11 @@ function Client(props: { range: Range; workspace: string; canEdit: boolean; onGo
           <Ring value={board.success_percent} />
         </Tile>
         <Tile label="Waiting in CatchErr" value={board.waiting} tone={board.waiting ? "bad" : "good"} note={board.waiting ? "records to run again once fixed" : "none waiting"} />
+        <Tile
+          label="Time saved"
+          value={savedText(board.time_saved_ms)}
+          note={board.time_saved_ms ? "by the runs that ended well" : "set what a run saves in a workflow's settings"}
+        />
       </div>
       {/* Two columns that each flow on their own: a long list on one side leaves no hole on the other. */}
       <div className="dash-grid">
@@ -377,6 +392,7 @@ function Client(props: { range: Range; workspace: string; canEdit: boolean; onGo
                     <th className="num">Runs</th>
                     <th className="num">Failed</th>
                     <th className="num">Waiting</th>
+                    <th className="num">Saved</th>
                     <th>Last run</th>
                   </tr>
                 </thead>
@@ -389,6 +405,7 @@ function Client(props: { range: Range; workspace: string; canEdit: boolean; onGo
                       <td className="num">{w.runs}</td>
                       <td className={`num${w.failed ? " bad" : ""}`}>{w.failed}</td>
                       <td className={`num${w.waiting ? " bad" : ""}`}>{w.waiting}</td>
+                      <td className="num muted">{w.time_saved_ms ? savedText(w.time_saved_ms) : "-"}</td>
                       <td className="muted">
                         {w.last_status && <span className={`dot ${w.last_status}`} />} {ago(w.last_at)}
                       </td>
@@ -470,6 +487,7 @@ function Clients(props: { range: Range; current: string; onOpen: (id: string) =>
         <Tile label="Runs" value={sum((c) => c.runs.total)} note="across every workspace" />
         <Tile label="Failed runs" value={sum((c) => c.runs.failed)} tone={sum((c) => c.runs.failed) ? "bad" : "good"} note="in this period" />
         <Tile label="Waiting in CatchErr" value={sum((c) => c.waiting)} tone={sum((c) => c.waiting) ? "bad" : "good"} note="records to run again" />
+        <Tile label="Time saved" value={savedText(sum((c) => c.time_saved_ms ?? 0))} note="across every workspace" />
       </div>
       <section className="dash-card" aria-label="Workspaces">
         <div className="card-head">

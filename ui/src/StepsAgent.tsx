@@ -5,10 +5,14 @@
 // arguments the model fills, and whether it may run; its memory, the shape of its answer, and its limits. And what a
 // run of it did: every turn and every tool call.
 
+import { BrowseToolBody } from "./StepsBrowser"; // browser
 import { Area, CredentialPicker, Expr, JsonField, KINDS, ModelPicker, Text } from "./Steps";
+import { ModelFallback, ModelFiles } from "./StepsModelMore";
+import { AgentKits, hasServer, isKit } from "./StepsAgentKits"; // the think tool, MCP servers' tools
 import { catalogApp } from "./StepsApps";
 import { WorkflowPicker } from "./StepsMore";
 import { MemoryStoreFields } from "./memoryStores"; // vector stores
+import { GuardFields } from "./StepsGuard"; // guards
 import type { StepRun } from "./api";
 
 type Fields = Record<string, unknown>;
@@ -17,11 +21,12 @@ type Tool = Record<string, unknown> & { name?: string; description?: string; par
 
 /** What a tool may run, beside the apps' actions: each with the body a new one starts with. */
 const TOOL_KINDS: { kind: string; label: string; body: () => unknown }[] = [
-  { kind: "http", label: "HTTP request", body: () => ({ method: "GET", url: "https://example.com/items/{{ args.id }}" }) },
+  { kind: "http", label: "HTTP request", body: () => ({ method: "GET", url: 'https://example.com/items/{{ args.id }}' }) },
   { kind: "run_workflow", label: "Another workflow", body: () => ({ workflow: "" }) },
   { kind: "javascript", label: "JavaScript", body: () => "return { answer: args };" },
   { kind: "python", label: "Python", body: () => "result = args" },
   { kind: "agent", label: "Another agent", body: () => ({ credential: "", instructions: "" }) },
+  { kind: "browse", label: "A browser", body: () => ({ start: "" }) }, // browser
 ];
 const NOT_KIND = ["name", "description", "parameters"];
 
@@ -67,17 +72,22 @@ function freshTool(kind: string, taken: string[]): Tool {
 }
 
 export function AgentBody({ fields, set, setBody }: { fields: Fields; set: Put; setBody: (b: unknown) => void }) {
-  const tools = (Array.isArray(fields.tools) ? fields.tools : []) as Tool[];
+  const all = (Array.isArray(fields.tools) ? fields.tools : []) as unknown[];
+  const tools = all.filter((t) => !isKit(t)) as Tool[];
+  const kits = all.filter(isKit);
   const allow = Array.isArray(fields.allow) ? (fields.allow as string[]) : null;
   const names = tools.map((t) => String(t.name ?? ""));
-  // The tools and which may run, in one change: every tool may run unless some may not.
-  const writeTools = (next: Tool[], nextAllow: string[] | null = allow) => {
-    const kept = nextAllow?.filter((n) => next.some((t) => t.name === n)) ?? null;
-    const body: Fields = { ...fields, tools: next };
-    if (kept && kept.length < next.length) body.allow = kept;
+  // The tools and which may run, in one change: every tool may run unless some may not. An MCP server's tools are
+  // known when the run starts: names in allow that are not a step's are kept for them.
+  const writeTools = (next: Tool[], nextAllow: string[] | null = allow, nextKits: unknown[] = kits) => {
+    const served = hasServer(nextKits);
+    const kept = nextAllow?.filter((n) => served || next.some((t) => t.name === n)) ?? null;
+    const body: Fields = { ...fields, tools: [...next, ...nextKits] };
+    if (kept && (served || kept.length < next.length)) body.allow = kept;
     else delete body.allow;
     setBody(body);
   };
+  const guard = fields.guard && typeof fields.guard === "object" ? (fields.guard as Fields) : null; // guards
   const mayRun = (name: string) => allow === null || allow.includes(name);
   const setMayRun = (name: string, on: boolean) => {
     const now = allow ?? names;
@@ -104,7 +114,8 @@ export function AgentBody({ fields, set, setBody }: { fields: Fields; set: Put; 
         <ModelPicker credential={String(fields.credential ?? "")} value={String(fields.model ?? "")} onChange={(v) => set("model", v || undefined)} />
       </div>
       <Area label="Instructions" hint="how the agent behaves and when to use which tool" value={String(fields.instructions ?? "")} onChange={(v) => set("instructions", v || undefined)} />
-      <Area label="Input" hint="its goal in each run, with {{ }} for values" value={String(fields.input ?? "")} onChange={(v) => set("input", v)} />
+      <Area label="Input" hint="its goal in each run, text, with formulas in {{ }}" value={String(fields.input ?? "")} onChange={(v) => set("input", v)} />
+      <ModelFiles fields={fields} set={set} />
       <p className="field-label">Tools</p>
       <p className="hint">Each turn the model chooses tools to call, or answers. A tool reads what the model gives it as args (args.id); untick one it may not run yet.</p>
       <ol className="tools-list">
@@ -150,6 +161,7 @@ export function AgentBody({ fields, set, setBody }: { fields: Fields; set: Put; 
           ))}
         </select>
       </label>
+      <AgentKits kits={kits} onChange={(next) => writeTools(tools, allow, next)} />
       <details className="more" open={memory !== null}>
         <summary>Memory</summary>
         <label className="check">
@@ -163,7 +175,7 @@ export function AgentBody({ fields, set, setBody }: { fields: Fields; set: Put; 
         {memory && (
           <>
             <div className="row">
-              <Text label="Whose conversation" value={String(memory.key ?? "")} onChange={(v) => set("memory", { ...memory, key: v })} placeholder="{{ value.chat_id }}" />
+              <Text label="Whose conversation" value={String(memory.key ?? "")} onChange={(v) => set("memory", { ...memory, key: v })} placeholder="=value.chat_id" />
               <label className="narrow">
                 Last turns kept
                 <input type="number" min={1} max={50} value={String(memory.window ?? 10)} onChange={(e) => set("memory", { ...memory, window: Number(e.target.value) })} />
@@ -172,6 +184,19 @@ export function AgentBody({ fields, set, setBody }: { fields: Fields; set: Put; 
             </div>
             <Expr label="Start afresh when" value={String(memory.clear ?? "")} onChange={(v) => set("memory", { ...memory, clear: v || undefined })} />
             <MemoryStoreFields memory={memory} put={(m) => set("memory", m)} /> {/* vector stores */}
+          </>
+        )}
+      </details>
+      <details className="more" open={guard !== null}>
+        <summary>Guard</summary>
+        <label className="check">
+          <input type="checkbox" checked={guard !== null} onChange={(e) => set("guard", e.target.checked ? { mask: "personal" } : undefined)} />
+          Check the input and the answer
+        </label>
+        {guard && (
+          <>
+            <GuardFields fields={guard} put={(g) => set("guard", g)} agent />
+            <Text label="Answer when refused" value={String(guard.refusal ?? "")} onChange={(v) => set("guard", { ...guard, refusal: v || undefined })} placeholder="I can't help with that." />
           </>
         )}
       </details>
@@ -201,6 +226,7 @@ export function AgentBody({ fields, set, setBody }: { fields: Fields; set: Put; 
         </div>
         <p className="hint">By default 10 turns, 20 tool calls, 1,024 tokens an answer, 200,000 in all, and 5 minutes.</p>
       </details>
+      <ModelFallback fields={fields} set={set} />
     </>
   );
 }
@@ -250,6 +276,7 @@ function ToolCard(props: { tool: Tool; mayRun: boolean; onMayRun: (on: boolean) 
           <Text label="URL" value={String(fields.url ?? "")} onChange={(v) => setField("url", v)} wide />
         </div>
       )}
+      {kind === "browse" && <BrowseToolBody fields={fields} setField={setField} />} {/* browser */}
       {kind === "run_workflow" && <WorkflowPicker label="Workflow" value={String(fields.workflow ?? "")} onChange={(v) => setField("workflow", v)} />}
       {(kind === "javascript" || kind === "python") && (
         <Area label="Code" hint={kind === "javascript" ? "given args; return the result" : "given args; set result"} value={typeof body === "string" ? body : String(fields.code ?? "")} onChange={setBody} />

@@ -1,0 +1,99 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# OpusClip: written by hand from its API reference, https://help.opus.pro/api-reference (create-project, get-clips,
+# share-project, limitation and webhook pages, with their OpenAPI), read 2026-12-04: an API key as a bearer token,
+# and x-opus-org-id for a user in more than one organisation; POST /api/clip-projects {videoUrl, brandTemplateId,
+# curationPref {model, clipDurations, genre, topicKeywords, customPrompt, range, enableAutoHook}, renderPref
+# {layoutAspectRatio portrait|landscape|square}, importPref {sourceLang}, uploadedVideoAttr {title},
+# conclusionActions [{type WEBHOOK|EMAIL, notifyFailure, url|email}]} answered 201 with the project {id, stage, ...};
+# GET /api/exportable-clips?q=findByProjectId&projectId= (pageNum from 1, pageSize) answered with a list of clips
+# {id, title, description, hashtags, durationMs, uriForPreview, uriForExport, ...}; POST
+# /api/clip-projects/{id}/update-visibility {visibility DEFAULT|PUBLIC}. 30 calls a minute (429); the monthly API
+# allowance spent is a 403 {code: API_MONTHLY_CAP_REACHED, reset_at}. Its webhooks are signed over the body and a salt
+# sent in another header, which no trigger here can check, so there is no trigger: a workflow gives a waiting step's
+# address as the project's WEBHOOK conclusion action instead. Labels and descriptions are our own words.
+format: 2
+app: opusclip
+name: OpusClip
+category: marketing
+description: "OpusClip turns a long video (a YouTube link, a Zoom recording, a podcast) into short clips with captions; a project started, its clips listed with their download links, and a project shared."
+docs: https://help.opus.pro/api-reference/overview
+hosts: [api.opus.pro]
+base_url: https://api.opus.pro/api
+sign_in:
+  - id: opusclip_api_key
+    label: An API key
+    fields:
+      - { name: api_key, label: "An API key (OpusClip → Settings → API)", secret: true }
+      - { name: org_id, label: "Your organisation's id, when you belong to more than one (org_...)" }
+    headers:
+      Authorization: "Bearer {{ credential.api_key }}"
+      x-opus-org-id: "{{ credential.org_id }}"
+# OpusClip refuses with {"message": "..."}, or, with the month's API allowance spent, {"code": "API_MONTHLY_CAP_REACHED", "reset_at": "..."}.
+error: >-
+  status < 400 ? null
+  : (type(value) == map && has(value.code) && string(value.code) == 'API_MONTHLY_CAP_REACHED'
+      ? 'The month\'s API allowance is spent; it comes back on ' + (has(value.reset_at) ? string(value.reset_at) : 'the first of next month')
+    : (type(value) == map && has(value.message) ? (type(value.message) == list ? value.message.map(m, string(m)).join('; ') : string(value.message))
+      : (type(value) == map && has(value.code) ? string(value.code)
+        : (status == 429 ? 'Too many calls to OpusClip at once; try again in a minute' : null))))
+actions:
+  create_project:
+    label: Clip a video
+    description: "A long video sent to be clipped (a public YouTube, Vimeo, Zoom, Google Drive or Dropbox link, or an MP4's address); the clips are ready in minutes to an hour, and OpusClip calls the address given (or emails) when they are."
+    write: true
+    method: POST
+    path: /clip-projects
+    inputs:
+      - { name: video_url, label: "The video's address", required: true }
+      - { name: title, label: "A title for the project" }
+      - { name: model, label: "ClipBasic (talking videos, the default) or ClipAnything (any video, guided by a prompt)" }
+      - { name: clip_length, label: "How long the clips are: 0-30, 30-60, 60-90, 90-180 seconds (0-90 by default)" }
+      - { name: prompt, label: "What to look for, for ClipAnything (such as: the funniest moments)" }
+      - { name: keywords, label: "Topics to clip first, for ClipBasic", kind: list }
+      - { name: shape, label: "portrait (the default), landscape or square" }
+      - { name: language, label: "The video's language (en, de, es ...; found by itself by default)" }
+      - { name: brand_template_id, label: "A brand template's id (your default by default)" }
+      - { name: headline, label: "Add a headline over each clip's first seconds", kind: boolean }
+      - { name: notify_url, label: "An address OpusClip calls when the clips are ready, or have failed" }
+      - { name: notify_email, label: "An email OpusClip writes to when the clips are ready" }
+    send:
+      videoUrl: "{{ input.video_url }}"
+      brandTemplateId: "{{ input.brand_template_id }}"
+      uploadedVideoAttr: { title: "{{ input.title }}" }
+      curationPref:
+        model: '{{ Coalesce(input.model, "ClipBasic") }}'
+        clipDurations: '{{ [ForAll(Split(Coalesce(input.clip_length, "0-90"), "-"), Value(Value))] }}'
+        genre: Auto
+        topicKeywords: "{{ input.keywords }}"
+        customPrompt: "{{ input.prompt }}"
+        enableAutoHook: "{{ input.headline }}"
+      renderPref: { layoutAspectRatio: "{{ input.shape }}" }
+      importPref: { sourceLang: "{{ input.language }}" }
+      conclusionActions: >-
+        {{ Flatten([If(IsBlank(input.notify_url), [], [{type: "WEBHOOK", notifyFailure: true, url: input.notify_url}]),
+                    If(IsBlank(input.notify_email), [], [{type: "EMAIL", notifyFailure: true, email: input.notify_email}])]) }}
+    output: &project { id: text, stage: text, model: text, error: text, sourcePlatform: text, createdAt: text, storageExpireAt: text }
+  list_clips:
+    label: List a project's clips
+    description: "The clips made from a video, each with its title, description, hashtags, length and the links to watch and download it (the download links last while the project does, 30 days by default)."
+    method: GET
+    path: /exportable-clips
+    inputs:
+      - { name: project_id, label: "The project's id (P...)", required: true }
+    query: { q: findByProjectId, projectId: "{{ input.project_id }}", pageNum: "1", pageSize: "50" }
+    items: value
+    next: "size(value) == 50 ? {'pageNum': string((page == null ? 1 : int(page.pageNum)) + 1)} : null"
+    max_pages: 4
+    output: { id: text, projectId: text, title: text, description: text, hashtags: text, keywords: list, durationMs: number, uriForPreview: text, uriForExport: text, genre: text, createdAt: text }
+  share_project:
+    label: Share a project
+    description: "A project opened to anyone with its link (PUBLIC) - to view, edit and export its clips - or made private again (DEFAULT)."
+    write: true
+    method: POST
+    path: "/clip-projects/{{ input.project_id }}/update-visibility"
+    inputs:
+      - { name: project_id, label: "The project's id (P...)", required: true }
+      - { name: visibility, label: "PUBLIC or DEFAULT (private)", required: true }
+    send: { visibility: "{{ input.visibility }}" }
+    output: *project

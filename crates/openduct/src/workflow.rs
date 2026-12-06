@@ -13,10 +13,31 @@ use serde_json::json;
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum WorkflowCommand {
-    /// Check a workflow file: its trigger, every step, every expression - without running it.
+    /// Check a workflow file: its trigger, every step, every expression - without running it - and say what to
+    /// look at before it goes live (nothing set for a failing step, an open webhook, a key written into a step).
     Check {
         /// The workflow file (YAML or JSON).
         file: PathBuf,
+        /// Fail when there is something to look at (for a pipeline that lets no such workflow through).
+        #[arg(long)]
+        strict: bool,
+        /// A folder of apps of your own (`<dir>/<id>/app.yaml`), beside - or in place of - those OpenDuct comes with.
+        #[arg(long, env = "OPENDUCT_APPS_DIR")]
+        apps_dir: Option<PathBuf>,
+    },
+    /// Rewrite workflow files (and apps' definitions) made before formulas, so that what is between `{{` and `}}` is a
+    /// formula (`format: 2`): shows what would change, or with --write changes the files. A file with anything it is
+    /// not sure of is left as it was, and it says why.
+    ToFormulas {
+        /// The workflow files, or apps' app.yaml files.
+        files: Vec<PathBuf>,
+        /// Write the files; without it, only say what would change.
+        #[arg(long)]
+        write: bool,
+        /// Rewrite fields given one a line on standard input, each as JSON text; answers one a line, the field as
+        /// JSON text or null with the reason. For tools that rewrite fields kept somewhere else than a file.
+        #[arg(long)]
+        fields: bool,
     },
     // developer CI/CD: pull, diff, push, rollback and promote against a running studio.
     #[command(flatten)]
@@ -31,6 +52,10 @@ pub(crate) enum WorkflowCommand {
         /// A folder its lookup files are read from (`/rates.csv` is `<dir>/rates.csv`).
         #[arg(long)]
         files_dir: Option<PathBuf>,
+        /// A folder of apps of your own (`<dir>/<id>/app.yaml`), beside - or in place of - those OpenDuct comes with:
+        /// a test run answers their actions from their recorded exchanges (`<id>/tests`).
+        #[arg(long, env = "OPENDUCT_APPS_DIR")]
+        apps_dir: Option<PathBuf>,
     },
 }
 
@@ -62,16 +87,101 @@ fn now_ms() -> i64 {
 }
 
 fn load(file: &Path) -> Result<Workflow, String> {
+    load_with_definition(file).map(|(workflow, _)| workflow)
+}
+
+/// The workflow of a file, with the file as it was read (its steps are looked through for keys written into them).
+fn load_with_definition(file: &Path) -> Result<(Workflow, serde_json::Value), String> {
     let text = std::fs::read_to_string(file).map_err(|e| format!("cannot read {}: {e}", file.display()))?;
     // developer CI/CD: a file's `on: true` (whether a push turns it on) is the file's, not the workflow's.
     let read = openduct_studio::workflow_files::read(&file.display().to_string(), &text)?;
-    Workflow::from_json(&read.definition, None).map_err(|e| format!("{}: {e}", file.display()))
+    let workflow =
+        Workflow::from_json(&read.definition, None).map_err(|e| format!("{}: {e}", file.display()))?;
+    Ok((workflow, read.definition))
 }
 
 pub(crate) async fn command(command: WorkflowCommand) -> Result<(), String> {
     match command {
-        WorkflowCommand::Check { file } => {
-            let w = load(&file)?;
+        WorkflowCommand::ToFormulas { fields: true, .. } => {
+            use std::io::BufRead;
+            for line in std::io::stdin().lock().lines() {
+                let line = line.map_err(|e| e.to_string())?;
+                let answer = match serde_json::from_str::<String>(&line) {
+                    Ok(field) => match openduct_expr::formula::from_cel::field(&field) {
+                        Ok(Some(converted)) => {
+                            json!({ "field": converted.field, "notes": converted.notes })
+                        }
+                        Ok(None) => json!({ "field": field }),
+                        Err(why) => json!({ "field": null, "why": why }),
+                    },
+                    Err(e) => json!({ "field": null, "why": format!("not JSON text: {e}") }),
+                };
+                println!("{answer}");
+            }
+            Ok(())
+        }
+        WorkflowCommand::ToFormulas { files, write, .. } => {
+            let (mut converted, mut left) = (0, 0);
+            for file in &files {
+                let text = std::fs::read_to_string(file)
+                    .map_err(|e| format!("cannot read {}: {e}", file.display()))?;
+                let report = openduct_flow::to_formulas::convert(&text);
+                for (line, why) in &report.left {
+                    println!(
+                        "{}:{line}: cannot be converted, so the file is left as it was: {why}",
+                        file.display()
+                    );
+                }
+                for (line, note) in &report.notes {
+                    println!("{}:{line}: look at: {note}", file.display());
+                }
+                converted += report.converted;
+                left += report.left.len();
+                if write && report.converted > 0 {
+                    // Only a file that still reads as a workflow is written.
+                    // An app's definition is read as one; a workflow kept for CI/CD says `on:` at its top - whether it
+                    // runs - which is the studio's to read.
+                    let reads = if report.text.lines().any(|line| line.starts_with("app:")) {
+                        openduct_flow::app_files::AppDef::parse(&report.text, &file.to_string_lossy())
+                            .map(|_| ())
+                    } else {
+                        let definition: String = report
+                            .text
+                            .split_inclusive('\n')
+                            .filter(|line| !line.starts_with("on:"))
+                            .collect();
+                        Workflow::parse(&definition).map(|_| ())
+                    };
+                    match reads {
+                        Ok(()) => std::fs::write(file, &report.text)
+                            .map_err(|e| format!("cannot write {}: {e}", file.display()))?,
+                        Err(e) => {
+                            println!(
+                                "{}: not written: with formulas it no longer reads ({e})",
+                                file.display()
+                            );
+                            left += report.converted;
+                            converted -= report.converted;
+                        }
+                    }
+                }
+            }
+            println!(
+                "{converted} field(s) {} formulas in {} file(s); {left} left as they were",
+                if write { "now" } else { "would be" },
+                files.len()
+            );
+            Ok(())
+        }
+        WorkflowCommand::Check {
+            file,
+            strict,
+            apps_dir,
+        } => {
+            if let Some(dir) = &apps_dir {
+                openduct_flow::app_files::add_dir(dir)?;
+            }
+            let (w, definition) = load_with_definition(&file)?;
             println!("workflow {} ({}): {} steps, ready", w.name, w.id, w.steps.len());
             // cron-schedules: a schedule says when it runs next.
             for line in schedule_lines(&w, now_ms()) {
@@ -85,13 +195,32 @@ pub(crate) async fn command(command: WorkflowCommand) -> Result<(), String> {
                     tool.inputs.len()
                 );
             }
+            // Before it goes live: what works in a test and hurts afterwards.
+            let look = openduct_flow::preflight::warnings(&w, &definition);
+            if !look.is_empty() {
+                println!("before it goes live, {} to look at:", look.len());
+                for warning in &look {
+                    println!("  - [{}] {}", warning.code, warning.text);
+                }
+                if strict {
+                    return Err(format!(
+                        "{}: {} to look at (--strict)",
+                        file.display(),
+                        look.len()
+                    ));
+                }
+            }
             Ok(())
         }
         WorkflowCommand::Test {
             file,
             input,
             files_dir,
+            apps_dir,
         } => {
+            if let Some(dir) = &apps_dir {
+                openduct_flow::app_files::add_dir(dir)?;
+            }
             let workflow = load(&file)?;
             let (text, from) = match &input {
                 Some(input) => (

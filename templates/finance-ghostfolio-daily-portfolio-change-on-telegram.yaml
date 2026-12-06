@@ -1,0 +1,50 @@
+format: 2
+name: Get your portfolio's daily change from Ghostfolio on Telegram
+description: >-
+  Each weekday evening, after the markets close, a Telegram message tells you how your portfolio did: "Portfolio
+  today: +0.81%", with this year's and the all-time change beside it and your largest holdings by share. When you
+  only care about big days, set a threshold and quiet days send nothing. It is read from a portfolio you share from
+  your own Ghostfolio with a public link (Ghostfolio's experimental public portfolio), so no login is stored, and the
+  figures are percentages only - no amounts of money leave Ghostfolio. Nothing is sent to a model. Needs: a Ghostfolio
+  credential called ghostfolio (your Ghostfolio's address), a public access link made in Ghostfolio (My Ghostfolio →
+  Access → Grant access, type Public), and a Telegram credential called telegram (your bot, in a chat with you).
+category: Finance
+trigger:
+  schedule: { every: weekday, at: "18:30", timezone: Europe/Berlin }
+# What a test runs on: an event as this trigger gives it.
+sample:
+  scheduled_at: "2026-12-04T17:30:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the public link's id (the end of its address), the Telegram chat, the smallest
+      # daily move (in percent, either way) worth a message - 0 for every day - and how many holdings to list.
+      access_id: '{{ "9d2f61b0-3c1a-4e7b-8a52-6f0e1d2c3b4a" }}'
+      chat_id: '{{ "123456789" }}'
+      min_move: "{{ 0 }}"
+      holdings_shown: "{{ 3 }}"
+  - name: portfolio
+    ghostfolio: { action: get_public_portfolio, credential: ghostfolio, access_id: "{{ steps.settings.access_id }}" }
+    retry: { attempts: 3, wait: 1m }
+  # Ghostfolio gives each change as a fraction (0.0081 is 0.81%).
+  - name: change
+    set:
+      today: '{{ round(coalesce(get(coalesce(steps.portfolio.performance, {}), "1d").relativeChange, 0) * 100, 2) }}'
+      year: "{{ round(coalesce(steps.portfolio.performance.ytd.relativeChange, 0) * 100, 2) }}"
+      all_time: "{{ round(coalesce(steps.portfolio.performance.max.relativeChange, 0) * 100, 2) }}"
+  - where: "{{ Abs(steps.change.today) >= steps.settings.min_move }}"
+  - name: message
+    telegram:
+      action: send
+      credential: telegram
+      chat_id: "{{ steps.settings.chat_id }}"
+      text: >-
+        {{ "Portfolio today: " & If(steps.change.today >= 0, "+", "") & fixed(steps.change.today, 2) & "%" & Char(10) &
+           "This year: " & If(steps.change.year >= 0, "+", "") & fixed(steps.change.year, 2) & "%  ·  All time: " &
+           If(steps.change.all_time >= 0, "+", "") & fixed(steps.change.all_time, 2) & "%" &
+           If(CountRows(coalesce(steps.portfolio.holdings, [])) = 0, "",
+             Char(10) & Char(10) & "Largest holdings:" & Char(10) &
+             join(map(FirstN(Sort(steps.portfolio.holdings, coalesce(allocationInPercentage, 0), "desc"), steps.settings.holdings_shown),
+               h -> coalesce(h.assetProfile.name, h.assetProfile.symbol, "?") & " - " & fixed(coalesce(h.allocationInPercentage, 0) * 100, 1) & "%"),
+               Char(10))) }}
+    retry: { attempts: 3, wait: 30s }

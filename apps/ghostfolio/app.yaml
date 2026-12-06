@@ -1,0 +1,58 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Ghostfolio: written by hand from its README's "Public API" (github.com/ghostfolio/ghostfolio, read 2026-12-04): the
+# bearer token got with POST /api/v1/auth/anonymous {accessToken} (answered {authToken}, per
+# apps/api/src/app/auth/auth.controller.ts), GET /api/v1/health, POST /api/v1/import {activities} (201, or 400
+# {error, message: [...]}) and GET /api/v1/public/<access id>/portfolio (performance 1d, ytd and max as a relative
+# change; its other fields per apps/api/src/app/endpoints/public/public.service.ts). Each action that needs the token
+# asks for it first, then makes its own request with it.
+format: 2
+app: ghostfolio
+name: Ghostfolio
+category: finance
+description: "Your own Ghostfolio, the wealth tracker: a shared portfolio's performance today, this year and in all, its holdings, buys and sells imported, and a health check."
+docs: https://github.com/ghostfolio/ghostfolio#public-api
+base_url_field: address
+sign_in:
+  - id: ghostfolio
+    label: "Your Ghostfolio's address and the account's security token"
+    fields:
+      - { name: address, label: "Your Ghostfolio's address, such as https://ghostfolio.example.com" }
+      - { name: security_token, label: "The account's security token (given when the account was made; a new one from My Ghostfolio)", secret: true, optional: true }
+    headers: { Accept: application/json }
+# Refusals are {error, message} (message a text or a list of texts).
+error: >-
+  status < 400 ? null
+  : (has(value.message) ? (type(value.message) == list ? value.message.join('; ') : string(value.message))
+    : (has(value.error) ? string(value.error) : null))
+actions:
+  get_public_portfolio:
+    label: "Read a shared portfolio"
+    description: "A portfolio shared with a public link: its change today, this year and in all (as fractions, 0.012 is 1.2%), each holding's share and change, and the latest activities. No token needed."
+    method: GET
+    path: "/api/v1/public/{{ input.access_id }}/portfolio"
+    inputs:
+      - { name: access_id, label: "The public link's id (My Ghostfolio → Access → Grant access, type Public: the end of its address)", required: true }
+    output: { alias: text, createdAt: text, hasDetails: boolean, performance: record, holdings: list, latestActivities: list, markets: record }
+  import_activities:
+    label: "Import activities"
+    description: "Buys, sells, dividends, fees, interest and liabilities added to the account, each with its symbol, data source, date, quantity, unit price, fee and currency; a duplicate of one already there is refused."
+    write: true
+    method: POST
+    path: /api/v1/auth/anonymous
+    send: &login { accessToken: "{{ credential.security_token }}" }
+    inputs:
+      - { name: activities, label: "The activities: each {type (BUY, SELL, DIVIDEND, FEE, INTEREST or LIABILITY), symbol, dataSource (YAHOO, COINGECKO, MANUAL...), date, quantity, unitPrice, fee, currency, accountId, comment}", kind: list, required: true }
+    then:
+      - method: POST
+        path: /api/v1/import
+        headers: { Authorization: "Bearer {{ input.previous.authToken }}" }
+        send: { activities: "{{ input.activities }}" }
+        result: "{'imported': true}"
+    output: { imported: boolean }
+  check_health:
+    label: "Check it is up"
+    description: "Whether Ghostfolio, its database and its Redis answer (status OK); a failure when they do not. No token needed."
+    method: GET
+    path: /api/v1/health
+    output: { status: text }

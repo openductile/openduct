@@ -12,7 +12,7 @@
 use super::Db;
 
 /// The SQL as code: strings, quoted names and comments blanked to spaces, so what is left is the SQL's own words.
-fn code(sql: &str, db: Db, backslash: bool) -> Result<String, String> {
+pub(crate) fn code(sql: &str, db: Db, backslash: bool) -> Result<String, String> {
     let chars: Vec<char> = sql.chars().collect();
     let mut out = String::with_capacity(sql.len());
     let mut i = 0;

@@ -186,7 +186,7 @@ function FilesBody(props: { fields: Fields; set: Put; setBody: (v: unknown) => v
         label={action === "list" ? "Folder" : "Path"}
         value={String(fields.path ?? "")}
         onChange={(v) => set("path", v)}
-        placeholder={action === "list" ? "in (the top when empty)" : "in/orders.csv - with {{ }} for values"}
+        placeholder={action === "list" ? "in (the top when empty)" : "in/orders.csv - text, with formulas in {{ }}"}
       />
       {action === "read" && kind === "google_drive" && (
         <label className="narrow">
@@ -325,9 +325,9 @@ function RedisBody(props: { fields: Fields; set: Put; setBody: (v: unknown) => v
           ))}
         </select>
       </label>
-      {own.includes("key") && <Text label="Key" value={String(fields.key ?? "")} onChange={(v) => set("key", v)} placeholder="order:{{ value.id }}" />}
+      {own.includes("key") && <Text label="Key" value={String(fields.key ?? "")} onChange={(v) => set("key", v)} placeholder='="order:" & value.id' />}
       {own.includes("channel") && <Text label="Channel" value={String(fields.channel ?? "")} onChange={(v) => set("channel", v)} placeholder="orders" />}
-      {own.includes("value") && <Text label="Value" value={String(fields.value ?? "")} onChange={(v) => set("value", v)} placeholder="{{ value }} - a record is kept as JSON" />}
+      {own.includes("value") && <Text label="Value" value={String(fields.value ?? "")} onChange={(v) => set("value", v)} placeholder="=value (a record is kept as JSON)" />}
       {own.includes("ttl") && <Text label="Kept for" value={String(fields.ttl ?? "")} onChange={(v) => set("ttl", v || undefined)} placeholder={action === "expire" ? "1h" : "always (or 1h, 1d)"} />}
       {own.includes("if_missing") && <Check label="Only when the key has no value yet" on={fields.if_missing === true} set={(v) => set("if_missing", v || undefined)} />}
       {own.includes("by") && <Text label="By" value={String(fields.by ?? "")} onChange={(v) => set("by", v || undefined)} placeholder="1" />}

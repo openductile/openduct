@@ -1,3 +1,4 @@
+format: 2
 name: Next year's public holidays for every country your team works in
 description: >-
   Press Run with the countries your people work in and the year: each country's public holidays are read from
@@ -12,14 +13,14 @@ sample:
   year: 2027
   to: people-team@example.com
 steps:
-  - where: type(value.countries) == list && size(value.countries) > 0 && size(value.countries) <= 30
+  - where: '{{ And(IsTable(value.countries), Len(value.countries) > 0, Len(value.countries) <= 30) }}'
   - name: each
     for_each:
-      items: value.countries
+      items: '{{ value.countries }}'
       steps:
         - name: holidays
           http:
-            url: "https://date.nager.at/api/v3/PublicHolidays/{{ value.year }}/{{ item.upperAscii() }}"
+            url: "https://date.nager.at/api/v3/PublicHolidays/{{ value.year }}/{{ Upper(item) }}"
             sample:
               - { date: "2027-01-01", localName: "New Year's Day", name: "New Year's Day", countryCode: US, global: true }
               - { date: "2027-05-31", localName: Memorial Day, name: Memorial Day, countryCode: US, global: true }
@@ -33,7 +34,7 @@ steps:
         const found = (steps.each[i] && steps.each[i].holidays && steps.each[i].holidays.body) || [];
         for (const h of found) {
           // A holiday of only some regions (global false) is marked as such.
-          const where = h.global === false ? `${cc} (some regions)` : cc;
+          const where = h.global === false ? cc + " (some regions)" : cc;
           const day = byDay.get(h.date) || { date: h.date, names: new Set(), countries: [] };
           day.names.add(h.name);
           if (!day.countries.includes(where)) day.countries.push(where);
@@ -50,7 +51,7 @@ steps:
       let current = "";
       for (const d of days) {
         if (month(d.date) !== current) { current = month(d.date); lines.push("", current.toUpperCase()); }
-        lines.push(`${d.date} ${weekday(d.date)}  ${[...d.names].join(" / ")}  -  ${d.countries.join(", ")}`);
+        lines.push(d.date + " " + weekday(d.date) + "  " + [...d.names].join(" / ") + "  -  " + d.countries.join(", "));
       }
       return {
         count: days.length,
@@ -60,7 +61,7 @@ steps:
   - name: sheet
     convert:
       format: xlsx
-      rows: steps.calendar.rows
+      rows: '{{ steps.calendar.rows }}'
       columns: [date, weekday, holiday, countries]
       sheet: Holidays
       name: "public-holidays-{{ value.year }}.xlsx"
@@ -68,6 +69,6 @@ steps:
     email:
       credential: mail
       to: "{{ value.to }}"
-      subject: "Public holidays {{ value.year }}: {{ value.countries.join(', ') }}"
-      text: "{{ steps.calendar.count }} days off across {{ value.countries.join(', ') }}.\n\n{{ steps.calendar.text }}"
-      attachments: steps.sheet
+      subject: 'Public holidays {{ value.year }}: {{ Concat(value.countries, Value, ", ") }}'
+      text: "{{ steps.calendar.count }} days off across {{ Concat(value.countries, Value, \", \") }}.\n\n{{ steps.calendar.text }}"
+      attachments: '{{ steps.sheet }}'

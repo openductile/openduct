@@ -1,0 +1,72 @@
+format: 2
+name: Pencil each quote accepted in Fergus into the team's Google Calendar
+description: >-
+  For trades businesses that quote in Fergus: within minutes of a customer accepting a quote, the job is pencilled
+  into the team's Google Calendar a few working days ahead (five unless you change it), at 8:00 for four hours, titled
+  with the job number, what the job is and the site address - "Job 1042: Bathroom re-pipe - 12 Harbour Road, Ponsonby,
+  Auckland" - so nobody forgets to book it in. The event's notes hold the quote's title, its total and who accepted
+  it, and say it is pencilled in: move it in the calendar to the day the job is really booked. Archived jobs and jobs
+  on hold are left out. Nothing is sent to a model. Needs: a Fergus credential called fergus (a personal access token)
+  and a Google Calendar credential called google_calendar.
+category: Operations
+trigger:
+  fergus: { when: quote_accepted, credential: fergus, every: 5m }
+# What a test runs on: an accepted quote as the trigger gives it.
+sample:
+  id: 5531
+  jobId: 20417
+  jobNo: 1042
+  title: Bathroom re-pipe
+  description: Replace copper pipes in the bathroom
+  acceptedAt: "2026-12-03T02:15:44.000Z"
+  acceptedBy: Ana Weber
+  totals: { subTotal: 2400, discount: 0, discountedSubTotal: 2400, gst: 360, total: 2760 }
+steps:
+  - name: settings
+    set:
+      # Change these to your own.
+      calendar_id: '{{ "primary" }}'
+      # The business's own time zone, as tz names it.
+      time_zone: '{{ "Pacific/Auckland" }}'
+      # How many days after the quote is accepted the job is pencilled in (moved on to Monday when it falls on a
+      # weekend), when it starts and how many hours it takes.
+      lead_days: "{{ 5 }}"
+      start_at: '{{ "08:00" }}'
+      hours: "{{ 4 }}"
+  - name: job
+    fergus: { action: get_job, credential: fergus, job_id: "{{ value.jobId }}" }
+    retry: { attempts: 3, wait: 30s }
+  - where: "{{ And(Not(Coalesce(steps.job.archived, false)), Not(Coalesce(steps.job.onHold, false))) }}"
+  - name: when
+    set:
+      site: >-
+        {{ Concat(Filter([steps.job.siteAddress.address1, steps.job.siteAddress.address2, steps.job.siteAddress.addressSuburb,
+        steps.job.siteAddress.addressCity] As p, Not(IsBlank(Trim(Coalesce(p, ""))))) As p, Trim(p), ", ") }}
+      pencilled: >-
+        {{ add_time(parse_time(Coalesce(value.acceptedAt, format_time(Now()))), steps.settings.lead_days, "days") }}
+  - name: day
+    set:
+      date: >-
+        {{ format_time(add_time(steps.when.pencilled,
+        Switch(format_time(steps.when.pencilled, "%u", steps.settings.time_zone), "6", 2, "7", 1, 0), "days"), "%Y-%m-%d", steps.settings.time_zone) }}
+  - name: starts
+    set:
+      at: '{{ parse_time(steps.day.date & " " & steps.settings.start_at, "%Y-%m-%d %H:%M", steps.settings.time_zone) }}'
+  - name: pencilled_in
+    google_calendar:
+      action: add_event
+      credential: google_calendar
+      calendar_id: "{{ steps.settings.calendar_id }}"
+      title: >-
+        {{ "Job " & Coalesce(steps.job.jobNo, value.jobNo) & ": " & Coalesce(steps.job.description, value.title) &
+        If(IsBlank(steps.when.site), "", " - " & steps.when.site) }}
+      start: '{{ format_time(steps.starts.at, "%Y-%m-%dT%H:%M:%SZ") }}'
+      end: '{{ format_time(add_time(steps.starts.at, steps.settings.hours, "hours"), "%Y-%m-%dT%H:%M:%SZ") }}'
+      description: >-
+        {{ "Pencilled in: quote accepted in Fergus - move this to the day the job is booked." & Char(10) & Char(10) &
+        "Quote: " & value.title & If(IsBlank(value.description), "", " - " & value.description) & Char(10) &
+        "Total: " & fixed(Coalesce(value.totals.total, 0), 2) & " (" & fixed(Coalesce(value.totals.gst, 0), 2) & " tax)" & Char(10) &
+        "Accepted by " & Coalesce(value.acceptedBy, "the customer") & " on " & format_time(parse_time(value.acceptedAt), "%d %B %Y", steps.settings.time_zone) & Char(10) &
+        "Customer: " & Coalesce(steps.job.customer.customerFullName, "") & Char(10) &
+        "Site: " & Coalesce(steps.when.site, "") & If(IsBlank(steps.job.siteAddress.addressPostcode), "", " " & steps.job.siteAddress.addressPostcode) }}
+    retry: { attempts: 3, wait: 30s }

@@ -1,0 +1,57 @@
+format: 2
+name: Add a Jitsi Meet link to each new Google Calendar event
+description: >-
+  Each new event in your Google Calendar gets a video call link on your Jitsi Meet server, written at the top of its
+  description - "Join the call: https://meet.example.org/weekly-planning-3f9a1c" - so everyone invited can join
+  with one click. The room's name comes from the event's title with a short code from the event added, so rooms
+  are not easy to guess. Events that already have a call or a link, all-day events, and events with nobody else
+  invited are left as they are. Jitsi Meet needs nothing set up: a room exists as soon as someone opens its
+  address. Nothing is sent to a model. Needs: a Google Calendar credential called calendar.
+category: Productivity
+trigger:
+  # The calendar: primary for your own, or its id (here and in the last step).
+  google_calendar: { when: new_event, credential: calendar, calendar_id: primary }
+# What a test runs on: an event as Google Calendar lists it.
+sample:
+  kind: calendar#event
+  id: 7k3q9vlm2abx81zahd4c0pfs1e
+  status: confirmed
+  htmlLink: https://www.google.com/calendar/event?eid=N2szcTl2bG0yYWJ4
+  created: "2026-12-04T09:10:00.000Z"
+  updated: "2026-12-04T09:10:00.000Z"
+  summary: Weekly planning
+  description: Agenda in the shared folder.
+  location: Harbour office, room 2
+  organizer: { email: ana@team.example, self: true }
+  start: { dateTime: "2026-12-07T09:00:00+01:00", timeZone: Europe/Berlin }
+  end: { dateTime: "2026-12-07T09:45:00+01:00", timeZone: Europe/Berlin }
+  attendees:
+    - { email: ana@team.example, organizer: true, self: true, responseStatus: accepted }
+    - { email: bo@team.example, responseStatus: needsAction }
+steps:
+  - name: settings
+    set:
+      # Change these to your own: your Jitsi Meet server's address (https://meet.jit.si is the public one), and
+      # whether events with nobody else invited get a link too.
+      jitsi: '{{ "https://meet.example.org" }}'
+      solo_events_too: "{{ false }}"
+  # Timed events with others invited, with no call or link yet.
+  - where: >-
+      {{ And(value.status <> "cancelled", Not(IsBlank(value.start.dateTime)), IsBlank(value.hangoutLink), IsBlank(value.conferenceData),
+      Not(regex_match(Lower(Coalesce(value.description, "") & " " & Coalesce(value.location, "")), "https?://[^ ]*(meet|zoom|teams|webex|whereby)")),
+      Or(steps.settings.solo_events_too, CountRows(Filter(Coalesce(value.attendees, []), Not(Coalesce(self, false)))) > 0)) }}
+  - name: room
+    set:
+      # "weekly-planning-3f9a1c": the title in lower case with dashes, and six characters from the event's id.
+      link: >-
+        {{ steps.settings.jitsi & "/" &
+        Left(Coalesce(regex_extract(regex_replace(Lower(Coalesce(value.summary, "")), "[^a-z0-9]+", "-"), "[a-z0-9]+(-[a-z0-9]+)*", 0), "meeting"), 60) &
+        "-" & Left(sha256(value.id), 6) }}
+  - name: linked
+    google_calendar:
+      action: update_event
+      credential: calendar
+      calendar_id: primary
+      event_id: "{{ value.id }}"
+      description: '{{ "Join the call: " & steps.room.link & If(IsBlank(value.description), "", Char(10) & Char(10) & value.description) }}'
+    retry: { attempts: 3, wait: 30s }

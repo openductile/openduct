@@ -1,0 +1,103 @@
+format: 2
+name: Triage each new GitHub issue - labels, likely duplicates, and the details still missing
+description: >-
+  For each issue opened in your repository, the issues most like it are found with GitHub's search, and a model reads
+  the new one with them: it chooses labels from the repository's own, says which of those issues it repeats, and for
+  a bug report, what is missing - the version, the steps, what was expected. The labels are added, and when a
+  duplicate is likely or details are missing a short comment says so and asks the reporter. Only labels the
+  repository has, and only issues the search found, can be used. Needs: a GitHub credential called github with the
+  repository's issues (read and write) and webhooks, and an AI credential called model.
+category: Engineering
+trigger:
+  github: { when: new_issue, credential: github, owner: acme, repo: shop }
+# What a test runs on: an issue as the trigger gives it.
+sample:
+  number: 42
+  title: Checkout fails with a 500 error after adding a discount code
+  body: |-
+    When I add a discount code and press Pay, the page shows "Something went wrong" and the order is not placed.
+  labels: []
+  author: mira-dev
+  url: https://github.com/acme/shop/issues/42
+  owner: acme
+  repo: shop
+  created_at: "2026-12-03T09:00:00Z"
+steps:
+  - name: repo_labels
+    github: { action: list_labels, credential: github, owner: "{{ owner }}", repo: "{{ repo }}" }
+    retry: { attempts: 3, wait: 30s }
+  # The title's telling words, any of them: GitHub ranks the issues that share most first.
+  - name: words
+    javascript: |
+      const stop = new Set("a an the and or but if when after before with without on in at to for of from by is are was were be been it this that i we you my our your not no can cannot can't does doesn't do don't fails failed error issue bug problem".split(" "));
+      const w = String(value.title || "").toLowerCase().replace(/[^\p{L}\p{N}\s-]/gu, " ").split(/\s+/).filter((x) => x.length > 2 && !stop.has(x));
+      return [...new Set(w)].slice(0, 6).join(" OR ");
+  - name: similar
+    if:
+      when: "{{ Not(IsBlank(steps.words)) }}"
+      then:
+        - name: found
+          github:
+            action: search_issues
+            credential: github
+            q: '{{ "repo:" & owner & "/" & repo & " is:issue " & steps.words }}'
+            limit: 11
+          retry: { attempts: 3, wait: 30s }
+  - name: candidates
+    set:
+      list: '{{ FirstN(Filter(Coalesce(steps.found, []), number <> value.number), 10) }}'
+  - name: look
+    ai:
+      credential: model
+      system: >-
+        You triage a new GitHub issue. Choose up to three labels from the repository's list (their exact names). Say
+        which of the earlier issues it reports again - only when it is clearly the same problem - by number. Say
+        whether it is a bug report, and if so which of these it lacks: the version or release, steps to reproduce,
+        what was expected, what happened instead, error messages or logs. Nothing else.
+      prompt: >-
+        {{ "Labels: " & Concat(Coalesce(steps.repo_labels, []), name & If(IsBlank(description), "", " (" & description & ")"), "; ") & Char(10) & Char(10) &
+           "Earlier issues:" & Char(10) & If(CountRows(steps.candidates.list) = 0, "none", Concat(steps.candidates.list, "#" & number & " [" & state & "] " & title, Char(10))) & Char(10) & Char(10) &
+           "The new issue:" & Char(10) & title & Char(10) & Left(Coalesce(body, ""), 6000) }}
+      schema:
+        type: object
+        properties:
+          labels: { type: array, items: { type: string }, maxItems: 3 }
+          duplicate_of: { type: array, items: { type: integer }, maxItems: 3 }
+          is_bug: { type: boolean }
+          missing: { type: array, items: { type: string, maxLength: 80 }, maxItems: 5 }
+        required: [labels, duplicate_of, is_bug, missing]
+      temperature: 0
+      max_tokens: 400
+    retry: { attempts: 2, wait: 30s }
+  # Only the repository's labels, and only issues the search found.
+  - name: checked
+    set:
+      labels: '{{ Filter(Coalesce(steps.look.json.labels, []), Value in ForAll(Coalesce(steps.repo_labels, []), name)) }}'
+      duplicates: '{{ Filter(steps.candidates.list, number in Coalesce(steps.look.json.duplicate_of, [])) }}'
+      missing: '{{ If(Coalesce(steps.look.json.is_bug, false), Coalesce(steps.look.json.missing, []), []) }}'
+  - name: label
+    if:
+      when: "{{ CountRows(steps.checked.labels) > 0 }}"
+      then:
+        - name: add
+          github: { action: add_labels, credential: github, owner: "{{ owner }}", repo: "{{ repo }}", number: "{{ number }}", labels: "{{ steps.checked.labels }}" }
+          retry: { attempts: 3, wait: 30s }
+  - name: ask
+    if:
+      when: "{{ Or(CountRows(steps.checked.duplicates) > 0, CountRows(steps.checked.missing) > 0) }}"
+      then:
+        - name: comment
+          github:
+            action: comment_on_issue
+            credential: github
+            owner: "{{ owner }}"
+            repo: "{{ repo }}"
+            number: "{{ number }}"
+            body: >-
+              {{ "Thanks for the report, @" & author & "." &
+                 If(CountRows(steps.checked.duplicates) = 0, "",
+                   Char(10) & Char(10) & "It may be the same as " & Concat(steps.checked.duplicates, "#" & number, ", ") & " - if so, please add what you see there.") &
+                 If(CountRows(steps.checked.missing) = 0, "",
+                   Char(10) & Char(10) & "To look into it, could you add:" & Char(10) & Concat(steps.checked.missing, "- " & Value, Char(10))) &
+                 Char(10) & Char(10) & "_An automatic first look; a maintainer reads every issue._" }}
+          retry: { attempts: 3, wait: 30s }

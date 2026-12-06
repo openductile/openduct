@@ -1,3 +1,4 @@
+format: 2
 name: A shortlist of free photos for a blog post
 description: >-
   For writers and marketers: press Run with a topic and get a spreadsheet of up to 15 landscape photos from Unsplash
@@ -15,8 +16,9 @@ steps:
   - name: ask
     set:
       # Change these, or send {"topic": ..., "count": ...} with the run.
-      topic: "has(value.topic) && value.topic != '' ? value.topic : 'team working in an office'"
-      count: "has(value.count) ? math.least(int(value.count), 15) : 10"
+      topic: >-
+        {{ If(And(Not(IsMissing(value.topic)), value.topic <> ""), value.topic, "team working in an office") }}
+      count: '{{ If(Not(IsMissing(value.count)), Min(Value(value.count), 15), 10) }}'
   - name: search
     http:
       method: GET
@@ -49,23 +51,20 @@ steps:
     retry: { attempts: 3, wait: 5s }
   - name: found
     if:
-      when: size(steps.search.body.results) == 0
+      when: '{{ Len(steps.search.body.results) = 0 }}'
       then:
         - stop: { error: "Unsplash found no photos for {{ steps.ask.topic }}: try other words" }
   - name: photos
     set:
       rows: >-
-        steps.search.body.results.map(p, {
-          'photo': p.links.html,
-          'about': p.description != null ? p.description : (p.alt_description != null ? p.alt_description : ''),
-          'size': string(p.width) + ' x ' + string(p.height),
-          'credit': 'Photo by ' + p.user.name + ' on Unsplash',
-          'photographer': p.user.links.html + '?utm_source=your_app&utm_medium=referral'
-        })
+        {{ ForAll(steps.search.body.results As p, { photo: p.links.html, about: If(p.description <> Blank(),
+        p.description, If(p.alt_description <> Blank(), p.alt_description, "")), size: ((Text(p.width) & " x ") & Text(p.height)), credit:
+        (("Photo by " & p.user.name) & " on Unsplash"), photographer: (p.user.links.html &
+        "?utm_source=your_app&utm_medium=referral") }) }}
   - name: shortlist
     convert:
       format: xlsx
-      rows: steps.photos.rows
+      rows: '{{ steps.photos.rows }}'
       columns: [photo, about, size, credit, photographer]
       sheet: Photos
-      name: "photos-{{ steps.ask.topic.replace(' ', '-') }}.xlsx"
+      name: 'photos-{{ Substitute(steps.ask.topic, " ", "-") }}.xlsx'

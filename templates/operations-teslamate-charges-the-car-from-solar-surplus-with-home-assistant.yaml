@@ -1,0 +1,97 @@
+format: 2
+name: Charge the car from solar surplus with TeslaMate and Home Assistant
+description: >-
+  While the car is plugged in at home, it charges on what the solar panels send to the grid instead of on bought
+  power. TeslaMate reports the car's battery level, whether it is plugged in and how much it is charging over MQTT,
+  and Home Assistant passes on the grid export your meter measures; with each reading the workflow decides: when more
+  than 2,000 W goes to the grid and the battery is below 80 %, charging is switched on in Home Assistant; when the
+  surplus - the export plus what the car itself draws - falls under 1,400 W, the battery reaches 80 %, or the car is
+  unplugged, it is switched off - only a charge it switched on itself; one you start yourself is left alone. It
+  switches at most once every 10 minutes, so a passing cloud does not turn it on and off. Change the watts, the limit
+  and the minutes to suit your panels and charger. Nothing is sent to a model. Needs: TeslaMate with MQTT turned on;
+  Home Assistant publishing the grid export sensor to MQTT (its MQTT Statestream integration) and holding the car's
+  charge switch (the Tesla integration); a pipeline from your MQTT broker into the topic solar-car (as below); and a
+  Home Assistant credential called home_assistant.
+category: Operations
+# The pipeline, as it could be written (change the broker's address, the car's number and the export sensor):
+#
+#   name: solar-car
+#   from:
+#     mqtt:
+#       url: mqtt://mqtt.home.example:1883
+#       topics: [teslamate/cars/1/battery_level, teslamate/cars/1/plugged_in, teslamate/cars/1/charger_power,
+#                homeassistant/sensor/grid_export_power/state]
+#     format: text
+#   map:
+#     topic: message.key
+#     reading: value
+#   to:
+#     topic: solar-car
+trigger:
+  topic: { name: solar-car }
+# What a test runs on: the grid export as Home Assistant's MQTT Statestream publishes it (a JSON text, in quotes).
+sample:
+  topic: homeassistant/sensor/grid_export_power/state
+  reading: '"2350"'
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the export sensor's MQTT topic, the car's charge switch in Home Assistant, when
+      # to start and stop, the battery limit, and the least minutes between two switches.
+      export_topic: '{{ "homeassistant/sensor/grid_export_power/state" }}'
+      charge_switch: '{{ "switch.model_3_charge" }}'
+      start_above_w: '{{ 2000 }}'
+      stop_below_w: '{{ 1400 }}'
+      limit_percent: '{{ 80 }}'
+      least_minutes: '{{ 10 }}'
+  - name: reading
+    set:
+      # Statestream sends a state as JSON text ("2350"); TeslaMate sends the value as it is.
+      name: '{{ If(value.topic = steps.settings.export_topic, "export_w", Last(Split(Coalesce(value.topic, ""), "/"))) }}'
+      text: '{{ Trim(Substitute(Coalesce(value.reading, ""), Char(34), "")) }}'
+      at: '{{ format_time(Now(), "%Y-%m-%dT%H:%M:%SZ") }}'
+  - name: latest
+    javascript:
+      # Given the state: the latest of each reading, whether charging was switched on, and when it was last switched.
+      state: true
+      code: |
+        const r = state.readings || {};
+        const n = steps.reading.name;
+        const t = steps.reading.text;
+        if (n === "plugged_in") r.plugged_in = t === "true";
+        else if (["export_w", "battery_level", "charger_power"].includes(n) && t !== "" && !isNaN(Number(t))) r[n] = Number(t);
+        state.readings = r;
+        const minutes = state.switched_at ? (Date.parse(steps.reading.at) - Date.parse(state.switched_at)) / 60000 : 1e9;
+        return { export_w: r.export_w, battery_level: r.battery_level, plugged_in: r.plugged_in === true,
+                 charger_kw: r.charger_power || 0, charging: state.charging === true, minutes_since_switch: minutes };
+  - name: decide
+    set:
+      start: >-
+        {{ And(Not(steps.latest.charging), steps.latest.plugged_in, Not(IsBlank(steps.latest.export_w)), Not(IsBlank(steps.latest.battery_level)),
+        steps.latest.export_w > steps.settings.start_above_w, steps.latest.battery_level < steps.settings.limit_percent,
+        steps.latest.minutes_since_switch >= steps.settings.least_minutes) }}
+      stop: >-
+        {{ And(steps.latest.charging, steps.latest.minutes_since_switch >= steps.settings.least_minutes,
+        Or(Not(steps.latest.plugged_in), Coalesce(steps.latest.battery_level, 0) >= steps.settings.limit_percent,
+        Coalesce(steps.latest.export_w, 0) + steps.latest.charger_kw * 1000 < steps.settings.stop_below_w)) }}
+  - name: switch
+    if:
+      when: '{{ steps.decide.start }}'
+      then:
+        - name: charge_on
+          home_assistant: { action: turn_on, credential: home_assistant, entity_id: "{{ steps.settings.charge_switch }}" }
+          retry: { attempts: 3, wait: 30s }
+        - name: remember_on
+          state:
+            set: { charging: true, switched_at: "{{ steps.reading.at }}" }
+      else:
+        - name: maybe_stop
+          if:
+            when: '{{ steps.decide.stop }}'
+            then:
+              - name: charge_off
+                home_assistant: { action: turn_off, credential: home_assistant, entity_id: "{{ steps.settings.charge_switch }}" }
+                retry: { attempts: 3, wait: 30s }
+              - name: remember_off
+                state:
+                  set: { charging: false, switched_at: "{{ steps.reading.at }}" }

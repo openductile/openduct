@@ -1,0 +1,89 @@
+format: 2
+name: Turn completed ServiceM8 jobs into Xero invoices
+description: >-
+  When a job is marked Completed in ServiceM8, a draft invoice is made in Xero for its client: one line for each
+  material and labour item on the job, with the quantity and the price before tax from ServiceM8, your sales account,
+  the job number as the reference, and a due date from the client's payment terms (or yours). The client is found in
+  Xero by name, or added with the job's billing contact's email when they are new. A note on the ServiceM8 job says
+  which invoice was made, so the office sees the job is billed without opening Xero. Invoices stay drafts for you to
+  check and send. Jobs with nothing on them to bill are passed over. Nothing is sent to a model. Needs: a ServiceM8
+  credential called servicem8, and a Xero credential called xero.
+category: Finance
+trigger:
+  servicem8: { when: job_completed, credential: servicem8 }
+# What a test runs on: a job as the trigger gives it.
+sample:
+  uuid: 7f3c1e2a-0000-4000-8000-000000000001
+  generated_job_id: "1201"
+  status: Completed
+  company_uuid: 7f3c1e2a-0000-4000-8000-0000000000c1
+  job_address: 12 Harbour Road, Springfield
+  job_description: Kitchen tap dripping
+  work_done_description: Replaced the tap cartridge and checked the seals
+  completion_date: "2026-12-06 15:20:00"
+  total_invoice_amount: "264.00"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the Xero sales account the lines go to, the days to pay when the client has no
+      # payment terms in ServiceM8, and DRAFT (to check each invoice first) or AUTHORISED.
+      account_code: '{{ "200" }}'
+      due_days: "{{ 14 }}"
+      status: '{{ "DRAFT" }}'
+  - name: materials
+    servicem8: { action: list_job_materials, credential: servicem8, job_uuid: "{{ uuid }}" }
+    retry: { attempts: 3, wait: 30s }
+  - name: billable
+    set:
+      lines: >-
+        {{ ForAll(Filter(Coalesce(steps.materials, []) As m, Value(Coalesce(m.quantity, "0")) > 0) As m,
+          { Description: m.name, Quantity: Value(m.quantity), UnitAmount: Value(Coalesce(m.price, "0")),
+            AccountCode: steps.settings.account_code }) }}
+  - where: '{{ CountRows(Coalesce(steps.billable.lines, [])) > 0 }}'
+  - name: client
+    servicem8: { action: get_client, credential: servicem8, client_uuid: "{{ company_uuid }}" }
+    retry: { attempts: 3, wait: 30s }
+  - name: contacts
+    servicem8: { action: list_job_contacts, credential: servicem8, job_uuid: "{{ uuid }}" }
+    retry: { attempts: 3, wait: 30s }
+  - name: who
+    set:
+      name: '{{ Trim(Coalesce(steps.client.name, "ServiceM8 client")) }}'
+      email: >-
+        {{ First(ForAll(Sort(Filter(Coalesce(steps.contacts, []) As c, Not(IsBlank(c.email))) As c,
+          If(c.type = "BILLING", 0, If(c.is_primary_contact = "1", 1, 2))) As c, c.email)) }}
+      days: '{{ If(And(Not(IsBlank(steps.client.payment_terms)), regex_replace(Coalesce(steps.client.payment_terms, ""), "[0-9]", "") = ""), Value(steps.client.payment_terms), steps.settings.due_days) }}'
+  - name: found
+    xero: { action: find_contacts, credential: xero, search: "{{ steps.who.name }}" }
+    retry: { attempts: 3, wait: 30s }
+  - name: same_name
+    set:
+      id: '{{ First(ForAll(Filter(Coalesce(steps.found, []) As c, Lower(Trim(c.Name)) = Lower(steps.who.name)) As c, c.ContactID)) }}'
+  - name: new_contact
+    if:
+      when: '{{ IsBlank(steps.same_name.id) }}'
+      then:
+        - name: added
+          xero: { action: add_contact, credential: xero, name: "{{ steps.who.name }}", email: "{{ steps.who.email }}" }
+          retry: { attempts: 3, wait: 30s }
+  - name: invoice
+    xero:
+      action: create_invoice
+      credential: xero
+      contact_id: '{{ Coalesce(steps.same_name.id, steps.added.ContactID) }}'
+      lines: "{{ steps.billable.lines }}"
+      date: '{{ Left(Coalesce(completion_date, format_time(Now(), "%Y-%m-%d")), 10) }}'
+      due_date: '{{ format_time(add_time(parse_time(Left(Coalesce(completion_date, format_time(Now(), "%Y-%m-%d")), 10), "%Y-%m-%d", "UTC"), steps.who.days, "days"), "%Y-%m-%d") }}'
+      reference: '{{ "Job " & Coalesce(generated_job_id, Left(uuid, 8)) }}'
+      status: "{{ steps.settings.status }}"
+    retry: { attempts: 3, wait: 30s }
+  - name: noted
+    servicem8:
+      action: add_note
+      credential: servicem8
+      job_uuid: "{{ uuid }}"
+      note: >-
+        {{ "Xero invoice " & Coalesce(steps.invoice.InvoiceNumber, steps.invoice.InvoiceID) & " made as " &
+        Lower(Coalesce(steps.invoice.Status, steps.settings.status)) & If(IsBlank(steps.invoice.Total), "", ", total " & Text(steps.invoice.Total, "0.00")) &
+        ", for " & steps.who.name & "." }}
+    retry: { attempts: 3, wait: 30s }

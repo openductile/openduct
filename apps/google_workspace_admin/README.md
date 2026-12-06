@@ -55,8 +55,9 @@ Google's discovery format.
 
 ## Tested
 
-Recorded exchanges (`tests/`) made from the discovery document's methods and schemas, with made-up values. Not run
-against a live Workspace account.
+Not run against a live account; tested against recorded exchanges.
+
+Recorded exchanges (`tests/`) made from the discovery document's methods and schemas, with made-up values.
 
 ```sh
 openduct app check apps/google_workspace_admin --bar 80

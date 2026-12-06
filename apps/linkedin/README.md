@@ -22,7 +22,11 @@ LinkedIn's tokens last 60 days and, for most apps, cannot be renewed: connect ag
 ## Actions
 
 - **Post** (`post`, the default): text, as you or as a company page (its organization id), with a link to an article
-  (its title and a line about it) if given; gives the post's id (`urn:li:share:...`).
+  (its title and a line about it) if given; gives the post's id (`urn:li:share:...`). LinkedIn reads
+  `| { } @ [ ] ( ) < > # \ * _ ~` as marks of its own ("little text format"), so they are escaped and show as
+  written; `#word` stays a hashtag. Text already in LinkedIn's marks (a mention as `{mention|...}`) is sent as it is
+  with `formatted: true`. Escaping added 2026-12-03, from
+  <https://learn.microsoft.com/en-us/linkedin/marketing/community-management/shares/little-text-format>.
 - **Remove a post** (`delete_post`): by its id.
 - **Who is signed in** (`me`): the member's id, name and picture.
 
@@ -31,8 +35,9 @@ permission LinkedIn grants to approved apps only).
 
 ## Tested
 
-Recorded exchanges built from LinkedIn's Posts API and OpenID Connect documentation (`tests/`), on its version
-`202611`.
+Not run against a live account; tested against recorded exchanges.
 
-Not run against a live LinkedIn account: the sign-in (LinkedIn's handling of the PKCE values OpenDuct sends) is
-untried.
+Recorded exchanges built from LinkedIn's Posts API and OpenID Connect documentation (`tests/`), on its version
+`202611`. The sign-in (LinkedIn's handling of the PKCE values OpenDuct sends) is written from LinkedIn's
+documentation.
+

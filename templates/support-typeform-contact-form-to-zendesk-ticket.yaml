@@ -1,0 +1,79 @@
+format: 2
+name: Open a Zendesk ticket from each Typeform contact form
+description: >-
+  Each time someone sends your Typeform contact form, a Zendesk ticket is opened for them: from their email address
+  and name, its subject what they chose or the start of their message, the message itself with every other answer
+  under it (an order number, a product), tagged so your team can tell form tickets apart. A message that says it is
+  urgent - "urgent", "asap", "not working", "can't log in", the words you choose - is opened as urgent, and one that
+  mentions a refund or a complaint as high. Nothing is sent to a model. Needs: a Typeform credential called typeform
+  (the webhook is added to the form for you), and a Zendesk credential called zendesk.
+category: Support
+trigger:
+  # The form's id is in its address: form.typeform.com/to/<id>.
+  typeform: { when: new_answer, credential: typeform, form_id: XyZ98765 }
+# What a test runs on: an answer as Typeform sends it (its form_response).
+sample:
+  form_id: XyZ98765
+  token: 0d7f4a5c6e2b1a9384f0e1d2c3b4a596
+  submitted_at: "2026-12-03T09:12:44Z"
+  definition:
+    fields:
+      - { id: q1, ref: name, title: Your name, type: short_text }
+      - { id: q2, ref: email, title: Your email, type: email }
+      - { id: q3, ref: topic, title: What is it about, type: multiple_choice }
+      - { id: q4, ref: order, title: Your order number (if you have one), type: short_text }
+      - { id: q5, ref: message, title: Your message, type: long_text }
+  answers:
+    - { type: text, text: Ann Berg, field: { id: q1, type: short_text, ref: name } }
+    - { type: email, email: ann@example.com, field: { id: q2, type: email, ref: email } }
+    - { type: choice, choice: { label: My order }, field: { id: q3, type: multiple_choice, ref: topic } }
+    - { type: text, text: "1042", field: { id: q4, type: short_text, ref: order } }
+    - { type: text, text: "My order has not arrived and I need it for Saturday - urgent please.", field: { id: q5, type: long_text, ref: message } }
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the refs of the questions that hold the person's name, email address, the topic
+      # (the subject; empty for none) and the message (each question's "ref" in Typeform); the words that make a
+      # ticket urgent or high; and its tags.
+      fields: '{{ { name: "name", email: "email", topic: "topic", message: "message" } }}'
+      urgent_words: '{{ ["urgent", "asap", "as soon as possible", "emergency", "not working", "down", "can''t log in", "cannot log in"] }}'
+      high_words: '{{ ["refund", "complaint", "complain", "charged twice", "cancel"] }}'
+      tags: '{{ ["web_form"] }}'
+  - name: form
+    javascript: |
+      const f = steps.settings.fields, s = steps.settings;
+      const titles = Object.fromEntries(((value.definition || {}).fields || []).map((x) => [x.ref || x.id, x.title]));
+      const answers = {}, order = [];
+      for (const a of value.answers || []) {
+        const ref = (a.field || {}).ref || (a.field || {}).id;
+        let v;
+        if (a.type === "choice") v = (a.choice || {}).label || (a.choice || {}).other;
+        else if (a.type === "choices") v = [...((a.choices || {}).labels || []), (a.choices || {}).other].filter(Boolean).join(", ");
+        else if (a.type === "boolean") v = a.boolean ? "Yes" : "No";
+        else v = a[a.type];
+        if (v === undefined || v === null || String(v).trim() === "") continue;
+        answers[ref] = String(v).trim();
+        order.push(ref);
+      }
+      const message = answers[f.message] || "";
+      const topic = f.topic ? answers[f.topic] || "" : "";
+      const start = message.replace(/\s+/g, " ").slice(0, 80);
+      const subject = topic ? topic + ": " + (start.length < message.length ? start.replace(/\s+\S*$/, "") + "…" : start) : (start || "Contact form").slice(0, 120);
+      const others = order.filter((r) => ![f.name, f.email, f.message].includes(r)).map((r) => (titles[r] || r) + ": " + answers[r]);
+      const words = (list) => list.some((w) => new RegExp("(^|[^\\p{L}])" + w.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + "([^\\p{L}]|$)", "iu").test(message));
+      return {
+        email: String(answers[f.email] || "").toLowerCase(), name: answers[f.name] || "", subject: subject.slice(0, 150),
+        text: (message || "(no message)") + "\n\n---\n" + others.join("\n") + (others.length ? "\n" : "") + "Sent through the contact form at " + String(value.submitted_at || "").slice(0, 16).replace("T", " ") + " UTC.",
+        priority: words(s.urgent_words) ? "urgent" : words(s.high_words) ? "high" : "normal",
+      };
+  - name: ticket
+    zendesk:
+      action: open_ticket
+      credential: zendesk
+      subject: "{{ steps.form.subject }}"
+      text: "{{ steps.form.text }}"
+      requester_email: '{{ If(IsBlank(steps.form.email), Blank(), steps.form.email) }}'
+      requester_name: '{{ If(IsBlank(steps.form.name), Blank(), steps.form.name) }}'
+      priority: "{{ steps.form.priority }}"
+      tags: "{{ steps.settings.tags }}"
+    retry: { attempts: 3, wait: 1m }

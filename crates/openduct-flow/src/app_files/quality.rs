@@ -51,7 +51,12 @@ pub fn sign_in_kind(s: &SignIn) -> &'static str {
         return match o.grant {
             Grant::AuthorizationCode => "a sign-in at the vendor (OAuth 2.0)",
             Grant::ClientCredentials => "a client ID and secret (OAuth 2.0)",
+            Grant::JwtBearer => "a key that signs for a token (OAuth 2.0)",
+            Grant::Login => "what the credential holds, traded for a token",
         };
+    }
+    if s.jwt.is_some() {
+        return "a token it signs itself with the credential's key (JWT)";
     }
     if s.url_field.is_some() {
         return "a webhook's address";
@@ -62,9 +67,9 @@ pub fn sign_in_kind(s: &SignIn) -> &'static str {
     if !s.query.is_empty() {
         return "a key in the address";
     }
-    // The header as it would be sent, its secrets as •••.
+    // The header as it would be sent, its secrets as ••• - an optional key too, as given: a test run's stand-in.
     let nobody = crate::apps::Credential {
-        kind: s.id.clone(),
+        kind: "test".to_owned(),
         fields: std::collections::BTreeMap::new(),
     };
     let names = [(

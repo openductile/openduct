@@ -48,9 +48,10 @@ Both asked every 5 minutes, for one list:
 
 ## Tested
 
+Not run against a live account; tested against recorded exchanges.
+
 Recorded exchanges built from Google's documented requests and answers (`tests/`): each request, answers of the
-documented shape (two pages, an empty list), a refusal in Google's words, and the polls. Not run against a live
-Google account.
+documented shape (two pages, an empty list), a refusal in Google's words, and the polls.
 
 ```sh
 openduct app check apps/google_tasks --bar 80

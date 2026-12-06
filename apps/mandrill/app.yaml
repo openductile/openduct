@@ -1,0 +1,375 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Mandrill (Mailchimp Transactional): hosts, paths and fields from Mailchimp's API description,
+# https://github.com/mailchimp/mailchimp-client-lib-codegen/blob/74feb256f8ba/spec/transactional.openapi.json
+# (Mailchimp Transactional API 1.4.0, OpenAPI 3.1; fetched 2026-11-28). The repository is under Mailchimp's Client
+# Library License Agreement, not an open licence: only its facts are used, and the labels and descriptions here are
+# our own words. Written by hand.
+format: 2
+app: mandrill
+name: Mandrill
+category: email
+description: Transactional email with Mandrill (Mailchimp Transactional) - sending, what became of each message, templates and the deny list.
+docs: https://mailchimp.com/developer/transactional/api/
+hosts: [mandrillapp.com]
+base_url: https://mandrillapp.com/api/1.4
+sign_in:
+  - id: mandrill
+    label: An API key
+    # Mandrill takes the key in the body of every request, which each action puts there.
+    fields:
+      - { name: api_key, label: "The API key (from the settings of the Mailchimp Transactional account)", secret: true }
+# Mandrill answers a refusal {status: error, code, name, message}.
+error: "type(value) == map && has(value.status) && value.status == 'error' && has(value.message) ? (has(value.name) ? value.name + ': ' : '') + value.message : null"
+actions:
+  send_email:
+    label: Send an email
+    description: One email, to one address or several, with a subject and body of its own. Each recipient gets a line in the result saying whether it was sent, queued or rejected.
+    write: true
+    method: POST
+    path: /messages/send
+    inputs: &message_inputs
+      - { name: to, label: "To (one email, or several with commas)", required: true }
+      - { name: cc, label: "Copy to (emails, with commas)" }
+      - { name: bcc, label: "Blind copy to (emails, with commas)" }
+      - { name: from_email, label: "From (an address on a domain verified in Mandrill)" }
+      - { name: from_name, label: "The sender's name" }
+      - { name: subject, label: Subject }
+      - { name: html, label: "The email in HTML" }
+      - { name: text, label: "The email in plain text" }
+      - { name: reply_to, label: "Reply to (an email)" }
+      - { name: merge_vars, label: "Values for the merge tags (as JSON), such as [{\"name\": \"first_name\", \"content\": \"Ann\"}]", kind: list }
+      - { name: merge_language, label: "How merge tags are written: mailchimp (when empty) or handlebars" }
+      - { name: tags, label: "Tags to count it under (a list)", kind: list }
+      - { name: metadata, label: "Notes of your own kept with it (as JSON), such as {\"order\": \"T-1001\"}", kind: record }
+      - { name: track_opens, label: "Note when it is opened", kind: boolean }
+      - { name: track_clicks, label: "Note when its links are clicked", kind: boolean }
+      - { name: important, label: "Send it ahead of the others", kind: boolean }
+      - { name: subaccount, label: "The subaccount it is sent for (its id)" }
+      - { name: send_at, label: "Send it later (UTC, as YYYY-MM-DD HH:MM:SS)" }
+    send:
+      key: '{{ credential.api_key }}'
+      message: &message
+        to: >-
+          {{ If(IsBlank(input.to), Blank(), (ForAll(Split(input.to, ",") As e, { email: TrimEnds(e), type: "to" }) + If(And(Not(IsMissing(input.cc)), (input.cc <> Blank())), If(IsBlank(input.cc), Blank(), ForAll(Split(input.cc, ",") As e, { email: TrimEnds(e), type: "cc" })), [])) + If(And(Not(IsMissing(input.bcc)), (input.bcc <> Blank())), If(IsBlank(input.bcc), Blank(), ForAll(Split(input.bcc, ",") As e, { email: TrimEnds(e), type: "bcc" })), [])) }}
+        from_email: '{{ input.from_email }}'
+        from_name: '{{ input.from_name }}'
+        subject: '{{ input.subject }}'
+        html: '{{ input.html }}'
+        text: '{{ input.text }}'
+        headers: { Reply-To: '{{ input.reply_to }}' }
+        global_merge_vars: '{{ input.merge_vars }}'
+        merge_language: '{{ input.merge_language }}'
+        tags: '{{ input.tags }}'
+        metadata: '{{ input.metadata }}'
+        track_opens: '{{ input.track_opens }}'
+        track_clicks: '{{ input.track_clicks }}'
+        important: '{{ input.important }}'
+        subaccount: '{{ input.subaccount }}'
+      send_at: '{{ input.send_at }}'
+    items: value
+    output: &sent { email: text, status: text, reject_reason: text, queued_reason: text, _id: text }
+  send_template:
+    label: Send an email from a template
+    description: One email, to one address or several, made from a template kept in Mandrill, with values for its merge tags.
+    write: true
+    method: POST
+    path: /messages/send-template
+    inputs:
+      - { name: template_name, label: "The template's name or slug", required: true }
+      - { name: to, label: "To (one email, or several with commas)", required: true }
+      - { name: cc, label: "Copy to (emails, with commas)" }
+      - { name: bcc, label: "Blind copy to (emails, with commas)" }
+      - { name: merge_vars, label: "Values for the merge tags (as JSON), such as [{\"name\": \"first_name\", \"content\": \"Ann\"}]", kind: list }
+      - { name: merge_language, label: "How merge tags are written: mailchimp (when empty) or handlebars" }
+      - { name: template_content, label: "Text for the template's editable regions (as JSON), such as [{\"name\": \"main\", \"content\": \"<p>Hello</p>\"}]", kind: list }
+      - { name: subject, label: "Subject (in place of the template's)" }
+      - { name: from_email, label: "From (in place of the template's)" }
+      - { name: from_name, label: "The sender's name (in place of the template's)" }
+      - { name: html, label: "HTML (leave empty: the template's is used)" }
+      - { name: text, label: "Plain text (leave empty: the template's is used)" }
+      - { name: reply_to, label: "Reply to (an email)" }
+      - { name: tags, label: "Tags to count it under (a list)", kind: list }
+      - { name: metadata, label: "Notes of your own kept with it (as JSON)", kind: record }
+      - { name: track_opens, label: "Note when it is opened", kind: boolean }
+      - { name: track_clicks, label: "Note when its links are clicked", kind: boolean }
+      - { name: important, label: "Send it ahead of the others", kind: boolean }
+      - { name: subaccount, label: "The subaccount it is sent for (its id)" }
+      - { name: send_at, label: "Send it later (UTC, as YYYY-MM-DD HH:MM:SS)" }
+    send:
+      key: '{{ credential.api_key }}'
+      template_name: '{{ input.template_name }}'
+      # Mandrill wants the list even when it is empty.
+      template_content: '{{ If(And(Not(IsMissing(input.template_content)), (input.template_content <> Blank())), input.template_content, []) }}'
+      message: *message
+      send_at: '{{ input.send_at }}'
+    items: value
+    output: *sent
+  search_messages:
+    label: Search sent messages
+    description: The messages sent lately that fit some words, dates, tags or senders - up to 1,000 - with how each fared.
+    method: POST
+    path: /messages/search
+    inputs:
+      - { name: query, label: "Words to look for, such as an email address or a subject (everything when empty)" }
+      - { name: date_from, label: "From this day (YYYY-MM-DD)" }
+      - { name: date_to, label: "To this day (YYYY-MM-DD)" }
+      - { name: tags, label: "Only with one of these tags (a list)", kind: list }
+      - { name: senders, label: "Only from these addresses (a list)", kind: list }
+    send:
+      key: '{{ credential.api_key }}'
+      query: '{{ input.query }}'
+      date_from: '{{ input.date_from }}'
+      date_to: '{{ input.date_to }}'
+      tags: '{{ input.tags }}'
+      senders: '{{ input.senders }}'
+      limit: 1000
+    items: value
+    output: &found { _id: text, ts: number, email: text, sender: text, subject: text, state: text, template: text, tags: list, opens: number, clicks: number, metadata: record, subaccount: text, diag: text, bounce_description: text, opens_detail: list, clicks_detail: list, smtp_events: list }
+  get_message:
+    label: Look up a sent message
+    description: One sent message by its id, with its state, opens, clicks and what the receiving servers said.
+    method: POST
+    path: /messages/info
+    inputs: [{ name: id, label: "The message's id", required: true }]
+    send: { key: '{{ credential.api_key }}', id: '{{ input.id }}' }
+    output: *found
+  get_message_content:
+    label: Read a sent message
+    description: The whole of a recently sent message - its subject, HTML, text, headers and attachments.
+    method: POST
+    path: /messages/content
+    inputs: [{ name: id, label: "The message's id", required: true }]
+    send: { key: '{{ credential.api_key }}', id: '{{ input.id }}' }
+    output: { _id: text, ts: number, from_email: text, from_name: text, subject: text, to: text, tags: list, headers: record, text: text, html: text, attachments: list, state: text }
+  list_scheduled:
+    label: List scheduled emails
+    description: The emails waiting for their sending time - all, or those to one address.
+    method: POST
+    path: /messages/list-scheduled
+    inputs: [{ name: to, label: "Only those to this email" }]
+    send: { key: '{{ credential.api_key }}', to: '{{ input.to }}' }
+    items: value
+    output: &scheduled { _id: text, created_at: text, send_at: text, from_email: text, to: text, subject: text }
+  cancel_scheduled:
+    label: Cancel a scheduled email
+    description: A scheduled email taken back before it is sent.
+    write: true
+    method: POST
+    path: /messages/cancel-scheduled
+    inputs: [{ name: id, label: "The scheduled email's id", required: true }]
+    send: { key: '{{ credential.api_key }}', id: '{{ input.id }}' }
+    output: *scheduled
+  reschedule:
+    label: Move a scheduled email
+    description: A scheduled email given another sending time.
+    write: true
+    method: POST
+    path: /messages/reschedule
+    inputs:
+      - { name: id, label: "The scheduled email's id", required: true }
+      - { name: send_at, label: "The new time (UTC, as YYYY-MM-DD HH:MM:SS)", required: true }
+    send: { key: '{{ credential.api_key }}', id: '{{ input.id }}', send_at: '{{ input.send_at }}' }
+    output: *scheduled
+  list_templates:
+    label: List templates
+    description: The account's templates - all, or those with one label - with their subject, sender and content.
+    method: POST
+    path: /templates/list
+    inputs: [{ name: label, label: "Only templates with this label" }]
+    send: { key: '{{ credential.api_key }}', label: '{{ input.label }}' }
+    items: value
+    output: &template { slug: text, name: text, labels: list, code: text, subject: text, from_email: text, from_name: text, text: text, publish_name: text, publish_code: text, publish_subject: text, published_at: text, created_at: text, updated_at: text, is_broken_template: boolean }
+  get_template:
+    label: Look up a template
+    description: One template by name, with its draft and its published content.
+    method: POST
+    path: /templates/info
+    inputs: [{ name: name, label: "The template's name or slug", required: true }]
+    send: { key: '{{ credential.api_key }}', name: '{{ input.name }}' }
+    output: *template
+  add_template:
+    label: Add a template
+    description: A new template, as a draft or published at once.
+    write: true
+    method: POST
+    path: /templates/add
+    inputs: &template_inputs
+      - { name: name, label: "The template's name", required: true }
+      - { name: subject, label: "Its subject" }
+      - { name: code, label: "Its HTML" }
+      - { name: text, label: "Its plain text" }
+      - { name: from_email, label: "The address it is sent from" }
+      - { name: from_name, label: "The sender's name" }
+      - { name: labels, label: "Labels to file it under (a list)", kind: list }
+      - { name: publish, label: "Publish it now (a draft when false)", kind: boolean }
+    send: &template_send
+      key: '{{ credential.api_key }}'
+      name: '{{ input.name }}'
+      subject: '{{ input.subject }}'
+      code: '{{ input.code }}'
+      text: '{{ input.text }}'
+      from_email: '{{ input.from_email }}'
+      from_name: '{{ input.from_name }}'
+      labels: '{{ input.labels }}'
+      publish: '{{ input.publish }}'
+    output: *template
+  update_template:
+    label: Change a template
+    description: A template's subject, content, sender or labels changed; what is not given stays as it is.
+    write: true
+    method: POST
+    path: /templates/update
+    inputs: *template_inputs
+    send: *template_send
+    output: *template
+  delete_template:
+    label: Delete a template
+    description: A template removed from the account.
+    write: true
+    method: POST
+    path: /templates/delete
+    inputs: [{ name: name, label: "The template's name or slug", required: true }]
+    send: { key: '{{ credential.api_key }}', name: '{{ input.name }}' }
+    output: *template
+  render_template:
+    label: Fill in a template
+    description: A template's HTML with its merge tags and editable regions filled in, without sending anything.
+    method: POST
+    path: /templates/render
+    inputs:
+      - { name: template_name, label: "The template's name or slug", required: true }
+      - { name: merge_vars, label: "Values for the merge tags (as JSON), such as [{\"name\": \"first_name\", \"content\": \"Ann\"}]", kind: list }
+      - { name: template_content, label: "Text for the editable regions (as JSON), such as [{\"name\": \"main\", \"content\": \"<p>Hello</p>\"}]", kind: list }
+    send:
+      key: '{{ credential.api_key }}'
+      template_name: '{{ input.template_name }}'
+      template_content: '{{ If(And(Not(IsMissing(input.template_content)), (input.template_content <> Blank())), input.template_content, []) }}'
+      merge_vars: '{{ input.merge_vars }}'
+    output: { html: text }
+  list_rejects:
+    label: List the deny list
+    description: The addresses Mandrill will not send to - after a bounce, a complaint, an unsubscribe, or because they were added by hand.
+    method: POST
+    path: /rejects/list
+    inputs:
+      - { name: email, label: "Only this email" }
+      - { name: include_expired, label: "With the entries that have run out", kind: boolean }
+      - { name: subaccount, label: "Only for this subaccount (its id)" }
+    send: { key: '{{ credential.api_key }}', email: '{{ input.email }}', include_expired: '{{ input.include_expired }}', subaccount: '{{ input.subaccount }}' }
+    items: value
+    output: { email: text, reason: text, detail: text, created_at: text, last_event_at: text, expires_at: text, expired: boolean, sender: record, subaccount: text }
+  add_reject:
+    label: Add an address to the deny list
+    description: An address Mandrill must not send to from now on.
+    write: true
+    method: POST
+    path: /rejects/add
+    inputs:
+      - { name: email, label: Email, required: true }
+      - { name: comment, label: "Why (a note for yourself)" }
+      - { name: subaccount, label: "Only for this subaccount (its id)" }
+    send: { key: '{{ credential.api_key }}', email: '{{ input.email }}', comment: '{{ input.comment }}', subaccount: '{{ input.subaccount }}' }
+    output: { email: text, added: boolean }
+  delete_reject:
+    label: Take an address off the deny list
+    description: An address Mandrill may send to again. Taking off many that bounced or complained can hurt the account's reputation.
+    write: true
+    method: POST
+    path: /rejects/delete
+    inputs:
+      - { name: email, label: Email, required: true }
+      - { name: subaccount, label: "Only for this subaccount (its id)" }
+    send: { key: '{{ credential.api_key }}', email: '{{ input.email }}', subaccount: '{{ input.subaccount }}' }
+    output: { email: text, deleted: boolean, subaccount: text }
+  list_allowlist:
+    label: List the allow list
+    description: The addresses that are never put on the deny list, whatever happens to mail sent to them.
+    method: POST
+    path: /allowlists/list
+    inputs: [{ name: email, label: "Only emails that start with this" }]
+    send: { key: '{{ credential.api_key }}', email: '{{ input.email }}' }
+    items: value
+    output: { email: text, detail: text, created_at: text }
+  add_to_allowlist:
+    label: Add an address to the allow list
+    description: An address that is never to be put on the deny list; if it is on it now, it is taken off.
+    write: true
+    method: POST
+    path: /allowlists/add
+    inputs:
+      - { name: email, label: Email, required: true }
+      - { name: comment, label: "Why (a note for yourself)" }
+    send: { key: '{{ credential.api_key }}', email: '{{ input.email }}', comment: '{{ input.comment }}' }
+    output: { email: text, added: boolean }
+  remove_from_allowlist:
+    label: Take an address off the allow list
+    description: An address that can be put on the deny list again, like any other.
+    write: true
+    method: POST
+    path: /allowlists/delete
+    inputs: [{ name: email, label: Email, required: true }]
+    send: { key: '{{ credential.api_key }}', email: '{{ input.email }}' }
+    output: { email: text, deleted: boolean }
+  list_tags:
+    label: List tags
+    description: The tags messages were sent under, each with its counts of sends, bounces, opens and clicks.
+    method: POST
+    path: /tags/list
+    send: { key: '{{ credential.api_key }}' }
+    items: value
+    output: { tag: text, sent: number, hard_bounces: number, soft_bounces: number, rejects: number, complaints: number, unsubs: number, opens: number, clicks: number, unique_opens: number, unique_clicks: number, reputation: number }
+  list_senders:
+    label: List senders
+    description: The addresses the account has sent from, each with its counts of sends, bounces, opens and clicks.
+    method: POST
+    path: /senders/list
+    send: { key: '{{ credential.api_key }}' }
+    items: value
+    output: { address: text, created_at: text, sent: number, hard_bounces: number, soft_bounces: number, rejects: number, complaints: number, unsubs: number, opens: number, clicks: number, unique_opens: number, unique_clicks: number }
+  list_sender_domains:
+    label: List sending domains
+    description: The domains added to the account, with whether each one's SPF, DKIM and DMARC records are in order.
+    method: POST
+    path: /senders/domains
+    send: { key: '{{ credential.api_key }}' }
+    items: value
+    output: { domain: text, created_at: text, last_tested_at: text, spf: record, dkim: record, dmarc: record, verified_at: text, valid_signing: boolean }
+  list_subaccounts:
+    label: List subaccounts
+    description: The account's subaccounts - one for each customer or brand it sends for - with their status and how much each has sent.
+    method: POST
+    path: /subaccounts/list
+    inputs: [{ name: q, label: "Only those whose name or id starts with this" }]
+    send: { key: '{{ credential.api_key }}', q: '{{ input.q }}' }
+    items: value
+    output: { id: text, name: text, created_at: text, first_sent_at: text, status: text, reputation: number, sent_weekly: number, sent_monthly: number, sent_total: number, custom_quota: number }
+  get_account:
+    label: Look up the account
+    description: The account the key belongs to, with its reputation, its hourly quota, what is waiting to be sent, and its sending figures.
+    method: POST
+    path: /users/info
+    send: { key: '{{ credential.api_key }}' }
+    output: { username: text, created_at: text, public_id: text, reputation: number, hourly_quota: number, backlog: number, stats: record }
+triggers:
+  new_message:
+    label: A new sent message
+    description: >-
+      Each message Mandrill's search newly shows - all, or those that fit some words, tags or senders - asked for
+      every few minutes. Each run gets the message as the search gave it, with its state at that moment.
+    inputs:
+      - { name: query, label: "Words to look for, as in Mandrill's own search (everything when empty)" }
+      - { name: tags, label: "Only with one of these tags, with commas" }
+      - { name: senders, label: "Only from these addresses, with commas" }
+    poll:
+      method: POST
+      path: /messages/search
+      send:
+        key: '{{ credential.api_key }}'
+        query: '{{ input.query }}'
+        tags: '{{ If((input.tags = Blank()), Blank(), If(IsBlank(input.tags), Blank(), ForAll(Split(input.tags, ",") As t, TrimEnds(t)))) }}'
+        senders: '{{ If((input.senders = Blank()), Blank(), If(IsBlank(input.senders), Blank(), ForAll(Split(input.senders, ",") As t, TrimEnds(t)))) }}'
+        limit: 1000
+      items: value
+      id: item._id
+      every: 5m

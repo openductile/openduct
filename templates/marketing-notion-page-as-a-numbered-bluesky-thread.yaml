@@ -1,0 +1,215 @@
+format: 2
+name: Turn a long note into a numbered thread on Bluesky
+description: >-
+  Paste the link of a Notion page into a short form, and the page's text is posted on Bluesky as a thread: cut into
+  posts of up to 300 characters at sentence and word ends, each numbered "1/6", "2/6" and so on, every post a reply to
+  the one before, so people read it in order. Headings, paragraphs and list items are read; pictures, tables and what
+  sits inside toggles are not. A note that would take more than ten posts is not posted at all - the run stops and
+  says how many it would take - so no half thread goes out. Nothing is sent to a model. Needs: a Notion credential
+  called notion (its integration given the page, with the read content capability) and a Bluesky credential called
+  bluesky (a handle and an app password).
+category: Marketing
+trigger:
+  form:
+    title: Post a Notion page as a Bluesky thread
+    fields:
+      - { name: page, type: text, required: true, label: "The Notion page's link", max_length: 500 }
+    thanks: The thread is on its way to Bluesky.
+# What a test runs on: the form as someone sends it.
+sample:
+  page: "https://www.notion.so/bakery/Why-we-bake-on-Sundays-59833787a1b24c3d9e8f0a1b2c3d4e5f?pvs=4"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the language the posts are in, and the most posts a thread may take.
+      language: '{{ "en" }}'
+      most_posts: "{{ 10 }}"
+  - name: page_id
+    set:
+      # A page's link ends with its id: 32 letters and digits, or the same with dashes.
+      id: >-
+        {{ Coalesce(regex_extract(value.page, "([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})", 1),
+           regex_extract(value.page, "([0-9a-fA-F]{32})", 1)) }}
+  - where: "{{ Not(IsBlank(steps.page_id.id)) }}"
+  - name: page
+    notion: { action: read_page_text, credential: notion, page_id: "{{ steps.page_id.id }}" }
+    retry: { attempts: 3, wait: 30s }
+  - name: parts
+    javascript:
+      code: |
+        // The page's text, cut into posts of at most 300 characters with " 1/6" at the end: at a paragraph's end when
+        // it fits, else at a sentence's end, else at a word's end.
+        const blocks = (steps.page || []).map(b => String(b.text || "").trim()).filter(t => t);
+        const room = 300 - " 99/99".length;
+        const pieces = [];
+        for (const block of blocks) {
+          const sentences = block.match(/[^.!?]+[.!?]*\s*/g) || [block];
+          for (const s of sentences) {
+            const words = s.trim().split(/\s+/);
+            let piece = "";
+            for (const w of words) {
+              const word = w.length > room ? w.slice(0, room) : w;
+              if (piece && (piece + " " + word).length > room) { pieces.push(piece); piece = word; }
+              else piece = piece ? piece + " " + word : word;
+            }
+            if (piece) pieces.push(piece);
+          }
+          pieces.push("");
+        }
+        // Join sentences back up while they fit; a paragraph's end ("") starts a new post only when the next would not fit.
+        const posts = [];
+        let post = "";
+        for (const p of pieces) {
+          if (p === "") { if (post) post = post + "\n\n"; continue; }
+          if (post && (post + (post.endsWith("\n\n") ? "" : " ") + p).length > room) { posts.push(post.trim()); post = p; }
+          else post = post ? post + (post.endsWith("\n\n") ? "" : " ") + p : p;
+        }
+        if (post.trim()) posts.push(post.trim());
+        const out = { count: posts.length };
+        // One post alone is not numbered.
+        posts.forEach((t, i) => { out["p" + (i + 1)] = posts.length > 1 ? t + " " + (i + 1) + "/" + posts.length : t; });
+        return out;
+  - name: too_long
+    if:
+      when: "{{ steps.parts.count > steps.settings.most_posts }}"
+      then:
+        - stop: { error: '{{ "The page would take " & steps.parts.count & " posts; at most " & steps.settings.most_posts & " are posted. Nothing was posted." }}' }
+  - where: "{{ steps.parts.count > 0 }}"
+  - name: post_1
+    bluesky: { action: post, credential: bluesky, text: "{{ steps.parts.p1 }}", language: "{{ steps.settings.language }}" }
+    retry: { attempts: 3, wait: 30s }
+  - name: part_2
+    if:
+      when: "{{ steps.parts.count >= 2 }}"
+      then:
+        - name: post_2
+          bluesky:
+            action: post
+            credential: bluesky
+            text: "{{ steps.parts.p2 }}"
+            language: "{{ steps.settings.language }}"
+            reply_to_uri: "{{ steps.post_1.uri }}"
+            reply_to_cid: "{{ steps.post_1.cid }}"
+            root_uri: "{{ steps.post_1.uri }}"
+            root_cid: "{{ steps.post_1.cid }}"
+          retry: { attempts: 3, wait: 30s }
+  - name: part_3
+    if:
+      when: "{{ steps.parts.count >= 3 }}"
+      then:
+        - name: post_3
+          bluesky:
+            action: post
+            credential: bluesky
+            text: "{{ steps.parts.p3 }}"
+            language: "{{ steps.settings.language }}"
+            reply_to_uri: "{{ steps.post_2.uri }}"
+            reply_to_cid: "{{ steps.post_2.cid }}"
+            root_uri: "{{ steps.post_1.uri }}"
+            root_cid: "{{ steps.post_1.cid }}"
+          retry: { attempts: 3, wait: 30s }
+  - name: part_4
+    if:
+      when: "{{ steps.parts.count >= 4 }}"
+      then:
+        - name: post_4
+          bluesky:
+            action: post
+            credential: bluesky
+            text: "{{ steps.parts.p4 }}"
+            language: "{{ steps.settings.language }}"
+            reply_to_uri: "{{ steps.post_3.uri }}"
+            reply_to_cid: "{{ steps.post_3.cid }}"
+            root_uri: "{{ steps.post_1.uri }}"
+            root_cid: "{{ steps.post_1.cid }}"
+          retry: { attempts: 3, wait: 30s }
+  - name: part_5
+    if:
+      when: "{{ steps.parts.count >= 5 }}"
+      then:
+        - name: post_5
+          bluesky:
+            action: post
+            credential: bluesky
+            text: "{{ steps.parts.p5 }}"
+            language: "{{ steps.settings.language }}"
+            reply_to_uri: "{{ steps.post_4.uri }}"
+            reply_to_cid: "{{ steps.post_4.cid }}"
+            root_uri: "{{ steps.post_1.uri }}"
+            root_cid: "{{ steps.post_1.cid }}"
+          retry: { attempts: 3, wait: 30s }
+  - name: part_6
+    if:
+      when: "{{ steps.parts.count >= 6 }}"
+      then:
+        - name: post_6
+          bluesky:
+            action: post
+            credential: bluesky
+            text: "{{ steps.parts.p6 }}"
+            language: "{{ steps.settings.language }}"
+            reply_to_uri: "{{ steps.post_5.uri }}"
+            reply_to_cid: "{{ steps.post_5.cid }}"
+            root_uri: "{{ steps.post_1.uri }}"
+            root_cid: "{{ steps.post_1.cid }}"
+          retry: { attempts: 3, wait: 30s }
+  - name: part_7
+    if:
+      when: "{{ steps.parts.count >= 7 }}"
+      then:
+        - name: post_7
+          bluesky:
+            action: post
+            credential: bluesky
+            text: "{{ steps.parts.p7 }}"
+            language: "{{ steps.settings.language }}"
+            reply_to_uri: "{{ steps.post_6.uri }}"
+            reply_to_cid: "{{ steps.post_6.cid }}"
+            root_uri: "{{ steps.post_1.uri }}"
+            root_cid: "{{ steps.post_1.cid }}"
+          retry: { attempts: 3, wait: 30s }
+  - name: part_8
+    if:
+      when: "{{ steps.parts.count >= 8 }}"
+      then:
+        - name: post_8
+          bluesky:
+            action: post
+            credential: bluesky
+            text: "{{ steps.parts.p8 }}"
+            language: "{{ steps.settings.language }}"
+            reply_to_uri: "{{ steps.post_7.uri }}"
+            reply_to_cid: "{{ steps.post_7.cid }}"
+            root_uri: "{{ steps.post_1.uri }}"
+            root_cid: "{{ steps.post_1.cid }}"
+          retry: { attempts: 3, wait: 30s }
+  - name: part_9
+    if:
+      when: "{{ steps.parts.count >= 9 }}"
+      then:
+        - name: post_9
+          bluesky:
+            action: post
+            credential: bluesky
+            text: "{{ steps.parts.p9 }}"
+            language: "{{ steps.settings.language }}"
+            reply_to_uri: "{{ steps.post_8.uri }}"
+            reply_to_cid: "{{ steps.post_8.cid }}"
+            root_uri: "{{ steps.post_1.uri }}"
+            root_cid: "{{ steps.post_1.cid }}"
+          retry: { attempts: 3, wait: 30s }
+  - name: part_10
+    if:
+      when: "{{ steps.parts.count >= 10 }}"
+      then:
+        - name: post_10
+          bluesky:
+            action: post
+            credential: bluesky
+            text: "{{ steps.parts.p10 }}"
+            language: "{{ steps.settings.language }}"
+            reply_to_uri: "{{ steps.post_9.uri }}"
+            reply_to_cid: "{{ steps.post_9.cid }}"
+            root_uri: "{{ steps.post_1.uri }}"
+            root_cid: "{{ steps.post_1.cid }}"
+          retry: { attempts: 3, wait: 30s }

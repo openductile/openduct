@@ -123,6 +123,7 @@ pub fn of(workspace: &str) -> Vec<&'static AppDef> {
 /// Reads a custom app's definition as written, checked as a shipped app's is and against a custom app's own
 /// rules. `source` is where it is said to be, in messages.
 pub fn read(text: &str, source: &str) -> Result<AppDef, String> {
+    // One kept from before formulas, with {{ }} in its fields, is read as the formulas they mean.
     if text.len() > MAX_TEXT {
         return Err(format!(
             "{source}: a custom app's definition is at most {} KB",

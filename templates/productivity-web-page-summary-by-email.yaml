@@ -1,3 +1,4 @@
+format: 2
 name: A web page summed up and sent to you as a file
 description: >-
   Paste a web page's address into a form - an article, a competitor's announcement, a long policy page: the page is
@@ -19,10 +20,10 @@ sample:
   email: sam.rivera@example.com
   depth: A page
 steps:
-  - where: value.url.startsWith('https://') || value.url.startsWith('http://')
+  - where: '{{ Or(StartsWith(value.url, "https://"), StartsWith(value.url, "http://")) }}'
   - name: page
     http:
-      url: "{{ value.url.trim() }}"
+      url: "{{ TrimEnds(value.url) }}"
       headers: { accept: "text/html" }
       response: file
       timeout: 30s
@@ -34,20 +35,25 @@ steps:
         demos, which now rotate.</p></article><script>track()</script></body></html>
     retry: { attempts: 2, wait: 10s }
   - name: text
-    extract_file: { file: steps.page.body, format: html }
-  - where: steps.text.text.trim() != ''
+    extract_file: { file: '{{ steps.page.body }}', format: html }
+  - where: '{{ TrimEnds(steps.text.text) <> "" }}'
   - name: summary
     summarise:
       credential: model
       text: "{{ steps.text.text }}"
-      length: "{{ value.depth == 'The gist' ? '3 sentences' : value.depth == 'A page' ? 'medium' : 'long' }}"
-      style: "{{ value.depth == 'Every point' ? 'bullets, every point the page makes, in its order' : 'prose, plain words' }}"
+      length: '{{ If((value.depth = "The gist"), "3 sentences", If((value.depth = "A page"), "medium", "long")) }}'
+      style: '{{ If((value.depth = "Every point"), "bullets, every point the page makes, in its order", "prose, plain words") }}'
   # The page's words are written as text, never as HTML: what a page says cannot run in the file.
   - name: safe
     set:
-      title: "(has(steps.text.title) && steps.text.title != null ? steps.text.title : 'Summary').replace('&', '&amp;').replace('<', '&lt;').replace('>', '&gt;')"
-      url: "value.url.replace('&', '&amp;').replace('<', '&lt;').replace('>', '&gt;').replace('\"', '&quot;')"
-      summary: "string(steps.summary.summary).replace('&', '&amp;').replace('<', '&lt;').replace('>', '&gt;')"
+      title: >-
+        {{ Substitute(Substitute(Substitute(If(steps.text.title <> Blank(), steps.text.title, "Summary"), "&",
+        "&amp;"), "<", "&lt;"), ">", "&gt;") }}
+      url: >-
+        {{ Substitute(Substitute(Substitute(Substitute(value.url, "&", "&amp;"), "<", "&lt;"), ">", "&gt;"), """",
+        "&quot;") }}
+      summary: >-
+        {{ Substitute(Substitute(Substitute(Text(steps.summary.summary), "&", "&amp;"), "<", "&lt;"), ">", "&gt;") }}
   - name: file
     convert:
       format: html
@@ -62,6 +68,6 @@ steps:
     email:
       credential: mail
       to: "{{ value.email }}"
-      subject: "Summary: {{ has(steps.text.title) ? steps.text.title : value.url }}"
+      subject: "Summary: {{ If(Not(IsMissing(steps.text.title)), steps.text.title, value.url) }}"
       text: "The summary of {{ value.url }} is attached.\n\n{{ steps.summary.summary }}"
-      attachments: steps.file
+      attachments: '{{ steps.file }}'

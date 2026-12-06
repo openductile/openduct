@@ -1,0 +1,99 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# ntfy: written by hand from ntfy's publishing documentation, https://docs.ntfy.sh/publish/ (read 2026-12-04): publish
+# as JSON, attach a local file, the list of all parameters, and authentication. Labels and descriptions are our own words.
+format: 2
+app: ntfy
+name: ntfy
+category: messaging
+description: "Push notifications to phones and desktops subscribed to a topic, through ntfy.sh or your own ntfy server."
+docs: https://docs.ntfy.sh/publish/
+hosts: [ntfy.sh]
+base_url: https://ntfy.sh
+# A server of your own, given in the credential, takes the place of ntfy.sh.
+base_url_field: server
+sign_in:
+  - id: ntfy
+    label: An access token
+    fields:
+      - { name: token, label: "The access token (tk_...)", secret: true }
+      - { name: server, label: "Your own server, such as https://ntfy.example.com (ntfy.sh when empty)", optional: true }
+    headers:
+      Authorization: "Bearer {{ credential.token }}"
+  - id: ntfy_password
+    label: A user name and password
+    fields:
+      - { name: username, label: The user name }
+      - { name: password, label: The password, secret: true }
+      - { name: server, label: "Your own server, such as https://ntfy.example.com (ntfy.sh when empty)", optional: true }
+    basic: { username: "{{ credential.username }}", password: "{{ credential.password }}" }
+  - id: ntfy_open
+    label: "No sign-in: a server of your own whose topics are open"
+    fields:
+      - { name: server, label: "Your server, such as http://ntfy.home.example" }
+error: "has(value.error) ? value.error : null"
+default_action: send
+actions:
+  send:
+    label: Send a notification
+    description: "A notification to everyone subscribed to a topic: a message, with a title, a priority, tags or emojis, an address to open and a picture or file by its address."
+    write: true
+    method: POST
+    path: /
+    inputs:
+      - { name: topic, label: "The topic: the name the phones subscribe to", required: true }
+      - { name: message, label: The message, required: true }
+      - { name: title, label: A title }
+      - { name: priority, label: "1 (least) to 5 (most urgent); 3 when empty", kind: number }
+      - { name: tags, label: "Tags, as a list: an emoji's short name (warning, rotating_light) shows as the emoji", kind: list }
+      - { name: click, label: An address to open when it is tapped }
+      - { name: attach, label: "A picture or file to show with it, by its address (https://...)" }
+      - { name: filename, label: "The attached file's name, as shown" }
+      - { name: markdown, label: "The message is written in Markdown", kind: boolean }
+    send:
+      topic: "{{ input.topic }}"
+      message: "{{ input.message }}"
+      title: "{{ input.title }}"
+      priority: "{{ input.priority }}"
+      tags: "{{ input.tags }}"
+      click: "{{ input.click }}"
+      attach: "{{ input.attach }}"
+      filename: "{{ input.filename }}"
+      markdown: "{{ input.markdown }}"
+    output: &message
+      id: text
+      time: number
+      expires: number
+      event: text
+      topic: text
+      title: text
+      message: text
+      priority: number
+      tags: list
+      click: text
+      attachment: record
+  send_file:
+    label: Send a notification with a file
+    description: "A run's file - a camera's snapshot, a report - sent to a topic and shown with the notification (a picture as a picture); on ntfy.sh at most 15 MB, kept 3 hours."
+    write: true
+    method: PUT
+    path: "/{{ input.topic }}"
+    body: raw
+    inputs:
+      - { name: topic, label: "The topic: the name the phones subscribe to", required: true }
+      - { name: file, label: "The file (a run's, from an earlier step)", kind: record, required: true }
+      - { name: message, label: The message }
+      - { name: title, label: A title }
+      - { name: filename, label: "Its name, as shown (the file's own by default)" }
+      - { name: priority, label: "1 (least) to 5 (most urgent); 3 when empty", kind: number }
+      - { name: tags, label: "Tags, with commas: an emoji's short name (warning, door) shows as the emoji" }
+      - { name: click, label: An address to open when it is tapped }
+    headers:
+      X-Filename: "{{ If(IsBlank(input.filename), input.file.name, input.filename) }}"
+      X-Message: "{{ input.message }}"
+      X-Title: "{{ input.title }}"
+      X-Priority: "{{ input.priority }}"
+      X-Tags: "{{ input.tags }}"
+      X-Click: "{{ input.click }}"
+    send: "{{ input.file }}"
+    output: *message

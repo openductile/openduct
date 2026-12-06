@@ -1,0 +1,107 @@
+format: 2
+name: Update stock in ERPNext from warehouse barcode scans
+description: >-
+  Each scan your warehouse handhelds send - a barcode, a quantity, "in" or "out", and the warehouse - books the
+  stock change in ERPNext straight away: the code is looked up as ERPNext's own scanner looks it up (an item's
+  barcode, a serial number or a batch), and a stock entry is submitted - a receipt for "in", an issue for "out". The
+  handheld gets an answer at once: the item and the change booked, or why not - a barcode ERPNext does not know, a
+  warehouse that is not on your list, or ERPNext's own words, such as not enough stock to take out. A scan sent again
+  with the same scan id is not booked twice. Nothing is sent to a model. Needs: an ERPNext credential called erpnext
+  (a user allowed to submit stock entries), and the handhelds set to post each scan to this workflow's address with
+  its token.
+category: Operations
+trigger:
+  # Left empty here: each workflow made from the template is given a token of its own.
+  webhook: { token: "" }
+# What a test runs on: a scan as a handheld sends it.
+sample:
+  scan_id: hh07-000418
+  code: "4006381333931"
+  qty: 3
+  direction: out
+  warehouse: Stores - HB
+  device: hh07
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the warehouses handhelds may book in (as ERPNext names them), and the most one
+      # scan may move.
+      warehouses: '{{ ["Stores - HB", "Back Room - HB"] }}'
+      most: "{{ 500 }}"
+  - name: scan
+    set:
+      code: '{{ Trim(Text(Coalesce(value.code, ""))) }}'
+      qty: "{{ Coalesce(Value(value.qty), 0) }}"
+      out: '{{ Lower(Trim(Coalesce(value.direction, ""))) = "out" }}'
+      warehouse: '{{ Trim(Coalesce(value.warehouse, "")) }}'
+  - name: valid
+    if:
+      when: >-
+        {{ Or(IsBlank(steps.scan.code), steps.scan.qty <= 0, steps.scan.qty > steps.settings.most,
+        Not(Lower(Trim(Coalesce(value.direction, ""))) in ["in", "out"]), Not(steps.scan.warehouse in steps.settings.warehouses)) }}
+      then:
+        - respond:
+            status: 422
+            body:
+              ok: false
+              reason: >-
+                {{ If(IsBlank(steps.scan.code), "no barcode", If(Or(steps.scan.qty <= 0, steps.scan.qty > steps.settings.most),
+                "the quantity must be from 1 to " & steps.settings.most, If(Not(steps.scan.warehouse in steps.settings.warehouses),
+                "warehouse " & steps.scan.warehouse & " is not one handhelds book in", "direction must be in or out"))) }}
+        - stop: {}
+  # A scan the handheld sends again (it lost the answer) is answered, not booked twice.
+  - name: seen
+    javascript:
+      state: true
+      code: |
+        const ids = (state && state.ids) || [];
+        const id = String(value.scan_id || "");
+        const again = id !== "" && ids.includes(id);
+        if (id !== "" && !again) { ids.push(id); state.ids = ids.slice(-5000); }
+        return { again };
+  - name: repeated
+    if:
+      when: "{{ steps.seen.again }}"
+      then:
+        - respond: { status: 200, body: { ok: true, duplicate: true, scan_id: "{{ value.scan_id }}" } }
+        - stop: {}
+  - name: item
+    erpnext: { action: scan_barcode, credential: erpnext, code: "{{ steps.scan.code }}" }
+    retry: { attempts: 3, wait: 30s }
+  - name: known
+    if:
+      when: "{{ IsBlank(steps.item.item_code) }}"
+      then:
+        - respond: { status: 404, body: { ok: false, reason: unknown barcode, code: "{{ steps.scan.code }}" } }
+        - stop: {}
+  - name: change
+    set:
+      # What the scan does to the stock: less for "out", more for "in".
+      signed: "{{ If(steps.scan.out, -steps.scan.qty, steps.scan.qty) }}"
+  - name: entry
+    erpnext:
+      action: create_record
+      credential: erpnext
+      doctype: Stock Entry
+      submit: true
+      fields: >-
+        {{ { stock_entry_type: If(steps.scan.out, "Material Issue", "Material Receipt"),
+        remarks: "Handheld " & Coalesce(value.device, "scanner") & ", scan " & Coalesce(value.scan_id, "") & ": " & steps.scan.code,
+        items: [Patch({ item_code: steps.item.item_code, qty: steps.scan.qty, uom: steps.item.uom, serial_no: steps.item.serial_no, batch_no: steps.item.batch_no },
+        If(steps.scan.out, { s_warehouse: steps.scan.warehouse }, { t_warehouse: steps.scan.warehouse }))] } }}
+    # ERPNext's refusal (not enough stock, a closed period) goes back to the handheld in its words.
+    on_error: continue
+  - name: answer
+    if:
+      when: "{{ Not(IsBlank(steps.entry.error)) }}"
+      then:
+        - respond: { status: 409, body: { ok: false, reason: "{{ steps.entry.error }}", item: "{{ steps.item.item_code }}" } }
+      else:
+        - respond:
+            status: 200
+            body:
+              ok: true
+              item: "{{ steps.item.item_code }}"
+              change: "{{ steps.change.signed }}"
+              warehouse: "{{ steps.scan.warehouse }}"
+              stock_entry: "{{ steps.entry.name }}"

@@ -178,6 +178,10 @@ pub(crate) async fn call(
     {
         fields.insert("client".to_owned(), json!(client));
     }
+    // installation: while runs are held, a tool is not run - an assistant waits for its answer, and none would come.
+    if state.installation.is_held() {
+        return failed("runs are on hold just now: this tool cannot run until they resume");
+    }
     match run_and_wait(state, &o.record.id, &value, &details, o.tool.timeout).await {
         Ok((_, Some(kept))) => answer_of(&kept),
         Ok((run, None)) => failed(&format!(
@@ -231,7 +235,8 @@ async fn run_and_wait(
                     .as_ref()
                     .and_then(|v| serde_json::from_slice(v).ok())
                     .unwrap_or(Value::Null);
-                return Ok((run, Some(kept)));
+                // Keep nothing: the whole run, from this node's memory.
+                return Ok((run, Some(openduct_flow::keep_values::held::whole(&runs, kept))));
             }
         }
         if Instant::now() >= deadline {

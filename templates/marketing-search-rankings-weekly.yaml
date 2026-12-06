@@ -1,3 +1,4 @@
+format: 2
 name: Where you rank on Google for your keywords, every week
 description: >-
   Every Monday at 7:00 (UTC), run Apify's Google Search scraper for the searches your customers make, find where your
@@ -5,6 +6,8 @@ description: >-
   Google Sheets spreadsheet, so the weeks line up. Your team's Slack channel gets the week's places in a few lines,
   with the ones that moved; set your site and your searches below (a run spends a little Apify credit, at most the
   limit set). Needs: apify (an API token), google_sheets, slack.
+  Before you use it: Google's terms do not allow automated queries of its search results - check them, and Apify's,
+  before relying on this.
 category: Marketing
 trigger:
   schedule: { every: week, on: [monday], at: "07:00", timezone: UTC }
@@ -44,13 +47,13 @@ steps:
           rows.push({ term, place, was, move, first: organic[0] ? organic[0].url : "" });
         }
         state.places = Object.fromEntries(rows.map((r) => [r.term, r.place]));
-        const line = (r) => `${r.term}: ${r.place ? "#" + r.place : "not in the top 20"}` +
-          (r.move ? ` (${r.move > 0 ? "up " + r.move : "down " + -r.move})` : "");
+        const line = (r) => r.term + ": " + (r.place ? "#" + r.place : "not in the top 20") +
+          (r.move ? " (" + (r.move > 0 ? "up " + r.move : "down " + -r.move) + ")" : "");
         return { rows, text: rows.map(line).join("\n") };
-  - where: size(steps.places.rows) > 0
+  - where: '{{ Len(steps.places.rows) > 0 }}'
   - name: each
     for_each:
-      items: steps.places.rows
+      items: '{{ steps.places.rows }}'
       steps:
         - name: row
           google_sheets:
@@ -59,9 +62,9 @@ steps:
             spreadsheet_id: your-spreadsheet-id
             sheet: Rankings
             values:
-              - "{{ string(timestamp(value.scheduled_at)).substring(0, 10) }}"
+              - "{{ Mid(Text(DateTimeValue(value.scheduled_at)), 1, 10) }}"
               - "{{ item.term }}"
-              - "{{ item.place == null ? '' : item.place }}"
+              - '{{ If((item.place = Blank()), "", item.place) }}'
               - "{{ item.first }}"
           retry: { attempts: 3, wait: 10s }
   - name: tell

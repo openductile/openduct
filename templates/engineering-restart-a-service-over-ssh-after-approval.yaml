@@ -1,0 +1,49 @@
+format: 2
+name: Restart a service on a server, after someone approves
+description: >-
+  A monitoring tool calls this workflow's address when a service looks stuck. The on-call person gets an e-mail with
+  a one-time link; when they approve, OpenDuct restarts the service on the server over SSH and reads back its state,
+  and the team hears how it went. The service's name travels as an argument of its own, never as part of a command
+  line. Needs: server (ssh, holding the server's host key), mail (smtp).
+category: Engineering
+trigger: webhook
+# What a test runs on: a call as the monitoring tool makes it.
+sample:
+  service: orders-api
+  reason: No answer on /health for five minutes
+steps:
+  - name: ask
+    email:
+      credential: mail
+      to: oncall@example.com
+      subject: 'Restart {{ value.service }}?'
+      text: "{{ value.service }} looks stuck: {{ value.reason }}\n\nApprove or refuse the restart here (the link works once): {{ links.decide }}"
+  - name: decide
+    approval:
+      title: 'Restart {{ value.service }}?'
+      description: '{{ value.reason }}'
+      approve: Restart it
+      reject: Leave it
+      timeout: 30m
+      on_timeout: continue
+  - where: '{{ steps.decide.approved }}'
+  - name: restart
+    ssh:
+      credential: server
+      command: systemctl
+      args: [restart, '{{ value.service }}']
+      timeout: 2m
+      sample: { exit_code: 0, stdout: "", stderr: "" }
+  - name: state
+    ssh:
+      credential: server
+      command: systemctl
+      args: [is-active, '{{ value.service }}']
+      fail_on_exit: false
+      sample: { exit_code: 0, stdout: "active\n", stderr: "" }
+  - name: tell
+    email:
+      credential: mail
+      to: oncall@example.com
+      subject: '{{ value.service }} restarted: {{ TrimEnds(steps.state.stdout) }}'
+      text: '{{ value.service }} was restarted and is now {{ TrimEnds(steps.state.stdout) }}.'

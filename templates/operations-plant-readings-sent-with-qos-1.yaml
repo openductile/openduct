@@ -1,0 +1,39 @@
+format: 2
+name: Send plant readings to the central MQTT broker with QoS 1, so none are lost on a bad link
+description: >-
+  Each reading your site's machines give is made into one message for the central MQTT broker (HiveMQ, EMQX or any
+  other) - on plant/<site>, with the sensor, the value, its unit, when it was taken, a message id and a number that
+  counts up per site - and handed to a pipeline that publishes it with QoS 1. The pipeline moves on only once the
+  broker has confirmed each message, so a link that drops for an hour loses nothing: what was not confirmed is sent
+  again when it is back. QoS 1 can deliver a message twice; the message id lets the receiving side drop the repeat,
+  and a gap in the count tells it something is missing. Nothing is sent to a model. Needs: the readings on the
+  plant.readings topic, and a pipeline from plant.outgoing to your broker with qos 1 and topic "plant/{key}" (see the
+  MQTT connector).
+category: Operations
+trigger:
+  topic: { name: plant.readings, start: earliest }
+# What a test runs on: one reading as the site's collector writes it.
+sample:
+  site: lyon-2
+  machine: press-07
+  sensor: hydraulic-pressure
+  value: 182.4
+  unit: bar
+  taken_at: "2026-12-04T09:14:03.250Z"
+steps:
+  - name: count
+    javascript:
+      state: true
+      code: |
+        // A number per site that counts up, kept between runs, so the receiver can see a gap.
+        state.seq = state.seq || {};
+        state.seq[value.site] = (state.seq[value.site] || 0) + 1;
+        return { seq: state.seq[value.site] };
+  - name: message
+    set:
+      body: >-
+        {{ { id: sha256(site & ":" & machine & ":" & sensor & ":" & taken_at), seq: steps.count.seq, site: site,
+        machine: machine, sensor: sensor, value: value, unit: unit, taken_at: taken_at } }}
+  # The pipeline publishes it to plant/<site>, the topic's key.
+  - name: outgoing
+    topic: { name: plant.outgoing, key: "{{ site }}", value: "{{ steps.message.body }}" }

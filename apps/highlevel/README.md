@@ -60,9 +60,11 @@ A refusal fails the step in HighLevel's words (`message`, a text or a list).
 
 ## Tested
 
+Not run against a live account; tested against recorded exchanges.
+
 Recorded exchanges (`tests/`): those made from the descriptions' schemas, and by hand the opportunity search's last
 page, the sub-account's id from the credential, a contact made signed in with HighLevel, and refusals in HighLevel's
-words. Not run against a live HighLevel sub-account.
+words.
 
 ```sh
 openduct app check apps/highlevel --bar 80

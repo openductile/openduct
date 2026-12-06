@@ -1,0 +1,182 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Tavily: written by hand from Tavily's own API description,
+# https://docs.tavily.com/documentation/api-reference/openapi.json (Tavily Search and Extract API 1.0.0, OpenAPI
+# 3.0.3, fetched 2026-11-28; it states no licence, so every label and description here is in our own words), and its
+# API reference, https://docs.tavily.com/documentation/api-reference/introduction.
+app: tavily
+name: Tavily
+category: data
+description: "Web search made for AI steps: results with their text, an answer with its sources, pages read, sites crawled, and research reports."
+docs: "https://docs.tavily.com/documentation/api-reference/introduction"
+hosts: [api.tavily.com]
+base_url: "https://api.tavily.com"
+sign_in:
+  - id: tavily
+    label: "An API key"
+    fields:
+      - { name: api_key, label: "The API key (app.tavily.com; it starts tvly-)", secret: true }
+    headers: { Authorization: "Bearer {{ credential.api_key }}" }
+error: >-
+  status < 400 || !has(value.detail) ? null
+  : (type(value.detail) == map && has(value.detail.error) ? value.detail.error : string(value.detail))
+default_action: search
+actions:
+  search:
+    label: "Search the web"
+    description: "The best pages for a question or some words, each with its title, address, the part that answers, and how well it fits."
+    method: POST
+    path: /search
+    timeout: 60
+    inputs: &search_inputs
+      - { name: query, label: "What to search for", required: true }
+      - { name: max_results, label: "At most this many results", kind: number }
+      - { name: search_depth, label: "How hard to look: basic (by default), advanced (better, costs more), fast or ultra-fast" }
+      - { name: topic, label: "What kind: general (by default), news or finance" }
+      - { name: time_range, label: "Only pages of the last day, week, month or year" }
+      - { name: start_date, label: "Only pages published on or after this day, as 2026-11-01" }
+      - { name: end_date, label: "Only pages published on or before this day" }
+      - { name: include_domains, label: "Only these sites, as a list such as [example.com]", kind: list }
+      - { name: exclude_domains, label: "Never these sites, as a list", kind: list }
+      - { name: country, label: "Prefer pages of this country, as its name in lowercase such as australia" }
+      - { name: include_raw_content, label: "Give each page's whole text too", kind: boolean }
+    send: &search_send
+      query: "{{ input.query }}"
+      max_results: "{{ input.max_results }}"
+      search_depth: "{{ input.search_depth }}"
+      topic: "{{ input.topic }}"
+      time_range: "{{ input.time_range }}"
+      start_date: "{{ input.start_date }}"
+      end_date: "{{ input.end_date }}"
+      include_domains: "{{ input.include_domains }}"
+      exclude_domains: "{{ input.exclude_domains }}"
+      country: "{{ input.country }}"
+      include_raw_content: "{{ input.include_raw_content }}"
+    items: value.results
+    output: { title: text, url: text, content: text, score: number, raw_content: text, published_date: text, favicon: text }
+  answer:
+    label: "Answer a question from the web"
+    description: "Searches the web and writes a short answer to the question from what it finds, with the pages it came from."
+    method: POST
+    path: /search
+    timeout: 60
+    inputs:
+      - { name: query, label: "The question", required: true }
+      - { name: detail, label: "How full an answer: basic (by default) or advanced" }
+      - { name: max_results, label: "Read at most this many pages", kind: number }
+      - { name: search_depth, label: "How hard to look: basic (by default) or advanced" }
+      - { name: topic, label: "What kind: general (by default), news or finance" }
+      - { name: time_range, label: "Only pages of the last day, week, month or year" }
+      - { name: include_domains, label: "Only these sites, as a list", kind: list }
+      - { name: exclude_domains, label: "Never these sites, as a list", kind: list }
+    send:
+      query: "{{ input.query }}"
+      include_answer: "{{ has(input.detail) && input.detail != null ? input.detail : 'basic' }}"
+      max_results: "{{ input.max_results }}"
+      search_depth: "{{ input.search_depth }}"
+      topic: "{{ input.topic }}"
+      time_range: "{{ input.time_range }}"
+      include_domains: "{{ input.include_domains }}"
+      exclude_domains: "{{ input.exclude_domains }}"
+    result: "{'answer': value.answer, 'sources': value.results, 'request_id': value.request_id}"
+    output: { answer: text, sources: list, request_id: text }
+  read_pages:
+    label: "Read web pages"
+    description: "The text of one or more pages, by their addresses, as Markdown or plain text; those that could not be read are listed apart."
+    method: POST
+    path: /extract
+    timeout: 90
+    inputs:
+      - { name: urls, label: "The pages' addresses, as a list (up to 20)", required: true, kind: list }
+      - { name: query, label: "Keep the parts that fit this question best, rather than the whole page" }
+      - { name: extract_depth, label: "How hard to read: basic (by default) or advanced (tables, embedded content; costs more)" }
+      - { name: format, label: "As what: markdown (by default) or text" }
+      - { name: include_images, label: "List each page's pictures too", kind: boolean }
+    send:
+      urls: "{{ input.urls }}"
+      query: "{{ input.query }}"
+      extract_depth: "{{ input.extract_depth }}"
+      format: "{{ input.format }}"
+      include_images: "{{ input.include_images }}"
+    output: { results: list, failed_results: list, response_time: number, request_id: text }
+  crawl_site:
+    label: "Crawl a site"
+    description: "Follows a site's links from a starting page and gives the text of each page found, steered by plain words if given."
+    write: true
+    method: POST
+    path: /crawl
+    timeout: 180
+    inputs:
+      - &site_url { name: url, label: "The page to start from, such as docs.example.com", required: true }
+      - &instructions { name: instructions, label: "What to look for, in plain words (such as: the pages about pricing)" }
+      - &max_depth { name: max_depth, label: "How many links deep to go from the start", kind: number }
+      - &max_breadth { name: max_breadth, label: "How many links to follow from each page", kind: number }
+      - &limit { name: limit, label: "Stop after this many pages", kind: number }
+      - &select_paths { name: select_paths, label: "Only addresses whose path fits one of these patterns, as a list such as [/docs/.*]", kind: list }
+      - &exclude_paths { name: exclude_paths, label: "Never addresses whose path fits one of these patterns, as a list", kind: list }
+      - { name: extract_depth, label: "How hard to read each page: basic (by default) or advanced" }
+      - { name: format, label: "As what: markdown (by default) or text" }
+    send:
+      url: "{{ input.url }}"
+      instructions: "{{ input.instructions }}"
+      max_depth: "{{ input.max_depth }}"
+      max_breadth: "{{ input.max_breadth }}"
+      limit: "{{ input.limit }}"
+      select_paths: "{{ input.select_paths }}"
+      exclude_paths: "{{ input.exclude_paths }}"
+      extract_depth: "{{ input.extract_depth }}"
+      format: "{{ input.format }}"
+    items: value.results
+    output: { url: text, raw_content: text, favicon: text }
+  map_site:
+    label: "List a site's pages"
+    description: "Follows a site's links from a starting page and gives the addresses found - a map of the site, without the pages' text."
+    method: POST
+    path: /map
+    timeout: 180
+    inputs: [*site_url, *instructions, *max_depth, *max_breadth, *limit, *select_paths, *exclude_paths]
+    send:
+      url: "{{ input.url }}"
+      instructions: "{{ input.instructions }}"
+      max_depth: "{{ input.max_depth }}"
+      max_breadth: "{{ input.max_breadth }}"
+      limit: "{{ input.limit }}"
+      select_paths: "{{ input.select_paths }}"
+      exclude_paths: "{{ input.exclude_paths }}"
+    items: "value.results.map(u, {'url': u})"
+    output: { url: text }
+  start_research:
+    label: "Start a research report"
+    description: "Sets Tavily to research a question - many searches, sources read and weighed - and write a report with its sources; it takes minutes."
+    write: true
+    method: POST
+    path: /research
+    inputs:
+      - { name: input, label: "The question or task to research", required: true }
+      - { name: model, label: "How thorough: mini (narrow questions), pro (broad ones) or auto (by default)" }
+      - { name: citation_format, label: "How sources are cited: numbered (by default), mla, apa or chicago" }
+      - { name: output_length, label: "How long a report: short, standard or long" }
+      - { name: include_domains, label: "Only these sites, as a list", kind: list }
+      - { name: exclude_domains, label: "Never these sites, as a list", kind: list }
+    send:
+      input: "{{ input.input }}"
+      model: "{{ input.model }}"
+      citation_format: "{{ input.citation_format }}"
+      output_length: "{{ input.output_length }}"
+      include_domains: "{{ input.include_domains }}"
+      exclude_domains: "{{ input.exclude_domains }}"
+    output: { request_id: text, created_at: text, status: text, input: text, model: text }
+  get_research:
+    label: "Look up a research report"
+    description: "How a research report is coming on (pending, in_progress) and, once completed, the report and its sources."
+    method: GET
+    path: "/research/{{ input.request_id }}"
+    inputs:
+      - { name: request_id, label: "The id Start a research report gave", required: true }
+    output: { request_id: text, status: text, content: text, sources: list, created_at: text, response_time: number }
+  get_usage:
+    label: "Look up usage"
+    description: "The credits the key and the account have used this month, by kind of request, and their limits."
+    method: GET
+    path: /usage
+    output: { key: record, account: record }

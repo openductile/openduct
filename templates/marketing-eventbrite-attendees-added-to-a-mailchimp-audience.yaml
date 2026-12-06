@@ -1,0 +1,64 @@
+format: 2
+name: Add each Eventbrite attendee to your Mailchimp audience
+description: >-
+  Each time someone books on Eventbrite, every attendee on the order - not only the person who paid - is added to
+  your Mailchimp audience with their first name, last name and email, and nothing else from the order. They are
+  added as pending, so Mailchimp first sends them its confirmation email and only those who confirm get your
+  newsletters; set it to subscribed only when your Eventbrite order form asks for that consent. Someone already in
+  the audience is left as they are. Nothing is sent to a model. Needs: an Eventbrite credential called eventbrite, a
+  Mailchimp credential called mailchimp, and in Eventbrite a webhook for new orders sent to this workflow's address
+  (with its token: ?token=...).
+category: Marketing
+trigger:
+  # Left empty here: each workflow made from the template is given a token of its own.
+  webhook: { token: "" }
+# What a test runs on: an Eventbrite webhook as it is sent.
+sample:
+  config: { endpoint_url: "https://flows.harbourworks.example/w/eventbrite-orders", webhook_id: "4402110" }
+  api_url: "https://www.eventbriteapi.com/v3/orders/9001/"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the audience's id (Audience, Settings, Audience name and defaults) and how people
+      # are added (pending: Mailchimp asks them to confirm first).
+      audience_id: '{{ "a1b2c3d4e5" }}'
+      status: '{{ "pending" }}'
+  # Only orders, and only at Eventbrite's own address: the webhook is not signed, so its api_url is checked.
+  - where: >-
+      {{ IsMatch(Coalesce(value.api_url, ""), "^https://www[.]eventbriteapi[.]com/v3/orders/[0-9]+/?$") }}
+  - name: order
+    eventbrite:
+      action: get_order
+      credential: eventbrite
+      order_id: '{{ regex_extract(value.api_url, "/orders/([0-9]+)", 1) }}'
+    retry: { attempts: 3, wait: 30s }
+  # The order's attendees: those of its event changed since it was placed, with its id.
+  - name: attendees
+    eventbrite:
+      action: list_event_attendees
+      credential: eventbrite
+      event_id: "{{ steps.order.event_id }}"
+      changed_since: "{{ steps.order.created }}"
+    retry: { attempts: 3, wait: 30s }
+  # Each attendee's first name, last name and email - nothing more.
+  - name: people
+    set:
+      list: >-
+        {{ ForAll(Filter(Coalesce(steps.attendees, []) As a, And(a.order_id = steps.order.id, Not(a.cancelled), Not(a.refunded),
+        Not(IsBlank(a.profile.email)))) As a, pick(a.profile, "first_name", "last_name", "email")) }}
+  - name: added
+    for_each:
+      items: "{{ steps.people.list }}"
+      steps:
+        - name: member
+          mailchimp:
+            action: add_contact
+            credential: mailchimp
+            list_id: "{{ steps.settings.audience_id }}"
+            email: "{{ Lower(Trim(item.email)) }}"
+            status: "{{ steps.settings.status }}"
+            first_name: "{{ item.first_name }}"
+            last_name: "{{ item.last_name }}"
+          retry: { attempts: 3, wait: 30s }
+          # Someone already in the audience is refused by Mailchimp (Member Exists): they are left as they are.
+          on_error: continue

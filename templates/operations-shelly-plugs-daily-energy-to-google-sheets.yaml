@@ -1,0 +1,71 @@
+format: 2
+name: Each Shelly plug's energy use, logged day by day to a Google Sheet
+description: >-
+  Every night at 23:55 each Shelly plug or relay you list is asked for its energy counter over your local network,
+  and one row per device is added to a Google Sheet: the day, the month, the device, the kilowatt-hours it used that
+  day and its counter. A month's use per device is then one pivot table or SUMIFS away - the fridge, the server
+  cupboard, the heat pump - with no cloud account. A device that does not answer gets a row saying so; a counter
+  that went back (the device restarted) counts from zero. The first night only notes the counters. For Shelly's
+  second-generation devices and later (Plus, Pro, Gen3, Gen4), without a password on their local API. Nothing is
+  sent to a model. Needs: OpenDuct allowed to reach your local network (--allow-private-network), and a Google Sheets
+  sign-in called sheets with a sheet named Energy.
+category: Operations
+trigger:
+  schedule: { every: day, at: "23:55", timezone: Europe/Vienna }
+sample:
+  scheduled_at: "2026-12-04T22:55:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: each device's name and its address on your network.
+      devices: >-
+        {{ [{ name: "Fridge", address: "http://192.168.1.31" },
+            { name: "Server cupboard", address: "http://192.168.1.32" },
+            { name: "Heat pump", address: "http://192.168.1.40" }] }}
+      spreadsheet: '{{ "your-spreadsheet-id" }}'
+      time_zone: '{{ "Europe/Vienna" }}'
+  - name: read
+    for_each:
+      items: "{{ steps.settings.devices }}"
+      steps:
+        - name: status
+          http:
+            url: '{{ item.address & "/rpc/Switch.GetStatus?id=0" }}'
+            timeout: 10s
+            fail_on_status: true
+            sample: { id: 0, source: init, output: true, apower: 82.4, voltage: 231.6, current: 0.41, aenergy: { total: 15862.481, by_minute: [1372.4, 1369.8, 1371.1], minute_ts: 1796511300 }, temperature: { tC: 31.2, tF: 88.2 } }
+          retry: { attempts: 2, wait: 30s }
+          on_error: continue
+  - name: day
+    javascript:
+      state: true
+      code: |
+        // Each device's counter last night, kept between runs (Wh).
+        const last = (state && state.last) || {};
+        const rows = steps.settings.devices.map((d, i) => {
+          const r = steps.read[i] || {};
+          const s = (r.status && r.status.body) || r.status || {};
+          const total = s.aenergy && typeof s.aenergy.total === "number" ? s.aenergy.total : null;
+          if (total === null) return { name: d.name, offline: true };
+          const before = last[d.name];
+          const used = before == null ? null : (total >= before ? total - before : total);
+          last[d.name] = total;
+          return { name: d.name, offline: false, energy_wh_today: used, total_wh: total };
+        });
+        state.last = last;
+        return { rows };
+  - name: rows
+    set:
+      list: >-
+        {{ ForAll(Filter(steps.day.rows As r, Or(r.offline, Not(IsBlank(r.energy_wh_today)))) As r,
+        [format_time(scheduled_at, "%Y-%m-%d", steps.settings.time_zone), format_time(scheduled_at, "%Y-%m", steps.settings.time_zone), r.name,
+         If(r.offline, "", Round(r.energy_wh_today / 1000, 2)), If(r.offline, "", Round(r.total_wh / 1000, 2)), If(r.offline, "did not answer", "")]) }}
+  - where: "{{ CountRows(steps.rows.list) > 0 }}"
+  - name: logged
+    google_sheets:
+      action: add_rows
+      credential: sheets
+      spreadsheet_id: "{{ steps.settings.spreadsheet }}"
+      sheet: Energy
+      rows: "{{ steps.rows.list }}"
+    retry: { attempts: 3, wait: 1m }

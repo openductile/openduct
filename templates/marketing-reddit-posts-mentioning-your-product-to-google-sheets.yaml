@@ -1,0 +1,65 @@
+format: 2
+name: Collect Reddit posts that mention your product in a Google Sheet
+description: >-
+  Reddit is searched every 15 minutes for new posts that name your product, in every community or the ones you
+  choose. Each post that really does name it - in its title or its text, as a whole word - gets a row in your sheet:
+  when, the community, the title, the opening of its text, its score and comments, and a link, so marketing and
+  support can read them in one place and answer where it helps. Posts by your own accounts are left out. Nothing is
+  sent to a model. Needs: a Reddit credential called reddit, and a Google Sheets credential called google_sheets.
+  Before you use it: reading Reddit this way falls under Reddit's Data API terms - commercial use needs Reddit's
+  agreement, and its content may not be used to train a model without it. Check them first.
+category: Marketing
+trigger:
+  # The search: your product's name in quotes finds it as a phrase.
+  reddit: { when: new_search_post, credential: reddit, q: '"Lumen Lamps"' }
+# What a test runs on: a post as this trigger gives it.
+sample:
+  id: 1h9aa02
+  name: t3_1h9aa02
+  title: "Best desk lamp under $100?"
+  author: deskfan
+  subreddit: battlestations
+  selftext: "Thinking of Lumen Lamps or a BenQ. The Lumen one dims lower, but I read it flickers - anyone?"
+  url: https://www.reddit.com/r/battlestations/comments/1h9aa02/
+  permalink: /r/battlestations/comments/1h9aa02/
+  created_utc: 1796280000
+  score: 12
+  num_comments: 9
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the names that count as a mention, your own Reddit accounts, the communities to keep
+      # (all when empty, without r/), your time zone, and the spreadsheet (its id, in its address) and tab.
+      names: '{{ ["Lumen Lamps", "LumenLamps"] }}'
+      own: '{{ ["lumenlamps_official"] }}'
+      communities: '{{ [] }}'
+      zone: '{{ "Europe/London" }}'
+      spreadsheet: '{{ "1MentionsSheetId" }}'
+      tab: '{{ "Reddit" }}'
+  - name: check
+    javascript: |
+      const s = steps.settings;
+      const text = (value.title || "") + "\n" + (value.selftext || "");
+      const esc = (n) => String(n).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const named = s.names.some((n) => new RegExp("(^|[^\\p{L}\\p{N}])" + esc(n) + "($|[^\\p{L}\\p{N}])", "iu").test(text));
+      const own = s.own.map((x) => String(x).toLowerCase()).includes(String(value.author || "").toLowerCase());
+      const only = s.communities.map((x) => String(x).replace(/^r\//i, "").toLowerCase());
+      const place = only.length === 0 || only.includes(String(value.subreddit || "").toLowerCase());
+      const body = String(value.selftext || "").replace(/\s+/g, " ").trim();
+      return { keep: named && !own && place, opening: body.length > 300 ? body.slice(0, 300).replace(/\s+\S*$/, "") + "…" : body };
+  - where: "{{ steps.check.keep }}"
+  - name: row
+    google_sheets:
+      action: add_row
+      credential: google_sheets
+      spreadsheet_id: "{{ steps.settings.spreadsheet }}"
+      sheet: "{{ steps.settings.tab }}"
+      values:
+        - '{{ format_time(from_unix(created_utc), "%Y-%m-%d %H:%M", steps.settings.zone) }}'
+        - '{{ "r/" & subreddit }}'
+        - "{{ title }}"
+        - "{{ steps.check.opening }}"
+        - "{{ score }}"
+        - "{{ num_comments }}"
+        - '{{ "https://www.reddit.com" & permalink }}'
+    retry: { attempts: 3, wait: 1m }

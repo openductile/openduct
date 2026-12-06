@@ -1,0 +1,97 @@
+format: 2
+name: The cheapest carrier for each parcel, rates asked of UPS, FedEx and USPS at once
+description: >-
+  Your order desk or packing station sends each parcel to this workflow's address - where it goes, its weight and
+  size, and how many days it may take - and gets back the cheapest way to send it within those days: the carrier,
+  the service, the price on your own accounts and the expected delivery day, with the next best options beside it.
+  UPS, FedEx and USPS are each asked for every service they offer; a carrier that does not answer is left out instead
+  of holding the parcel up, and USPS is asked only for parcels within the US. Nothing is bought here: the answer
+  says which label to buy. Nothing is sent to a model. Needs: a UPS credential called ups, a FedEx credential called
+  fedex, and a USPS credential called usps.
+category: Operations
+trigger:
+  # Left empty here: each workflow made from the template is given a token of its own.
+  webhook: { token: "" }
+# What a test runs on: a parcel as the order desk sends it.
+sample:
+  order: "1442"
+  ship_to: { name: Ana Berg, address1: 9 Elm St, address2: Apt 4, city: Denver, state: CO, postal_code: "80202", country: US, residential: true }
+  weight_lb: 2.5
+  dimensions: { length: 10, width: 8, height: 4 }
+  max_days: 3
+steps:
+  - name: settings
+    set:
+      # Change these to your own: where your parcels leave from, and the days a parcel may take when none are given.
+      ship_from: '{{ {name: "Shop Example", phone: "+13035550100", address1: "120 Market St", city: "Atlanta", state: "GA", postal_code: "30303", country: "US"} }}'
+      max_days: "{{ 5 }}"
+  - where: '{{ And(Not(IsBlank(value.ship_to.postal_code)), Value(Coalesce(value.weight_lb, 0)) > 0) }}'
+  - name: parcel
+    set:
+      max_days: "{{ Coalesce(value.max_days, steps.settings.max_days) }}"
+      size: '{{ {length: RoundUp(Value(Coalesce(value.dimensions.length, 6)), 0), width: RoundUp(Value(Coalesce(value.dimensions.width, 4)), 0), height: RoundUp(Value(Coalesce(value.dimensions.height, 2)), 0), unit: "IN"} }}'
+      domestic: '{{ And(Upper(Coalesce(value.ship_to.country, "US")) = "US", steps.settings.ship_from.country = "US") }}'
+  - name: ups_rates
+    ups:
+      action: get_rates
+      credential: ups
+      ship_from: "{{ steps.settings.ship_from }}"
+      ship_to: "{{ value.ship_to }}"
+      weight: "{{ value.weight_lb }}"
+      weight_unit: LBS
+      dimensions: "{{ steps.parcel.size }}"
+      reference: '{{ "Order " & value.order }}'
+    retry: { attempts: 3, wait: 30s }
+    on_error: continue
+  - name: fedex_rates
+    fedex:
+      action: get_rates
+      credential: fedex
+      ship_from: "{{ steps.settings.ship_from }}"
+      ship_to: "{{ value.ship_to }}"
+      weight: "{{ value.weight_lb }}"
+      weight_unit: LB
+      dimensions: "{{ steps.parcel.size }}"
+    retry: { attempts: 3, wait: 30s }
+    on_error: continue
+  - name: usps_check
+    if:
+      when: "{{ steps.parcel.domestic }}"
+      then:
+        - name: usps_rates
+          usps:
+            action: get_rates
+            credential: usps
+            from_zip: "{{ steps.settings.ship_from.postal_code }}"
+            to_zip: "{{ value.ship_to.postal_code }}"
+            weight: "{{ value.weight_lb }}"
+            dimensions: "{{ steps.parcel.size }}"
+          retry: { attempts: 3, wait: 30s }
+          on_error: continue
+  # Gather: every carrier's options in one list; a carrier that failed gives no price and drops out.
+  - name: gathered
+    set:
+      rates: '{{ Filter(Flatten([steps.ups_rates, steps.fedex_rates, Coalesce(steps.usps_rates, [])]), And(Not(IsBlank(amount)), Not(IsBlank(days)))) }}'
+  - name: pick
+    set:
+      in_time: "{{ Sort(Filter(steps.gathered.rates, days <= steps.parcel.max_days), amount) }}"
+  - name: answer
+    if:
+      when: "{{ CountRows(steps.pick.in_time) > 0 }}"
+      then:
+        - name: best
+          respond:
+            status: 200
+            body:
+              order: "{{ value.order }}"
+              cheapest: '{{ With({r: First(steps.pick.in_time)}, {carrier: r.carrier, service: r.service, service_name: r.service_name, amount: r.amount, currency: r.currency, days: r.days, delivery_date: r.delivery_date}) }}'
+              next_best: '{{ ForAll(FirstN(LastN(steps.pick.in_time, CountRows(steps.pick.in_time) - 1), 3) As o, {carrier: o.carrier, service_name: o.service_name, amount: o.amount, days: o.days}) }}'
+              carriers_answered: '{{ Distinct(ForAll(steps.gathered.rates As g, g.carrier), Value) }}'
+      else:
+        - name: none
+          respond:
+            status: 200
+            body:
+              order: "{{ value.order }}"
+              cheapest: "{{ Blank() }}"
+              reason: '{{ If(CountRows(steps.gathered.rates) = 0, "No carrier answered: check the credentials and the address.", "No service delivers within " & Text(steps.parcel.max_days) & If(steps.parcel.max_days = 1, " day", " days") & "; the fastest takes " & Text(Min(steps.gathered.rates, days)) & ".") }}'

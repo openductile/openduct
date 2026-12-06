@@ -1,3 +1,4 @@
+format: 2
 name: Expense receipts from a phone photo
 description: >-
   Staff photograph a receipt and send it with a short form. OCR.space reads the photo, a model pulls out the shop,
@@ -30,7 +31,7 @@ steps:
   - name: photo
     convert:
       format: base64
-      base64: value.receipt.base64
+      base64: '{{ value.receipt.base64 }}'
       name: "{{ value.receipt.name }}"
   - name: ocr
     http:
@@ -38,7 +39,7 @@ steps:
       url: https://api.ocr.space/parse/image
       credential: ocr_space
       multipart:
-        file: { file: steps.photo }
+        file: { file: '{{ steps.photo }}' }
         OCREngine: "2"
         scale: "true"
         isTable: "true"
@@ -49,7 +50,7 @@ steps:
     retry: { attempts: 3, wait: 15s }
   - name: unreadable
     if:
-      when: steps.ocr.body.IsErroredOnProcessing == true || size(steps.ocr.body.ParsedResults) == 0
+      when: '{{ Or(steps.ocr.body.IsErroredOnProcessing = true, Len(steps.ocr.body.ParsedResults) = 0) }}'
       then:
         - stop: { error: "OCR.space could not read the receipt from {{ value.email }}: {{ steps.ocr.body.ErrorMessage }}" }
   - name: receipt
@@ -71,7 +72,7 @@ steps:
     retry: { attempts: 3, wait: 10s }
   - name: share
     if:
-      when: size(steps.folder) > 0
+      when: '{{ Len(steps.folder) > 0 }}'
       then:
         - name: shared
           google_drive:
@@ -83,7 +84,7 @@ steps:
           retry: { attempts: 3, wait: 10s }
   - name: big
     if:
-      when: steps.receipt.json.total != null && steps.receipt.json.total > 250
+      when: '{{ And(steps.receipt.json.total <> Blank(), steps.receipt.json.total > 250) }}'
       then:
         - name: ask_finance
           email:
@@ -101,8 +102,9 @@ steps:
   - name: status
     set:
       text: >-
-        steps.receipt.json.total == null || steps.receipt.json.total <= 250 ? 'under the limit'
-        : steps.decide.approved == true ? 'approved' : steps.decide.timed_out == true ? 'no answer in time' : 'rejected'
+        {{ If(Or(steps.receipt.json.total = Blank(), steps.receipt.json.total <= 250), "under the limit",
+        If(steps.decide.approved = true, "approved", If(steps.decide.timed_out = true, "no answer in time",
+        "rejected"))) }}
   - name: log
     google_sheets:
       action: add_row

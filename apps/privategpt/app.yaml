@@ -1,0 +1,145 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# PrivateGPT: written by hand from PrivateGPT's own documentation (https://docs.privategpt.dev, read 2026-12-04):
+# API Reference (authentication), Ingestion, and the reference pages Ingest Content (POST /v1/artifacts/ingest),
+# List Ingested Documents (GET /v1/artifacts/list), Delete Ingested Document (POST /v1/artifacts/delete), Retrieve
+# Chunks using Semantic, Keyword, or Hybrid Search (POST /v1/primitives/search) and Messages (POST /v1/messages, its
+# semantic_search_v1 tool over ingested documents). The sign-in check is its source's (zylon-ai/private-gpt:
+# private_gpt/server/utils/auth.py): the Authorization header must equal server.auth.secret. Labels are our own words.
+format: 2
+app: privategpt
+name: PrivateGPT
+category: ai
+description: "Documents kept in your own PrivateGPT - added as text, from an address or as a file - searched by meaning, and questions answered from them by its own model."
+docs: https://docs.privategpt.dev/api-reference/api-reference
+base_url_field: url
+sign_in:
+  - id: privategpt
+    label: "Your PrivateGPT's address"
+    fields:
+      - { name: url, label: "Your PrivateGPT's address, such as http://privategpt.office.example:8080" }
+      - { name: authorization, label: "The Authorization header its settings ask for (server.auth.secret, such as Basic ...), when its sign-in is on", secret: true, optional: true }
+    headers: { Authorization: "{{ credential.authorization }}" }
+# FastAPI's refusals: {detail: "..."} or {detail: [{loc, msg, type}]}.
+error: >-
+  status >= 400 && type(value) == map && 'detail' in value
+  ? (type(value.detail) == string ? value.detail : (type(value.detail) == list && size(value.detail) > 0 && type(value.detail[0]) == map && 'msg' in value.detail[0] ? string(value.detail[0].msg) : 'PrivateGPT refused it'))
+  : null
+default_action: search
+actions:
+  ingest:
+    label: Add a document
+    description: >-
+      A document put into a collection: plain text, a file's address PrivateGPT downloads, or a file as Base64 (PDF,
+      Word, PowerPoint, Markdown, CSV and more). It is cut into pieces and kept by meaning; adding one with the same id
+      again replaces nothing - remove the old one first.
+    write: true
+    method: POST
+    path: /v1/artifacts/ingest
+    timeout: 300
+    inputs:
+      - { name: artifact, label: "An id of your own for it, unique in the collection (such as handbook/leave-policy.pdf)", required: true }
+      - { name: text, label: "Its text" }
+      - { name: url, label: "Or an address PrivateGPT downloads it from" }
+      - { name: file_base64, label: "Or the file itself, as Base64 (an extract step's base64)" }
+      - { name: file_name, label: "Its file name with the extension, such as leave-policy.pdf (needed with metadata)" }
+      - &collection { name: collection, label: "The collection (pgpt_collection when empty)" }
+      - { name: metadata, label: "Details kept with it, such as {folder: Policies, owner: HR}", kind: record }
+    send:
+      artifact: "{{ input.artifact }}"
+      collection: "{{ input.collection }}"
+      input:
+        type: '{{ If(Not(IsBlank(input.text)), "text", If(Not(IsBlank(input.url)), "uri", "file")) }}'
+        value: "{{ Coalesce(input.text, input.url, input.file_base64) }}"
+      metadata: '{{ If(IsBlank(input.file_name), If(IsBlank(input.metadata), Blank(), input.metadata), Patch(Coalesce(input.metadata, {}), { file_name: input.file_name })) }}'
+    result: "size(value.data) > 0 ? value.data[0] : {}"
+    output: { artifact: text, object: text, doc_metadata: record }
+  list_documents:
+    label: List documents
+    description: The documents of a collection, each with its id and the details kept with it (its file name).
+    method: GET
+    path: /v1/artifacts/list
+    inputs: [*collection]
+    query: { collection: '{{ Coalesce(input.collection, "pgpt_collection") }}' }
+    items: value.data
+    output: { artifact: text, object: text, doc_metadata: record }
+  delete_document:
+    label: Remove a document
+    description: A document and every piece of it taken out of a collection.
+    write: true
+    method: POST
+    path: /v1/artifacts/delete
+    inputs:
+      - { name: artifact, label: "The document's id", required: true }
+      - *collection
+    send:
+      collection: '{{ Coalesce(input.collection, "pgpt_collection") }}'
+      artifact: "{{ input.artifact }}"
+    result: "{'deleted': true}"
+    output: { deleted: boolean }
+  search:
+    label: Find passages by meaning
+    description: >-
+      The passages of a collection's documents closest in meaning to a question, best first, each with its score
+      (higher is closer), its document's id and file name, and - when asked - the passages just before and after it.
+    method: POST
+    path: /v1/primitives/search
+    inputs:
+      - { name: text, label: "The question or words to look for", required: true }
+      - *collection
+      - { name: artifacts, label: "Only these documents (their ids)", kind: list }
+      - { name: limit, label: "At most this many passages (10 when empty, up to 100)", kind: number }
+      - { name: score_threshold, label: "Only passages scoring at least this (0 to 1)", kind: number }
+      - { name: expand, label: "Give the passages before and after each one too", kind: boolean }
+    send:
+      type: semantic_search
+      text: "{{ input.text }}"
+      context_filter:
+        collection: '{{ Coalesce(input.collection, "pgpt_collection") }}'
+        artifacts: "{{ If(IsBlank(input.artifacts), Blank(), input.artifacts) }}"
+      limit: "{{ input.limit }}"
+      score_threshold: "{{ input.score_threshold }}"
+      expand: "{{ input.expand }}"
+    items: >-
+      has(value.data) ? value.data.map(c, {
+        'text': c.text, 'score': c.score,
+        'artifact': has(c.document) && has(c.document.artifact) ? c.document.artifact : null,
+        'file_name': has(c.document) && has(c.document.doc_metadata) && c.document.doc_metadata != null && has(c.document.doc_metadata.file_name) ? c.document.doc_metadata.file_name : null,
+        'metadata': has(c.document) && has(c.document.doc_metadata) ? c.document.doc_metadata : null,
+        'previous_texts': has(c.previous_texts) ? c.previous_texts : [],
+        'next_texts': has(c.next_texts) ? c.next_texts : []}) : []
+    output: { text: text, score: number, artifact: text, file_name: text, metadata: record, previous_texts: list, next_texts: list }
+  ask:
+    label: Ask about the documents
+    description: >-
+      A question answered by PrivateGPT's own model, which searches the collection's documents as it answers (its
+      semantic search tool). Gives the answer's text and every block of the answer as PrivateGPT gave it.
+    write: true
+    method: POST
+    path: /v1/messages
+    timeout: 300
+    inputs:
+      - { name: question, label: The question, required: true }
+      - *collection
+      - { name: artifacts, label: "Only these documents (their ids)", kind: list }
+      - { name: model, label: "The model or alias (its default when empty)" }
+      - { name: system, label: "How to answer, such as: Answer in two sentences, from the documents only." }
+      - { name: max_tokens, label: "The longest answer, in tokens (1024 when empty)", kind: number }
+    send:
+      model: '{{ Coalesce(input.model, "default") }}'
+      max_tokens: "{{ Coalesce(input.max_tokens, 1024) }}"
+      system: "{{ input.system }}"
+      messages: ['{{ { role: "user", content: input.question } }}']
+      tools:
+        - name: search_docs
+          type: semantic_search_v1
+          context:
+            - type: ingested_artifact
+              context_filter:
+                collection: '{{ Coalesce(input.collection, "pgpt_collection") }}'
+                artifacts: "{{ If(IsBlank(input.artifacts), Blank(), input.artifacts) }}"
+    result: >-
+      {'answer': has(value.content) ? value.content.filter(b, type(b) == map && has(b.type) && b.type == 'text').map(b, b.text).join('') : '',
+       'content': has(value.content) ? value.content : [], 'stop_reason': has(value.stop_reason) ? value.stop_reason : null,
+       'model': has(value.model) ? value.model : null}
+    output: { answer: text, content: list, stop_reason: text, model: text }

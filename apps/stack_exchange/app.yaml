@@ -1,0 +1,150 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Stack Exchange, written by hand from the Stack Exchange API's own documentation, version 2.3
+# (https://api.stackexchange.com/docs, read 2026-12-05): advanced search, questions and their answers, sites, the
+# common wrapper, errors, throttles, authentication and its terms of use.
+format: 2
+app: stack_exchange
+name: Stack Exchange
+category: development
+description: Questions and answers of Stack Overflow and the other Stack Exchange sites - search them, read a question and its answers.
+docs: "https://api.stackexchange.com/docs"
+hosts: [api.stackexchange.com]
+base_url: "https://api.stackexchange.com/2.3"
+sign_in:
+  - id: stack_exchange
+    label: "No key (the address's small daily allowance), or an app key from Stack Apps (10,000 requests a day)"
+    fields:
+      - { name: key, label: "The key Stack Apps shows for your registered app (none: the address's allowance)", secret: true, optional: true }
+    # The key goes in the Authorization header (the API's authentication page, June 2025); with none, nothing is sent.
+    # The API packs its answers; OpenDuct asks for them packed and reads them unpacked: no Accept-Encoding of its own.
+    headers:
+      Authorization: '{{ If(IsBlank(credential.key), Blank(), "Bearer " & credential.key) }}'
+# Every refusal is a 400 (or 401 to 503 by its kind) with error_id, error_name and error_message on the wrapper.
+error: "type(value) == map && has(value.error_message) ? value.error_message + ' (' + value.error_name + ')' : null"
+default_action: search
+actions:
+  search:
+    label: "Search questions"
+    description: >-
+      Questions on Stack Overflow (or another Stack Exchange site) that match the words given, each with its text,
+      tags, link, score and answers: the newest first unless asked otherwise, asked since a time, with a tag, answered
+      or not. Up to 100 a page, five pages.
+    method: GET
+    path: /search/advanced
+    inputs:
+      - { name: q, label: "The words to look for, in the title or the text" }
+      - { name: site, label: "Which site: stackoverflow (by default), superuser, serverfault, or another's name in its address" }
+      - { name: tagged, label: "Only with one of these tags, separated by ;" }
+      - { name: title, label: "Words its title must hold" }
+      - { name: since, label: "Only those asked since this time (seconds since 1970)", kind: number }
+      - { name: until, label: "Only those asked before this time (seconds since 1970)", kind: number }
+      - { name: accepted, label: "Only those with an accepted answer (true), or only those without (false)", kind: boolean }
+      - { name: closed, label: "Only closed ones (true), or only open ones (false)", kind: boolean }
+      - { name: min_answers, label: "Only those with at least this many answers", kind: number }
+      - { name: sort, label: "Order: creation (the newest first, by default), activity, votes or relevance" }
+      - { name: page_size, label: "How many a page (30 by default, up to 100)", kind: number }
+    query:
+      site: '{{ Coalesce(input.site, "stackoverflow") }}'
+      q: "{{ input.q }}"
+      tagged: "{{ input.tagged }}"
+      title: "{{ input.title }}"
+      fromdate: "{{ input.since }}"
+      todate: "{{ input.until }}"
+      accepted: "{{ input.accepted }}"
+      closed: "{{ input.closed }}"
+      answers: "{{ input.min_answers }}"
+      sort: '{{ Coalesce(input.sort, "creation") }}'
+      order: desc
+      filter: withbody
+      pagesize: '{{ If(IsBlank(input.page_size), 30, Min(input.page_size, 100)) }}'
+    items: value.items
+    next: "value.has_more ? {'page': string((page == null ? 1 : int(page.page)) + 1)} : null"
+    max_pages: 5
+    output:
+      question_id: number
+      title: text
+      body: text
+      link: text
+      tags: list
+      owner: record
+      is_answered: boolean
+      answer_count: number
+      accepted_answer_id: number
+      score: number
+      view_count: number
+      creation_date: number
+      last_activity_date: number
+      closed_reason: text
+      content_license: text
+  get_questions:
+    label: "Read questions"
+    description: "Up to 100 questions by their ids, each with its text, tags, link, score and answers count."
+    method: GET
+    path: "/questions/{{ input.ids }}"
+    inputs:
+      - { name: ids, label: "The questions' ids (the number in each one's address), separated by ;", required: true }
+      - { name: site, label: "Which site: stackoverflow (by default), or another's name in its address" }
+    query:
+      site: '{{ Coalesce(input.site, "stackoverflow") }}'
+      filter: withbody
+      pagesize: "100"
+    items: value.items
+    output:
+      question_id: number
+      title: text
+      body: text
+      link: text
+      tags: list
+      owner: record
+      is_answered: boolean
+      answer_count: number
+      accepted_answer_id: number
+      score: number
+      view_count: number
+      creation_date: number
+      last_activity_date: number
+      closed_reason: text
+  list_answers:
+    label: "Read a question's answers"
+    description: "The answers to a question, the highest scored first: each one's text, score, and whether the asker accepted it."
+    method: GET
+    path: "/questions/{{ input.id }}/answers"
+    inputs:
+      - { name: id, label: "The question's id (the number in its address)", required: true }
+      - { name: site, label: "Which site: stackoverflow (by default), or another's name in its address" }
+    query:
+      site: '{{ Coalesce(input.site, "stackoverflow") }}'
+      sort: votes
+      order: desc
+      filter: withbody
+      pagesize: "100"
+    items: value.items
+    next: "value.has_more ? {'page': string((page == null ? 1 : int(page.page)) + 1)} : null"
+    max_pages: 3
+    output:
+      answer_id: number
+      question_id: number
+      body: text
+      score: number
+      is_accepted: boolean
+      owner: record
+      creation_date: number
+      last_activity_date: number
+      content_license: text
+  list_sites:
+    label: "List the sites"
+    description: "Every site of the network, with the name to give a step's site (api_site_parameter), its address and who it is for."
+    method: GET
+    path: /sites
+    query: { pagesize: "500" }
+    items: value.items
+    next: "value.has_more ? {'page': string((page == null ? 1 : int(page.page)) + 1)} : null"
+    max_pages: 3
+    output:
+      name: text
+      api_site_parameter: text
+      site_url: text
+      audience: text
+      site_type: text
+      site_state: text

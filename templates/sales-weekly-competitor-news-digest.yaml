@@ -1,3 +1,4 @@
+format: 2
 name: A weekly digest of your competitors in the news
 description: >-
   Every Monday at 7:30, asks NewsAPI for the last week's articles naming your competitors, drops the same story
@@ -15,14 +16,14 @@ steps:
   - name: watch
     set:
       # Your competitors, as the press names them.
-      names: "['Acme Analytics', 'Northwind Data', 'Globex Cloud']"
-      since: "string(timestamp(value.scheduled_at) - duration('168h')).substring(0, 10)"
+      names: '{{ ["Acme Analytics", "Northwind Data", "Globex Cloud"] }}'
+      since: '{{ Mid(Text(DateAdd(DateTimeValue(value.scheduled_at), -168, "hours")), 1, 10) }}'
   - name: news
     http:
       url: https://newsapi.org/v2/everything
       credential: newsapi
       query:
-        q: "{{ steps.watch.names.map(n, '\"' + n + '\"').join(' OR ') }}"
+        q: '{{ Concat(ForAll(steps.watch.names As n, (("""" & n) & """")), Value, " OR ") }}'
         from: "{{ steps.watch.since }}"
         language: en
         sortBy: publishedAt
@@ -62,10 +63,10 @@ steps:
           .slice(0, 3);
         if (mine.length === 0) continue;
         count += mine.length;
-        sections.push(`*${name}*\n` + mine.map(s => `- ${s.title} (${s.sources.size} source${s.sources.size > 1 ? "s" : ""})\n  ${s.url}`).join("\n"));
+        sections.push("*" + name + "*\n" + mine.map(s => "- " + s.title + " (" + s.sources.size + " source" + (s.sources.size > 1 ? "s" : "") + ")\n  " + s.url).join("\n"));
       }
       return { count, text: sections.join("\n\n") };
-  - where: steps.digest.count > 0
+  - where: '{{ steps.digest.count > 0 }}'
   - name: slack
     slack:
       action: send
@@ -79,5 +80,5 @@ steps:
       credential: gmail
       to: leadership@example.com
       subject: "Competitors in the news, week of {{ steps.watch.since }}"
-      text: "{{ steps.digest.count }} stories this week.\n\n{{ steps.digest.text.replace('*', '') }}"
+      text: "{{ steps.digest.count }} stories this week.\n\n{{ Substitute(steps.digest.text, \"*\", \"\") }}"
     retry: { attempts: 3, wait: 15s }

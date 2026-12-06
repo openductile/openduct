@@ -1,0 +1,69 @@
+format: 2
+name: Old messages cleared from a bot's Zulip channel after 30 days
+description: >-
+  Each night, the messages your bots post in a Zulip channel - monitoring alerts, build results, order pings - are
+  deleted once they are older than 30 days, so the channel stays readable and searching it finds what matters now.
+  Only the bots you name are cleared: anything a person wrote stays, whenever it was written. Up to 400 messages
+  a bot a night; a backlog clears over a few nights. A short note says how many went. Nothing is sent to a model.
+  Needs: a Zulip credential called zulip of an administrator (or of a user allowed to delete any message).
+category: Productivity
+trigger:
+  schedule: { every: day, at: "03:30", timezone: Europe/Berlin }
+sample:
+  scheduled_at: "2026-12-05T02:30:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the channel, the bots whose messages are cleared (their email addresses, under
+      # Settings > Bots), how many days they stay, and a topic for the night's note (empty for no note).
+      channel: '{{ "alerts" }}'
+      bots: '{{ ["alerts-bot@example.zulipchat.com", "ci-bot@example.zulipchat.com"] }}'
+      keep_days: "{{ 30 }}"
+      note_topic: '{{ "housekeeping" }}'
+  - name: bots
+    for_each:
+      items: "{{ steps.settings.bots }}"
+      steps:
+        # A bot's oldest messages in the channel, the oldest first.
+        - name: oldest
+          zulip:
+            action: list_messages
+            credential: zulip
+            channel: "{{ steps.settings.channel }}"
+            sender: "{{ item }}"
+            anchor: oldest
+            num_before: 0
+            num_after: 1000
+          retry: { attempts: 3, wait: 1m }
+        - name: old
+          set:
+            ids: >-
+              {{ FirstN(ForAll(Filter(Coalesce(steps.oldest, []), And(Lower(sender_email) = Lower(item),
+              diff_time(Now(), from_unix(timestamp), "days") > steps.settings.keep_days)) As m, m.id), 400) }}
+        - name: removed
+          for_each:
+            items: "{{ steps.old.ids }}"
+            steps:
+              - name: gone
+                zulip: { action: delete_message, credential: zulip, message_id: "{{ item }}" }
+                retry: { attempts: 3, wait: 30s }
+                on_error: continue
+        - name: counted
+          set:
+            bot: "{{ item }}"
+            deleted: "{{ CountRows(Filter(Coalesce(steps.removed, []), IsBlank(gone.error))) }}"
+            failed: "{{ CountRows(Filter(Coalesce(steps.removed, []), Not(IsBlank(gone.error)))) }}"
+  - name: totals
+    set:
+      deleted: "{{ Sum(ForAll(steps.bots As b, b.counted.deleted), Value) }}"
+      failed: "{{ Sum(ForAll(steps.bots As b, b.counted.failed), Value) }}"
+  - where: '{{ And(Not(IsBlank(steps.settings.note_topic)), steps.totals.deleted + steps.totals.failed > 0) }}'
+  - zulip:
+      action: send_message
+      credential: zulip
+      channel: "{{ steps.settings.channel }}"
+      topic: "{{ steps.settings.note_topic }}"
+      content: >-
+        {{ "Cleared " & Text(steps.totals.deleted) & If(steps.totals.deleted = 1, " bot message", " bot messages") & " older than " &
+        Text(steps.settings.keep_days) & " days." & If(steps.totals.failed > 0, " " & Text(steps.totals.failed) & " could not be deleted - check the credential may delete any message.", "") }}
+    retry: { attempts: 3, wait: 30s }

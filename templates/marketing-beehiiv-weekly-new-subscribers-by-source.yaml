@@ -1,0 +1,57 @@
+format: 2
+name: "Your beehiiv growth each week: new subscribers by source"
+description: >-
+  Every Monday morning, a Google Sheet gets one row for each place your newsletter's new subscribers came from in the
+  last seven days - Instagram, your website, a referral, a podcast, an ad - with how many came from each and their
+  share of the week, largest first, so you see which channel grows your list and week by week how that changes.
+  Subscribers without a source are counted as "direct". Only the counts are written; no email address leaves
+  beehiiv, and nothing is sent to a model. Needs: a beehiiv credential called beehiiv (an API key and the
+  publication's id), a Google Sheets credential called google_sheets, and a sheet with the columns Week, Source, New
+  subscribers and Share.
+category: Marketing
+trigger:
+  schedule: { every: week, on: [monday], at: "07:00", timezone: Europe/Berlin }
+# What a test runs on: the time the schedule was due.
+sample:
+  scheduled_at: "2026-12-07T06:00:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the spreadsheet (its id, in its address) and the sheet's name.
+      spreadsheet_id: '{{ "1AbCdEfGhIjKlMnOpQrStUvWxYz0123456789abcde" }}'
+      sheet: '{{ "Growth" }}'
+  - name: week
+    set:
+      # The seven days before the run, as beehiiv's creation_date filter writes a day.
+      days: '{{ ForAll(sequence(7) As n, format_time(add_time(value.scheduled_at, -n, "days"), "%Y/%m/%d")) }}'
+      label: >-
+        {{ format_time(add_time(value.scheduled_at, -7, "days"), "%Y-%m-%d") & " to " &
+        format_time(add_time(value.scheduled_at, -1, "days"), "%Y-%m-%d") }}
+  - name: each_day
+    for_each:
+      items: "{{ steps.week.days }}"
+      steps:
+        - name: day_subscribers
+          beehiiv: { action: list_subscriptions, credential: beehiiv, creation_date: "{{ item }}" }
+          retry: { attempts: 3, wait: 30s }
+  # Many subscribers are rolled up into one row per source: the formula counts them.
+  - name: counted
+    set:
+      sources: >-
+        {{ With({ subs: ForAll(Flatten(ForAll(steps.each_day As d, Coalesce(d.day_subscribers, []))) As s,
+        If(IsBlank(s.utm_source), "direct", lower(trim(s.utm_source)))) },
+        Sort(ForAll(Distinct(subs) As src, { source: src, new: CountIf(subs, Value = src) }), new, "desc")) }}
+  - name: total
+    set:
+      new: '{{ Sum(steps.counted.sources, new) }}'
+  - name: rows
+    where: '{{ steps.total.new > 0 }}'
+  - name: written
+    google_sheets:
+      action: add_rows
+      credential: google_sheets
+      spreadsheet_id: "{{ steps.settings.spreadsheet_id }}"
+      sheet: "{{ steps.settings.sheet }}"
+      rows: >-
+        {{ ForAll(steps.counted.sources As r, [steps.week.label, r.source, r.new, Text(r.new / steps.total.new * 100, "0.0") & "%"]) }}
+    retry: { attempts: 3, wait: 30s }

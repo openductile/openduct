@@ -62,8 +62,10 @@ sealed, for the workflow.
 
 ## Tested
 
+Not run against a live account; tested against recorded exchanges.
+
 Recorded exchanges (`tests/`): those made from the API description's schemas, and by hand for the lists' pages, new
-items and the triggers, with deliveries signed as Webflow's guide says. Not run against a live Webflow account.
+items and the triggers, with deliveries signed as Webflow's guide says.
 
 ```sh
 openduct app check apps/webflow

@@ -1,0 +1,68 @@
+format: 2
+name: Send each morning's kWh report from Modbus energy meters by Gmail
+description: >-
+  For sites that meter their energy over Modbus: a pipeline reads each meter's energy register (its running kWh
+  total) every 15 minutes into the energy-readings topic. This workflow keeps the day's first and last reading of each
+  meter, and the first reading of a new day sends yesterday's report - kWh per meter, largest first, and the site's
+  total. Needs: a pipeline from your Modbus meters into the energy-readings topic (see the Modbus connector), and a
+  Gmail sign-in called gmail. Set your time zone and who gets the report in the first step.
+category: Operations
+trigger:
+  # Each reading as the Modbus pipeline writes it: the meter, its kWh register, and when it was read.
+  topic: { name: energy-readings }
+# What a test runs on: a reading as the pipeline writes it.
+sample:
+  meter: main-incomer
+  kwh: 182340.6
+  at: "2026-12-03T00:05:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own.
+      timezone: '{{ "Europe/Berlin" }}'
+      send_to: '{{ "facilities@example.com" }}'
+  - name: today
+    set:
+      day: '{{ format_time(at, "%Y-%m-%d", steps.settings.timezone) }}'
+  - name: meters
+    javascript:
+      # Given the state: the day being counted, and each meter's first and last register reading of it.
+      state: true
+      code: |
+        let day = state && state.day;
+        let meters = (state && state.meters) || {};
+        let report = [];
+        // The first reading of a new day closes the day before: each meter's last reading less its first.
+        if (day && day !== steps.today.day) {
+          report = Object.entries(meters)
+            .map(([meter, r]) => ({ meter, kwh: Math.max(0, r.last - r.first) }))
+            .sort((a, b) => b.kwh - a.kwh);
+          meters = {};
+        }
+        const reported = day;
+        day = steps.today.day;
+        const kwh = Number(value.kwh);
+        const m = meters[value.meter] || { first: kwh, last: kwh };
+        m.last = kwh;
+        meters[value.meter] = m;
+        return { day, meters, report, reported: reported || "yesterday" };
+  - name: remember
+    state:
+      set:
+        day: "{{ steps.meters.day }}"
+        meters: "{{ steps.meters.meters }}"
+  - name: send
+    if:
+      when: "{{ CountRows(steps.meters.report) > 0 }}"
+      then:
+        - name: report
+          gmail:
+            action: send_email
+            credential: gmail
+            to: "{{ steps.settings.send_to }}"
+            subject: '{{ "Energy used on " & steps.meters.reported & ": " & Round(Sum(steps.meters.report, kwh), 1) & " kWh" }}'
+            text: >-
+              {{ "Energy used on " & steps.meters.reported & ", meter by meter:" & Char(10) & Char(10) &
+              Concat(steps.meters.report, meter & ": " & Text(kwh, "#,##0.0") & " kWh", Char(10)) & Char(10) & Char(10) &
+              "Site total: " & Text(Round(Sum(steps.meters.report, kwh), 1), "#,##0.0") & " kWh" }}
+          retry: { attempts: 3, wait: 30s }

@@ -1,0 +1,86 @@
+format: 2
+name: Approve each new Tailscale device from Telegram first
+description: >-
+  With device approval turned on in Tailscale, a new laptop, phone or server cannot reach anything in your tailnet
+  until someone lets it in. When one asks, a Telegram message says which device it is, whose, its system and its
+  Tailscale address, with a link to a page with Approve and Reject. Approved, the device is let in at once; rejected,
+  it is removed from the tailnet and must sign in again to ask anew; with no answer in two days it stays waiting, and
+  the message says so. A device already approved by the time the event arrives (by someone in the admin console) is
+  left alone. Nothing is sent to a model. Needs: a Tailscale credential called tailscale (an OAuth client with the
+  scopes devices:core and webhooks, or an access token) - turning the workflow on makes the webhook in Tailscale -
+  and a Telegram credential called telegram (a bot in the chat of the people who approve).
+category: Engineering
+trigger:
+  tailscale: { when: event, credential: tailscale, events: nodeNeedsApproval }
+# What a test runs on: a device waiting for approval, as Tailscale's webhook sends the event.
+sample:
+  timestamp: "2026-12-04T08:14:40.118Z"
+  version: 1
+  type: nodeNeedsApproval
+  tailnet: shop.example
+  message: Node bo-laptop.tail1a2b3.ts.net needs approval
+  data:
+    nodeID: nQ7rT3x1CNTRL
+    deviceName: bo-laptop.tail1a2b3.ts.net
+    managedBy: bo@shop.example
+    actor: bo@shop.example
+    url: https://login.tailscale.com/admin/machines/100.101.20.4
+steps:
+  - name: settings
+    set:
+      # Change this to your own: the Telegram chat of the people who approve.
+      chat_id: '{{ "-1001234567890" }}'
+  - name: device
+    tailscale: { action: get_device, credential: tailscale, device_id: "{{ value.data.nodeID }}" }
+    retry: { attempts: 3, wait: 10s }
+  - where: '{{ steps.device.authorized = false }}'
+  - name: about
+    set:
+      text: >-
+        {{ Coalesce(steps.device.hostname, value.data.deviceName) & " (" & Coalesce(steps.device.os, "system not known") &
+        ", Tailscale " & Coalesce(steps.device.clientVersion, "?") & ") of " & Coalesce(steps.device.user, value.data.managedBy, "someone") &
+        If(CountRows(Coalesce(steps.device.addresses, [])) = 0, "", " at " & First(steps.device.addresses)) }}
+  - name: ask
+    telegram:
+      action: send
+      credential: telegram
+      chat_id: "{{ steps.settings.chat_id }}"
+      text: '{{ "A new device wants to join the tailnet: " & steps.about.text & Char(10) & "Approve or reject: " & links.decide }}'
+    retry: { attempts: 3, wait: 10s }
+  - name: decide
+    approval:
+      title: '{{ "Let " & Coalesce(steps.device.hostname, value.data.deviceName) & " into the tailnet?" }}'
+      description: '{{ steps.about.text }}'
+      comment: true
+      timeout: 2d
+      on_timeout: continue
+  - name: outcome
+    if:
+      when: '{{ steps.decide.approved }}'
+      then:
+        - name: approve
+          tailscale: { action: approve_device, credential: tailscale, device_id: "{{ value.data.nodeID }}" }
+          retry: { attempts: 3, wait: 30s }
+        - name: told_approved
+          telegram: { action: send, credential: telegram, chat_id: "{{ steps.settings.chat_id }}", text: '{{ steps.device.hostname & " is approved and in the tailnet." }}' }
+      else:
+        - name: rejected_or_not
+          if:
+            when: '{{ steps.decide.decision = "rejected" }}'
+            then:
+              - name: remove
+                tailscale: { action: remove_device, credential: tailscale, device_id: "{{ value.data.nodeID }}" }
+                retry: { attempts: 3, wait: 30s }
+              - name: told_removed
+                telegram:
+                  action: send
+                  credential: telegram
+                  chat_id: "{{ steps.settings.chat_id }}"
+                  text: '{{ steps.device.hostname & " was rejected and removed from the tailnet." & If(IsBlank(steps.decide.comment), "", " Why: " & steps.decide.comment) }}'
+            else:
+              - name: told_waiting
+                telegram:
+                  action: send
+                  credential: telegram
+                  chat_id: "{{ steps.settings.chat_id }}"
+                  text: '{{ "No one answered for " & steps.device.hostname & " in two days: it is still waiting for approval in the admin console." }}'

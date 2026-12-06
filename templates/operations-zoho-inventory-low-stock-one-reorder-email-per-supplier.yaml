@@ -1,0 +1,104 @@
+format: 2
+name: Products running low in Zoho Inventory, one reorder email per supplier
+description: >-
+  Every weekday morning the items Zoho Inventory shows at or below their reorder level are gathered and sorted by
+  their preferred supplier, and each supplier gets one email from your Gmail listing everything to send - SKU, name
+  and how many, enough to bring each item back up to twice its reorder level (or what you set). An item is asked
+  for once a week at most, so a supplier is not emailed about the same item every morning while the delivery is on
+  its way; items with no preferred supplier, or a supplier with no email address, are listed for you in a
+  separate email instead. Nothing is sent to a model. Needs: a Zoho Inventory sign-in called zoho_inventory, a
+  Gmail credential called gmail, and a data table called reorders_asked (item_id, sku, supplier, quantity, week).
+category: Operations
+trigger:
+  schedule: { every: weekday, at: "07:30", timezone: Europe/London }
+# What a test runs on: an event as this trigger gives it.
+sample:
+  scheduled_at: "2026-12-07T07:30:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own.
+      # Order enough to bring an item up to this many times its reorder level.
+      order_up_to: "{{ 2 }}"
+      # Who you are in the email, and who hears about items no supplier can be emailed for.
+      business: '{{ "Corner Cafe" }}'
+      signed: '{{ "Ana Weber" }}'
+      buyer_email: '{{ "ana@cornercafe.example" }}'
+  - name: low
+    zoho_inventory: { action: list_items, credential: zoho_inventory, filter_by: Status.Lowstock }
+    retry: { attempts: 3, wait: 30s }
+  # What was already asked for this week.
+  - name: week
+    set:
+      label: '{{ format_time(parse_time(value.scheduled_at), "%G-W%V") }}'
+  - name: asked
+    table: { name: reorders_asked, action: get, where: { week: "{{ steps.week.label }}" }, limit: 2000 }
+  - name: todo
+    set:
+      asked_ids: "{{ ForAll(steps.asked As a, a.item_id) }}"
+  - name: lines
+    set:
+      items: >-
+        {{ ForAll(Filter(steps.low As i, And(i.status = "active", Not(i.item_id in steps.todo.asked_ids))) As i,
+           { item_id: i.item_id, sku: i.sku, name: i.name, unit: i.unit, vendor_id: i.vendor_id, vendor_name: i.vendor_name,
+             quantity: max(Round(i.reorder_level * steps.settings.order_up_to - Coalesce(i.available_stock, i.stock_on_hand, 0), 0), 1) }) }}
+  - where: "{{ CountRows(steps.lines.items) > 0 }}"
+  - name: suppliers
+    set:
+      ids: '{{ ForAll(Distinct(ForAll(Filter(steps.lines.items As i, Not(IsBlank(i.vendor_id))) As i, i.vendor_id)) As v, v) }}'
+  - name: each_supplier
+    for_each:
+      items: "{{ steps.suppliers.ids }}"
+      steps:
+        - name: supplier
+          zoho_inventory: { action: get_contact, credential: zoho_inventory, contact_id: "{{ item }}" }
+          retry: { attempts: 3, wait: 30s }
+          on_error: continue
+        - name: order
+          set:
+            to: >-
+              {{ Coalesce(First(Filter(Coalesce(steps.supplier.contact_persons, []) As p, And(p.is_primary_contact, Not(IsBlank(p.email))))).email,
+                 steps.supplier.email, First(Filter(Coalesce(steps.supplier.contact_persons, []) As p, Not(IsBlank(p.email)))).email) }}
+            mine: "{{ Filter(steps.lines.items As i, i.vendor_id = item) }}"
+        - name: reorder
+          if:
+            when: "{{ Not(IsBlank(steps.order.to)) }}"
+            then:
+              - name: reorder_email
+                gmail:
+                  action: send_email
+                  credential: gmail
+                  to: "{{ steps.order.to }}"
+                  subject: '{{ "Order from " & steps.settings.business & ", " & format_time(parse_time(value.scheduled_at), "%d %B %Y") }}'
+                  text: >-
+                    {{ "Hello " & Coalesce(steps.supplier.contact_name, First(steps.order.mine).vendor_name) & "," & Char(10) & Char(10) &
+                       "Please send the following:" & Char(10) & Char(10) &
+                       Concat(ForAll(steps.order.mine As i, "- " & i.sku & "  " & i.name & ": " & Text(i.quantity) & " " & Coalesce(i.unit, "")), Value, Char(10)) &
+                       Char(10) & Char(10) & "Please reply with the delivery date. Thank you," & Char(10) & steps.settings.signed & Char(10) & steps.settings.business }}
+                retry: { attempts: 3, wait: 30s }
+              - name: noted
+                table:
+                  name: reorders_asked
+                  action: insert
+                  rows: >-
+                    {{ ForAll(steps.order.mine As i, { item_id: i.item_id, sku: i.sku, supplier: i.vendor_name, quantity: i.quantity,
+                       week: steps.week.label }) }}
+  # Items no supplier email can be found for: one email to you.
+  - name: left
+    set:
+      emailed: "{{ Flatten(ForAll(Filter(steps.each_supplier As r, Not(IsBlank(r.order.to))) As r, ForAll(r.order.mine As i, i.item_id))) }}"
+  - name: unsent
+    set:
+      items: "{{ Filter(steps.lines.items As i, Not(i.item_id in steps.left.emailed)) }}"
+  - where: "{{ CountRows(steps.unsent.items) > 0 }}"
+  - name: tell_buyer
+    gmail:
+      action: send_email
+      credential: gmail
+      to: "{{ steps.settings.buyer_email }}"
+      subject: '{{ "Low stock with no supplier to email: " & CountRows(steps.unsent.items) & " items" }}'
+      text: >-
+        {{ "These items are low in Zoho Inventory, but have no preferred supplier with an email address:" & Char(10) & Char(10) &
+           Concat(ForAll(steps.unsent.items As i, "- " & i.sku & "  " & i.name & ": " & Text(i.quantity) & " " & Coalesce(i.unit, "") &
+           If(IsBlank(i.vendor_name), " (no supplier)", " (" & i.vendor_name & ")")), Value, Char(10)) }}
+    retry: { attempts: 3, wait: 30s }

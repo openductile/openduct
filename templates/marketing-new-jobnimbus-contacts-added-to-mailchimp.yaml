@@ -1,0 +1,55 @@
+format: 2
+name: Add new JobNimbus contacts to Mailchimp
+description: >-
+  Each new contact in JobNimbus with an email - a homeowner who asked for a roof inspection, a lead from your website -
+  is added to your Mailchimp audience with their first and last name, so seasonal offers, maintenance reminders and
+  newsletters reach every customer without exporting lists. By default Mailchimp first emails them to confirm they
+  want your emails (pending), as the law in many places asks; you can add them as subscribed when they have already
+  agreed. Only contacts of the workflows (record types) you name are added, each once; someone already in the
+  audience stays as they are. Only the name and email pass on. Nothing is sent to a model. Needs: a JobNimbus
+  credential called jobnimbus, and a Mailchimp credential called mailchimp.
+category: Marketing
+trigger:
+  jobnimbus: { when: contact_status, credential: jobnimbus }
+# What a test runs on: a contact as the trigger gives it.
+sample:
+  jnid: jn-c-003
+  display_name: Bo Reed
+  first_name: Bo
+  last_name: Reed
+  email: bo@home.example
+  record_type_name: Customer
+  status_name: Lead
+  source_name: Website
+  date_created: 1796290000
+  date_updated: 1796290000
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the Mailchimp audience's id, the JobNimbus workflows (record types) whose contacts
+      # are added, and pending (Mailchimp asks them to confirm) or subscribed (they have already agreed).
+      audience_id: '{{ "a1b2c3d4e5" }}'
+      record_types: '{{ ["Customer"] }}'
+      status: '{{ "pending" }}'
+  - where: '{{ And(Not(IsBlank(email)), IsMatch(Trim(email), ".+@.+[.].+"), record_type_name in steps.settings.record_types) }}'
+  - name: known
+    table: { name: jobnimbus_mailchimp, action: get, where: { jnid: "{{ jnid }}" }, limit: 1 }
+  - where: '{{ CountRows(Coalesce(steps.known, [])) = 0 }}'
+  - name: added
+    mailchimp:
+      action: add_contact
+      credential: mailchimp
+      list_id: "{{ steps.settings.audience_id }}"
+      email: "{{ Lower(Trim(email)) }}"
+      status: "{{ steps.settings.status }}"
+      first_name: "{{ first_name }}"
+      last_name: "{{ last_name }}"
+    # Someone already in the audience is answered "Member Exists": left as they are.
+    on_error: continue
+    retry: { attempts: 3, wait: 30s }
+  - name: remembered
+    table:
+      name: jobnimbus_mailchimp
+      action: upsert
+      key: jnid
+      row: { jnid: "{{ jnid }}", added_at: "{{ Now() }}" }

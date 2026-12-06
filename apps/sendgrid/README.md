@@ -65,9 +65,10 @@ in a credential of its own.
 
 ## Tested
 
+Not run against a live account; tested against recorded exchanges.
+
 Recorded exchanges built from SendGrid's API descriptions and reference (`tests/`): what each request sends and an
 answer of the documented shape, a refusal in SendGrid's own words, and the two polls (first poll, a later one).
-Not run against a live SendGrid account.
 
 ```sh
 openduct app check apps/sendgrid --bar 80

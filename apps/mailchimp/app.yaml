@@ -1,5 +1,6 @@
 # Copyright 2026 Ductile AI, Inc
 # SPDX-License-Identifier: Apache-2.0
+format: 2
 app: mailchimp
 name: Mailchimp
 category: email
@@ -18,6 +19,9 @@ error: value.detail
 actions:
   add_contact:
     label: Add a contact to an audience
+    description: >-
+      A person added to an audience, subscribed at once or (status pending) sent Mailchimp's confirmation email first;
+      their member id, address and status come back.
     write: true
     method: POST
     path: "/lists/{{ input.list_id }}/members"
@@ -31,12 +35,112 @@ actions:
       email_address: "{{ input.email }}"
       status: "{{ input.status }}"
       merge_fields: { FNAME: "{{ input.first_name }}", LNAME: "{{ input.last_name }}" }
+    output: { id: text, email_address: text, status: text, full_name: text, merge_fields: record, list_id: text }
+  upsert_contact:
+    label: Add or update a contact, by email
+    description: >-
+      The person with this email in an audience has their name or other merge fields (a link or a date for the emails
+      to use, say) changed, or is added when not there yet, with the status given for a new one; someone who
+      unsubscribed stays unsubscribed. Their member id, address, status, merge fields and tags come back.
+    write: true
+    method: PUT
+    # Mailchimp takes the member's email address in place of its hash here.
+    path: "/lists/{{ input.list_id }}/members/{{ EncodeUrl(Lower(Trim(input.email))) }}"
+    inputs:
+      - { name: list_id, label: "The audience's id", required: true }
+      - { name: email, label: Email, required: true }
+      - { name: status_if_new, label: "When they are new: subscribed, pending (Mailchimp sends a confirmation first) or transactional" }
+      - { name: first_name, label: First name }
+      - { name: last_name, label: Last name }
+      - { name: merge_fields, label: "Other merge fields to set: a record of merge tags and values, such as CALLINK", kind: record }
+    send:
+      email_address: "{{ Lower(Trim(input.email)) }}"
+      status_if_new: "{{ input.status_if_new }}"
+      merge_fields: '{{ merge(If(IsBlank(input.first_name), Blank(), { FNAME: input.first_name }), If(IsBlank(input.last_name), Blank(), { LNAME: input.last_name }), input.merge_fields) }}'
+    output: { id: text, email_address: text, status: text, full_name: text, merge_fields: record, tags: list, list_id: text }
+  tag_contact:
+    label: Tag a contact
+    description: >-
+      Tags put on (made when they do not exist yet) or taken off a person in an audience - a tag a customer journey
+      starts on, say. Mailchimp answers with nothing.
+    write: true
+    method: POST
+    path: "/lists/{{ input.list_id }}/members/{{ input.member_id }}/tags"
+    inputs:
+      - { name: list_id, label: "The audience's id", required: true }
+      - { name: member_id, label: "The contact's member id (from Add a contact, Add or update a contact, or the new-subscriber trigger)", required: true }
+      - { name: add, label: "Tags to put on", kind: list }
+      - { name: remove, label: "Tags to take off", kind: list }
+    send:
+      tags: '{{ Flatten([ForAll(Coalesce(input.add, []) As t, { name: t, status: "active" }), ForAll(Coalesce(input.remove, []) As t, { name: t, status: "inactive" })]) }}'
+    # Mailchimp answers 204, with nothing.
+    result: "{'done': status < 300}"
+    output: { done: boolean }
+  draft_campaign:
+    label: Draft an email campaign
+    description: >-
+      A regular email campaign to an audience (or one of its saved segments), with its subject, preview text, sender
+      and content, left as a draft in Mailchimp to look over and send there; its id and links come back.
+    write: true
+    method: POST
+    path: /campaigns
+    inputs:
+      - { name: list_id, label: "The audience's id", required: true }
+      - { name: segment_id, label: "Only this saved segment or tag of it (its id)", kind: number }
+      - { name: subject, label: Subject line, required: true }
+      - { name: preview_text, label: "Preview text (shown after the subject in the inbox)" }
+      - { name: title, label: "Its name in Mailchimp (the subject when empty)" }
+      - { name: from_name, label: "From name", required: true }
+      - { name: reply_to, label: "Reply-to address (one the audience allows)", required: true }
+      - { name: html, label: "The content, as HTML", required: true }
+      - { name: plain_text, label: "The plain-text version (made from the HTML when empty)" }
+    send:
+      type: regular
+      recipients:
+        list_id: "{{ input.list_id }}"
+        segment_opts: '{{ If(IsBlank(input.segment_id), Blank(), { saved_segment_id: input.segment_id }) }}'
+      settings:
+        subject_line: "{{ input.subject }}"
+        preview_text: "{{ If(IsBlank(input.preview_text), Blank(), input.preview_text) }}"
+        title: "{{ Coalesce(input.title, input.subject) }}"
+        from_name: "{{ input.from_name }}"
+        reply_to: "{{ input.reply_to }}"
+    then:
+      - method: PUT
+        path: "/campaigns/{{ If(IsBlank(input.answers), Blank(), input.answers[0].id) }}/content"
+        send:
+          html: "{{ input.html }}"
+          plain_text: "{{ input.plain_text }}"
+      - method: GET
+        path: "/campaigns/{{ If(IsBlank(input.answers), Blank(), input.answers[0].id) }}"
+    output: { id: text, web_id: number, type: text, status: text, create_time: text, archive_url: text, long_archive_url: text, recipients: record, settings: record }
+  list_campaigns:
+    label: List campaigns
+    description: "The account's campaigns - drafts, scheduled, sent - newest first, each with its subject, audience and when it goes or went out; up to 1,000."
+    method: GET
+    path: /campaigns
+    inputs:
+      - { name: status, label: "Only these: save (drafts), paused, schedule, sending or sent" }
+      - { name: list_id, label: "Only to this audience (its id)" }
+    query: { status: "{{ input.status }}", list_id: "{{ input.list_id }}", sort_field: create_time, sort_dir: DESC, count: "1000" }
+    items: value.campaigns
+    output: { id: text, web_id: number, type: text, status: text, create_time: text, send_time: text, emails_sent: number, recipients: record, settings: record }
+  get_campaign_content:
+    label: Read a campaign's content
+    description: A campaign's email as HTML and as plain text.
+    method: GET
+    path: "/campaigns/{{ input.campaign_id }}/content"
+    inputs:
+      - { name: campaign_id, label: "The campaign's id", required: true }
+    output: { html: text, plain_text: text, archive_html: text }
   list_audiences:
     label: List audiences
+    description: The account's audiences (up to 100), each with its id, its name and how many contacts it holds.
     method: GET
     path: /lists
     query: { count: "100", fields: "lists.id,lists.name,lists.stats.member_count" }
     items: value.lists
+    output: { id: text, name: text, stats: record }
 triggers:
   new_subscriber:
     label: A new subscriber

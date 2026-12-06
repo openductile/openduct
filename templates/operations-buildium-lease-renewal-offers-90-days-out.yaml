@@ -1,0 +1,107 @@
+format: 2
+name: Offer Buildium tenants a renewal 90 days before their lease ends, at today's market rent
+description: >-
+  Every Monday, each active Buildium lease that ends in 90 to 96 days, and has no renewal offer under way yet, gets a
+  renewal offer by email to its tenants. The new rent is the unit's market rent as recorded in Buildium, but never more
+  than the increase you allow (5% by default) over what the tenant pays now: rent 1450, market rent 1525 and a 5% cap
+  make an offer of 1523 a month. Each tenant gets a plain letter with the unit, the end date, the new rent, the new
+  term and the date to answer by. The property manager gets one email listing every offer sent that week, with the
+  current rent, market rent and offer side by side - and the leases skipped because the unit has no market rent.
+  Nothing is sent to a model. Needs: a Buildium credential called buildium (an API key's client id and secret with
+  read access to leases and rentals) and a Gmail credential called gmail.
+category: Operations
+trigger:
+  schedule: { every: week, on: [monday], at: "08:00", timezone: America/New_York }
+# What a test runs on: an event as this trigger gives it.
+sample:
+  scheduled_at: "2026-11-30T13:00:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the largest increase you offer (in percent), the new term in months, how many days
+      # tenants have to answer, the currency, who signs, and the manager who gets the weekly list.
+      max_increase_pct: "{{ 5 }}"
+      term_months: "{{ 12 }}"
+      answer_within_days: "{{ 30 }}"
+      currency: '{{ "USD" }}'
+      signed: '{{ "Harbour Lettings" }}'
+      manager: '{{ "manager@lettings.example" }}'
+  - name: window
+    set:
+      from: '{{ format_time(add_time(scheduled_at, 90, "days"), "%Y-%m-%d") }}'
+      to: '{{ format_time(add_time(scheduled_at, 96, "days"), "%Y-%m-%d") }}'
+      answer_by: '{{ format_time(add_time(scheduled_at, steps.settings.answer_within_days, "days"), "%d %B %Y") }}'
+  - name: leases
+    buildium:
+      action: list_leases
+      credential: buildium
+      status: Active
+      ending_by: "{{ steps.window.to }}"
+    retry: { attempts: 3, wait: 30s }
+  - name: ending
+    set:
+      leases: >-
+        {{ Filter(Coalesce(steps.leases, []) As l,
+          And(l.LeaseToDate >= steps.window.from, l.LeaseToDate <= steps.window.to,
+              Coalesce(l.RenewalOfferStatus, "NotSet") in ["NotSet", "NotStarted"],
+              Not(Coalesce(l.IsEvictionPending, false)))) }}
+  - name: offers
+    for_each:
+      items: "{{ steps.ending.leases }}"
+      steps:
+        - name: unit
+          buildium:
+            action: get_unit
+            credential: buildium
+            unit_id: "{{ item.UnitId }}"
+          retry: { attempts: 3, wait: 30s }
+          on_error: continue
+        - name: offer
+          set:
+            unit: '{{ Trim(Coalesce(steps.unit.BuildingName, "") & " " & Coalesce(item.UnitNumber, steps.unit.UnitNumber, "")) }}'
+            current: "{{ Coalesce(item.AccountDetails.Rent, 0) }}"
+            market: "{{ steps.unit.MarketRent }}"
+            rent: >-
+              {{ If(IsBlank(steps.unit.MarketRent), Blank(),
+                Round(Min(steps.unit.MarketRent, Coalesce(item.AccountDetails.Rent, 0) * (1 + steps.settings.max_increase_pct / 100)), 0)) }}
+            ends: '{{ format_time(parse_time(item.LeaseToDate & "T12:00:00Z"), "%d %B %Y") }}'
+            emails: '{{ Filter(ForAll(Coalesce(item.CurrentTenants, []) As t, { name: Coalesce(t.FirstName, "there"), email: t.Email }) As c, Not(IsBlank(c.email))) }}'
+        - name: letters
+          if:
+            when: "{{ And(Not(IsBlank(steps.offer.rent)), CountRows(steps.offer.emails) > 0) }}"
+            then:
+              - name: letter
+                gmail:
+                  action: send_email
+                  credential: gmail
+                  to: '{{ Concat(steps.offer.emails As c, c.email, ",") }}'
+                  subject: '{{ "Renewing your lease at " & steps.offer.unit }}'
+                  text: >-
+                    {{ "Dear " & Concat(steps.offer.emails As c, c.name, " and ") & "," & Char(10) & Char(10) &
+                    "your lease for " & steps.offer.unit & " ends on " & steps.offer.ends & ", and we would be glad to have you stay." & Char(10) & Char(10) &
+                    "We can offer a new " & steps.settings.term_months & "-month lease at " & steps.settings.currency & " " & fixed(steps.offer.rent, 0) &
+                    " a month (you pay " & steps.settings.currency & " " & fixed(steps.offer.current, 0) & " now)." & Char(10) & Char(10) &
+                    "Please let us know by " & steps.window.answer_by & " whether you would like to renew - just answer this email." & Char(10) & Char(10) &
+                    "Kind regards," & Char(10) & steps.settings.signed }}
+                retry: { attempts: 3, wait: 30s }
+        - name: line
+          set:
+            text: >-
+              {{ steps.offer.unit & " (lease " & item.Id & ", ends " & item.LeaseToDate & "): " &
+              If(IsBlank(steps.offer.rent), "skipped - the unit has no market rent in Buildium",
+                If(CountRows(steps.offer.emails) = 0, "skipped - no tenant email",
+                  "offered " & fixed(steps.offer.rent, 0) & " (now " & fixed(steps.offer.current, 0) & ", market " & fixed(steps.offer.market, 0) & ")")) }}
+  - name: report
+    if:
+      when: "{{ CountRows(steps.ending.leases) > 0 }}"
+      then:
+        - name: to_manager
+          gmail:
+            action: send_email
+            credential: gmail
+            to: "{{ steps.settings.manager }}"
+            subject: '{{ "Renewal offers: leases ending " & steps.window.from & " to " & steps.window.to }}'
+            text: >-
+              {{ "Leases ending " & steps.window.from & " to " & steps.window.to & " (" & steps.settings.currency & ", a month):" & Char(10) & Char(10) &
+              Concat(steps.offers As o, "- " & o.line.text, Char(10)) }}
+          retry: { attempts: 3, wait: 30s }

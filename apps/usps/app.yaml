@@ -1,0 +1,159 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# USPS: written by hand from the USPS APIs' own OpenAPI descriptions, published with their documentation at
+# developers.usps.com (read 2026-12-04): OAuth 2.0 v3 (oauth2_update_1.yaml: POST /oauth2/v3/token, a form with
+# grant_type=client_credentials, client_id and client_secret), Addresses v3 (addresses-v3r2_5.yaml: GET /address and
+# /city-state), Shipping Options v3 (shipping-options_17.yaml: POST /shipments/v3/options/search, prices with the
+# delivery commitment of each mail class) and Tracking v3r2 (tracking-v3r2_7.yaml: POST /tracking/v3r2/tracking - the
+# older Tracking 3.0 is retired on 2027-07-31); refusals {apiVersion, error: {code, message, errors}}. Production is
+# apis.usps.com, the testing environment apis-tem.usps.com. Labels and descriptions are our own words.
+format: 2
+app: usps
+name: USPS
+category: commerce
+description: "USPS: an address checked and corrected to the USPS standard, the city and state of a ZIP code, prices and delivery days for a parcel by mail class, and a parcel tracked."
+docs: https://developers.usps.com/apis
+hosts: [apis.usps.com, apis-tem.usps.com]
+base_url: https://apis.usps.com
+sign_in:
+  - id: usps
+    label: "An app's Consumer Key and Consumer Secret"
+    fields:
+      - { name: client_id, label: "Consumer Key (developers.usps.com → Apps → your app)" }
+      - { name: client_secret, label: "Consumer Secret", secret: true }
+    oauth2: { grant: client_credentials, token: "https://apis.usps.com/oauth2/v3/token" }
+    headers:
+      Authorization: "Bearer {{ credential.access_token }}"
+      Accept: application/json
+  - id: usps_test
+    label: "An app's Consumer Key and Consumer Secret, in USPS's testing environment"
+    base_url: https://apis-tem.usps.com
+    fields:
+      - { name: client_id, label: "Consumer Key" }
+      - { name: client_secret, label: "Consumer Secret", secret: true }
+    oauth2: { grant: client_credentials, token: "https://apis-tem.usps.com/oauth2/v3/token" }
+    headers:
+      Authorization: "Bearer {{ credential.access_token }}"
+      Accept: application/json
+error: >-
+  status < 400 ? null
+  : (has(value.error) && type(value.error) == map
+    ? (has(value.error.errors) && size(value.error.errors) > 0 && has(value.error.errors[0].detail)
+      ? value.error.message + ': ' + value.error.errors.map(e, has(e.detail) ? e.detail : e.title).join('; ')
+      : value.error.message)
+    : (has(value.error_description) ? value.error_description : null))
+actions:
+  validate_address:
+    label: Check an address
+    description: >-
+      A US address standardized as USPS delivers to it - street, apartment, city, state, ZIP and ZIP+4 corrected -
+      with whether USPS confirms the delivery point (DPV: Y confirmed, D or S an apartment or suite missing or wrong,
+      N not), whether it is a business, vacant, and USPS's return code.
+    method: GET
+    path: /addresses/v3/address
+    inputs:
+      - { name: address, label: "The address: firm, address1, address2, city, state, postal_code (with city and state, or a ZIP)", kind: record, required: true }
+    query:
+      firm: "{{ input.address.firm }}"
+      streetAddress: "{{ input.address.address1 }}"
+      secondaryAddress: "{{ input.address.address2 }}"
+      city: "{{ input.address.city }}"
+      state: "{{ input.address.state }}"
+      ZIPCode: '{{ If(IsBlank(input.address.postal_code), "", Left(input.address.postal_code, 5)) }}'
+    result: >-
+      cel.bind(a, has(value.address) ? value.address : {}, cel.bind(i, has(value.additionalInfo) ? value.additionalInfo : {}, {
+      'address1': has(a.streetAddress) ? a.streetAddress : null,
+      'address2': has(a.secondaryAddress) && a.secondaryAddress != '' ? a.secondaryAddress : null,
+      'city': has(a.city) ? a.city : null,
+      'state': has(a.state) ? a.state : null,
+      'postal_code': has(a.ZIPCode) ? a.ZIPCode + (has(a.ZIPPlus4) && a.ZIPPlus4 != null && a.ZIPPlus4 != '' ? '-' + a.ZIPPlus4 : '') : null,
+      'firm': has(value.firm) && value.firm != '' ? value.firm : null,
+      'dpv_confirmation': has(i.DPVConfirmation) ? i.DPVConfirmation : null,
+      'business': has(i.business) ? i.business == 'Y' : null,
+      'vacant': has(i.vacant) ? i.vacant == 'Y' : null,
+      'return_code': has(i.returnCode) ? i.returnCode : null,
+      'return_text': has(i.returnCodeText) ? i.returnCodeText : null}))
+    output: { address1: text, address2: text, city: text, state: text, postal_code: text, firm: text, dpv_confirmation: text, business: boolean, vacant: boolean, return_code: number, return_text: text }
+  city_state:
+    label: City and state of a ZIP code
+    description: "The city and state USPS gives a 5-digit ZIP code."
+    method: GET
+    path: /addresses/v3/city-state
+    inputs:
+      - { name: zip_code, label: "The 5-digit ZIP code", required: true }
+    query: { ZIPCode: "{{ Left(input.zip_code, 5) }}" }
+    result: "{'city': value.city, 'state': value.state, 'zip_code': value.ZIPCode}"
+    output: { city: text, state: text, zip_code: text }
+  get_rates:
+    label: Get prices for a parcel
+    description: >-
+      What USPS charges to send one parcel between two US ZIP codes, for each mail class (Ground Advantage, Priority
+      Mail, Priority Mail Express...) or the one named, with the delivery days USPS commits to and the expected
+      delivery date. The cheapest price of each mail class; nothing is bought.
+    method: POST
+    path: /shipments/v3/options/search
+    inputs:
+      - { name: from_zip, label: "From this ZIP code", required: true }
+      - { name: to_zip, label: "To this ZIP code", required: true }
+      - { name: weight, label: "The parcel's weight in pounds (70 at most)", kind: number, required: true }
+      - { name: dimensions, label: "Its size in inches: length, width, height", kind: record, required: true }
+      - { name: mail_class, label: "Only this mail class (USPS_GROUND_ADVANTAGE, PRIORITY_MAIL, PRIORITY_MAIL_EXPRESS...); every one when empty" }
+      - { name: price_type, label: "COMMERCIAL (online labels, when empty) or RETAIL (at the counter)" }
+      - { name: mailing_date, label: "The day it is mailed (YYYY-MM-DD; today when empty, up to 30 days ahead)" }
+    send:
+      originZIPCode: "{{ Left(input.from_zip, 5) }}"
+      destinationZIPCode: "{{ Left(input.to_zip, 5) }}"
+      pricingOptions: [{ priceType: '{{ Upper(Coalesce(input.price_type, "COMMERCIAL")) }}' }]
+      packageDescription:
+        weight: "{{ input.weight }}"
+        length: "{{ input.dimensions.length }}"
+        width: "{{ input.dimensions.width }}"
+        height: "{{ input.dimensions.height }}"
+        mailClass: '{{ Coalesce(input.mail_class, "ALL_OUTBOUND") }}'
+        mailingDate: "{{ If(IsBlank(input.mailing_date), Blank(), input.mailing_date) }}"
+    # The cheapest rate option of each mail class, with its commitment ("2 Days") as a number of days.
+    result: >-
+      value.pricingOptions[0].shippingOptions.map(o, cel.bind(low, math.least(o.rateOptions.map(r, r.totalBasePrice)),
+      cel.bind(r, o.rateOptions.filter(x, x.totalBasePrice == low)[0], {
+      'carrier': 'USPS',
+      'service': o.mailClass,
+      'service_name': size(r.rates) > 0 && has(r.rates[0].productName) && r.rates[0].productName != '' ? r.rates[0].productName
+        : (size(r.rates) > 0 ? r.rates[0].description : o.mailClass),
+      'amount': has(r.totalPrice) ? r.totalPrice : r.totalBasePrice,
+      'currency': 'USD',
+      'commitment': has(r.commitment) ? r.commitment.name : null,
+      'days': has(r.commitment) && has(r.commitment.name) && r.commitment.name.matches('^[0-9]+ Days?$')
+        ? int(regex.extract(r.commitment.name, '^([0-9]+)')) : null,
+      'delivery_date': has(r.commitment) && has(r.commitment.expectedDeliveryDate) ? r.commitment.expectedDeliveryDate : null,
+      'guaranteed': has(r.commitment) && has(r.commitment.guaranteedDelivery) ? r.commitment.guaranteedDelivery : false})))
+    output: { carrier: text, service: text, service_name: text, amount: number, currency: text, commitment: text, days: number, delivery_date: text, guaranteed: boolean }
+  track_parcel:
+    label: Track a parcel
+    description: >-
+      Where a USPS item is: its status and status category, the expected or predicted delivery date, the last event
+      (what, when, where) and every event, newest first.
+    method: POST
+    path: /tracking/v3r2/tracking
+    inputs:
+      - { name: tracking_number, label: "The tracking number", required: true }
+      - { name: destination_zip, label: "The destination ZIP code (gives more detail when known)" }
+    send:
+      - trackingNumber: "{{ input.tracking_number }}"
+        destinationZIPCode: "{{ If(IsBlank(input.destination_zip), Blank(), Left(input.destination_zip, 5)) }}"
+    result: >-
+      cel.bind(t, value[0], has(t.error) ? {'tracking_number': t.trackingNumber, 'found': false, 'status': has(t.error.message) ? t.error.message : 'Not found', 'events': []}
+      : cel.bind(ev, has(t.trackingEvents) ? t.trackingEvents : [], {
+      'tracking_number': t.trackingNumber,
+      'found': true,
+      'status': has(t.status) ? t.status : null,
+      'status_category': has(t.statusCategory) ? t.statusCategory : null,
+      'status_summary': has(t.statusSummary) ? t.statusSummary : null,
+      'mail_class': has(t.mailClass) ? t.mailClass : null,
+      'expected_delivery_date': has(t.deliveryDateExpectation) && has(t.deliveryDateExpectation.expectedDeliveryDate) ? t.deliveryDateExpectation.expectedDeliveryDate
+        : (has(t.deliveryDateExpectation) && has(t.deliveryDateExpectation.predictedDeliveryDate) ? t.deliveryDateExpectation.predictedDeliveryDate : null),
+      'last_event': size(ev) > 0 ? ev[0].eventType : null,
+      'last_event_at': size(ev) > 0 && has(ev[0].eventTimestamp) ? ev[0].eventTimestamp : null,
+      'last_event_location': size(ev) > 0 ? [ev[0].eventCity, ev[0].eventState, ev[0].eventZIPCode].filter(x, x != null && x != '').join(' ') : null,
+      'events': ev.map(e, {'at': has(e.eventTimestamp) ? e.eventTimestamp : null, 'event': e.eventType, 'code': has(e.eventCode) ? e.eventCode : null,
+        'city': has(e.eventCity) ? e.eventCity : null, 'state': has(e.eventState) ? e.eventState : null})}))
+    output: { tracking_number: text, found: boolean, status: text, status_category: text, status_summary: text, mail_class: text, expected_delivery_date: text, last_event: text, last_event_at: text, last_event_location: text, events: list }

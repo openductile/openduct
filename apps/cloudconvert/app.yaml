@@ -1,0 +1,207 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# CloudConvert: written by hand from CloudConvert's API reference, https://cloudconvert.com/api/v2 (API v2, read
+# 2026-11-28): the introduction, Jobs, Convert Files, Optimize Files, Import Files, Export Files, Webhooks and Users
+# pages. CloudConvert publishes no API description file. The labels and descriptions are our own words.
+app: cloudconvert
+name: CloudConvert
+category: files
+description: "Files turned from one format into another - documents to PDF, pictures, sound, video, spreadsheets - made smaller, and other jobs of CloudConvert's."
+docs: "https://cloudconvert.com/api/v2"
+hosts: [api.cloudconvert.com, sync.api.cloudconvert.com]
+base_url: "https://api.cloudconvert.com/v2"
+sign_in:
+  - id: cloudconvert
+    label: "An API key"
+    fields:
+      - { name: api_key, label: "The API key (CloudConvert dashboard, Authorization, API Keys; scopes task.read and task.write)", secret: true }
+      - { name: webhook_secret, label: "A webhook's signing secret, for a webhook made in the dashboard by hand", secret: true, optional: true }
+    headers: { Authorization: "Bearer {{ credential.api_key }}" }
+# A refusal says what is wrong under errors, by field.
+error: &refusal >-
+  status < 400 || !has(value.message) ? null
+  : value.message + (has(value.errors) && type(value.errors) == map ? ' ' + value.errors.map(k, value.errors[k].join(' ')).join(' ') : '')
+default_action: convert_file
+actions:
+  convert_file:
+    label: "Convert a file"
+    description: "A file at an address turned into another format - a Word document into a PDF, a PDF into pictures - waited for; gives the new file's address, good for a day."
+    write: true
+    method: POST
+    by:
+      cloudconvert: { url: "https://sync.api.cloudconvert.com/v2/jobs" }
+    path: /jobs
+    timeout: 300
+    inputs:
+      - &file_url { name: url, label: "The file's address (a link CloudConvert can download)", required: true }
+      - { name: output_format, label: "The format wanted, such as pdf, png, docx or mp3", required: true }
+      - { name: input_format, label: "The format it is in now (told from the file's name when empty)" }
+      - &filename { name: filename, label: "The file's name with its ending, when the address does not say it (such as report.docx)" }
+      - { name: output_filename, label: "A name for the new file, with its ending" }
+      - &tag { name: tag, label: "A tag of your own to find the job by" }
+    send:
+      tag: "{{ input.tag }}"
+      tasks:
+        import-file: { operation: import/url, url: "{{ input.url }}", filename: "{{ input.filename }}" }
+        process-file:
+          operation: convert
+          input: import-file
+          input_format: "{{ input.input_format }}"
+          output_format: "{{ input.output_format }}"
+          filename: "{{ input.output_filename }}"
+        export-file: { operation: export/url, input: process-file }
+    # A job that fails is answered with 200 and status error: the failed task says why.
+    error: &job_error >-
+      status >= 400
+      ? (has(value.message) ? value.message + (has(value.errors) && type(value.errors) == map ? ' ' + value.errors.map(k, value.errors[k].join(' ')).join(' ') : '') : null)
+      : (has(value.data) && value.data.status == 'error'
+         ? 'The job failed: ' + value.data.tasks.filter(t, t.status == 'error').map(t, string(t.message) + ' (' + string(t.code) + ')').join('; ')
+         : null)
+    result: &made >-
+      {'job_id': value.data.id,
+       'status': value.data.status,
+       'url': value.data.tasks.filter(t, t.operation == 'export/url')[0].result.files[0].url,
+       'filename': value.data.tasks.filter(t, t.operation == 'export/url')[0].result.files[0].filename,
+       'files': value.data.tasks.filter(t, t.operation == 'export/url')[0].result.files}
+    output: &made_output { job_id: text, status: text, url: text, filename: text, files: list }
+  optimize_file:
+    label: "Make a file smaller"
+    description: "A PDF, PNG or JPG at an address compressed, waited for; gives the smaller file's address, good for a day."
+    write: true
+    method: POST
+    by:
+      cloudconvert: { url: "https://sync.api.cloudconvert.com/v2/jobs" }
+    path: /jobs
+    timeout: 300
+    inputs:
+      - *file_url
+      - { name: input_format, label: "The format it is in: pdf, png or jpg (told from the file's name when empty)" }
+      - *filename
+      - { name: output_filename, label: "A name for the new file, with its ending" }
+      - *tag
+    send:
+      tag: "{{ input.tag }}"
+      tasks:
+        import-file: { operation: import/url, url: "{{ input.url }}", filename: "{{ input.filename }}" }
+        process-file: { operation: optimize, input: import-file, input_format: "{{ input.input_format }}", filename: "{{ input.output_filename }}" }
+        export-file: { operation: export/url, input: process-file }
+    error: *job_error
+    result: *made
+    output: *made_output
+  create_job:
+    label: "Start a job"
+    description: "A job of any tasks CloudConvert has - imports, conversions, archives, exports to storage - started and not waited for."
+    write: true
+    method: POST
+    path: /jobs
+    inputs:
+      - &tasks
+        name: tasks
+        label: "The tasks, by names of your own, as a record: each has its operation (such as import/url, convert, export/url), its input (another task's name) and its options"
+        required: true
+        kind: record
+      - *tag
+      - { name: webhook_url, label: "An address told when this one job is finished or has failed" }
+    send: { tasks: "{{ input.tasks }}", tag: "{{ input.tag }}", webhook_url: "{{ input.webhook_url }}" }
+    result: value.data
+    output: &job { id: text, tag: text, status: text, created_at: text, started_at: text, ended_at: text, tasks: list, links: record }
+  run_job:
+    label: "Run a job and wait for it"
+    description: "A job of any tasks CloudConvert has, waited for until it is finished; for work of a few minutes at most."
+    write: true
+    method: POST
+    by:
+      cloudconvert: { url: "https://sync.api.cloudconvert.com/v2/jobs" }
+    path: /jobs
+    timeout: 300
+    inputs: [*tasks, *tag]
+    send: { tasks: "{{ input.tasks }}", tag: "{{ input.tag }}" }
+    error: *job_error
+    result: value.data
+    output: *job
+  get_job:
+    label: "Look up a job"
+    description: "A job's status - waiting, processing, finished or error - and its tasks, with the files each made."
+    method: GET
+    path: "/jobs/{{ input.job_id }}"
+    inputs:
+      - &job_id { name: job_id, label: "The job's id", required: true }
+    result: value.data
+    output: *job
+  wait_for_job:
+    label: "Wait for a job"
+    description: "Waits until a job is finished or has failed, and gives it with its tasks and files."
+    method: GET
+    by:
+      cloudconvert: { url: "https://sync.api.cloudconvert.com/v2/jobs/{{ input.job_id }}" }
+    path: "/jobs/{{ input.job_id }}"
+    timeout: 300
+    inputs: [*job_id]
+    result: value.data
+    output: *job
+  list_jobs:
+    label: "List jobs"
+    description: "The account's jobs of the last day; only those of a status or a tag, and with their tasks, if asked."
+    method: GET
+    path: /jobs
+    inputs:
+      - { name: status, label: "Only processing, finished or error" }
+      - { name: tag, label: "Only jobs with this tag" }
+      - { name: with_tasks, label: "With each job's tasks and files", kind: boolean }
+    query:
+      "filter[status]": "{{ input.status }}"
+      "filter[tag]": "{{ input.tag }}"
+      include: "{{ has(input.with_tasks) && input.with_tasks == true ? 'tasks' : null }}"
+      per_page: "100"
+    items: value.data
+    next: "has(value.links) && has(value.links.next) ? value.links.next : null"
+    max_pages: 20
+    output: *job
+  delete_job:
+    label: "Delete a job"
+    description: "A job removed with its tasks and files (jobs go by themselves a day after they end)."
+    write: true
+    method: DELETE
+    path: "/jobs/{{ input.job_id }}"
+    inputs: [*job_id]
+    result: "{'deleted': true}"
+    output: { deleted: boolean }
+  get_user:
+    label: "Look up the account"
+    description: "The account's user name and the conversion credits it has left."
+    method: GET
+    path: /users/me
+    result: value.data
+    output: { id: number, username: text, email: text, credits: number, created_at: text }
+triggers:
+  job_finished:
+    label: "A job finished"
+    description: "Each job of the account that finishes, as it happens - with its tasks and the addresses of the files made."
+    webhook:
+      signature: &signature { header: cloudconvert-signature, encoding: hex }
+      secret: webhook_secret
+      id: "value.job.id + '/' + value.event"
+      only: "value.event == 'job.finished'"
+      event: value.job
+      register:
+        - method: POST
+          path: /webhooks
+          send: { url: "{{ input.address }}", events: [job.finished] }
+      keep: &keep { webhook_secret: value.data.signing_secret, webhook_id: string(value.data.id) }
+      unregister: &unregister
+        - { method: DELETE, path: "/webhooks/{{ input.registered.webhook_id }}" }
+  job_failed:
+    label: "A job failed"
+    description: "Each job of the account that fails, as it happens - its failed task says why."
+    webhook:
+      signature: *signature
+      secret: webhook_secret
+      id: "value.job.id + '/' + value.event"
+      only: "value.event == 'job.failed'"
+      event: value.job
+      register:
+        - method: POST
+          path: /webhooks
+          send: { url: "{{ input.address }}", events: [job.failed] }
+      keep: *keep
+      unregister: *unregister

@@ -1,0 +1,81 @@
+format: 2
+name: Translate documents offline with llama.cpp
+description: >-
+  Drop a document into the To translate folder - a PDF, a Word file or a text file - and a translation is saved next
+  to it a few minutes later, as contract.de.txt beside contract.pdf. The text is translated piece by piece, a few
+  paragraphs at a time, by a model running in llama.cpp's server on your own machine, so the document never leaves
+  your network and nothing is sent to an outside service. The folder can be one the Nextcloud desktop client keeps
+  in step with a Nextcloud folder, so a colleague drops the file in Nextcloud and finds the translation there. Scans (a
+  PDF of pictures holds no text) are passed over, and a translation is never translated again. Needs: the folder
+  given to OpenDuct as a files root called documents (--files-root documents=/srv/nextcloud-sync), llama.cpp's server
+  running with a model that translates well (llama-server -m <model>.gguf --port 8080), an AI credential called
+  local_llama with its address (http://127.0.0.1:8080/v1), and OpenDuct started with --allow-private-network.
+category: Documents
+trigger:
+  storage: { root: documents, folder: To translate, pattern: "*.pdf, *.docx, *.txt, *.md", every: 2m }
+# What a test runs on: a new file as this trigger gives it.
+sample:
+  name: supplier-terms-2027.pdf
+  path: To translate/supplier-terms-2027.pdf
+  size: 48213
+  modified: "2026-12-04T08:12:40Z"
+  change: new
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the language to translate into (its name, and the code the new file ends with),
+      # and how much text goes to the model at once (a small model's context is small).
+      language: '{{ "German" }}'
+      code: '{{ "de" }}'
+      piece_chars: "{{ 2500 }}"
+  # Never a translation this workflow saved (name.de.txt).
+  - where: '{{ Not(ends_with(Lower(name), "." & Lower(steps.settings.code) & ".txt")) }}'
+  - name: file
+    storage: { action: read, root: documents, path: "{{ path }}" }
+  - name: read
+    extract_file: { file: "{{ steps.file }}", format: text }
+  - where: '{{ Len(Trim(Coalesce(steps.read.text, ""))) > 20 }}'
+  - name: pieces
+    javascript: |
+      // Paragraphs gathered into pieces of at most piece_chars characters; a longer paragraph is cut at a sentence.
+      const max = Number(steps.settings.piece_chars);
+      const paras = String(steps.read.text).replace(/\r/g, "").split(/\n\s*\n/).map(p => p.trim()).filter(Boolean);
+      const pieces = [];
+      let cur = "";
+      for (let p of paras) {
+        while (p.length > max) {
+          const cut = Math.max(p.lastIndexOf(". ", max), Math.floor(max / 2));
+          pieces.push((cur ? cur + "\n\n" : "") + p.slice(0, cut + 1).trim()); cur = ""; p = p.slice(cut + 1).trim();
+        }
+        if (cur && cur.length + p.length + 2 > max) { pieces.push(cur); cur = ""; }
+        cur = cur ? cur + "\n\n" + p : p;
+      }
+      if (cur) pieces.push(cur);
+      return { pieces: pieces.slice(0, 200), count: pieces.length };
+  - name: translated
+    for_each:
+      items: "{{ steps.pieces.pieces }}"
+      steps:
+        - name: piece
+          ai:
+            credential: local_llama
+            system: >-
+              {{ "You translate text into " & steps.settings.language & ". Keep the meaning, the numbers, names, dates and
+              the paragraph breaks exactly; translate everything; add nothing - no notes, no explanations, no quotes
+              around it. Answer with the translation only." }}
+            prompt: "{{ item }}"
+            max_tokens: 2048
+          retry: { attempts: 2, wait: 30s }
+  - name: saved
+    storage:
+      action: write
+      root: documents
+      path: >-
+        {{ regex_replace(path, "[^/]+$", "") & regex_replace(name, "[.][^.]+$", "") & "." &
+        Lower(steps.settings.code) & ".txt" }}
+      file: >-
+        {{ Concat(steps.translated, piece.text, Char(10) & Char(10)) & Char(10) & Char(10) & "--" & Char(10) &
+        "Translated into " & steps.settings.language & " from " & name & " by a local model on " &
+        format_time(Now(), "%Y-%m-%d %H:%M") & " UTC. Check it before relying on it." & Char(10) }}
+      overwrite: true
+    retry: { attempts: 3, wait: 30s }

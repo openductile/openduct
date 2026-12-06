@@ -1,0 +1,67 @@
+format: 2
+name: Send a large Google Sheets export to Amazon S3 in numbered parts
+description: >-
+  Every night a large sheet (a product catalogue, a price list, a year of orders) is read and written to S3 as CSV
+  files of up to 5,000 rows each - part-001-of-004.csv and so on - with a manifest beside them listing every part, its
+  rows and its SHA-256, written last. A loader or a partner then knows the export is complete only when the manifest
+  is there and every part matches it, and can put the parts back together in order. Nothing is sent to a model.
+  Needs: a Google Sheets sign-in called sheets, and an S3 credential called exports.
+category: Data
+trigger:
+  schedule: { every: day, at: "02:30", timezone: Europe/London }
+sample:
+  scheduled_at: "2026-12-04T02:30:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the sheet, its range, and the rows in a part.
+      spreadsheet: '{{ "your-spreadsheet-id" }}'
+      range: '{{ "Catalogue!A:Z" }}'
+      part_rows: "{{ 5000 }}"
+      folder: '{{ "catalogue/" & format_time(Now(), "%Y-%m-%d") }}'
+  - name: sheet
+    google_sheets: { action: read_rows, credential: sheets, spreadsheet_id: "{{ steps.settings.spreadsheet }}", range: "{{ steps.settings.range }}" }
+    retry: { attempts: 3, wait: 1m }
+  - name: parts
+    javascript: |
+      // The first row names the columns; each part has them, so each part is a CSV of its own.
+      const rows = Array.isArray(steps.sheet) ? steps.sheet : [];
+      const head = (rows[0] || []).map((c, i) => String(c || "column " + (i + 1)));
+      const body = rows.slice(1), size = Number(steps.settings.part_rows);
+      const of = Math.max(1, Math.ceil(body.length / size));
+      const pad = (n) => ("00" + n).slice(-3);
+      const parts = [];
+      for (let i = 0; i < of; i++) {
+        const chunk = body.slice(i * size, (i + 1) * size).map((r) => {
+          const o = {};
+          head.forEach((h, j) => { o[h] = r[j] == null ? "" : r[j]; });
+          return o;
+        });
+        parts.push({ part: i + 1, of, count: chunk.length, name: "part-" + pad(i + 1) + "-of-" + pad(of) + ".csv", rows: chunk });
+      }
+      return { parts, columns: head, total: body.length };
+  - name: written
+    for_each:
+      items: "{{ steps.parts.parts }}"
+      steps:
+        - name: part
+          convert: { format: csv, rows: "{{ item.rows }}", name: "{{ item.name }}" }
+        - name: part_sum
+          file_details: { file: "{{ steps.part }}" }
+        - name: put
+          storage: { action: write, credential: exports, path: '{{ steps.settings.folder & "/" & item.name }}', file: "{{ steps.part }}", overwrite: true }
+          retry: { attempts: 3, wait: 1m }
+        - name: listed
+          set:
+            entry: "{{ { part: item.part, of: item.of, name: item.name, rows: item.count, sha256: steps.part_sum.sha256 } }}"
+  # Written last: its presence says every part is there.
+  - name: manifest
+    storage:
+      action: write
+      credential: exports
+      path: '{{ steps.settings.folder & "/manifest.json" }}'
+      overwrite: true
+      file: >-
+        {{ to_json({ source: steps.settings.range, exported_at: Now(), rows: steps.parts.total,
+        parts: ForAll(steps.written As w, w.listed.entry) }) }}
+    retry: { attempts: 3, wait: 1m }

@@ -1,0 +1,111 @@
+format: 2
+name: A UPS label for each paid Shopify order, the tracking number sent to the customer
+description: >-
+  Each Shopify order, once it is paid, gets a UPS shipping label bought on your UPS account: from your shop's address
+  to the customer's shipping address, its weight added up from the items in the order, your usual box size and
+  service, and the order number printed on the label. The label goes by email to your packing desk as an image ready
+  to print, the customer gets an email with the tracking number and its UPS tracking link, and the order is tagged
+  ups-label with the tracking number added to its notes - so nobody types an address twice. Orders with nothing to
+  ship, or going to another country (which needs customs papers this workflow does not make), are left for you.
+  Nothing is sent to a model. Needs: a Shopify credential called shopify, a UPS credential called ups (with your UPS
+  account number), and an email (SMTP) credential called mail.
+category: E-commerce
+trigger:
+  shopify: { when: order_paid, credential: shopify }
+# What a test runs on: a paid order as Shopify sends it.
+sample:
+  id: 5891204571299
+  admin_graphql_api_id: gid://shopify/Order/5891204571299
+  name: "#1451"
+  email: ana.berg@mail.example
+  financial_status: paid
+  shipping_address:
+    name: Ana Berg
+    company: null
+    phone: "+13035550142"
+    address1: 9 Elm St
+    address2: Apt 4
+    city: Denver
+    province_code: CO
+    zip: "80202"
+    country_code: US
+  line_items:
+    - { title: Oak table lamp, quantity: 1, grams: 1200, requires_shipping: true }
+    - { title: Linen shade 30 cm, quantity: 2, grams: 250, requires_shipping: true }
+    - { title: Gift card, quantity: 1, grams: 0, requires_shipping: false }
+steps:
+  - name: settings
+    set:
+      # Change these to your own: your shop's address, the box you usually ship in (inches), the UPS service
+      # (03 Ground, 02 2nd Day Air, 01 Next Day Air), who prints the labels, and your shop's name for the email.
+      ship_from: '{{ {name: "Shop Example", phone: "+13035550100", address1: "120 Market St", city: "Atlanta", state: "GA", postal_code: "30303", country: "US"} }}'
+      box: '{{ {length: 12, width: 10, height: 6, unit: "IN"} }}'
+      service: '{{ "03" }}'
+      packing_desk: '{{ "packing@shop.example" }}'
+      shop_name: '{{ "Shop Example" }}'
+  - name: parcel
+    set:
+      shipped_items: '{{ Filter(Coalesce(line_items, []), requires_shipping) }}'
+      weight_lb: '{{ Max(0.1, Round(Sum(Filter(Coalesce(line_items, []), requires_shipping), grams * quantity) / 453.592, 1)) }}'
+  - where: >-
+      {{ And(CountRows(steps.parcel.shipped_items) > 0, Not(IsBlank(shipping_address.zip)),
+      Upper(Coalesce(shipping_address.country_code, "")) = steps.settings.ship_from.country) }}
+  - name: label
+    ups:
+      action: create_shipment
+      credential: ups
+      ship_from: "{{ steps.settings.ship_from }}"
+      ship_to: >-
+        {{ {name: Coalesce(shipping_address.name, shipping_address.company), company: shipping_address.company, phone: shipping_address.phone,
+        email: email, address1: shipping_address.address1, address2: shipping_address.address2, city: shipping_address.city,
+        state: shipping_address.province_code, postal_code: shipping_address.zip, country: shipping_address.country_code,
+        residential: IsBlank(shipping_address.company)} }}
+      weight: "{{ steps.parcel.weight_lb }}"
+      weight_unit: LBS
+      dimensions: "{{ steps.settings.box }}"
+      service: "{{ steps.settings.service }}"
+      reference: '{{ "Order " & name }}'
+      label_format: GIF
+    retry: { attempts: 3, wait: 30s }
+  - name: label_file
+    convert: { format: base64, base64: "{{ steps.label.label_base64 }}", name: 'ups-{{ regex_replace(name, "[^0-9A-Za-z]", "") }}-{{ steps.label.tracking_number }}.gif', type: image/gif }
+  - name: to_packing
+    email:
+      credential: mail
+      to: "{{ steps.settings.packing_desk }}"
+      subject: '{{ "UPS label for order " & name & " - " & steps.label.tracking_number }}'
+      text: >-
+        {{ "Order " & name & " for " & Coalesce(shipping_address.name, shipping_address.company) & ", " & shipping_address.city & " " & shipping_address.province_code & "." &
+        Char(10) & Char(10) & "In the box:" & Char(10) & Concat(ForAll(steps.parcel.shipped_items As l, "- " & Text(l.quantity) & " x " & l.title), Value, Char(10)) &
+        Char(10) & Char(10) & "Weight " & Text(steps.parcel.weight_lb, "0.0") & " lb, label cost " & Text(steps.label.amount, "0.00") & " " & steps.label.currency & ". Print the attached label (4 x 6)." }}
+      attachments: ["{{ steps.label_file }}"]
+    retry: { attempts: 3, wait: 30s }
+  - name: to_customer
+    if:
+      when: "{{ Not(IsBlank(email)) }}"
+      then:
+        - name: tracking_email
+          email:
+            credential: mail
+            to: "{{ email }}"
+            subject: '{{ "Your order " & name & " is on its way" }}'
+            text: >-
+              {{ "Hello " & Coalesce(First(Split(Coalesce(shipping_address.name, ""), " ")), "there") & "," & Char(10) & Char(10) &
+              "Your order " & name & " from " & steps.settings.shop_name & " is packed and goes out with UPS." & Char(10) &
+              "Tracking number: " & steps.label.tracking_number & Char(10) &
+              "Follow it here: https://www.ups.com/track?tracknum=" & steps.label.tracking_number & Char(10) & Char(10) &
+              "The link shows the parcel once UPS has scanned it, usually by the end of the next working day." & Char(10) & Char(10) &
+              "Thank you," & Char(10) & steps.settings.shop_name }}
+          retry: { attempts: 3, wait: 30s }
+  - name: tagged
+    shopify: { action: add_tags, credential: shopify, id: '{{ Coalesce(admin_graphql_api_id, "gid://shopify/Order/" & Text(id)) }}', tags: '{{ ["ups-label"] }}' }
+    retry: { attempts: 3, wait: 30s }
+    on_error: continue
+  - name: noted
+    shopify:
+      action: add_order_note
+      credential: shopify
+      order_id: '{{ Coalesce(admin_graphql_api_id, Text(id)) }}'
+      text: '{{ "UPS " & steps.label.tracking_number & " (label bought " & format_time(Now(), "%Y-%m-%d") & ", " & Text(steps.label.amount, "0.00") & " " & steps.label.currency & ")" }}'
+    retry: { attempts: 3, wait: 30s }
+    on_error: continue

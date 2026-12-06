@@ -1,0 +1,70 @@
+format: 2
+name: A Wikipedia and news fact sheet on each new company in HubSpot
+description: >-
+  The first time a company comes up with a new HubSpot contact, it gets a fact sheet before anyone calls: its
+  Wikipedia summary (what it does, where it is, when it was founded, its size when the article says), and the latest
+  news about it, with links. A model writes it from those sources alone and says when Wikipedia has no article on
+  this company rather than one with a similar name. The fact sheet is added to the contact as a note, so the sales
+  rep reads it in HubSpot. Only the company's name and web domain are looked up and given to the model - nothing
+  about the person. Needs: a HubSpot credential called hubspot, a Wikipedia credential called wikipedia (it holds
+  nothing), a SerpApi credential called serpapi for the news, and an AI credential called model.
+  Before you use it: SerpApi reads Google News' results for you, and Google's terms do not allow automated queries
+  of its results - check them, and SerpApi's, before relying on this.
+category: Sales
+trigger:
+  hubspot: { when: new_contact, credential: hubspot }
+# What a test runs on: a contact as this trigger gives it.
+sample:
+  id: "9071"
+  properties:
+    email: o.lindqvist@nordfrakt-logistik.example
+    firstname: Oskar
+    lastname: Lindqvist
+    company: Nordfrakt Logistik
+    createdate: "2026-12-04T09:12:44.120Z"
+steps:
+  - name: company
+    set:
+      name: '{{ Trim(Coalesce(properties.company, "")) }}'
+      domain: '{{ Coalesce(regex_extract(Lower(Coalesce(properties.email, "")), "@(.+)$", 1), "") }}'
+  - where: "{{ Not(IsBlank(steps.company.name)) }}"
+  - name: seen
+    table: { name: companies_looked_up, action: get, where: { name: "{{ Lower(steps.company.name) }}" }, limit: 1 }
+  - where: "{{ CountRows(steps.seen) = 0 }}"
+  - table: { name: companies_looked_up, action: insert, row: { name: "{{ Lower(steps.company.name) }}", contact: "{{ id }}", at: "{{ Now() }}" } }
+  - name: articles
+    wikipedia: { action: search_articles, credential: wikipedia, q: "{{ steps.company.name }}", limit: 3 }
+    retry: { attempts: 3, wait: 15s }
+  - name: summary
+    if:
+      when: "{{ CountRows(Coalesce(steps.articles, [])) > 0 }}"
+      then:
+        - name: page
+          wikipedia: { action: get_summary, credential: wikipedia, title: "{{ First(steps.articles).title }}" }
+          retry: { attempts: 3, wait: 15s }
+          on_error: continue
+  - name: news
+    serpapi: { action: google_news, credential: serpapi, q: '{{ """" & steps.company.name & """" }}', newest_first: true }
+    retry: { attempts: 3, wait: 15s }
+    on_error: continue
+  - name: sheet
+    ai:
+      credential: model
+      system: >-
+        You write a short fact sheet on a company for a sales rep, from the sources given alone. First decide whether
+        the Wikipedia article is about this company (its name, its field, its web domain); if not, write "Wikipedia:
+        no article on this company" and use only the news. Then: what it does, where, founded, size - only what the
+        sources say - and the three most relevant news items, each one line with its date and link. Plain text.
+      prompt: >-
+        {{ "Company: " & steps.company.name & Char(10) & "Web domain: " & steps.company.domain & Char(10) & Char(10) &
+        "Wikipedia (" & Coalesce(steps.page.title, "none found") & "): " & Coalesce(steps.page.extract, "") & Char(10) & Char(10) &
+        "News:" & Char(10) & Concat(ForAll(FirstN(Coalesce(steps.news, []), 8) As n, "- " & n.title & " (" & Coalesce(n.source.name, "") & ", " & Coalesce(n.iso_date, n.date, "") & ") " & n.link), Value, Char(10)) }}
+      max_tokens: 700
+    retry: { attempts: 2, wait: 30s }
+  - name: noted
+    hubspot:
+      action: add_contact_note
+      credential: hubspot
+      contact_id: "{{ id }}"
+      body: '{{ "Fact sheet: " & steps.company.name & Char(10) & Char(10) & steps.sheet.text }}'
+    retry: { attempts: 3, wait: 30s }

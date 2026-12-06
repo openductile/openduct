@@ -1,0 +1,62 @@
+format: 2
+name: Alert on Telegram when a coin moves more than 5% in a day
+description: >-
+  Every hour the coins you watch are looked up on CoinGecko, and when one has gone up or down by more than your
+  threshold over the past 24 hours, Telegram gets one message: the coin, how far and which way it moved, its price
+  now and the day's high and low, with a link to its CoinGecko page. Each coin is told once a day for each direction,
+  so a coin that stays up does not message you every hour. It only reads prices - nothing is bought or sold, and it
+  is not advice. Nothing is sent to a model. Needs: a CoinGecko credential called coingecko (a Demo or Pro API key),
+  and a Telegram credential called telegram (your bot's token; message the bot once so it may write to you).
+category: Finance
+trigger:
+  schedule: { every: 1h }
+# What a test runs on: the time the run was due.
+sample:
+  scheduled_at: "2026-12-03T10:00:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the coins (CoinGecko's ids, in each coin's page address), the currency, the move
+      # that counts (percent, either way) and your Telegram chat id (message @userinfobot to learn yours).
+      coins: '{{ "bitcoin,ethereum,solana,cardano" }}'
+      currency: '{{ "usd" }}'
+      threshold: "{{ 5 }}"
+      chat: '{{ "731942001" }}'
+  - name: markets
+    coingecko: { action: list_coin_markets, credential: coingecko, vs_currency: "{{ steps.settings.currency }}", ids: "{{ steps.settings.coins }}", price_change_percentage: 24h }
+    retry: { attempts: 3, wait: 2m }
+  - name: moves
+    javascript:
+      # Given the state to read which coins were told today; it is kept only once the messages are sent.
+      state: true
+      code: |
+        const s = steps.settings, today = value.scheduled_at.slice(0, 10);
+        const told = (state && state.told) || {};
+        const cur = String(s.currency).toUpperCase();
+        const signs = { USD: "$", EUR: "€", GBP: "£", JPY: "¥", INR: "₹" };
+        const price = (n) => {
+          const x = Number(n);
+          if (!isFinite(x)) return "?";
+          const t = x >= 1 ? x.toFixed(2).replace(/\B(?=(\d{3})+(?!\d))/g, ",") : x.toPrecision(4);
+          return signs[cur] ? "" + signs[cur] + t : t + " " + cur;
+        };
+        const next = {}, out = [];
+        // What was told on another day is forgotten.
+        for (const [k, v] of Object.entries(told)) if (String(v).startsWith(today)) next[k] = v;
+        for (const c of steps.markets || []) {
+          const p = Number(c.price_change_percentage_24h);
+          if (!isFinite(p) || Math.abs(p) < Number(s.threshold)) continue;
+          const way = p > 0 ? "up" : "down", key = c.id + ":" + way;
+          if (next[key]) continue;
+          next[key] = today;
+          out.push((p > 0 ? "📈" : "📉") + " <b>" + c.name + " (" + String(c.symbol).toUpperCase() + ")</b> " + way + " " + Math.abs(p).toFixed(1) + "% in 24 hours\n" +
+            ("Now " + price(c.current_price) + " - day's low " + price(c.low_24h) + ", high " + price(c.high_24h) + "\n") +
+            ("https://www.coingecko.com/en/coins/" + c.id));
+        }
+        return { text: out.join("\n\n"), any: out.length > 0, next };
+  - where: "{{ steps.moves.any }}"
+  - name: sent
+    telegram: { action: send, credential: telegram, chat_id: "{{ steps.settings.chat }}", text: "{{ steps.moves.text }}", parse_mode: HTML }
+    retry: { attempts: 3, wait: 1m }
+  - name: kept
+    state: { set: { told: "{{ steps.moves.next }}" } }

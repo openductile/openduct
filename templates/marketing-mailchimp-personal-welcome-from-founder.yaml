@@ -1,0 +1,84 @@
+format: 2
+name: Send each new Mailchimp subscriber a short personal welcome from the founder's Gmail
+description: >-
+  When someone joins your Mailchimp audience, a model writes a short welcome in the founder's voice from how they
+  signed up and the answers they gave on the sign-up form - the questions you name - and it is sent from the
+  founder's own Gmail, as a person writes. It greets them by first name, added here; the model never sees a name or
+  an email address, and their answers reach it with email addresses, phone numbers and links taken out. A welcome
+  that is too long, promises a discount, or holds a link that is not yours is not sent: a plain welcome you write
+  goes instead. Needs: a Mailchimp credential called mailchimp, an AI credential called model, and a Gmail
+  credential called gmail (the founder's).
+category: Marketing
+trigger:
+  mailchimp: { when: new_subscriber, credential: mailchimp, list_id: "a1b2c3d4e5" }
+# What a test runs on: a member as Mailchimp gives it.
+sample:
+  id: 9f1c2a7b
+  email_address: priya@example.com
+  status: subscribed
+  source: Hosted Signup Form
+  language: en
+  merge_fields: { FNAME: priya, LNAME: Shah, MMERGE5: "Bookkeeping for a 6-person design studio", MMERGE6: "Chasing late invoices" }
+  tags: [{ id: 41, name: website }]
+  location: { country_code: GB }
+steps:
+  - name: settings
+    set:
+      # Change these to your own: who it is from, what you do, the sign-up questions (merge field tags), your links,
+      # and the welcome sent when the model's does not pass.
+      founder: '{{ "Sam" }}'
+      company: '{{ "Ledgerly" }}'
+      about: '{{ "Simple bookkeeping software for small agencies and studios." }}'
+      questions: '{{ { MMERGE5: "What do you do?", MMERGE6: "What takes most of your time?" } }}'
+      links: '{{ ["https://ledgerly.example/start", "https://ledgerly.example/guides"] }}'
+      plain: >-
+        {{ "Thanks for joining - I read every reply, so if there is anything you want to get sorted, just hit reply and
+        tell me. Our getting-started guide is here: https://ledgerly.example/start" }}
+  - name: facts
+    javascript: |
+      const clean = (t) => String(t || "").replace(/https?:\/\/\S+/g, "[link]").replace(/[\w.+-]+@[\w-]+(\.[\w-]+)+/g, "[email]")
+        .replace(/\+?\d[\d\s().-]{7,}\d/g, "[phone]").replace(/\s+/g, " ").trim().slice(0, 300);
+      const m = value.merge_fields || {};
+      const answers = Object.entries(steps.settings.questions || {}).filter(([tag]) => m[tag]).map(([tag, q]) => q + " " + clean(m[tag]));
+      return {
+        source: value.source || "unknown", tags: (value.tags || []).map((t) => t.name).slice(0, 10),
+        answers, language: value.language || "en", country: (value.location || {}).country_code || "",
+      };
+  - name: write
+    ai:
+      credential: model
+      system: >-
+        {{ "You are " & steps.settings.founder & ", founder of " & steps.settings.company & ": " & steps.settings.about &
+           " Write the body of a short personal welcome e-mail to someone who just subscribed - 50 to 120 words, warm and
+           plain, no greeting line and no sign-off (both are added). Mention what they told you, if anything, and invite
+           them to reply. No discounts, prices or promises. Only these links, if any: " & Concat(steps.settings.links, Value, ", ") &
+           ". Write in the language given." }}
+      prompt: >-
+        {{ "Signed up through: " & steps.facts.source & Char(10) & "Tags: " & If(CountRows(steps.facts.tags) = 0, "none", Concat(steps.facts.tags, Value, ", ")) & Char(10) &
+           "Language: " & steps.facts.language & Char(10) & "Country: " & steps.facts.country & Char(10) &
+           "Their answers:" & Char(10) & If(CountRows(steps.facts.answers) = 0, "none", Concat(steps.facts.answers, Value, Char(10))) }}
+      schema:
+        type: object
+        properties: { body: { type: string, maxLength: 1200 } }
+        required: [body]
+      max_tokens: 500
+    retry: { attempts: 2, wait: 30s }
+  - name: check
+    javascript: |
+      const body = String(((steps.write.json || {}).body) || "").trim();
+      const words = body.split(/\s+/).filter(Boolean).length;
+      const allowed = steps.settings.links || [];
+      const links = body.match(/https?:\/\/[^\s)>\]]+/g) || [];
+      const problems = [];
+      if (words < 30 || words > 160) problems.push("length");
+      if (/\b(discount|coupon|promo|% off|free month|deal)\b/i.test(body)) problems.push("an offer");
+      if (links.some((l) => !allowed.some((a) => l.replace(/[.,]$/, "").startsWith(a)))) problems.push("a link that is not ours");
+      return { ok: problems.length === 0, problems, body: problems.length === 0 ? body : steps.settings.plain };
+  - name: send
+    gmail:
+      action: send_email
+      credential: gmail
+      to: "{{ email_address }}"
+      subject: '{{ "Welcome to " & steps.settings.company }}'
+      text: '{{ "Hi " & title(Coalesce(merge_fields.FNAME, "there")) & "," & Char(10) & Char(10) & steps.check.body & Char(10) & Char(10) & steps.settings.founder }}'
+    retry: { attempts: 3, wait: 1m }

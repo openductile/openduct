@@ -1,0 +1,102 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Hasura: written by hand from Hasura GraphQL Engine's API reference (read 2026-12-04):
+# https://hasura.io/docs/2.0/api-reference/graphql-api/index/ (POST /v1/graphql, answered 200 with {data, errors}),
+# https://hasura.io/docs/2.0/api-reference/schema-api/run-sql/ (POST /v2/query {type: run_sql, args {source, sql,
+# read_only}}), https://hasura.io/docs/2.0/api-reference/metadata-api/event-triggers/ (POST /v1/metadata
+# pg_create_event_trigger {name, table {schema, name}, source, webhook, insert, update, delete, headers [{name, value}],
+# replace} and pg_delete_event_trigger {name, source}) and https://hasura.io/docs/2.0/event-triggers/payload/ (the
+# delivery: {id, created_at, trigger {name}, table {schema, name}, event {op, data {old, new}, session_variables},
+# delivery_info}); the admin secret in X-Hasura-Admin-Secret; refusals {error, code, path}.
+format: 2
+app: hasura
+name: Hasura
+category: developer
+description: "Your own Hasura: GraphQL queries and changes run, SQL run on its database, and a run for each row added, changed or deleted in a table, as its event trigger sends it."
+docs: https://hasura.io/docs/2.0/api-reference/overview/
+base_url_field: address
+sign_in:
+  - id: hasura
+    label: "Your Hasura's address and its admin secret"
+    fields:
+      - { name: address, label: "Your Hasura's address, such as https://hasura.shop.example" }
+      - { name: admin_secret, label: "The admin secret (HASURA_GRAPHQL_ADMIN_SECRET)", secret: true }
+    headers: { X-Hasura-Admin-Secret: "{{ credential.admin_secret }}" }
+# Hasura refuses with {error, code, path}; GraphQL answers 200 with {errors [{message}]}.
+error: >-
+  type(value) == map && has(value.errors) && type(value.errors) == list && size(value.errors) > 0
+    ? value.errors.map(e, type(e) == map && has(e.message) ? e.message : string(e)).join('; ')
+  : (status >= 400 ? (type(value) == map && has(value.error) ? string(value.error) : (type(value) == string && size(value) > 0 && size(value) < 300 ? value : null)) : null)
+actions:
+  run_graphql:
+    label: Run a GraphQL query or change
+    description: "A GraphQL query or mutation, with its variables, as the admin (or as a role, when given): what it answered, under data."
+    write: true
+    method: POST
+    path: /v1/graphql
+    inputs:
+      - { name: query, label: "The GraphQL query or mutation", required: true }
+      - { name: variables, label: "Its variables, as a record", kind: record }
+      - { name: role, label: "Run as this role (with its permissions; the admin when empty)" }
+    headers: { X-Hasura-Role: "{{ input.role }}" }
+    send: { query: "{{ input.query }}", variables: "{{ input.variables }}" }
+    output: { data: record }
+  run_sql:
+    label: Run SQL
+    description: "SQL run on a database Hasura is connected to - read only unless asked - with what it gave: the column names first, then each row."
+    write: true
+    method: POST
+    path: /v2/query
+    inputs:
+      - { name: sql, label: "The SQL", required: true }
+      - { name: source, label: "The database's name in Hasura (default when empty)" }
+      - { name: may_change, label: "It may change data (read only when off)", kind: boolean }
+    send:
+      type: run_sql
+      args:
+        source: '{{ Coalesce(input.source, "default") }}'
+        sql: "{{ input.sql }}"
+        read_only: "{{ If(input.may_change = true, false, true) }}"
+    output: { result_type: text, result: list }
+triggers:
+  change:
+    label: A row added, changed or deleted
+    description: >-
+      Each row added, changed or deleted in a table, as Hasura's event trigger sends it: id, created_at, table
+      {schema, name}, and event {op (INSERT, UPDATE, DELETE), data {old, new}, session_variables}. Turning the
+      workflow on adds an event trigger to the table, sending to the workflow's address with a header holding its
+      secret; turning it off removes it.
+    inputs:
+      - { name: table, label: "The table", required: true }
+      - { name: schema, label: "Its schema (public when empty)" }
+      - { name: source, label: "The database's name in Hasura (default when empty)" }
+      - { name: operations, label: "Which, separated by commas: insert, update, delete (all when empty)" }
+      - { name: trigger_name, label: "The event trigger's name in Hasura (openduct_ and the table's name when empty)" }
+    webhook:
+      signature: { header: x-openduct-token, algorithm: token }
+      secret: webhook_secret
+      id: value.id
+      register:
+        - method: POST
+          path: /v1/metadata
+          send:
+            type: pg_create_event_trigger
+            args:
+              name: '{{ Coalesce(input.trigger_name, "openduct_" & input.table) }}'
+              table: { schema: '{{ Coalesce(input.schema, "public") }}', name: "{{ input.table }}" }
+              source: '{{ Coalesce(input.source, "default") }}'
+              webhook: "{{ input.address }}"
+              insert: '{{ If(Or(IsBlank(input.operations), IsMatch(Lower(input.operations), ".*insert.*")), { columns: "*" }, Blank()) }}'
+              update: '{{ If(Or(IsBlank(input.operations), IsMatch(Lower(input.operations), ".*update.*")), { columns: "*" }, Blank()) }}'
+              delete: '{{ If(Or(IsBlank(input.operations), IsMatch(Lower(input.operations), ".*delete.*")), { columns: "*" }, Blank()) }}'
+              headers: [{ name: X-OpenDuct-Token, value: "{{ input.secret }}" }]
+              replace: true
+      keep:
+        webhook_secret: input.secret
+        trigger_name: "input.trigger_name != null && input.trigger_name != '' ? input.trigger_name : 'openduct_' + input.table"
+      unregister:
+        - method: POST
+          path: /v1/metadata
+          send:
+            type: pg_delete_event_trigger
+            args: { name: "{{ input.registered.trigger_name }}", source: '{{ Coalesce(input.source, "default") }}' }

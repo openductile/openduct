@@ -1,0 +1,125 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# changedetection.io: written by hand from its OpenAPI description, docs/api-spec.yaml in
+# github.com/dgtlmoon/changedetection.io (version 0.1.9, read 2026-12-04: the x-api-key header, /api/v1, GET /watch as
+# a map of uuid to watch with tag and with_errors, GET /watch/{uuid} with recheck, POST /watch answered {uuid}, the
+# restock_diff processor's processor_state_restock_diff {in_stock, price, currency, last_price}, GET
+# /watch/{uuid}/difference/{from}/{to} as text, GET /changes with format=json {watches: [{uuid, title, url, changes,
+# diff ...}]}) and its API handlers in changedetectionio/api/Watch.py (refusals as {message}). Labels and descriptions
+# are our own words.
+format: 2
+app: changedetection
+name: changedetection.io
+category: productivity
+description: "Your changedetection.io: the pages it watches with their last check, change, error and price, what changed on a page or across many in a period, a page added or checked again, and a run for each page that changes."
+docs: https://changedetection.io/docs/api_v1/index.html
+base_url_field: address
+sign_in:
+  - id: changedetection_api_key
+    label: An API key
+    fields:
+      - { name: address, label: "Your changedetection.io's address with /api/v1, such as http://changedetection.lan:5000/api/v1" }
+      - { name: api_key, label: "The API key (Settings → API)", secret: true }
+    headers: { x-api-key: "{{ credential.api_key }}" }
+error: "status >= 400 && type(value) == map && has(value.message) ? string(value.message) : (status >= 400 && type(value) == string && size(value) > 0 && size(value) < 500 ? value : null)"
+actions:
+  list_watches:
+    label: List the watched pages
+    description: "Every page watched, in no set order: its uuid, address, title, the page's own title, tags, whether paused, when last checked and last changed (seconds since 1970), its last error, and for a price watch the price and stock found."
+    method: GET
+    path: /watch
+    query: { tag: "{{ input.tag }}", with_errors: '{{ If(Coalesce(input.with_errors, false), "1", Blank()) }}' }
+    inputs:
+      - { name: tag, label: "Only the pages of this tag (its name)" }
+      - { name: with_errors, label: "Only pages whose last check failed", kind: boolean }
+    items: "type(value) == map ? value.map(k, value[k]) : []"
+    output: { uuid: text, url: text, link: text, title: text, page_title: text, tags: list, paused: boolean, last_checked: number, last_changed: number, last_error: text, processor_state_restock_diff: record }
+  get_watch:
+    label: A watched page
+    description: "One page by its uuid: its address, title, check settings, last check, change and error, and for a price watch the price, stock and the price at the check before."
+    method: GET
+    path: "/watch/{{ input.uuid }}"
+    inputs:
+      - { name: uuid, label: "The watch's uuid", required: true }
+    output: { uuid: text, url: text, link: text, title: text, page_title: text, processor: text, last_checked: number, last_changed: number, last_error: text, processor_state_restock_diff: record }
+  get_difference:
+    label: What changed on a page
+    description: "The difference between two checks of a page - the one before and the latest unless said - as text, each line marked (added) or (removed)."
+    method: GET
+    path: "/watch/{{ input.uuid }}/difference/{{ Coalesce(input.from, \"previous\") }}/{{ Coalesce(input.to, \"latest\") }}"
+    query: { format: "{{ Coalesce(input.format, \"text\") }}", word_diff: '{{ If(Coalesce(input.word_diff, false), "true", Blank()) }}' }
+    inputs:
+      - { name: uuid, label: "The watch's uuid", required: true }
+      - { name: from, label: "From the check of this time (seconds since 1970; the one before the latest when empty)" }
+      - { name: to, label: "To the check of this time (the latest when empty)" }
+      - { name: format, label: "text (the default), html, htmlcolor or markdown" }
+      - { name: word_diff, label: "Word by word, not line by line", kind: boolean }
+    result: "{'diff': type(value) == string ? value : ''}"
+    output: { diff: text }
+  list_changes:
+    label: Changes in a period
+    description: "Every watched page that changed in a period - all, or those of a tag - newest change first: its uuid, title, address, how many changes, whether it is new or changed back, its last error, and the difference as a unified diff."
+    method: GET
+    path: /changes
+    query:
+      from: "{{ input.from }}"
+      to: "{{ input.to }}"
+      tag: "{{ input.tag }}"
+      mode: "{{ input.mode }}"
+      max_lines_per_watch: "{{ input.max_lines }}"
+      format: json
+    inputs:
+      - { name: from, label: "From (not included): an ISO 8601 date or time, or seconds since 1970", required: true }
+      - { name: to, label: "To (included); now when empty" }
+      - { name: tag, label: "Only the pages of this tag (name or uuid)" }
+      - { name: mode, label: "net_change (first against last, the default) or each (one diff per change)" }
+      - { name: max_lines, label: "Lines of difference kept per page (200 when empty, 0 for all)", kind: number }
+    items: "type(value) == map && has(value.watches) && value.watches != null ? value.watches : []"
+    output: { uuid: text, title: text, url: text, changes: number, new_in_period: boolean, no_net_difference: boolean, error: text, from_timestamp: number, to_timestamp: number, diff: text, truncated: boolean }
+  add_watch:
+    label: Watch a page
+    description: "Starts watching a page: its address, a title, a tag, how often (in minutes), and, for a shop's product page, its price and stock (the restock processor) with an alert below a price."
+    write: true
+    method: POST
+    path: /watch
+    inputs:
+      - { name: url, label: "The page's address", required: true }
+      - { name: title, label: Its title }
+      - { name: tag, label: "A tag's uuid" }
+      - { name: every_minutes, label: "Check every this many minutes (the default setting when empty)", kind: number }
+      - { name: price_watch, label: "A product page: follow its price and stock", kind: boolean }
+      - { name: price_below, label: "With a price watch: alert when the price drops below this", kind: number }
+    send:
+      url: "{{ input.url }}"
+      title: "{{ input.title }}"
+      tag: "{{ input.tag }}"
+      time_between_check: '{{ If(IsBlank(input.every_minutes), Blank(), { minutes: input.every_minutes }) }}'
+      time_between_check_use_default: '{{ If(IsBlank(input.every_minutes), Blank(), false) }}'
+      processor: '{{ If(Coalesce(input.price_watch, false), "restock_diff", Blank()) }}'
+      processor_config_restock_diff: '{{ If(Coalesce(input.price_watch, false), { follow_price_changes: true, price_change_min: input.price_below }, Blank()) }}'
+    output: { uuid: text }
+  recheck:
+    label: Check a page now
+    description: "Puts one page at the front of the queue to be checked now."
+    write: true
+    method: GET
+    path: "/watch/{{ input.uuid }}"
+    query: { recheck: "1" }
+    inputs:
+      - { name: uuid, label: "The watch's uuid", required: true }
+    result: "{'queued': status < 300}"
+    output: { queued: boolean }
+triggers:
+  page_changed:
+    label: A page changed
+    description: "Each watched page (of a tag, or all) whose last change is newer than when it was last seen: its uuid, address, title, last change, last error, and price and stock for a price watch. The pages changed before the workflow was turned on start nothing."
+    inputs:
+      - { name: tag, label: "Only the pages of this tag (its name)" }
+    poll:
+      method: GET
+      path: /watch
+      query: { tag: "{{ input.tag }}" }
+      items: "type(value) == map ? value.map(k, value[k]).filter(w, has(w.last_changed) && w.last_changed != null && w.last_changed > 0) : []"
+      id: item.uuid
+      version: string(item.last_changed)
+      every: 5m

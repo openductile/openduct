@@ -32,6 +32,7 @@ mod pg; // vector stores
 pub(crate) mod split;
 mod sql;
 mod store;
+mod tokens; // split_text by tokens, estimated
 pub(crate) mod vectors; // vector stores
 
 pub(crate) use sql::table_name;
@@ -79,6 +80,8 @@ pub enum SplitBy {
     Paragraphs,
     Sentences,
     Markdown,
+    /// Whole words, up to a size in tokens (estimated).
+    Tokens,
 }
 
 /// A `split_text` step.
@@ -92,7 +95,8 @@ pub struct Split {
     /// Fields added to every piece's metadata.
     pub metadata: Option<Tree>,
     pub by: SplitBy,
-    /// The most characters a piece holds, and how many of one piece's last characters begin the next.
+    /// The most characters (or tokens) a piece holds, and how many of one piece's last characters (or tokens) begin
+    /// the next.
     pub size: usize,
     pub overlap: usize,
     /// The text is HTML: its tags are taken out first, its headings kept as Markdown's.
@@ -123,7 +127,7 @@ pub struct Embedder {
     pub model: Option<Template>,
 }
 
-/// A record given either as an expression (`{'team': value.team}`) or as fields with `{{ }}` in their texts.
+/// A record given either as an expression (`{'team': value.team}`) or as fields whose texts may be formulas.
 #[derive(Debug, Clone)]
 pub enum Given {
     Expression(Compiled),

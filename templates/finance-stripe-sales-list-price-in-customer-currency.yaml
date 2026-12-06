@@ -1,0 +1,61 @@
+format: 2
+name: Log each Stripe sale beside its list price in the customer's currency
+description: >-
+  Each paid Stripe checkout is added to your sales sheet beside the list price of what was bought, picked from one
+  price record per product in the currency the customer paid in - and in US dollars when that currency has no price
+  of its own. The discount given is worked out as an amount and a percentage, so a coupon that took too much, a
+  currency priced too low, or a sale below cost shows up the same day; one more than the discount you allow is
+  marked "check". Prices live in a data table you keep: one row per product, a column per currency. Nothing is sent
+  to a model. Needs: a Stripe credential called stripe, and a Google Sheets sign-in called sheets with a sheet named
+  Sales.
+category: Finance
+trigger:
+  stripe: { when: event, credential: stripe, events: checkout.session.completed }
+# What a test runs on: an event as Stripe sends it.
+sample:
+  id: evt_1QfA2b3C4d5E6f7G
+  type: checkout.session.completed
+  data:
+    object:
+      id: cs_live_a1B2c3D4e5F6
+      created: 1796461200
+      currency: gbp
+      amount_total: 15900
+      payment_status: paid
+      customer_details: { email: sam.okafor@example.com, address: { country: GB } }
+      metadata: { sku: LAMP-OAK-01 }
+steps:
+  - name: settings
+    set:
+      # Change these to your own.
+      spreadsheet: '{{ "your-spreadsheet-id" }}'
+      most_discount: "{{ 15 }}"
+  - where: '{{ data.object.payment_status = "paid" }}'
+  - name: record
+    table: { name: product_prices, action: get, where: { sku: '{{ Upper(Coalesce(data.object.metadata.sku, "")) }}' }, limit: 1 }
+  - name: price
+    set:
+      currency: "{{ Upper(data.object.currency) }}"
+      # The product's price in the customer's currency, or in USD when it has none.
+      list: >-
+        {{ Coalesce(get(First(steps.record), Lower(data.object.currency)), get(First(steps.record), "usd"), 0) }}
+      list_currency: '{{ If(IsBlank(get(First(steps.record), Lower(data.object.currency))), "USD", Upper(data.object.currency)) }}'
+      paid: "{{ data.object.amount_total / 100 }}"
+  - name: discount
+    set:
+      amount: '{{ If(steps.price.list_currency = steps.price.currency, Round(steps.price.list - steps.price.paid, 2), Blank()) }}'
+      percent: >-
+        {{ If(And(steps.price.list_currency = steps.price.currency, steps.price.list > 0),
+        Round((steps.price.list - steps.price.paid) / steps.price.list * 100, 1), Blank()) }}
+  - name: logged
+    google_sheets:
+      action: add_row
+      credential: sheets
+      spreadsheet_id: "{{ steps.settings.spreadsheet }}"
+      sheet: Sales
+      values: >-
+        {{ [format_time(from_unix(data.object.created), "%Y-%m-%d"), Coalesce(data.object.metadata.sku, ""),
+        Coalesce(data.object.customer_details.address.country, ""), steps.price.currency, steps.price.paid,
+        steps.price.list, steps.price.list_currency, Coalesce(steps.discount.amount, ""), Coalesce(steps.discount.percent, ""),
+        If(Or(IsBlank(First(steps.record)), Coalesce(steps.discount.percent, 0) > steps.settings.most_discount), "check", "")] }}
+    retry: { attempts: 3, wait: 30s }

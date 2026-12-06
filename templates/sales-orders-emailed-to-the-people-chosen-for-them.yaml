@@ -1,0 +1,63 @@
+format: 2
+name: Send each order to the people chosen for it, by Gmail
+description: >-
+  Each order your shop or order form posts is emailed to the people who should see it, worked out from the order
+  itself: the owner of each product line in it, finance as well when it is over the amount you set, the export desk
+  when it ships abroad, and the account manager when the buyer is a key account. Each person gets one email with only
+  the lines that are theirs to act on, and nobody is mailed twice. Nothing is sent to a model. Needs: a Gmail sign-in
+  called gmail (gmail.send); give the shop this workflow's address and its token.
+category: Sales
+trigger:
+  webhook: { token: "" }
+# What a test runs on: an order as the shop sends it.
+sample:
+  number: "10442"
+  customer: Harbour Home GmbH
+  customer_email: purchasing@harbour-home.example
+  country: DE
+  total: 1840
+  currency: EUR
+  lines:
+    - { sku: LAMP-OAK-01, title: Oak table lamp, line: lighting, qty: 6, amount: 1139.4 }
+    - { sku: RUG-WOOL-L, title: Wool rug, large, line: textiles, qty: 2, amount: 700.6 }
+steps:
+  - name: settings
+    set:
+      # Change these to your own: who owns each product line, and who else is told when.
+      owners: '{{ { lighting: "lena.fischer@example.com", textiles: "omar.haddad@example.com", furniture: "lena.fischer@example.com" } }}'
+      finance: '{{ "finance@example.com" }}'
+      finance_over: "{{ 1000 }}"
+      export_desk: '{{ "export@example.com" }}'
+      home_country: '{{ "GB" }}'
+      key_accounts: '{{ { "harbour-home.example": "sam.okafor@example.com" } }}'
+  - name: recipients
+    javascript: |
+      const s = steps.settings, out = {};
+      const add = (email, why, lines) => {
+        if (!email) return;
+        const r = out[email] || (out[email] = { email, why: [], lines: [] });
+        if (!r.why.includes(why)) r.why.push(why);
+        for (const l of lines) if (!r.lines.includes(l)) r.lines.push(l);
+      };
+      const lines = (value.lines || []).map((l) => l.qty + " x " + l.title + " (" + l.sku + ") - " + value.currency + " " + Number(l.amount).toFixed(2));
+      (value.lines || []).forEach((l, i) => add(s.owners[l.line], "owner of " + l.line, [lines[i]]));
+      if (Number(value.total) > Number(s.finance_over)) add(s.finance, "over " + value.currency + " " + s.finance_over, lines);
+      if (String(value.country || "").toUpperCase() !== s.home_country) add(s.export_desk, "ships to " + value.country, lines);
+      const domain = String(value.customer_email || "").split("@")[1] || "";
+      add(s.key_accounts[domain], "key account " + value.customer, lines);
+      return { list: Object.values(out) };
+  - name: mailed
+    for_each:
+      items: "{{ steps.recipients.list }}"
+      steps:
+        - name: mail
+          gmail:
+            action: send_email
+            credential: gmail
+            to: "{{ item.email }}"
+            subject: '{{ "Order " & number & " from " & customer & " (" & currency & " " & Text(total, "#,##0.00") & ")" }}'
+            text: >-
+              {{ "You get this as " & Concat(item.why, Value, ", ") & "." & Char(10) & Char(10) &
+              Concat(item.lines, Value, Char(10)) & Char(10) & Char(10) & "Customer: " & customer & " <" & customer_email &
+              ">, ships to " & country & "." }}
+          retry: { attempts: 3, wait: 30s }

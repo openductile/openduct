@@ -10,6 +10,8 @@ import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/re
 import { useState } from "react";
 import { TriggerSettings } from "./Trigger";
 import type { Definition, WorkflowRecord } from "./api";
+import { ChatBody } from "./StepsChat";
+import { summaryOf } from "./flow/look";
 
 afterEach(() => {
   cleanup();
@@ -67,6 +69,20 @@ describe("the chat trigger", () => {
     expect("password" in (seen.at(-1)!.trigger as { chat: Record<string, unknown> }).chat).toBe(false);
   });
 
+  it("lets people send files with a message, with the usual limits or its own", () => {
+    const seen: Definition[] = [];
+    render(<Editing onDefinition={(d) => seen.push(d)} />);
+    const uploads = () => (seen.at(-1)!.trigger as { chat: Record<string, unknown> }).chat.uploads;
+    expect(screen.queryByPlaceholderText("5MB")).toBeNull();
+    fireEvent.click(screen.getByLabelText("People may send files"));
+    expect(uploads()).toBe(true);
+    fireEvent.change(screen.getByPlaceholderText("5MB"), { target: { value: "2MB" } });
+    fireEvent.change(screen.getByPlaceholderText("any, or .pdf,image/*"), { target: { value: ".pdf" } });
+    expect(uploads()).toEqual({ max_size: "2MB", accept: ".pdf" });
+    fireEvent.click(screen.getByLabelText("People may send files"));
+    expect(uploads()).toBeUndefined();
+  });
+
   it("tries the chat: each message runs the workflow being edited with the conversation so far", async () => {
     const sent: unknown[] = [];
     vi.stubGlobal("fetch", async (path: string, init: RequestInit = {}) => {
@@ -96,5 +112,31 @@ describe("the chat trigger", () => {
     expect(screen.getByText(/The last run: done/)).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "Start again" }));
     expect(screen.queryByText("You asked: How long?")).toBeNull();
+  });
+});
+
+describe("a chat message step", () => {
+  it("says something, or asks and waits, and is summed up on the canvas", () => {
+    const seen: { body: Record<string, unknown> } = { body: { say: "One moment" } };
+    function Harness() {
+      const [body, setBody] = useState<Record<string, unknown>>(seen.body);
+      return (
+        <ChatBody
+          fields={body}
+          setBody={(v) => {
+            seen.body = v as Record<string, unknown>;
+            setBody(seen.body);
+          }}
+        />
+      );
+    }
+    render(<Harness />);
+    expect(summaryOf("chat_message", { chat_message: seen.body })).toBe("say: One moment");
+    fireEvent.change(screen.getByLabelText("What it does", { exact: false, selector: "select" }), { target: { value: "ask" } });
+    expect(seen.body).toEqual({ ask: "One moment" });
+    fireEvent.change(screen.getByPlaceholderText("1h (at most 90d)"), { target: { value: "30m" } });
+    fireEvent.change(screen.getByLabelText("If no reply comes", { exact: false, selector: "select" }), { target: { value: "continue" } });
+    expect(seen.body).toEqual({ ask: "One moment", timeout: "30m", on_timeout: "continue" });
+    expect(summaryOf("chat_message", { chat_message: seen.body })).toBe("ask: One moment");
   });
 });

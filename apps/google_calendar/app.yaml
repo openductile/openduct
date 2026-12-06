@@ -1,5 +1,6 @@
 # Copyright 2026 Ductile AI, Inc
 # SPDX-License-Identifier: Apache-2.0
+format: 2
 app: google_calendar
 name: Google Calendar
 category: scheduling
@@ -47,7 +48,76 @@ actions:
       description: "{{ input.description }}"
       start: { dateTime: "{{ input.start }}" }
       end: { dateTime: "{{ input.end }}" }
-      attendees: "{{ input.attendees == null ? null : input.attendees.map(e, {'email': e}) }}"
+      attendees: "{{ If((input.attendees = Blank()), Blank(), If(IsBlank(input.attendees), Blank(), ForAll(input.attendees As e, { email: e }))) }}"
+  add_all_day_event:
+    label: Add an all-day event
+    description: >-
+      An event over whole days - a day off, a holiday, a trip - from its first day to its last (both included), with
+      a description; shown as free, so it does not block anyone's time, unless asked; gives its id and link.
+    write: true
+    method: POST
+    path: "/calendars/{{ input.calendar_id }}/events"
+    inputs:
+      - { name: calendar_id, label: "Which calendar: primary for your own, or its id", required: true }
+      - { name: title, label: Title, required: true }
+      - { name: first_day, label: "Its first day (2026-12-21)", required: true }
+      - { name: last_day, label: "Its last day (2026-12-23; the first day when empty)" }
+      - { name: description, label: What it is about }
+      - { name: busy, label: "Show the time as busy", kind: boolean }
+    send:
+      summary: "{{ input.title }}"
+      description: "{{ input.description }}"
+      start: { date: "{{ input.first_day }}" }
+      # Google's end date is the day after the last.
+      end: { date: '{{ format_time(add_time(parse_time(Coalesce(input.last_day, input.first_day) & "T00:00:00Z"), 1, "days"), "%Y-%m-%d") }}' }
+      transparency: '{{ If(Coalesce(input.busy, false), "opaque", "transparent") }}'
+    output: { id: text, status: text, htmlLink: text, summary: text, start: record, end: record }
+  get_event:
+    label: Look up an event
+    description: One event of a calendar by its id - its title, times, description, attendees, colour and private properties.
+    method: GET
+    path: "/calendars/{{ input.calendar_id }}/events/{{ input.event_id }}"
+    inputs:
+      - { name: calendar_id, label: "Which calendar: primary for your own, or its id", required: true }
+      - { name: event_id, label: "The event's id", required: true }
+  update_event:
+    label: Change an event
+    description: >-
+      Changes only what is given of one event: its title, times, description, colour (1 to 11, as Google Calendar's
+      colours: 10 is green, 11 red), and private properties kept on it for workflows (key and text).
+    write: true
+    method: PATCH
+    path: "/calendars/{{ input.calendar_id }}/events/{{ input.event_id }}"
+    inputs:
+      - { name: calendar_id, label: "Which calendar: primary for your own, or its id", required: true }
+      - { name: event_id, label: "The event's id", required: true }
+      - { name: title, label: "Its new title" }
+      - { name: start, label: "Its new start (such as 2026-11-20T10:00:00-05:00)" }
+      - { name: end, label: "Its new end (such as 2026-11-20T11:00:00-05:00)" }
+      - { name: description, label: "Its new description" }
+      - { name: color_id, label: "Its colour: 1 to 11 (10 green, 11 red, 5 yellow)" }
+      - { name: properties, label: "Private properties to set (a record of texts)", kind: record }
+    send:
+      summary: "{{ input.title }}"
+      description: "{{ input.description }}"
+      start: '{{ If(IsBlank(input.start), Blank(), { dateTime: input.start }) }}'
+      end: '{{ If(IsBlank(input.end), Blank(), { dateTime: input.end }) }}'
+      colorId: "{{ input.color_id }}"
+      extendedProperties: '{{ If(IsBlank(input.properties), Blank(), { private: input.properties }) }}'
+  delete_event:
+    label: Delete an event
+    description: "Takes one event off a calendar, by its id; its guests are told only when asked."
+    write: true
+    method: DELETE
+    path: "/calendars/{{ input.calendar_id }}/events/{{ input.event_id }}"
+    inputs:
+      - { name: calendar_id, label: "Which calendar: primary for your own, or its id", required: true }
+      - { name: event_id, label: "The event's id", required: true }
+      - { name: tell_guests, label: "Tell its guests", kind: boolean }
+    query: { sendUpdates: '{{ If(Coalesce(input.tell_guests, false), "all", "none") }}' }
+    # Google answers 204, with nothing.
+    result: "{'deleted': status < 300}"
+    output: { deleted: boolean }
 triggers:
   new_event:
     label: A new event
@@ -57,7 +127,7 @@ triggers:
     poll:
       method: GET
       path: "/calendars/{{ input.calendar_id }}/events"
-      query: { updatedMin: "{{ input.cursor == null ? input.now : input.cursor }}", orderBy: updated, showDeleted: "false", maxResults: "250" }
+      query: { updatedMin: "{{ If((input.cursor = Blank()), input.now, input.cursor) }}", orderBy: updated, showDeleted: "false", maxResults: "250" }
       items: value.items
       next: "value.nextPageToken == null ? null : {'pageToken': value.nextPageToken}"
       id: item.id
@@ -71,7 +141,7 @@ triggers:
     poll:
       method: GET
       path: "/calendars/{{ input.calendar_id }}/events"
-      query: { updatedMin: "{{ input.cursor == null ? input.now : input.cursor }}", orderBy: updated, showDeleted: "false", maxResults: "250" }
+      query: { updatedMin: "{{ If((input.cursor = Blank()), input.now, input.cursor) }}", orderBy: updated, showDeleted: "false", maxResults: "250" }
       items: value.items
       next: "value.nextPageToken == null ? null : {'pageToken': value.nextPageToken}"
       id: item.id

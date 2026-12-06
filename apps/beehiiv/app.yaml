@@ -1,0 +1,177 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# beehiiv: written by hand from beehiiv's API reference (https://developers.beehiiv.com, its OpenAPI description
+# "API Reference" 1.0.0 at /openapi/api-reference.json and the webhooks description at /openapi/webhooks.json, read
+# 2026-12-04) and its guide Create an API Key: the bearer key, which can be kept to some publications; List publications; Create post (Pro and Enterprise plans, made in the
+# background), Get post, List posts; Create subscription, Get subscription by email, List subscriptions (cursor
+# pages, creation_date); Create, List and Delete a webhook; the Error shape. The guides OAuth2 (clients registered
+# by beehiiv's support) and Webhooks (paid plans from Lite, signed through Svix). Labels are our own words.
+format: 2
+app: beehiiv
+name: beehiiv
+category: marketing
+description: "A beehiiv newsletter: posts drafted, read and listed with their stats, subscribers added, found and listed with where they came from, and the addresses beehiiv tells of new posts and subscribers."
+docs: https://developers.beehiiv.com/api-reference
+hosts: [api.beehiiv.com]
+base_url: https://api.beehiiv.com/v2
+sign_in:
+  - id: beehiiv
+    label: An API key
+    fields:
+      - { name: api_key, label: "An API key (Settings, Workspace settings, API)", secret: true }
+      - { name: publication_id, label: "The publication's id, such as pub_00000000-0000-0000-0000-000000000000 (List publications)" }
+    headers: { Authorization: "Bearer {{ credential.api_key }}" }
+error: >-
+  status >= 400 && type(value) == map && has(value.errors) && type(value.errors) == list && size(value.errors) > 0
+  ? value.errors.map(e, has(e.message) ? string(e.message) : '').join('; ')
+  : (status >= 400 && type(value) == map && has(value.statusText) ? value.statusText : null)
+default_action: create_post
+actions:
+  create_post:
+    label: Draft a post
+    description: >-
+      A post made from a title, a subtitle and HTML - a draft unless you say confirmed (sent or published at its time).
+      beehiiv makes it in the background: it gives the post's id and preview address at once. Pro and Enterprise plans.
+    write: true
+    method: POST
+    path: "/publications/{{ credential.publication_id }}/posts"
+    inputs:
+      - { name: title, label: "Its title", required: true }
+      - { name: subtitle, label: "Its subtitle" }
+      - { name: body_html, label: "Its content as HTML (no <style> tags: beehiiv removes them)", required: true }
+      - { name: status, label: "draft (when empty), or confirmed to send or publish it" }
+      - { name: scheduled_at, label: "When to send it, for a confirmed post (now when empty)" }
+      - { name: thumbnail_image_url, label: "A picture's address for its thumbnail" }
+      - { name: content_tags, label: "Content tags", kind: list }
+    send:
+      title: "{{ input.title }}"
+      subtitle: "{{ input.subtitle }}"
+      body_content: "{{ input.body_html }}"
+      status: '{{ Coalesce(input.status, "draft") }}'
+      scheduled_at: "{{ input.scheduled_at }}"
+      thumbnail_image_url: "{{ input.thumbnail_image_url }}"
+      content_tags: "{{ input.content_tags }}"
+    result: value.data
+    output: { id: text, preview_url: text }
+  get_post:
+    label: Read a post
+    description: >-
+      A post by its id - title, subtitle, status, web address, publish time, authors and content tags; with its stats,
+      or its text as the web shows it to free readers (content.free.web, HTML), if you ask - one of the two at a time.
+    method: GET
+    path: "/publications/{{ credential.publication_id }}/posts/{{ input.post_id }}"
+    inputs:
+      - { name: post_id, label: "The post's id (post_...)", required: true }
+      - { name: with_stats, label: "With its email and web stats", kind: boolean }
+      - { name: with_content, label: "With its text as free readers see it on the web (instead of the stats)", kind: boolean }
+    query:
+      "expand[]": '{{ If(Coalesce(input.with_content, false), "free_web_content", If(Coalesce(input.with_stats, false), "stats", Blank())) }}'
+    result: value.data
+    output: &post { id: text, title: text, subtitle: text, status: text, web_url: text, slug: text, publish_date: number, created: number, authors: list, content_tags: list, thumbnail_url: text, preview_text: text, subject_line: text, platform: text, audience: text, stats: record, content: record }
+  list_posts:
+    label: List posts
+    description: The publication's posts, newest published first, every page - only those of a status (confirmed, draft, archived) if you say.
+    method: GET
+    path: "/publications/{{ credential.publication_id }}/posts"
+    inputs:
+      - { name: status, label: "Only confirmed, draft or archived posts (all when empty)" }
+    query:
+      status: '{{ Coalesce(input.status, "all") }}'
+      order_by: publish_date
+      direction: desc
+      limit: "100"
+    items: "has(value.data) ? value.data : []"
+    next: "has(value.page) && has(value.total_pages) && value.page < value.total_pages ? {'page': string(value.page + 1)} : null"
+    max_pages: 10
+    output: *post
+  create_subscription:
+    label: Add a subscriber
+    description: An email address subscribed, with where it came from (utm source, medium, campaign) - welcomed, or not, as you say.
+    write: true
+    method: POST
+    path: "/publications/{{ credential.publication_id }}/subscriptions"
+    inputs:
+      - { name: email, label: "Their email", required: true }
+      - { name: utm_source, label: "Where they came from, such as instagram" }
+      - { name: utm_medium, label: "How, such as social" }
+      - { name: utm_campaign, label: "The campaign" }
+      - { name: send_welcome_email, label: "Send the welcome email", kind: boolean }
+      - { name: reactivate_existing, label: "Subscribe them again if they had left (only when they ask to)", kind: boolean }
+    send:
+      email: "{{ input.email }}"
+      utm_source: "{{ input.utm_source }}"
+      utm_medium: "{{ input.utm_medium }}"
+      utm_campaign: "{{ input.utm_campaign }}"
+      send_welcome_email: "{{ input.send_welcome_email }}"
+      reactivate_existing: "{{ input.reactivate_existing }}"
+    result: value.data
+    output: &subscription { id: text, email: text, status: text, created: number, subscription_tier: text, utm_source: text, utm_medium: text, utm_channel: text, utm_campaign: text, referring_site: text }
+  get_subscription_by_email:
+    label: Find a subscriber by email
+    description: The subscription of an email address, with its status, tier and where it came from.
+    method: GET
+    path: "/publications/{{ credential.publication_id }}/subscriptions/by_email/{{ EncodeUrl(input.email) }}"
+    inputs:
+      - { name: email, label: "Their email", required: true }
+    result: value.data
+    output: *subscription
+  list_subscriptions:
+    label: List subscribers
+    description: >-
+      The publication's subscriptions, newest first, every page - only those made on one day (creation_date), or of a
+      status, if you say - each with where it came from (utm source, medium, channel, campaign).
+    method: GET
+    path: "/publications/{{ credential.publication_id }}/subscriptions"
+    inputs:
+      - { name: creation_date, label: "Only those made on this day, such as 2026/12/01" }
+      - { name: status, label: "Only active, inactive, pending, validating or invalid ones (all when empty)" }
+    query:
+      limit: "100"
+      order_by: created
+      direction: desc
+      creation_date: "{{ input.creation_date }}"
+      status: "{{ input.status }}"
+    items: "has(value.data) ? value.data : []"
+    next: "has(value.has_more) && value.has_more && has(value.next_cursor) && value.next_cursor != null ? {'cursor': value.next_cursor} : null"
+    max_pages: 50
+    output: *subscription
+  list_publications:
+    label: List publications
+    description: The workspace's publications, each with its id (pub_...) and name.
+    method: GET
+    path: /publications
+    query: { limit: "100" }
+    items: "has(value.data) ? value.data : []"
+    output: { id: text, name: text, organization_name: text, created: number }
+  add_webhook:
+    label: Add a webhook
+    description: >-
+      An address beehiiv tells of events - post.sent, subscription.created and more. beehiiv signs them through Svix,
+      which an app trigger cannot check: give an address carrying a secret of its own. Paid plans from Lite.
+    write: true
+    method: POST
+    path: "/publications/{{ credential.publication_id }}/webhooks"
+    inputs:
+      - { name: url, label: "The address to tell", required: true }
+      - { name: event_types, label: "The events, such as post.sent", kind: list, required: true }
+      - { name: description, label: "What it is for" }
+    send: { url: "{{ input.url }}", event_types: "{{ input.event_types }}", description: "{{ input.description }}" }
+    result: value.data
+    output: &webhook { id: text, url: text, event_types: list, description: text, created: number, updated: number }
+  list_webhooks:
+    label: List webhooks
+    description: The addresses beehiiv tells of events, each with its id and events.
+    method: GET
+    path: "/publications/{{ credential.publication_id }}/webhooks"
+    items: "has(value.data) ? value.data : []"
+    output: *webhook
+  delete_webhook:
+    label: Remove a webhook
+    description: An address beehiiv tells of events removed, by its id.
+    write: true
+    method: DELETE
+    path: "/publications/{{ credential.publication_id }}/webhooks/{{ input.webhook_id }}"
+    inputs:
+      - { name: webhook_id, label: "The webhook's id (ep_...)", required: true }
+    result: "{'deleted': true}"
+    output: { deleted: boolean }

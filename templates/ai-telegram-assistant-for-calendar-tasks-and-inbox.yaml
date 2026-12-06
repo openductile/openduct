@@ -1,0 +1,237 @@
+format: 2
+name: Your own assistant on Telegram for your calendar, tasks and inbox
+description: >-
+  Write to your own Telegram bot in plain words - "what is on today?", "move my 3pm to 4", "remind me to call Sam on
+  Friday", "answer Bo that Tuesday works" - and it answers from your Google Calendar, your Todoist tasks and your
+  unread Gmail. Anything that would change something - an event moved, a task added or ticked off, a reply to an email
+  - is said back to you first and done only when you answer yes; replies to emails are only ever saved as drafts in
+  Gmail, never sent. Only you can use it: messages from anyone else are passed over. To the model go your message,
+  your next seven days of events (titles and times), your tasks due today or overdue, and the sender's name, subject
+  and first lines of up to five unread emails, with email addresses and phone numbers hidden. Needs: a Telegram
+  credential called telegram (your bot), a Google Calendar credential called calendar, a Todoist credential called
+  todoist, a Gmail credential called gmail, and an AI credential called model.
+category: AI
+trigger:
+  telegram: { when: new_message, credential: telegram }
+# What a test runs on: a message as Telegram gives it.
+sample:
+  message_id: 77
+  date: 1796378400
+  chat: { id: 123456789, type: private }
+  from: { id: 123456789, first_name: Ana }
+  text: "What is on today? And remind me to call Sam on Friday."
+steps:
+  - name: settings
+    set:
+      # Change these to your own: your Telegram user id (only you are answered), your calendar and your time zone.
+      owner: "{{ 123456789 }}"
+      calendar: '{{ "primary" }}'
+      zone: '{{ "Europe/Berlin" }}'
+      days_ahead: "{{ 7 }}"
+  - where: "{{ And(from.id = steps.settings.owner, Not(IsBlank(text))) }}"
+  - name: pending
+    table: { name: telegram_assistant_pending, action: get, where: { chat: "{{ Text(chat.id) }}" }, limit: 1 }
+  - name: said
+    set:
+      yes: '{{ IsMatch(Lower(Trim(text)), "(yes|y|ok|okay|ja|sure|do it|go ahead|👍)[.! ]*") }}'
+      no: '{{ IsMatch(Lower(Trim(text)), "(no|n|nein|cancel|stop|don''t)[.! ]*") }}'
+      actions: '{{ If(CountRows(Coalesce(steps.pending, [])) = 0, [], parse_json(First(steps.pending).actions)) }}'
+  # "yes" to what was proposed: it is done, and you are told what happened.
+  - name: confirmed
+    if:
+      when: "{{ And(steps.said.yes, CountRows(steps.said.actions) > 0) }}"
+      then:
+        - name: done
+          for_each:
+            items: "{{ steps.said.actions }}"
+            steps:
+              - name: moved
+                if:
+                  when: '{{ item.kind = "move_event" }}'
+                  then:
+                    - name: event
+                      google_calendar: { action: update_event, credential: calendar, calendar_id: "{{ steps.settings.calendar }}", event_id: "{{ item.id }}", start: "{{ item.start }}", end: "{{ item.end }}" }
+                      retry: { attempts: 2, wait: 10s }
+                      on_error: continue
+              - name: added
+                if:
+                  when: '{{ item.kind = "add_task" }}'
+                  then:
+                    - name: task
+                      todoist: { action: quick_add, credential: todoist, text: "{{ item.text }}" }
+                      retry: { attempts: 2, wait: 10s }
+                      on_error: continue
+              - name: ticked
+                if:
+                  when: '{{ item.kind = "complete_task" }}'
+                  then:
+                    - name: completed
+                      todoist: { action: complete_task, credential: todoist, task_id: "{{ item.id }}" }
+                      retry: { attempts: 2, wait: 10s }
+                      on_error: continue
+              - name: drafted
+                if:
+                  when: '{{ item.kind = "draft_reply" }}'
+                  then:
+                    - name: draft
+                      gmail: { action: create_draft, credential: gmail, to: "{{ item.to }}", subject: "{{ item.subject }}", text: "{{ item.text }}", thread_id: "{{ item.thread }}", in_reply_to: "{{ item.message }}" }
+                      retry: { attempts: 2, wait: 10s }
+                      on_error: continue
+              - name: outcome
+                set:
+                  line: >-
+                    {{ item.label & ": " & If(Or(Not(IsBlank(steps.event.error)), Not(IsBlank(steps.task.error)), Not(IsBlank(steps.completed.error)), Not(IsBlank(steps.draft.error))),
+                    "did not work", If(item.kind = "draft_reply", "saved as a draft in Gmail", "done")) }}
+        - name: forgotten
+          table: { name: telegram_assistant_pending, action: delete, where: { chat: "{{ Text(chat.id) }}" } }
+        - name: reported
+          telegram: { action: send, credential: telegram, chat_id: "{{ chat.id }}", text: '{{ Concat(steps.done As d, d.outcome.line, Char(10)) }}' }
+          retry: { attempts: 3, wait: 10s }
+        - stop: {}
+  # Anything else drops what was proposed: "no" says so; a new request starts afresh.
+  - name: dropped
+    if:
+      when: "{{ CountRows(steps.said.actions) > 0 }}"
+      then:
+        - name: cleared
+          table: { name: telegram_assistant_pending, action: delete, where: { chat: "{{ Text(chat.id) }}" } }
+        - name: cancelled
+          if:
+            when: "{{ steps.said.no }}"
+            then:
+              - name: told_nothing
+                telegram: { action: send, credential: telegram, chat_id: "{{ chat.id }}", text: "Nothing changed." }
+                retry: { attempts: 3, wait: 10s }
+              - stop: {}
+  - name: events
+    google_calendar:
+      action: list_events
+      credential: calendar
+      calendar_id: "{{ steps.settings.calendar }}"
+      from: '{{ format_time(Now(), "%Y-%m-%dT00:00:00%:z", steps.settings.zone) }}'
+      to: '{{ format_time(add_time(Now(), steps.settings.days_ahead, "days"), "%Y-%m-%dT23:59:59%:z", steps.settings.zone) }}'
+    retry: { attempts: 3, wait: 10s }
+  - name: tasks
+    todoist: { action: find_tasks, credential: todoist, query: "today | overdue" }
+    retry: { attempts: 3, wait: 10s }
+  - name: unread
+    gmail: { action: find_emails, credential: gmail, q: "is:unread in:inbox newer_than:3d" }
+    retry: { attempts: 3, wait: 10s }
+  - name: mails
+    for_each:
+      items: "{{ FirstN(Coalesce(steps.unread, []), 5) }}"
+      steps:
+        - name: mail
+          gmail: { action: read_email, credential: gmail, message_id: "{{ item.id }}" }
+          retry: { attempts: 2, wait: 10s }
+          on_error: continue
+        - name: head
+          set:
+            id: "{{ item.id }}"
+            thread: "{{ Coalesce(steps.mail.threadId, item.threadId) }}"
+            from: '{{ First(Filter(Coalesce(steps.mail.payload.headers, []) As h, Lower(h.name) = "from")).value }}'
+            subject: '{{ First(Filter(Coalesce(steps.mail.payload.headers, []) As h, Lower(h.name) = "subject")).value }}'
+            message: '{{ First(Filter(Coalesce(steps.mail.payload.headers, []) As h, Lower(h.name) = "message-id")).value }}'
+            snippet: "{{ Coalesce(steps.mail.snippet, \"\") }}"
+  # The day at a glance.
+  - name: context
+    set:
+      today: >-
+        {{ ForAll(Filter(Coalesce(steps.events, []) As e, format_time(parse_time(Coalesce(e.start.dateTime, e.start.date)), "%Y-%m-%d", steps.settings.zone) = format_time(Now(), "%Y-%m-%d", steps.settings.zone)) As e,
+        If(IsBlank(e.start.dateTime), "all day", format_time(parse_time(e.start.dateTime), "%H:%M", steps.settings.zone)) & " " & Coalesce(e.summary, "(no title)")) }}
+      due: "{{ CountRows(Filter(Coalesce(steps.tasks, []) As t, Coalesce(t.due.date, \"9999\") <= format_time(Now(), \"%Y-%m-%d\", steps.settings.zone))) }}"
+  # What the model reads, each thing numbered (E1, T1, M1) so an answer can name it without its id.
+  - name: listed
+    javascript: |
+      const zone = steps.settings.zone;
+      const hide = (s) => String(s || "")
+        .replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, "[email]")
+        .replace(/\+?[0-9][0-9 ()\/-]{8,}[0-9]/g, "[phone]");
+      const when = (x) => x && x.dateTime ? x.dateTime : (x && x.date ? x.date + " (all day)" : "");
+      const events = (steps.events || []).slice(0, 60).map((e, i) => ({ ref: "E" + (i + 1), id: e.id, title: hide(e.summary || "(no title)"), start: (e.start || {}).dateTime || (e.start || {}).date, line: "E" + (i + 1) + " " + when(e.start) + " to " + when(e.end) + ": " + hide(e.summary || "(no title)") }));
+      const tasks = (steps.tasks || []).slice(0, 60).map((t, i) => ({ ref: "T" + (i + 1), id: t.id, line: "T" + (i + 1) + " " + hide(t.content) + (t.due && t.due.date ? " (due " + t.due.date + ")" : "") }));
+      const mails = (steps.mails || []).map((m, i) => {
+        const h = m.head || {};
+        const name = String(h.from || "").replace(/<[^>]*>/g, "").replace(/"/g, "").trim();
+        const address = (String(h.from || "").match(/<([^>]+)>/) || [null, String(h.from || "").trim()])[1];
+        return { ref: "M" + (i + 1), to: address, name: hide(name || "someone"), thread: h.thread, message: h.message, subject: h.subject || "",
+          line: "M" + (i + 1) + " from " + hide(name || "someone") + ": " + hide(h.subject || "(no subject)") + " - " + hide(h.snippet).slice(0, 200) };
+      });
+      return { events, tasks, mails, text: hide(value.text), zone };
+  - name: answer
+    ai:
+      credential: model
+      system: >-
+        You are the user's personal assistant on Telegram. Answer briefly and plainly from their calendar (E), tasks
+        (T) and unread email (M) listed - nothing else. When they ask for a change, propose it in actions: move_event
+        (ref E.., new start and end in ISO 8601 with the time zone offset), add_task (text in Todoist's own words,
+        such as "Call Sam friday 10am"), complete_task (ref T..), draft_reply (ref M.., the reply's text, signed
+        with nothing). Nothing is done until they confirm, so in reply say what you will do and ask them to answer
+        yes. Never offer to send an email: replies are saved as drafts. If a request is unclear, ask in reply and
+        propose nothing.
+      prompt: >-
+        {{ "Now: " & format_time(Now(), "%A %Y-%m-%d %H:%M %:z", steps.settings.zone) & Char(10) &
+        "Today: " & If(CountRows(steps.context.today) = 0, "nothing", Concat(steps.context.today, Value, "; ")) & " - tasks due or overdue: " & steps.context.due & Char(10) & Char(10) &
+        "Calendar:" & Char(10) & Concat(steps.listed.events, line, Char(10)) & Char(10) & Char(10) &
+        "Tasks:" & Char(10) & Concat(steps.listed.tasks, line, Char(10)) & Char(10) & Char(10) &
+        "Unread email:" & Char(10) & Concat(steps.listed.mails, line, Char(10)) & Char(10) & Char(10) &
+        "Message: " & steps.listed.text }}
+      schema:
+        type: object
+        properties:
+          reply: { type: string, maxLength: 3000 }
+          actions:
+            type: array
+            maxItems: 10
+            items:
+              type: object
+              properties:
+                kind: { enum: [move_event, add_task, complete_task, draft_reply] }
+                ref: { type: string }
+                start: { type: string }
+                end: { type: string }
+                text: { type: string, maxLength: 4000 }
+              required: [kind]
+        required: [reply, actions]
+      max_tokens: 900
+    retry: { attempts: 2, wait: 10s }
+  # Only what can be done: a known E, T or M, times written in full, words for a task or a reply.
+  - name: proposed
+    set:
+      actions: >-
+        {{ Filter(ForAll(Coalesce(steps.answer.json.actions, []) As a,
+        Switch(a.kind,
+          "move_event", With({ e: First(Filter(steps.listed.events As x, x.ref = a.ref)) },
+            If(And(Not(IsBlank(e.id)), IsMatch(Coalesce(a.start, ""), "[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:]{5,8}([+-][0-9]{2}:[0-9]{2}|Z)"),
+            IsMatch(Coalesce(a.end, ""), "[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:]{5,8}([+-][0-9]{2}:[0-9]{2}|Z)")),
+            { kind: a.kind, id: e.id, start: a.start, end: a.end,
+              label: "Move " & e.title & " (" & format_time(parse_time(e.start), "%a %d %b %H:%M", steps.settings.zone) & ") to " &
+              format_time(parse_time(a.start), "%a %d %b %H:%M", steps.settings.zone) & "-" & format_time(parse_time(a.end), "%H:%M", steps.settings.zone) }, Blank())),
+          "add_task", If(IsBlank(a.text), Blank(), { kind: a.kind, text: Left(a.text, 500), label: "Add the task " & Left(a.text, 120) }),
+          "complete_task", With({ t: First(Filter(steps.listed.tasks As x, x.ref = a.ref)) },
+            If(IsBlank(t.id), Blank(), { kind: a.kind, id: t.id, label: "Tick off " & Mid(t.line, Len(a.ref) + 2, 120) })),
+          "draft_reply", With({ m: First(Filter(steps.listed.mails As x, x.ref = a.ref)) },
+            If(Or(IsBlank(m.to), IsBlank(a.text)), Blank(),
+            { kind: a.kind, to: m.to, thread: m.thread, message: m.message, text: a.text,
+              subject: If(StartsWith(Lower(m.subject), "re:"), m.subject, "Re: " & m.subject), label: "Draft a reply to " & m.name & " (" & Left(m.subject, 80) & "): " & Left(a.text, 200) })),
+          Blank())) As a, Not(IsBlank(a))) }}
+  - name: kept
+    if:
+      when: "{{ CountRows(steps.proposed.actions) > 0 }}"
+      then:
+        - name: remembered
+          table:
+            name: telegram_assistant_pending
+            action: upsert
+            key: chat
+            row: { chat: "{{ Text(chat.id) }}", actions: "{{ to_json(steps.proposed.actions) }}", at: "{{ Now() }}" }
+  - name: replied
+    telegram:
+      action: send
+      credential: telegram
+      chat_id: "{{ chat.id }}"
+      text: >-
+        {{ Left(Coalesce(steps.answer.json.reply, "Sorry, I could not work that out - try again in other words."), 3000) &
+        If(CountRows(steps.proposed.actions) = 0, "",
+        Char(10) & Char(10) & Concat(steps.proposed.actions As a, "- " & a.label, Char(10)) & Char(10) & "Answer yes to do this, or no.") }}
+    retry: { attempts: 3, wait: 10s }

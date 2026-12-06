@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use openduct_expr::{Env, Record, Value};
 use serde_json::{Value as Json, json};
 
-use crate::model::{Body, Http, Kind, Step, Tree, Workflow};
+use crate::model::{Kind, Step, Tree, Workflow};
 
 /// The most items a `for_each` goes through.
 pub const MAX_ITEMS: usize = 10_000;
@@ -61,7 +61,6 @@ pub enum Outcome {
         error: String,
     },
     /// The run stopped at a step that waits - a form, an approval, a call, a time - to go on when it comes.
-    // forms-and-resume
     Waiting {
         at: String,
         waiting: Box<crate::waits::Waiting>,
@@ -80,8 +79,15 @@ pub struct StepRecord {
     /// What a script step logged (`console.log`, `print`).
     pub logs: Vec<String>,
     /// What a test run says beside the result: a sample answer and the request not sent (`sample`, `request`), or a
-    /// table not made yet (`note`). // test runs
+    /// table not made yet (`note`).
     pub test: Option<Value>,
+    /// When it ended, in nanoseconds since 1970; 0 for a step taken as it was from before a wait.
+    pub ended: u128,
+    /// The loop it ran inside, by its place among the run's records.
+    pub parent: Option<usize>,
+    /// How many values of each kind its model calls had masked (`email`, `secret`, ...), summed over its calls:
+    /// counts only, never a value ([`crate::masking`]).
+    pub masked: std::collections::BTreeMap<&'static str, u64>,
 }
 
 /// A run, as its history keeps it.
@@ -90,6 +96,10 @@ pub struct RunRecord {
     pub outcome: Outcome,
     pub steps: Vec<StepRecord>,
     pub ms: u64,
+    /// The trace the run is in.
+    pub trace: Option<crate::traces::Trace>,
+    /// The data sets it read and wrote.
+    pub lineage: crate::lineage::Lineage,
 }
 
 impl RunRecord {
@@ -113,6 +123,9 @@ impl RunRecord {
                 if let (false, Some(fields)) = (s.logs.is_empty(), step.as_object_mut()) {
                     fields.insert("logs".to_owned(), json!(s.logs));
                 }
+                if let (false, Some(fields)) = (s.masked.is_empty(), step.as_object_mut()) {
+                    fields.insert("masked".to_owned(), json!(s.masked));
+                }
                 // test runs: what is said beside the result.
                 let said = s
                     .test
@@ -125,12 +138,20 @@ impl RunRecord {
             })
             .collect();
         let mut out = json!({ "status": status, "at": at, "error": error, "ms": self.ms, "steps": steps });
+        // a run's own data, saved by its run_data steps
+        if let (Some(data), Some(fields)) = (
+            crate::runs::data::of(self.steps.iter().map(|s| (s.kind, &s.result))),
+            out.as_object_mut(),
+        ) {
+            fields.insert("data".to_owned(), data);
+        }
         // forms-and-resume: what a run that waits waits for.
         if let (Outcome::Waiting { waiting, .. }, Some(fields)) = (&self.outcome, out.as_object_mut()) {
-            fields.insert(
-                "waiting".to_owned(),
-                json!({ "step": waiting.step, "kind": waiting.kind, "until": waiting.until, "since": waiting.since }),
-            );
+            let mut shown = json!({ "step": waiting.step, "kind": waiting.kind, "until": waiting.until, "since": waiting.since });
+            if let (Some(q), Some(s)) = (waiting.question(), shown.as_object_mut()) {
+                s.insert("question".to_owned(), json!(q)); // chat during a run
+            }
+            fields.insert("waiting".to_owned(), shown);
         }
         out
     }
@@ -139,10 +160,21 @@ impl RunRecord {
 /// Where a run went: on to the next step, out at a `where`, or to its end.
 type Going<'a> = Pin<Box<dyn Future<Output = Result<Flow, (String, String)>> + Send + 'a>>;
 
-mod agent; // G2 AI agents
-mod ai_steps; // G7 more AI steps
-mod defined;
+mod agent; // AI agents
+mod ai_app; // the ai and embed steps
+mod ai_steps; // more AI steps
+mod compare; // data steps
+mod data; // data steps
+pub(crate) mod defined;
+mod extra; // steps in modules of their own
+mod http; // the http step
+mod respond; // the respond step
+pub(crate) use http::form_encode;
+mod kind_name;
+mod loops;
+mod merge;
 mod more;
+mod only_new; // data steps
 mod outside;
 // forms-and-resume
 pub(crate) mod pause;
@@ -157,18 +189,27 @@ pub(crate) use outside::{WRITES, sql_shown};
 struct Run<'a> {
     event: &'a Event,
     effects: &'a dyn Effects,
-    /// The workflow's id: whose state a run keeps, and what an agent's memory is kept under. // data tables, G2 AI agents
+    /// The workflow's id: whose state a run keeps, and what an agent's memory is kept under.
     workflow: &'a str,
     steps: Record,
     records: Vec<StepRecord>,
     taken: usize,
     deadline: Instant,
+    /// The workflow's own timeout, when it has one; and the step being run, where a run stopped for it failed.
+    timeout: Option<Duration>,
+    at: String,
+    /// The workspace's variables, read once when the run starts: `vars`.
+    vars: Value,
     // forms-and-resume: what its steps that wait do, and where a run going on from a wait takes up.
     segment: pause::Segment,
-    /// The files the run holds, shared with the workflows it runs. // G6 files
+    /// The files the run holds, shared with the workflows it runs.
     files: Arc<crate::files::RunFiles>,
-    /// The pieces its `store: memory` steps keep, for this run only. // vector stores
+    /// The pieces its `store: memory` steps keep, for this run only.
     vectors: crate::retrieval::RunVectors,
+    /// The trace the run is in: the caller's when its request carried one.
+    trace: crate::traces::Trace,
+    /// How many requests each HTTP step with batches has sent in this run, by the step's name.
+    sent: std::sync::Mutex<std::collections::HashMap<String, u32>>,
 }
 
 enum Flow {
@@ -181,7 +222,7 @@ enum Flow {
 
 /// Runs `workflow` for `event`.
 pub async fn run(workflow: &Workflow, event: &Event, effects: &dyn Effects) -> RunRecord {
-    // forms-and-resume, G6 files
+    // forms-and-resume, files
     run_with(
         workflow,
         event,
@@ -192,7 +233,7 @@ pub async fn run(workflow: &Workflow, event: &Event, effects: &dyn Effects) -> R
     .await
 }
 
-/// Runs `workflow` for `event`, its waits as `segment` says, holding its files in `files`. // forms-and-resume, G6 files
+/// Runs `workflow` for `event`, its waits as `segment` says, holding its files in `files`.
 pub(crate) async fn run_with(
     workflow: &Workflow,
     event: &Event,
@@ -201,19 +242,35 @@ pub(crate) async fn run_with(
     files: Arc<crate::files::RunFiles>,
 ) -> RunRecord {
     let started = Instant::now();
+    let limit = workflow.timeout.map_or(MAX_RUN, |t| t.min(MAX_RUN));
     let mut run = Run {
         event,
         effects,
-        workflow: &workflow.id, // data tables, G2 AI agents
+        workflow: &workflow.id, // data tables, AI agents
         steps: Record::new(),
         records: Vec::new(),
         taken: 0,
-        deadline: started + MAX_RUN,
+        deadline: started + limit,
+        timeout: workflow.timeout,
+        at: String::new(),
+        vars: match effects.variables().await {
+            Ok(v @ Value::Record(_)) => v,
+            _ => Value::record(Record::new()),
+        },
         segment,
         files,
         vectors: crate::retrieval::RunVectors::default(), // vector stores
+        trace: crate::traces::Trace::begin(
+            &workflow.name,
+            &serde_json::from_str(&event.details.to_json()).unwrap_or(Json::Null),
+        ),
+        sent: std::sync::Mutex::default(),
     };
-    let outcome = match run.steps_of(&workflow.steps, &[]).await {
+    // A step that is still going when the time is up is stopped where it is.
+    let ran = tokio::time::timeout(limit, run.steps_of(&workflow.steps, &[]))
+        .await
+        .unwrap_or_else(|_| Err((run.at.clone(), run.too_long())));
+    let outcome = match ran {
         Ok(Flow::Skip(at)) => Outcome::Skipped { at },
         Ok(Flow::Next | Flow::End) => Outcome::Done,
         // forms-and-resume
@@ -225,8 +282,10 @@ pub(crate) async fn run_with(
     };
     RunRecord {
         outcome,
+        lineage: crate::lineage::Lineage::of(workflow, &run.records, &effects.memory_prefix()),
         steps: run.records,
         ms: millis(started.elapsed()),
+        trace: Some(run.trace),
     }
 }
 
@@ -234,48 +293,18 @@ fn millis(d: Duration) -> u64 {
     u64::try_from(d.as_millis()).unwrap_or(u64::MAX)
 }
 
-fn kind_name(kind: &Kind) -> &'static str {
-    match kind {
-        Kind::Set(_) => "set",
-        Kind::Where(_) => "where",
-        Kind::If { .. } => "if",
-        Kind::ForEach { .. } => "for_each",
-        Kind::Http(_) => "http",
-        Kind::Lookup { .. } => "lookup",
-        Kind::Sql { .. } => "postgres",
-        Kind::Email(_) => "email",
-        Kind::Switch { .. } => "switch",
-        Kind::Merge { .. } => "merge",
-        Kind::List(_) => "list",
-        Kind::Group(_) => "group",
-        Kind::Respond { .. } => "respond",
-        Kind::RunWorkflow { .. } => "run_workflow",
-        Kind::DateTime(_) => "datetime",
-        Kind::Script { language, .. } => language,
-        Kind::App(app) => app.app,
-        Kind::Defined(d) => d.app.id.as_str(),
-        Kind::Topic { .. } => "topic",
-        Kind::Wait(_) => "wait",
-        Kind::Stop { .. } => "stop",
-        Kind::Ai(ai) => ai.kind_name(), // G7 more AI steps
-        Kind::Agent(_) => "agent",      // G2 AI agents
-        Kind::Mcp(_) => "mcp",          // MCP
-        Kind::Retrieval(r) => r.kind(), // retrieval
-        // forms-and-resume
-        Kind::Pause(p) => p.kind_name(),
-        Kind::Table(_) => "table",              // data tables
-        Kind::State(_) => "state",              // data tables
-        Kind::Extract(_) => "extract_file",     // G6 files
-        Kind::Convert(_) => "convert",          // G6 files
-        Kind::FileDetails(_) => "file_details", // G6 files
-        Kind::Database(q) => q.db.name(),       // sql databases
-        Kind::Storage(s) => s.kind_name(),      // storage
-        Kind::Web(_) => "web",                  // web
-        Kind::Mailbox(_) => "mailbox",          // messaging
-    }
-}
-
 impl Run<'_> {
+    /// Why a run that took too long failed.
+    fn too_long(&self) -> String {
+        match self.timeout {
+            Some(t) if t < MAX_RUN => format!(
+                "the run took longer than the workflow's timeout, {}",
+                kind_name::span(t)
+            ),
+            _ => "the run took longer than 3 hours".to_owned(),
+        }
+    }
+
     /// The names an expression reads: `steps`, `trigger`, and a loop's `item` and `index`.
     fn names(&self, scope: &[(String, Value)]) -> Vec<(String, Value)> {
         let mut names = vec![
@@ -283,6 +312,7 @@ impl Run<'_> {
             ("trigger".to_owned(), self.event.details.clone()),
             // forms-and-resume: the addresses of the steps that wait.
             ("links".to_owned(), Value::record(self.segment.links.clone())),
+            ("vars".to_owned(), self.vars.clone()),
         ];
         names.extend(scope.iter().cloned());
         names
@@ -307,8 +337,9 @@ impl Run<'_> {
             return Err(fail(format!("a run takes at most {MAX_RUN_STEPS} steps")));
         }
         if Instant::now() > self.deadline {
-            return Err(fail("the run took longer than 3 hours".to_owned()));
+            return Err(fail(self.too_long()));
         }
+        self.at.clone_from(&step.name);
         // forms-and-resume: a run going on from where it waited takes its steps from before as they were.
         if let Some(flow) = self.replayed(step, scope).await? {
             return Ok(flow);
@@ -339,7 +370,7 @@ impl Run<'_> {
                 return self.steps_of(if taken { then } else { otherwise }, scope).await;
             }
             Kind::ForEach { items, steps } => return self.for_each(step, items, steps, scope).await,
-            Kind::Ai(ai) => return self.ai_step(step, ai, scope).await, // G7 more AI steps
+            Kind::Ai(ai) => return self.ai_step(step, ai, scope).await, // more AI steps
             Kind::Switch { cases, otherwise } => {
                 let names = self.names(scope);
                 let env = Env {
@@ -368,10 +399,39 @@ impl Run<'_> {
             }
             _ => {}
         }
+        // What its model calls mask is counted for its record.
+        let tally = crate::masking::Tally::default();
+        let from = self.records.len();
+        let flow = self.tries(step, scope, &tally).await;
+        self.put_masked(step, from, &tally);
+        flow
+    }
+
+    /// What a step's model calls masked, put in its record - the newest of its name made since `from`: counts only.
+    fn put_masked(&mut self, step: &Step, from: usize, tally: &crate::masking::Tally) {
+        let masked = tally.counts();
+        if masked.is_empty() {
+            return;
+        }
+        let records = self.records.get_mut(from..).unwrap_or_default();
+        if let Some(record) = records.iter_mut().rev().find(|r| r.name == step.name) {
+            record.masked = masked;
+        }
+    }
+
+    /// A step, tried again after a wait while it fails and has tries left; what its model calls mask counted in
+    /// `tally`.
+    async fn tries(
+        &mut self,
+        step: &Step,
+        scope: &[(String, Value)],
+        tally: &crate::masking::Tally,
+    ) -> Result<Flow, (String, String)> {
+        let fail = |why: String| (step.name.clone(), why);
         let mut wait = step.retry_wait;
         let started = Instant::now();
         for attempt in 1..=step.attempts {
-            match self.once(step, scope).await {
+            match crate::masking::counted(tally, self.once(step, scope)).await {
                 Ok(Done::Value(result)) => {
                     if result.size() > MAX_RESULT {
                         return Err(fail(format!("a result of more than {MAX_RESULT} bytes")));
@@ -446,13 +506,16 @@ impl Run<'_> {
         self.steps.insert(step.name.clone(), result.clone());
         self.records.push(StepRecord {
             name: step.name.clone(),
-            kind: kind_name(&step.kind),
+            kind: kind_name::kind_name(&step.kind),
             attempts,
             ms,
             result,
             error,
             logs: Vec::new(),
             test: None, // test runs
+            ended: crate::traces::now(),
+            parent: None,
+            masked: std::collections::BTreeMap::new(),
         });
     }
 
@@ -487,8 +550,10 @@ impl Run<'_> {
             )));
         }
         let started = Instant::now();
+        let first = self.records.len(); // traces
         let mut results = Vec::with_capacity(list.len());
         for (index, item) in list.iter().enumerate() {
+            self.forget_inside(steps);
             let mut inner = scope.to_vec();
             inner.push(("item".to_owned(), item.clone()));
             inner.push(("index".to_owned(), Value::from_json(&json!(index))));
@@ -498,13 +563,14 @@ impl Run<'_> {
                 // forms-and-resume
                 Flow::Pause(waiting) => return Ok(Flow::Pause(waiting)),
             }
-            let of_item: Record = steps
-                .iter()
-                .filter_map(|s| self.steps.get(&s.name).map(|v| (s.name.clone(), v.clone())))
-                .collect();
-            results.push(Value::record(of_item));
+            results.push(self.of_item(steps));
         }
         self.record(step, 1, millis(started.elapsed()), Value::list(results), None);
+        // traces: what ran inside the loop is under it.
+        let own = self.records.len().saturating_sub(1);
+        for inner in self.records.iter_mut().take(own).skip(first) {
+            inner.parent.get_or_insert(own);
+        }
         Ok(Flow::Next)
     }
 
@@ -592,25 +658,9 @@ impl Run<'_> {
             }
             Kind::List(ops) => Done::Value(more::list(ops, &env)?),
             Kind::Group(ops) => Done::Value(more::group(ops, &env)?),
-            Kind::Merge { of, mode, key } => Done::Value(more::merge(of, *mode, key.as_deref(), &env)?),
+            Kind::Merge(m) => Done::Value(merge::merge(m, &env)?),
             Kind::DateTime(ops) => Done::Value(more::datetime(ops, &env)?),
-            Kind::Respond {
-                status,
-                headers,
-                body,
-            } => {
-                let mut shown = serde_json::Map::new();
-                for (name, value) in headers {
-                    shown.insert(
-                        name.clone(),
-                        Json::String(value.render(&env).map_err(|e| format!("{name}: {e}"))?),
-                    );
-                }
-                let body = serde_json::from_str::<Json>(&tree(body, &env)?.to_json()).unwrap_or(Json::Null);
-                Done::Value(Value::from_json(
-                    &json!({ "status": status, "headers": shown, "body": body }),
-                ))
-            }
+            Kind::Respond(respond) => Done::Value(self.respond(respond, &env).await?), // see run/respond.rs
             Kind::RunWorkflow { workflow, input } => {
                 let depth = depth_of(&self.event.details);
                 if depth >= MAX_DEPTH {
@@ -637,7 +687,7 @@ impl Run<'_> {
                     pause::Segment::plain(&inner, self.effects),
                     Arc::clone(&self.files),
                 ))
-                .await; // G6 files
+                .await; // files
                 if let Outcome::Failed { at, error } = &record.outcome {
                     return Err(format!("{} failed at {at}: {error}", inner.name));
                 }
@@ -694,7 +744,7 @@ impl Run<'_> {
                     subject: render(&mail.subject, "subject")?,
                     text: optional(mail.text.as_ref(), "text")?,
                     html: optional(mail.html.as_ref(), "html")?,
-                    // G6 files
+                    // files
                     attachments: crate::files::steps::attachments(
                         self.effects,
                         &self.files,
@@ -706,11 +756,24 @@ impl Run<'_> {
                 Done::Value(self.effects.email(request).await?)
             }
             // data tables: a script given the workflow's state.
+            // steps on this machine's interpreter: run there, or shown in a test run.
+            Kind::Script {
+                language,
+                code,
+                time,
+                runtime: Some(on),
+                ..
+            } => {
+                let (result, logs) =
+                    crate::script_runtime::run(self.effects, (language, code, *time), on, &env).await?;
+                Done::Logged(result, logs)
+            }
             Kind::Script {
                 language,
                 code,
                 time,
                 state: true,
+                ..
             } => {
                 let (result, logs) = tables::script(self, language, code, *time, &env).await?;
                 Done::Logged(result, logs)
@@ -731,6 +794,7 @@ impl Run<'_> {
                         code: code.clone(),
                         names: given,
                         time: *time,
+                        runtime: None,
                     })
                     .await?;
                 let Value::Record(fields) = answer else {
@@ -742,80 +806,9 @@ impl Run<'_> {
                 };
                 Done::Logged(fields.get("result").cloned().unwrap_or(Value::Null), logs)
             }
-            Kind::App(app) => {
-                let credential = self.effects.credential(&app.credential)?;
-                let spec = crate::apps::app(app.app).ok_or("no such app")?;
-                if credential.kind != "test" && !spec.credentials.contains(&credential.kind.as_str()) {
-                    return Err(format!(
-                        "{} is a {} credential: {} takes {}",
-                        app.credential,
-                        credential.kind,
-                        app.app,
-                        spec.credentials.join(" or ")
-                    ));
-                }
-                let mut fields = std::collections::BTreeMap::new();
-                for (name, value) in &app.fields {
-                    fields.insert(
-                        name.clone(),
-                        tree(value, &env).map_err(|e| format!("{name}: {e}"))?,
-                    );
-                }
-                let request = crate::apps::request(app.app, &credential, &fields)?;
-                let asked = Instant::now();
-                // chat trigger (G8): the step a chat shows as it is made asks for its answer as events
-                let mut answer = match crate::chat::streams(&self.event.details, &step.name, app.app) {
-                    Some(reply) => {
-                        crate::chat::ask_streaming(self.effects, request, &credential, &reply).await?
-                    }
-                    None => self.effects.http(request).await?,
-                };
-                // A model that refuses an optional sampling setting is asked again without it, once.
-                let ignored = if app.app == "ai" {
-                    crate::ai::refused_settings(&answer)
-                } else {
-                    Vec::new()
-                };
-                if !ignored.is_empty() {
-                    for setting in &ignored {
-                        fields.remove(*setting);
-                    }
-                    answer = self
-                        .effects
-                        .http(crate::apps::request(app.app, &credential, &fields)?)
-                        .await?;
-                }
-                let ms = millis(asked.elapsed());
-                let mut result = crate::apps::answer(app.app, &credential, &fields, answer, ms)?;
-                if !ignored.is_empty()
-                    && let Value::Record(record) = &mut result
-                    && let Some(Value::Record(metrics)) = std::sync::Arc::make_mut(record).get_mut("metrics")
-                {
-                    let names = ignored.iter().map(|s| Value::text(*s)).collect();
-                    std::sync::Arc::make_mut(metrics)
-                        .insert("ignored_settings".to_owned(), Value::list(names));
-                }
-                Done::Value(result)
-            }
-            Kind::Defined(d) => samples::app(self, d, &env).await?, // test runs: or its recorded example
-            Kind::Http(http) => {
-                let mut built = request(http, &env)?;
-                if let Some(name) = &http.credential {
-                    crate::apps::authorize(&mut built, &self.effects.credential(name)?)?;
-                }
-                let answer = crate::files::steps::http(self.effects, &self.files, http, built, &env).await?; // G6 files
-                if http.fail_on_status
-                    && let Some(status) = status_of(&answer).filter(|s| *s >= 400)
-                {
-                    let body = match &answer {
-                        Value::Record(r) => r.get("body").map(crate::template::as_text).unwrap_or_default(),
-                        _ => String::new(),
-                    };
-                    let shown: String = body.chars().take(300).collect();
-                    return Err(format!("answered {status}: {shown}"));
-                }
-                samples::http(self.effects, http, answer) // test runs: or its sample answer
-            }
+            Kind::App(app) => self.app_step(step, app, &env).await?, // the run's files to the model
+            Kind::Defined(d) => samples::app(self, d, &env).await?,  // test runs: or its recorded example
+            Kind::Http(http) => self.http_step(&step.name, http, &env).await?, // see run/http.rs
             Kind::Topic { name, key, value } => {
                 let key = key.as_ref().map(|k| k.render(&env)).transpose()?;
                 let value = tree(value, &env)?.to_json();
@@ -826,7 +819,7 @@ impl Run<'_> {
                 Done::Value(Value::from_json(&json!({ "waited_ms": millis(*wait) })))
             }
             Kind::Stop { error } => Done::End(error.as_ref().map(|e| e.render(&env)).transpose()?),
-            Kind::Agent(agent) => Done::Value(self.agent(step, agent, &env, scope).await?), // G2 AI agents
+            Kind::Agent(agent) => Done::Value(self.agent(step, agent, &env, scope).await?), // AI agents
             Kind::Mcp(m) => Done::Value(crate::mcp::step::run(self.effects, m, &env).await?), // MCP
             // retrieval; vector stores: the run's own memory of pieces beside the effects
             Kind::Retrieval(r) => {
@@ -834,7 +827,9 @@ impl Run<'_> {
             }
             Kind::Table(t) => samples::table(self, t, &env).await?, // data tables; test runs: or a stand-in
             Kind::State(s) => Done::Value(tables::state(self, s, &env).await?), // data tables
-            // G6 files
+            Kind::Data(d) => data::run(self, d, &env).await?,       // data steps
+            Kind::RunData(d) => Done::Value(crate::runs::data::run(d, &env)?), // a run's own data
+            // files
             Kind::Extract(x) => {
                 Done::Value(crate::files::steps::extract(self.effects, &self.files, x, &env).await?)
             }
@@ -844,16 +839,29 @@ impl Run<'_> {
             Kind::FileDetails(d) => {
                 Done::Value(crate::files::steps::details(self.effects, &self.files, d, &env).await?)
             }
+            // computer use
+            Kind::Computer(c) => Done::Value(
+                crate::computer::run(self.effects, &self.files, c, self.workflow, &step.name, &env).await?,
+            ),
             Kind::Database(q) => Done::Value(crate::databases::run(self.effects, q, &env).await?), // sql databases
+            Kind::Memory(m) => {
+                Done::Value(crate::agent::memory_step::run(self.effects, m, self.workflow, &env).await?)
+            }
+            Kind::Guard(g) => Done::Value(crate::guard::run(self.effects, g, &env).await?),
             Kind::Storage(s) => {
                 Done::Value(crate::storage::run(self.effects, &self.files, s, &step.name, &env).await?)
             } // storage
+            Kind::Browser(b) => Done::Value(crate::browser::run(self.effects, &self.files, b, &env).await?), // browser
             Kind::Web(w) => Done::Value(crate::web::run(self.effects, &self.files, w, &env).await?), // web
             Kind::Mailbox(m) => Done::Value(crate::mailbox::run(self.effects, &self.files, m, &env).await?), // messaging
-            Kind::If { .. } | Kind::ForEach { .. } | Kind::Switch { .. } => Done::Value(Value::Null),
-            Kind::Ai(_) => Done::Value(Value::Null), // G7 more AI steps: run by ai_step
-            // forms-and-resume: a step that waits is taken by `step`.
-            Kind::Pause(_) => Done::Value(Value::Null),
+            Kind::Shell(s) => {
+                Done::Value(crate::shell::run(self.effects, s, self.workflow, &step.name, &env).await?)
+            } // command and SSH
+            Kind::Extra(e) => Done::Value(self.extra(e, &env).await?),
+            // Run elsewhere: branches and (forms-and-resume) a step that waits by `step`, AI steps by ai_step.
+            Kind::If { .. } | Kind::ForEach { .. } | Kind::Switch { .. } | Kind::Ai(_) | Kind::Pause(_) => {
+                Done::Value(Value::Null)
+            }
         })
     }
 }
@@ -862,74 +870,10 @@ enum Done {
     Value(Value),
     /// A script's answer, and what it logged.
     Logged(Value, Vec<String>),
-    /// A result, and what a test run says beside it (see [`StepRecord::test`]). // test runs
+    /// A result, and what a test run says beside it (see [`StepRecord::test`]).
     Noted(Value, Value),
     Skip,
     End(Option<String>),
-}
-
-fn status_of(answer: &Value) -> Option<u64> {
-    match answer {
-        Value::Record(r) => match r.get("status") {
-            Some(Value::Number(n)) => rust_decimal::prelude::ToPrimitive::to_u64(n),
-            _ => None,
-        },
-        _ => None,
-    }
-}
-
-fn request(http: &Http, env: &Env<'_>) -> Result<HttpRequest, String> {
-    let pairs = |pairs: &[(String, crate::template::Template)]| -> Result<Vec<(String, String)>, String> {
-        pairs
-            .iter()
-            .map(|(k, v)| Ok((k.clone(), v.render(env).map_err(|e| format!("{k}: {e}"))?)))
-            .collect()
-    };
-    let body = match &http.body {
-        Body::None => None,
-        Body::Json(t) => Some((
-            "application/json".to_owned(),
-            tree(t, env)?.to_json().into_bytes(),
-        )),
-        Body::Text(t) => Some((
-            "text/plain; charset=utf-8".to_owned(),
-            t.render(env)?.into_bytes(),
-        )),
-        Body::Form(fields) => {
-            let encoded: Vec<String> = pairs(fields)?
-                .iter()
-                .map(|(k, v)| format!("{}={}", form_encode(k), form_encode(v)))
-                .collect();
-            Some((
-                "application/x-www-form-urlencoded".to_owned(),
-                encoded.join("&").into_bytes(),
-            ))
-        }
-        Body::File(_) | Body::Multipart(_) => None, // G6 files: made by crate::files::steps::http
-    };
-    Ok(HttpRequest {
-        read: matches!(http.method.as_str(), "GET" | "HEAD"),
-        method: http.method.clone(),
-        url: http.url.render(env).map_err(|e| format!("url: {e}"))?,
-        headers: pairs(&http.headers)?,
-        query: pairs(&http.query)?,
-        body,
-        timeout: http.timeout,
-    })
-}
-
-fn form_encode(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for b in text.bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
-            out.push(char::from(b));
-        } else if b == b' ' {
-            out.push('+');
-        } else {
-            out.push_str(&format!("%{b:02X}"));
-        }
-    }
-    out
 }
 
 /// A tree's value: its templates worked out.

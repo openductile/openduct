@@ -1,0 +1,138 @@
+format: 2
+name: Run Codex CLI on a repository task and post the patch for review
+description: >-
+  Send a task - "add a test for the loyalty discount", "update the README's install steps" - with a repository and a
+  branch, and Codex CLI works on a fresh copy of it on your own server: it may change files in that copy only, and
+  nothing is pushed. The change it made is posted on GitHub as a patch for review - on the issue you name, or as a new
+  issue labelled patch-review - with how many lines it adds and removes and what Codex said about it, so a person
+  reads it and applies it (git apply) or not. A task that changes nothing says so. The copy is removed afterwards.
+  Only the repositories you list may be used. The task and the repository's code go to OpenAI's model through Codex;
+  the GitHub token never reaches Codex. Needs: OpenDuct started with --allow-commands, --script-shell sh=/bin/sh,
+  --command codex=<where codex is> and --files-root work=<an empty folder>, and git installed; a GitHub credential
+  called github (a token that may read the repositories and write issues) and a credential called codex holding an
+  OpenAI API key in its api_key field. Tasks may run up to ten minutes.
+category: Engineering
+trigger:
+  # Left empty here: each workflow made from the template is given a token of its own.
+  webhook: { token: "" }
+# What a test runs on: a task as it is sent.
+sample:
+  repository: harbour-bakery/shop
+  branch: main
+  task: Add a unit test showing the 10% loyalty discount applied to the basket total.
+  issue: 42
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the repositories Codex may work on, and the longest patch posted.
+      repositories: '{{ ["harbour-bakery/shop", "harbour-bakery/website"] }}'
+      max_patch: "{{ 60000 }}"
+  - where: >-
+      {{ And(repository in steps.settings.repositories, ismatch(repository, "^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$"), ismatch(Coalesce(branch, "main"), "^[A-Za-z0-9._/][A-Za-z0-9._/-]*$"),
+      Len(Trim(Coalesce(task, ""))) > 5) }}
+  - name: names
+    set:
+      folder: '{{ "codex-" & uuid() }}'
+      branch: '{{ Coalesce(branch, "main") }}'
+      owner: '{{ regex_extract(repository, "^([^/]+)/", 1) }}'
+      repo: '{{ regex_extract(repository, "/([^/]+)$", 1) }}'
+  # A fresh copy, with the token only in this step and not kept in the copy.
+  - name: copy
+    command:
+      script: |
+        set -eu
+        git clone --quiet --depth 1 --branch "$3" "https://x-access-token:${GITHUB_TOKEN}@github.com/$2.git" "$1"
+        git -C "$1" remote set-url origin "https://github.com/$2.git"
+      shell: sh
+      args: ["{{ steps.names.folder }}", "{{ repository }}", "{{ steps.names.branch }}"]
+      secrets: { GITHUB_TOKEN: github.token }
+      root: work
+      timeout: 2m
+      sample: { exit_code: 0, stdout: "", stderr: "", ms: 3120 }
+  - name: codex
+    command:
+      program: codex
+      args: ["exec", "--sandbox", "workspace-write", "{{ Trim(task) }}"]
+      secrets: { CODEX_API_KEY: codex.api_key }
+      root: work
+      folder: "{{ steps.names.folder }}"
+      timeout: 10m
+      fail_on_exit: false
+      sample:
+        exit_code: 0
+        stdout: "Added test_loyalty_discount_applies_to_basket_total in tests/test_basket.py; it fails without the fix in basket.py and passes with it."
+        stderr: ""
+        ms: 184220
+  - name: patch
+    command:
+      script: |
+        set -eu
+        git add -A
+        git diff --cached
+      shell: sh
+      root: work
+      folder: "{{ steps.names.folder }}"
+      timeout: 1m
+      sample:
+        exit_code: 0
+        stdout: |
+          diff --git a/basket.py b/basket.py
+          --- a/basket.py
+          +++ b/basket.py
+          @@ -12,3 +12,4 @@ def total(items, member=False):
+               subtotal = sum(i.price * i.qty for i in items)
+          -    return subtotal
+          +    discount = subtotal * 0.10 if member else 0
+          +    return round(subtotal - discount, 2)
+          diff --git a/tests/test_basket.py b/tests/test_basket.py
+          --- a/tests/test_basket.py
+          +++ b/tests/test_basket.py
+          @@ -20,0 +21,3 @@
+          +def test_loyalty_discount_applies_to_basket_total():
+          +    assert total([Item(4.50, 2)], member=True) == 8.10
+          +
+        stderr: ""
+        ms: 41
+  - name: cleaned
+    command:
+      script: 'rm -rf -- "./$1"'
+      shell: sh
+      args: ["{{ steps.names.folder }}"]
+      root: work
+      timeout: 1m
+      sample: { exit_code: 0, stdout: "", stderr: "", ms: 12 }
+  - name: counted
+    set:
+      added: '{{ CountRows(Filter(split(steps.patch.stdout, Char(10)) As l, And(starts_with(l, "+"), Not(starts_with(l, "+++"))))) }}'
+      removed: '{{ CountRows(Filter(split(steps.patch.stdout, Char(10)) As l, And(starts_with(l, "-"), Not(starts_with(l, "---"))))) }}'
+      files: '{{ CountRows(Filter(split(steps.patch.stdout, Char(10)) As l, starts_with(l, "diff --git "))) }}'
+  - name: post
+    set:
+      text: >-
+        {{ If(Len(Trim(steps.patch.stdout)) = 0,
+          "Codex made no change for this task: " & Trim(task) & Char(10) & Char(10) & "What Codex said: " & Left(Trim(steps.codex.stdout), 3000),
+          "Patch for review from Codex CLI, on " & repository & " (" & steps.names.branch & "): " & Trim(task) & Char(10) & Char(10) &
+          steps.counted.files & " files, +" & steps.counted.added & " -" & steps.counted.removed & " lines." & Char(10) & Char(10) &
+          "What Codex said: " & Left(Trim(steps.codex.stdout), 3000) &
+          If(steps.codex.exit_code <> 0, Char(10) & Char(10) & "Codex ended with exit code " & steps.codex.exit_code & ": check the patch closely.", "") &
+          Char(10) & Char(10) & "```diff" & Char(10) & Left(steps.patch.stdout, steps.settings.max_patch) & Char(10) & "```" &
+          If(Len(steps.patch.stdout) > steps.settings.max_patch, Char(10) & "(The patch is longer: only its start is shown.)", "") &
+          Char(10) & Char(10) & "Nothing was pushed. To use it: save the diff as change.patch and run git apply change.patch.") }}
+  - name: posted
+    if:
+      when: "{{ Not(IsBlank(issue)) }}"
+      then:
+        - name: on_issue
+          github: { action: comment_on_issue, credential: github, owner: "{{ steps.names.owner }}", repo: "{{ steps.names.repo }}", number: "{{ issue }}", body: "{{ steps.post.text }}" }
+          retry: { attempts: 3, wait: 30s }
+      else:
+        - name: new_issue
+          github:
+            action: open_issue
+            credential: github
+            owner: "{{ steps.names.owner }}"
+            repo: "{{ steps.names.repo }}"
+            title: '{{ If(steps.counted.files = 0, "No change from Codex: ", "Patch for review: ") & Left(Trim(task), 80) }}'
+            body: "{{ steps.post.text }}"
+            labels: '{{ If(steps.counted.files = 0, Blank(), ["patch-review"]) }}'
+          retry: { attempts: 3, wait: 30s }

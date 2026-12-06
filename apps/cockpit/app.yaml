@@ -1,0 +1,145 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Cockpit, written by hand from Cockpit's own API pages (https://getcockpit.com/documentation/core/api/content,
+# /assets and /authentication) and the API descriptions its code carries for its own playground
+# (github.com/Cockpit-HQ/Cockpit at 47254975a029, modules/Content/api.php and modules/Assets/api.php; MIT). Read
+# 2026-11-28.
+format: 2
+app: cockpit
+name: Cockpit
+category: content
+description: Content of your own Cockpit - a model's items listed, filtered, read, saved and removed, trees, singletons and assets.
+docs: "https://getcockpit.com/documentation/core/api/content"
+base_url_field: url
+sign_in:
+  - id: cockpit
+    label: "An API key"
+    fields:
+      - { name: url, label: "The Cockpit's API address, such as https://cockpit.example.com/api" }
+      - { name: api_key, label: "An API key (your user's profile in Cockpit, API Key; or a key of its own under the API settings)", secret: true }
+    headers: { api-key: '{{ credential.api_key }}' }
+error: "type(value) == map && 'error' in value && type(value.error) == string ? value.error : null"
+default_action: save_item
+actions:
+  list_items:
+    label: "List a model's items"
+    description: "The published items of a collection, every page; only those a filter holds for, in an order, if given."
+    method: GET
+    path: '/content/items/{{ input.model }}'
+    inputs:
+      - &model { name: model, label: "The model's name, such as posts", required: true }
+      - &filter { name: filter, label: "Only items this filter holds for, as JSON text in Mongo's query form, such as {\"category\": \"news\"}" }
+      - { name: sort, label: "In this order, as JSON text, such as {\"_created\": -1} for the newest first" }
+      - &fields { name: fields, label: "Only these fields, as JSON text, such as {\"title\": 1}" }
+      - &locale { name: locale, label: "In this language (a locale of the Cockpit, such as de)" }
+      - &populate { name: populate, label: "How deep linked items are filled in (a number; not at all when empty)", kind: number }
+    query: { filter: '{{ input.filter }}', sort: '{{ input.sort }}', fields: '{{ input.fields }}', locale: '{{ input.locale }}', populate: '{{ input.populate }}', limit: "100", skip: "0" }
+    items: value.data
+    next: "size(value.data) > 0 && (page == null ? 0 : int(page.skip)) + size(value.data) < value.meta.total ? {'skip': (page == null ? 0 : int(page.skip)) + size(value.data)} : null"
+    output: &item { _id: text, _state: number, _created: number, _modified: number, _cby: text, _mby: text }
+  get_item:
+    label: "Look up an item"
+    description: "One item of a model, by its id."
+    method: GET
+    path: '/content/item/{{ input.model }}/{{ input.id }}'
+    inputs:
+      - *model
+      - &id { name: id, label: "The item's id", required: true }
+      - *fields
+      - *locale
+      - *populate
+    query: { fields: '{{ input.fields }}', locale: '{{ input.locale }}', populate: '{{ input.populate }}' }
+    output: *item
+  find_item:
+    label: "Find one item, or read a singleton"
+    description: "The one item of a singleton model, or the first item of a collection that a filter holds for."
+    method: GET
+    path: '/content/item/{{ input.model }}'
+    inputs:
+      - *model
+      - *filter
+      - *fields
+      - *locale
+      - *populate
+    query: { filter: '{{ input.filter }}', fields: '{{ input.fields }}', locale: '{{ input.locale }}', populate: '{{ input.populate }}' }
+    output: *item
+  save_item:
+    label: "Add or change an item"
+    description: "An item saved in a model: a new one, or - when its fields hold the _id of one that is there - that one changed."
+    write: true
+    method: POST
+    path: '/content/item/{{ input.model }}'
+    inputs:
+      - *model
+      - { name: data, label: "The item's fields, by their names, as a record (such as title: Hello); with _id to change one", required: true, kind: record }
+    send: { data: '{{ input.data }}' }
+    output: *item
+  delete_item:
+    label: "Delete an item"
+    description: "An item removed from a model."
+    write: true
+    method: DELETE
+    path: '/content/item/{{ input.model }}/{{ input.id }}'
+    inputs: [*model, *id]
+    output: { success: boolean }
+  get_tree:
+    label: "Read a tree"
+    description: "The items of a tree model, each with those under it."
+    method: GET
+    path: '/content/tree/{{ input.model }}'
+    inputs:
+      - *model
+      - *fields
+      - *locale
+      - *populate
+    query: { fields: '{{ input.fields }}', locale: '{{ input.locale }}', populate: '{{ input.populate }}' }
+    items: value
+    output: { _id: text, _children: list }
+  list_items_of_models:
+    label: "List items of several models"
+    description: "The items of several models in one answer, each model with a filter and an order of its own."
+    method: GET
+    path: /content/items
+    inputs:
+      - { name: models, label: "The models and what to ask of each, as JSON text, such as {\"faq\": {}, \"articles\": {\"sort\": {\"_created\": -1}}}", required: true }
+      - *locale
+      - *populate
+    query: { models: '{{ input.models }}', locale: '{{ input.locale }}', populate: '{{ input.populate }}' }
+    result: "{'models': value}"
+    output: { models: record }
+  aggregate_items:
+    label: "Aggregate a model's items"
+    description: "The published items of a collection or tree put through an aggregation pipeline: grouped, counted, summed."
+    method: GET
+    path: '/content/aggregate/{{ input.model }}'
+    inputs:
+      - *model
+      - { name: pipeline, label: "The pipeline, as JSON text: a list of stages, such as [{\"$group\": {\"_id\": \"$category\", \"count\": {\"$sum\": 1}}}]", required: true }
+      - *locale
+      - *populate
+    query: { pipeline: '{{ input.pipeline }}', locale: '{{ input.locale }}', populate: '{{ input.populate }}' }
+    items: value
+    output: { _id: text }
+  get_asset:
+    label: "Look up an asset"
+    description: "One file kept in Cockpit's assets, by its id: its name, path, kind and size."
+    method: GET
+    path: '/assets/{{ input.id }}'
+    inputs:
+      - { name: id, label: "The asset's id", required: true }
+    output: { _id: text, title: text, path: text, mime: text, type: text, size: number, _created: number, _modified: number }
+triggers:
+  new_item:
+    label: "A new item"
+    description: "Each item published in a collection, asked for every few minutes."
+    inputs:
+      - { name: model, label: "The model's name, such as posts", required: true }
+      - { name: filter, label: "Only items this filter holds for, as JSON text in Mongo's query form" }
+    poll:
+      method: GET
+      path: '/content/items/{{ input.model }}'
+      query: { filter: '{{ input.filter }}', sort: '{"_created":-1}', limit: "100", skip: "0" }
+      items: value.data
+      newest_first: true
+      id: item._id
+      every: 5m

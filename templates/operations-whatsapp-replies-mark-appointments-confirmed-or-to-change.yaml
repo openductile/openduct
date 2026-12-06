@@ -1,0 +1,82 @@
+format: 2
+name: Mark appointments confirmed or to change from WhatsApp replies
+description: >-
+  The companion of "Ask tomorrow's appointments to confirm on WhatsApp, with reply buttons". When a client taps "I'll
+  be there", their appointment turns green in your calendar and they are thanked; when they tap "I need to change
+  it", it turns red, they are told how to pick a new time, and your team is emailed so someone can call. A reply is
+  only taken from the phone number written in that appointment. Other messages to the number are left for this
+  workflow's neighbours. Nothing is sent to a model. Needs: a WhatsApp credential called whatsapp (the app's secret
+  and verify token too), a Google Calendar credential called calendar, and an email credential called mail.
+category: Operations
+trigger:
+  whatsapp: { when: new_message, credential: whatsapp }
+# What a test runs on: a button's reply as WhatsApp sends it.
+sample:
+  from: "447700900123"
+  name: Ana Berg
+  phone_number_id: "1234"
+  message:
+    id: wamid.HBgMNDQ3NzAwOTAwMTIzFQIAEhgUM0EB
+    from: "447700900123"
+    timestamp: "1796310000"
+    type: button
+    context: { from: "447700900001", id: wamid.T2 }
+    button: { payload: "change:ev42", text: I need to change it }
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the bookings calendar (as in the companion), your country's calling code, where
+      # clients pick a new time (or how to reach you), and who is emailed about changes.
+      calendar: '{{ "bookings@group.calendar.google.com" }}'
+      calling_code: '{{ "+44" }}'
+      rebook: '{{ "https://harbourhair.example/book or call 0161 496 0000" }}'
+      team: '{{ "bookings@harbourhair.example" }}'
+  - name: tapped
+    set:
+      answer: '{{ If(value.message.type = "button", regex_extract(Coalesce(value.message.button.payload, ""), "^(confirm|change):", 1), Blank()) }}'
+      event: '{{ If(value.message.type = "button", regex_extract(Coalesce(value.message.button.payload, ""), "^(?:confirm|change):(.+)$", 1), Blank()) }}'
+  - where: "{{ Not(IsBlank(steps.tapped.event)) }}"
+  - name: appointment
+    google_calendar: { action: get_event, credential: calendar, calendar_id: "{{ steps.settings.calendar }}", event_id: "{{ steps.tapped.event }}" }
+    retry: { attempts: 3, wait: 30s }
+  # The phone written in the appointment, as digits with the country code: the reply must come from it.
+  - name: check
+    javascript: |
+      const e = steps.appointment || {};
+      const text = String(e.description || "").replace(/<br\s*\/?>/gi, "\n").replace(/<[^>]+>/g, "");
+      let n = ((text.match(/^\s*(?:phone|whatsapp|mobile)\s*:\s*(.+)$/im) || [])[1] || "").replace(/[\s().-]/g, "");
+      if (n.startsWith("00")) n = "+" + n.slice(2);
+      else if (n && !n.startsWith("+")) n = steps.settings.calling_code + n.replace(/^0/, "");
+      const start = (e.start || {}).dateTime || "";
+      const m = start.match(/^\d{4}-(\d{2})-(\d{2})T(\d{2}):(\d{2})/);
+      const months = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
+      return { same: n.replace(/^\+/, "") === String(value.from), when: m ? (+m[2]) + " " + months[+m[1] - 1] + " at " + m[3] + ":" + m[4] : "", title: e.summary || "Appointment" };
+  - where: "{{ steps.check.same }}"
+  - name: answered
+    switch:
+      cases:
+        - label: confirmed
+          when: '{{ steps.tapped.answer = "confirm" }}'
+          steps:
+            - name: confirmed
+              google_calendar: { action: update_event, credential: calendar, calendar_id: "{{ steps.settings.calendar }}", event_id: "{{ steps.tapped.event }}", color_id: "10", properties: '{{ { whatsapp: "confirmed" } }}' }
+              retry: { attempts: 3, wait: 30s }
+            - name: thanked
+              whatsapp: { action: send, credential: whatsapp, to: "{{ from }}", text: '{{ "Thank you - see you on " & steps.check.when & "!" }}' }
+              retry: { attempts: 3, wait: 30s }
+        - label: to change
+          when: '{{ steps.tapped.answer = "change" }}'
+          steps:
+            - name: to_change
+              google_calendar: { action: update_event, credential: calendar, calendar_id: "{{ steps.settings.calendar }}", event_id: "{{ steps.tapped.event }}", color_id: "11", properties: '{{ { whatsapp: "change" } }}' }
+              retry: { attempts: 3, wait: 30s }
+            - name: told
+              whatsapp: { action: send, credential: whatsapp, to: "{{ from }}", text: '{{ "No problem. Pick a new time here: " & steps.settings.rebook & " - or we will call you shortly." }}' }
+              retry: { attempts: 3, wait: 30s }
+            - name: team_told
+              email:
+                credential: mail
+                to: "{{ steps.settings.team }}"
+                subject: '{{ "Change needed: " & steps.check.title & " on " & steps.check.when }}'
+                text: '{{ name & " (+" & from & ") cannot make " & steps.check.title & " on " & steps.check.when & " and asked to change it. The appointment is red in the calendar." }}'
+              retry: { attempts: 3, wait: 30s }

@@ -1,0 +1,117 @@
+format: 2
+name: Chapters and a description for each new YouTube upload, approved in Slack first
+description: >-
+  When your channel makes a video public, its captions are read with the time of each line, and a model writes
+  chapters - a short title for each part, the first at 0:00, as YouTube needs to show them in the player - and a
+  description of two short paragraphs. A person gets a Slack message with a form showing both, changes what they
+  like, and approves: the chapters are added under the description on YouTube, the video's title, tags and category
+  kept as they are. Nothing changes on YouTube without that approval, and after three days without one nothing
+  changes at all. Needs: a YouTube sign-in called youtube made with "Sign in with Google, with your videos'
+  captions", an AI credential called model, and a Slack credential called slack.
+category: AI
+trigger:
+  youtube: { when: new_video, credential: youtube, channel_id: UCx7Rk2mPq9TzA4bLc0dEfGh }
+# What a test runs on: a video as this trigger gives it.
+sample:
+  id: Qm7xR2vKp4E
+  title: Fitting a new lamp shade in five minutes
+  description: Everything you need to swap a lamp shade safely.
+  url: https://www.youtube.com/watch?v=Qm7xR2vKp4E
+  published_at: "2026-12-04T09:00:00Z"
+  channel: Harbour Home
+  channel_id: UCx7Rk2mPq9TzA4bLc0dEfGh
+steps:
+  - name: settings
+    set:
+      # Change this to your own: where the approval is asked.
+      approvers: '{{ "#video-team" }}'
+  - name: tracks
+    youtube: { action: list_captions, credential: youtube, video_id: "{{ id }}" }
+    retry: { attempts: 3, wait: 30s }
+  - name: track
+    set:
+      id: '{{ Coalesce(First(Filter(Coalesce(steps.tracks, []), kind = "standard")).id, First(Filter(Coalesce(steps.tracks, []), kind = "asr")).id) }}'
+  - name: has_captions
+    if:
+      when: "{{ IsBlank(steps.track.id) }}"
+      then:
+        - slack: { action: send, credential: slack, channel: "{{ steps.settings.approvers }}", text: '{{ "No captions yet for " & title & ", so no chapters were written: " & url }}' }
+        - stop: {}
+  - name: file
+    youtube: { action: download_captions, credential: youtube, caption_id: "{{ steps.track.id }}", format: srt }
+    retry: { attempts: 3, wait: 30s }
+  - name: srt
+    extract_file: { file: "{{ steps.file }}", format: text }
+  - name: lines
+    javascript: |
+      // "[75s] the words" for each caption, so the model can place each chapter.
+      const out = [];
+      for (const b of String(steps.srt.text || "").split(/\r?\n\r?\n/)) {
+        const l = b.split(/\r?\n/).filter((x) => x.trim()); const t = l.find((x) => x.includes("-->"));
+        const m = /(\d+):(\d+):(\d+)/.exec(t || ""); if (!m) continue;
+        out.push("[" + ((+m[1]) * 3600 + (+m[2]) * 60 + (+m[3])) + "s] " + l.slice(l.indexOf(t) + 1).join(" ").replace(/<[^>]+>/g, ""));
+      }
+      return { text: out.join("\n").slice(0, 60000) };
+  - name: draft
+    ai:
+      credential: model
+      system: >-
+        You write YouTube chapters and a description from a video's captions, each line starting with its second in
+        the video. Chapters: 3 to 12, the first at 0 seconds, each at least 10 seconds after the one before, each a
+        title of 2 to 6 words saying what that part covers. Description: two short paragraphs, plain words, what the
+        viewer will learn - nothing the captions do not say, no hashtags, no links.
+      prompt: '{{ "Title: " & title & Char(10) & "Captions:" & Char(10) & steps.lines.text }}'
+      schema:
+        type: object
+        properties:
+          description: { type: string, maxLength: 1500 }
+          chapters:
+            type: array
+            minItems: 3
+            maxItems: 12
+            items: { type: object, properties: { start: { type: integer, minimum: 0 }, title: { type: string, maxLength: 60 } }, required: [start, title] }
+        required: [description, chapters]
+      max_tokens: 1200
+    retry: { attempts: 2, wait: 30s }
+  # 75 -> 1:15, 3725 -> 1:02:05; the first chapter always at 0:00.
+  - name: chapters
+    set:
+      text: >-
+        {{ Concat(ForAll(Coalesce(steps.draft.json.chapters, []) As c,
+        If(c.start >= 3600, Text(Int(c.start / 3600)) & ":" & Text(Int(Mod(c.start, 3600) / 60), "00"), Text(Int(c.start / 60))) & ":" &
+        Text(Mod(c.start, 60), "00") & " " & c.title), Value, Char(10)) }}
+  - name: ask
+    slack:
+      action: send
+      credential: slack
+      channel: "{{ steps.settings.approvers }}"
+      text: '{{ "Chapters and a description for *" & title & "* are ready to check: " & links.review }}'
+    retry: { attempts: 3, wait: 15s }
+  - name: review
+    form:
+      title: '{{ "Chapters for " & title }}'
+      description: '{{ url & " - change anything, then approve. The first chapter must stay at 0:00." }}'
+      fields:
+        - { name: description, label: Description, type: long_text, required: true, max_length: 4000, default: "{{ Coalesce(steps.draft.json.description, description) }}" }
+        - { name: chapters, label: "Chapters (one a line: 0:00 Title)", type: long_text, required: true, max_length: 2000, default: "{{ steps.chapters.text }}" }
+        - { name: decision, label: Decision, type: dropdown, required: true, options: [Approve, Do not change the video], default: Approve }
+      timeout: 3d
+      on_timeout: continue
+  - name: approved
+    if:
+      when: '{{ And(Not(steps.review.timed_out), steps.review.decision = "Approve", StartsWith(Trim(steps.review.chapters), "0:00")) }}'
+      then:
+        # YouTube clears what is not given: read the title, category and tags to give them back.
+        - name: now
+          youtube: { action: get_video, credential: youtube, video_id: "{{ id }}", parts: snippet }
+          retry: { attempts: 3, wait: 30s }
+        - name: updated
+          youtube:
+            action: update_video
+            credential: youtube
+            video_id: "{{ id }}"
+            title: "{{ steps.now.snippet.title }}"
+            category_id: "{{ steps.now.snippet.categoryId }}"
+            tags: "{{ steps.now.snippet.tags }}"
+            description: '{{ Trim(steps.review.description) & Char(10) & Char(10) & "Chapters:" & Char(10) & Trim(steps.review.chapters) }}'
+          retry: { attempts: 3, wait: 30s }

@@ -3,7 +3,7 @@
 
 // The MCP step's form: the server's address and credential, its tools listed with a click (asked the way a run asks:
 // with the credential, and not on this machine's own network unless allowed), the tool chosen and its arguments -
-// one field each, from its definition, with {{ }} for values from the run.
+// one field each, from its definition, text, with formulas in {{ }} from the run.
 
 import { useState } from "react";
 import { api, type McpToolInfo } from "./api";
@@ -83,7 +83,7 @@ export function McpBody({ fields, set, setBody }: { fields: Fields; set: Put; se
             key={a.name}
             label={`${a.name}${a.required ? "" : " (optional)"}${a.description ? ` - ${a.description}` : ""}`}
             value={typeof args[a.name] === "string" ? String(args[a.name]) : args[a.name] === undefined ? "" : JSON.stringify(args[a.name])}
-            placeholder={a.type === "string" ? "text, with {{ }} for values" : `a ${a.type}, or {{ }}`}
+            placeholder={a.type === "string" ? "text, with formulas in {{ }}" : `a ${a.type}, or a formula`}
             onChange={(v) => {
               const next = { ...args };
               if (v === "") delete next[a.name];

@@ -1,0 +1,68 @@
+format: 2
+name: Catch up on sensor readings a HiveMQ session kept while a site was offline
+description: >-
+  When the link to a site drops, HiveMQ keeps its sensors' messages for the pipeline's persistent session and hands
+  them over when it is back. This workflow keeps every reading in a data table in the order it was taken, notices
+  when a sensor has been silent for longer than you allow, and writes one note to the sensor.gaps topic per gap -
+  from when, for how long, and how many readings came late - so the shift report and any alert workflow know the
+  data has a hole and when it was filled. Needs: a pipeline from HiveMQ into the sensor.readings topic with a fixed
+  client_id (your site's name and -persistent) and clean_session false, so the broker keeps what comes while it is
+  away (see the MQTT connector).
+category: Operations
+trigger:
+  topic: { name: sensor.readings, start: earliest }
+# What a test runs on: a reading taken 25 minutes after this sensor's last one.
+sample:
+  sensor: tank-3-level
+  site: dock-north
+  reading: 71.4
+  unit: "%"
+  taken_at: "2026-12-03T07:25:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: how long a sensor may be silent before it counts as a gap.
+      silent_minutes: "{{ 10 }}"
+  - name: gap
+    javascript:
+      state: true
+      code: |
+        // Each sensor's last reading time, kept between runs.
+        const last = (state && state.last) || {};
+        const key = value.site + "/" + value.sensor;
+        const now = Date.parse(value.taken_at);
+        const before = last[key] ? Date.parse(last[key]) : null;
+        const minutes = before === null ? 0 : Math.round((now - before) / 60000);
+        // A reading older than the last one is a late one from the kept session: count it, do not move the clock back.
+        if (before === null || now > before) last[key] = value.taken_at;
+        state.last = last;
+        return {
+          key,
+          is_gap: before !== null && minutes > Number(steps.settings.silent_minutes),
+          from: before === null ? null : new Date(before).toISOString(),
+          minutes,
+          late: before !== null && now < before,
+        };
+  - name: keep
+    table:
+      name: sensor_readings
+      action: insert
+      row:
+        site: "{{ site }}"
+        sensor: "{{ sensor }}"
+        reading: "{{ reading }}"
+        unit: '{{ Coalesce(unit, "") }}'
+        taken_at: "{{ taken_at }}"
+        late: "{{ steps.gap.late }}"
+  - name: noted
+    if:
+      when: "{{ steps.gap.is_gap }}"
+      then:
+        - name: gap_note
+          topic:
+            name: sensor.gaps
+            key: "{{ steps.gap.key }}"
+            value: >-
+              {{ { site: site, sensor: sensor, silent_from: steps.gap.from, back_at: taken_at,
+              minutes: steps.gap.minutes, text: sensor & " at " & site & " sent nothing for " & steps.gap.minutes &
+              " minutes; readings from that time arrive as the broker hands them over." } }}

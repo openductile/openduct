@@ -1,0 +1,75 @@
+format: 2
+name: A supplier's price list updates your costs and flags the big changes
+description: >-
+  When a supplier drops a CSV price list (columns sku and cost) in the suppliers folder of your SFTP server, each
+  product's cost in the product_costs data table is set to the new one, and every cost that moved by more than 10% -
+  up or down - is posted to your purchasing channel in Microsoft Teams with the old cost, the new one and the change.
+  A product not in the table yet is added without a flag. The file is then moved to suppliers/done. Make the table
+  once, under Tables: product_costs, with the columns sku (text), cost and previous_cost (number) and updated_from
+  (text). Needs: supplier_sftp (an sftp credential), teams.
+category: Operations
+trigger:
+  storage: { credential: supplier_sftp, folder: suppliers, pattern: "*.csv", every: 1h }
+# What a test runs on: a new file as this trigger gives it.
+sample:
+  name: papergoods-2026-12.csv
+  path: suppliers/papergoods-2026-12.csv
+  size: 1840
+  modified: '2026-11-27T06:12:00Z'
+  change: new
+steps:
+  - name: file
+    storage: { action: read, credential: supplier_sftp, path: '{{ value.path }}' }
+  - name: list
+    extract_file: { file: '{{ steps.file }}', format: csv }
+  - name: known
+    table: { name: product_costs, action: get, limit: 10000 }
+  # Each row of the list with the cost now on record: rows without a sku or a cost above zero are left out.
+  - name: compared
+    javascript: |
+      const current = new Map((steps.known || []).map((r) => [String(r.sku).trim().toUpperCase(), Number(r.cost)]));
+      const rows = [];
+      const seen = new Set();
+      for (const row of (steps.list && steps.list.rows) || []) {
+        const sku = String(row.sku ?? row.SKU ?? "").trim().toUpperCase();
+        const new_cost = Number(String(row.cost ?? row.Cost ?? "").replace(/[^0-9.]/g, ""));
+        if (!sku || !(new_cost > 0) || seen.has(sku)) continue;
+        seen.add(sku);
+        rows.push({ sku, new_cost, old_cost: current.has(sku) ? current.get(sku) : null });
+      }
+      return rows;
+  - name: save
+    for_each:
+      items: '{{ steps.compared }}'
+      steps:
+        - name: cost
+          table:
+            name: product_costs
+            action: upsert
+            key: sku
+            row:
+              sku: '{{ item.sku }}'
+              cost: '{{ item.new_cost }}'
+              previous_cost: '{{ item.old_cost }}'
+              updated_from: '{{ value.name }}'
+  # Changed by more than 10% of the old cost, up or down.
+  - name: large
+    list:
+      items: '{{ Filter(steps.compared As r, And(r.old_cost <> Blank(), r.old_cost > 0)) }}'
+      filter: '{{ (Abs(item.new_cost - item.old_cost) / item.old_cost) > 0.1 }}'
+  - name: flag
+    if:
+      when: '{{ Len(steps.large) > 0 }}'
+      then:
+        - name: post
+          teams:
+            action: send_channel_message
+            credential: teams
+            # Your team's and channel's ids: the List teams and List channels actions give them.
+            team_id: your-team-id
+            channel_id: your-purchasing-channel-id
+            subject: 'Cost changes over 10% in {{ value.name }}'
+            text: '{{ Concat(ForAll(steps.large As r, ((((((((r.sku & ": ") & Text(r.old_cost, "0.00")) & " -> ") & Text(r.new_cost, "0.00")) & " (") & If((r.new_cost > r.old_cost), "+", "")) & Text(Round((((r.new_cost - r.old_cost) / r.old_cost) * 100), 1))) & "%)")), Value, "; ") }}'
+          retry: { attempts: 3, wait: 15s }
+  - name: done
+    storage: { action: move, credential: supplier_sftp, path: '{{ value.path }}', to: 'suppliers/done/{{ value.name }}', overwrite: true }

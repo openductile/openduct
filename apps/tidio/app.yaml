@@ -1,0 +1,203 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Tidio: written by hand from Tidio's OpenAPI v1 reference (https://developers.tidio.com/reference, each page's
+# OpenAPI definition, read 2026-12-04) and its guides: "Authorization" (the X-Tidio-Openapi-Client-Id and
+# X-Tidio-Openapi-Client-Secret headers), "Versioning" (Accept: application/json; version=1), "Pagination" (meta.cursor,
+# null on the last page), "Errors" ({errors: [{code, message}]}); the webhooks guides "Structure" (created_at, topic,
+# webhook_id, content), "Signature verification" (x-tidio-signature: t=<time>,s=<HMAC-SHA256 hex of
+# "<body>_<time>">, one s for each secret) and the events reference (https://developers.tidio.com/reference/events).
+format: 2
+app: tidio
+name: Tidio
+category: chat
+description: "Live chat and help desk in Tidio: contacts found, read, added and changed, a contact's conversation read, tickets opened, read, changed and replied to, operators and departments listed, and a run for each webhook event - a contact added or changed, a conversation solved, an operator's reply, a ticket's changes, a rating."
+docs: https://developers.tidio.com/docs/openapi-authorization
+hosts: [api.tidio.com]
+base_url: "https://api.tidio.com"
+sign_in:
+  - id: tidio
+    label: OpenAPI keys
+    fields:
+      - { name: client_id, label: "Client ID (Tidio: Settings → Developer → OpenAPI → Generate API Key; ci_...)" }
+      - { name: client_secret, label: "Client secret (cs_...)", secret: true }
+      - { name: webhook_secret, label: "The webhooks' signing secret (only for the trigger; Settings → Developer → Webhooks)", secret: true, optional: true }
+    headers:
+      X-Tidio-Openapi-Client-Id: "{{ credential.client_id }}"
+      X-Tidio-Openapi-Client-Secret: "{{ credential.client_secret }}"
+      Accept: "application/json; version=1"
+# Tidio refuses with {errors: [{code, message}]}.
+error: >-
+  status < 400 ? null
+  : (type(value) == map && has(value.errors) && type(value.errors) == list && size(value.errors) > 0
+    ? value.errors.map(e, (has(e.code) ? string(e.code) + ': ' : '') + (has(e.message) ? string(e.message) : '')).join('; ')
+    : null)
+actions:
+  find_contacts:
+    label: Find contacts
+    description: "Contacts - visitors who gave their name, email or phone in the chat - all, or the one with an email; each with its id, name, email, phone, language, country, city and properties; up to 5,000."
+    method: GET
+    path: /contacts
+    inputs:
+      - { name: email, label: "Only the one with this email" }
+    query: { email: "{{ input.email }}" }
+    items: "has(value.contacts) ? value.contacts : []"
+    next: "has(value.meta) && has(value.meta.cursor) && value.meta.cursor != null ? {'cursor': value.meta.cursor} : null"
+    max_pages: 5
+    output: &contact { id: text, distinct_id: text, first_name: text, last_name: text, email: text, phone: text, language: text, country: text, city: text, email_consent: text, properties: list, created_at: text }
+  get_contact:
+    label: Get a contact
+    description: "One contact, by its id: name, email, phone, language, country, city and properties."
+    method: GET
+    path: "/contacts/{{ input.contact_id }}"
+    inputs:
+      - &contact_id { name: contact_id, label: "The contact's id", required: true }
+    output: *contact
+  add_contact:
+    label: Add a contact
+    description: "A new contact: name, email, phone, your own id for them, whether they agreed to your newsletter, and properties (defined first in Settings → Fields)."
+    write: true
+    method: POST
+    path: /contacts
+    inputs:
+      - { name: email, label: "Email" }
+      - { name: phone, label: "Phone" }
+      - { name: first_name, label: "First name" }
+      - { name: last_name, label: "Last name" }
+      - { name: distinct_id, label: "Your own id for them (up to 55 characters)" }
+      - { name: email_consent, label: "Newsletter: subscribed or unsubscribed" }
+      - &props { name: properties, label: "Properties, by name (such as booked_visit: Tuesday 09:00)", kind: record }
+    send:
+      email: "{{ input.email }}"
+      phone: "{{ input.phone }}"
+      first_name: "{{ input.first_name }}"
+      last_name: "{{ input.last_name }}"
+      distinct_id: "{{ input.distinct_id }}"
+      email_consent: "{{ input.email_consent }}"
+      properties: '{{ If(IsBlank(input.properties), Blank(), ForAll(keys(input.properties) As k, { name: k, value: Text(get(input.properties, k)) })) }}'
+    output: { id: text }
+  update_contact:
+    label: Change a contact
+    description: "A contact's name, email, phone, newsletter consent or properties; only what is given changes."
+    write: true
+    method: PATCH
+    path: "/contacts/{{ input.contact_id }}"
+    inputs:
+      - *contact_id
+      - { name: email, label: "Email" }
+      - { name: phone, label: "Phone" }
+      - { name: first_name, label: "First name" }
+      - { name: last_name, label: "Last name" }
+      - { name: email_consent, label: "Newsletter: subscribed or unsubscribed" }
+      - *props
+    send:
+      email: "{{ input.email }}"
+      phone: "{{ input.phone }}"
+      first_name: "{{ input.first_name }}"
+      last_name: "{{ input.last_name }}"
+      email_consent: "{{ input.email_consent }}"
+      properties: '{{ If(IsBlank(input.properties), Blank(), ForAll(keys(input.properties) As k, { name: k, value: Text(get(input.properties, k)) })) }}'
+    result: "{'updated': status < 300}"
+    output: { updated: boolean }
+  get_messages:
+    label: Get a contact's conversation
+    description: "Everything said with a contact in the chat, oldest first: each message's text, who wrote it (contact, operator or bot) and when; with the conversation's address in Tidio."
+    method: GET
+    path: "/contacts/{{ input.contact_id }}/messages"
+    inputs:
+      - *contact_id
+    items: "has(value.messages) ? value.messages : []"
+    next: "has(value.meta) && has(value.meta.cursor) && value.meta.cursor != null ? {'cursor': value.meta.cursor} : null"
+    max_pages: 10
+    output: { id: text, author_type: text, author_id: text, message: text, created_at: text }
+  create_ticket:
+    label: Open a ticket
+    description: "A ticket in Tidio's inbox, as if the contact with this email wrote it: its subject and first message, in a department (General when empty), with tags."
+    write: true
+    method: POST
+    path: /tickets/as-contact
+    inputs:
+      - { name: contact_email, label: "The contact's email", required: true }
+      - { name: subject, label: "Subject", required: true }
+      - { name: message, label: "The first message", required: true }
+      - { name: department_id, label: "The department's id (from List departments)" }
+      - { name: tag_ids, label: "Tags, by their ids", kind: list }
+    send:
+      contact_email: "{{ input.contact_email }}"
+      subject: "{{ input.subject }}"
+      message_content: "{{ input.message }}"
+      assigned_department_id: "{{ input.department_id }}"
+      tag_ids: "{{ input.tag_ids }}"
+    output: { id: number }
+  get_ticket:
+    label: Get a ticket
+    description: "One ticket: its subject, contact, status (open, pending, solved), priority, the operator and department it is with, and its address in Tidio."
+    method: GET
+    path: "/tickets/{{ input.ticket_id }}"
+    inputs:
+      - &ticket_id { name: ticket_id, label: "The ticket's id (a number)", required: true }
+    output: &ticket { id: number, link: text, subject: text, contact_id: text, contact_email: text, priority: text, status: text, assigned_operator_id: text, assigned_department_id: text, created_at: text, updated_at: text }
+  update_ticket:
+    label: Change a ticket
+    description: "A ticket's status (open, pending, solved) or priority (low, normal, urgent)."
+    write: true
+    method: PATCH
+    path: "/tickets/{{ input.ticket_id }}"
+    inputs:
+      - *ticket_id
+      - { name: status, label: "Status: open, pending or solved" }
+      - { name: priority, label: "Priority: low, normal or urgent" }
+    send: { status: "{{ input.status }}", priority: "{{ input.priority }}" }
+    result: "{'updated': status < 300}"
+    output: { updated: boolean }
+  reply_to_ticket:
+    label: Reply to a ticket
+    description: "A reply on a ticket from an operator, sent to the contact, or an internal note only the team sees."
+    write: true
+    method: POST
+    path: "/tickets/{{ input.ticket_id }}/reply"
+    inputs:
+      - *ticket_id
+      - { name: content, label: "The reply", required: true }
+      - { name: operator_id, label: "The operator it is from (their id, from List operators)", required: true }
+      - { name: internal, label: "An internal note, not sent to the contact", kind: boolean }
+    send:
+      author_type: operator
+      operator_id: "{{ input.operator_id }}"
+      content: "{{ input.content }}"
+      message_type: '{{ If(Coalesce(input.internal, false), "internal", "public") }}'
+    output: { id: text }
+  list_operators:
+    label: List operators
+    description: "The people who answer chats and tickets: each one's id, name, email, role and whether they are active."
+    method: GET
+    path: /operators
+    items: "has(value.operators) ? value.operators : []"
+    next: "has(value.meta) && has(value.meta.cursor) && value.meta.cursor != null ? {'cursor': value.meta.cursor} : null"
+    max_pages: 5
+    output: { id: text, name: text, email: text, role: text, active: boolean, last_seen: text }
+  list_departments:
+    label: List departments
+    description: "The departments tickets go to: each one's id and name."
+    method: GET
+    path: /departments
+    items: "has(value.departments) ? value.departments : []"
+    output: { id: text, name: text }
+triggers:
+  event:
+    label: A Tidio event
+    description: >-
+      Each event Tidio's webhooks send, signed with the webhook's secret: a contact added or changed, a conversation
+      solved (by an operator, by Lyro or on its own), an operator's reply in the chat, a ticket opened, its status,
+      operator or holder changed, a reply or internal note on it, or a rating. A run gets topic, created_at, webhook_id
+      and content (the event's own record). Changes made through the API send no events.
+    inputs:
+      - { name: topics, label: "Which, separated by commas (such as ticket.created, conversation.solved_by_operator)", description: "all when empty" }
+    webhook:
+      signature: { header: x-tidio-signature, pairs: { signature: s, time: t }, signed: "{body}_{time}" }
+      secret: webhook_secret
+      id: value.webhook_id
+      only: "has(value.topic) && (input.topics == null || value.topic in input.topics.split(',').map(t, t.trim()))"
+      setup: >-
+        In Tidio, Settings → Developer → Webhooks → Add webhook: this address as the endpoint, a stack, and the events to
+        send; put the signing secret Tidio shows for its webhooks in the credential. (Webhooks are on the Plus and
+        Premium plans.)

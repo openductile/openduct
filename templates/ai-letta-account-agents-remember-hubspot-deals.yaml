@@ -1,0 +1,62 @@
+format: 2
+name: Keep each account's Letta agent up to date with its HubSpot deals
+description: >-
+  Your Letta agents that each know one customer account - the one your team asks "where are we with Beispiel Bau?" -
+  are kept current from HubSpot: every hour, for each agent tagged hubspot-account, the deals of its company are read,
+  and when any of them changed in the last hour, the agent's crm_deals memory block is rewritten with every deal's
+  name, stage, amount and close date. The agent answers from what HubSpot says now, not from what it was told weeks
+  ago, and an hour with no change touches nothing. What goes to the agent's memory: deal names, stages, amounts and
+  dates - no contact's name, email or phone. Needs: a HubSpot credential called hubspot, a Letta credential called
+  letta, and each account agent tagged hubspot-account and hubspot-company-<the company's id in HubSpot>, with a
+  memory block labelled crm_deals.
+category: AI
+trigger:
+  schedule: { every: 1h }
+# What a test runs on: an event as this trigger gives it.
+sample:
+  scheduled_at: "2026-12-04T10:00:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the tag your account agents carry, and the memory block to keep.
+      tag: '{{ "hubspot-account" }}'
+      block: '{{ "crm_deals" }}'
+      since: '{{ format_time(add_time(parse_time(scheduled_at), -1, "hours"), "%Y-%m-%dT%H:%M:%S") }}'
+  - name: agents
+    letta: { action: find_agents, credential: letta, tag: "{{ steps.settings.tag }}" }
+    retry: { attempts: 3, wait: 30s }
+  - name: each_account
+    for_each:
+      items: "{{ Filter(Coalesce(steps.agents, []) As a, CountRows(Filter(Coalesce(a.tags, []) As t, StartsWith(t, \"hubspot-company-\"))) > 0) }}"
+      steps:
+        - name: account
+          set:
+            agent: "{{ item.id }}"
+            name: "{{ item.name }}"
+            company: '{{ Mid(First(Filter(item.tags As t, StartsWith(t, "hubspot-company-"))), 17, 40) }}'
+        - name: deals
+          hubspot:
+            action: search_deals
+            credential: hubspot
+            filters: '{{ [{ propertyName: "associations.company", operator: "EQ", value: steps.account.company }] }}'
+            properties: dealname,dealstage,amount,deal_currency_code,closedate,hs_lastmodifieddate
+          retry: { attempts: 3, wait: 30s }
+        # Nothing changed in the last hour: the agent's memory is left as it is.
+        - where: >-
+            {{ CountRows(Filter(Coalesce(steps.deals, []) As d,
+            Left(Coalesce(d.properties.hs_lastmodifieddate, ""), 19) >= steps.settings.since)) > 0 }}
+        - name: memory
+          letta:
+            action: update_memory_block
+            credential: letta
+            agent_id: "{{ steps.account.agent }}"
+            label: "{{ steps.settings.block }}"
+            value: >-
+              {{ Left("Deals with this account, from HubSpot (" & format_time(parse_time(scheduled_at), "%Y-%m-%d %H:%M UTC") & "):" &
+              Concat(Sort(Coalesce(steps.deals, []) As d, Coalesce(d.properties.closedate, ""), "desc") As d,
+              Char(10) & "- " & Coalesce(d.properties.dealname, "(no name)") & ": " & Coalesce(d.properties.dealstage, "no stage") &
+              If(IsBlank(d.properties.amount), "", ", " & d.properties.amount & " " & Coalesce(d.properties.deal_currency_code, "")) &
+              If(IsBlank(d.properties.closedate), "", ", closes " & Left(d.properties.closedate, 10)), ""), 4500) }}
+          retry: { attempts: 3, wait: 30s }
+          # One agent whose block is missing does not stop the others.
+          on_error: continue

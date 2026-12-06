@@ -1,0 +1,80 @@
+format: 2
+name: Keep your AFFiNE notes ready for answers in Qdrant
+description: >-
+  Every night, the AFFiNE documents you list - a team handbook, a price list, how-to pages - are read as Markdown and
+  kept in a Qdrant collection, cut at their headings, each passage with the document's title and when it was read.
+  Only documents whose text changed since the night before are cut and stored again, and their old passages are
+  replaced, so answers never come from an outdated version and unchanged notes cost nothing. Email addresses and
+  phone numbers in the notes are replaced with [email] and [phone] before anything is stored. Ask the collection with
+  "Answer from documents kept in Qdrant" (collection affine_notes). Only the notes' text goes to the embedding model,
+  to make the vectors. Needs: an AFFiNE credential called affine (an MCP credential, read only, and the workspace's
+  id), a Qdrant credential called vectors, an AI credential called model with an embedding model, and a data table
+  called affine_notes_kept (doc_id, title, hash, passages, kept_at).
+category: AI
+trigger:
+  schedule: { every: day, at: "02:30", timezone: Europe/Berlin }
+# What a test runs on: an event as this trigger gives it.
+sample:
+  scheduled_at: "2026-12-05T01:30:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the documents to keep (their ids, from each document's address, and the title to
+      # show with its passages). The passages are kept in the collection affine_notes - change it in the steps that
+      # name it.
+      notes: >-
+        {{ [{ id: "Kq3mZ9xT2pLw", title: "Returns policy" },
+            { id: "Vb7nQ2rS8tUx", title: "Opening hours and holidays" }] }}
+  - name: per_note
+    for_each:
+      items: "{{ steps.settings.notes }}"
+      steps:
+        - name: note
+          affine: { action: read_document, credential: affine, doc_id: "{{ item.id }}" }
+          retry: { attempts: 3, wait: 30s }
+          on_error: continue
+        - name: clean
+          set:
+            text: >-
+              {{ regex_replace(regex_replace(Coalesce(steps.note.markdown, ""), "[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+([.][A-Za-z0-9-]+)+", "[email]"),
+              "(\+|0)[1-9][0-9 ()/-]{7,}[0-9]", "[phone]") }}
+        - name: before
+          table: { name: affine_notes_kept, action: get, where: { doc_id: "{{ item.id }}" }, limit: 1 }
+        - name: changed
+          if:
+            when: "{{ And(Len(Trim(steps.clean.text)) > 0, Coalesce(First(steps.before).hash, \"\") <> sha256(steps.clean.text)) }}"
+            then:
+              - name: pieces
+                split_text:
+                  text: "{{ steps.clean.text }}"
+                  source: "{{ item.id }}"
+                  by: markdown
+                  size: 1500
+                  overlap: 150
+                  metadata:
+                    title: "{{ item.title }}"
+                    kept_at: "{{ value.scheduled_at }}"
+              - name: kept
+                vector_store:
+                  action: add
+                  store: qdrant
+                  credential: vectors
+                  collection: affine_notes
+                  create: true
+                  embed_with: model
+                  pieces: "{{ steps.pieces.pieces }}"
+                retry: { attempts: 3, wait: 1m }
+              - table:
+                  name: affine_notes_kept
+                  action: upsert
+                  key: doc_id
+                  row: { doc_id: "{{ item.id }}", title: "{{ item.title }}", hash: "{{ sha256(steps.clean.text) }}", passages: "{{ CountRows(steps.pieces.pieces) }}", kept_at: "{{ Now() }}" }
+        - name: outcome
+          set:
+            title: "{{ item.title }}"
+            read: "{{ Not(IsBlank(steps.note.markdown)) }}"
+            stored: "{{ And(Len(Trim(steps.clean.text)) > 0, Coalesce(First(steps.before).hash, \"\") <> sha256(steps.clean.text)) }}"
+  - name: result
+    set:
+      stored_again: "{{ ForAll(Filter(steps.per_note As n, n.outcome.stored) As n, n.outcome.title) }}"
+      not_read: "{{ ForAll(Filter(steps.per_note As n, Not(n.outcome.read)) As n, n.outcome.title) }}"

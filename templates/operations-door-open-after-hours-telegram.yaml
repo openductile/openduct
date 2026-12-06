@@ -1,0 +1,53 @@
+format: 2
+name: Tell Telegram when a door stays open after hours (Home Assistant)
+description: >-
+  Home Assistant is asked about a door sensor every minute. When the door opens, the run waits five minutes and asks
+  again: if it is still open and it is outside working hours (before 7:00 or from 19:00), a Telegram message says which
+  door and since when, with a button that opens Home Assistant. A door closed again within five minutes says nothing.
+  Needs: a Home Assistant credential called home (its address and a long-lived access token) and a Telegram bot
+  credential called bot. Set the door's entity, your time zone and the chat in the trigger and the first step.
+category: Operations
+trigger:
+  # The door's sensor: binary_sensor.<name> in Home Assistant, "on" when open.
+  home_assistant: { when: state_changed, credential: home, entity_id: binary_sensor.back_door }
+# What a test runs on: the sensor's state as Home Assistant gives it.
+sample:
+  entity_id: binary_sensor.back_door
+  state: "on"
+  attributes: { friendly_name: Back door, device_class: door }
+  last_changed: "2026-12-03T20:41:07+00:00"
+  last_updated: "2026-12-03T20:41:07+00:00"
+steps:
+  - name: settings
+    set:
+      # Change these to your own.
+      timezone: '{{ "Europe/London" }}'
+      chat: '{{ "123456789" }}'
+      home_url: '{{ "https://home.example.com" }}'
+  # Only an opening: a closing, or a change of its attributes alone, ends the run here.
+  - where: '{{ state = "on" }}'
+  - name: give_it_time
+    wait: 5m
+  - name: again
+    home_assistant:
+      action: get_state
+      credential: home
+      entity_id: "{{ entity_id }}"
+    retry: { attempts: 3, wait: 20s }
+  - name: still_open
+    if:
+      # Still open, and outside working hours where the door is.
+      when: >-
+        {{ And(steps.again.state = "on",
+               Or(Hour(Now(), steps.settings.timezone) < 7, Hour(Now(), steps.settings.timezone) >= 19)) }}
+      then:
+        - name: tell
+          telegram:
+            action: send
+            credential: bot
+            chat_id: "{{ steps.settings.chat }}"
+            text: >-
+              {{ Coalesce(attributes.friendly_name, entity_id) & " has been open since " &
+              format_time(last_changed, "%H:%M", steps.settings.timezone) & " - after hours." }}
+            buttons: '{{ [[{ text: "Open Home Assistant", url: steps.settings.home_url }]] }}'
+          retry: { attempts: 3, wait: 10s }

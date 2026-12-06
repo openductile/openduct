@@ -1,3 +1,4 @@
+format: 2
 name: Customer feedback by e-mail, sorted and counted
 description: >-
   Each e-mail to your feedback address is read by a model - a one-line summary, its topic and the customer's mood -
@@ -28,11 +29,9 @@ steps:
   - name: mail
     set:
       text: >-
-        cel.bind(p, value.message.payload,
-          cel.bind(parts, has(p.parts) ? p.parts.filter(x, x.mimeType == 'text/plain') : [p],
-            size(parts) > 0 && has(parts[0].body) && has(parts[0].body.data)
-              ? string(base64.decode(parts[0].body.data.replace('-', '+').replace('_', '/')))
-              : value.snippet))
+        {{ With({ p: value.message.payload }, With({ parts: If(IsMissing(p.parts), [p], Filter(p.parts As x,
+        x.mimeType = "text/plain")) }, If(IsBlank(First(parts).body.data), value.snippet,
+        Base64Decode(Substitute(Substitute(First(parts).body.data, "-", "+"), "_", "/"))))) }}
   - name: read
     ai:
       credential: model
@@ -48,9 +47,9 @@ steps:
       max_tokens: 300
   - name: about
     set:
-      summary: "steps.read.json.summary != null ? steps.read.json.summary : value.subject"
-      topic: "steps.read.json.topic != null ? steps.read.json.topic : 'other'"
-      mood: "steps.read.json.mood != null ? steps.read.json.mood : 'neutral'"
+      summary: '{{ If(steps.read.json.summary <> Blank(), steps.read.json.summary, value.subject) }}'
+      topic: '{{ If(steps.read.json.topic <> Blank(), steps.read.json.topic, "other") }}'
+      mood: '{{ If(steps.read.json.mood <> Blank(), steps.read.json.mood, "neutral") }}'
   # Feedback kept before that means much the same. The very first time there is no table yet: the run goes on.
   - name: similar
     vector_store:
@@ -76,10 +75,10 @@ steps:
       table: feedback_pieces
       create: true
       embed_with: model
-      pieces: steps.piece.pieces
+      pieces: '{{ steps.piece.pieces }}'
   - name: counted
     set:
-      earlier: "has(steps.similar.matches) ? size(steps.similar.matches) : 0"
+      earlier: '{{ If(Not(IsMissing(steps.similar.matches)), Len(steps.similar.matches), 0) }}'
   - name: log
     google_sheets:
       action: add_row
@@ -96,12 +95,12 @@ steps:
     retry: { attempts: 3, wait: 10s }
   - name: tell
     if:
-      when: steps.about.mood == 'unhappy' || steps.counted.earlier >= 2
+      when: '{{ Or(steps.about.mood = "unhappy", steps.counted.earlier >= 2) }}'
       then:
         - slack:
             credential: slack
             channel: "#customer-care"
             text: >-
-              {{ steps.about.mood == 'unhappy' ? 'Unhappy customer' : 'A theme that keeps coming back' }}
-              ({{ steps.about.topic }}, said {{ steps.counted.earlier + 1 }} times): {{ steps.about.summary }}
+              {{ If((steps.about.mood = "unhappy"), "Unhappy customer", "A theme that keeps coming back") }}
+              ({{ steps.about.topic }}, said {{ (steps.counted.earlier + 1) }} times): {{ steps.about.summary }}
               - from {{ value.from }}

@@ -1,0 +1,204 @@
+format: 2
+name: ServiceNow incident changes into Cloud Storage and BigQuery, with P1s paged
+description: >-
+  Every five minutes the ServiceNow incidents changed since the last run are read, and each change is given an id
+  (the incident's number and its update time) so none is stored twice. The changes go to Google Cloud Storage as they
+  came (raw/), and again flattened - the caller's name and e-mail replaced by SHA-256 digests, so no personal data
+  reaches the lake - as JSON lines in a folder per day (incidents/date=YYYY-MM-DD/), which a BigQuery LOAD DATA
+  statement then appends to your incidents table. A change whose category is not one you know is kept in the
+  incident_unknown_types data table for review and not loaded. A new priority 1 pages on-call in PagerDuty and is
+  posted to #incidents in Slack; a priority 2 is posted only. Once a day, at 07:00 UTC, yesterday's rows are counted
+  and checked in BigQuery and the figures posted to Microsoft Teams. Make the table once, under Tables:
+  incident_unknown_types, with the columns event_id, number and category (text). Needs: servicenow, lake (a gcs
+  credential with its bucket), bigquery (google_bigquery), pagerduty, slack, teams.
+category: Data
+trigger:
+  schedule: { every: 5m }
+# What a test runs on: an event as this trigger gives it.
+sample:
+  scheduled_at: '2026-11-27T09:15:00Z'
+steps:
+  # Where the last run stopped, and the ids of the changes stored lately.
+  - name: last
+    state: { get: [watermark] }
+  - name: since
+    set:
+      # The first run reads the last day.
+      time: >-
+        {{ If(steps.last.watermark <> Blank(), steps.last.watermark,
+        Substitute(Mid(Text(DateAdd(DateTimeValue(value.scheduled_at), -24, "hours")), 1, 19), "T", " ")) }}
+  - name: changed
+    servicenow:
+      action: list_incidents
+      credential: servicenow
+      query: 'sys_updated_on>{{ steps.since.time }}^ORDERBYsys_updated_on'
+      fields: "number,sys_id,sys_updated_on,opened_at,state,priority,category,short_description,assignment_group,caller_id.name,caller_id.email"
+    retry: { attempts: 3, wait: 30s }
+  # Each change's id - INC0012044@20261127091400 - with those stored by an earlier run left out, and the record
+  # flattened. (What was stored is only read here: it is written at the end, once everything is in the lake.)
+  - name: fresh
+    javascript:
+      state: true
+      code: |
+        const seen = new Set(state.stored || []);
+        const rows = [];
+        for (const r of Array.isArray(steps.changed) ? steps.changed : []) {
+          const updated = String(r.sys_updated_on || "");
+          if (!r.number || updated.length < 19) continue;
+          const event_id = r.number + "@" + updated.replace(/[^0-9]/g, "").slice(0, 14);
+          if (seen.has(event_id)) continue;
+          seen.add(event_id);
+          const ref = (v) => (v && typeof v === "object" ? v.value || "" : v || "");
+          rows.push({
+            event_id,
+            number: r.number,
+            sys_id: r.sys_id || "",
+            updated_at: updated.slice(0, 19).replace(" ", "T") + "Z",
+            opened_at: r.opened_at ? String(r.opened_at).slice(0, 19).replace(" ", "T") + "Z" : null,
+            state: String(r.state ?? ""),
+            priority: String(r.priority ?? ""),
+            category: String(r.category || "").toLowerCase(),
+            short_description: r.short_description || "",
+            assignment_group: ref(r.assignment_group),
+            caller_name: r["caller_id.name"] || "",
+            caller_email: String(r["caller_id.email"] || "").toLowerCase(),
+          });
+        }
+        const newest = rows.length ? rows[rows.length - 1].updated_at.slice(0, 19).replace("T", " ") : null;
+        return { rows, newest, raw: (Array.isArray(steps.changed) ? steps.changed : []).map((r) => JSON.stringify(r)).join("\n") };
+  # Once a day: yesterday's rows in the table, and what is wrong with them.
+  - name: daily
+    if:
+      when: '{{ Mid(value.scheduled_at, 12, 5) = "07:00" }}'
+      then:
+        - name: check
+          google_bigquery:
+            action: run_query
+            credential: bigquery
+            project_id: your-project-id
+            query: >-
+              SELECT COUNT(*) AS row_count, COUNT(DISTINCT event_id) AS distinct_events, COUNTIF(number IS NULL) AS
+              without_number, COUNTIF(caller_email_sha256 LIKE '%@%') AS unmasked FROM ops.incidents WHERE
+              DATE(updated_at) = DATE_SUB(CURRENT_DATE(), INTERVAL 1 DAY)
+          retry: { attempts: 3, wait: 30s }
+        - name: report
+          teams:
+            action: send_channel_message
+            credential: teams
+            team_id: your-team-id
+            channel_id: your-data-channel-id
+            subject: Incident lake, yesterday
+            text: >-
+              {{ If(And(And(IsTable(steps.check), (Len(steps.check) > 0)), Not(IsMissing(steps.check[0].row_count))), (((((((Text(steps.check[0].row_count) & " rows, ") & Text(steps.check[0].distinct_events)) & " distinct changes, ") & Text(steps.check[0].without_number)) & " without a number, ") & Text(steps.check[0].unmasked)) & " with an unmasked e-mail."), "The check gave no figures.") }}
+          retry: { attempts: 3, wait: 15s }
+  - where: '{{ Len(steps.fresh.rows) > 0 }}'
+  - name: run
+    set:
+      # A name for this run's files: 20261127T091500Z
+      stamp: '{{ Substitute(Substitute(value.scheduled_at, "-", ""), ":", "") }}'
+  - name: raw
+    storage:
+      action: write
+      credential: lake
+      path: 'raw/date={{ Mid(value.scheduled_at, 1, 10) }}/incidents-{{ steps.run.stamp }}.json'
+      file: '{{ steps.fresh.raw }}'
+  # Personal fields masked: the caller's name and e-mail are replaced by their SHA-256 digests.
+  - name: masked
+    set:
+      rows: >-
+        {{ ForAll(steps.fresh.rows As r, { event_id: r.event_id, number: r.number, sys_id: r.sys_id, updated_at:
+        r.updated_at, opened_at: r.opened_at, state: r.state, priority: r.priority, category: r.category,
+        short_description: r.short_description, assignment_group: r.assignment_group, caller_name_sha256:
+        If(r.caller_name = "", "", Hash(r.caller_name, "sha256")), caller_email_sha256: If(r.caller_email = "", "",
+        Hash(r.caller_email, "sha256")), day: Mid(r.updated_at, 1, 10) }) }}
+  # Known incident types: your own categories, in small letters.
+  - name: typed
+    set:
+      known: >-
+        {{ Filter(steps.masked.rows As r, r.category exactin ["inquiry", "software", "hardware", "network",
+        "database"]) }}
+      unknown: >-
+        {{ Filter(steps.masked.rows As r, Not(r.category exactin ["inquiry", "software", "hardware", "network",
+        "database"])) }}
+  - name: review
+    if:
+      when: '{{ Len(steps.typed.unknown) > 0 }}'
+      then:
+        - name: set_aside
+          table:
+            name: incident_unknown_types
+            action: insert
+            rows: >-
+              {{ ForAll(steps.typed.unknown As r, { event_id: r.event_id, number: r.number, category: r.category }) }}
+  # One file of JSON lines for each day's folder: incidents/date=2026-11-27/incidents-<run>.json
+  - name: days
+    javascript: |
+      const byDay = new Map();
+      for (const r of steps.typed.known) {
+        if (!byDay.has(r.day)) byDay.set(r.day, []);
+        const { day, ...row } = r;
+        byDay.get(r.day).push(JSON.stringify(row));
+      }
+      return [...byDay.entries()].map(([day, lines]) => ({
+        day,
+        path: "incidents/date=" + day + "/incidents-" + steps.run.stamp + ".json",
+        lines: lines.join("\n"),
+        count: lines.length,
+      }));
+  - name: load
+    for_each:
+      items: '{{ steps.days }}'
+      steps:
+        - name: file
+          storage: { action: write, credential: lake, path: '{{ item.path }}', file: '{{ item.lines }}' }
+        - name: into_bigquery
+          google_bigquery:
+            action: run_query
+            credential: bigquery
+            # Your project, the table (dataset.table) and the bucket the lake credential writes to.
+            project_id: your-project-id
+            query: 'LOAD DATA INTO ops.incidents FROM FILES (format = ''JSON'', uris = [''gs://your-lake-bucket/{{ item.path }}''])'
+          retry: { attempts: 3, wait: 30s }
+  # Priority 1 pages on-call and is posted; priority 2 is posted.
+  - name: urgent
+    set:
+      list: >-
+        {{ ForAll(Filter(steps.fresh.rows As r, r.priority exactin ["1", "2"]) As r, { number: r.number, what:
+        r.short_description, level: If(r.priority = "1", "P1", "P2"), event_id: r.event_id }) }}
+  - name: alert
+    for_each:
+      items: '{{ steps.urgent.list }}'
+      steps:
+        - name: p1
+          if:
+            when: '{{ item.level = "P1" }}'
+            then:
+              - name: page
+                pagerduty:
+                  action: create_incident
+                  credential: pagerduty
+                  # Who opens it (a PagerDuty login e-mail) and the on-call service's id.
+                  from: oncall-bot@example.com
+                  service_id: your-service-id
+                  title: 'P1 {{ item.number }}: {{ item.what }}'
+                  urgency: high
+                  # One page an incident, however often it changes.
+                  incident_key: '{{ item.number }}'
+                retry: { attempts: 3, wait: 15s }
+                # PagerDuty refuses a second incident with the same key: the run goes on.
+                on_error: continue
+        - name: post
+          slack:
+            action: send
+            credential: slack
+            channel: "#incidents"
+            text: '{{ item.level }} {{ item.number }}: {{ item.what }}'
+          retry: { attempts: 3, wait: 10s }
+  # Only now is the run's work remembered: the newest change's time, and the last 5,000 ids stored.
+  - name: remember
+    javascript:
+      state: true
+      code: |
+        state.watermark = steps.fresh.newest;
+        state.stored = [...(state.stored || []), ...steps.fresh.rows.map((r) => r.event_id)].slice(-5000);
+        return { watermark: state.watermark, remembered: state.stored.length };

@@ -1,0 +1,594 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Freshsales (Freshworks CRM): written by hand from the Freshsales API reference,
+# https://developers.freshworks.com/crm/api/ (read 2026-11-28; Freshworks publishes no API description file for it).
+format: 2
+app: freshsales
+name: Freshsales
+category: crm
+description: >-
+  Contacts, accounts, deals, notes and tasks in Freshsales (Freshworks CRM): records found, added and changed, deals
+  moved along, notes and tasks added.
+docs: https://developers.freshworks.com/crm/api/
+hosts: ["*.myfreshworks.com"]
+base_url: 'https://{{ credential.domain }}.myfreshworks.com/crm/sales/api'
+sign_in:
+  - id: freshsales
+    label: "Your account's name and API key"
+    fields:
+      - { name: domain, label: "The account's name, as in mycompany.myfreshworks.com" }
+      - { name: api_key, label: "Your API key (Profile Settings, API Settings)", secret: true }
+    headers: { Authorization: 'Token token={{ credential.api_key }}' }
+actions:
+  list_contact_views:
+    label: List contact views
+    description: "The views of contacts (All Contacts, New Contacts, your own), with their ids: List contacts asks for one."
+    method: GET
+    path: /contacts/filters
+    result: value.filters
+    output: &view { id: number, name: text, model_class_name: text, user_id: number, is_default: boolean, is_public: boolean, updated_at: text }
+  list_contacts:
+    label: List contacts
+    description: "The contacts of a view, sorted if asked; every page."
+    method: GET
+    path: '/contacts/view/{{ input.view_id }}'
+    inputs:
+      - { name: view_id, label: "The view's id (see List contact views)", required: true }
+      - { name: sort, label: "Sort by: lead_score, created_at, updated_at, open_deals_amount or last_contacted" }
+      - { name: sort_type, label: "asc or desc" }
+    query: { sort: '{{ input.sort }}', sort_type: '{{ input.sort_type }}' }
+    items: value.contacts
+    next: "size(value.contacts) < 25 ? null : {'page': string((page == null ? 1 : int(page.page)) + 1)}"
+    output:
+      id: number
+      first_name: text
+      last_name: text
+      display_name: text
+      email: text
+      job_title: text
+      work_number: text
+      mobile_number: text
+      city: text
+      country: text
+      lead_score: number
+      open_deals_amount: text
+      last_contacted: text
+      created_at: text
+      updated_at: text
+  get_contact:
+    label: Look up a contact
+    description: "One contact, by id, with its accounts or owner if asked."
+    method: GET
+    path: '/contacts/{{ input.contact_id }}'
+    inputs:
+      - { name: contact_id, label: "The contact's id", required: true }
+      - { name: include, label: "What else to read, with commas: sales_accounts, owner, sales_activities" }
+    query: { include: '{{ input.include }}' }
+    result: value.contact
+    output: &contact
+      id: number
+      first_name: text
+      last_name: text
+      display_name: text
+      job_title: text
+      email: text
+      work_number: text
+      mobile_number: text
+      address: text
+      city: text
+      state: text
+      zipcode: text
+      country: text
+      time_zone: text
+      lead_score: number
+      last_contacted: text
+      open_deals_amount: text
+      custom_field: record
+      updated_at: text
+  find:
+    label: Find by a field's exact value
+    description: "Contacts, accounts or deals whose field (an email, a name, a phone) is exactly this."
+    method: GET
+    path: /lookup
+    inputs:
+      - { name: q, label: "The value to look for, such as ann@example.com", required: true }
+      - { name: f, label: "The field it is in, such as email or name", required: true }
+      - { name: entities, label: "Where to look, with commas: contact, sales_account, deal (contact when empty)" }
+    query:
+      q: '{{ input.q }}'
+      f: '{{ input.f }}'
+      entities: '{{ If(And(Not(IsMissing(input.entities)), (input.entities <> Blank())), input.entities, "contact") }}'
+    output: { contacts: record, sales_accounts: record, deals: record }
+  search:
+    label: Search
+    description: "Contacts, accounts, deals or users whose name or email holds a word; each result says its type."
+    method: GET
+    path: /search
+    inputs:
+      - { name: q, label: "The word to look for", required: true }
+      - { name: include, label: "Where to look, with commas: contact, sales_account, deal, user (contact when empty)" }
+      - { name: per_page, label: "How many (10 when empty)", kind: number }
+    query:
+      q: '{{ input.q }}'
+      include: '{{ If(And(Not(IsMissing(input.include)), (input.include <> Blank())), input.include, "contact") }}'
+      per_page: '{{ input.per_page }}'
+    result: value
+    output: { id: text, type: text, name: text, email: text, avatar: text }
+  create_contact:
+    label: Add a contact
+    description: "A new contact: Freshsales asks for an email, a mobile number or a Twitter name."
+    write: true
+    method: POST
+    path: /contacts
+    inputs: &contact_inputs
+      - { name: first_name, label: First name }
+      - { name: last_name, label: Last name }
+      - { name: email, label: Email }
+      - { name: mobile_number, label: Mobile number }
+      - { name: work_number, label: Work number }
+      - { name: job_title, label: Job title }
+      - { name: address, label: Address }
+      - { name: city, label: City }
+      - { name: state, label: State }
+      - { name: zipcode, label: Zip code }
+      - { name: country, label: Country }
+      - { name: owner_id, label: "The owner's id (a user)", kind: number }
+      - { name: lead_source_id, label: "The source's id", kind: number }
+      - { name: sales_accounts, label: "Accounts: each an id and is_primary (true for one)", kind: list }
+      - { name: custom_field, label: "Custom fields, by their names (cf_...)", kind: record }
+    send:
+      contact: &contact_send
+        first_name: '{{ input.first_name }}'
+        last_name: '{{ input.last_name }}'
+        email: '{{ input.email }}'
+        mobile_number: '{{ input.mobile_number }}'
+        work_number: '{{ input.work_number }}'
+        job_title: '{{ input.job_title }}'
+        address: '{{ input.address }}'
+        city: '{{ input.city }}'
+        state: '{{ input.state }}'
+        zipcode: '{{ input.zipcode }}'
+        country: '{{ input.country }}'
+        owner_id: '{{ input.owner_id }}'
+        lead_source_id: '{{ input.lead_source_id }}'
+        sales_accounts: '{{ input.sales_accounts }}'
+        custom_field: '{{ input.custom_field }}'
+    result: value.contact
+    output: *contact
+  update_contact:
+    label: Change a contact
+    description: "Changes the fields given of a contact; the others stay."
+    write: true
+    method: PUT
+    path: '/contacts/{{ input.contact_id }}'
+    inputs:
+      - { name: contact_id, label: "The contact's id", required: true }
+      - { name: first_name, label: First name }
+      - { name: last_name, label: Last name }
+      - { name: email, label: Email }
+      - { name: mobile_number, label: Mobile number }
+      - { name: work_number, label: Work number }
+      - { name: job_title, label: Job title }
+      - { name: address, label: Address }
+      - { name: city, label: City }
+      - { name: state, label: State }
+      - { name: zipcode, label: Zip code }
+      - { name: country, label: Country }
+      - { name: owner_id, label: "The owner's id (a user)", kind: number }
+      - { name: lead_source_id, label: "The source's id", kind: number }
+      - { name: sales_accounts, label: "Accounts: each an id and is_primary (true for one)", kind: list }
+      - { name: custom_field, label: "Custom fields, by their names (cf_...)", kind: record }
+    send:
+      contact: *contact_send
+    result: value.contact
+    output: *contact
+  upsert_contact:
+    label: Add or change a contact by email
+    description: "Changes the contact with this email, or adds one when there is none."
+    write: true
+    method: POST
+    path: /contacts/upsert
+    inputs:
+      - { name: match_email, label: "The email to find the contact by", required: true }
+      - { name: first_name, label: First name }
+      - { name: last_name, label: Last name }
+      - { name: mobile_number, label: Mobile number }
+      - { name: work_number, label: Work number }
+      - { name: job_title, label: Job title }
+      - { name: address, label: Address }
+      - { name: city, label: City }
+      - { name: state, label: State }
+      - { name: zipcode, label: Zip code }
+      - { name: country, label: Country }
+      - { name: owner_id, label: "The owner's id (a user)", kind: number }
+      - { name: lead_source_id, label: "The source's id", kind: number }
+      - { name: sales_accounts, label: "Accounts: each an id and is_primary (true for one)", kind: list }
+      - { name: custom_field, label: "Custom fields, by their names (cf_...)", kind: record }
+    send:
+      unique_identifier: { emails: '{{ input.match_email }}' }
+      contact:
+        first_name: '{{ input.first_name }}'
+        last_name: '{{ input.last_name }}'
+        mobile_number: '{{ input.mobile_number }}'
+        work_number: '{{ input.work_number }}'
+        job_title: '{{ input.job_title }}'
+        address: '{{ input.address }}'
+        city: '{{ input.city }}'
+        state: '{{ input.state }}'
+        zipcode: '{{ input.zipcode }}'
+        country: '{{ input.country }}'
+        owner_id: '{{ input.owner_id }}'
+        lead_source_id: '{{ input.lead_source_id }}'
+        sales_accounts: '{{ input.sales_accounts }}'
+        custom_field: '{{ input.custom_field }}'
+    result: value.contact
+    output: *contact
+  delete_contact:
+    label: Delete a contact
+    description: Removes a contact.
+    write: true
+    method: DELETE
+    path: '/contacts/{{ input.contact_id }}'
+    inputs:
+      - { name: contact_id, label: "The contact's id", required: true }
+    result: "{'deleted': value == true}"
+    output: { deleted: boolean }
+  list_account_views:
+    label: List account views
+    description: "The views of accounts, with their ids: List accounts asks for one."
+    method: GET
+    path: /sales_accounts/filters
+    result: value.filters
+    output: *view
+  list_accounts:
+    label: List accounts
+    description: "The accounts (companies) of a view, sorted if asked; every page."
+    method: GET
+    path: '/sales_accounts/view/{{ input.view_id }}'
+    inputs:
+      - { name: view_id, label: "The view's id (see List account views)", required: true }
+      - { name: sort, label: "Sort by, such as created_at or updated_at" }
+      - { name: sort_type, label: "asc or desc" }
+    query: { sort: '{{ input.sort }}', sort_type: '{{ input.sort_type }}' }
+    items: value.sales_accounts
+    next: "size(value.sales_accounts) < 25 ? null : {'page': string((page == null ? 1 : int(page.page)) + 1)}"
+    output:
+      id: number
+      name: text
+      city: text
+      state: text
+      country: text
+      open_deals_amount: text
+      last_contacted: text
+      created_at: text
+      updated_at: text
+  get_account:
+    label: Look up an account
+    description: "One account (company), by id, with its owner if asked."
+    method: GET
+    path: '/sales_accounts/{{ input.account_id }}'
+    inputs:
+      - { name: account_id, label: "The account's id", required: true }
+      - { name: include, label: "What else to read, with commas: owner, sales_activities" }
+    query: { include: '{{ input.include }}' }
+    result: value.sales_account
+    output: &account
+      id: number
+      name: text
+      address: text
+      city: text
+      state: text
+      zipcode: text
+      country: text
+      number_of_employees: number
+      annual_revenue: number
+      website: text
+      phone: text
+      open_deals_amount: text
+      open_deals_count: number
+      last_contacted: text
+      custom_field: record
+      updated_at: text
+  create_account:
+    label: Add an account
+    description: "A new account (company), with its website, phone and address as given."
+    write: true
+    method: POST
+    path: /sales_accounts
+    inputs:
+      - { name: name, label: Name, required: true }
+      - { name: website, label: Website }
+      - { name: phone, label: Phone }
+      - { name: address, label: Address }
+      - { name: city, label: City }
+      - { name: state, label: State }
+      - { name: zipcode, label: Zip code }
+      - { name: country, label: Country }
+      - { name: number_of_employees, label: "Number of employees: 1, 11, 51, 201, 501, 1001, 5001 or 10001 (the start of its range)", kind: number }
+      - { name: annual_revenue, label: Annual revenue, kind: number }
+      - { name: owner_id, label: "The owner's id (a user)", kind: number }
+      - { name: custom_field, label: "Custom fields, by their names (cf_...)", kind: record }
+    send:
+      sales_account: &account_send
+        name: '{{ input.name }}'
+        website: '{{ input.website }}'
+        phone: '{{ input.phone }}'
+        address: '{{ input.address }}'
+        city: '{{ input.city }}'
+        state: '{{ input.state }}'
+        zipcode: '{{ input.zipcode }}'
+        country: '{{ input.country }}'
+        number_of_employees: '{{ input.number_of_employees }}'
+        annual_revenue: '{{ input.annual_revenue }}'
+        owner_id: '{{ input.owner_id }}'
+        custom_field: '{{ input.custom_field }}'
+    result: value.sales_account
+    output: *account
+  update_account:
+    label: Change an account
+    description: "Changes the fields given of an account; the others stay."
+    write: true
+    method: PUT
+    path: '/sales_accounts/{{ input.account_id }}'
+    inputs:
+      - { name: account_id, label: "The account's id", required: true }
+      - { name: name, label: Name }
+      - { name: website, label: Website }
+      - { name: phone, label: Phone }
+      - { name: address, label: Address }
+      - { name: city, label: City }
+      - { name: state, label: State }
+      - { name: zipcode, label: Zip code }
+      - { name: country, label: Country }
+      - { name: number_of_employees, label: "Number of employees: 1, 11, 51, 201, 501, 1001, 5001 or 10001 (the start of its range)", kind: number }
+      - { name: annual_revenue, label: Annual revenue, kind: number }
+      - { name: owner_id, label: "The owner's id (a user)", kind: number }
+      - { name: custom_field, label: "Custom fields, by their names (cf_...)", kind: record }
+    send:
+      sales_account: *account_send
+    result: value.sales_account
+    output: *account
+  list_deal_views:
+    label: List deal views
+    description: "The views of deals (Open Deals, Won Deals, your own), with their ids: List deals asks for one."
+    method: GET
+    path: /deals/filters
+    result: value.filters
+    output: *view
+  list_deals:
+    label: List deals
+    description: "The deals of a view, sorted if asked; every page."
+    method: GET
+    path: '/deals/view/{{ input.view_id }}'
+    inputs:
+      - { name: view_id, label: "The view's id (see List deal views)", required: true }
+      - { name: sort, label: "Sort by, such as amount, expected_close, created_at or updated_at" }
+      - { name: sort_type, label: "asc or desc" }
+    query: { sort: '{{ input.sort }}', sort_type: '{{ input.sort_type }}' }
+    items: value.deals
+    next: "size(value.deals) < 25 ? null : {'page': string((page == null ? 1 : int(page.page)) + 1)}"
+    output: &deal
+      id: number
+      name: text
+      amount: text
+      base_currency_amount: text
+      expected_close: text
+      closed_date: text
+      stage_updated_time: text
+      probability: number
+      custom_field: record
+      created_at: text
+      updated_at: text
+  get_deal:
+    label: Look up a deal
+    description: "One deal, by id, with its owner if asked."
+    method: GET
+    path: '/deals/{{ input.deal_id }}'
+    inputs:
+      - { name: deal_id, label: "The deal's id", required: true }
+      - { name: include, label: "What else to read, with commas: owner, sales_activities" }
+    query: { include: '{{ input.include }}' }
+    result: value.deal
+    output: *deal
+  create_deal:
+    label: Add a deal
+    description: "A new deal for an account, with its value, stage and expected close as given."
+    write: true
+    method: POST
+    path: /deals
+    inputs:
+      - { name: name, label: Name, required: true }
+      - { name: amount, label: Value, required: true, kind: number }
+      - { name: sales_account_id, label: "The account's id", required: true, kind: number }
+      - { name: deal_stage_id, label: "The stage's id (see List deal stages)", kind: number }
+      - { name: deal_pipeline_id, label: "The pipeline's id", kind: number }
+      - { name: expected_close, label: "Expected close, as 2026-12-31" }
+      - { name: probability, label: "Chance of winning, 0 to 100", kind: number }
+      - { name: owner_id, label: "The owner's id (a user)", kind: number }
+      - { name: contacts_added_list, label: "Contacts' ids to add to the deal", kind: list }
+      - { name: custom_field, label: "Custom fields, by their names (cf_...)", kind: record }
+    send:
+      deal: &deal_send
+        name: '{{ input.name }}'
+        amount: '{{ input.amount }}'
+        sales_account_id: '{{ input.sales_account_id }}'
+        deal_stage_id: '{{ input.deal_stage_id }}'
+        deal_pipeline_id: '{{ input.deal_pipeline_id }}'
+        expected_close: '{{ input.expected_close }}'
+        probability: '{{ input.probability }}'
+        owner_id: '{{ input.owner_id }}'
+        contacts_added_list: '{{ input.contacts_added_list }}'
+        custom_field: '{{ input.custom_field }}'
+    result: value.deal
+    output: *deal
+  update_deal:
+    label: Change a deal
+    description: "Changes the fields given of a deal, such as its stage or value; the others stay."
+    write: true
+    method: PUT
+    path: '/deals/{{ input.deal_id }}'
+    inputs:
+      - { name: deal_id, label: "The deal's id", required: true }
+      - { name: name, label: Name }
+      - { name: amount, label: Value, kind: number }
+      - { name: sales_account_id, label: "The account's id", kind: number }
+      - { name: deal_stage_id, label: "The stage's id (see List deal stages)", kind: number }
+      - { name: deal_pipeline_id, label: "The pipeline's id", kind: number }
+      - { name: expected_close, label: "Expected close, as 2026-12-31" }
+      - { name: probability, label: "Chance of winning, 0 to 100", kind: number }
+      - { name: owner_id, label: "The owner's id (a user)", kind: number }
+      - { name: contacts_added_list, label: "Contacts' ids to add to the deal", kind: list }
+      - { name: custom_field, label: "Custom fields, by their names (cf_...)", kind: record }
+    send:
+      deal: *deal_send
+    result: value.deal
+    output: *deal
+  add_note:
+    label: Add a note
+    description: "A note on a contact, an account or a deal."
+    write: true
+    method: POST
+    path: /notes
+    inputs:
+      - { name: description, label: The note, required: true }
+      - { name: targetable_type, label: "What it is on: Contact, SalesAccount or Deal", required: true }
+      - { name: targetable_id, label: "Its id", required: true, kind: number }
+    send:
+      note:
+        description: '{{ input.description }}'
+        targetable_type: '{{ input.targetable_type }}'
+        targetable_id: '{{ input.targetable_id }}'
+    result: value.note
+    output: { id: number, description: text, created_at: text, updated_at: text }
+  list_tasks:
+    label: List tasks
+    description: "Tasks of one kind: open, due today, due tomorrow, overdue or completed; every page."
+    method: GET
+    path: /tasks
+    inputs:
+      - { name: filter, label: "Which: open, due today, due tomorrow, overdue or completed (open when empty)" }
+      - { name: include, label: "What else to read, with commas: users, targetable, owner" }
+    query:
+      filter: '{{ If(And(Not(IsMissing(input.filter)), (input.filter <> Blank())), input.filter, "open") }}'
+      include: '{{ input.include }}'
+    items: value.tasks
+    next: "size(value.tasks) < 25 ? null : {'page': string((page == null ? 1 : int(page.page)) + 1)}"
+    output: &task
+      id: number
+      status: number
+      title: text
+      description: text
+      owner_id: number
+      due_date: text
+      creater_id: number
+      created_at: text
+      updated_at: text
+  create_task:
+    label: Add a task
+    description: "A new task for a user, due at a time, on a contact, an account or a deal."
+    write: true
+    method: POST
+    path: /tasks
+    inputs:
+      - { name: title, label: What is to be done, required: true }
+      - { name: due_date, label: "Due (such as 2026-12-01T09:00:00Z)", required: true }
+      - { name: owner_id, label: "Whose task it is (a user's id)", required: true, kind: number }
+      - { name: targetable_type, label: "What it is on: Contact, SalesAccount or Deal", required: true }
+      - { name: targetable_id, label: "Its id", required: true, kind: number }
+      - { name: description, label: Details }
+    send:
+      task:
+        title: '{{ input.title }}'
+        description: '{{ input.description }}'
+        due_date: '{{ input.due_date }}'
+        owner_id: '{{ input.owner_id }}'
+        targetable_type: '{{ input.targetable_type }}'
+        targetable_id: '{{ input.targetable_id }}'
+    result: value.task
+    output: *task
+  update_task:
+    label: Change a task
+    description: "Changes the fields given of a task, or marks it done (status 1); the others stay."
+    write: true
+    method: PUT
+    path: '/tasks/{{ input.task_id }}'
+    inputs:
+      - { name: task_id, label: "The task's id", required: true }
+      - { name: title, label: What is to be done }
+      - { name: description, label: Details }
+      - { name: due_date, label: "Due (such as 2026-12-01T09:00:00Z)" }
+      - { name: owner_id, label: "Whose task it is (a user's id)", kind: number }
+      - { name: status, label: "0 for open, 1 for done", kind: number }
+    send:
+      task:
+        title: '{{ input.title }}'
+        description: '{{ input.description }}'
+        due_date: '{{ input.due_date }}'
+        owner_id: '{{ input.owner_id }}'
+        status: '{{ input.status }}'
+    result: value.task
+    output: *task
+  list_owners:
+    label: List users
+    description: "The account's users, with their ids (an owner is one of them), as Freshsales gives them."
+    method: GET
+    path: /selector/owners
+  list_deal_stages:
+    label: List deal stages
+    description: "The deal stages, with their ids, as Freshsales gives them."
+    method: GET
+    path: /selector/deal_stages
+triggers:
+  new_contact:
+    label: A new contact
+    description: "Each contact added to a view (All Contacts for every one), the newest asked for every few minutes."
+    inputs:
+      - { name: view_id, label: "The view's id (see List contact views)", required: true }
+    poll:
+      method: GET
+      path: '/contacts/view/{{ input.view_id }}'
+      query: { sort: created_at, sort_type: desc }
+      items: value.contacts
+      newest_first: true
+      id: string(item.id)
+      every: 5m
+  new_account:
+    label: A new account
+    description: "Each account added to a view (All Accounts for every one), the newest asked for every few minutes."
+    inputs:
+      - { name: view_id, label: "The view's id (see List account views)", required: true }
+    poll:
+      method: GET
+      path: '/sales_accounts/view/{{ input.view_id }}'
+      query: { sort: created_at, sort_type: desc }
+      items: value.sales_accounts
+      newest_first: true
+      id: string(item.id)
+      every: 5m
+  new_deal:
+    label: A new deal
+    description: "Each deal added to a view (Open Deals, Won Deals, or all of them), the newest asked for every few minutes."
+    inputs:
+      - { name: view_id, label: "The view's id (see List deal views)", required: true }
+    poll:
+      method: GET
+      path: '/deals/view/{{ input.view_id }}'
+      query: { sort: created_at, sort_type: desc }
+      items: value.deals
+      newest_first: true
+      id: string(item.id)
+      every: 5m
+  updated_deal:
+    label: A deal added or changed
+    description: "Each deal of a view added or changed (its stage, its value), the last changed asked for every few minutes."
+    inputs:
+      - { name: view_id, label: "The view's id (see List deal views)", required: true }
+    poll:
+      method: GET
+      path: '/deals/view/{{ input.view_id }}'
+      query: { sort: updated_at, sort_type: desc }
+      items: value.deals
+      newest_first: true
+      id: string(item.id)
+      version: item.updated_at
+      every: 5m

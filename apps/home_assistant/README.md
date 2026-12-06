@@ -56,8 +56,10 @@ such setting.
 
 ## Tested
 
+Not run against a live account; tested against recorded exchanges.
+
 Recorded exchanges (`tests/`) for every action, a refusal, and the trigger with a change and without one - made-up
-values in the shapes the reference gives. Not run against a live installation.
+values in the shapes the reference gives.
 
 ```sh
 openduct app check apps/home_assistant --bar 80

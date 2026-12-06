@@ -1,0 +1,67 @@
+format: 2
+name: Log each Strava run to a training sheet
+description: >-
+  Each run you record on Strava - outdoors, on a trail or on a treadmill - is added to your training sheet in Google
+  Sheets within a few minutes: the day and time it started where you ran, its name, the distance in kilometres, the
+  moving time, the pace per kilometre, the climb, the average heart rate when your watch gave one, and a link to it
+  on Strava - so weekly totals, charts and a coach's notes live in one sheet you own. Rides, swims and walks are left
+  out unless you add them. Each activity is added once. Nothing is sent to a model. Needs: a Strava credential called
+  strava (connected with permission to read your activities), and a Google Sheets credential called google_sheets.
+category: Productivity
+trigger:
+  strava: { when: new_activity, credential: strava }
+# What a test runs on: an activity as Strava lists it.
+sample:
+  id: 16234567890
+  name: Morning run by the harbour
+  sport_type: Run
+  type: Run
+  distance: 10234.6
+  moving_time: 3125
+  elapsed_time: 3302
+  total_elevation_gain: 84.2
+  start_date: "2026-12-03T07:02:11Z"
+  start_date_local: "2026-12-03T07:02:11Z"
+  timezone: (GMT+00:00) Europe/London
+  average_speed: 3.275
+  has_heartrate: true
+  average_heartrate: 152.4
+  private: false
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the spreadsheet (its id, in its address) and tab - its columns Day, Time, Name, Km,
+      # Moving time, Pace (min/km), Climb (m), Heart rate, Link - and the kinds of activity logged (Strava's names).
+      spreadsheet: '{{ "1TrainingLogSheetId" }}'
+      tab: '{{ "Runs" }}'
+      kinds: '{{ ["Run", "TrailRun", "VirtualRun"] }}'
+  - where: "{{ CountRows(Filter(steps.settings.kinds, Value = Coalesce(value.sport_type, value.type))) > 0 }}"
+  - name: row
+    javascript: |
+      const a = value;
+      const clock = (s) => {
+        s = Math.round(Number(s) || 0);
+        const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), sec = s % 60;
+        return h + ":" + String(m).padStart(2, "0") + ":" + String(sec).padStart(2, "0");
+      };
+      const km = (Number(a.distance) || 0) / 1000;
+      // Pace from the moving time, a kilometre's time as 0:05:05 - a sheet reads it as a duration, not a time of day.
+      const pace = km > 0 ? Math.round((Number(a.moving_time) || 0) / km) : 0;
+      // Strava writes the local start with a Z it does not mean: the day and time are where the run was.
+      const local = String(a.start_date_local || a.start_date || "");
+      return {
+        cells: [
+          local.slice(0, 10),
+          local.slice(11, 16),
+          /^[=+\-@]/.test(String(a.name || "")) ? "'" + a.name : String(a.name || ""),
+          Math.round(km * 100) / 100,
+          clock(a.moving_time),
+          km > 0 ? clock(pace) : "",
+          Math.round(Number(a.total_elevation_gain) || 0),
+          a.has_heartrate && a.average_heartrate ? Math.round(a.average_heartrate) : "",
+          "https://www.strava.com/activities/" + a.id,
+        ],
+      };
+  - name: logged
+    google_sheets: { action: add_row, credential: google_sheets, spreadsheet_id: "{{ steps.settings.spreadsheet }}", sheet: "{{ steps.settings.tab }}", values: "{{ steps.row.cells }}" }
+    retry: { attempts: 3, wait: 1m }

@@ -1,0 +1,89 @@
+format: 2
+name: Title and tag new Paperless-ngx documents with a model on your own server
+description: >-
+  Each new document in Paperless-ngx gets a readable title - "Electricity bill November 2026" instead of "scan_0412" -
+  and the tags that fit it, chosen by a model you run yourself (Ollama, vLLM, llama.cpp or any server that speaks the
+  OpenAI API), so nothing leaves your network. The model picks only among the tags you already have; titles are kept
+  to 80 characters, cut at a word, and tags are matched whatever their case, so no "Invoice" next to "invoice". The
+  document stays in your inbox, with a note of what was changed, for you to check. Only the start of the document's
+  text, with email addresses, phone numbers and bank account numbers hidden, goes to the model. Needs: a Paperless-ngx
+  credential called paperless, an AI credential called local_model (your own model server's address), and a
+  Paperless-ngx workflow (Document Added) whose Webhook action calls this workflow's address with the header
+  "Authorization: Bearer <this workflow's token>" and the parameter doc_id = {{ doc_id }}.
+category: Documents
+trigger:
+  webhook: { token: "" }
+# What a test runs on: the parameter the Paperless-ngx workflow's webhook sends.
+sample:
+  doc_id: "412"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: tags the model may never set.
+      never: '{{ ["inbox", "paid", "todo"] }}'
+  - name: document
+    paperless_ngx: { action: get_document, credential: paperless, document_id: "{{ Value(doc_id) }}" }
+    retry: { attempts: 3, wait: 30s }
+  - name: tags
+    paperless_ngx: { action: list_labels, credential: paperless, kind: tags }
+    retry: { attempts: 3, wait: 30s }
+  - name: offered
+    set:
+      names: >-
+        {{ Filter(ForAll(Filter(Coalesce(steps.tags, []), Not(Coalesce(is_inbox_tag, false))), name),
+        Not(Lower(Value) in steps.settings.never)) }}
+  # Email addresses, bank accounts (IBAN) and phone numbers are hidden before the model reads the text.
+  - name: masked
+    set:
+      text: >-
+        {{ Left(regex_replace(regex_replace(regex_replace(regex_replace(Coalesce(steps.document.content, ""),
+        "[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+[.][A-Za-z]{2,}", "[email]"),
+        "\b[A-Z]{2}[0-9]{2}(?:[ ]?[A-Z0-9]{4}){2,7}[ ]?[A-Z0-9]{1,4}\b", "[account]"),
+        "(?i)(tel[a-z.]*|phone|fax|mobil[a-z]*)[ :.]*[+0-9(][0-9 ()/-]{5,}[0-9]", "$1 [phone]"),
+        "[+][0-9][0-9 ()/-]{7,}[0-9]", "[phone]"), 4000) }}
+  - where: "{{ Len(Trim(steps.masked.text)) > 20 }}"
+  - name: suggested
+    ai:
+      credential: local_model
+      system: >-
+        You name a scanned document for a home or office archive. Give a short title (what it is, from whom, for
+        which month or year - such as "Electricity bill November 2026"), in the document's own language, and up to
+        four tags chosen only from the list given. Never invent a tag.
+      prompt: '{{ "Tags you may choose from: " & Concat(steps.offered.names, Value, ", ") & Char(10) & Char(10) & "Document:" & Char(10) & steps.masked.text }}'
+      schema:
+        type: object
+        properties:
+          title: { type: string, maxLength: 200 }
+          tags: { type: array, items: { type: string }, maxItems: 4 }
+        required: [title, tags]
+      max_tokens: 200
+    retry: { attempts: 2, wait: 15s }
+  # One title of at most 80 characters, cut at a word, with a capital first letter when it came all in small or
+  # all in capital letters; tags matched to yours whatever their case, each once.
+  - name: tidy
+    set:
+      title: >-
+        {{ With({ t: Trim(If(Len(Coalesce(steps.suggested.json.title, "")) > 80, regex_replace(Left(steps.suggested.json.title, 81), "\s+\S*$", ""), Coalesce(steps.suggested.json.title, ""))) },
+        If(Or(t = Lower(t), t = Upper(t)), Upper(Left(t, 1)) & Lower(Mid(t, 2, 200)), t)) }}
+      tag_ids: >-
+        {{ ForAll(Filter(Coalesce(steps.tags, []) As g, And(Lower(g.name) in Distinct(ForAll(Coalesce(steps.suggested.json.tags, []), Lower(Trim(Value)))),
+        Lower(g.name) in ForAll(steps.offered.names, Lower(Value)))), id) }}
+  - where: "{{ Or(Len(steps.tidy.title) > 0, CountRows(steps.tidy.tag_ids) > 0) }}"
+  - name: changed
+    paperless_ngx:
+      action: update_document
+      credential: paperless
+      document_id: "{{ steps.document.id }}"
+      title: '{{ If(Len(steps.tidy.title) > 0, steps.tidy.title, steps.document.title) }}'
+      tag_ids: "{{ Distinct(Flatten([Coalesce(steps.document.tags, []), steps.tidy.tag_ids])) }}"
+    retry: { attempts: 3, wait: 30s }
+  - name: noted
+    paperless_ngx:
+      action: add_note
+      credential: paperless
+      document_id: "{{ steps.document.id }}"
+      note: >-
+        {{ "Titled and tagged by the model: was """ & steps.document.title & """, now """ & If(Len(steps.tidy.title) > 0, steps.tidy.title, steps.document.title) & """" &
+        If(CountRows(steps.tidy.tag_ids) = 0, ", no tag added.",
+        ", tags added: " & Concat(Filter(Coalesce(steps.tags, []), id in steps.tidy.tag_ids), name, ", ") & ".") }}
+    retry: { attempts: 3, wait: 30s }

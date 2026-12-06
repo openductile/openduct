@@ -1,0 +1,63 @@
+format: 2
+name: Old and new firmware readings from Balena read side by side
+description: >-
+  While a balena fleet moves to a new release, some devices still send readings in the old firmware's shape and
+  some in the new one's. Each message from the broker is told apart by its schema_version (none, or under 2, is the
+  old one), and both are written to InfluxDB as the same points - one a reading, labelled with the device, the
+  reading's name and the firmware format - so a dashboard shows old and new devices side by side and the roll-out
+  can be watched: a device that stops sending, or sends odd values after its update, stands out. A message neither
+  shape fits goes to the edge.unread topic with the reason. Nothing is sent to a model. Needs: the devices publishing
+  to your MQTT broker (Eclipse Mosquitto, EMQX) and a pipeline from it into the edge.readings topic (see the MQTT
+  connector), and an InfluxDB credential called influxdb (InfluxDB 3: its address and a token that may write).
+category: Operations
+trigger:
+  topic: { name: edge.readings }
+# What a test runs on: a message from a device on the new release. An old one sends
+# {"device": "<uuid>", "temp": 21.4, "hum": 48, "ts": 1796371200} and no schema_version.
+sample:
+  schema_version: 2
+  device_uuid: 7f3c2a9e41b84d0f9e6b2c1d5a8e3f40
+  taken_at: "2026-12-04T08:00:00Z"
+  readings:
+    - { name: temperature, value: 21.4, unit: C }
+    - { name: humidity, value: 48, unit: "%" }
+    - { name: battery, value: 3.71, unit: V }
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the database and the table the readings go to.
+      database: '{{ "fleet" }}'
+      table: '{{ "readings" }}'
+      # The old firmware's fields, and the names they have in the new one.
+      old_names: '{{ { temp: "temperature", hum: "humidity", batt: "battery" } }}'
+  - name: format
+    set:
+      version: '{{ If(Or(is_null(schema_version), schema_version < 2), "v1", "v2") }}'
+  # Both shapes as one list of {device, name, value, at}.
+  - name: shaped
+    set:
+      readings: >-
+        {{ If(steps.format.version = "v2",
+          map(filter(Coalesce(readings, []), r -> isnumeric(r.value)), r -> { device: device_uuid, name: Lower(r.name),
+            value: r.value, at: to_unix(parse_time(taken_at)) }),
+          filter(map(keys(steps.settings.old_names), k -> { device: device, name: get(steps.settings.old_names, k),
+            value: get(value, k), at: ts }), r -> isnumeric(r.value))) }}
+  - name: stored
+    if:
+      when: '{{ And(CountRows(steps.shaped.readings) > 0, Not(IsBlank(First(steps.shaped.readings).device))) }}'
+      then:
+        - name: written
+          influxdb:
+            action: write_lines
+            credential: influxdb
+            database: "{{ steps.settings.database }}"
+            lines: >-
+              {{ Concat(steps.shaped.readings, steps.settings.table & ",device=" & device & ",reading=" &
+              regex_replace(name, "([ ,=])", "\$1") & ",firmware=" & steps.format.version & " value=" & value & " " & at, Char(10)) }}
+            precision: second
+          retry: { attempts: 3, wait: 30s }
+      else:
+        - name: unread
+          topic:
+            name: edge.unread
+            value: '{{ { reason: "neither firmware format: no device or no numeric reading", format: steps.format.version, message: value } }}'

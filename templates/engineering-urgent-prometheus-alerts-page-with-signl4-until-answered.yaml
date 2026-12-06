@@ -1,0 +1,145 @@
+format: 2
+name: Urgent Prometheus alerts that keep paging with SIGNL4 until someone answers
+description: >-
+  A critical alert group from Alertmanager raises an alert for your on-duty team in SIGNL4, and is kept in a data
+  table until someone in SIGNL4 acknowledges it. Every five minutes it is checked: still unanswered, the team is
+  paged again (reminder 2, then 3); after three tries without an answer the backup team is paged instead, so an
+  outage at night never waits for a phone left in another room. When Alertmanager says the problem is resolved,
+  the SIGNL4 alert is closed. Alertmanager sending the same group again while it is being paged raises nothing new.
+  Nothing is sent to a model. Needs: a webhook receiver in Alertmanager for critical alerts, pointed at this
+  workflow's address with its token as a bearer token and send_resolved on, a SIGNL4 credential called signl4 (an
+  API key), and a data table called pages (key, alert_id, title, attempts, status).
+category: Engineering
+trigger:
+  webhook: { token: "" }
+# What a test runs on: a group of alerts as Alertmanager sends it.
+sample:
+  version: "4"
+  groupKey: '{}/{severity="critical"}:{alertname="PostgresDown"}'
+  status: firing
+  receiver: openduct-critical
+  groupLabels: { alertname: PostgresDown }
+  commonLabels: { alertname: PostgresDown, severity: critical, instance: "db-1:9187", job: postgres }
+  commonAnnotations: { summary: PostgreSQL on db-1 is down, description: "pg_up has been 0 for 2 minutes." }
+  externalURL: "http://alertmanager.internal:9093"
+  alerts:
+    - status: firing
+      labels: { alertname: PostgresDown, severity: critical, instance: "db-1:9187", job: postgres }
+      annotations: { summary: PostgreSQL on db-1 is down, description: "pg_up has been 0 for 2 minutes." }
+      startsAt: "2026-12-05T02:41:00Z"
+      endsAt: "0001-01-01T00:00:00Z"
+      generatorURL: "http://prometheus.internal:9090/graph?g0.expr=pg_up+%3D%3D+0"
+      fingerprint: 9e1c4b7a2f0d6e35
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the teams' ids in SIGNL4 (List teams gives them), and who closes resolved alerts.
+      team_id: '{{ "5d2f4c1e-0a11-4c7b-9a51-6f1b2c3d4e5f" }}'
+      backup_team_id: '{{ "8a3e6b2d-1c44-4f0e-b7a2-3e9d5c1f7a60" }}'
+      closed_by: '{{ "7b0e1d2c-4a5b-4c6d-8e7f-90a1b2c3d4e5" }}'
+      tries: "{{ 3 }}"
+  - name: page
+    set:
+      key: "{{ Left(sha256(groupKey), 32) }}"
+      title: '{{ Coalesce(commonAnnotations.summary, groupLabels.alertname, "Critical alert") }}'
+      text: >-
+        {{ Concat(FirstN(alerts, 10) As a, Coalesce(a.annotations.description, a.annotations.summary, a.labels.alertname) &
+        If(IsBlank(a.labels.instance), "", " (" & a.labels.instance & ")"), Char(10)) & Char(10) & externalURL }}
+  - name: known
+    table: { name: pages, action: get, where: { key: "{{ steps.page.key }}" }, limit: 1 }
+  # Resolved: the SIGNL4 alert, if one is open, is closed.
+  - name: resolved
+    if:
+      when: '{{ status = "resolved" }}'
+      then:
+        - name: close
+          if:
+            when: '{{ And(CountRows(steps.known) > 0, First(steps.known).status <> "resolved") }}'
+            then:
+              - signl4: { action: close_alert, credential: signl4, alert_id: "{{ First(steps.known).alert_id }}", user_id: "{{ steps.settings.closed_by }}", note: Resolved in Prometheus. }
+                retry: { attempts: 3, wait: 30s }
+                on_error: continue
+              - table: { name: pages, action: update, where: { key: "{{ steps.page.key }}" }, set: { status: resolved } }
+        - stop: {}
+  # Already being paged: nothing new.
+  - where: '{{ Or(CountRows(steps.known) = 0, First(steps.known).status = "resolved") }}'
+  - name: raised
+    signl4:
+      action: create_alert
+      credential: signl4
+      team_id: "{{ steps.settings.team_id }}"
+      title: "{{ steps.page.title }}"
+      text: "{{ steps.page.text }}"
+      severity: 2
+      category: Prometheus
+      external_id: "{{ steps.page.key }}"
+    retry: { attempts: 5, wait: 15s }
+  - name: stored
+    table:
+      name: pages
+      action: upsert
+      key: key
+      row: { key: "{{ steps.page.key }}", alert_id: "{{ steps.raised.id }}", title: "{{ steps.page.title }}", attempts: 1, status: paging }
+  - name: checks
+    for_each:
+      items: "{{ Sequence(steps.settings.tries) }}"
+      steps:
+        # How long each page is given to be answered.
+        - name: pause
+          wait: 5m
+        - name: row
+          table: { name: pages, action: get, where: { key: "{{ steps.page.key }}" }, limit: 1 }
+        - name: still
+          if:
+            when: '{{ And(CountRows(steps.row) > 0, First(steps.row).status = "paging") }}'
+            then:
+              - name: now
+                signl4: { action: get_alert, credential: signl4, alert_id: "{{ First(steps.row).alert_id }}" }
+                retry: { attempts: 3, wait: 15s }
+              - name: next
+                set:
+                  # What the stored copy says to do next.
+                  do: >-
+                    {{ If(Coalesce(steps.now.status.statusCode, 1) >= 2, "stop",
+                    If(First(steps.row).attempts >= steps.settings.tries, "call the backup", "send again")) }}
+              - name: act
+                switch:
+                  cases:
+                    - label: stop
+                      when: '{{ steps.next.do = "stop" }}'
+                      steps:
+                        - table: { name: pages, action: update, where: { key: "{{ steps.page.key }}" }, set: { status: acknowledged } }
+                    - label: backup
+                      when: '{{ steps.next.do = "call the backup" }}'
+                      steps:
+                        - name: backup
+                          signl4:
+                            action: create_alert
+                            credential: signl4
+                            team_id: "{{ steps.settings.backup_team_id }}"
+                            title: '{{ "No answer after " & First(steps.row).attempts & " pages: " & steps.page.title }}'
+                            text: "{{ steps.page.text }}"
+                            severity: 2
+                            category: Prometheus
+                            external_id: "{{ steps.page.key }}"
+                          retry: { attempts: 5, wait: 15s }
+                        - table: { name: pages, action: update, where: { key: "{{ steps.page.key }}" }, set: { status: backup, alert_id: "{{ steps.backup.id }}" } }
+                    - label: again
+                      when: '{{ steps.next.do = "send again" }}'
+                      steps:
+                        - name: again
+                          signl4:
+                            action: create_alert
+                            credential: signl4
+                            team_id: "{{ steps.settings.team_id }}"
+                            title: '{{ "Reminder " & (First(steps.row).attempts + 1) & " of " & steps.settings.tries & ": " & steps.page.title }}'
+                            text: "{{ steps.page.text }}"
+                            severity: 2
+                            category: Prometheus
+                            external_id: "{{ steps.page.key }}"
+                          retry: { attempts: 5, wait: 15s }
+                        - table:
+                            name: pages
+                            action: update
+                            where: { key: "{{ steps.page.key }}" }
+                            set: { alert_id: "{{ steps.again.id }}", attempts: "{{ First(steps.row).attempts + 1 }}" }

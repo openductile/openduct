@@ -50,7 +50,7 @@ pub struct ToolInfo {
     pub input_schema: Json,
     /// What the server says of it (`readOnlyHint` and the like): to be trusted only as far as the server is.
     pub annotations: Json,
-    /// The JSON Schema of its structured answer, when it says (null when not). // app generator
+    /// The JSON Schema of its structured answer, when it says (null when not).
     pub output_schema: Json,
 }
 

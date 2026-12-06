@@ -9,7 +9,8 @@ Either an app's **bot token** (`xoxb-...`, the app invited to the channel) in a 
 **incoming webhook** address in a Slack webhook credential (it posts to its own channel, and does nothing else). The
 bot token needs the scopes of what it does: `chat:write` (send, reply, update, delete, schedule), `reactions:write`,
 `files:write`, `im:write` (open a direct message), `channels:read` and `groups:read` (list channels),
-`users:read.email` (find a person by email), `channels:history` (the polled trigger).
+`users:read` and `users:read.email` (look up or find a person), `channels:history` and `groups:history` (a channel's
+messages, and the polled trigger).
 
 ## Actions
 
@@ -25,6 +26,10 @@ bot token needs the scopes of what it does: `chat:write` (send, reply, update, d
 - **Open a direct message** (`open_dm`): with one person or a few, its channel id to send to.
 - **List channels** (`list_channels`): every page; public ones by default, `types` for more.
 - **Find a person by email** (`find_user_by_email`).
+- **List a channel's messages** (`list_messages`): since a time, newest first, with reactions; every page.
+- **List a thread's messages** (`list_replies`): the message that started it, then each reply, oldest first; every
+  page. Tested with a recorded exchange only (added 2026-12-03).
+- **Look up a person** (`get_user`): by id, with their name and time zone.
 - **Schedule a message** (`schedule`): at a time such as `2026-12-01T09:00:00Z`, up to 120 days ahead.
 
 ## Triggers
@@ -38,6 +43,8 @@ bot token needs the scopes of what it does: `chat:write` (send, reply, update, d
 
 ## Tested
 
-Recorded exchanges (`tests/`) from Slack's documented requests and answers - the upload's three requests included -
-and OpenDuct's own workflow and alert tests. Triggers are tested with recorded exchanges and signed deliveries,
-signatures made as Slack documents them. None was run against a live workspace.
+Not run against a live account; tested against recorded exchanges.
+
+Recorded exchanges (`tests/`) from Slack's documented requests and answers - the upload's three requests included - and
+OpenDuct's own workflow and alert tests. Triggers are tested with recorded exchanges and signed deliveries, signatures
+made as Slack documents them.

@@ -1,0 +1,48 @@
+format: 2
+name: Tag each Shopify order by its value, where it ships and whether it is a customer's first
+description: >-
+  Each new order in your Shopify store gets tags your team can filter and sort by: "VIP" when it is worth more than
+  the amount you set, the country it ships to (and "International" when that is not your own), and "First order"
+  for a customer's first - with their order count in all, not just recent ones - or "Returning customer" when they
+  have ordered before. Tags the order has already are kept. Needs: a Shopify credential called shopify (an app with
+  read_orders, write_orders, read_customers and its secret).
+category: E-commerce
+trigger:
+  shopify: { when: new_order, credential: shopify }
+# What a test runs on: an order as Shopify sends it (the fields used).
+sample:
+  id: 5532104221
+  admin_graphql_api_id: gid://shopify/Order/5532104221
+  name: "#1042"
+  total_price: "264.90"
+  currency: EUR
+  tags: ""
+  shipping_address: { country: Germany, country_code: DE }
+  customer: { id: 207119551, admin_graphql_api_id: "gid://shopify/Customer/207119551" }
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the value above which an order is VIP (in your store's currency), and your own
+      # country's code.
+      vip_over: "{{ 200 }}"
+      home: '{{ "GB" }}'
+  # How many orders the customer has placed in all (none for a guest checkout).
+  - name: has_customer
+    if:
+      when: "{{ Not(IsBlank(customer.id)) }}"
+      then:
+        - name: buyer
+          shopify: { action: get_customer, credential: shopify, customer_id: "{{ customer.id }}" }
+          retry: { attempts: 3, wait: 30s }
+  - name: tags
+    set:
+      list: >-
+        {{ Filter([ If(Value(total_price) > steps.settings.vip_over, "VIP", ""),
+                    Upper(Coalesce(shipping_address.country_code, "")),
+                    If(And(Not(IsBlank(shipping_address.country_code)), Upper(Coalesce(shipping_address.country_code, "")) <> Upper(steps.settings.home)), "International", ""),
+                    If(IsBlank(steps.buyer.numberOfOrders), "", If(Value(steps.buyer.numberOfOrders) <= 1, "First order", "Returning customer")) ],
+                  Not(IsBlank(Value))) }}
+  - where: "{{ CountRows(steps.tags.list) > 0 }}"
+  - name: tagged
+    shopify: { action: add_tags, credential: shopify, id: "{{ admin_graphql_api_id }}", tags: "{{ steps.tags.list }}" }
+    retry: { attempts: 3, wait: 30s }

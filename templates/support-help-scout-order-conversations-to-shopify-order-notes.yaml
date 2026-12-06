@@ -1,0 +1,105 @@
+format: 2
+name: Turn Help Scout conversations tagged order into Shopify order notes
+description: >-
+  Tag a Help Scout conversation "order" and the customer's Shopify order is found - by the order number they wrote
+  (#1042, order 1042), or else their latest order by email - and the two are joined up: the order's note in Shopify
+  gets a line with the conversation's number, subject and link, so whoever opens the order sees the customer wrote in;
+  and the conversation gets a private note with the order's payment and delivery status, total, tracking and a link
+  to it in Shopify, so the agent answers without switching tabs. Each conversation is joined once. When no order is
+  found, the note says so, and putting the tag back after adding the number tries again. Nothing is sent to a model. Needs: a Help Scout credential called help_scout (that may
+  read conversations, add notes and manage webhooks), and a Shopify credential called shopify (read_orders and
+  write_orders).
+category: Support
+trigger:
+  help_scout: { when: conversation_event, credential: help_scout, events: "convo.tags,convo.created" }
+# What a test runs on: a conversation as this trigger gives it.
+sample:
+  event: convo.tags
+  conversation:
+    id: 3443157477
+    number: 1042
+    type: email
+    status: active
+    subject: "Where is my order #1042?"
+    mailboxId: 85
+    createdAt: "2026-12-03T10:00:00Z"
+    primaryCustomer: { id: 29418, first: Ana, last: Berg, email: ana.berg@example.com }
+    preview: I ordered the oak lamp last week and the tracking has not moved since Monday.
+    tags: [{ id: 41, tag: order, color: "#e2a700" }]
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the tag that asks for the join, and your store's handle (in its admin address,
+      # admin.shopify.com/store/<handle>).
+      tag: '{{ "order" }}'
+      store: '{{ "harbourhome" }}'
+  - name: look
+    javascript:
+      # Given the state to pass over a conversation joined before; it is kept at the end.
+      state: true
+      code: |
+        const c = value.conversation || {}, want = String(steps.settings.tag).trim().toLowerCase();
+        const tags = (c.tags || []).map((t) => String(typeof t === "string" ? t : t.tag || t.name || "").trim().toLowerCase());
+        const done = ((state && state.joined) || {})[String(c.id)];
+        // An order number as people write it: #1042, order 1042, order no. 1042.
+        const words = (c.subject || "") + " " + (c.preview || "");
+        const m = words.match(/#\s?(\d{3,10})\b/) || words.match(/\border\s*(?:no\.?|number|num\.?)?\s*:?\s*(\d{3,10})\b/i);
+        const email = String((c.primaryCustomer || {}).email || "").trim().toLowerCase();
+        return {
+          go: tags.includes(want) && !done,
+          search: m ? "name:" + m[1] : email ? "email:" + email : "",
+          by: m ? "number #" + m[1] : "email " + email,
+          link: "https://secure.helpscout.net/conversation/" + c.id + "/" + c.number,
+        };
+  - where: "{{ And(steps.look.go, Not(IsBlank(steps.look.search))) }}"
+  - name: orders
+    shopify: { action: find_orders, credential: shopify, search: "{{ steps.look.search }}", limit: 1 }
+    retry: { attempts: 3, wait: 1m }
+  - name: joined
+    if:
+      when: "{{ CountRows(Coalesce(steps.orders, [])) > 0 }}"
+      then:
+        - name: order
+          javascript: |
+            const o = steps.orders[0], c = value.conversation;
+            const money = (m) => (m ? m.currencyCode + " " + Number(m.amount).toFixed(2) : "?");
+            const nice = (t) => String(t || "").toLowerCase().replace(/_/g, " ");
+            const tracking = (o.fulfillments || []).flatMap((f) => f.trackingInfo || [])
+              .map((t) => [t.company, t.number].filter(Boolean).join(" ") + (t.url ? " " + t.url : "")).filter(Boolean);
+            const id = String(o.id).split("/").pop();
+            const admin = "https://admin.shopify.com/store/" + steps.settings.store + "/orders/" + id;
+            return {
+              id,
+              shopify_line: "Help Scout #" + c.number + " (" + String(c.createdAt || "").slice(0, 10) + "): " + String(c.subject || "").slice(0, 200) + " - " + steps.look.link,
+              help_scout_note: [
+                "Shopify order " + o.name + " (found by " + steps.look.by + "), placed " + String(o.createdAt).slice(0, 10) + (o.cancelledAt ? ", CANCELLED" : ""),
+                "Payment: " + nice(o.displayFinancialStatus) + ". Delivery: " + nice(o.displayFulfillmentStatus) + ". Total: " + money((o.totalPriceSet || {}).shopMoney),
+                tracking.length ? "Tracking: " + tracking.join("; ") : "No tracking yet.",
+                admin,
+              ].join("\n"),
+            };
+        - name: noted_in_shopify
+          shopify: { action: add_order_note, credential: shopify, order_id: "{{ steps.order.id }}", text: "{{ steps.order.shopify_line }}" }
+          retry: { attempts: 3, wait: 1m }
+        - name: noted_in_help_scout
+          help_scout: { action: add_note, credential: help_scout, conversation_id: "{{ value.conversation.id }}", text: "{{ steps.order.help_scout_note }}" }
+          retry: { attempts: 3, wait: 1m }
+        # Remembered only once joined, so a conversation tagged again after a miss is looked at again.
+        - name: kept
+          javascript:
+            state: true
+            code: |
+              state.joined = state.joined || {};
+              state.joined[String(value.conversation.id)] = value.conversation.number;
+              // The newest 5,000 are enough to pass over repeats.
+              const keys = Object.keys(state.joined);
+              if (keys.length > 5000) for (const k of keys.slice(0, keys.length - 5000)) delete state.joined[k];
+              return { kept: value.conversation.id };
+      else:
+        - name: not_found
+          help_scout:
+            action: add_note
+            credential: help_scout
+            conversation_id: "{{ value.conversation.id }}"
+            text: '{{ "No Shopify order found by " & steps.look.by & ". Add the order number to the subject, then take the tag off and put it back." }}'
+          retry: { attempts: 3, wait: 1m }

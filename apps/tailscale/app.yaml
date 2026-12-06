@@ -1,0 +1,117 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Tailscale: written by hand from its API reference, https://tailscale.com/api (the OpenAPI description at
+# https://api.tailscale.com/api/v2?outputOpenapiSchema=true, read 2026-12-04: the access token as a bearer token, the
+# tailnet "-" for the token's own, errors as {message}, GET /tailnet/{tailnet}/devices with fields, GET and DELETE
+# /device/{deviceId}, POST /device/{deviceId}/authorized {authorized}, POST /device/{deviceId}/tags {tags}, POST
+# /tailnet/{tailnet}/webhooks {endpointUrl, subscriptions} answered with its endpointId and secret, DELETE
+# /webhooks/{endpointId}); OAuth clients, https://tailscale.com/kb/1215/oauth-clients (client_id and client_secret
+# traded at /api/v2/oauth/token for an hour's token); Webhooks, https://tailscale.com/kb/1213/webhooks (the events,
+# the body always a list of them, the Tailscale-Webhook-Signature header t=<seconds>,v1=<HMAC-SHA256 of "t.body"> -
+# in hex, as its example code docs/webhooks/example.go in github.com/tailscale/tailscale computes it - and five
+# minutes' tolerance). Labels and descriptions are our own words.
+format: 2
+app: tailscale
+name: Tailscale
+category: engineering
+description: "Your tailnet's devices: listed with their owner, system and when last seen, a device approved, tagged or removed, and a run for each event Tailscale sends - a device waiting for approval, a new one, a key about to expire."
+docs: https://tailscale.com/api
+hosts: [api.tailscale.com]
+base_url: https://api.tailscale.com/api/v2
+sign_in:
+  - id: tailscale_oauth
+    label: "An OAuth client (it does not expire)"
+    fields:
+      - { name: client_id, label: "The OAuth client's ID (Settings → Trust credentials)" }
+      - { name: client_secret, label: "The client's secret (tskey-client-...)", secret: true }
+    oauth2: { grant: client_credentials, token: "https://api.tailscale.com/api/v2/oauth/token" }
+    headers: { Authorization: "Bearer {{ credential.access_token }}" }
+  - id: tailscale_token
+    label: "An API access token (it expires within 90 days)"
+    fields:
+      - { name: api_key, label: "The access token (Settings → Keys, tskey-api-...)", secret: true }
+    headers: { Authorization: "Bearer {{ credential.api_key }}" }
+error: "status >= 400 && type(value) == map && has(value.message) ? string(value.message) : (status >= 400 && type(value) == string && size(value) > 0 && size(value) < 500 ? value : null)"
+actions:
+  list_devices:
+    label: List devices
+    description: "Every device in the tailnet: its node id, name, machine name, owner, operating system, Tailscale addresses, client version, when it was added and last seen, whether it is approved, its tags and when its key expires."
+    method: GET
+    path: /tailnet/-/devices
+    query: { fields: '{{ If(Coalesce(input.all_fields, false), "all", Blank()) }}' }
+    inputs:
+      - { name: all_fields, label: "With every field, routes and connectivity too", kind: boolean }
+    items: "has(value.devices) && value.devices != null ? value.devices : []"
+    output: { nodeId: text, id: text, name: text, hostname: text, user: text, os: text, addresses: list, clientVersion: text, created: text, lastSeen: text, authorized: boolean, tags: list, expires: text, keyExpiryDisabled: boolean, updateAvailable: boolean }
+  get_device:
+    label: A device
+    description: "One device by its node id: its name, owner, operating system, addresses, client version, whether it is approved, its tags, when it was added and last seen."
+    method: GET
+    path: "/device/{{ input.device_id }}"
+    inputs:
+      - { name: device_id, label: "The device's node id (n...), or its numeric id", required: true }
+    output: { nodeId: text, id: text, name: text, hostname: text, user: text, os: text, addresses: list, clientVersion: text, created: text, lastSeen: text, authorized: boolean, tags: list, expires: text }
+  approve_device:
+    label: Approve a device
+    description: "Lets a device waiting for approval join the tailnet - or, with approve false, takes its approval back."
+    write: true
+    method: POST
+    path: "/device/{{ input.device_id }}/authorized"
+    inputs:
+      - { name: device_id, label: "The device's node id", required: true }
+      - { name: approve, label: "Approve (true when empty) or take the approval back (false)", kind: boolean }
+    send: { authorized: "{{ Coalesce(input.approve, true) }}" }
+    result: "{'done': status < 300}"
+    output: { done: boolean }
+  set_tags:
+    label: "Set a device's tags"
+    description: "Puts tags on a device in place of those it had (tag:server...); the tags must be in the tailnet's policy file."
+    write: true
+    method: POST
+    path: "/device/{{ input.device_id }}/tags"
+    inputs:
+      - { name: device_id, label: "The device's node id", required: true }
+      - { name: tags, label: "The tags, each starting tag:", kind: list, required: true }
+    send: { tags: "{{ input.tags }}" }
+    result: "{'done': status < 300}"
+    output: { done: boolean }
+  remove_device:
+    label: Remove a device
+    description: "Takes a device out of the tailnet; it must sign in again to come back."
+    write: true
+    method: DELETE
+    path: "/device/{{ input.device_id }}"
+    inputs:
+      - { name: device_id, label: "The device's node id", required: true }
+    result: "{'done': status < 300}"
+    output: { done: boolean }
+triggers:
+  event:
+    label: An event in the tailnet
+    description: >-
+      Each event Tailscale sends of the kinds chosen - nodeNeedsApproval, nodeCreated, nodeApproved, nodeDeleted,
+      nodeKeyExpiringInOneDay, nodeKeyExpired, userNeedsApproval, policyUpdate ... - with its time, type, tailnet,
+      message, and data (nodeID, deviceName, managedBy, actor, url). Turning the workflow on makes the webhook in
+      Tailscale; turning it off removes it.
+    inputs:
+      - { name: events, label: "Which events, separated by commas, such as nodeNeedsApproval,nodeCreated", required: true }
+    webhook:
+      signature:
+        header: tailscale-webhook-signature
+        pairs: { signature: v1, time: t }
+        signed: "{time}.{body}"
+        encoding: hex
+        tolerance: 5m
+      secret: webhook_secret
+      # The body is always a list of events: each of the kinds asked for is a run (a test event is not).
+      events: "type(value) == list ? value.filter(e, has(e.type) && e.type in input.events.split(',').map(s, s.trim())) : []"
+      id: "item.type + '-' + item.timestamp + '-' + (has(item.data) && item.data != null && has(item.data.nodeID) ? item.data.nodeID : '')"
+      register:
+        - method: POST
+          path: /tailnet/-/webhooks
+          send:
+            endpointUrl: "{{ input.address }}"
+            subscriptions: "{{ ForAll(Split(input.events, \",\") As e, Trim(e)) }}"
+      keep: { webhook_secret: value.secret, webhook_id: value.endpointId }
+      unregister:
+        - { method: DELETE, path: "/webhooks/{{ input.registered.webhook_id }}" }

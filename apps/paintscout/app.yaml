@@ -1,0 +1,123 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# PaintScout: written by hand from PaintScout's API reference (https://help.paintscout.com/developers/) and its OpenAPI
+# description (https://openapi.paintscout.com/v2/openapi.yml), read 2026-12-04: an API key as a bearer token,
+# GET /quotes (Lucene-style query, sort, page, perPage), /quotes/{id}, /quotes/{id}/items, GET /contacts and
+# /contacts/{id}, POST /webhooks (events, params, token) and DELETE /webhooks/{id}, deliveries signed with
+# X-PaintScout-Signature "v1=<hex>" over "<timestamp>.<body>" keyed with the webhook's token, GET /webhook-events/{id}
+# (documentType, documentId) for the X-PaintScout-Event-Id each delivery carries, and the {errors: [...]} refusal.
+# Labels and descriptions are our own words.
+format: 2
+app: paintscout
+name: PaintScout
+category: crm
+description: "Painting estimates in PaintScout: quotes with their totals and line items, contacts, and its events (a quote accepted, sent, viewed, a payment received) as they happen."
+docs: https://help.paintscout.com/developers/readme
+hosts: [openapi.paintscout.com]
+base_url: https://openapi.paintscout.com/v2
+sign_in:
+  - id: paintscout
+    label: An API key
+    fields:
+      - { name: api_key, label: "The API key (Account Settings → API Keys)", secret: true }
+    headers: { Authorization: "Bearer {{ credential.api_key }}" }
+error: >-
+  status < 400 ? null
+  : (has(value.errors) && size(value.errors) > 0 ? value.errors.map(e, string(e)).join('; ')
+    : (has(value.message) ? string(value.message) : null))
+actions:
+  list_quotes:
+    label: List quotes
+    description: "Quotes by a filter (status, dates, quote type, ...), newest change first unless sorted otherwise; each with its contact, job address, status, dates and totals; up to 1,000."
+    method: GET
+    path: /quotes
+    inputs:
+      - { name: query, label: "Which, as PaintScout's filter (such as status:accepted AND dates.accepted:[2026-12-01 TO *])" }
+      - { name: sort, label: "Sort by (such as dates.accepted:desc; the latest change first when empty)" }
+    query:
+      query: "{{ input.query }}"
+      sort: "{{ input.sort }}"
+      perPage: "50"
+    items: value.rows
+    next: "size(value.rows) < 50 ? null : {'page': (page == null ? 1 : int(page.page)) + 1}"
+    max_pages: 20
+    output: &quote { id: text, number: number, status: text, contact: record, billingContact: record, jobAddress: record, dates: record, quoteType: record, totals: record, tax: record, discount: record, dealId: text, childInvoiceId: text, terms: text, clientNote: text, crewNote: text, urls: record, owner: record, tags: list, timestamp: record }
+  get_quote:
+    label: Get a quote
+    description: "One quote: its contact and billing contact, job address, status, dates, totals (price, labor, materials, after discount, after tax, hours), tax and links."
+    method: GET
+    path: "/quotes/{{ input.quote_id }}"
+    inputs:
+      - { name: quote_id, label: "The quote's id", required: true }
+    output: *quote
+  list_quote_items:
+    label: List a quote's line items
+    description: "A quote's line items by section: bid (what was quoted), options, additional work, pending and archived; each with name, description, hours, quantity and price."
+    method: GET
+    path: "/quotes/{{ input.quote_id }}/items"
+    inputs:
+      - { name: quote_id, label: "The quote's id", required: true }
+    output: { bid: list, options: list, additionalWork: list, pending: list, archived: list }
+  find_contacts:
+    label: Find contacts
+    description: "Contacts by a filter (name, email, lead source, dates, ...), each with email, phone and address; up to 1,000."
+    method: GET
+    path: /contacts
+    inputs:
+      - { name: query, label: "Which, as PaintScout's filter (such as email:ana@mail.example)" }
+      - { name: sort, label: "Sort by (such as lastName)" }
+    query:
+      query: "{{ input.query }}"
+      sort: "{{ input.sort }}"
+      perPage: "100"
+    items: value.rows
+    next: "size(value.rows) < 100 ? null : {'page': (page == null ? 1 : int(page.page)) + 1}"
+    max_pages: 10
+    output: &contact { id: text, firstName: text, lastName: text, company: text, email: text, phoneNumber: text, address: text, city: text, state: text, zip: text, leadSource: text, note: text, tags: list, timestamp: record }
+  get_contact:
+    label: Get a contact
+    description: "One contact: name, company, email, phone numbers and address."
+    method: GET
+    path: "/contacts/{{ input.contact_id }}"
+    inputs:
+      - { name: contact_id, label: "The contact's id", required: true }
+    output: *contact
+  get_event:
+    label: Get an event
+    description: "One event PaintScout sent (by the id each delivery carries): its kind, the record it is about (documentType and documentId, such as a quote's id), when, and the body sent."
+    method: GET
+    path: "/webhook-events/{{ input.event_id }}"
+    inputs:
+      - { name: event_id, label: "The event's id (the trigger gives it as event_id)", required: true }
+    output: { id: text, webhookId: text, event: text, status: text, documentId: text, documentType: text, timestamp: number, sentBody: text }
+triggers:
+  event:
+    label: An event
+    description: "Each event of the kinds the workflow lists (a quote accepted unless others are named), signed by PaintScout: its event_id, which Get an event turns into the record it is about, and the body sent."
+    inputs:
+      - { name: events, label: "Which events, joined with commas (quote-accepted, quote-sent, quote-viewed, quote-declined, invoice-created, payment-received, contact-created, ...)" }
+      - { name: quote_types, label: "Only quotes of these quote types (their labels or ids, joined with commas; every one when empty)" }
+    webhook:
+      signature:
+        header: x-paintscout-signature
+        prefix: "v1="
+        time_header: x-paintscout-timestamp
+        signed: "{time}.{body}"
+        encoding: hex
+      secret: webhook_secret
+      id: "'x-paintscout-event-id' in headers ? headers['x-paintscout-event-id'] : null"
+      only: "!has(value.eventType) || value.eventType != 'ping'"
+      # PaintScout documents only the test send's body; the event's id leads to the record it is about (Get an event).
+      event: "{'event_id': ('x-paintscout-event-id' in headers ? headers['x-paintscout-event-id'] : null), 'delivery': value}"
+      register:
+        - method: POST
+          path: /webhooks
+          send:
+            url: "{{ input.address }}"
+            events: '{{ ForAll(Split(Coalesce(input.events, "quote-accepted"), ",") As e, TrimEnds(e)) }}'
+            token: "{{ input.secret }}"
+            enabled: true
+            params: '{{ If(IsBlank(input.quote_types), Blank(), { quoteTypes: ForAll(Split(input.quote_types, ",") As t, TrimEnds(t)) }) }}'
+      keep: { webhook_secret: input.secret, webhook_id: value.id }
+      unregister:
+        - { method: DELETE, path: "/webhooks/{{ input.registered.webhook_id }}" }

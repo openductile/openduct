@@ -1,0 +1,144 @@
+format: 2
+name: Test each of your email campaigns in Mailtrap before it goes out
+description: >-
+  Every weekday morning, each Mailchimp campaign still a draft or scheduled is sent into your Mailtrap sandbox - where
+  it is caught and kept, never delivered to anyone - and checked there: its spam score (it passes below the limit set
+  below, 5 by default, Mailtrap's own threshold) and the parts of its HTML that Outlook, Gmail, Apple Mail or other
+  email programs do not show as meant. You get one email with each campaign's verdict - passed, or what to fix - so
+  a broken layout or a spammy subject is caught before your audience sees it. A campaign is tested again only when
+  its content changes. Each test uses one of the emails your Mailtrap plan allows a month. Nothing is sent to a
+  model. Needs: a Mailchimp credential called mailchimp, a Mailtrap credential called mailtrap (an API token with
+  access to the sandbox), and a Gmail credential called gmail.
+category: Marketing
+trigger:
+  schedule: { every: week, on: [monday, tuesday, wednesday, thursday, friday], at: "08:30", timezone: Europe/London }
+# What a test runs on: a scheduled run.
+sample:
+  scheduled_at: "2026-12-07T08:30:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the Mailtrap sandbox's id, the address the test copies come from, who gets the
+      # report, the highest spam score that passes, and how many campaigns are tested at most each morning.
+      sandbox_id: '{{ "3538" }}'
+      test_from: '{{ "news@harborhomes.example" }}'
+      test_to: '{{ "campaign-tests@harborhomes.example" }}'
+      report_to: '{{ "ana@harborhomes.example" }}'
+      max_score: "{{ 5 }}"
+      most: "{{ 10 }}"
+  - name: campaigns
+    mailchimp: { action: list_campaigns, credential: mailchimp }
+    retry: { attempts: 3, wait: 30s }
+  - name: pending
+    set:
+      list: '{{ FirstN(Filter(Coalesce(steps.campaigns, []) As c, c.status in ["save", "schedule"]), steps.settings.most) }}'
+  - where: "{{ CountRows(steps.pending.list) > 0 }}"
+  - name: prepare
+    for_each:
+      items: "{{ steps.pending.list }}"
+      steps:
+        - name: content
+          mailchimp: { action: get_campaign_content, credential: mailchimp, campaign_id: "{{ item.id }}" }
+          retry: { attempts: 3, wait: 30s }
+        - name: mark
+          set:
+            id: "{{ item.id }}"
+            title: '{{ Coalesce(item.settings.title, item.settings.subject_line, item.id) }}'
+            subject: '{{ "[test " & item.id & "] " & Coalesce(item.settings.subject_line, "(no subject)") }}'
+            from_name: '{{ Coalesce(item.settings.from_name, "Test") }}'
+            html: "{{ steps.content.html }}"
+            text: "{{ steps.content.plain_text }}"
+            key: '{{ sha256(item.id & "|" & Coalesce(steps.content.html, "") & "|" & Coalesce(item.settings.subject_line, "")) }}'
+        - name: seen
+          table: { name: campaign_tests, action: get, where: { key: "{{ steps.mark.key }}" }, limit: 1 }
+  - name: todo
+    set:
+      list: '{{ ForAll(Filter(steps.prepare As p, And(CountRows(Coalesce(p.seen, [])) = 0, Not(IsBlank(p.mark.html)))) As q, q.mark) }}'
+  - where: "{{ CountRows(steps.todo.list) > 0 }}"
+  - name: sent
+    for_each:
+      items: "{{ steps.todo.list }}"
+      steps:
+        - name: copy
+          mailtrap:
+            action: send_to_sandbox
+            credential: mailtrap
+            sandbox_id: "{{ steps.settings.sandbox_id }}"
+            from: "{{ steps.settings.test_from }}"
+            from_name: "{{ item.from_name }}"
+            to: "{{ steps.settings.test_to }}"
+            subject: "{{ item.subject }}"
+            html: "{{ item.html }}"
+            text: "{{ item.text }}"
+            category: campaign-test
+          retry: { attempts: 3, wait: 30s }
+          on_error: continue
+  # Mailtrap scores a caught email within moments; a minute leaves room.
+  - name: settle
+    wait: 1m
+  - name: results
+    for_each:
+      items: "{{ steps.todo.list }}"
+      steps:
+        - name: caught
+          mailtrap: { action: list_messages, credential: mailtrap, sandbox_id: "{{ steps.settings.sandbox_id }}", search: '{{ "test " & item.id }}' }
+          retry: { attempts: 3, wait: 30s }
+        - name: found
+          set:
+            message_id: '{{ If(CountRows(Coalesce(steps.caught, [])) > 0, First(steps.caught).id, Blank()) }}'
+        - name: checked
+          if:
+            when: "{{ Not(IsBlank(steps.found.message_id)) }}"
+            then:
+              - name: spam
+                mailtrap: { action: spam_report, credential: mailtrap, sandbox_id: "{{ steps.settings.sandbox_id }}", message_id: "{{ steps.found.message_id }}" }
+                retry: { attempts: 3, wait: 30s }
+                on_error: continue
+              - name: html
+                mailtrap: { action: html_check, credential: mailtrap, sandbox_id: "{{ steps.settings.sandbox_id }}", message_id: "{{ steps.found.message_id }}" }
+                retry: { attempts: 3, wait: 30s }
+                on_error: continue
+        - name: verdict
+          set:
+            score: "{{ Coalesce(steps.spam.Score, -1) }}"
+            issues: "{{ CountRows(Coalesce(steps.html.errors, [])) }}"
+            passed: >-
+              {{ And(Not(IsBlank(steps.found.message_id)), Not(IsBlank(steps.spam.Score)),
+              Coalesce(steps.spam.Score, 99) < steps.settings.max_score, Not(Coalesce(steps.spam.Spam, false)),
+              CountRows(Coalesce(steps.html.errors, [])) = 0) }}
+        - name: line
+          set:
+            text: >-
+              {{ If(steps.verdict.passed, "PASSED  ", "CHECK   ") & item.title & Char(10) &
+              If(IsBlank(steps.found.message_id), "  The test copy did not reach the sandbox - it will be tried again tomorrow.",
+              "  Spam score " & Text(steps.verdict.score, "0.0") & " (passes below " & steps.settings.max_score & ")" &
+              Concat(Filter(Coalesce(steps.spam.Details, []) As d, Coalesce(d.Pts, 0) > 0) As d2,
+                Char(10) & "    +" & Text(d2.Pts, "0.0") & " " & d2.RuleName & ": " & d2.Description, "") &
+              Char(10) & "  HTML: " & If(steps.verdict.issues = 0, "no problems found",
+                steps.verdict.issues & " part(s) not shown as meant" &
+                Concat(Coalesce(steps.html.errors, []) As e,
+                  Char(10) & "    line " & e.error_line & " (" & e.rule_name & "): " &
+                  Concat(Flatten([Coalesce(e.email_clients.desktop, []), Coalesce(e.email_clients.mobile, []), Coalesce(e.email_clients.web, [])]) As p, p, ", "), ""))) }}
+        - name: remember
+          if:
+            when: "{{ Not(IsBlank(steps.found.message_id)) }}"
+            then:
+              - table:
+                  name: campaign_tests
+                  action: insert
+                  row: { key: "{{ item.key }}", campaign: "{{ item.id }}", title: "{{ item.title }}", score: "{{ steps.verdict.score }}", issues: "{{ steps.verdict.issues }}", passed: "{{ steps.verdict.passed }}", at: "{{ Now() }}" }
+  - name: report
+    set:
+      passed: "{{ CountRows(Filter(steps.results As r, r.verdict.passed)) }}"
+      text: '{{ Concat(steps.results As r, r.line.text, Char(10) & Char(10)) }}'
+  - name: tell
+    gmail:
+      action: send_email
+      credential: gmail
+      to: "{{ steps.settings.report_to }}"
+      subject: '{{ "Campaign tests: " & steps.report.passed & " of " & CountRows(steps.results) & " passed" }}'
+      text: >-
+        {{ "Each Mailchimp draft or scheduled campaign below was sent into the Mailtrap sandbox (nobody received it) and
+        checked." & Char(10) & Char(10) & steps.report.text & Char(10) & Char(10) &
+        "Open the sandbox in Mailtrap to see each copy." }}
+    retry: { attempts: 3, wait: 30s }

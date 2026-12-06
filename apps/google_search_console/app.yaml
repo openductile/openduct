@@ -1,0 +1,104 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Google Search Console: written by hand from Google's Search Console API reference
+# (https://developers.google.com/webmaster-tools/v1/api_reference_index, the pages for searchanalytics.query, sites,
+# sitemaps and urlInspection.index.inspect, read 2026-12-04) and its discovery document
+# (https://searchconsole.googleapis.com/$discovery/rest?version=v1, revision 20261202, read 2026-12-04): Google's
+# OAuth with the scope webmasters.readonly, the base address searchconsole.googleapis.com, POST
+# /webmasters/v3/sites/{siteUrl}/searchAnalytics/query (startDate, endDate, dimensions date, query, page, country,
+# device, searchAppearance; type web, image, video, news, discover, googleNews; dimensionFilterGroups with
+# contains/equals filters; rowLimit up to 25,000; dataState final or all), rows {keys, clicks, impressions, ctr,
+# position}, GET /webmasters/v3/sites (siteEntry), GET .../sitemaps (sitemap), POST /v1/urlInspection/index:inspect
+# (inspectionUrl, siteUrl), and Google's {error: {message}} refusals. Labels and descriptions are our own words.
+format: 2
+app: google_search_console
+name: Google Search Console
+category: marketing
+description: "How a site does in Google Search: clicks, views, click rate and position by search, page, country, device or day; its sites and sitemaps; and whether a page is indexed and why not."
+docs: https://developers.google.com/webmaster-tools/v1/api_reference_index
+hosts: [searchconsole.googleapis.com]
+base_url: https://searchconsole.googleapis.com
+sign_in:
+  - id: google_search_console
+    label: Sign in with Google (Search Console, read only)
+    oauth2:
+      authorize: https://accounts.google.com/o/oauth2/v2/auth
+      token: https://oauth2.googleapis.com/token
+      scopes: [https://www.googleapis.com/auth/webmasters.readonly]
+      extra: { access_type: offline, prompt: consent }
+    headers:
+      Authorization: "Bearer {{ credential.access_token }}"
+error: "type(value) == map && has(value.error) && has(value.error.message) ? string(value.error.message) : null"
+default_action: query_search_analytics
+actions:
+  query_search_analytics:
+    label: Search performance
+    description: >-
+      A site's clicks, views (impressions), click rate and average position in Google Search between two days,
+      grouped by search query, page, country, device or day, optionally only where a page or query holds some words.
+    method: POST
+    path: '/webmasters/v3/sites/{{ url_encode(input.site) }}/searchAnalytics/query'
+    inputs:
+      - { name: site, label: "The site as Search Console names it: https://www.example.com/ or sc-domain:example.com", required: true }
+      - { name: start_date, label: "From this day: 2026-11-01", required: true }
+      - { name: end_date, label: "To this day (included): 2026-11-30", required: true }
+      - { name: group_by, label: "Grouped by, separated by commas: query, page, country, device, date (all together when empty)" }
+      - { name: page_contains, label: "Only pages whose address holds this" }
+      - { name: query_contains, label: "Only searches that hold this" }
+      - { name: country, label: "Only this country, as three letters: deu, gbr, usa" }
+      - { name: device, label: "Only DESKTOP, MOBILE or TABLET" }
+      - { name: search_type, label: "web (the default), image, video, news, discover or googleNews" }
+      - { name: fresh, label: "true to include the last days' data still being counted" }
+      - { name: limit, label: "At most this many rows (1,000 when empty; up to 25,000)", kind: number }
+    send:
+      startDate: "{{ input.start_date }}"
+      endDate: "{{ input.end_date }}"
+      dimensions: '{{ If(IsBlank(input.group_by), Blank(), ForAll(Split(input.group_by, ",") As d, Lower(Trim(d)))) }}'
+      type: "{{ input.search_type }}"
+      dataState: '{{ If(Lower(Text(Coalesce(input.fresh, ""))) = "true", "all", Blank()) }}'
+      dimensionFilterGroups: >-
+        {{ With({ f: Flatten([
+             If(IsBlank(input.page_contains), [], [{ dimension: "page", operator: "contains", expression: input.page_contains }]),
+             If(IsBlank(input.query_contains), [], [{ dimension: "query", operator: "contains", expression: input.query_contains }]),
+             If(IsBlank(input.country), [], [{ dimension: "country", operator: "equals", expression: Lower(input.country) }]),
+             If(IsBlank(input.device), [], [{ dimension: "device", operator: "equals", expression: Upper(input.device) }])
+           ]) }, If(CountRows(f) = 0, Blank(), [{ groupType: "and", filters: f }])) }}
+      rowLimit: "{{ If(IsBlank(input.limit), Blank(), Min(25000, Value(input.limit))) }}"
+    # Each row's keys are its groups' values in the order asked for; key is the first of them.
+    items: >-
+      has(value.rows) ? value.rows.map(r, {'keys': has(r.keys) ? r.keys : [], 'key': has(r.keys) && size(r.keys) > 0 ? r.keys[0] : '',
+        'clicks': r.clicks, 'impressions': r.impressions, 'ctr': r.ctr, 'position': r.position}) : []
+    output: { keys: list, key: text, clicks: number, impressions: number, ctr: number, position: number }
+  list_sites:
+    label: List my sites
+    description: "The sites (properties) the signed-in account may see in Search Console, with its permission on each."
+    method: GET
+    path: /webmasters/v3/sites
+    items: "has(value.siteEntry) ? value.siteEntry : []"
+    output: { siteUrl: text, permissionLevel: text }
+  list_sitemaps:
+    label: List a site's sitemaps
+    description: "The sitemaps given for a site, each with when Google last read it, and its errors and warnings."
+    method: GET
+    path: '/webmasters/v3/sites/{{ url_encode(input.site) }}/sitemaps'
+    inputs:
+      - { name: site, label: "The site: https://www.example.com/ or sc-domain:example.com", required: true }
+    items: "has(value.sitemap) ? value.sitemap : []"
+    output: { path: text, lastSubmitted: text, lastDownloaded: text, isPending: boolean, isSitemapsIndex: boolean, type: text, errors: text, warnings: text, contents: list }
+  inspect_url:
+    label: Is a page indexed
+    description: "Whether Google has indexed a page of the site and, when not, why: its verdict, coverage, last crawl, the canonical address Google chose, and a link to the inspection in Search Console."
+    method: POST
+    path: /v1/urlInspection/index:inspect
+    inputs:
+      - { name: site, label: "The site: https://www.example.com/ or sc-domain:example.com", required: true }
+      - { name: url, label: "The page's whole address", required: true }
+    send: { inspectionUrl: "{{ input.url }}", siteUrl: "{{ input.site }}" }
+    result: >-
+      {'verdict': value.inspectionResult.indexStatusResult.verdict,
+       'coverage': has(value.inspectionResult.indexStatusResult.coverageState) ? value.inspectionResult.indexStatusResult.coverageState : '',
+       'last_crawl': has(value.inspectionResult.indexStatusResult.lastCrawlTime) ? value.inspectionResult.indexStatusResult.lastCrawlTime : '',
+       'google_canonical': has(value.inspectionResult.indexStatusResult.googleCanonical) ? value.inspectionResult.indexStatusResult.googleCanonical : '',
+       'robots_txt': has(value.inspectionResult.indexStatusResult.robotsTxtState) ? value.inspectionResult.indexStatusResult.robotsTxtState : '',
+       'link': value.inspectionResult.inspectionResultLink}
+    output: { verdict: text, coverage: text, last_crawl: text, google_canonical: text, robots_txt: text, link: text }

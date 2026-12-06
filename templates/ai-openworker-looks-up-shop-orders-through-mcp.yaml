@@ -1,0 +1,46 @@
+format: 2
+name: Let OpenWorker look up orders through an MCP tool
+description: >-
+  Gives OpenWorker - or any assistant that speaks MCP - one tool for your Shopify store: find an order by its number
+  (1042 or #1042) or by the customer's email, and get back its status, whether it is paid and sent, and its tracking
+  numbers and links, newest first. So when you ask OpenWorker "where is order 1042?" or "what did ann@shop.example
+  order last?", it looks the order up itself instead of you opening the admin. It only reads, and it answers with the
+  order's status and tracking only - no names, addresses or contact details go back to the assistant. Turn it on,
+  make a token under Settings (Tools for AI assistants), and add the workspace's MCP address to OpenWorker's MCP
+  servers with the header Authorization: Bearer <the token>. Needs: a Shopify credential called shopify that may
+  read orders.
+category: AI
+trigger: manual
+# Offered to AI assistants through the workspace's MCP server.
+tool:
+  name: find_shop_order
+  description: >-
+    Finds orders in the shop by order number (1042 or #1042) or by the customer's email, newest first, with each one's
+    status, payment, fulfilment and tracking numbers and links.
+  input:
+    query: { type: string, description: "An order number such as 1042, or a customer's email", required: true }
+# What a test runs on: the arguments an assistant sends.
+sample:
+  query: " #1042 "
+steps:
+  - where: '{{ And(Not(IsMissing(value.query)), Len(Trim(value.query)) > 1) }}'
+  # An email is looked up in small letters; a number without its # and spaces.
+  - name: search
+    set:
+      text: >-
+        {{ If(contains(query, "@"), "email:" & lower(trim(query)),
+          "name:" & regex_replace(upper(trim(query)), "[^0-9A-Z-]", "")) }}
+  - name: found
+    shopify: { action: find_orders, credential: shopify, search: "{{ steps.search.text }}", limit: 5 }
+    retry: { attempts: 3, wait: 10s }
+  - name: answer
+    set:
+      count: "{{ CountRows(Coalesce(steps.found, [])) }}"
+      orders: >-
+        {{ ForAll(Coalesce(steps.found, []) As o, {
+          order: o.name, placed: o.createdAt, cancelled: Not(IsBlank(o.cancelledAt)),
+          payment: o.displayFinancialStatus, fulfilment: o.displayFulfillmentStatus,
+          total: o.totalPriceSet.shopMoney.amount & " " & o.totalPriceSet.shopMoney.currencyCode,
+          tracking: Flatten(ForAll(Coalesce(o.fulfillments, []) As f, ForAll(Coalesce(f.trackingInfo, []) As t,
+            { company: t.company, number: t.number, url: t.url }))) }) }}
+      note: '{{ If(CountRows(Coalesce(steps.found, [])) = 0, "No order matches " & Trim(query) & ".", "") }}'

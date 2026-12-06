@@ -71,5 +71,6 @@ our own words.
 
 ## Tested
 
-Recorded exchanges from Zoho's documented requests and answers (`tests/`), with made-up records. Not run against a
-live Zoho CRM account.
+Not run against a live account; tested against recorded exchanges.
+
+Recorded exchanges from Zoho's documented requests and answers (`tests/`), with made-up records.

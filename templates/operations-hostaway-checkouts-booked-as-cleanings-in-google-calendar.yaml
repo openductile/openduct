@@ -1,0 +1,83 @@
+format: 2
+name: Book a cleaning in Google Calendar for each Hostaway checkout
+description: >-
+  Every evening, each Hostaway reservation that checks out tomorrow becomes a cleaning in the cleaners' Google
+  Calendar: "Clean Harbour Loft", from the checkout hour (the reservation's, or else the listing's) for three hours, in
+  the listing's own time zone. The event says how many guests are leaving and, when new guests arrive at the same
+  listing the same day, how many and from what hour - so the cleaners know which homes must be ready first. Owner
+  stays get a cleaning too; canceled, declined and expired reservations and inquiries do not. Guests' names and
+  contact details are not put in the calendar. Nothing is sent to a model. Needs: a Hostaway credential called
+  hostaway (your account ID and an API secret) and a Google Calendar credential called google_calendar.
+category: Operations
+trigger:
+  schedule: { every: day, at: "18:00", timezone: Europe/Berlin }
+# What a test runs on: an event as this trigger gives it.
+sample:
+  scheduled_at: "2026-12-04T17:00:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the cleaners' calendar, how long a cleaning takes, and the reservation statuses
+      # that need one.
+      calendar_id: '{{ "cleaning@harbourstays.example" }}'
+      hours: "{{ 3 }}"
+      statuses: '{{ ["new", "modified", "ownerStay"] }}'
+      tomorrow: '{{ format_time(add_time(scheduled_at, 1, "days"), "%Y-%m-%d") }}'
+  - name: leaving
+    hostaway:
+      action: list_reservations
+      credential: hostaway
+      departure_from: "{{ steps.settings.tomorrow }}"
+      departure_to: "{{ steps.settings.tomorrow }}"
+    retry: { attempts: 3, wait: 30s }
+  - name: arriving
+    hostaway:
+      action: list_reservations
+      credential: hostaway
+      arrival_from: "{{ steps.settings.tomorrow }}"
+      arrival_to: "{{ steps.settings.tomorrow }}"
+    retry: { attempts: 3, wait: 30s }
+  - name: turnovers
+    set:
+      # With() reads each list once: long lists stay quick.
+      out: '{{ With({ s: steps.settings.statuses, all: Coalesce(steps.leaving, []) }, Filter(all As r, r.status in s)) }}'
+      in: '{{ With({ s: steps.settings.statuses, all: Coalesce(steps.arriving, []) }, Filter(all As r, r.status in s)) }}'
+  # Each listing read once, for its name, time zone and checkout hour.
+  - name: listings
+    for_each:
+      items: "{{ ForAll(Distinct(ForAll(steps.turnovers.out As r, r.listingMapId)) As l, l) }}"
+      steps:
+        - name: listing
+          hostaway:
+            action: get_listing
+            credential: hostaway
+            listing_id: "{{ item }}"
+          retry: { attempts: 3, wait: 30s }
+  - name: cleanings
+    for_each:
+      items: "{{ steps.turnovers.out }}"
+      steps:
+        - name: place
+          set:
+            listing: '{{ With({ wanted: item.listingMapId, all: ForAll(steps.listings As x, x.listing) }, First(Filter(all As l, l.id = wanted))) }}'
+            next: '{{ With({ wanted: item.listingMapId, all: steps.turnovers.in }, First(Filter(all As a, a.listingMapId = wanted))) }}'
+        - name: times
+          set:
+            start: >-
+              {{ parse_time(item.departureDate & " " & Text(Coalesce(item.checkOutTime, steps.place.listing.checkOutTime, 11), "00") & ":00",
+              "%Y-%m-%d %H:%M", Coalesce(steps.place.listing.timeZoneName, "UTC")) }}
+        - name: event
+          google_calendar:
+            action: add_event
+            credential: google_calendar
+            calendar_id: "{{ steps.settings.calendar_id }}"
+            title: '{{ "Clean " & Coalesce(steps.place.listing.internalListingName, steps.place.listing.name, "listing " & item.listingMapId) }}'
+            start: "{{ format_time(steps.times.start) }}"
+            end: '{{ format_time(add_time(steps.times.start, steps.settings.hours, "hours")) }}'
+            description: >-
+              {{ Coalesce(steps.place.listing.address, "") & Char(10) &
+              "Leaving: " & Coalesce(item.numberOfGuests, 0) & " guests" & If(item.status = "ownerStay", " (owner stay)", "") & Char(10) &
+              If(IsBlank(steps.place.next), "No new guests arrive that day.",
+                "Next guests: " & Coalesce(steps.place.next.numberOfGuests, 0) & ", arriving from " &
+                Text(Coalesce(steps.place.next.checkInTime, steps.place.listing.checkInTimeStart, 15), "00") & ":00 - ready first.") }}
+          retry: { attempts: 3, wait: 30s }

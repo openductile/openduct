@@ -1,0 +1,53 @@
+format: 2
+name: Turn starred Gmail emails into Todoist tasks
+description: >-
+  Star an email in Gmail and, within a few minutes, it is a task in Todoist: "Reply to Ana Berg: Invoice 58213
+  query", linked to the email so one click opens it, with who sent it and its first lines in the task's
+  description, due when you choose (tomorrow by default), in the project and with the label you set. An email whose
+  subject says urgent or asap is marked high priority. Each email becomes one task, however often it is starred.
+  Nothing is sent to a model. Needs: a Gmail credential called gmail, and a Todoist credential called todoist.
+category: Productivity
+trigger:
+  gmail: { when: new_email, credential: gmail, q: "is:starred", every: 5m }
+# What a test runs on: an email as this trigger gives it.
+sample:
+  id: 18c4b1c2d3e4f5b7
+  thread_id: 18c4b1c2d3e4f5b7
+  from: "Ana Berg <ana.berg@nordfrakt.example>"
+  to: lee@harbourworks.example
+  subject: "URGENT: Invoice 58213 query"
+  date: "Thu, 3 Dec 2026 09:12:00 +0000"
+  snippet: "Hi Lee, the invoice shows 12 pallets but we received 10. Could you send a corrected one before Friday?"
+  labels: [INBOX, STARRED, IMPORTANT]
+steps:
+  - name: settings
+    set:
+      # Change these to your own: when tasks are due (as Todoist reads it: tomorrow, today, next monday; none when
+      # empty), the project (its id; your Inbox when empty), and a label (none when empty).
+      due: '{{ "tomorrow" }}'
+      project: '{{ "" }}'
+      label: '{{ "email" }}'
+  - name: task
+    javascript: |
+      const from = String(value.from || "");
+      const name = (from.match(/^\s*"?([^"<]+?)"?\s*</) || [])[1] || from.replace(/[<>]/g, "").trim() || "someone";
+      const subject = String(value.subject || "").trim() || "(no subject)";
+      const link = "https://mail.google.com/mail/u/0/#all/" + value.id;
+      const clean = (t) => t.replace(/[\[\]]/g, "");
+      const urgent = /\b(urgent|asap|immediately)\b/i.test(subject);
+      return {
+        content: "Reply to " + clean(name) + ": [" + clean(subject.replace(/^\s*(urgent|asap)\s*[:!-]*\s*/i, "")).slice(0, 200) + "](" + link + ")",
+        description: "From: " + from + "\n" + String(value.date || "") + "\n\n" + String(value.snippet || "").slice(0, 500),
+        priority: urgent ? 3 : 1,
+      };
+  - name: added
+    todoist:
+      action: create_task
+      credential: todoist
+      content: "{{ steps.task.content }}"
+      description: "{{ steps.task.description }}"
+      due_string: '{{ If(IsBlank(steps.settings.due), Blank(), steps.settings.due) }}'
+      project_id: '{{ If(IsBlank(steps.settings.project), Blank(), steps.settings.project) }}'
+      labels: '{{ If(IsBlank(steps.settings.label), Blank(), steps.settings.label) }}'
+      priority: "{{ steps.task.priority }}"
+    retry: { attempts: 3, wait: 1m }

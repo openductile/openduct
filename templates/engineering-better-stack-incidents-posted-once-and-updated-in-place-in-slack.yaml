@@ -1,0 +1,74 @@
+format: 2
+name: Incidents from Better Stack posted once in Slack and updated in place
+description: >-
+  When Better Stack finds a site or service down, one message goes to your Slack channel: what is down, why, and when
+  it started. As the incident moves on, that same message is changed - acknowledged, and by whom; resolved, by whom
+  and how long it lasted - instead of a new message each time, so the channel shows one line per incident with its
+  state now, and a resolved outage does not leave an alarming message behind. The message is tied to the incident by
+  its id, kept in a data table. Nothing is sent to a model. Needs: a Better Stack credential called better_stack, a
+  Slack credential called slack (a bot token, so its messages can be changed), and a data table called
+  better_stack_messages with the text columns incident_id, channel and ts.
+category: Engineering
+trigger:
+  better_stack: { when: incident, credential: better_stack }
+# What a test runs on: an incident as the trigger gives it.
+sample:
+  id: "70011"
+  type: incident
+  attributes:
+    name: Shop checkout
+    cause: Status 502
+    status: Resolved
+    url: https://shop.lumen.example/checkout
+    started_at: "2026-12-04T09:58:12.000Z"
+    acknowledged_at: "2026-12-04T10:01:00.000Z"
+    acknowledged_by: { name: Ana Example, email: ana@lumen.example }
+    resolved_at: "2026-12-04T10:20:00.000Z"
+    resolved_by: { name: Ana Example, email: ana@lumen.example }
+  relationships: { monitor: { data: { id: "2201", type: monitor } } }
+steps:
+  - name: settings
+    set:
+      # Change this to your own: the channel incidents go to (its id, from the channel's details).
+      channel: '{{ "C0123456789" }}'
+  - name: text
+    set:
+      line: >-
+        {{ With({ a: attributes, started: parse_time(attributes.started_at) },
+        Switch(a.status,
+          "Resolved", "RESOLVED - ",
+          "Acknowledged", "ACKNOWLEDGED - ",
+          "DOWN - ") &
+        "*" & Coalesce(a.name, "a monitor") & "*" & If(IsBlank(a.cause), "", ": " & a.cause) &
+        If(IsBlank(a.url), "", " (<" & a.url & ">)") & Char(10) &
+        "Started " & format_time(started, "%Y-%m-%d %H:%M UTC") &
+        If(IsBlank(a.acknowledged_at), "", " - acknowledged by " & Coalesce(a.acknowledged_by.name, a.acknowledged_by.email, "someone") & " at " & format_time(parse_time(a.acknowledged_at), "%H:%M")) &
+        If(IsBlank(a.resolved_at), "", " - resolved by " & Coalesce(a.resolved_by.name, a.resolved_by.email, "Better Stack") & " at " & format_time(parse_time(a.resolved_at), "%H:%M") &
+          ", after " & Text(Round(diff_time(parse_time(a.resolved_at), started, "minutes"), 0), "0") & " minutes")) }}
+  - name: posted_before
+    table: { name: better_stack_messages, action: get, where: { incident_id: "{{ id }}" }, limit: 1 }
+  - name: message
+    if:
+      when: '{{ CountRows(Coalesce(steps.posted_before, [])) = 0 }}'
+      then:
+        - name: posted
+          slack: { action: send, credential: slack, channel: "{{ steps.settings.channel }}", text: "{{ steps.text.line }}" }
+          retry: { attempts: 3, wait: 30s }
+        - name: kept
+          table:
+            name: better_stack_messages
+            action: upsert
+            key: incident_id
+            row:
+              incident_id: "{{ id }}"
+              channel: "{{ Coalesce(steps.posted.answer.channel, steps.settings.channel) }}"
+              ts: "{{ steps.posted.answer.ts }}"
+      else:
+        - name: changed
+          slack:
+            action: update
+            credential: slack
+            channel: "{{ First(steps.posted_before).channel }}"
+            ts: "{{ First(steps.posted_before).ts }}"
+            text: "{{ steps.text.line }}"
+          retry: { attempts: 3, wait: 30s }

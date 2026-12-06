@@ -1,0 +1,68 @@
+format: 2
+name: Charge WooCommerce trade orders to the saved card in Stripe, never twice
+description: >-
+  For trade customers who pay "with the card we have on file": each new WooCommerce order paid that way is charged
+  to the customer's saved card in Stripe, and the order moves to processing - or to failed, with Stripe's reason in
+  a note, when the card is declined or needs the customer. The charge carries an idempotency key made from the order
+  and its total, so a delivery WooCommerce sends twice, a retry after a timeout, or a run started again can never
+  charge the card a second time: Stripe answers the repeat with the first payment. Nothing is sent to a model.
+  Needs: a WooCommerce credential called woocommerce, and a Stripe credential called stripe (with the customers'
+  saved cards set as their default).
+category: E-commerce
+trigger:
+  woocommerce: { when: new_order, credential: woocommerce }
+# What a test runs on: an order as WooCommerce sends it.
+sample:
+  id: 10442
+  number: "10442"
+  status: on-hold
+  currency: EUR
+  total: "264.90"
+  payment_method: saved_card
+  payment_method_title: Charge my card on file
+  billing: { email: purchasing@harbour-home.example, company: Harbour Home GmbH }
+steps:
+  - name: settings
+    set:
+      # Change this to your own: the payment method id of "pay with the card on file" in WooCommerce.
+      method: '{{ "saved_card" }}'
+  - where: '{{ And(payment_method = steps.settings.method, Or(status = "on-hold", status = "pending")) }}'
+  - name: customer
+    stripe: { action: find_customers, credential: stripe, email: '{{ Lower(Trim(billing.email)) }}' }
+    retry: { attempts: 3, wait: 30s }
+  - name: card
+    set:
+      customer: '{{ First(Filter(Coalesce(steps.customer, []), Not(IsBlank(invoice_settings.default_payment_method)))).id }}'
+      payment_method: '{{ First(Filter(Coalesce(steps.customer, []), Not(IsBlank(invoice_settings.default_payment_method)))).invoice_settings.default_payment_method }}'
+      # The same order and total make the same key, however often this runs.
+      key: '{{ "woo-" & id & "-" & sha256(id & ":" & total & ":" & Lower(currency)) }}'
+  - name: none_saved
+    if:
+      when: "{{ IsBlank(steps.card.customer) }}"
+      then:
+        - name: no_card
+          woocommerce: { action: set_order_status, credential: woocommerce, order_id: "{{ id }}", status: failed }
+          retry: { attempts: 3, wait: 30s }
+        - name: to_check
+          table: { name: orders_to_check, action: insert, row: { order: "{{ number }}", email: "{{ billing.email }}", reason: no Stripe customer with a saved card } }
+        - stop: {}
+  - name: charged
+    stripe:
+      action: charge_saved_card
+      credential: stripe
+      customer: "{{ steps.card.customer }}"
+      payment_method: "{{ steps.card.payment_method }}"
+      amount: "{{ Round(Value(total) * 100, 0) }}"
+      currency: "{{ currency }}"
+      idempotency_key: "{{ steps.card.key }}"
+      description: '{{ "Order " & number & If(IsBlank(billing.company), "", " - " & billing.company) }}'
+      order: "{{ number }}"
+    retry: { attempts: 3, wait: 30s }
+    on_error: continue
+  - name: status
+    woocommerce:
+      action: set_order_status
+      credential: woocommerce
+      order_id: "{{ id }}"
+      status: '{{ If(And(IsBlank(steps.charged.error), steps.charged.status = "succeeded"), "processing", "failed") }}'
+    retry: { attempts: 3, wait: 30s }

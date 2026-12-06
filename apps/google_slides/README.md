@@ -55,8 +55,9 @@ The usual workflow: **Copy a presentation** (the template), then **Fill in place
 
 ## Tested
 
-Recorded exchanges built from Google's documented requests and answers (`tests/`). Not run against a live Google
-account.
+Not run against a live account; tested against recorded exchanges.
+
+Recorded exchanges built from Google's documented requests and answers (`tests/`).
 
 ```sh
 openduct app check apps/google_slides --bar 80

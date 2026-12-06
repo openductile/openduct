@@ -1,0 +1,93 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Gamma: written by hand from Gamma's API reference, https://developers.gamma.app (read 2026-12-04): the X-API-KEY
+# header on public-api.gamma.app, POST /v1.0/agent/generations (prompt; format presentation, document, social or
+# webpage; numCards, additionalInstructions, title, themeId, folderId, templateId, sourceUrls, quality, exportAs; a
+# gen_ id back, pending), GET /v1.0/agent/generations/{generationId} (pending, completed with gamma {gammaId,
+# gammaUrl, title}, result.summary, exportUrl and credits, or failed with error {reason, message}), GET /v1.0/themes,
+# POST /v1.0/gammas/{gammaId}/export and GET /v1.0/exports/{id}, and Error codes ({message, statusCode}).
+format: 2
+app: gamma
+name: Gamma
+category: productivity
+description: "Presentations, documents and web pages drafted by Gamma's agent from a brief and source material, waited for and exported as PDF, PowerPoint or PNG."
+docs: https://developers.gamma.app
+hosts: [public-api.gamma.app]
+base_url: https://public-api.gamma.app/v1.0
+sign_in:
+  - id: gamma
+    label: An API key
+    fields:
+      - { name: api_key, label: "The API key (Gamma's account settings - API key)", secret: true }
+    headers: { X-API-KEY: "{{ credential.api_key }}" }
+error: "status < 400 ? null : (has(value.message) ? string(value.message) : null)"
+actions:
+  create_generation:
+    label: Draft a presentation or document
+    description: "A gamma - presentation (the default), document, social post or web page - drafted by Gamma's agent from a brief, with a number of cards, extra guidance, a theme and links to read; it is made in the background (a minute or more): read it with Get a draft, which gives the link to it and the export when asked."
+    write: true
+    method: POST
+    path: /agent/generations
+    inputs:
+      - { name: prompt, label: "The brief: what to make, with the content it is about", required: true }
+      - { name: format, label: "presentation, document, social or webpage", description: "presentation when empty" }
+      - { name: num_cards, label: "About how many cards (slides)", kind: number }
+      - { name: instructions, label: "Guidance: tone, audience, language, style" }
+      - { name: title, label: "Its title" }
+      - { name: theme_id, label: "A saved theme (its id, from List themes)" }
+      - { name: folder_id, label: "Put it in this folder (its id)" }
+      - { name: template_id, label: "Start from this template or gamma (its id)" }
+      - { name: source_urls, label: "Up to 10 web addresses to read as source material", kind: list }
+      - { name: export_as, label: "Also export it as pdf, pptx or png" }
+    send:
+      prompt: "{{ input.prompt }}"
+      format: "{{ input.format }}"
+      numCards: "{{ input.num_cards }}"
+      additionalInstructions: "{{ input.instructions }}"
+      title: "{{ input.title }}"
+      themeId: "{{ input.theme_id }}"
+      folderId: "{{ input.folder_id }}"
+      templateId: "{{ input.template_id }}"
+      sourceUrls: "{{ input.source_urls }}"
+      exportAs: "{{ input.export_as }}"
+    output: { generationId: text, status: text, warnings: list }
+  get_generation:
+    label: Get a draft
+    description: "A drafting job's status - pending, completed or failed - and once done the gamma's id, link and title, the agent's summary, the export's download link when asked for, and the credits used; or why it failed."
+    method: GET
+    path: "/agent/generations/{{ input.generation_id }}"
+    inputs:
+      - { name: generation_id, label: "The job's id (generationId, gen_...)", required: true }
+    output: { generationId: text, status: text, gamma: record, result: record, exportUrl: text, siteUrl: text, error: record, credits: record, warnings: list, updatedTime: text }
+  export_gamma:
+    label: Export a gamma
+    description: "A gamma exported as a PDF, a PowerPoint file (pptx) or PNG images, in the background: read it with Get an export for the download link."
+    write: true
+    method: POST
+    path: "/gammas/{{ input.gamma_id }}/export"
+    inputs:
+      - { name: gamma_id, label: "The gamma's id (gammaId, not its web address)", required: true }
+      - { name: export_as, label: "pdf, pptx or png", required: true }
+    send: { exportAs: "{{ input.export_as }}" }
+    output: { exportId: text }
+  get_export:
+    label: Get an export
+    description: "An export's status - pending, completed or failed - and, once completed, the link to download the file."
+    method: GET
+    path: "/exports/{{ input.export_id }}"
+    inputs:
+      - { name: export_id, label: "The export's id", required: true }
+    output: { exportId: text, exportAs: text, status: text, gammaId: text, exportUrl: text, error: record }
+  list_themes:
+    label: List themes
+    description: "The themes a gamma can take - the workspace's own and Gamma's standard ones - each with its id, name and colour and tone words."
+    method: GET
+    path: /themes
+    inputs:
+      - { name: query, label: "Words in the name" }
+      - { name: type, label: "Only custom (the workspace's) or standard" }
+    query: { query: "{{ input.query }}", type: "{{ input.type }}", limit: "50" }
+    items: "has(value.data) ? value.data : []"
+    next: "has(value.hasMore) && value.hasMore == true && value.nextCursor != null ? {'after': value.nextCursor} : null"
+    max_pages: 10
+    output: { id: text, name: text, type: text, colorKeywords: list, toneKeywords: list }

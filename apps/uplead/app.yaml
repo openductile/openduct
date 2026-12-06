@@ -1,0 +1,255 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# UpLead: hosts, paths and fields from UpLead's own API reference, https://docs.uplead.com/ (API v2, read 2026-11-28;
+# it states no licence, so the labels and descriptions here are our own words). Written by hand.
+format: 2
+app: uplead
+name: UpLead
+category: sales
+description: Business contacts from UpLead - looking up a person or a company, finding the people at a company by job, and keeping lists of them.
+docs: https://docs.uplead.com/
+hosts: [api.uplead.com]
+base_url: https://api.uplead.com/v2
+sign_in:
+  - id: uplead
+    label: An API key
+    fields:
+      - { name: api_key, label: "The API key (UpLead: account settings)", secret: true }
+    headers: { Authorization: '{{ credential.api_key }}' }
+error: "status < 400 ? null : (type(value) == map && has(value.error) && type(value.error) == map && has(value.error.message) ? string(value.error.message) : null)"
+actions:
+  get_credits:
+    label: Look up the credits left
+    description: The account's email and how many credits it has left; each contact or company received uses one.
+    method: GET
+    path: /credits
+    result: value.data
+    output: { email: text, credits: number }
+  find_company:
+    label: Look up a company
+    description: A company by its web domain (the surest), its name or UpLead's id - its size, address, industry, social pages and more (one credit).
+    write: true
+    method: POST
+    path: /company-search
+    inputs:
+      - { name: domain, label: "Web domain, such as shop.example" }
+      - { name: company, label: "Or the company's name" }
+      - { name: id, label: "Or UpLead's id for the company" }
+    send: { domain: '{{ input.domain }}', company: '{{ input.company }}', id: '{{ input.id }}' }
+    result: value.data
+    output: { id: text, company_name: text, domain: text, address: text, city: text, state: text, zip: text, country: text, county: text, phone_number: text, fax_number: text, employees: text, revenue: text, industry: text, sic_code: number, sic_description: text, naics_code: number, naics_description: text, description: text, year_founded: number, logo: text, linkedin_url: text, twitter_url: text, facebook_url: text, type: text, ticker: text, exchange: text }
+  find_person:
+    label: Look up a person
+    description: A person by email, or by first name, last name and company domain - their job, phone numbers, place and LinkedIn page (one credit when the email is good).
+    write: true
+    method: POST
+    path: /person-search
+    inputs:
+      - { name: email, label: Email }
+      - { name: first_name, label: "Or first name" }
+      - { name: last_name, label: "with last name" }
+      - { name: domain, label: "and the company's web domain" }
+      - { name: id, label: "Or UpLead's id for the person" }
+    send: { email: '{{ input.email }}', first_name: '{{ input.first_name }}', last_name: '{{ input.last_name }}', domain: '{{ input.domain }}', id: '{{ input.id }}' }
+    result: value.data
+    output: { id: text, first_name: text, last_name: text, title: text, job_function: text, job_sub_function: text, management_level: text, gender: text, email: text, email_status: text, phone_number: text, mobile_directdial: text, city: text, state: text, county: text, country: text, linkedin_url: text, industry: text, domain: text, company_name: text }
+  find_person_and_company:
+    label: Look up a person with their company
+    description: From one email, the person and the company they work at together.
+    write: true
+    method: POST
+    path: /combined-search
+    inputs: [{ name: email, label: Email, required: true }]
+    send: { email: '{{ input.email }}' }
+    result: value.data
+    output: { id: text, first_name: text, last_name: text, title: text, job_function: text, management_level: text, email: text, email_status: text, mobile_directdial: text, city: text, state: text, country: text, linkedin_url: text, company: record }
+  search_contacts:
+    label: Find the people at a company
+    description: One page of the contacts at a company, by job function, title, seniority or place, with their emails (one credit for each contact received, so ask for as many as are wanted).
+    write: true
+    method: POST
+    path: /prospector-search
+    inputs:
+      - { name: domain, label: "The company's web domain", required: true }
+      - { name: job_function, label: "Job function, such as finance, marketing, sales, engineering or operations" }
+      - { name: job_sub_function, label: "Narrower job function, such as accounting or customer success" }
+      - { name: management_level, label: "Seniority: M (manager), D (director), VP, C or CX" }
+      - { name: titles, label: "Job titles", kind: list }
+      - { name: title_search_mode, label: "Titles match: include or exact" }
+      - { name: cities, label: Cities, kind: list }
+      - { name: states, label: States, kind: list }
+      - { name: countries, label: Countries, kind: list }
+      - { name: name, label: "The person's name" }
+      - { name: email_status, label: "Only emails that are: valid, invalid, accept_all or unknown" }
+      - { name: page, label: "Which page (1 when left out)", kind: number }
+      - { name: per_page, label: "How many to a page (25 when left out, 100 at most)", kind: number }
+    send:
+      domain: '{{ input.domain }}'
+      job_function: '{{ input.job_function }}'
+      job_sub_function: '{{ input.job_sub_function }}'
+      management_level: '{{ input.management_level }}'
+      titles: '{{ input.titles }}'
+      title_search_mode: '{{ input.title_search_mode }}'
+      cities: '{{ input.cities }}'
+      states: '{{ input.states }}'
+      countries: '{{ input.countries }}'
+      name: '{{ input.name }}'
+      email_status: '{{ input.email_status }}'
+      page: '{{ input.page }}'
+      per_page: '{{ input.per_page }}'
+    items: value.data.results
+    output: { id: text, first_name: text, last_name: text, title: text, job_function: text, job_sub_function: text, management_level: text, gender: text, email: text, email_status: text, phone_number: text, mobile_directdial: text, city: text, state: text, county: text, country: text, linkedin_url: text, industry: text, domain: text, company_name: text }
+  count_contacts:
+    label: Count the people at a company
+    description: How many contacts a search at a company would find, without receiving them.
+    method: POST
+    path: /prospector-search
+    inputs:
+      - { name: domain, label: "The company's web domain", required: true }
+      - { name: job_function, label: "Job function, such as finance, marketing, sales, engineering or operations" }
+      - { name: management_level, label: "Seniority: M (manager), D (director), VP, C or CX" }
+      - { name: titles, label: "Job titles", kind: list }
+      - { name: countries, label: Countries, kind: list }
+    send:
+      domain: '{{ input.domain }}'
+      job_function: '{{ input.job_function }}'
+      management_level: '{{ input.management_level }}'
+      titles: '{{ input.titles }}'
+      countries: '{{ input.countries }}'
+      count_only: true
+    result: value.data
+    output: { count: number }
+  search_contacts_pro:
+    label: Find people across companies
+    description: One page of contacts, each with their company, found by job, industry, company size, revenue or place across many companies (Professional plans and up; one credit for each contact received).
+    write: true
+    method: POST
+    path: /prospector-pro-search
+    inputs:
+      - { name: domains, label: "Company web domains", kind: list }
+      - { name: job_function, label: "Job function, such as finance, marketing, sales, engineering or operations" }
+      - { name: management_level, label: "Seniority: M (manager), D (director), VP, C or CX" }
+      - { name: titles, label: "Job titles", kind: list }
+      - { name: title_search_mode, label: "Titles match: include or exact (the default)" }
+      - { name: industries, label: Industries, kind: list }
+      - { name: employees, label: "Company sizes, such as 11-50 or 51-200", kind: list }
+      - { name: revenues, label: "Company revenues, such as 1m-10m or 10m-50m", kind: list }
+      - { name: cities, label: Cities, kind: list }
+      - { name: states, label: States, kind: list }
+      - { name: countries, label: Countries, kind: list }
+      - { name: regions, label: "Regions: AMER, APAC, EMEA, LATAM", kind: list }
+      - { name: exclude_eu, label: "Leave out contacts in the EU", kind: boolean }
+      - { name: name, label: "The person's name" }
+      - { name: page, label: "Which page (1 when left out)", kind: number }
+      - { name: per_page, label: "How many to a page (25 when left out, 100 at most)", kind: number }
+    send:
+      domains: '{{ input.domains }}'
+      job_function: '{{ input.job_function }}'
+      management_level: '{{ input.management_level }}'
+      titles: '{{ input.titles }}'
+      title_search_mode: '{{ input.title_search_mode }}'
+      industries: '{{ input.industries }}'
+      employees: '{{ input.employees }}'
+      revenues: '{{ input.revenues }}'
+      cities: '{{ input.cities }}'
+      states: '{{ input.states }}'
+      countries: '{{ input.countries }}'
+      regions: '{{ input.regions }}'
+      exclude_eu: '{{ input.exclude_eu }}'
+      name: '{{ input.name }}'
+      page: '{{ input.page }}'
+      per_page: '{{ input.per_page }}'
+    items: value.data.results
+    output: { id: text, first_name: text, last_name: text, title: text, job_function: text, management_level: text, email: text, email_status: text, mobile_directdial: text, city: text, state: text, country: text, linkedin_url: text, company: record }
+  company_name_to_domain:
+    label: Find a company's web domain
+    description: The web domain and logo of the best-known company with exactly this name.
+    method: POST
+    path: /company-name-to-domain
+    inputs: [{ name: company_name, label: "The company's name", required: true }]
+    send: { company_name: '{{ input.company_name }}' }
+    result: value.data
+    output: { company_name: text, domain: text, logo: text }
+  list_industries:
+    label: List industries
+    description: UpLead's industries with their ids, all of them or those with a word in their name (Professional plans and up).
+    method: POST
+    path: /industries
+    inputs: [{ name: text, label: "A word in the industry's name" }]
+    send: { text: '{{ input.text }}' }
+    items: value.data.results
+    output: { id: text, industry_name: text }
+  list_lists:
+    label: List contact lists
+    description: The account's lists with how many contacts each holds (Professional plans and up).
+    method: GET
+    path: /lists
+    inputs: [{ name: text, label: "Only lists with this in their name" }]
+    query: { text: '{{ input.text }}', per_page: "100" }
+    items: value.data.results
+    next: "has(value.data.meta) && value.data.meta.next_page != null ? {'page': value.data.meta.next_page} : null"
+    output: { id: text, name: text, contacts_count: number }
+  get_list:
+    label: Look up a contact list
+    description: One list by its id, with how many contacts it holds.
+    method: GET
+    path: '/lists/{{ input.list_id }}'
+    inputs: [{ name: list_id, label: "The list's id", required: true }]
+    result: value.data
+    output: { id: text, name: text, contacts_count: number }
+  create_list:
+    label: Create a contact list
+    description: A new, empty list.
+    write: true
+    method: POST
+    path: /lists
+    inputs: [{ name: name, label: "The list's name", required: true }]
+    send: { name: '{{ input.name }}' }
+    result: value.data
+    output: { id: text, name: text, contacts_count: number }
+  delete_list:
+    label: Delete a contact list
+    description: A list removed.
+    write: true
+    method: DELETE
+    path: '/lists/{{ input.list_id }}'
+    inputs: [{ name: list_id, label: "The list's id", required: true }]
+    result: "{'deleted': true}"
+    output: { deleted: boolean }
+  list_list_contacts:
+    label: List a list's contacts
+    description: The contacts kept in a list, each with their job title and company - all of them, or those matching a name or company.
+    method: GET
+    path: '/lists/{{ input.list_id }}/contacts'
+    inputs:
+      - { name: list_id, label: "The list's id", required: true }
+      - { name: text, label: "A contact's name, a company's name or its web address" }
+    query: { text: '{{ input.text }}', per_page: "100" }
+    items: value.data.results
+    next: "has(value.data.meta) && value.data.meta.next_page != null ? {'page': value.data.meta.next_page} : null"
+    max_pages: 50
+    output: { id: text, first_name: text, last_name: text, title: text, company: record }
+  add_contacts_to_list:
+    label: Add contacts to a list
+    description: Contacts UpLead found before, by their ids, put in a list.
+    write: true
+    method: POST
+    path: '/lists/{{ input.list_id }}/contacts/add'
+    inputs:
+      - { name: list_id, label: "The list's id", required: true }
+      - { name: contact_ids, label: "UpLead's ids of the contacts", kind: list, required: true }
+    send: { contact_ids: '{{ input.contact_ids }}' }
+    result: value.data
+    output: { id: text, name: text, contacts_count: number }
+  remove_contacts_from_list:
+    label: Remove contacts from a list
+    description: Contacts taken out of a list, by their ids.
+    write: true
+    method: DELETE
+    path: '/lists/{{ input.list_id }}/contacts/delete'
+    inputs:
+      - { name: list_id, label: "The list's id", required: true }
+      - { name: contact_ids, label: "UpLead's ids of the contacts", kind: list, required: true }
+    send: { contact_ids: '{{ input.contact_ids }}' }
+    result: value.data
+    output: { id: text, name: text, contacts_count: number }

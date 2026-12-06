@@ -1,3 +1,4 @@
+format: 2
 name: Post the week's new flyers from Google Drive to Mastodon
 description: >-
   Every Monday at 10:00, London time, look in a Google Drive folder for the flyers, menus or offers added or changed
@@ -19,16 +20,19 @@ steps:
       # The folder's id is the end of its address in Drive.
       q: >-
         'your-folder-id' in parents and trashed = false and mimeType != 'application/vnd.google-apps.folder'
-        and modifiedTime > '{{ string(timestamp(value.scheduled_at) - duration('168h')) }}'
+        and modifiedTime > '{{ Text(DateAdd(DateTimeValue(value.scheduled_at), -168, "hours")) }}'
     retry: { attempts: 3, wait: 30s }
   - name: each
     for_each:
-      items: steps.flyers
+      items: '{{ steps.flyers }}'
       steps:
         - name: link
           set:
-            url: "has(item.webViewLink) && item.webViewLink != null ? item.webViewLink : 'https://drive.google.com/file/d/' + item.id + '/view'"
-            title: "regex.replace(item.name, r'\\.[A-Za-z0-9]+$', '').replace('-', ' ').replace('_', ' ')"
+            url: >-
+              {{ If(item.webViewLink <> Blank(), item.webViewLink, ("https://drive.google.com/file/d/" & item.id) &
+              "/view") }}
+            title: >-
+              {{ Substitute(Substitute(RegexReplace(item.name, "\.[A-Za-z0-9]+$", ""), "-", " "), "_", " ") }}
         - name: post
           http:
             method: POST
@@ -37,7 +41,7 @@ steps:
             credential: mastodon
             headers:
               # The same file is never posted twice, even when a try is repeated.
-              Idempotency-Key: "flyer-{{ item.id }}-{{ string(timestamp(value.scheduled_at)).substring(0, 10) }}"
+              Idempotency-Key: "flyer-{{ item.id }}-{{ Mid(Text(DateTimeValue(value.scheduled_at)), 1, 10) }}"
             json:
               status: "New this week: {{ steps.link.title }} {{ steps.link.url }}"
               visibility: public
@@ -50,7 +54,7 @@ steps:
             spreadsheet_id: your-spreadsheet-id
             sheet: Posts
             values:
-              - "{{ string(timestamp(value.scheduled_at)).substring(0, 10) }}"
+              - "{{ Mid(Text(DateTimeValue(value.scheduled_at)), 1, 10) }}"
               - "{{ item.name }}"
               - "{{ steps.link.url }}"
               - "{{ steps.post.body.url }}"

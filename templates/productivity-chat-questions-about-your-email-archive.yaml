@@ -1,0 +1,157 @@
+format: 2
+name: Ask questions about your email archive in a chat - answers with the emails they came from
+description: >-
+  A chat on a page of its own, with a password, for questions such as "when did the architect say the drawings
+  would be ready?". Your Gmail is searched with the question's telling words, the newest matching emails are read,
+  and the passages closest to the question picked here. A model answers from those emails only, citing each - who
+  it was from, its subject and date, and a link to open it in Gmail. It says so when the emails do not answer it.
+  The model never sees a name, an email address or a phone number: the people in the emails' From and To lines
+  become placeholders like [person 2], put back in the answer afterwards. Needs: a Gmail credential called gmail,
+  and an AI credential called model.
+category: Productivity
+trigger:
+  chat:
+    texts:
+      title: Ask your email
+      welcome: Ask about something in your email - who said what, and when.
+      placeholder: When did ... say ...
+    origins: []
+    # Set a password of your own: the chat answers from your email.
+    password: change-this-password
+    history: 4
+    stream: answer
+    limits: { message: 800, per_session: 30, per_address: 60 }
+# What a test runs on: a message as this trigger gives it.
+sample:
+  message: When can we go through the year-end accounts?
+  session: 2a91c7d05e4b8f13a6c0d9e7b5f21c48
+  history: []
+  person: {}
+steps:
+  - name: settings
+    set:
+      # Change these to your own: how far back to search (as Gmail says it: 6m, 1y, 3y), and how many matching
+      # emails to read for each question.
+      back: '{{ "2y" }}'
+      read: "{{ 12 }}"
+  - name: words
+    javascript: |
+      const stop = new Set("a an and are as at be by can could do does for from has have how i if in is it its my of on or the to we what when where which who will with you your me am our any there this that did said say says tell told about email emails mail sent send".split(" "));
+      const words = [...new Set(String(value.message).toLowerCase().split(/[^\p{L}\p{N}]+/u).filter((w) => w.length > 3 && !stop.has(w)))]
+        .sort((a, b) => b.length - a.length);
+      const back = " newer_than:" + steps.settings.back + " -in:chats -in:spam";
+      return { all: words.slice(0, 3).join(" ") + back, any: words.length ? "{" + words.slice(0, 6).join(" ") + "}" + back : "" };
+  - where: '{{ Not(IsBlank(steps.words.any)) }}'
+  # Emails with all the telling words first; when none has them all, those with any.
+  - name: found
+    gmail: { action: find_emails, credential: gmail, q: "{{ steps.words.all }}" }
+    retry: { attempts: 2, wait: 10s }
+  - name: wider
+    if:
+      when: "{{ CountRows(Coalesce(steps.found, [])) = 0 }}"
+      then:
+        - name: found_any
+          gmail: { action: find_emails, credential: gmail, q: "{{ steps.words.any }}" }
+          retry: { attempts: 2, wait: 10s }
+  - name: emails
+    for_each:
+      items: "{{ FirstN(If(CountRows(Coalesce(steps.found, [])) > 0, steps.found, Coalesce(steps.found_any, [])), steps.settings.read) }}"
+      steps:
+        - name: email
+          gmail: { action: read_email, credential: gmail, message_id: "{{ item.id }}" }
+          retry: { attempts: 2, wait: 10s }
+          on_error: continue
+  # Each email's own text, the people in it as [person n], and the five closest to the question.
+  - name: passages
+    javascript: |
+      const b64 = (s) => {
+        const A = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+        const bytes = []; let buf = 0, bits = 0;
+        for (const ch of String(s || "").replace(/[+]/g, "-").replace(/[/]/g, "_")) {
+          const v = A.indexOf(ch); if (v < 0) continue;
+          buf = (buf << 6) | v; bits += 6;
+          if (bits >= 8) { bits -= 8; bytes.push((buf >> bits) & 255); }
+        }
+        let out = "", i = 0;
+        while (i < bytes.length) {
+          const c = bytes[i++];
+          if (c < 128) out += String.fromCharCode(c);
+          else if (c < 224) out += String.fromCharCode(((c & 31) << 6) | (bytes[i++] & 63));
+          else if (c < 240) out += String.fromCharCode(((c & 15) << 12) | ((bytes[i++] & 63) << 6) | (bytes[i++] & 63));
+          else { i += 3; out += "?"; }
+        }
+        return out;
+      };
+      const find = (p) => {
+        if (!p) return "";
+        if (p.mimeType === "text/plain" && p.body && p.body.data) return b64(p.body.data);
+        for (const q of p.parts || []) { const t = find(q); if (t) return t; }
+        if (p.mimeType === "text/html" && p.body && p.body.data) return b64(p.body.data).replace(/<br\s*\/?>|<\/(p|div)>/gi, "\n").replace(/<[^>]+>/g, " ").replace(/&nbsp;/g, " ");
+        return "";
+      };
+      const esc = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const people = new Map();
+      const tagOf = (name) => { const k = name.toLowerCase(); if (!people.has(k)) people.set(k, { tag: "[person " + (people.size + 1) + "]", name }); return people.get(k).tag; };
+      const stop = new Set("a an and are as at be by can could do does for from has have how i if in is it its my of on or the to we what when where which who will with you your me am our any there this that did said".split(" "));
+      const words = (t) => new Set(String(t).toLowerCase().split(/[^\p{L}\p{N}]+/u).filter((w) => w.length > 2 && !stop.has(w)).map((w) => w.slice(0, 5)));
+      const q = words(value.message);
+      const mails = (steps.emails || []).map((r) => r.email).filter((m) => m && !m.error && m.payload).map((m) => {
+        const h = (n) => ((m.payload.headers || []).find((x) => String(x.name).toLowerCase() === n) || {}).value || "";
+        // A name, or - for an address alone - the name its first part gives (sam@ is Sam, priya.raman@ Priya Raman).
+        const named = (v) => String(v).split(",").map((a) => {
+          const name = a.replace(/<[^>]*>/g, "").replace(/"/g, "").trim();
+          if (name && !name.includes("@")) return name;
+          const local = (a.match(/([\w.+-]+)@/) || [])[1] || "";
+          return local.split(/[._+-]/).filter((p) => p.length > 2 && /^\p{L}+$/u.test(p)).map((p) => p[0].toUpperCase() + p.slice(1)).join(" ");
+        }).filter(Boolean);
+        const from = named(h("from")), to = named(h("to") + "," + h("cc"));
+        for (const n of [...from, ...to]) tagOf(n);
+        let lines = (find(m.payload) || m.snippet || "").split(/\r?\n/).map((l) => l.trim()).filter((l) => l && !l.startsWith(">"));
+        // The name after a greeting, even when no header gives it.
+        const greeted = (lines[0] || "").match(/^(hi|hello|dear|hey|hallo|bonjour|hola)\s+(\p{Lu}[\p{L}'-]+)/u);
+        if (greeted) tagOf(greeted[2]);
+        const quoted = lines.findIndex((l) => /^(on .+ wrote:|am .+ schrieb|-----original message|from: )/i.test(l));
+        if (quoted > 0) lines = lines.slice(0, quoted);
+        return { id: m.id, date: new Date(Number(m.internalDate || 0)).toISOString().slice(0, 10), from: from[0] || (h("from").match(/<([^>]+)>/) || [, h("from")])[1],
+          subject: h("subject"), text: lines.join("\n").slice(0, 4000) };
+      });
+      // Every name the From and To lines give - in full and each part of it - becomes its placeholder.
+      const names = [...people.values()].flatMap((p) => [[p.name, p.tag], ...p.name.split(/\s+/).map((part) => [part, p.tag])]).filter(([n]) => n.length > 2).sort((a, b) => b[0].length - a[0].length);
+      const mask = (t) => {
+        let s = String(t || "");
+        for (const [n, tag] of names) s = s.replace(new RegExp("\\b" + esc(n) + "\\b", "gi"), tag);
+        return s.replace(/[\w.+-]+@[\w-]+(\.[\w-]+)+/g, "[email]")
+          .replace(/\+\d[\d\s().\/-]{7,}\d|\(\d{3}\)\s?\d{3}[\s.-]\d{4}|\b0\d{2,4}[\s\/-]\d{3,4}[\s-]?\d{0,5}\b|\b\d{3}[\s.-]\d{3}[\s.-]\d{4}\b/g, "[phone]");
+      };
+      const scored = mails.map((m) => ({ ...m, score: [...words(m.subject + " " + m.text)].filter((w) => q.has(w)).length }))
+        .filter((m) => m.score > 0).sort((a, b) => b.score - a.score).slice(0, 5);
+      return {
+        list: scored.map((m, i) => ({ n: i + 1, id: m.id, date: m.date, from: m.from, from_tag: mask(m.from), subject: mask(m.subject), text: mask(m.text).slice(0, 2500) })),
+        names: Object.fromEntries([...people.values()].map((p) => [p.tag, p.name])),
+        question: mask(value.message),
+      };
+  - name: answer
+    ai:
+      credential: model
+      system: >-
+        You answer questions about a person's email, using only the emails given, numbered. Answer briefly and
+        plainly; end each point with the numbers of the emails it rests on in brackets, like [2]. People are written
+        as [person n]: keep those as they are. Dates as the emails give them. If the emails do not answer it, say
+        only: I could not find this in your email. [none]
+      messages: "{{ value.history }}"
+      prompt: '{{ If(CountRows(steps.passages.list) = 0, "(No emails matched.)", Concat(steps.passages.list, "Email " & n & " - from " & from_tag & ", " & date & ", subject: " & subject & Char(10) & text, Char(10) & Char(10))) & Char(10) & Char(10) & "Question: " & steps.passages.question }}'
+      temperature: 0
+      max_tokens: 700
+    retry: { attempts: 2, wait: 10s }
+  - name: reply
+    javascript: |
+      const said = String((steps.answer || {}).text || "").trim();
+      const list = steps.passages.list;
+      if (!list.length || /\[none\]/i.test(said)) return { text: "I could not find this in your email." };
+      const back = (s) => String(s).replace(/\[person \d+\]/g, (t) => steps.passages.names[t] || t);
+      const used = [...new Set([...said.matchAll(/\[(\d+)\]/g)].map((x) => Number(x[1])))];
+      const cited = list.filter((m) => used.includes(m.n)).map((m) => "[" + m.n + "] " + m.from + " - " + back(m.subject) + " (" + m.date + "): https://mail.google.com/mail/u/0/#all/" + m.id);
+      return { text: back(said) + (cited.length ? "\n\n" + cited.join("\n") : "") };
+  - name: respond
+    respond:
+      body: { text: "{{ steps.reply.text }}" }

@@ -1,0 +1,67 @@
+format: 2
+name: Give new Memberstack members their Discord role, and take it back when they cancel
+description: >-
+  Your paying members get their role in your Discord server - and lose it when their plan ends. Memberstack is asked
+  every ten minutes for new members and members whose plans changed; for each plan you list, the member is given its
+  Discord role while the plan is active or in its trial, and the role is taken away once it is cancelled or waiting
+  for payment. Members tell you who they are on Discord in a custom field of their Memberstack profile (their Discord
+  user id, such as a field called discord-id on your account page); a member who left it empty is passed over until
+  they fill it in. The first time, only the members already there are noted: give their roles by hand once. Nothing
+  is sent to a model. Needs: a Memberstack credential called memberstack (a secret key) and a Discord credential
+  called discord - a bot in your server with Manage Roles, its own role placed above the roles it gives.
+category: Marketing
+trigger:
+  memberstack: { when: member_changed, credential: memberstack }
+# What a test runs on: a member as the trigger gives it - Pro just started, Community cancelled.
+sample:
+  id: mem_sb_cm1
+  email: ana@studio.example
+  customFields: { first-name: Ana, discord-id: "80351110224678912" }
+  planConnections:
+    - { id: con_sb_1, active: true, status: ACTIVE, planId: pln_pro-a1b2, planName: Pro, type: SUBSCRIPTION }
+    - { id: con_sb_2, active: false, status: CANCELED, planId: pln_community-c3d4, planName: Community, type: SUBSCRIPTION }
+  has_access: [pln_pro-a1b2]
+  createdAt: "2026-11-20T10:00:00.000Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: your Discord server's id, the custom field holding a member's Discord user id, and
+      # for each Memberstack plan (its id, pln_...) the Discord role it gives (the role's id).
+      server_id: '{{ "1180000000000000000" }}'
+      discord_field: '{{ "discord-id" }}'
+      roles: >-
+        {{ [ { plan: "pln_pro-a1b2", role: "1180000000000000011" },
+             { plan: "pln_community-c3d4", role: "1180000000000000012" } ] }}
+  - name: member
+    set:
+      discord_id: '{{ Trim(Text(Coalesce(value.customFields[steps.settings.discord_field], ""))) }}'
+  # A Discord user id is a number of 17 to 20 digits.
+  - where: '{{ And(Len(steps.member.discord_id) >= 17, Len(steps.member.discord_id) <= 20, IsBlank(regex_replace(steps.member.discord_id, "[0-9]", ""))) }}'
+  - name: each_plan
+    for_each:
+      items: "{{ steps.settings.roles }}"
+      steps:
+        - name: has_it
+          if:
+            when: "{{ item.plan in Coalesce(value.has_access, []) }}"
+            then:
+              - name: given
+                discord:
+                  action: add_role
+                  credential: discord
+                  guild_id: "{{ steps.settings.server_id }}"
+                  user_id: "{{ steps.member.discord_id }}"
+                  role_id: "{{ item.role }}"
+                retry: { attempts: 3, wait: 30s }
+                # A member not in the server is passed over; their next plan change tries again.
+                on_error: continue
+            else:
+              - name: taken
+                discord:
+                  action: remove_role
+                  credential: discord
+                  guild_id: "{{ steps.settings.server_id }}"
+                  user_id: "{{ steps.member.discord_id }}"
+                  role_id: "{{ item.role }}"
+                retry: { attempts: 3, wait: 30s }
+                on_error: continue

@@ -1,0 +1,79 @@
+format: 2
+name: Alert on ntfy when a server disk passes 90% in Netdata
+description: >-
+  Every 15 minutes the workflow reads the disks of a server from its Netdata agent and works out how full each one
+  is. When a disk passes 90 % a push notification on ntfy names the server and the disk's mount point, how full it
+  is and how many GiB are left - before backups fail, a database stops writing or the logs fill the system disk.
+  Each disk alerts once when it passes the mark, not every 15 minutes while it stays full, and a second message says
+  when it is back under. Disks you list in the settings (a read-only image, a backup disk that is meant to be full)
+  are left out. Nothing is sent to a model. Needs: a Netdata credential called netdata (the agent's address, or a
+  Netdata parent's), and an ntfy credential called ntfy. For several servers, copy the workflow with a credential for
+  each.
+category: Engineering
+trigger:
+  schedule: { every: 15m }
+# What a test runs on: the time the schedule was due.
+sample:
+  scheduled_at: "2026-12-04T10:15:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the server's name in the messages, the ntfy topic, the mark in percent, and mount
+      # points to leave out.
+      server: '{{ "nas-1" }}'
+      topic: '{{ "home-server" }}'
+      mark_percent: '{{ 90 }}'
+      leave_out: '{{ ["/boot/efi", "/snap"] }}'
+  - name: metrics
+    netdata: { action: latest_metrics, credential: netdata, charts: "disk_space.*" }
+    retry: { attempts: 3, wait: 30s }
+  - name: disks
+    set:
+      list: >-
+        {{ ForAll(Filter(Coalesce(steps.metrics, []) As c, Not(c.family in steps.settings.leave_out)) As d,
+        { mount: d.family, used: Coalesce(d.dimensions.used.value, 0), avail: Coalesce(d.dimensions.avail.value, 0),
+        used_pct: If(Coalesce(d.dimensions.used.value, 0) + Coalesce(d.dimensions.avail.value, 0) = 0, 0,
+        Round(Coalesce(d.dimensions.used.value, 0) / (Coalesce(d.dimensions.used.value, 0) + Coalesce(d.dimensions.avail.value, 0)) * 100, 1)) }) }}
+  - name: full
+    set:
+      list: '{{ Filter(steps.disks.list, used_pct >= steps.settings.mark_percent) }}'
+  - name: change
+    javascript:
+      # Given the state: the disks over the mark the last time.
+      state: true
+      code: |
+        const before = state.full || [];
+        const now = (steps.full.list || []).map(d => d.mount);
+        const passed = (steps.full.list || []).filter(d => !before.includes(d.mount));
+        const back = (steps.disks.list || []).filter(d => before.includes(d.mount) && !now.includes(d.mount));
+        state.full = now;
+        return { passed: passed, back: back };
+  - name: tell_full
+    if:
+      when: '{{ CountRows(Coalesce(steps.change.passed, [])) > 0 }}'
+      then:
+        - name: full_message
+          ntfy:
+            action: send
+            credential: ntfy
+            topic: "{{ steps.settings.topic }}"
+            title: '{{ "Disk nearly full on " & steps.settings.server }}'
+            message: >-
+              {{ Concat(steps.change.passed, mount & " is " & used_pct & "% full - " & Round(avail, 1) & " GiB left", Char(10)) }}
+            priority: 4
+            tags: [floppy_disk, warning]
+          retry: { attempts: 3, wait: 30s }
+  - name: tell_back
+    if:
+      when: '{{ CountRows(Coalesce(steps.change.back, [])) > 0 }}'
+      then:
+        - name: back_message
+          ntfy:
+            action: send
+            credential: ntfy
+            topic: "{{ steps.settings.topic }}"
+            title: '{{ "Disk space back on " & steps.settings.server }}'
+            message: >-
+              {{ Concat(steps.change.back, mount & " is back to " & used_pct & "% - " & Round(avail, 1) & " GiB left", Char(10)) }}
+            tags: [white_check_mark]
+          retry: { attempts: 3, wait: 30s }

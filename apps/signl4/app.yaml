@@ -1,0 +1,221 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# SIGNL4: written by hand from SIGNL4's own API descriptions, fetched 2026-11-28: the REST API V2
+# (https://connect.signl4.com/api/docs/v2/swagger.json) and the inbound webhook
+# (https://connect.signl4.com/webhook/docs/v1/swagger.json), both OpenAPI 3.0, copyright Derdack GmbH.
+# Labels and descriptions are our own words.
+app: signl4
+name: SIGNL4
+category: messaging
+description: Alerts for the people on duty through SIGNL4 - raised, acknowledged, closed and looked up - and who is on duty.
+docs: https://connect.signl4.com/api/docs/index.html
+hosts: [connect.signl4.com]
+base_url: https://connect.signl4.com
+sign_in:
+  - id: signl4
+    label: An API key (alerts, teams, people and duty)
+    fields:
+      - { name: api_key, label: "The API key (SIGNL4 portal: Integrations → API Keys)", secret: true }
+    headers: { X-S4-Api-Key: "{{ credential.api_key }}" }
+  - id: signl4_webhook
+    label: A team's webhook secret (to send events only)
+    fields:
+      - { name: team_secret, label: "The team secret: the last part of the team's webhook address", secret: true }
+error: value.message
+default_action: create_alert
+actions:
+  create_alert:
+    label: Raise an alert
+    description: A new alert for a team; everyone on duty in it is notified.
+    write: true
+    method: POST
+    path: /api/v2/alerts
+    inputs:
+      - { name: team_id, label: "The team's id (List teams gives it)", required: true }
+      - { name: title, label: Title, required: true }
+      - { name: text, label: What happened, required: true }
+      - { name: severity, label: "How severe: 0 (low), 1 (major) or 2 (critical)", kind: number }
+      - { name: category, label: "The category (service or system) it belongs to, by name" }
+      - { name: external_id, label: "Its id in the system it came from" }
+      - { name: parameters, label: "More details shown with it: a list of {name, value}", kind: list }
+    send:
+      teamId: "{{ input.team_id }}"
+      title: "{{ input.title }}"
+      text: "{{ input.text }}"
+      severity: "{{ input.severity }}"
+      category: "{{ input.category }}"
+      externalId: "{{ input.external_id }}"
+      parameters: "{{ input.parameters }}"
+    output: &alert
+      id: text
+      title: text
+      text: text
+      severity: number
+      status: record
+      history: record
+      categoryId: text
+      categoryName: text
+      externalId: text
+      eventId: text
+      subscriptionId: text
+      lastModified: text
+      requiredAcknowledgements: number
+      flags: number
+      workflowType: number
+  send_event:
+    label: Send an event to a team
+    description: Any data sent to a team's webhook; SIGNL4 raises an alert from it unless the team's filters hold it back. Needs the team's webhook secret.
+    write: true
+    method: POST
+    path: "/webhook/{{ credential.team_secret }}"
+    inputs:
+      - { name: event, label: "The event's fields, of your choice - such as Title and Message; X-S4-Service, X-S4-Location, X-S4-AlertingScenario, X-S4-ExternalID, X-S4-Filtering and X-S4-Status steer it", required: true, kind: record }
+    send: "{{ input.event }}"
+    output: { eventId: text }
+  list_alerts:
+    label: List alerts
+    description: Alerts that fit a filter - by team, status, time or words; every page, up to 1,000.
+    method: POST
+    path: /api/v2/alerts/paged
+    query: { maxResults: "100" }
+    inputs:
+      - { name: team_ids, label: "Only these teams' (a list of ids)", kind: list }
+      - { name: status, label: "Only of this status: 1 (open), 2 (acknowledged), 4 (closed); added up for several", kind: number }
+      - { name: created_after, label: "Only those created at or after this time (RFC 3339)" }
+      - { name: created_before, label: "Only those created at or before this time (RFC 3339)" }
+      - { name: modified_since, label: "Only those changed since this time (RFC 3339)" }
+      - { name: search, label: "Only those holding these words" }
+      - { name: external_id, label: "Only the ones with this id from another system" }
+    send:
+      teamIds: "{{ input.team_ids }}"
+      alertStatusCodes: "{{ input.status }}"
+      minCreated: "{{ input.created_after }}"
+      maxCreated: "{{ input.created_before }}"
+      modifiedSince: "{{ input.modified_since }}"
+      textToSearch: "{{ input.search }}"
+      externalId: "{{ input.external_id }}"
+    items: "value != null && has(value.results) && value.results != null ? value.results : []"
+    next: "value != null && has(value.hasMore) && value.hasMore == true ? {'continuationToken': value.continuationToken} : null"
+    page_in: body
+    max_pages: 10
+    output: *alert
+  get_alert:
+    label: Look up an alert
+    description: One alert by its id - its status, who acknowledged or closed it, and when.
+    method: GET
+    path: "/api/v2/alerts/{{ input.alert_id }}"
+    inputs: [{ name: alert_id, label: "The alert's id", required: true }]
+    output: *alert
+  acknowledge_alert:
+    label: Acknowledge an alert
+    description: An alert is taken on in a person's name.
+    write: true
+    method: POST
+    path: "/api/v2/alerts/{{ input.alert_id }}/acknowledge"
+    inputs:
+      - { name: alert_id, label: "The alert's id", required: true }
+      - { name: user_id, label: "Who acknowledges it: the person's id (List people gives it)", required: true }
+      - { name: note, label: "A note" }
+    send: { uid: "{{ input.user_id }}", descr: "{{ input.note }}" }
+    output: *alert
+  close_alert:
+    label: Close an alert
+    description: An alert is closed in a person's name.
+    write: true
+    method: POST
+    path: "/api/v2/alerts/{{ input.alert_id }}/close"
+    inputs:
+      - { name: alert_id, label: "The alert's id", required: true }
+      - { name: user_id, label: "Who closes it: the person's id (List people gives it)", required: true }
+      - { name: note, label: "A note" }
+    send: { uid: "{{ input.user_id }}", descr: "{{ input.note }}" }
+    output: *alert
+  annotate_alert:
+    label: Add a note to an alert
+    description: A line of text added to an alert's timeline in a person's name.
+    write: true
+    method: POST
+    path: "/api/v2/alerts/{{ input.alert_id }}/annotate"
+    inputs:
+      - { name: alert_id, label: "The alert's id", required: true }
+      - { name: user_id, label: "Who writes it: the person's id (List people gives it)", required: true }
+      - { name: text, label: The note, required: true }
+    # type 1 is a note of text, in the description's AlertAnnotationTypes.
+    send: { userId: "{{ input.user_id }}", text: "{{ input.text }}", type: "{{ 1 }}" }
+    output: { id: text, timestamp: text, teamId: text, type: number, text: text, userId: text, userName: text }
+  list_teams:
+    label: List teams
+    description: The teams the key may see, with their members' ids.
+    method: GET
+    path: /api/v2/teams
+    items: value
+    output: &team { id: text, name: text, externalName: text, description: text, shortDescription: text, memberIds: list, subscriptionId: text, timezone: text }
+  get_team:
+    label: Look up a team
+    description: One team by its id.
+    method: GET
+    path: "/api/v2/teams/{{ input.team_id }}"
+    inputs: [{ name: team_id, label: "The team's id", required: true }]
+    output: *team
+  list_users:
+    label: List people
+    description: The people the key may see, with their e-mail address and whether they are on duty.
+    method: GET
+    path: /api/v2/users
+    items: value
+    output: &user { id: text, name: text, mail: text, isEnabled: boolean, isDeactivated: boolean, isInvite: boolean, subscriptionId: text, timeZone: text, lastSeen: text, dutyInfos: list, contactAddresses: list }
+  get_user:
+    label: Look up a person
+    description: One person by their id.
+    method: GET
+    path: "/api/v2/users/{{ input.user_id }}"
+    inputs: [{ name: user_id, label: "The person's id", required: true }]
+    output: *user
+  get_duty_status:
+    label: Look up whether a person is on duty
+    description: A person's duty in each of their teams - on or off, since when, and whether it is overdue.
+    method: GET
+    path: "/api/v2/users/{{ input.user_id }}/dutyStatus"
+    inputs: [{ name: user_id, label: "The person's id", required: true }]
+    output: { data: list, errors: list }
+  punch_in:
+    label: Put a person on duty
+    description: A person goes on duty, in all their teams or the ones named.
+    write: true
+    method: POST
+    path: /api/v2/duties/punchIn
+    inputs:
+      - { name: user_id, label: "The person's id", required: true }
+      - { name: team_ids, label: "Only in these teams (a list of ids)", kind: list }
+    send: { userId: "{{ input.user_id }}", teamIds: "{{ input.team_ids }}" }
+    output: { data: list, errors: list }
+  punch_out:
+    label: Take a person off duty
+    description: A person goes off duty, in all their teams or the ones named.
+    write: true
+    method: POST
+    path: /api/v2/duties/punchOut
+    inputs:
+      - { name: user_id, label: "The person's id", required: true }
+      - { name: team_ids, label: "Only in these teams (a list of ids)", kind: list }
+    send: { userId: "{{ input.user_id }}", teamIds: "{{ input.team_ids }}" }
+    output: { data: list, errors: list }
+  list_categories:
+    label: List a team's categories
+    description: The services and systems a team sorts its alerts by, with their keywords.
+    method: GET
+    path: "/api/v2/categories/{{ input.team_id }}"
+    inputs: [{ name: team_id, label: "The team's id", required: true }]
+    items: value
+    output: { id: text, teamId: text, name: text, color: text, imageName: text, keywords: list, keywordsExcluded: list, isDefault: boolean, order: number }
+triggers:
+  new_alert:
+    label: A new alert
+    description: Each alert raised in the teams the key may see, asked for every minute.
+    inputs:
+      - { name: team_ids, label: "Only these teams' (a list of ids)", kind: list }
+    poll:
+      action: list_alerts
+      input: { team_ids: "{{ input.team_ids }}" }
+      id: item.id
+      every: 1m

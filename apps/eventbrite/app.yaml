@@ -1,0 +1,81 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Eventbrite: written by hand from the Eventbrite API v3 reference (https://www.eventbrite.com/platform/api, read
+# 2026-12-04: Retrieve an Event, List Attendees by Event, Retrieve an Attendee, Retrieve Order by ID), its guides
+# (Obtaining Attendee Information, Using Questions) and Eventbrite's own SDKs, all MIT: eventbrite-sdk-javascript (the
+# base address, the Bearer token, paged answers continued by continuation or page), eventbrite-sdk-ruby (the
+# attendee's and the order's fields, and an error's answer) and eventbrite-sdk-python (a webhook's api_url).
+format: 2
+app: eventbrite
+name: Eventbrite
+category: marketing
+description: Events, their attendees and their orders in Eventbrite.
+docs: https://www.eventbrite.com/platform/api
+hosts: [www.eventbriteapi.com]
+base_url: https://www.eventbriteapi.com/v3
+sign_in:
+  - id: eventbrite
+    label: A private token
+    fields:
+      - { name: token, label: "Your private token (Account settings, Developer links, API keys)", secret: true }
+    headers:
+      Authorization: "Bearer {{ credential.token }}"
+# Eventbrite says what went wrong in error_description, and its kind in error.
+error: >-
+  status < 400 ? null
+  : (type(value) == map && 'error_description' in value ? string(value.error_description)
+  : (type(value) == map && 'error' in value ? string(value.error) : null))
+default_action: list_event_attendees
+actions:
+  get_event:
+    label: Look up an event
+    description: One event, with its name, start and end (local and UTC), its page's address and its status.
+    method: GET
+    path: "/events/{{ input.event_id }}/"
+    inputs:
+      - &event_id { name: event_id, label: "The event's id (in its address: eventbrite.com/e/...-<id>)", required: true }
+    output: { id: text, name: record, start: record, end: record, url: text, status: text }
+  list_event_attendees:
+    label: List an event's attendees
+    description: >-
+      The people registered for an event - those attending, not attending or unpaid, or changed since a time - each
+      with their profile (first_name, last_name, name, email), the answers to the order form's own questions
+      (answers: each a question and its answer), ticket type, order and status; every page.
+    method: GET
+    path: "/events/{{ input.event_id }}/attendees/"
+    inputs:
+      - *event_id
+      - { name: status, label: "attending, not attending or unpaid (all when empty)" }
+      - { name: changed_since, label: "Only those changed at or after this time (2026-12-01T00:00:00Z)" }
+    query:
+      status: "{{ input.status }}"
+      changed_since: "{{ input.changed_since }}"
+    items: "has(value.attendees) ? value.attendees : []"
+    next: >-
+      !has(value.pagination) ? null
+      : (has(value.pagination.has_more_items) && value.pagination.has_more_items && has(value.pagination.continuation)
+      ? {'continuation': value.pagination.continuation}
+      : (!has(value.pagination.has_more_items) && has(value.pagination.page_number) && has(value.pagination.page_count)
+      && value.pagination.page_number < value.pagination.page_count
+      ? {'page': string(value.pagination.page_number + 1)} : null))
+    max_pages: 50
+    output: { id: text, profile: record, answers: list, ticket_class_name: text, status: text, order_id: text, event_id: text, checked_in: boolean, cancelled: boolean, refunded: boolean, created: text, changed: text }
+  get_attendee:
+    label: Look up an attendee
+    description: One attendee of an event, with their profile, the answers to the order form's questions, ticket type, order and status.
+    method: GET
+    path: "/events/{{ input.event_id }}/attendees/{{ input.attendee_id }}/"
+    inputs:
+      - *event_id
+      - { name: attendee_id, label: "The attendee's id", required: true }
+    output: { id: text, profile: record, answers: list, ticket_class_name: text, status: text, order_id: text, event_id: text, cancelled: boolean, refunded: boolean }
+  get_order:
+    label: Look up an order
+    description: >-
+      One order - who placed it (name, first_name, last_name, email), its status, its event and when it was placed;
+      its attendees are listed by List an event's attendees, each with its order_id.
+    method: GET
+    path: "/orders/{{ input.order_id }}/"
+    inputs:
+      - { name: order_id, label: "The order's id (the end of a webhook's api_url)", required: true }
+    output: { id: text, name: text, first_name: text, last_name: text, email: text, status: text, event_id: text, created: text, changed: text }

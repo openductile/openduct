@@ -1,0 +1,106 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Open Charge Map: written by hand from Open Charge Map's API description, read 2026-12-04:
+# https://github.com/openchargemap/ocm-docs (Model/schema/ocm-openapi-spec.yaml, server
+# https://api.openchargemap.io/v3): the key as the key query parameter, GET /poi with latitude, longitude, distance,
+# distanceunit, polyline (an encoded line, searched within distance of it), countrycode, maxresults, levelid,
+# connectiontypeid, operatorid, usagetypeid, statustypeid, chargepointid and verbose=false (null fields left out),
+# answered with a list of sites (ID, AddressInfo, Connections with PowerKW and Level, NumberOfPoints, StatusType,
+# OperatorInfo, UsageCost), and GET /referencedata (ConnectionTypes, ChargerTypes, UsageTypes, StatusTypes).
+format: 2
+app: open_charge_map
+name: Open Charge Map
+category: data
+description: "Electric vehicle charging sites from Open Charge Map, the open registry: near a place or along a route, with their connectors, power and status."
+docs: https://github.com/openchargemap/ocm-docs
+hosts: [api.openchargemap.io]
+base_url: https://api.openchargemap.io/v3
+sign_in:
+  - id: open_charge_map
+    label: An API key
+    fields:
+      - { name: api_key, label: "The API key (openchargemap.org → My profile → My apps → Register an application)", secret: true }
+    query: { key: "{{ credential.api_key }}" }
+actions:
+  find_chargers:
+    label: Find charging sites
+    description: >-
+      Charging sites near a latitude and longitude, or along a route's encoded line (such as Google Maps gives), within
+      a distance: each with its name, address, distance, operator, cost, number of points, status, its strongest
+      connector's power and every connector.
+    method: GET
+    path: /poi
+    inputs:
+      - { name: lat, label: "Near this latitude", kind: number }
+      - { name: lng, label: "Near this longitude", kind: number }
+      - { name: along_route, label: "Or along this encoded line (a route's polyline)" }
+      - { name: distance, label: "Within this distance (of the point or of the line)", kind: number }
+      - { name: distance_unit, label: "km or miles (when empty)" }
+      - { name: country, label: "Only in this country (two letters, such as GB)" }
+      - { name: levels, label: "Only these charging levels: 1, 2, 3 (3 is DC fast)", kind: list }
+      - { name: connection_types, label: "Only these connector type ids (see the reference data)", kind: list }
+      - { name: operators, label: "Only these network operator ids", kind: list }
+      - { name: max, label: "At most this many (100 when empty)", kind: number }
+    query:
+      latitude: "{{ input.lat }}"
+      longitude: "{{ input.lng }}"
+      polyline: "{{ input.along_route }}"
+      distance: "{{ input.distance }}"
+      distanceunit: "{{ input.distance_unit }}"
+      countrycode: "{{ input.country }}"
+      levelid: '{{ If(CountRows(Coalesce(input.levels, [])) = 0, Blank(), Concat(input.levels, Text(Value), ",")) }}'
+      connectiontypeid: '{{ If(CountRows(Coalesce(input.connection_types, [])) = 0, Blank(), Concat(input.connection_types, Text(Value), ",")) }}'
+      operatorid: '{{ If(CountRows(Coalesce(input.operators, [])) = 0, Blank(), Concat(input.operators, Text(Value), ",")) }}'
+      maxresults: "{{ input.max }}"
+      verbose: "false"
+      client: openduct
+    items: &sites >-
+      value.map(p, {
+        'id': p.ID,
+        'name': has(p.AddressInfo.Title) ? p.AddressInfo.Title : '',
+        'address': [has(p.AddressInfo.AddressLine1) ? p.AddressInfo.AddressLine1 : '',
+          has(p.AddressInfo.Town) ? p.AddressInfo.Town : '',
+          has(p.AddressInfo.Postcode) ? p.AddressInfo.Postcode : ''].filter(x, x != '').join(', '),
+        'lat': p.AddressInfo.Latitude,
+        'lng': p.AddressInfo.Longitude,
+        'distance': has(p.AddressInfo.Distance) ? p.AddressInfo.Distance : 0.0,
+        'operator': has(p.OperatorInfo) && has(p.OperatorInfo.Title) ? p.OperatorInfo.Title : '',
+        'cost': has(p.UsageCost) ? p.UsageCost : '',
+        'points': has(p.NumberOfPoints) ? p.NumberOfPoints : 0,
+        'status': has(p.StatusType) && has(p.StatusType.Title) ? p.StatusType.Title : '',
+        'operational': has(p.StatusType) && has(p.StatusType.IsOperational) && p.StatusType.IsOperational,
+        'max_power_kw': has(p.Connections) && p.Connections.exists(x, has(x.PowerKW))
+          ? double(p.Connections.filter(x, has(x.PowerKW)
+              && p.Connections.all(y, !has(y.PowerKW) || double(y.PowerKW) <= double(x.PowerKW)))[0].PowerKW) : 0.0,
+        'connections': has(p.Connections) ? p.Connections.map(c, {
+          'type': has(c.ConnectionType) && has(c.ConnectionType.Title) ? c.ConnectionType.Title : '',
+          'power_kw': has(c.PowerKW) ? double(c.PowerKW) : 0.0,
+          'quantity': has(c.Quantity) ? c.Quantity : 1,
+          'fast': has(c.Level) && has(c.Level.IsFastChargeCapable) && c.Level.IsFastChargeCapable}) : [],
+        'verified': has(p.DateLastVerified) ? p.DateLastVerified : '',
+        'link': 'https://openchargemap.org/site/poi/details/' + string(p.ID)})
+    output: &site { id: number, name: text, address: text, lat: number, lng: number, distance: number, operator: text, cost: text, points: number, status: text, operational: boolean, max_power_kw: number, connections: list, verified: text, link: text }
+  get_charger:
+    label: Get a charging site
+    description: "One charging site by its Open Charge Map id, as Find charging sites gives it."
+    method: GET
+    path: /poi
+    inputs:
+      - { name: id, label: "The site's id in Open Charge Map", required: true, kind: number }
+    query:
+      chargepointid: "{{ input.id }}"
+      verbose: "false"
+      client: openduct
+    items: *sites
+    output: *site
+  reference_data:
+    label: Get the reference data
+    description: "The ids and names of connector types, charging levels, usage types (public, private...) and statuses, to filter sites by."
+    method: GET
+    path: /referencedata
+    result: >-
+      {'connection_types': value.ConnectionTypes.map(c, {'id': c.ID, 'name': c.Title}),
+       'levels': value.ChargerTypes.map(c, {'id': c.ID, 'name': c.Title, 'fast': c.IsFastChargeCapable}),
+       'usage_types': value.UsageTypes.map(c, {'id': c.ID, 'name': c.Title}),
+       'status_types': value.StatusTypes.map(c, {'id': c.ID, 'name': c.Title})}
+    output: { connection_types: list, levels: list, usage_types: list, status_types: list }

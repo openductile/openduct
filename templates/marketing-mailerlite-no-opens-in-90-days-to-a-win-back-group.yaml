@@ -1,0 +1,56 @@
+format: 2
+name: Move subscribers who have not opened in 90 days to a win-back group in MailerLite
+description: >-
+  Every morning each active subscriber's count of opened emails is compared with yesterday's, and the day it last
+  grew is kept in a data table. Those whose count has not grown for 90 days - and who have been sent something in
+  that time - are put in your win-back group, where a short "still want to hear from us?" sequence can ask them, and
+  taken out of your main group, so your newsletters go to people who read them and your sender reputation stays
+  good; putting back those who answer the win-back email is that sequence's job. MailerLite gives the count, not the
+  day of each open, so the first 90 days after turning this on are spent learning: nobody is moved before then. Nothing is sent to a model. Needs: a MailerLite
+  credential called mailerlite, with a main group and a win-back group.
+category: Marketing
+trigger:
+  schedule: { every: day, at: "05:00", timezone: Europe/London }
+sample:
+  scheduled_at: "2026-12-04T05:00:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the groups' ids (in MailerLite, a group's address).
+      main_group: '{{ "42" }}'
+      win_back_group: '{{ "77" }}'
+      days: "{{ 90 }}"
+  - name: subscribers
+    mailerlite: { action: list_subscribers, credential: mailerlite, group: "{{ steps.settings.main_group }}", status: active }
+    retry: { attempts: 3, wait: 1m }
+  - name: known
+    table: { name: subscriber_opens, action: get, where: "{{ true }}", limit: 10000 }
+  # Who opened more since yesterday, who is new, and who has not opened for the days set.
+  - name: compare
+    javascript: |
+      const known = {}; for (const r of steps.known || []) known[r.subscriber] = r;
+      const today = new Date().toISOString().slice(0, 10), cutoff = Date.now() - steps.settings.days * 86400000;
+      const changed = [], quiet = [];
+      for (const s of steps.subscribers || []) {
+        const k = known[s.id], opens = Number(s.opens_count || 0), sent = Number(s.sent || 0);
+        // Seen for the first time, or opened since: counted from today.
+        if (!k || Number(k.opens) !== opens) changed.push({ subscriber: s.id, opens, sent, grew_on: today });
+        // No open for the days set, though emails went out since.
+        else if (Date.parse(k.grew_on) < cutoff && sent > Number(k.sent || 0)) quiet.push(s.id);
+      }
+      return { changed, quiet: quiet.slice(0, 500) };
+  - name: noted
+    for_each:
+      items: "{{ steps.compare.changed }}"
+      steps:
+        - table: { name: subscriber_opens, action: upsert, key: subscriber, row: { subscriber: "{{ item.subscriber }}", opens: "{{ item.opens }}", sent: "{{ item.sent }}", grew_on: "{{ item.grew_on }}" } }
+  - name: moved
+    for_each:
+      items: "{{ steps.compare.quiet }}"
+      steps:
+        - name: to_win_back
+          mailerlite: { action: add_to_group, credential: mailerlite, subscriber_id: "{{ item }}", group_id: "{{ steps.settings.win_back_group }}" }
+          retry: { attempts: 3, wait: 30s }
+        - name: out_of_main
+          mailerlite: { action: remove_from_group, credential: mailerlite, subscriber_id: "{{ item }}", group_id: "{{ steps.settings.main_group }}" }
+          retry: { attempts: 3, wait: 30s }

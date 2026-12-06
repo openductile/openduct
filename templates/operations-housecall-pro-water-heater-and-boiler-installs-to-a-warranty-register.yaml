@@ -1,0 +1,70 @@
+format: 2
+name: Keep a warranty register of the water heaters and boilers installed in Housecall Pro
+description: >-
+  Each time a technician marks an install job complete in Housecall Pro, the water heaters, boilers and furnaces it
+  sold are written to a warranty register in Google Sheets - install date, invoice number, customer, address, the
+  unit as it is named on the job ("50 gal gas water heater", "Model WH-50G"), when its warranty ends (by the years you
+  set for each kind) and the date to register it with the maker by. When a customer calls about a unit years later,
+  the office sees at once whether it is still covered. Housecall Pro's API has no field for serial numbers, so the
+  register keeps a column for the technician or office to fill in. Jobs that are not installs, or sold no such unit,
+  add nothing. The job and its lines are read back from Housecall Pro by the job's id. Nothing is sent to a model.
+  Needs: a Housecall Pro credential called housecall_pro (an API key, MAX plan), a Google Sheets credential called
+  sheets, and this workflow's webhook address with its token (?token=...) given to Housecall Pro's Webhooks app (My
+  Apps → Webhooks) with the job completed event.
+category: Operations
+trigger:
+  webhook: { token: "" }
+# What a test runs on: a job event as Housecall Pro sends it (the fields read here).
+sample:
+  event: job.completed
+  company_id: co_harbour_1
+  event_occurred_at: "2026-12-02T18:10:00Z"
+  job: { id: job_b2 }
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the register (its spreadsheet id and sheet), what marks an install job (words in
+      # its type, tags or description), each kind of unit with its warranty years, and the days makers give to
+      # register a unit.
+      spreadsheet_id: '{{ "1AbCdEfGhIjKlMnOpQrStUvWxYz0123456789abcdef" }}'
+      sheet: '{{ "Warranties" }}'
+      install: '{{ "(?i)install|replace|swap|new unit" }}'
+      units: >-
+        {{ [{pattern: "(?i)tankless", years: 12}, {pattern: "(?i)water heater", years: 6},
+            {pattern: "(?i)boiler", years: 10}, {pattern: "(?i)furnace", years: 10}] }}
+      register_days: "{{ 60 }}"
+  - where: '{{ value.event = "job.completed" }}'
+  - name: job
+    housecall_pro: { action: get_job, credential: housecall_pro, job_id: "{{ value.job.id }}" }
+    retry: { attempts: 3, wait: 30s }
+  - where: >-
+      {{ regex_match(coalesce(steps.job.job_fields.job_type.name, "") & " " & join(coalesce(steps.job.tags, []), " ") & " " &
+         coalesce(steps.job.description, ""), steps.settings.install) }}
+  - name: lines
+    housecall_pro: { action: list_job_line_items, credential: housecall_pro, job_id: "{{ steps.job.id }}" }
+    retry: { attempts: 3, wait: 30s }
+  # The units sold: material lines whose name says which kind they are.
+  - name: units
+    set:
+      installed: '{{ parse_time(coalesce(steps.job.work_timestamps.completed_at, value.event_occurred_at)) }}'
+      list: >-
+        {{ filter(map(filter(coalesce(steps.lines, []), l -> lower(coalesce(l.kind, "")) = "materials"),
+             l -> {name: l.name, model: coalesce(l.description, ""), quantity: coalesce(l.quantity, 1),
+                   years: find(steps.settings.units, u -> regex_match(l.name, u.pattern)).years}),
+           u -> Not(IsBlank(u.years))) }}
+  - where: "{{ CountRows(steps.units.list) > 0 }}"
+  - name: register
+    google_sheets:
+      action: add_rows
+      credential: sheets
+      spreadsheet_id: "{{ steps.settings.spreadsheet_id }}"
+      sheet: "{{ steps.settings.sheet }}"
+      # Install date, invoice, customer, address, unit, model, quantity, warranty ends, register by, serial number.
+      rows: >-
+        {{ map(steps.units.list, u -> [format_time(steps.units.installed, "%Y-%m-%d"), steps.job.invoice_number,
+             trim(coalesce(steps.job.customer.first_name, "") & " " & coalesce(steps.job.customer.last_name, "")),
+             join(filter([steps.job.address.street, steps.job.address.city, steps.job.address.state, steps.job.address.zip], x -> Not(IsBlank(x))), ", "),
+             u.name, u.model, u.quantity,
+             Text(Value(format_time(steps.units.installed, "%Y")) + u.years) & format_time(steps.units.installed, "-%m-%d"),
+             format_time(add_time(steps.units.installed, steps.settings.register_days, "days"), "%Y-%m-%d"), ""]) }}
+    retry: { attempts: 3, wait: 30s }

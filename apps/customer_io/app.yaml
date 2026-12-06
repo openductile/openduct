@@ -1,0 +1,408 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Customer.io: hosts, paths and fields from Customer.io's two API descriptions,
+# https://docs.customer.io/files/journeys-track.json (Track API 1.0.0) and
+# https://docs.customer.io/files/journeys-app.json (App API 1.0.0), both OpenAPI 3.1, fetched 2026-11-28, and for the
+# trigger's signature https://docs.customer.io/journeys/webhooks/ (read 2026-11-28). They state no licence, so the
+# labels and descriptions here are our own words. Written by hand.
+app: customer_io
+name: Customer.io
+category: email
+description: People, their events and segments in Customer.io, and its transactional messages and broadcasts.
+docs: https://docs.customer.io/integrations/api/
+# Two APIs: what is read and sent goes to the App API (api...), what is written about people to the Track API (track...).
+hosts: [api.customer.io, api-eu.customer.io, track.customer.io, track-eu.customer.io]
+base_url: "https://api{{ has(credential.region) && credential.region == 'eu' ? '-eu' : '' }}.customer.io/v1"
+sign_in:
+  - id: customer_io
+    label: A private key
+    fields:
+      - { name: api_key, label: "The private key (sk_..., from Customer.io's API Credentials page)", secret: true }
+      - { name: region, label: "The account's region: us (when empty) or eu", optional: true }
+      - { name: webhook_signing_key, label: "A reporting webhook's signing key (for the trigger only)", secret: true, optional: true }
+    headers: { Authorization: "Bearer {{ credential.api_key }}" }
+# The App API says {meta: {error}} or {errors: [{detail}]}, the Track API {meta: {errors: [...]}} or {meta: {error}}.
+error: >-
+  status < 400 || type(value) != map ? null :
+  (has(value.meta) && has(value.meta.error) ? value.meta.error :
+  (has(value.meta) && has(value.meta.errors) ? value.meta.errors.join('; ') :
+  (has(value.errors) ? value.errors.map(e, e.detail).join('; ') : null)))
+actions:
+  save_person:
+    label: Add or change a person
+    description: >-
+      A person made, or - when the id or email is already known - their attributes changed. Attributes are any names
+      and values of your own, beside the email.
+    write: true
+    method: PUT
+    path: /
+    by: { customer_io: { url: "https://track{{ has(credential.region) && credential.region == 'eu' ? '-eu' : '' }}.customer.io/api/v1/customers/{{ input.person }}" } }
+    inputs:
+      - { name: person, label: "The person's id or email", required: true }
+      - name: attributes
+        label: "What to keep of them (as JSON), such as {\"email\": \"ann@example.com\", \"first_name\": \"Ann\", \"plan\": \"pro\"}"
+        description: "Any names of your own, beside Customer.io's: email, created_at (seconds since 1970), unsubscribed (true or false), and _update (true: change them only if they are there already)."
+        kind: record
+        required: true
+    # A person's attributes are the body itself, at its top.
+    send: "{{ input.attributes }}"
+    result: "{'saved': true}"
+    output: { saved: boolean }
+  delete_person:
+    label: Delete a person
+    description: A person and everything known of them removed from the workspace. Data sent about them later makes them again.
+    write: true
+    method: DELETE
+    path: /
+    by: { customer_io: { url: "https://track{{ has(credential.region) && credential.region == 'eu' ? '-eu' : '' }}.customer.io/api/v1/customers/{{ input.person }}" } }
+    inputs: [{ name: person, label: "The person's id or email", required: true }]
+    result: "{'deleted': true}"
+    output: { deleted: boolean }
+  track_event:
+    label: Record an event for a person
+    description: Something a person did - a purchase, a sign-in, a page seen - noted on their profile, where it can start campaigns.
+    write: true
+    method: POST
+    path: /
+    by: { customer_io: { url: "https://track{{ has(credential.region) && credential.region == 'eu' ? '-eu' : '' }}.customer.io/api/v1/customers/{{ input.person }}/events" } }
+    inputs:
+      - { name: person, label: "The person's id or email", required: true }
+      - { name: name, label: "The event's name, such as purchased", required: true }
+      - { name: data, label: "Its details (as JSON), such as {\"total\": 31, \"order\": \"T-1001\"}", kind: record }
+      - { name: type, label: "event (when empty), page or screen" }
+      - { name: id, label: "An id of your own (a ULID), so the same event is not counted twice" }
+      - { name: timestamp, label: "When it happened (seconds since 1970); now when empty", kind: number }
+    send:
+      name: "{{ input.name }}"
+      data: "{{ input.data }}"
+      type: "{{ input.type }}"
+      id: "{{ input.id }}"
+      timestamp: "{{ input.timestamp }}"
+    result: "{'recorded': true}"
+    output: { recorded: boolean }
+  track_anonymous_event:
+    label: Record an event for a visitor
+    description: >-
+      Something done by someone not yet known, kept under an anonymous id; when a person is later saved with that id,
+      the event becomes theirs.
+    write: true
+    method: POST
+    path: /
+    by: { customer_io: { url: "https://track{{ has(credential.region) && credential.region == 'eu' ? '-eu' : '' }}.customer.io/api/v1/events" } }
+    inputs:
+      - { name: name, label: "The event's name", required: true }
+      - { name: anonymous_id, label: "The visitor's anonymous id" }
+      - { name: data, label: "Its details (as JSON)", kind: record }
+      - { name: type, label: "event (when empty), page or screen" }
+      - { name: timestamp, label: "When it happened (seconds since 1970); now when empty", kind: number }
+    send:
+      name: "{{ input.name }}"
+      anonymous_id: "{{ input.anonymous_id }}"
+      data: "{{ input.data }}"
+      type: "{{ input.type }}"
+      timestamp: "{{ input.timestamp }}"
+    result: "{'recorded': true}"
+    output: { recorded: boolean }
+  suppress_person:
+    label: Suppress a person
+    description: A person deleted and kept out - nothing sent about their id or email afterwards brings them back - until they are unsuppressed.
+    write: true
+    method: POST
+    path: /
+    by: { customer_io: { url: "https://track{{ has(credential.region) && credential.region == 'eu' ? '-eu' : '' }}.customer.io/api/v1/customers/{{ input.person }}/suppress" } }
+    body: none
+    inputs: [{ name: person, label: "The person's id or email", required: true }]
+    result: "{'suppressed': true}"
+    output: { suppressed: boolean }
+  unsuppress_person:
+    label: Unsuppress a person
+    description: A suppressed id or email let back in; the person's old profile does not return, but they can be added again.
+    write: true
+    method: POST
+    path: /
+    by: { customer_io: { url: "https://track{{ has(credential.region) && credential.region == 'eu' ? '-eu' : '' }}.customer.io/api/v1/customers/{{ input.person }}/unsuppress" } }
+    body: none
+    inputs: [{ name: person, label: "The person's id or email", required: true }]
+    result: "{'suppressed': false}"
+    output: { suppressed: boolean }
+  merge_people:
+    label: Merge two people
+    description: Two profiles of the same person made one - the first is kept and takes what the second had, and the second is deleted. It cannot be undone.
+    write: true
+    method: POST
+    path: /
+    by: { customer_io: { url: "https://track{{ has(credential.region) && credential.region == 'eu' ? '-eu' : '' }}.customer.io/api/v1/merge_customers" } }
+    inputs:
+      - { name: keep_id, label: "The id of the one to keep" }
+      - { name: keep_email, label: "Or the email of the one to keep" }
+      - { name: remove_id, label: "The id of the one to merge into it" }
+      - { name: remove_email, label: "Or the email of the one to merge into it" }
+    send:
+      primary: { id: "{{ input.keep_id }}", email: "{{ input.keep_email }}" }
+      secondary: { id: "{{ input.remove_id }}", email: "{{ input.remove_email }}" }
+    result: "{'merged': true}"
+    output: { merged: boolean }
+  add_to_segment:
+    label: Add people to a segment
+    description: Up to 1,000 people put in a manual segment, by id or by email.
+    write: true
+    method: POST
+    path: /
+    by: { customer_io: { url: "https://track{{ has(credential.region) && credential.region == 'eu' ? '-eu' : '' }}.customer.io/api/v1/segments/{{ input.segment_id }}/add_customers" } }
+    inputs:
+      - { name: segment_id, label: "The segment's id (a manual segment)", required: true }
+      - { name: ids, label: "The people (a list of ids or emails)", kind: list, required: true }
+      - { name: id_type, label: "What the list holds: id (when empty), email or cio_id" }
+    query: { id_type: "{{ input.id_type }}" }
+    send: { ids: "{{ input.ids }}" }
+    result: "{'added': true}"
+    output: { added: boolean }
+  remove_from_segment:
+    label: Take people out of a segment
+    description: Up to 1,000 people taken out of a manual segment, by id or by email.
+    write: true
+    method: POST
+    path: /
+    by: { customer_io: { url: "https://track{{ has(credential.region) && credential.region == 'eu' ? '-eu' : '' }}.customer.io/api/v1/segments/{{ input.segment_id }}/remove_customers" } }
+    inputs:
+      - { name: segment_id, label: "The segment's id (a manual segment)", required: true }
+      - { name: ids, label: "The people (a list of ids or emails)", kind: list, required: true }
+      - { name: id_type, label: "What the list holds: id (when empty), email or cio_id" }
+    query: { id_type: "{{ input.id_type }}" }
+    send: { ids: "{{ input.ids }}" }
+    result: "{'removed': true}"
+    output: { removed: boolean }
+  submit_form:
+    label: Send in a form's answers
+    description: >-
+      A form filled in, as if on your site: the person in it (by email or id) is made or changed, and campaigns that
+      start on the form begin. A form id not seen before makes a new form.
+    write: true
+    method: POST
+    path: /
+    by: { customer_io: { url: "https://track{{ has(credential.region) && credential.region == 'eu' ? '-eu' : '' }}.customer.io/api/v1/forms/{{ input.form_id }}/submit" } }
+    inputs:
+      - { name: form_id, label: "The form's id (any name of your own for a new one)", required: true }
+      - { name: data, label: "The answers (as JSON), with at least email or id, such as {\"email\": \"ann@example.com\", \"first_name\": \"Ann\"}", kind: record, required: true }
+    send: { data: "{{ input.data }}" }
+    result: "{'submitted': true}"
+    output: { submitted: boolean }
+  send_email:
+    label: Send a transactional email
+    description: >-
+      One email to one person - a receipt, a password reset - from a transactional message made in Customer.io, or
+      with a subject and body of its own.
+    write: true
+    method: POST
+    path: /send/email
+    inputs:
+      - { name: to, label: "To (an email address)", required: true }
+      - { name: transactional_message_id, label: "The transactional message's id or trigger name (its template)" }
+      - { name: person_id, label: "The person's id in Customer.io (their email is used when empty)" }
+      - { name: message_data, label: "Values for the template (as JSON), such as {\"order\": \"T-1001\"}", kind: record }
+      - { name: subject, label: "Subject (in place of the template's)" }
+      - { name: body, label: "The email in HTML (in place of the template's)" }
+      - { name: body_plain, label: "The email in plain text" }
+      - { name: from, label: "From (an address verified in Customer.io)" }
+      - { name: reply_to, label: Reply to }
+      - { name: cc, label: Copy to }
+      - { name: bcc, label: Blind copy to }
+      - { name: send_at, label: "Send it later, at this time (seconds since 1970)", kind: number }
+      - { name: send_to_unsubscribed, label: "Send it even to someone unsubscribed", kind: boolean }
+    send:
+      to: "{{ input.to }}"
+      transactional_message_id: "{{ input.transactional_message_id }}"
+      identifiers: "{{ has(input.person_id) && input.person_id != null ? {'id': input.person_id} : {'email': input.to} }}"
+      message_data: "{{ input.message_data }}"
+      subject: "{{ input.subject }}"
+      body: "{{ input.body }}"
+      body_plain: "{{ input.body_plain }}"
+      from: "{{ input.from }}"
+      reply_to: "{{ input.reply_to }}"
+      cc: "{{ input.cc }}"
+      bcc: "{{ input.bcc }}"
+      send_at: "{{ input.send_at }}"
+      send_to_unsubscribed: "{{ input.send_to_unsubscribed }}"
+    output: &sent { delivery_id: text, queued_at: number, send_at: number }
+  send_sms:
+    label: Send a transactional text message
+    description: One text message to one person, from a transactional message made in Customer.io.
+    write: true
+    method: POST
+    path: /send/sms
+    inputs:
+      - { name: to, label: "To (a phone number, such as +15551234567)", required: true }
+      - { name: transactional_message_id, label: "The transactional message's id or trigger name", required: true }
+      - { name: person_id, label: "The person's id in Customer.io" }
+      - { name: person_email, label: "Or their email" }
+      - { name: message_data, label: "Values for the template (as JSON)", kind: record }
+      - { name: from, label: "From (one of the workspace's phone numbers)" }
+      - { name: send_at, label: "Send it later, at this time (seconds since 1970)", kind: number }
+    send:
+      to: "{{ input.to }}"
+      transactional_message_id: "{{ input.transactional_message_id }}"
+      identifiers: { id: "{{ input.person_id }}", email: "{{ input.person_email }}" }
+      message_data: "{{ input.message_data }}"
+      from: "{{ input.from }}"
+      send_at: "{{ input.send_at }}"
+    output: *sent
+  trigger_broadcast:
+    label: Send a broadcast
+    description: An API-triggered broadcast started - to the people it is set up for, or to a list of emails - with values for its messages.
+    write: true
+    method: POST
+    path: "/campaigns/{{ input.broadcast_id }}/triggers"
+    inputs:
+      - { name: broadcast_id, label: "The broadcast's id", required: true }
+      - { name: data, label: "Values for its messages (as JSON), such as {\"headline\": \"Roadrunner spotted\"}", kind: record }
+      - { name: emails, label: "Only to these emails (a list); to the broadcast's own audience when empty", kind: list }
+      - { name: email_ignore_missing, label: "Skip emails that are nobody's, without an error", kind: boolean }
+      - { name: email_add_duplicates, label: "Send to every profile that shares an email", kind: boolean }
+      - { name: scheduled_at, label: "Start it later, at this time (seconds since 1970)", kind: number }
+    send:
+      data: "{{ input.data }}"
+      emails: "{{ input.emails }}"
+      email_ignore_missing: "{{ input.email_ignore_missing }}"
+      email_add_duplicates: "{{ input.email_add_duplicates }}"
+      scheduled_at: "{{ input.scheduled_at }}"
+    output: { id: number }
+  find_people_by_email:
+    label: Find people by email
+    description: The people with exactly this email address, each with their id and Customer.io's own id.
+    method: GET
+    path: /customers
+    inputs: [{ name: email, label: Email, required: true }]
+    query: { email: "{{ input.email }}" }
+    items: value.results
+    output: &ids { cio_id: text, id: text, email: text }
+  search_people:
+    label: Search people
+    description: The people who fit a filter - in a segment, or with an attribute of some value - up to 1,000 a page.
+    method: POST
+    path: /customers
+    inputs:
+      - name: filter
+        label: "The filter (as JSON), such as {\"and\": [{\"segment\": {\"id\": 7}}, {\"attribute\": {\"field\": \"plan\", \"operator\": \"eq\", \"value\": \"pro\"}}]}"
+        kind: record
+        required: true
+    query: { limit: "1000" }
+    send: { filter: "{{ input.filter }}" }
+    items: value.identifiers
+    next: &next "has(value.next) && value.next != null && value.next != '' ? {'start': value.next} : null"
+    max_pages: 20
+    output: *ids
+  get_person:
+    label: Look up a person
+    description: One person with every attribute kept of them, their devices, and whether they are unsubscribed.
+    method: GET
+    path: "/customers/{{ input.person }}/attributes"
+    inputs:
+      - { name: person, label: "The person's id (or email or cio_id, with the kind below)", required: true }
+      - { name: id_type, label: "What it is: id (when empty), email or cio_id" }
+    query: { id_type: "{{ input.id_type }}" }
+    result: value.customer
+    output: { id: text, identifiers: record, attributes: record, timestamps: record, unsubscribed: boolean, devices: list }
+  list_person_segments:
+    label: List a person's segments
+    description: The segments a person is in now.
+    method: GET
+    path: "/customers/{{ input.person }}/segments"
+    inputs:
+      - { name: person, label: "The person's id (or email or cio_id, with the kind below)", required: true }
+      - { name: id_type, label: "What it is: id (when empty), email or cio_id" }
+    query: { id_type: "{{ input.id_type }}" }
+    items: value.segments
+    output: { id: number, name: text, description: text }
+  list_person_messages:
+    label: List the messages sent to a person
+    description: The emails, texts and other messages a person was sent, with what became of each.
+    method: GET
+    path: "/customers/{{ input.person }}/messages"
+    inputs:
+      - { name: person, label: "The person's id (or email or cio_id, with the kind below)", required: true }
+      - { name: id_type, label: "What it is: id (when empty), email or cio_id" }
+      - { name: start_ts, label: "Only since (seconds since 1970)", kind: number }
+      - { name: end_ts, label: "Only until (seconds since 1970)", kind: number }
+    query: { id_type: "{{ input.id_type }}", start_ts: "{{ input.start_ts }}", end_ts: "{{ input.end_ts }}", limit: "100" }
+    items: value.messages
+    next: *next
+    output: &message { id: text, type: text, recipient: text, subject: text, created: number, customer_id: text, campaign_id: number, broadcast_id: number, newsletter_id: number, action_id: number, metrics: record, failure_message: text }
+  get_message:
+    label: Look up a message
+    description: One message that was sent, with who it went to and when it was delivered, opened and clicked.
+    method: GET
+    path: "/messages/{{ input.message_id }}"
+    inputs: [{ name: message_id, label: "The message's id (a delivery id)", required: true }]
+    result: value.message
+    output: *message
+  list_segments:
+    label: List segments
+    description: The workspace's segments, with whether each is filled by rules or by hand.
+    method: GET
+    path: /segments
+    items: value.segments
+    output: &segment { id: number, name: text, description: text, type: text, state: text, progress: number, tags: list, created_at: number, updated_at: number }
+  create_segment:
+    label: Add a manual segment
+    description: A new, empty segment that people are put in by hand or by a workflow.
+    write: true
+    method: POST
+    path: /segments
+    inputs:
+      - { name: name, label: "The segment's name", required: true }
+      - { name: description, label: "What it is for" }
+    send: { segment: { name: "{{ input.name }}", description: "{{ input.description }}" } }
+    result: value.segment
+    output: *segment
+  list_segment_members:
+    label: List a segment's people
+    description: Who is in a segment, by their id and Customer.io's own id.
+    method: GET
+    path: "/segments/{{ input.segment_id }}/membership"
+    inputs: [{ name: segment_id, label: "The segment's id", required: true }]
+    query: { limit: "1000" }
+    items: value.identifiers
+    next: *next
+    max_pages: 20
+    output: { cio_id: text, id: text }
+  list_campaigns:
+    label: List campaigns
+    description: The workspace's automations (campaigns), with whether each is running, a draft or stopped.
+    method: GET
+    path: /campaigns
+    items: value.campaigns
+    output: { id: number, name: text, description: text, state: text, active: boolean, type: text, event_name: text, tags: list, created: number, updated: number, first_started: number }
+  list_broadcasts:
+    label: List broadcasts
+    description: The workspace's API-triggered broadcasts, for the id that Send a broadcast needs.
+    method: GET
+    path: /broadcasts
+    items: value.broadcasts
+    output: { id: number, name: text, state: text, active: boolean, type: text, tags: list, created: number, updated: number, first_started: number }
+  list_transactional_messages:
+    label: List transactional messages
+    description: The workspace's transactional messages - the templates the sending actions use - with their ids.
+    method: GET
+    path: /transactional
+    items: value.messages
+    output: { id: number, name: text, description: text, send_to_unsubscribed: boolean, link_tracking: boolean, open_tracking: boolean, queue_drafts: boolean, created_at: number, updated_at: number }
+triggers:
+  message_event:
+    label: Something happens to a message or a subscription
+    description: >-
+      Each event a reporting webhook of Customer.io sends, signed: an email sent, delivered, opened, clicked or
+      bounced, a person who subscribes or unsubscribes, and the same for texts, push and other messages.
+    inputs:
+      - { name: object_type, label: "Only about: email, customer, sms, push, in_app, slack or webhook" }
+      - { name: metrics, label: "Only these, with commas, such as delivered,opened,clicked,bounced,unsubscribed" }
+    webhook:
+      # HMAC-SHA256 of "v0:<X-CIO-Timestamp>:<body>" with the webhook's signing key, in hex.
+      signature: { header: x-cio-signature, time_header: x-cio-timestamp, signed: "v0:{time}:{body}", encoding: hex, tolerance: 5m }
+      secret: webhook_signing_key
+      id: value.event_id
+      only: >-
+        (input.object_type == null || value.object_type == input.object_type) &&
+        (input.metrics == null || input.metrics.split(',').exists(m, m.trim() == value.metric))
+      setup: >-
+        In Customer.io, Integrations → Reporting webhooks → add a webhook: the workflow's address as the endpoint, and
+        the events to send. Copy the webhook's signing key from that page into the credential.

@@ -1,0 +1,94 @@
+format: 2
+name: Copy Google Cloud Firestore changes to a sheet the team can read
+description: >-
+  Every few minutes a Firestore collection is looked at, and each document added or changed since is written to a
+  Google Sheet: one row a document, kept up to date - its id, the fields you choose as columns (numbers, yes/no, times
+  and lists made readable, a nested field by its path such as address.city), and when it last changed - so people
+  without access to the Firebase console can read, filter and chart the data. A document that changes again updates
+  its row rather than adding another. Text that would start a sheet formula is written as text. Nothing is sent to a
+  model. Needs: a Google Cloud Firestore credential called firestore (that may read the collection), and a Google
+  Sheets credential called google_sheets; the sheet's first row holds the headers.
+category: Data
+trigger:
+  # Your project and the collection to watch.
+  google_firestore: { when: changed_document, credential: firestore, project_id: harbourworks-shop, collection: orders, every: 5m }
+# What a test runs on: a document as Firestore lists it.
+sample:
+  name: projects/harbourworks-shop/databases/(default)/documents/orders/A-10482
+  fields:
+    customer: { stringValue: Ana Berg }
+    total: { doubleValue: 101.07 }
+    items: { integerValue: "3" }
+    paid: { booleanValue: true }
+    status: { stringValue: shipped }
+    placed: { timestampValue: "2026-12-03T10:14:00.123Z" }
+    tags: { arrayValue: { values: [{ stringValue: gift }, { stringValue: rush }] } }
+    address: { mapValue: { fields: { city: { stringValue: Bristol }, postcode: { stringValue: BS1 4DJ } } } }
+    note: { nullValue: null }
+  createTime: "2026-12-03T10:14:00.123456Z"
+  updateTime: "2026-12-03T15:02:11.654321Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the spreadsheet (its id, in its address) and its tab, and the fields written after
+      # the id, in the order of the sheet's columns (a nested field by its path). The last column is when it changed.
+      spreadsheet: '{{ "1FirestoreOrdersSheetId" }}'
+      tab: '{{ "Orders" }}'
+      fields: '{{ ["customer", "status", "total", "items", "paid", "placed", "tags", "address.city", "note"] }}'
+  - name: row
+    javascript: |
+      // Firestore gives each value with its kind; the sheet gets it as a person would write it.
+      const plain = (v) => {
+        if (!v || typeof v !== "object") return v ?? "";
+        if ("stringValue" in v) return v.stringValue;
+        if ("integerValue" in v) return Number(v.integerValue);
+        if ("doubleValue" in v) return Number(v.doubleValue);
+        if ("booleanValue" in v) return v.booleanValue ? "Yes" : "No";
+        if ("timestampValue" in v) return String(v.timestampValue).replace("T", " ").replace(/(\.\d+)?Z$/, "");
+        if ("nullValue" in v) return "";
+        if ("referenceValue" in v) return String(v.referenceValue).split("/documents/").pop();
+        if ("geoPointValue" in v) return (v.geoPointValue.latitude ?? 0) + ", " + (v.geoPointValue.longitude ?? 0);
+        if ("bytesValue" in v) return "(bytes)";
+        if ("arrayValue" in v) return ((v.arrayValue || {}).values || []).map((x) => { const p = plain(x); return typeof p === "object" ? JSON.stringify(p) : p; }).join(", ");
+        if ("mapValue" in v) { const o = {}; for (const [k, x] of Object.entries((v.mapValue || {}).fields || {})) o[k] = plain(x); return o; }
+        return "";
+      };
+      const at = (fields, path) => {
+        let cur = { mapValue: { fields } };
+        for (const part of String(path).split(".")) {
+          const f = ((cur || {}).mapValue || {}).fields || {};
+          if (!(part in f)) return "";
+          cur = f[part];
+        }
+        const p = plain(cur);
+        return typeof p === "object" ? JSON.stringify(p) : p;
+      };
+      // A value the sheet would read as a formula is kept as text.
+      const safe = (x) => (typeof x === "string" && /^[=+\-@]/.test(x) ? "'" + x : x);
+      const id = String(value.name || "").split("/").pop();
+      const changed = String(value.updateTime || "").replace("T", " ").replace(/(\.\d+)?Z$/, "");
+      const cells = [id, ...steps.settings.fields.map((f) => safe(at(value.fields || {}, f))), changed];
+      return { id, cells, last: String.fromCharCode(65 + Math.min(cells.length - 1, 25)) };
+  - name: ids
+    google_sheets: { action: read_rows, credential: google_sheets, spreadsheet_id: "{{ steps.settings.spreadsheet }}", range: '{{ steps.settings.tab & "!A:A" }}' }
+    retry: { attempts: 3, wait: 1m }
+  - name: place
+    javascript: |
+      const i = (steps.ids || []).findIndex((r, n) => n > 0 && String((r || [])[0] ?? "") === steps.row.id);
+      return { line: i > 0 ? i + 1 : 0 };
+  - name: written
+    if:
+      when: "{{ steps.place.line > 0 }}"
+      then:
+        - name: updated
+          google_sheets:
+            action: set_rows
+            credential: google_sheets
+            spreadsheet_id: "{{ steps.settings.spreadsheet }}"
+            range: '{{ steps.settings.tab & "!A" & steps.place.line & ":" & steps.row.last & steps.place.line }}'
+            rows: "{{ [steps.row.cells] }}"
+          retry: { attempts: 3, wait: 1m }
+      else:
+        - name: added
+          google_sheets: { action: add_row, credential: google_sheets, spreadsheet_id: "{{ steps.settings.spreadsheet }}", sheet: "{{ steps.settings.tab }}", values: "{{ steps.row.cells }}" }
+          retry: { attempts: 3, wait: 1m }

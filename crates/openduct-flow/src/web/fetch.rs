@@ -233,6 +233,7 @@ async fn body_of(mut answer: reqwest::Response, most: usize) -> Result<Vec<u8>, 
         }
         body.extend_from_slice(&chunk);
     }
+    crate::usage::received(body.len()); // as it came over the network
     match packed.as_deref() {
         Some("gzip" | "x-gzip") => {
             let mut out = Vec::new();

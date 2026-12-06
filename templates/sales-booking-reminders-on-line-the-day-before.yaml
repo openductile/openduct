@@ -1,0 +1,81 @@
+format: 2
+name: Send booking reminders on LINE the day before, from Google Calendar
+description: >-
+  Every evening, each customer booked for tomorrow gets a short reminder on LINE from your LINE Official Account -
+  the time, what is booked and how to change it - so fewer appointments are missed. Bookings are the events of your
+  booking calendar in Google Calendar that carry the customer's LINE user id: written in the event's description as
+  a line "LINE: U..." or kept by your booking system as the event's private property line_user_id. Cancelled events
+  and those with no LINE id are passed over, and a booking is reminded once, however often this runs. Customers
+  must have added your account as a friend for LINE to deliver the message. Nothing is sent to a model. Needs: a
+  Google Calendar credential called calendar and a LINE credential called line (your Official Account's channel
+  access token).
+category: Sales
+trigger:
+  schedule: { every: day, at: "18:00", timezone: Asia/Tokyo }
+# What a test runs on: an event as this trigger gives it.
+sample:
+  scheduled_at: "2026-12-04T09:00:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the booking calendar's id, your time zone's offset, your shop's name and how a
+      # booking is changed.
+      calendar_id: '{{ "bookings.harbourhair@group.calendar.example" }}'
+      offset: '{{ "+09:00" }}'
+      shop: '{{ "Harbour Hair" }}'
+      change_by: '{{ "reply to this message or call +81 3-0000-0000" }}'
+  - name: tomorrow
+    set:
+      day: '{{ format_time(add_time(value.scheduled_at, 1, "days"), "%Y-%m-%d") }}'
+  - name: events
+    google_calendar:
+      action: list_events
+      credential: calendar
+      calendar_id: "{{ steps.settings.calendar_id }}"
+      from: '{{ steps.tomorrow.day & "T00:00:00" & steps.settings.offset }}'
+      to: '{{ format_time(add_time(steps.tomorrow.day & "T00:00:00Z", 1, "days"), "%Y-%m-%d") & "T00:00:00" & steps.settings.offset }}'
+    retry: { attempts: 3, wait: 30s }
+  # Tomorrow's bookings with a LINE user id (U and 32 hex characters), at a time of day, not cancelled.
+  - name: bookings
+    set:
+      list: >-
+        {{ Filter(ForAll(Coalesce(steps.events, []) As e, {
+        id: e.id, what: Coalesce(e.summary, "your appointment"), status: Coalesce(e.status, ""),
+        start: Coalesce(e.start.dateTime, ""),
+        line_user_id: Coalesce(e.extendedProperties.private.line_user_id, regex_extract(Coalesce(e.description, ""), "LINE:[ ]*(U[0-9a-f]{32})", 1), "") }) As b,
+        And(b.status <> "cancelled", Not(IsBlank(b.start)), Not(IsBlank(b.line_user_id)))) }}
+  # Each booking once: a run again the same evening sends nothing twice.
+  - name: due
+    javascript:
+      state: true
+      code: |
+        const sent = (state && state.sent) || {};
+        const today = String(value.scheduled_at).slice(0, 10);
+        for (const k of Object.keys(sent)) if (sent[k] < today) delete sent[k];
+        const list = steps.bookings.list.filter((b) => !sent[b.id + "@" + b.start]);
+        return { list };
+  - name: reminded
+    for_each:
+      items: "{{ steps.due.list }}"
+      steps:
+        - name: reminder
+          line:
+            action: send_message
+            credential: line
+            to: "{{ item.line_user_id }}"
+            text: >-
+              {{ "Hello from " & steps.settings.shop & "! A reminder of your booking tomorrow at " & Mid(item.start, 12, 5) &
+              ": " & item.what & "." & Char(10) & "To change it, " & steps.settings.change_by & ". See you tomorrow!" }}
+          retry: { attempts: 3, wait: 30s }
+          on_error: continue
+  - name: remember
+    javascript:
+      state: true
+      code: |
+        const sent = (state && state.sent) || {};
+        steps.due.list.forEach((b, i) => {
+          const r = (steps.reminded[i] || {}).reminder || {};
+          if (!r.error) sent[b.id + "@" + b.start] = b.start.slice(0, 10);
+        });
+        state.sent = sent;
+        return { reminded: Object.keys(sent).length };

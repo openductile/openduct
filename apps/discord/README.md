@@ -20,6 +20,10 @@ buttons as people use them; and a channel's webhook.
   such as 👍, or a server's own as `name:id`).
 - **Start a thread from a message** (`create_thread`) and **Start a thread** (`start_thread`, a public one).
 - **List a server's channels** (`list_channels`; Discord leaves threads out).
+- **List a server's members** (`list_members`, with a bot that has the Server Members intent): each with when they
+  joined and the name shown; every page.
+- **List a channel's messages** (`list_messages`, with a bot): the newest first, up to 1,000, or those before a given
+  one; their text needs the Message Content intent. Both tested with recorded exchanges only (added 2026-12-04).
 - **Give a member a role** (`add_role`) and **Take a role from a member** (`remove_role`).
 - **Answer a slash command or a button** (`answer_interaction`): sets the reply the trigger began, within 15 minutes;
   **Send a follow-up** (`follow_up`), `private` for the person alone.
@@ -38,9 +42,17 @@ buttons as people use them; and a channel's webhook.
 
   Setting it up: turn the workflow on, then in the Developer Portal's **General Information** give its address as the
   **Interactions Endpoint URL** (Discord checks it then). Register the slash commands there or with Discord's API.
+- **A member joined** (`member_joined`, with a bot): Discord sends no webhook when someone joins, but it posts a join
+  message (type 7) in the server's system channel. The channel's newest 100 messages are read every 5 minutes and each
+  join message starts a run - bots that join are passed over - with `user_id`, `username`, `name`, `joined_at`,
+  `channel_id` and `message_id`. The server must have **Send a random welcome message when someone joins** on
+  (Server Settings, Engagement), and the bot must view the channel and read its history. More than 100 joins between
+  two polls: those past the newest 100 are missed. Tested with a recorded exchange only (added 2026-12-03).
 
 ## Tested
 
+Not run against a live account; tested against recorded exchanges.
+
 Recorded exchanges (`tests/`) from Discord's documented requests and answers, and OpenDuct's own workflow and alert
-tests. Interactions are tested with deliveries signed with a key made for the tests, as Discord documents the
-signature (with Node's own Ed25519, not OpenDuct's). None was run against a live account.
+tests. Interactions are tested with deliveries signed with a key made for the tests, as Discord documents the signature
+(with Node's own Ed25519, not OpenDuct's).

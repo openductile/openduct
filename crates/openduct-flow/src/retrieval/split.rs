@@ -4,8 +4,9 @@
 //! Cutting text into pieces a model can embed and a search can find: by characters (cut at the best place before the
 //! size - a blank line, a line's end, a sentence's end, a space), by paragraphs or sentences (whole ones packed into
 //! pieces up to the size), or by Markdown headings (no piece crosses a heading, and each knows the headings it is
-//! under). Sizes are in characters. An overlap begins each piece with the end of the one before: by characters, the
-//! last characters (from a word's start); otherwise the last whole paragraphs or sentences that fit in it.
+//! under), or by tokens ([`super::tokens`]: whole words, up to a size in tokens, estimated). Sizes are in characters,
+//! or tokens. An overlap begins each piece with the end of the one before: by characters, the last characters (from a
+//! word's start); by tokens, the last whole words; otherwise the last whole paragraphs or sentences that fit in it.
 
 use openduct_expr::{Env, Record, Value};
 use rust_decimal::Decimal;
@@ -23,6 +24,8 @@ pub(crate) struct Piece {
     pub(crate) start: usize,
     pub(crate) end: usize,
     pub(crate) headings: Vec<String>,
+    /// About how many tokens it is, when the text was split by tokens.
+    pub(crate) tokens: Option<usize>,
 }
 
 type Span = (usize, usize);
@@ -253,6 +256,7 @@ pub(crate) fn pieces(chars: &[char], by: SplitBy, size: usize, overlap: usize) -
                 start,
                 end,
                 headings: Vec::new(),
+                tokens: None,
             })
             .collect()
     };
@@ -266,6 +270,7 @@ pub(crate) fn pieces(chars: &[char], by: SplitBy, size: usize, overlap: usize) -
                 .collect();
             plain(pack(chars, &units, size, overlap))
         }
+        SplitBy::Tokens => super::tokens::pieces(chars, size, overlap),
         SplitBy::Markdown => sections(chars)
             .into_iter()
             .flat_map(|(span, headings)| {
@@ -275,6 +280,7 @@ pub(crate) fn pieces(chars: &[char], by: SplitBy, size: usize, overlap: usize) -
                         start,
                         end,
                         headings: headings.clone(),
+                        tokens: None,
                     })
             })
             .collect(),
@@ -423,6 +429,9 @@ pub(crate) fn run(s: &Split, env: &Env<'_>) -> Result<Value, String> {
             );
             fields.insert("start".to_owned(), number(piece.start));
             fields.insert("end".to_owned(), number(piece.end));
+            if let Some(tokens) = piece.tokens {
+                fields.insert("tokens".to_owned(), number(tokens));
+            }
             fields.insert("metadata".to_owned(), Value::record(metadata));
             out.push(Value::record(fields));
         }

@@ -71,9 +71,11 @@ Each poll reads the whole board (100 items a request): fine for most boards, slo
 
 ## Tested
 
+Not run against a live account; tested against recorded exchanges.
+
 Recorded exchanges built from monday.com's API reference (`tests/`): each query and its variables, answers of the
-documented shape (two pages followed by the cursor), a refusal answered 200 with an errors list, one answered 401,
-and the polls. Not run against a live monday.com account.
+documented shape (two pages followed by the cursor), a refusal answered 200 with an errors list, one answered 401, and
+the polls.com account.
 
 ```sh
 openduct app check apps/monday --bar 80

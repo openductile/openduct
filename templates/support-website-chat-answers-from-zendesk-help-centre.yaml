@@ -1,0 +1,95 @@
+format: 2
+name: A website support chat that answers from your Zendesk help centre, and opens a ticket when it cannot
+description: >-
+  A chat for your site - its own page, or a button from one script tag. Each question is looked up in your Zendesk
+  help centre, and a model answers from the articles found only, with links to them. When the articles do not
+  answer it, the visitor is asked for their email address, and once they give it a ticket is opened in Zendesk with
+  the conversation, so your team replies by email. The model never sees an email address or phone number, nor the
+  visitor's name. Needs: a Zendesk credential called zendesk, and an AI credential called model.
+category: Support
+trigger:
+  chat:
+    texts:
+      title: Help
+      welcome: Hi! Ask me anything about your account, orders or billing.
+      placeholder: Your question
+    # The sites that may show the chat (add yours), beside its own page.
+    origins: []
+    history: 6
+    stream: answer
+    limits: { message: 1500, per_session: 20, per_address: 60 }
+# What a test runs on: a message as this trigger gives it.
+sample:
+  message: How do I reset my password? I never got the email.
+  session: 3c59dc048e8850243be8079a5c74d079
+  history: []
+  person: {}
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the help centre's language, and how many articles a question is answered from.
+      locale: '{{ "en-us" }}'
+      articles: "{{ 3 }}"
+  - name: question
+    javascript: |
+      const mask = (t) => String(t || "").replace(/[\w.+-]+@[\w-]+(\.[\w-]+)+/g, "[email]")
+        .replace(/\+\d[\d\s().\/-]{7,}\d|\(\d{3}\)\s?\d{3}[\s.-]\d{4}|\b\d{3}[\s.-]\d{3}[\s.-]\d{4}\b/g, "[phone]");
+      const history = (value.history || []).slice(-6).map((m) => ({ role: m.role, content: mask(m.content).slice(0, 1500) }));
+      const { email: known = "" } = value.person || {};
+      const email = (String(value.message).match(/[\w.+-]+@[\w-]+(\.[\w-]+)+/) || [])[0] || known || "";
+      // Waiting for an address: the last answer asked for one.
+      const asked = history.length > 0 && history[history.length - 1].role === "assistant" && /email address/i.test(history[history.length - 1].content);
+      const stop = new Set("a an and are as at be by can do does for from has have how i if in is it its my of on or the to we what when where which who will with you your me am not never get got".split(" "));
+      const words = mask(value.message).toLowerCase().replace(/\[(email|phone)\]/g, " ").split(/[^\p{L}\p{N}]+/u).filter((w) => w.length > 2 && !stop.has(w));
+      return { text: mask(value.message).slice(0, 1500), history, email, asked, search: words.slice(0, 8).join(" ") };
+  - name: route
+    if:
+      # An address given after it was asked for: the ticket, with the conversation.
+      when: "{{ And(steps.question.asked, Not(IsBlank(steps.question.email))) }}"
+      then:
+        - name: ticket
+          zendesk:
+            action: open_ticket
+            credential: zendesk
+            subject: '{{ "Website chat: " & Left(Coalesce(First(Filter(value.history, role = "user")).content, value.message), 80) }}'
+            text: '{{ "From the website chat:" & Char(10) & Char(10) & Concat(value.history, If(role = "user", "Visitor: ", "Chat: ") & content, Char(10) & Char(10)) & Char(10) & Char(10) & "Visitor: " & value.message }}'
+            requester_email: "{{ steps.question.email }}"
+          retry: { attempts: 3, wait: 15s }
+      else:
+        - name: found
+          if:
+            when: "{{ Len(steps.question.search) > 2 }}"
+            then:
+              - name: articles
+                zendesk: { action: search_articles, credential: zendesk, query: "{{ steps.question.search }}", locale: "{{ steps.settings.locale }}", limit: "{{ steps.settings.articles }}" }
+                retry: { attempts: 2, wait: 10s }
+        - name: passages
+          javascript: |
+            const strip = (h) => String(h || "").replace(/<(script|style)[\s\S]*?<\/\1>/gi, " ").replace(/<\/(p|li|h[1-6]|tr|div)>/gi, "\n").replace(/<br\s*\/?>/gi, "\n")
+              .replace(/<[^>]+>/g, " ").replace(/&nbsp;/g, " ").replace(/&amp;/g, "&").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/[ \t]+/g, " ").replace(/\n\s*\n+/g, "\n").trim();
+            return (steps.articles || []).slice(0, steps.settings.articles).map((a, i) => ({ n: i + 1, title: String(a.title || ""), url: String(a.html_url || ""), text: strip(a.body).slice(0, 3000) }));
+        - name: answer
+          ai:
+            credential: model
+            system: >-
+              You answer a website visitor's question using only the help articles given, numbered. Answer in a few
+              short sentences or steps, in the visitor's language, and put the numbers of the articles you used in
+              brackets, like [1]. If the articles do not answer the question, say only: I could not find that in our
+              help centre. [none]
+            messages: "{{ steps.question.history }}"
+            prompt: '{{ If(CountRows(steps.passages) = 0, "(No articles were found.)", Concat(steps.passages, "Article " & n & ": " & title & Char(10) & text, Char(10) & Char(10))) & Char(10) & Char(10) & "Question: " & steps.question.text }}'
+            temperature: 0
+            max_tokens: 500
+          retry: { attempts: 2, wait: 10s }
+  - name: reply
+    javascript: |
+      if (steps.ticket) return { text: "Thank you - your question is with our team (request #" + steps.ticket.id + "), and they will reply to " + steps.question.email + "." };
+      const said = String((steps.answer || {}).text || "");
+      const unknown = /\[none\]/i.test(said) || !(steps.passages || []).length;
+      if (unknown) return { text: "I could not find that in our help centre. If you leave your email address, our team will get back to you." };
+      const used = [...new Set([...said.matchAll(/\[(\d+)\]/g)].map((m) => Number(m[1])))];
+      const links = (steps.passages || []).filter((p) => used.includes(p.n)).map((p) => "[" + p.n + "] " + p.title + ": " + p.url);
+      return { text: said.trim() + (links.length ? "\n\n" + links.join("\n") : "") };
+  - name: respond
+    respond:
+      body: { text: "{{ steps.reply.text }}" }

@@ -72,8 +72,8 @@ pub(super) fn page(found: &Found, hook: &str, embedded: bool) -> Streamed {
 <header><h1>{title}</h1><button id="new" type="button" title="Start a new conversation">New</button>{close}</header>
 <ol id="messages" aria-live="polite"><li class="bot welcome">{welcome}</li></ol>
 <form id="gate" hidden><label for="password">Password</label><input id="password" type="password" autocomplete="current-password" required><button type="submit">Open</button><p id="gate-note" role="alert"></p></form>
-<form id="ask" autocomplete="off"><label class="hidden" for="text">{placeholder}</label><textarea id="text" rows="1" maxlength="{max}" placeholder="{placeholder}" required></textarea><button type="submit">{send}</button></form>
-<noscript><p class="note">This chat needs JavaScript.</p></noscript>
+<form id="ask" autocomplete="off"><label class="hidden" for="text">{placeholder}</label>{attach}<textarea id="text" rows="1" maxlength="{max}" placeholder="{placeholder}" required></textarea><button type="submit">{send}</button></form>
+<noscript><p class="note">This chat needs JavaScript.</p></noscript>{forgotten}
 </main>"#,
                 hook = escape(hook),
                 password = u8::from(chat.password.is_some()),
@@ -89,6 +89,19 @@ pub(super) fn page(found: &Found, hook: &str, embedded: bool) -> Streamed {
                 welcome = escape(&t.welcome),
                 placeholder = escape(&t.placeholder),
                 send = escape(&t.send),
+                // Keep nothing: the conversation is held in memory only.
+                forgotten = if openduct_flow::keep_values::keeps() {
+                    ""
+                } else {
+                    r#"<p class="note">This conversation is not kept: it is forgotten 30 minutes after the last message, or when the service restarts.</p>"#
+                },
+                // chat during a run: files sent with a message, when the chat takes them.
+                attach = chat.uploads.as_ref().map_or_else(String::new, |u| format!(
+                    r#"<label class="attach" title="Add a file"><span aria-hidden="true">+</span><span class="hidden">Add a file</span><input id="files" type="file" multiple accept="{}" data-max-files="{}" data-max-size="{}"></label><span id="chosen" class="note"></span>"#,
+                    escape(&u.accept),
+                    u.max_files,
+                    u.max_size
+                )),
             ),
         )
     } else {

@@ -59,7 +59,7 @@ pub(super) struct Options {
     pub(super) username: String,
     pub(super) password: Option<String>,
     pub(super) tls: Option<Arc<rustls::ClientConfig>>,
-    /// The address to connect to, when the caller resolved the host to check where it leads. // sql databases
+    /// The address to connect to, when the caller resolved the host to check where it leads.
     pub(super) address: Option<std::net::SocketAddr>,
 }
 

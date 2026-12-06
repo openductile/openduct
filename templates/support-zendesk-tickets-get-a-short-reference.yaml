@@ -1,0 +1,37 @@
+format: 2
+name: Give every new support ticket a short reference the customer can quote
+description: >-
+  Each new Zendesk ticket gets a short reference - REF-7K2Q9D - that is easy to read out on the phone or type in a
+  chat, sent to the customer in a first reply ("your reference is ...") and kept with the ticket's number in a data
+  table. When the customer calls, writes from another address or opens a chat, any workflow (or your own team) finds
+  the ticket by the reference alone, so the two conversations are tied together and nobody asks the customer to
+  explain again. Nothing is sent to a model. Needs: a Zendesk credential called zendesk.
+category: Support
+trigger:
+  zendesk: { when: new_ticket, credential: zendesk }
+# What a test runs on: a ticket as this trigger gives it.
+sample:
+  id: 48213
+  subject: Lamp arrived with a broken shade
+  description: The oak lamp from order 10442 arrived today and the shade is cracked. Can you send a new one?
+  status: new
+  requester_id: 902211
+steps:
+  - name: reference
+    set:
+      # Letters and digits that cannot be mistaken for each other (no 0/O, 1/I/L).
+      code: >-
+        {{ "REF-" & Concat(ForAll(Sequence(6) As n, Mid("23456789ABCDEFGHJKMNPQRSTUVWXYZ",
+        Mod(hex2dec(Mid(sha256(Text(id) & ":" & Text(n)), 1, 6)), 31) + 1, 1)), Value, "") }}
+  - name: kept
+    table: { name: ticket_references, action: upsert, key: ticket, row: { ticket: "{{ id }}", reference: "{{ steps.reference.code }}", subject: "{{ subject }}" } }
+  - name: told
+    zendesk:
+      action: answer_ticket
+      credential: zendesk
+      ticket_id: "{{ id }}"
+      public: true
+      text: >-
+        {{ "Thank you - we have your request about """ & subject & """. Your reference is " & steps.reference.code &
+        ". If you call us or write from another address, just quote it and we will find your request straight away." }}
+    retry: { attempts: 3, wait: 30s }

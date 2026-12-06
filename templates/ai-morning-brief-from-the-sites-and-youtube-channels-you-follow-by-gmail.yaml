@@ -1,0 +1,74 @@
+format: 2
+name: A morning brief from the sites and YouTube channels you follow, by Gmail
+description: >-
+  Every weekday morning the new posts and videos from the sites, blogs and YouTube channels on your list - anything
+  with an RSS or Atom feed, and any YouTube channel by its id - are gathered from the last day (on Mondays, since Friday's brief). A model groups them by
+  topic and writes two lines on each - what it is and why it may matter to you - with its link, so you read one email
+  instead of opening twenty tabs. Up to 30 items, the newest first; a source that cannot be read that morning is
+  passed by and named at the end, and a morning with nothing new sends nothing. Only the items' titles, links and
+  their own short summaries go to the model. Needs: an AI credential called model and a Gmail sign-in called gmail.
+category: AI
+trigger:
+  schedule: { every: weekday, at: "07:30", timezone: Europe/Berlin }
+sample:
+  scheduled_at: "2026-12-04T06:30:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the sources (a site's or blog's feed address - a page that offers a feed works too -
+      # or a YouTube channel's feed, https://www.youtube.com/feeds/videos.xml?channel_id= and the channel's id), what
+      # you care about, and where the brief goes.
+      sources: >-
+        {{ [{name: "Shop trade news", url: "https://news.shop.example/feed.xml"},
+            {name: "A retail blog", url: "https://blog.example.com/rss"},
+            {name: "A YouTube channel", url: "https://www.youtube.com/feeds/videos.xml?channel_id=UC0000000000000000000000"}] }}
+      interests: '{{ "running a small online shop: payments, shipping, marketing and the tools for them" }}'
+      to: '{{ "you@example.com" }}'
+  - name: each_source
+    for_each:
+      items: '{{ steps.settings.sources }}'
+      steps:
+        - name: read
+          web: { action: feed, url: "{{ item.url }}", max_items: 20 }
+          on_error: continue
+          retry: { attempts: 2, wait: 30s }
+        - name: from_source
+          set:
+            name: '{{ item.name }}'
+            failed: '{{ Not(IsBlank(steps.read.error)) }}'
+            items: >-
+              {{ ForAll(Filter(Coalesce(steps.read.items, []) As i, And(Not(IsBlank(i.link)), Not(IsBlank(i.date)))) As j,
+              {title: Coalesce(j.title, "(no title)"), link: j.link, date: j.date, source: item.name,
+               summary: Left(regex_replace(Coalesce(j.summary, ""), "\s+", " "), 300)}) }}
+  # The last day's items (on Mondays, since Friday's brief), the newest first.
+  - name: gathered
+    set:
+      items: >-
+        {{ FirstN(Sort(Filter(Flatten(ForAll(steps.each_source As s, s.from_source.items)) As k,
+        diff_time(Now(), k.date, "hours") <= If(weekday(Now(), "Europe/Berlin") = 2, 74, 26)), parse_time(date), "desc"), 30) }}
+      unread: '{{ Concat(Filter(ForAll(steps.each_source As s, s.from_source) As f, f.failed = true), name, ", ") }}'
+  - where: '{{ CountRows(steps.gathered.items) > 0 }}'
+  - name: list
+    set:
+      text: '{{ Concat(steps.gathered.items, "- " & title & " (" & source & ")" & Char(10) & "  " & link & If(IsBlank(summary), "", Char(10) & "  " & summary), Char(10)) }}'
+  - name: brief
+    ai:
+      credential: model
+      system: >-
+        You write a short morning brief for one reader. Group the items given by topic (three to six topics, each a
+        short heading). Under each, one entry per item: its title, then two short lines - what it is, and why it may
+        matter to a reader interested in the interests given - then its link on a line of its own. Use only what the
+        items say. Plain text, no Markdown symbols other than "- " for entries. Nothing before or after.
+      prompt: '{{ "The reader is interested in: " & steps.settings.interests & Char(10) & Char(10) & "The items:" & Char(10) & steps.list.text }}'
+      max_tokens: 2000
+    retry: { attempts: 2, wait: 30s }
+  - name: send
+    gmail:
+      action: send_email
+      credential: gmail
+      to: '{{ steps.settings.to }}'
+      subject: '{{ "Your morning brief - " & format_time(Now(), "%A %d %B", "Europe/Berlin") & " (" & CountRows(steps.gathered.items) & " new)" }}'
+      text: >-
+        {{ steps.brief.text & If(IsBlank(steps.gathered.unread), "", Char(10) & Char(10) & "Not read this morning: " &
+        steps.gathered.unread) }}
+    retry: { attempts: 3, wait: 30s }

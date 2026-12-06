@@ -1,0 +1,407 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Instantly: hosts, paths and fields from Instantly's API description, https://api.instantly.ai/openapi/api_v2.json
+# (API v2, version 2.0.0, OpenAPI 3.1; fetched 2026-11-28), and for the trigger its guide to webhook events,
+# https://developer.instantly.ai/guides/webhook-events (read 2026-11-28). They state no licence, so the labels and
+# descriptions here are our own words. Written by hand.
+app: instantly
+name: Instantly
+category: email
+description: Cold email campaigns in Instantly - their leads, the replies in the inbox, and the sending accounts.
+docs: https://developer.instantly.ai
+hosts: [api.instantly.ai]
+base_url: https://api.instantly.ai/api/v2
+sign_in:
+  - id: instantly
+    label: An API key
+    fields:
+      - { name: api_key, label: "The API key (an API v2 key, with the scopes the actions need)", secret: true }
+    headers: { Authorization: "Bearer {{ credential.api_key }}" }
+error: "status < 400 || type(value) != map ? null : (has(value.message) ? string(value.message) : (has(value.error) ? string(value.error) : null))"
+actions:
+  list_campaigns:
+    label: List campaigns
+    description: >-
+      The workspace's campaigns, newest first - all, by name, or of one status (0 draft, 1 active, 2 paused, 3
+      completed, 4 running subsequences).
+    method: GET
+    path: /campaigns
+    inputs:
+      - { name: search, label: "Only those whose name holds this" }
+      - { name: status, label: "Only this status: 0 draft, 1 active, 2 paused, 3 completed, 4 running subsequences" }
+    query: { search: "{{ input.search }}", status: "{{ input.status }}", limit: "100" }
+    items: value.items
+    next: &next "has(value.next_starting_after) && value.next_starting_after != null && value.next_starting_after != '' ? {'starting_after': value.next_starting_after} : null"
+    output: &campaign { id: text, name: text, status: number, timestamp_created: text, timestamp_updated: text, campaign_schedule: record, sequences: list, email_list: list, daily_limit: number, stop_on_reply: boolean, link_tracking: boolean, open_tracking: boolean, not_sending_status: number }
+  get_campaign:
+    label: Look up a campaign
+    description: One campaign with its status, schedule, sending accounts and the steps of its sequence.
+    method: GET
+    path: "/campaigns/{{ input.campaign_id }}"
+    inputs: [{ name: campaign_id, label: "The campaign's id", required: true }]
+    output: *campaign
+  activate_campaign:
+    label: Start a campaign
+    description: A campaign set running, or resumed after a pause. It needs sending accounts, leads, a sequence and a schedule.
+    write: true
+    method: POST
+    path: "/campaigns/{{ input.campaign_id }}/activate"
+    body: none
+    inputs: [{ name: campaign_id, label: "The campaign's id", required: true }]
+    output: *campaign
+  pause_campaign:
+    label: Pause a campaign
+    description: A running campaign stopped for now; nothing more is sent until it is started again.
+    write: true
+    method: POST
+    path: "/campaigns/{{ input.campaign_id }}/pause"
+    body: none
+    inputs: [{ name: campaign_id, label: "The campaign's id", required: true }]
+    output: *campaign
+  get_campaign_analytics:
+    label: Look up campaigns' figures
+    description: How one campaign did, or every campaign - leads, emails sent, opens, replies, clicks, bounces, unsubscribes and opportunities - between two days if given.
+    method: GET
+    path: /campaigns/analytics
+    inputs:
+      - { name: campaign_id, label: "Only this campaign (every campaign when empty)" }
+      - { name: start_date, label: "From this day (YYYY-MM-DD)" }
+      - { name: end_date, label: "To this day (YYYY-MM-DD)" }
+    query: { id: "{{ input.campaign_id }}", start_date: "{{ input.start_date }}", end_date: "{{ input.end_date }}" }
+    items: value
+    output: { campaign_id: text, campaign_name: text, campaign_status: number, leads_count: number, contacted_count: number, emails_sent_count: number, new_leads_contacted_count: number, open_count: number, open_count_unique: number, reply_count: number, reply_count_unique: number, link_click_count: number, link_click_count_unique: number, bounced_count: number, unsubscribed_count: number, completed_count: number, total_opportunities: number, total_opportunity_value: number }
+  create_lead:
+    label: Add a lead
+    description: One person added to a campaign or to a lead list, with values of your own for the campaign's emails.
+    write: true
+    method: POST
+    path: /leads
+    inputs:
+      - { name: email, label: Email, required: true }
+      - { name: campaign_id, label: "Put them in this campaign (its id), or in a list below" }
+      - { name: list_id, label: "Or in this lead list (its id)" }
+      - { name: first_name, label: First name }
+      - { name: last_name, label: Last name }
+      - { name: company_name, label: Company }
+      - { name: job_title, label: Job title }
+      - { name: phone, label: Phone }
+      - { name: website, label: Website }
+      - { name: personalization, label: "A line written for this person" }
+      - { name: custom_variables, label: "Values of your own for the emails (as JSON), such as {\"city\": \"Lisbon\"}", kind: record }
+      - { name: skip_if_in_workspace, label: "Skip them if the workspace already has them anywhere", kind: boolean }
+      - { name: skip_if_in_campaign, label: "Skip them if they are in the campaign already", kind: boolean }
+      - { name: verify_leads_on_import, label: "Check the email can be delivered (uses credits)", kind: boolean }
+    send:
+      email: "{{ input.email }}"
+      campaign: "{{ input.campaign_id }}"
+      list_id: "{{ input.list_id }}"
+      first_name: "{{ input.first_name }}"
+      last_name: "{{ input.last_name }}"
+      company_name: "{{ input.company_name }}"
+      job_title: "{{ input.job_title }}"
+      phone: "{{ input.phone }}"
+      website: "{{ input.website }}"
+      personalization: "{{ input.personalization }}"
+      custom_variables: "{{ input.custom_variables }}"
+      skip_if_in_workspace: "{{ input.skip_if_in_workspace }}"
+      skip_if_in_campaign: "{{ input.skip_if_in_campaign }}"
+      verify_leads_on_import: "{{ input.verify_leads_on_import }}"
+    output: &lead { id: text, email: text, first_name: text, last_name: text, company_name: text, company_domain: text, job_title: text, phone: text, website: text, personalization: text, campaign: text, list_id: text, status: number, lt_interest_status: number, verification_status: number, email_open_count: number, email_reply_count: number, email_click_count: number, timestamp_created: text, timestamp_updated: text, timestamp_last_contact: text, timestamp_last_reply: text, payload: record }
+  add_leads:
+    label: Add several leads
+    description: Many people added at once to a campaign or to a lead list. The result counts who was added, who was already there and whose email was not valid.
+    write: true
+    method: POST
+    path: /leads/add
+    inputs:
+      - name: leads
+        label: "The people (as JSON), each with email and any of first_name, last_name, company_name, job_title, phone, website, personalization, custom_variables"
+        kind: list
+        required: true
+      - { name: campaign_id, label: "Put them in this campaign (its id), or in a list below" }
+      - { name: list_id, label: "Or in this lead list (its id)" }
+      - { name: skip_if_in_workspace, label: "Skip those the workspace already has anywhere", kind: boolean }
+      - { name: skip_if_in_campaign, label: "Skip those in the campaign already", kind: boolean }
+      - { name: skip_if_in_list, label: "Skip those in the list already", kind: boolean }
+      - { name: verify_leads_on_import, label: "Check the emails can be delivered (uses credits)", kind: boolean }
+    send:
+      leads: "{{ input.leads }}"
+      campaign_id: "{{ input.campaign_id }}"
+      list_id: "{{ input.list_id }}"
+      skip_if_in_workspace: "{{ input.skip_if_in_workspace }}"
+      skip_if_in_campaign: "{{ input.skip_if_in_campaign }}"
+      skip_if_in_list: "{{ input.skip_if_in_list }}"
+      verify_leads_on_import: "{{ input.verify_leads_on_import }}"
+    output: { status: text, total_sent: number, leads_uploaded: number, in_blocklist: number, duplicated_leads: number, skipped_count: number, invalid_email_count: number, incomplete_count: number, duplicate_email_count: number, remaining_in_plan: number, created_leads: list }
+  list_leads:
+    label: Find leads
+    description: The leads of a campaign or a list, or those that fit some words or exact emails.
+    method: POST
+    path: /leads/list
+    inputs:
+      - { name: campaign_id, label: "Only in this campaign (its id)" }
+      - { name: list_id, label: "Only in this lead list (its id)" }
+      - { name: search, label: "Words in their email, name, company or job title" }
+      - { name: contacts, label: "Exactly these emails (a list)", kind: list }
+    send:
+      campaign: "{{ input.campaign_id }}"
+      list_id: "{{ input.list_id }}"
+      search: "{{ input.search }}"
+      contacts: "{{ input.contacts }}"
+      limit: 100
+    items: value.items
+    next: *next
+    page_in: body
+    max_pages: 50
+    output: *lead
+  get_lead:
+    label: Look up a lead
+    description: One lead by id, with where they stand in their campaign and how often they opened, replied and clicked.
+    method: GET
+    path: "/leads/{{ input.lead_id }}"
+    inputs: [{ name: lead_id, label: "The lead's id", required: true }]
+    output: *lead
+  update_lead:
+    label: Change a lead
+    description: A lead's name, company, phone, personal line or values of your own changed; what is not given stays as it is.
+    write: true
+    method: PATCH
+    path: "/leads/{{ input.lead_id }}"
+    inputs:
+      - { name: lead_id, label: "The lead's id", required: true }
+      - { name: first_name, label: First name }
+      - { name: last_name, label: Last name }
+      - { name: company_name, label: Company }
+      - { name: job_title, label: Job title }
+      - { name: phone, label: Phone }
+      - { name: website, label: Website }
+      - { name: personalization, label: "A line written for this person" }
+      - { name: custom_variables, label: "Values of your own for the emails (as JSON)", kind: record }
+    send:
+      first_name: "{{ input.first_name }}"
+      last_name: "{{ input.last_name }}"
+      company_name: "{{ input.company_name }}"
+      job_title: "{{ input.job_title }}"
+      phone: "{{ input.phone }}"
+      website: "{{ input.website }}"
+      personalization: "{{ input.personalization }}"
+      custom_variables: "{{ input.custom_variables }}"
+    output: *lead
+  delete_lead:
+    label: Delete a lead
+    description: A lead removed from its campaign or list.
+    write: true
+    method: DELETE
+    path: "/leads/{{ input.lead_id }}"
+    inputs: [{ name: lead_id, label: "The lead's id", required: true }]
+    output: *lead
+  update_lead_interest_status:
+    label: Mark a lead's interest
+    description: >-
+      How interested a lead is, set by their email: 1 interested, 2 meeting booked, 3 meeting completed, 4 won,
+      0 out of office, -1 not interested, -2 wrong person, -3 lost, -4 no show. Instantly takes it in and does it
+      shortly after.
+    write: true
+    method: POST
+    path: /leads/update-interest-status
+    inputs:
+      - { name: lead_email, label: "The lead's email", required: true }
+      - { name: interest_value, label: "The interest, as a number: 1 interested, -1 not interested, 2 meeting booked, 4 won, -3 lost...", kind: number, required: true }
+      - { name: campaign_id, label: "Only in this campaign (its id)" }
+      - { name: list_id, label: "Only in this lead list (its id)" }
+    send:
+      lead_email: "{{ input.lead_email }}"
+      interest_value: "{{ input.interest_value }}"
+      campaign_id: "{{ input.campaign_id }}"
+      list_id: "{{ input.list_id }}"
+    output: { message: text }
+  move_leads:
+    label: Move leads
+    description: Leads moved (or copied) from one campaign or list to another - chosen by id, by email, or all of the place they come from. Instantly does it in the background and answers with the job.
+    write: true
+    method: POST
+    path: /leads/move
+    inputs:
+      - { name: to_campaign_id, label: "Move them to this campaign (its id), or to a list below" }
+      - { name: to_list_id, label: "Or to this lead list (its id)" }
+      - { name: ids, label: "These leads (a list of lead ids)", kind: list }
+      - { name: contacts, label: "Or the leads with these emails (a list)", kind: list }
+      - { name: campaign_id, label: "From this campaign (its id)" }
+      - { name: list_id, label: "From this lead list (its id)" }
+      - { name: copy_leads, label: "Copy them, leaving them where they are too", kind: boolean }
+      - { name: check_duplicates, label: "Skip those already in the place they go to", kind: boolean }
+    send:
+      to_campaign_id: "{{ input.to_campaign_id }}"
+      to_list_id: "{{ input.to_list_id }}"
+      ids: "{{ input.ids }}"
+      contacts: "{{ input.contacts }}"
+      campaign: "{{ input.campaign_id }}"
+      list_id: "{{ input.list_id }}"
+      copy_leads: "{{ input.copy_leads }}"
+      check_duplicates: "{{ input.check_duplicates }}"
+    output: { id: text, type: text, status: text, progress: number, entity_id: text, entity_type: text, data: record, created_at: text, updated_at: text }
+  list_lead_lists:
+    label: List lead lists
+    description: The workspace's lead lists - people kept outside any campaign - all, or by name.
+    method: GET
+    path: /lead-lists
+    inputs: [{ name: search, label: "Only those whose name holds this" }]
+    query: { search: "{{ input.search }}", limit: "100" }
+    items: value.items
+    next: *next
+    output: &lead_list { id: text, name: text, organization_id: text, has_enrichment_task: boolean, owned_by: text, timestamp_created: text }
+  create_lead_list:
+    label: Add a lead list
+    description: A new, empty lead list.
+    write: true
+    method: POST
+    path: /lead-lists
+    inputs: [{ name: name, label: "The list's name", required: true }]
+    send: { name: "{{ input.name }}" }
+    output: *lead_list
+  list_emails:
+    label: List emails
+    description: The emails of the workspace's inbox, newest first - all, the replies received, those of one lead or campaign, or the unread ones.
+    method: GET
+    path: /emails
+    inputs:
+      - { name: email_type, label: "Only: received (replies), sent or manual" }
+      - { name: lead, label: "Only with this lead (their email)" }
+      - { name: campaign_id, label: "Only of this campaign (its id)" }
+      - { name: eaccount, label: "Only through this sending account (its email)" }
+      - { name: is_unread, label: "Only the unread ones", kind: boolean }
+      - { name: search, label: "A lead's email, or thread: and a thread's id" }
+      - { name: min_timestamp_created, label: "Only since (ISO 8601)" }
+      - { name: latest_of_thread, label: "Only the latest email of each conversation", kind: boolean }
+    query:
+      email_type: "{{ input.email_type }}"
+      lead: "{{ input.lead }}"
+      campaign_id: "{{ input.campaign_id }}"
+      eaccount: "{{ input.eaccount }}"
+      is_unread: "{{ input.is_unread }}"
+      search: "{{ input.search }}"
+      min_timestamp_created: "{{ input.min_timestamp_created }}"
+      latest_of_thread: "{{ input.latest_of_thread }}"
+      limit: "100"
+    items: value.items
+    next: *next
+    max_pages: 20
+    output: &email { id: text, thread_id: text, message_id: text, subject: text, from_address_email: text, to_address_email_list: text, cc_address_email_list: text, body: record, content_preview: text, lead: text, lead_id: text, campaign_id: text, eaccount: text, ue_type: number, step: text, is_unread: number, is_auto_reply: number, i_status: number, ai_interest_value: number, timestamp_created: text, timestamp_email: text }
+  get_email:
+    label: Look up an email
+    description: One email of the inbox, with its text and HTML, who it is from and to, and the lead and campaign it belongs to.
+    method: GET
+    path: "/emails/{{ input.email_id }}"
+    inputs: [{ name: email_id, label: "The email's id", required: true }]
+    output: *email
+  reply_to_email:
+    label: Reply to an email
+    description: A reply sent in a conversation, from one of the workspace's sending accounts.
+    write: true
+    method: POST
+    path: /emails/reply
+    inputs:
+      - { name: reply_to_uuid, label: "The id of the email to reply to", required: true }
+      - { name: eaccount, label: "The sending account to reply from (its email)", required: true }
+      - { name: subject, label: "Subject, such as Re: Your question", required: true }
+      - { name: html, label: "The reply in HTML (line breaks as <br/>)" }
+      - { name: text, label: "The reply in plain text" }
+      - { name: cc_address_email_list, label: "Copy to (emails, with commas)" }
+      - { name: bcc_address_email_list, label: "Blind copy to (emails, with commas)" }
+    send:
+      reply_to_uuid: "{{ input.reply_to_uuid }}"
+      eaccount: "{{ input.eaccount }}"
+      subject: "{{ input.subject }}"
+      body: { html: "{{ input.html }}", text: "{{ input.text }}" }
+      cc_address_email_list: "{{ input.cc_address_email_list }}"
+      bcc_address_email_list: "{{ input.bcc_address_email_list }}"
+    output: *email
+  count_unread_emails:
+    label: Count unread emails
+    description: How many emails in the workspace's inbox have not been read.
+    method: GET
+    path: /emails/unread/count
+    output: { count: number }
+  mark_thread_as_read:
+    label: Mark a conversation as read
+    description: Every email of one conversation marked as read.
+    write: true
+    method: POST
+    path: "/emails/threads/{{ input.thread_id }}/mark-as-read"
+    body: none
+    inputs: [{ name: thread_id, label: "The conversation's (thread's) id", required: true }]
+    output: { success: boolean }
+  list_accounts:
+    label: List sending accounts
+    description: The email accounts the workspace sends from - all, by words, or of one status (1 active, 2 paused, -1 connection error, -2 soft bounce error, -3 sending error).
+    method: GET
+    path: /accounts
+    inputs:
+      - { name: search, label: "Only those whose email holds this" }
+      - { name: status, label: "Only this status: 1 active, 2 paused, -1 connection error, -2 soft bounce error, -3 sending error" }
+    query: { search: "{{ input.search }}", status: "{{ input.status }}", limit: "100" }
+    items: value.items
+    next: *next
+    output: &account { email: text, first_name: text, last_name: text, status: number, warmup_status: number, stat_warmup_score: number, daily_limit: number, sending_gap: number, provider_code: number, setup_pending: boolean, is_managed_account: boolean, tracking_domain_name: text, tracking_domain_status: text, status_message: record, timestamp_created: text, timestamp_updated: text }
+  get_account:
+    label: Look up a sending account
+    description: One sending account by its email, with its status, daily limit and warm-up score.
+    method: GET
+    path: "/accounts/{{ input.email }}"
+    inputs: [{ name: email, label: "The account's email", required: true }]
+    output: *account
+  pause_account:
+    label: Pause a sending account
+    description: A sending account stopped for now, so no campaign sends through it.
+    write: true
+    method: POST
+    path: "/accounts/{{ input.email }}/pause"
+    body: none
+    inputs: [{ name: email, label: "The account's email", required: true }]
+    output: *account
+  resume_account:
+    label: Resume a sending account
+    description: A paused sending account put back to work.
+    write: true
+    method: POST
+    path: "/accounts/{{ input.email }}/resume"
+    body: none
+    inputs: [{ name: email, label: "The account's email", required: true }]
+    output: *account
+  add_to_block_list:
+    label: Add to the block list
+    description: An email address, or a whole domain, that no campaign of the workspace may write to.
+    write: true
+    method: POST
+    path: /block-lists-entries
+    inputs: [{ name: value, label: "The email or domain to block", required: true }]
+    send: { bl_value: "{{ input.value }}" }
+    output: { id: text, bl_value: text, is_domain: boolean, organization_id: text, timestamp_created: text }
+triggers:
+  campaign_event:
+    label: Something happens in a campaign
+    description: >-
+      Each event Instantly sends as it happens - a reply received (unless another event is named), an email sent,
+      opened, clicked or bounced, a lead who unsubscribes or is marked interested. Turning the workflow on adds a
+      webhook to the workspace that carries a secret of the workflow's own in a header, and turning it off removes it.
+    inputs:
+      - name: event_type
+        label: "Which: reply_received (when empty), email_sent, email_opened, email_link_clicked, email_bounced, lead_unsubscribed, campaign_completed, account_error, lead_neutral, lead_interested, lead_not_interested, or all_events"
+      - { name: campaign_id, label: "Only in this campaign (its id); every campaign when empty" }
+    webhook:
+      # Instantly's deliveries are not signed; the webhook is made with a header of our own that carries the secret.
+      signature: { header: x-openduct-token, algorithm: token }
+      secret: webhook_secret
+      id: "value.event_type + '|' + value.timestamp + '|' + (has(value.lead_email) ? string(value.lead_email) : '') + '|' + (has(value.campaign_id) ? string(value.campaign_id) : '')"
+      register:
+        - method: POST
+          path: /webhooks
+          send:
+            name: "{{ 'OpenDuct workflow ' + input.workflow }}"
+            target_hook_url: "{{ input.address }}"
+            event_type: "{{ input.event_type == null ? 'reply_received' : input.event_type }}"
+            campaign: "{{ input.campaign_id }}"
+            headers: { X-OpenDuct-Token: "{{ input.secret }}" }
+      keep: { webhook_secret: input.secret, webhook_id: value.id }
+      unregister:
+        - { method: DELETE, path: "/webhooks/{{ input.registered.webhook_id }}" }

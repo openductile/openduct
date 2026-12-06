@@ -1,0 +1,114 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Google Merchant Center: written by hand from Google's Merchant API v1 - the successor of the Content API for Shopping,
+# which reached its sunset on 2026-08-18 (https://developers.google.com/merchant/api/latest-updates) - read 2026-12-04:
+# the products sub-API's discovery document (https://merchantapi.googleapis.com/$discovery/rest?version=products_v1,
+# revision 20261202), the guides "Make frequent updates to your products" (updated 2026-12-02) and the compatibility
+# overview (developer registration of the Cloud project): Google's OAuth with the scope content, GET
+# /products/v1/accounts/{account}/products (pageSize up to 1000, nextPageToken), GET .../products/{product} with the
+# product named content_language~feed_label~offer_id as unpadded base64url, the Product's productAttributes (title,
+# link, price {amountMicros, currencyCode}, availability IN_STOCK, OUT_OF_STOCK, PREORDER, LIMITED_AVAILABILITY,
+# BACKORDER) and productStatus (itemLevelIssues with code, severity NOT_IMPACTED, DEMOTED or DISAPPROVED,
+# description, detail, attribute, applicableCountries, reportingContext), and PATCH .../productInputs/{product} with
+# updateMask productAttributes.price,productAttributes.availability and the API data source the product came from.
+# Labels and descriptions are our own words.
+format: 2
+app: google_merchant_center
+name: Google Merchant Center
+category: e-commerce
+description: "Products in Google Merchant Center with Google's verdict on each - approved, demoted or turned down, and why - and the price and stock of products sent through the API kept up to date."
+docs: https://developers.google.com/merchant/api/reference/rest
+hosts: [merchantapi.googleapis.com]
+base_url: https://merchantapi.googleapis.com/products/v1
+sign_in:
+  - id: google_merchant_center
+    label: Sign in with Google (Merchant Center)
+    oauth2:
+      authorize: https://accounts.google.com/o/oauth2/v2/auth
+      token: https://oauth2.googleapis.com/token
+      scopes: [https://www.googleapis.com/auth/content]
+      extra: { access_type: offline, prompt: consent }
+    headers:
+      Authorization: "Bearer {{ credential.access_token }}"
+error: "type(value) == map && has(value.error) && has(value.error.message) ? string(value.error.message) : null"
+default_action: list_products
+actions:
+  list_products:
+    label: List products and their issues
+    description: >-
+      Every product of a Merchant Center account as Google shows it, each with its offer id, title, link, price,
+      availability, and the issues Google found - each with how bad it is (DISAPPROVED turns the product down), what
+      it says, where, and on which attribute - and whether it is turned down anywhere.
+    method: GET
+    path: "/accounts/{{ input.account_id }}/products"
+    query: { pageSize: "1000" }
+    inputs:
+      - { name: account_id, label: "The Merchant Center account's id (the number at the top of Merchant Center)", required: true }
+    items: &products >-
+      (has(value.products) ? value.products : []).map(p, {'offer_id': p.offerId, 'name': p.name,
+        'title': has(p.productAttributes.title) ? p.productAttributes.title : '',
+        'link': has(p.productAttributes.link) ? p.productAttributes.link : '',
+        'price': has(p.productAttributes.price) ? double(p.productAttributes.price.amountMicros) / 1000000.0 : null,
+        'currency': has(p.productAttributes.price) ? p.productAttributes.price.currencyCode : '',
+        'availability': has(p.productAttributes.availability) ? p.productAttributes.availability : '',
+        'content_language': p.contentLanguage, 'feed_label': p.feedLabel, 'data_source': p.dataSource,
+        'issues': has(p.productStatus) && has(p.productStatus.itemLevelIssues) ? p.productStatus.itemLevelIssues : [],
+        'disapproved': has(p.productStatus) && has(p.productStatus.itemLevelIssues) && p.productStatus.itemLevelIssues.exists(i, has(i.severity) && i.severity == 'DISAPPROVED')})
+    next: "has(value.nextPageToken) && value.nextPageToken != '' ? {'pageToken': value.nextPageToken} : null"
+    max_pages: 20
+    output: &product { offer_id: text, name: text, title: text, link: text, price: number, currency: text, availability: text, content_language: text, feed_label: text, data_source: text, issues: list, disapproved: boolean }
+  get_product:
+    label: Get a product
+    description: "One product by its offer id, language and feed label, with its price, availability and issues."
+    method: GET
+    path: >-
+      /accounts/{{ input.account_id }}/products/{{ regex_replace(regex_replace(regex_replace(Base64Encode(Lower(input.language) & "~" & input.feed_label & "~" & input.offer_id), "[+]", "-"), "[/]", "_"), "=+$", "") }}
+    inputs:
+      - { name: account_id, label: "The Merchant Center account's id", required: true }
+      - { name: offer_id, label: "The product's offer id (your SKU or id for it)", required: true }
+      - { name: language, label: "Its language: en, de ...", required: true }
+      - { name: feed_label, label: "Its feed label, often a country: US, DE ...", required: true }
+    result: >-
+      {'offer_id': value.offerId, 'name': value.name,
+       'title': has(value.productAttributes.title) ? value.productAttributes.title : '',
+       'link': has(value.productAttributes.link) ? value.productAttributes.link : '',
+       'price': has(value.productAttributes.price) ? double(value.productAttributes.price.amountMicros) / 1000000.0 : null,
+       'currency': has(value.productAttributes.price) ? value.productAttributes.price.currencyCode : '',
+       'availability': has(value.productAttributes.availability) ? value.productAttributes.availability : '',
+       'content_language': value.contentLanguage, 'feed_label': value.feedLabel, 'data_source': value.dataSource,
+       'issues': has(value.productStatus) && has(value.productStatus.itemLevelIssues) ? value.productStatus.itemLevelIssues : [],
+       'disapproved': has(value.productStatus) && has(value.productStatus.itemLevelIssues) && value.productStatus.itemLevelIssues.exists(i, has(i.severity) && i.severity == 'DISAPPROVED')}
+    output: *product
+  update_price_and_stock:
+    label: Change a product's price and stock
+    description: >-
+      A product's price, its availability (in stock, out of stock, preorder, backorder), or both, in the API data
+      source it was sent through; the other attributes stay. Google shows the change within minutes.
+    write: true
+    method: PATCH
+    path: >-
+      /accounts/{{ input.account_id }}/productInputs/{{ regex_replace(regex_replace(regex_replace(Base64Encode(Lower(input.language) & "~" & input.feed_label & "~" & input.offer_id), "[+]", "-"), "[/]", "_"), "=+$", "") }}
+    query:
+      updateMask: >-
+        {{ Concat(Filter(["productAttributes.price", "productAttributes.availability"],
+             If(Value = "productAttributes.price", Not(IsBlank(input.price)), Not(IsBlank(input.availability)))), Value, ",") }}
+      dataSource: "accounts/{{ input.account_id }}/dataSources/{{ input.data_source_id }}"
+    inputs:
+      - { name: account_id, label: "The Merchant Center account's id", required: true }
+      - { name: data_source_id, label: "The id of the API data source the product was sent through", required: true }
+      - { name: offer_id, label: "The product's offer id", required: true }
+      - { name: language, label: "Its language: en, de ...", required: true }
+      - { name: feed_label, label: "Its feed label: US, DE ...", required: true }
+      - { name: price, label: "Its price, such as 149.00", kind: number }
+      - { name: currency, label: "The price's currency, such as EUR" }
+      - { name: availability, label: "in_stock, out_of_stock, preorder, limited_availability or backorder" }
+    send:
+      productAttributes:
+        price: '{{ If(IsBlank(input.price), Blank(), { amountMicros: Text(Round(Value(input.price) * 1000000, 0), "0"), currencyCode: Upper(Coalesce(input.currency, "USD")) }) }}'
+        availability: "{{ If(IsBlank(input.availability), Blank(), Upper(input.availability)) }}"
+    result: >-
+      {'offer_id': value.offerId, 'name': value.name,
+       'price': has(value.productAttributes.price) ? double(value.productAttributes.price.amountMicros) / 1000000.0 : null,
+       'currency': has(value.productAttributes.price) ? value.productAttributes.price.currencyCode : '',
+       'availability': has(value.productAttributes.availability) ? value.productAttributes.availability : ''}
+    output: { offer_id: text, name: text, price: number, currency: text, availability: text }

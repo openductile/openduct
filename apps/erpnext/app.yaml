@@ -1,0 +1,142 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# ERPNext: written by hand from the Frappe Framework's REST API reference
+# (https://docs.frappe.io/framework/user/en/api/rest, read 2026-12-04) and the code it describes
+# (frappe/frappe version-15: frappe/api/v1.py, frappe/model/document.py, frappe/utils/response.py; MIT), with the
+# two ERPNext methods named below (frappe/erpnext version-15: erpnext/stock/utils.py scan_barcode,
+# erpnext/accounts/doctype/payment_entry/payment_entry.py get_payment_entry; GPL-3.0).
+format: 2
+app: erpnext
+name: ERPNext
+category: business
+description: Items, stock, customers, sales orders, invoices and payments - any record of an ERPNext site, on Frappe Cloud or your own server.
+docs: https://docs.frappe.io/framework/user/en/api/rest
+base_url_field: url
+sign_in:
+  - id: erpnext
+    label: An API key and secret
+    fields:
+      - { name: url, label: "The site's address, such as https://erp.example.com or https://mycompany.frappe.cloud" }
+      - { name: api_key, label: "The API key (your user, Settings, API Access, Generate Keys)" }
+      - { name: api_secret, label: "The API secret (shown once, when the keys are made)", secret: true }
+    headers:
+      Authorization: "token {{ credential.api_key }}:{{ credential.api_secret }}"
+      Accept: application/json
+# Frappe says what went wrong in exception (the error's last line, to a system user) or, at least, exc_type.
+error: >-
+  status < 400 ? null
+  : (type(value) == map && 'exception' in value && value.exception != '' ? value.exception
+  : (type(value) == map && 'exc_type' in value ? value.exc_type : null))
+default_action: create_record
+actions:
+  find_records:
+    label: Find records
+    description: >-
+      The records of a kind (a DocType, such as Item, Customer, Sales Invoice) that filters hold for, with the fields
+      named, in an order; every page.
+    method: GET
+    path: "/api/resource/{{ input.doctype }}"
+    inputs:
+      - &doctype { name: doctype, label: "Which kind of record: its DocType, such as Customer, Item, Sales Order, Sales Invoice", required: true }
+      - { name: filters, label: "Only those: a list of [field, operator, value], such as [[\"status\", \"=\", \"Overdue\"]] (all when empty)", kind: list }
+      - { name: fields, label: "Which fields, separated by commas, such as name, customer, due_date (only the name when empty)" }
+      - { name: order_by, label: "In what order, such as due_date asc" }
+    query:
+      filters: "{{ If(IsBlank(input.filters), Blank(), to_json(input.filters)) }}"
+      fields: '{{ If(IsBlank(input.fields), Blank(), to_json(ForAll(Split(input.fields, ",") As f, Trim(f)))) }}'
+      order_by: "{{ input.order_by }}"
+      limit_page_length: "100"
+    items: value.data
+    next: "size(value.data) < 100 ? null : {'limit_start': string((page == null || !('limit_start' in page) ? 0 : int(page.limit_start)) + 100)}"
+    max_pages: 20
+    output: { name: text, owner: text, creation: text, modified: text, docstatus: number }
+  get_record:
+    label: Look up a record
+    description: One record, by its kind and its name (its id, such as SINV-2026-00042), with its tables of lines.
+    method: GET
+    path: "/api/resource/{{ input.doctype }}/{{ input.name }}"
+    inputs:
+      - *doctype
+      - &name { name: name, label: "Its name, such as SINV-2026-00042", required: true }
+    result: value.data
+    output: &record { name: text, doctype: text, owner: text, creation: text, modified: text, docstatus: number }
+  create_record:
+    label: Add a record
+    description: >-
+      A new record of a kind, with its fields (and its lines, as lists of records). Kept as a draft, or submitted in
+      the same request when it is a kind that is submitted (a stock entry, an order, an invoice, a payment).
+    write: true
+    method: POST
+    path: "/api/resource/{{ input.doctype }}"
+    inputs:
+      - *doctype
+      - { name: fields, label: "Its fields, as a record (such as customer: Ana's Bakery, items: [...])", required: true, kind: record }
+      - &submit { name: submit, label: "Submit it (true), rather than keep it as a draft", kind: boolean }
+    send: '{{ If(input.submit = true, Patch(input.fields, { docstatus: 1 }), input.fields) }}'
+    result: value.data
+    output: *record
+  update_record:
+    label: Change a record
+    description: Fields of a record given new values, the others left as they are; a draft can be submitted with it.
+    write: true
+    method: PUT
+    path: "/api/resource/{{ input.doctype }}/{{ input.name }}"
+    inputs:
+      - *doctype
+      - *name
+      - { name: fields, label: "The fields' new values, as a record", kind: record }
+      - *submit
+    send: >-
+      {{ If(input.submit = true, Patch(If(IsBlank(input.fields), {}, input.fields), { docstatus: 1 }), If(IsBlank(input.fields), {}, input.fields)) }}
+    result: value.data
+    output: *record
+  scan_barcode:
+    label: Find an item by a barcode
+    description: >-
+      The item a scanned code belongs to - an item's barcode, a serial number or a batch - with its unit; nothing
+      when the code is unknown.
+    method: GET
+    path: /api/method/erpnext.stock.utils.scan_barcode
+    inputs:
+      - { name: code, label: "The code scanned", required: true }
+    query: { search_value: "{{ input.code }}" }
+    result: "has(value.message) && type(value.message) == map ? value.message : {}"
+    output: { item_code: text, barcode: text, uom: text, serial_no: text, batch_no: text, has_batch_no: boolean, has_serial_no: boolean }
+  draft_payment:
+    label: Draft a payment for an invoice
+    description: >-
+      A payment entry worked out by ERPNext for an invoice or order - the party, the accounts and the invoice's
+      outstanding amount (or the amount given) - not yet saved: give it to Add a record to book it.
+    method: GET
+    path: /api/method/erpnext.accounts.doctype.payment_entry.payment_entry.get_payment_entry
+    inputs:
+      - { name: doctype, label: "What is paid: Sales Invoice (the default), Purchase Invoice, Sales Order ..." }
+      - { name: name, label: "Its name, such as SINV-2026-00042", required: true }
+      - { name: amount, label: "The amount paid (the outstanding amount when empty)", kind: number }
+      - { name: bank_account, label: "Into this bank account (its name in ERPNext; the company's default when empty)" }
+      - { name: reference_date, label: "The payment's date, such as 2026-12-04" }
+    query:
+      dt: '{{ If(IsBlank(input.doctype), "Sales Invoice", input.doctype) }}'
+      dn: "{{ input.name }}"
+      party_amount: "{{ input.amount }}"
+      bank_account: "{{ input.bank_account }}"
+      reference_date: "{{ input.reference_date }}"
+    result: value.message
+    output: { doctype: text, payment_type: text, party_type: text, party: text, paid_amount: number, received_amount: number, paid_to: text, paid_from: text, references: list }
+triggers:
+  new_record:
+    label: A new record
+    description: Each record of a kind added - an order, an invoice, a customer - asked for every 5 minutes.
+    inputs:
+      - *doctype
+    poll:
+      method: GET
+      path: "/api/resource/{{ input.doctype }}"
+      query:
+        fields: '["*"]'
+        order_by: creation desc
+        limit_page_length: "100"
+      items: value.data
+      id: item.name
+      newest_first: true
+      every: 5m

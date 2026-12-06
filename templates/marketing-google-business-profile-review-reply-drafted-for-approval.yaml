@@ -1,0 +1,101 @@
+format: 2
+name: Draft a reply to each new Google review, posted once you approve it
+description: >-
+  Google is asked every 15 minutes for new reviews of your business. For each one a reply is drafted by its stars -
+  thanks for four and five, an offer to put things right for three, an apology with a way to reach you for one and
+  two - and you are emailed the review with a link to a page where the draft is ready: change it, then post it to
+  Google or leave the review unanswered. Nothing is posted without you, unless you choose to let thanks for five-star
+  reviews go out at once. Reviews that already have a reply are passed over. Nothing is sent to a model. Needs: a
+  Google Business Profile credential called business_profile (a manager of the location), and a Gmail credential
+  called gmail.
+category: Marketing
+trigger:
+  # Your account's and location's ids (List my accounts and List locations give them).
+  google_business_profile: { when: new_review, credential: business_profile, account_id: "1001", location_id: "2002" }
+# What a test runs on: a review as Google gives it.
+sample:
+  name: accounts/1001/locations/2002/reviews/rv9
+  reviewId: rv9
+  reviewer: { displayName: Maria Lopes, isAnonymous: false }
+  starRating: TWO
+  comment: "We waited 40 minutes for a table we had booked, and nobody said sorry."
+  createTime: "2026-12-03T19:12:00Z"
+  updateTime: "2026-12-03T19:12:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the account and location again (as in the trigger), the business's name, who
+      # replies (signed at the end), where unhappy reviewers can reach you, who is emailed, and whether thanks for
+      # five-star reviews go out without asking.
+      account: '{{ "1001" }}'
+      location: '{{ "2002" }}'
+      business: '{{ "Harbour Kitchen" }}'
+      signed: '{{ "Sam, Harbour Kitchen" }}'
+      contact: '{{ "hello@harbourkitchen.example or 0161 496 0000" }}'
+      manager: '{{ "manager@harbourkitchen.example" }}'
+      auto_thanks: "{{ false }}"
+  - where: "{{ IsBlank(reviewReply) }}"
+  - name: draft
+    javascript: |
+      const stars = { ONE: 1, TWO: 2, THREE: 3, FOUR: 4, FIVE: 5 }[value.starRating] || 0;
+      const r = value.reviewer || {};
+      const first = r.isAnonymous ? "" : String(r.displayName || "").trim().split(/\s+/)[0];
+      const hi = first ? "Hi " + first + ", thank you" : "Thank you";
+      const said = String(value.comment || "").trim() !== "";
+      const s = steps.settings;
+      let text;
+      if (stars >= 4) {
+        text = hi + " for " + (said ? "your kind words" : "the " + stars + " stars") + " - we are so glad you enjoyed " + s.business + ". We look forward to seeing you again soon!";
+      } else if (stars === 3) {
+        text = hi + " for your review" + (said ? " and for telling us what could be better" : "") + ". We want every visit to be a five-star one, so we would love to hear more - please write to us at " + s.contact + ".";
+      } else {
+        text = hi + " for taking the time to tell us, and we are sorry " + (said ? "for what happened" : "your visit fell short") + " - this is not what we want for anyone at " + s.business + ". Please get in touch at " + s.contact + " so we can put it right.";
+      }
+      return { stars, kind: stars >= 4 ? "thanks" : stars === 3 ? "follow-up" : "apology", text: text + "\n\n" + s.signed, who: r.isAnonymous ? "A Google user" : r.displayName || "A Google user" };
+  - name: way
+    if:
+      when: '{{ And(steps.settings.auto_thanks, steps.draft.stars = 5) }}'
+      then:
+        - name: thanked
+          google_business_profile:
+            action: reply_to_review
+            credential: business_profile
+            account_id: "{{ steps.settings.account }}"
+            location_id: "{{ steps.settings.location }}"
+            review_id: "{{ reviewId }}"
+            comment: "{{ steps.draft.text }}"
+          retry: { attempts: 3, wait: 1m }
+      else:
+        - name: tell
+          gmail:
+            action: send_email
+            credential: gmail
+            to: "{{ steps.settings.manager }}"
+            subject: '{{ "New " & steps.draft.stars & "-star review from " & steps.draft.who & " - a reply is ready" }}'
+            text: >-
+              {{ steps.draft.who & " gave " & steps.settings.business & " " & steps.draft.stars & " stars:" & Char(10) & Char(10) &
+                 If(IsBlank(comment), "(no comment)", comment) & Char(10) & Char(10) &
+                 "A reply is drafted. Change it and post it, or leave the review unanswered, here (the link works once): " & links.decide }}
+          retry: { attempts: 3, wait: 1m }
+        - name: decide
+          form:
+            title: '{{ "Reply to " & steps.draft.who & "''s " & steps.draft.stars & "-star review" }}'
+            description: '{{ If(IsBlank(comment), "(no comment)", comment) }}'
+            fields:
+              - { name: reply, label: "The reply, as it will show on Google", type: long_text, required: true, max_length: 4000, default: "{{ steps.draft.text }}" }
+              - { name: choice, label: "Post it?", type: dropdown, required: true, options: [Post this reply, "Don't reply"], default: Post this reply }
+            timeout: 14d
+            on_timeout: continue
+        - name: answered
+          if:
+            when: '{{ And(Not(Coalesce(steps.decide.timed_out, false)), steps.decide.choice = "Post this reply") }}'
+            then:
+              - name: posted
+                google_business_profile:
+                  action: reply_to_review
+                  credential: business_profile
+                  account_id: "{{ steps.settings.account }}"
+                  location_id: "{{ steps.settings.location }}"
+                  review_id: "{{ reviewId }}"
+                  comment: "{{ steps.decide.reply }}"
+                retry: { attempts: 3, wait: 1m }

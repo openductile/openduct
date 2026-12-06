@@ -1,0 +1,45 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# AFFiNE: written by hand from AFFiNE's MCP integration page, https://affine.pro/mcp (read 2026-12-04): a workspace's
+# MCP server at <server>/api/workspaces/<workspace-id>/mcp (Streamable HTTP), a bearer credential made under
+# Settings → Integrations → MCP Server, and its tools doc_search and read_document. The tools' arguments and answers
+# are from AFFiNE's own server code (github.com/toeverything/AFFiNE, packages/backend/server/src/plugins/copilot/mcp/
+# provider.ts, read 2026-12-04): read_document {docId} answers the document as Markdown; doc_search {query,
+# doc_ids (up to 50), limit (1 to 20)} answers {retrieval_mode, degraded_reason, hits: [{doc_id, title, excerpt,
+# ...}]}. Its write tools are only on AFFiNE's development and canary servers, so they are not here.
+format: 2
+app: affine
+name: AFFiNE
+category: documents
+description: "Documents in an AFFiNE workspace, through its MCP server: searched by words and meaning, and read whole as Markdown."
+docs: https://affine.pro/mcp
+# AFFiNE Cloud only: an app's MCP server must be on its own hosts, so a self-hosted AFFiNE's address cannot be given.
+hosts: [app.affine.pro]
+base_url: "https://app.affine.pro/api/workspaces/{{ credential.workspace_id }}/mcp"
+sign_in:
+  - id: affine
+    label: "The workspace's MCP address and a credential"
+    fields:
+      - { name: workspace_id, label: "The workspace's id (in its address after /workspace/, and in Settings → Integrations → MCP Server)" }
+      - { name: token, label: "An MCP credential (aff_mcp_v1...), read only is enough", secret: true }
+    headers: { Authorization: "Bearer {{ credential.token }}" }
+actions:
+  search_documents:
+    label: Search documents
+    description: "Passages of the workspace's documents (whiteboards' text included) that match the words or meaning given, each with its document's id and title; at most 20, only within the documents named when given."
+    mcp: doc_search
+    inputs:
+      - { name: query, label: "What to look for", required: true }
+      - { name: doc_ids, label: "Only these documents (their ids, at most 50)", kind: list }
+      - { name: limit, label: "How many passages (1 to 20; 10 by default)", kind: number }
+    send: { query: "{{ input.query }}", doc_ids: "{{ input.doc_ids }}", limit: "{{ input.limit }}" }
+    output: { retrieval_mode: text, degraded_reason: text, hits: list }
+  read_document:
+    label: Read a document
+    description: "One document's whole content as Markdown (markdown), by its id (in the document's address after the workspace's)."
+    mcp: read_document
+    inputs:
+      - { name: doc_id, label: "The document's id", required: true }
+    send: { docId: "{{ input.doc_id }}" }
+    result: "{'markdown': value}"
+    output: { markdown: text }

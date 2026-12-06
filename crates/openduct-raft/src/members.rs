@@ -226,7 +226,7 @@ pub(crate) struct Members {
     /// Set as the broker stops: no group is taken in after it.
     closed: std::sync::atomic::AtomicBool,
     /// Set when the broker begins to stop, before it gives away what it leads: from then on it takes no leadership,
-    /// offered or by election (UAT drill, 2026-11-24 - see `leave`).
+    /// offered or by election (a restart drill, 2026-11-24 - see `leave`).
     leaving: std::sync::atomic::AtomicBool,
     /// A person's word that the surviving copies are to be taken (`--accept-surviving-copies`): a copy being
     /// rebuilt then votes for a copy that is not.
@@ -374,7 +374,7 @@ impl Members {
 
     /// Takes no group in from now on (the broker is stopping); what is held now is what gets stopped.
     /// Whether the broker is stopping.
-    /// THE BROKER IS LEAVING (UAT restart drill, 2026-11-24). It gave its partitions away as it began to stop, and
+    /// THE BROKER IS LEAVING (a restart drill, 2026-11-24). It gave its partitions away as it began to stop, and
     /// five seconds later another broker's leader hand-back (replica/moves.rs) gave every one of them BACK to it: to
     /// the others it was a caught-up first replica like any other. It led nineteen partitions while stopping, was
     /// killed at its grace period's end, and a write found no leader. From now on a leaving broker refuses

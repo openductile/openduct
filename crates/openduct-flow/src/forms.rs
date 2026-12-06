@@ -3,7 +3,7 @@
 
 //! Forms: the fields a person fills in - on the page a form trigger serves, or on one a run asks mid-way (a form step,
 //! an approval) - read and checked as a workflow is, and an answer checked against them on the server as the browser
-//! checks it on the page. A form step's texts may hold `{{ }}`, worked out from the run when it asks; a form that
+//! checks it on the page. A form step's texts may be formulas, worked out from the run when it asks; a form that
 //! starts a run has nothing to work them out from, so it has none.
 
 use std::time::Duration;
@@ -12,10 +12,14 @@ use openduct_expr::{Env, Value};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value as Json};
 
-use crate::template::Template;
+use crate::template::{Format, Template};
+
+/// How a form's `{{ }}` are read: the language, and the format of the file it is in.
+type How<'a> = (&'a str, Format);
 
 mod check;
 
+pub(crate) use check::accepts;
 pub use check::{Given, Problems, check, sample};
 
 /// The most fields a form has.
@@ -41,7 +45,9 @@ const RATE_LIMIT: u32 = 10;
 /// Field names an answer keeps for itself.
 const RESERVED: &[&str] = &["timed_out", "answered_at"];
 /// Field names an approval keeps for itself, beside those.
-const APPROVAL_RESERVED: &[&str] = &["approved", "decision", "comment"];
+const APPROVAL_RESERVED: &[&str] = &["approved", "decision", "comment", "answered_by"];
+/// The most people an approval names as the only ones who may answer it.
+pub const MAX_APPROVERS: usize = 50;
 
 /// What a field takes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -124,12 +130,24 @@ impl Field {
     }
 }
 
-/// An approval's two answers, and whether it asks for a comment.
+/// An approval's two answers, whether it asks for a comment, and who alone may answer it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Approval {
     pub approve: String,
     pub reject: String,
     pub comment: bool,
+    /// The e-mail addresses, in lower case, of the studio's people who alone may answer it, signed in: none, anyone
+    /// with its page may. Never shown on the page.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub approvers: Vec<String>,
+}
+
+impl Approval {
+    /// Whether the person signed in as `email` may answer it.
+    pub fn may_answer(&self, email: Option<&str>) -> bool {
+        self.approvers.is_empty()
+            || email.is_some_and(|e| self.approvers.iter().any(|a| a.eq_ignore_ascii_case(e.trim())))
+    }
 }
 
 /// A form, as its page shows it: its texts worked out.
@@ -177,14 +195,14 @@ pub(crate) enum Use {
     Approval,
 }
 
-/// A field's texts that may hold `{{ }}`.
+/// A field's texts that may be formulas.
 #[derive(Debug, Clone)]
 struct FieldSpec {
     field: Field,
     label: Template,
     help: Option<Template>,
     default: Option<Template>,
-    /// Choices worked out from the run (`{{ steps.list.names }}`), instead of the field's own.
+    /// Choices worked out from the run (`=steps.list.names`), instead of the field's own.
     options: Option<Template>,
 }
 
@@ -197,6 +215,8 @@ pub struct FormSpec {
     thanks: Option<Template>,
     redirect: Option<Template>,
     fields: Vec<FieldSpec>,
+    /// An approval's `approvers`: addresses, or formulas giving them.
+    approvers: Vec<Template>,
 }
 
 fn text(v: Option<&Json>) -> Option<&str> {
@@ -263,6 +283,7 @@ fn allowed(kind: Use) -> &'static [&'static str] {
             "comment",
             "approve",
             "reject",
+            "approvers",
             "thanks",
             "redirect",
             "timeout",
@@ -272,8 +293,8 @@ fn allowed(kind: Use) -> &'static [&'static str] {
 }
 
 impl FormSpec {
-    /// Reads a form's settings; `language` compiles its `{{ }}`.
-    pub(crate) fn read(s: &Map<String, Json>, at: &str, language: &str, kind: Use) -> Result<Self, String> {
+    /// Reads a form's settings; `how` says what its `{{ }}` hold.
+    pub(crate) fn read(s: &Map<String, Json>, at: &str, how: How<'_>, kind: Use) -> Result<Self, String> {
         let allowed = allowed(kind);
         if let Some(k) = s.keys().find(|k| !allowed.contains(&k.as_str())) {
             return Err(format!(
@@ -286,13 +307,13 @@ impl FormSpec {
                 None | Some(Json::Null) => Ok(None),
                 Some(Json::String(t)) => {
                     short(t, &format!("{at}.{name}"), longest)?;
-                    if kind == Use::Trigger && t.contains("{{") {
+                    if kind == Use::Trigger && crate::template::is_worked_out(t) {
                         return Err(format!(
-                            "{at}.{name}: a form that starts a run has no {{{{ }}}}: there is nothing to fill them \
+                            "{at}.{name}: a form that starts a run has no formulas: there is nothing to work them out \
                              from yet"
                         ));
                     }
-                    Template::compile(t, language)
+                    Template::read(t, how.0, how.1)
                         .map(Some)
                         .map_err(|e| format!("{at}.{name}: {e}"))
                 }
@@ -304,7 +325,7 @@ impl FormSpec {
         let thanks = template("thanks", MAX_DESCRIPTION)?;
         let redirect = template("redirect", 2_000)?;
         if let Some(Json::String(r)) = s.get("redirect")
-            && !r.contains("{{")
+            && !crate::template::is_worked_out(r)
             && !r.starts_with("https://")
             && !r.starts_with("http://")
         {
@@ -345,11 +366,13 @@ impl FormSpec {
                         Some(Json::Bool(b)) => *b,
                         Some(_) => return Err(format!("{at}.comment: true to ask for a comment")),
                     },
+                    approvers: Vec::new(),
                 })
             }
             _ => None,
         };
-        let fields = fields(s.get("fields"), &format!("{at}.fields"), language, kind)?;
+        let approvers = approvers(s.get("approvers"), &format!("{at}.approvers"), how)?;
+        let fields = fields(s.get("fields"), &format!("{at}.fields"), how, kind)?;
         if kind == Use::Step && fields.is_empty() {
             return Err(format!("{at}.fields: at least one field"));
         }
@@ -373,6 +396,7 @@ impl FormSpec {
             thanks,
             redirect,
             fields,
+            approvers,
         })
     }
 
@@ -423,6 +447,11 @@ impl FormSpec {
                     .collect();
             }
         }
+        if let Some(approval) = form.approval.as_mut()
+            && !self.approvers.is_empty()
+        {
+            approval.approvers = named(&self.approvers, env)?;
+        }
         Ok(form)
     }
 
@@ -430,9 +459,88 @@ impl FormSpec {
     pub fn is_approval(&self) -> bool {
         self.form.approval.is_some()
     }
+
+    /// Whether it has a field of this name.
+    pub(crate) fn has_field(&self, name: &str) -> bool {
+        self.form.fields.iter().any(|f| f.name == name)
+    }
 }
 
-fn fields(source: Option<&Json>, at: &str, language: &str, kind: Use) -> Result<Vec<FieldSpec>, String> {
+/// An approval's `approvers`, as read: an address or a formula, or a list of them.
+fn approvers(source: Option<&Json>, at: &str, how: How<'_>) -> Result<Vec<Template>, String> {
+    let given: Vec<&Json> = match source {
+        None | Some(Json::Null) => return Ok(Vec::new()),
+        Some(Json::Array(list)) if !list.is_empty() && list.len() <= MAX_APPROVERS => list.iter().collect(),
+        Some(one @ Json::String(text)) if !text.trim().is_empty() => vec![one],
+        Some(_) => {
+            return Err(format!(
+                "{at}: the e-mail addresses of the studio's people who alone may answer, 1 to {MAX_APPROVERS} - as \
+                 [lead@example.com] or a formula giving them"
+            ));
+        }
+    };
+    given
+        .iter()
+        .enumerate()
+        .map(|(i, item)| {
+            let Json::String(text) = item else {
+                return Err(format!("{at}[{i}]: an e-mail address, or a formula giving some"));
+            };
+            if !crate::template::is_worked_out(text) && !looks_like_address(text) {
+                return Err(format!("{at}[{i}]: {text:?} is not an e-mail address"));
+            }
+            Template::read(text, how.0, how.1).map_err(|e| format!("{at}[{i}]: {e}"))
+        })
+        .collect()
+}
+
+/// Whether a text is shaped as an e-mail address.
+fn looks_like_address(text: &str) -> bool {
+    let text = text.trim();
+    text.len() <= 254
+        && !text.contains(char::is_whitespace)
+        && text
+            .split_once('@')
+            .is_some_and(|(name, place)| !name.is_empty() && place.contains('.') && !place.contains('@'))
+}
+
+/// The addresses an approval's `approvers` name, worked out from the run: a formula may give one, a list, or several
+/// apart by commas. Naming nobody is an error, never a page anyone may answer.
+fn named(given: &[Template], env: &Env<'_>) -> Result<Vec<String>, String> {
+    let mut out: Vec<String> = Vec::new();
+    for t in given {
+        let value = t.value(env).map_err(|e| format!("approvers: {e}"))?;
+        let texts: Vec<String> = match &value {
+            Value::List(items) => items.iter().map(crate::template::as_text).collect(),
+            Value::Null => Vec::new(),
+            other => crate::template::as_text(other)
+                .split([',', ';'])
+                .map(str::to_owned)
+                .collect(),
+        };
+        for text in texts {
+            let text = text.trim().to_ascii_lowercase();
+            if text.is_empty() {
+                continue;
+            }
+            if !looks_like_address(&text) {
+                return Err(format!("approvers: {text:?} is not an e-mail address"));
+            }
+            if !out.contains(&text) {
+                out.push(text);
+            }
+        }
+    }
+    if out.is_empty() {
+        return Err("approvers: they name nobody, so nobody could answer".to_owned());
+    }
+    if out.len() > MAX_APPROVERS {
+        return Err(format!("approvers: at most {MAX_APPROVERS} people"));
+    }
+    Ok(out)
+}
+
+fn fields(source: Option<&Json>, at: &str, how: How<'_>, kind: Use) -> Result<Vec<FieldSpec>, String> {
     let list = match source {
         None | Some(Json::Null) => return Ok(Vec::new()),
         Some(Json::Array(list)) => list,
@@ -444,7 +552,7 @@ fn fields(source: Option<&Json>, at: &str, language: &str, kind: Use) -> Result<
     let mut out: Vec<FieldSpec> = Vec::with_capacity(list.len());
     for (i, item) in list.iter().enumerate() {
         let place = format!("{at}[{i}]");
-        let f = field(item, &place, language, kind)?;
+        let f = field(item, &place, how, kind)?;
         if out.iter().any(|o| o.field.name == f.field.name) {
             return Err(format!(
                 "{place}.name: another field has the name {:?}",
@@ -472,7 +580,7 @@ const FIELD_SETTINGS: &[&str] = &[
     "default",
 ];
 
-fn field(item: &Json, at: &str, language: &str, kind: Use) -> Result<FieldSpec, String> {
+fn field(item: &Json, at: &str, how: How<'_>, kind: Use) -> Result<FieldSpec, String> {
     let s = item
         .as_object()
         .ok_or_else(|| format!("{at}: a field, as {{name: email, type: email, required: true}}"))?;
@@ -507,10 +615,10 @@ fn field(item: &Json, at: &str, language: &str, kind: Use) -> Result<FieldSpec, 
                     other => other.to_string(),
                 };
                 short(&t, &format!("{at}.{key}"), longest)?;
-                if kind == Use::Trigger && t.contains("{{") {
-                    return Err(format!("{at}.{key}: a form that starts a run has no {{{{ }}}}"));
+                if kind == Use::Trigger && crate::template::is_worked_out(&t) {
+                    return Err(format!("{at}.{key}: a form that starts a run has no formulas"));
                 }
-                Template::compile(&t, language)
+                Template::read(&t, how.0, how.1)
                     .map(Some)
                     .map_err(|e| format!("{at}.{key}: {e}"))
             }
@@ -540,8 +648,8 @@ fn field(item: &Json, at: &str, language: &str, kind: Use) -> Result<FieldSpec, 
             }
             out
         }
-        Some(Json::String(t)) if t.contains("{{") && kind != Use::Trigger => {
-            options_from = Some(Template::compile(t, language).map_err(|e| format!("{at}.options: {e}"))?);
+        Some(Json::String(t)) if crate::template::is_worked_out(t) && kind != Use::Trigger => {
+            options_from = Some(Template::read(t, how.0, how.1).map_err(|e| format!("{at}.options: {e}"))?);
             Vec::new()
         }
         Some(_) => return Err(format!("{at}.options: a list of choices")),
@@ -635,7 +743,7 @@ fn field(item: &Json, at: &str, language: &str, kind: Use) -> Result<FieldSpec, 
 
 /// A form trigger's form: its texts are plain, so it is worked out once.
 pub(crate) fn trigger(s: &Map<String, Json>, at: &str) -> Result<Form, String> {
-    let spec = FormSpec::read(s, at, openduct_expr::DEFAULT, Use::Trigger)?;
+    let spec = FormSpec::read(s, at, (openduct_expr::DEFAULT, Format::default()), Use::Trigger)?;
     let names: Vec<(String, Value)> = Vec::new();
     let env = Env {
         value: &Value::Null,
@@ -658,7 +766,12 @@ mod tests {
     use super::*;
 
     fn spec(json: Json, kind: Use) -> Result<FormSpec, String> {
-        FormSpec::read(json.as_object().unwrap(), "form", openduct_expr::DEFAULT, kind)
+        FormSpec::read(
+            json.as_object().unwrap(),
+            "form",
+            (openduct_expr::DEFAULT, Format::default()),
+            kind,
+        )
     }
 
     fn rendered(json: Json) -> Form {
@@ -738,7 +851,7 @@ mod tests {
                 json!({ "title": "Hi {{ value.x }}", "fields": [{ "name": "a" }] }),
                 Use::Trigger
             )
-            .contains("nothing to fill")
+            .contains("nothing to work them out")
         );
         assert!(
             wrong(

@@ -1,0 +1,57 @@
+format: 2
+name: Map new PostgreSQL customers to HubSpot contacts, and write the contact id back
+description: >-
+  Each new row in your customers table becomes a HubSpot contact - added, or updated when HubSpot knows the email
+  already - with your columns mapped to HubSpot's fields in one place you can read: email, first and last name,
+  phone, company, and the customer's lifecycle stage. HubSpot's contact id is then written back on the row, so your
+  own systems can link to the contact and a second run never makes a twin. A row without an email is left as it is,
+  and the row is updated only where it has no HubSpot id yet. Nothing is sent to a model. Needs: a PostgreSQL
+  credential called crm_db (a customers table with a hubspot_id text column), and a HubSpot credential called
+  hubspot (crm.objects.contacts.write).
+category: Sales
+trigger:
+  postgres: { credential: crm_db, table: customers, cursor: id, every: 5m }
+# What a test runs on: a new row as this trigger gives it.
+sample:
+  id: 1042
+  email: " Ana.Berg@Example.com"
+  first_name: ana
+  last_name: berg
+  phone: "040 555 0182"
+  company_name: Harbour Home GmbH
+  status: customer
+  hubspot_id: null
+steps:
+  # Your columns on the left, HubSpot's fields on the right: change the left side to your own column names.
+  - name: mapped
+    set:
+      email: '{{ Lower(Trim(Coalesce(email, ""))) }}'
+      firstname: '{{ Proper(Trim(Coalesce(first_name, ""))) }}'
+      lastname: '{{ Proper(Trim(Coalesce(last_name, ""))) }}'
+      phone: '{{ Trim(Coalesce(phone, "")) }}'
+      company: '{{ Trim(Coalesce(company_name, "")) }}'
+      lifecyclestage: '{{ If(status = "customer", "customer", If(status = "trial", "opportunity", "lead")) }}'
+  - where: '{{ contains(steps.mapped.email, "@") }}'
+  - name: contact
+    hubspot:
+      action: upsert_contact
+      credential: hubspot
+      email: "{{ steps.mapped.email }}"
+      firstname: "{{ steps.mapped.firstname }}"
+      lastname: "{{ steps.mapped.lastname }}"
+      phone: "{{ steps.mapped.phone }}"
+      company: "{{ steps.mapped.company }}"
+    retry: { attempts: 3, wait: 30s }
+  - name: stage
+    hubspot:
+      action: update_contact
+      credential: hubspot
+      contact_id: "{{ steps.contact.id }}"
+      properties: '{{ { lifecyclestage: steps.mapped.lifecyclestage } }}'
+    retry: { attempts: 3, wait: 30s }
+  # And back: HubSpot's id on the row, only where it has none yet.
+  - name: linked
+    postgres:
+      credential: crm_db
+      sql: UPDATE customers SET hubspot_id = :contact WHERE id = :id AND (hubspot_id IS NULL OR hubspot_id = '')
+      params: { contact: '{{ Text(steps.contact.id) }}', id: "{{ id }}" }

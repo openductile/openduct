@@ -1,0 +1,85 @@
+format: 2
+name: Turn JobNimbus contacts into HubSpot deals
+description: >-
+  When a contact in JobNimbus reaches one of the statuses you choose - Estimating, say, or Estimate Sent - a deal is
+  opened for them in HubSpot: named after the person and the job's address ("Ana Lane - 12 Harbour Road"), with the
+  total of their newest JobNimbus estimate as its amount when there is one, in the pipeline and stage you set, and an
+  expected close date a set number of days away. The person is added to HubSpot, or updated there by their email,
+  and linked to the deal (one without an email gets the deal alone). Sales sees every roof being priced in its own pipeline, without typing jobs in twice. Each
+  contact gets one deal, however often their status changes afterwards. Nothing is sent to a model. Needs: a JobNimbus
+  credential called jobnimbus, and a HubSpot credential called hubspot.
+category: Sales
+trigger:
+  jobnimbus: { when: contact_status, credential: jobnimbus }
+# What a test runs on: a contact as the trigger gives it.
+sample:
+  jnid: jn-c-001
+  display_name: Ana Lane
+  first_name: Ana
+  last_name: Lane
+  company: ""
+  email: ana@home.example
+  mobile_phone: "+4915100000000"
+  home_phone: ""
+  address_line1: 12 Harbour Road
+  city: Springfield
+  state_text: IL
+  zip: "62704"
+  record_type_name: Customer
+  status_name: Estimating
+  source_name: Website
+  sales_rep_name: Bo Field
+  date_created: 1796100000
+  date_updated: 1796300000
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the JobNimbus statuses that open a deal, and the HubSpot pipeline, stage and days to
+      # the expected close for new deals.
+      deal_statuses: '{{ ["Estimating", "Estimate Sent"] }}'
+      pipeline: '{{ "default" }}'
+      stage: '{{ "qualifiedtobuy" }}'
+      close_in_days: "{{ 30 }}"
+  - where: '{{ status_name in steps.settings.deal_statuses }}'
+  - name: known
+    table: { name: jobnimbus_deals, action: get, where: { jnid: "{{ jnid }}" }, limit: 1 }
+  - where: '{{ CountRows(Coalesce(steps.known, [])) = 0 }}'
+  - name: estimates
+    jobnimbus: { action: list_estimates, credential: jobnimbus }
+    retry: { attempts: 3, wait: 30s }
+  - name: newest_estimate
+    set:
+      found: >-
+        {{ First(Sort(Filter(Coalesce(steps.estimates, []) As e,
+          CountRows(Filter(Coalesce(e.related, []) As r, r.id = value.jnid)) > 0) As e, Coalesce(e.date_created, 0), "desc")) }}
+  - name: person
+    if:
+      when: '{{ Not(IsBlank(email)) }}'
+      then:
+        - name: hubspot_contact
+          hubspot:
+            action: upsert_contact
+            credential: hubspot
+            email: "{{ email }}"
+            firstname: "{{ first_name }}"
+            lastname: "{{ last_name }}"
+            phone: '{{ Coalesce(mobile_phone, home_phone) }}'
+            company: "{{ If(IsBlank(company), Blank(), company) }}"
+          retry: { attempts: 3, wait: 30s }
+  - name: deal
+    hubspot:
+      action: create_deal
+      credential: hubspot
+      dealname: '{{ Coalesce(display_name, Trim(first_name & " " & last_name), company, "JobNimbus contact") & If(IsBlank(address_line1), "", " - " & address_line1) }}'
+      amount: '{{ If(IsBlank(steps.newest_estimate.found.total), Blank(), Text(steps.newest_estimate.found.total, "0.00")) }}'
+      pipeline: "{{ steps.settings.pipeline }}"
+      dealstage: "{{ steps.settings.stage }}"
+      closedate: '{{ format_time(add_time(Now(), steps.settings.close_in_days, "days"), "%Y-%m-%d") }}'
+      contact_id: "{{ steps.hubspot_contact.id }}"
+    retry: { attempts: 3, wait: 30s }
+  - name: remembered
+    table:
+      name: jobnimbus_deals
+      action: upsert
+      key: jnid
+      row: { jnid: "{{ jnid }}", deal: "{{ steps.deal.id }}", opened_at: "{{ Now() }}" }

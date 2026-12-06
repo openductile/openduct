@@ -1,0 +1,82 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Gumroad: written by hand from Gumroad's API documentation (https://gumroad.com/api, read 2026-12-04; its source is
+# app/javascript/components/ApiDocumentation in github.com/antiwork/gumroad) - the access token made with "Generate
+# access token" on the application page, GET /v2/sales (after, before, product_id, email, order_id, page_key ->
+# next_page_key, up to 100 a page), /v2/sales/:id and /v2/products; refusals {success: false, message} - and its Ping
+# page (https://gumroad.com/ping): a form POST to the account's Ping URL for each sale or refund, signed when signing
+# is turned on with X-Gumroad-Signature: t=<unix time>,v1=<hex HMAC-SHA256 of "t.body">.
+format: 2
+app: gumroad
+name: Gumroad
+category: commerce
+description: "A creator's Gumroad store: sales with what was paid and Gumroad's fee, the products, and a run for each sale or refund as it happens."
+docs: https://gumroad.com/api
+hosts: [api.gumroad.com]
+base_url: https://api.gumroad.com/v2
+sign_in:
+  - id: gumroad
+    label: An access token
+    fields:
+      - { name: access_token, label: "The access token (Settings → Advanced → Applications: create an application, then Generate access token)", secret: true }
+      - { name: ping_secret, label: "The ping signing secret (Settings → Advanced → Ping, with signing turned on)", secret: true, optional: true }
+    query: { access_token: "{{ credential.access_token }}" }
+error: >-
+  has(value.success) && value.success == false ? (has(value.message) ? value.message : 'Gumroad refused the request')
+  : null
+actions:
+  list_sales:
+    label: List sales
+    description: "Successful sales - after or before a date, of one product, or to one buyer - each with the price, Gumroad's fee, tax and shipping in cents, the buyer's email and the product, every page up to 2,000."
+    method: GET
+    path: /sales
+    inputs:
+      - { name: after, label: "Only sales after this date (YYYY-MM-DD)" }
+      - { name: before, label: "Only sales before this date (YYYY-MM-DD)" }
+      - { name: product_id, label: "Only sales of this product (its id)" }
+      - { name: email, label: "Only sales to this email" }
+      - { name: order_id, label: "Only the sale with this order number" }
+    query:
+      after: "{{ input.after }}"
+      before: "{{ input.before }}"
+      product_id: "{{ input.product_id }}"
+      email: "{{ input.email }}"
+      order_id: "{{ input.order_id }}"
+    items: value.sales
+    next: "has(value.next_page_key) && value.next_page_key != null && value.next_page_key != '' ? {'page_key': value.next_page_key} : null"
+    max_pages: 20
+    output: { id: text, created_at: text, email: text, product_id: text, product_name: text, price: number, gumroad_fee: number, tax_cents: number, shipping_cents: number, currency: text, order_id: number, partially_refunded: boolean, chargedback: boolean, subscription_id: text, license_key: text, quantity: number }
+  get_sale:
+    label: Get a sale
+    description: "One sale by its id: the price, Gumroad's fee, the payment processor's fee, tax, tip and shipping in cents, the buyer's email, the product and whether it was refunded in part or charged back."
+    method: GET
+    path: "/sales/{{ input.sale_id }}"
+    inputs:
+      - { name: sale_id, label: "The sale's id (sale_id in a ping)", required: true }
+    result: value.sale
+    output: { id: text, created_at: text, email: text, product_id: text, product_name: text, price: number, gumroad_fee: number, processor_fee_cents: number, tax_cents: number, tip_cents: number, shipping_cents: number, currency: text, order_id: number, partially_refunded: boolean, chargedback: boolean, quantity: number }
+  list_products:
+    label: List products
+    description: "The store's products, each with its name, price in cents, currency, address, whether it is published, and how many were sold."
+    method: GET
+    path: /products
+    items: value.products
+    next: "has(value.next_page_key) && value.next_page_key != null && value.next_page_key != '' ? {'page_key': value.next_page_key} : null"
+    max_pages: 10
+    output: { id: text, name: text, price: number, currency: text, short_url: text, published: boolean, sales_count: number, sales_usd_cents: number }
+triggers:
+  sale:
+    label: "A sale or refund"
+    description: "Each sale and each refund, as Gumroad pings it: the sale's id, the product, the buyer, the price and Gumroad's fee in US cents, and resource_name (sale or refund). Checked by Gumroad's signature."
+    inputs:
+      - { name: refunds, label: "Also run for refunds", kind: boolean }
+    webhook:
+      signature: { header: x-gumroad-signature, pairs: { signature: v1, time: t }, signed: "{time}.{body}" }
+      secret: ping_secret
+      # A ping can come more than once; a refund carries the sale's own sale_id.
+      id: "value.sale_id + '#' + (has(value.resource_name) ? value.resource_name : 'sale')"
+      only: "!has(value.resource_name) || value.resource_name == 'sale' || (input.refunds == true && value.resource_name == 'refund')"
+      setup: >-
+        In Gumroad, Settings → Advanced → Ping: give this address as the Ping URL, turn signing on, and copy the
+        signing secret into the credential's "ping signing secret". "Send test ping" sends the latest sale with test
+        set to true.

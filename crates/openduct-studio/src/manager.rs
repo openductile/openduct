@@ -60,7 +60,7 @@ fn trigger_of(record: &WorkflowRecord, workflow: &Workflow, last_tick: Option<i6
             ),
         ),
         Trigger::Manual => (None, None, None),
-        Trigger::Chat(_) => (Some(format!("/chat/{}", record.hook)), None, None), // chat trigger (G8)
+        Trigger::Chat(_) => (Some(format!("/chat/{}", record.hook)), None, None), // chat trigger
         // forms-and-resume
         Trigger::Form(_) => (Some(format!("/forms/{}", record.hook)), None, None),
         Trigger::Failed { workflow } => (
@@ -68,7 +68,8 @@ fn trigger_of(record: &WorkflowRecord, workflow: &Workflow, last_tick: Option<i6
             None,
             Some(openduct_flow::runner::Topics::of(workflow).failed),
         ),
-        // G3 app triggers: how often a poll asks, or the address an app sends its deliveries to.
+        Trigger::FailedRuns => (None, None, None), // the failed runs other workflows send it
+        // app triggers: how often a poll asks, or the address an app sends its deliveries to.
         Trigger::App(t) => match t.every {
             Some(every) => (None, u64::try_from(every.as_millis()).ok(), None),
             None => (Some(format!("/hooks/{}", record.hook)), None, None),
@@ -115,8 +116,14 @@ impl Manager {
                 .definition(&record.workspace, &record.hash)
                 .await
                 .unwrap_or(Value::Null);
+            // Its steps' packages, on this node too (a workflow saved on another node of the cluster).
+            crate::packages::ensure(state, &definition);
             // app generator: read with the workspace's custom apps in reach.
             match crate::custom_apps::workflow(&record.workspace, &definition, Some(&id)) {
+                // Keep nothing: a workflow that keeps values between its runs does not run, saying why.
+                Ok(w) if let Err(e) = openduct_flow::keep_values::needs::check(&w) => {
+                    tracing::warn!(workflow = id, error = e, "a workflow that is on cannot run");
+                }
                 Ok(mut w) => {
                     // A workflow reads its own workspace's topics, and watches only its own workspace's workflows.
                     match &mut w.trigger {
@@ -139,6 +146,19 @@ impl Manager {
                             }
                         }
                         _ => {}
+                    }
+                    // Its failed runs go only to a workflow of its own workspace.
+                    if let Some(to) = w.runs.on_failure.clone()
+                        && !state.model.workflows.get(&to).await.is_some_and(|other| {
+                            other.workspace == record.workspace && other.deleted.is_none()
+                        })
+                    {
+                        tracing::warn!(
+                            workflow = id,
+                            to,
+                            "its on_failure names no workflow of its workspace"
+                        );
+                        w.runs.on_failure = None;
                     }
                     wanted.insert(id, (record, w));
                 }
@@ -182,6 +202,7 @@ impl Manager {
                 Arc::clone(&state.shared),
                 effects,
                 stopping.clone(),
+                state.installation.hold(),
             ))];
             tasks.extend(storage); // storage
             tasks.extend(messaging); // messaging
@@ -194,7 +215,7 @@ impl Manager {
                     stopping.clone(),
                 )));
             }
-            // G3 app triggers: a poll's times are queued as a schedule's are, and its runner polls at each.
+            // app triggers: a poll's times are queued as a schedule's are, and its runner polls at each.
             if let Trigger::App(t) = &workflow.trigger
                 && let Some(every) = t.every
             {
@@ -326,20 +347,23 @@ pub(crate) async fn triggers(state: &State, call: &Call) -> Answer {
     json(StatusCode::OK, &json!({ "triggers": out }))
 }
 
-/// The runner, started again after a failure (the broker restarting, say), with a growing wait.
+/// The runner, started again after a failure (the broker restarting, say), with a growing wait. While the
+/// installation holds runs, nothing new starts (`hold`).
 async fn keep_running(
     workflow: Arc<Workflow>,
     shared: Arc<openduct_broker::client::Shared>,
     effects: Arc<dyn openduct_flow::Effects>,
     stop: watch::Receiver<bool>,
+    hold: runner::Hold,
 ) {
     let mut wait = Duration::from_secs(1);
     while !*stop.borrow() {
-        match runner::serve(
+        match runner::serve_with_hold(
             Arc::clone(&workflow),
             Arc::clone(&shared),
             Arc::clone(&effects),
             stop.clone(),
+            hold.clone(),
         )
         .await
         {

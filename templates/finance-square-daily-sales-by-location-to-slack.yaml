@@ -1,0 +1,73 @@
+format: 2
+name: Post yesterday's Square sales for each location to Slack
+description: >-
+  Every morning, yesterday's Square payments are added up for each of your locations and posted to a Slack channel:
+  how many sales, what was taken (tips apart), what was refunded, Square's fees, and what is left - with the same for
+  all locations together, and the location that did best. Failed and cancelled payments are not counted. A day
+  without sales says so. Needs: a Square credential called square (an access token that may read payments and
+  locations), and a Slack credential called slack (a bot in the channel).
+category: Finance
+trigger:
+  # Set the time zone to yours: "yesterday" is midnight to midnight there.
+  schedule: { every: day, at: "07:00", timezone: Europe/London }
+# What a test runs on: the time the schedule fired.
+sample:
+  scheduled_at: "2026-12-03T07:00:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: your time zone (as in the trigger) and the Slack channel.
+      timezone: '{{ "Europe/London" }}'
+      channel: '{{ "#sales" }}'
+  # Yesterday where you are, from its midnight to today's (on the two days a year the clocks change, an hour off).
+  - name: day
+    set:
+      label: '{{ format_time(add_time(trunc_time(ConvertTimeZone(scheduled_at, steps.settings.timezone), "day"), -1, "days"), "%A %-d %B") }}'
+      minutes_since_midnight: '{{ Hour(scheduled_at, steps.settings.timezone) * 60 + Minute(scheduled_at, steps.settings.timezone) }}'
+  - name: window
+    set:
+      to: '{{ Text(DateAdd(DateTimeValue(scheduled_at), -steps.day.minutes_since_midnight, "minutes")) }}'
+      from: '{{ Text(DateAdd(DateTimeValue(scheduled_at), -(steps.day.minutes_since_midnight + 1440), "minutes")) }}'
+  - name: locations
+    square: { action: list_locations, credential: square }
+    retry: { attempts: 3, wait: 1m }
+  - name: payments
+    square: { action: list_payments, credential: square, begin_time: "{{ steps.window.from }}", end_time: "{{ steps.window.to }}" }
+    retry: { attempts: 3, wait: 1m }
+  - name: summary
+    javascript: |
+      const zero = ["JPY", "KRW", "VND", "CLP", "ISK", "XAF", "XOF"];
+      const money = (n, c) => {
+        const v = zero.includes(c) ? n : n / 100;
+        const [w, f] = Math.abs(v).toFixed(zero.includes(c) ? 0 : 2).split(".");
+        return "" + (v < 0 ? "-" : "") + w.replace(/\B(?=(\d{3})+(?!\d))/g, ",") + (f ? "." + f : "") + " " + c;
+      };
+      const names = Object.fromEntries((steps.locations || []).map((l) => [l.id, l.name]));
+      const by = {};
+      for (const p of steps.payments || []) {
+        if (p.status !== "COMPLETED" && p.status !== "APPROVED") continue;
+        const c = (p.total_money || p.amount_money || {}).currency || "";
+        const key = p.location_id + "|" + c;
+        const b = by[key] || (by[key] = { name: names[p.location_id] || p.location_id || "Unknown location", c, count: 0, taken: 0, tips: 0, refunded: 0, fees: 0 });
+        const tip = Number((p.tip_money || {}).amount || 0);
+        b.count += 1;
+        b.taken += Number((p.total_money || p.amount_money || {}).amount || 0) - tip;
+        b.tips += tip;
+        b.refunded += Number((p.refunded_money || {}).amount || 0);
+        b.fees += (p.processing_fee || []).reduce((a, f) => a + Number((f.amount_money || {}).amount || 0), 0);
+      }
+      const rows = Object.values(by).sort((a, b) => b.taken - a.taken);
+      if (!rows.length) return { text: "*Square sales, " + steps.day.label + "*\nNo sales at any location." };
+      const line = (r) => "*" + r.name + "*: " + r.count + " sale" + (r.count === 1 ? "" : "s") + ", " + money(r.taken, r.c) + " taken" +
+        (r.tips ? " + " + money(r.tips, r.c) + " tips" : "") + (r.refunded ? ", " + money(r.refunded, r.c) + " refunded" : "") +
+        (", " + money(r.fees, r.c) + " fees - *" + money(r.taken + r.tips - r.refunded - r.fees, r.c) + "* left");
+      const totals = {};
+      for (const r of rows) {
+        const t = totals[r.c] || (totals[r.c] = { name: "All locations", c: r.c, count: 0, taken: 0, tips: 0, refunded: 0, fees: 0 });
+        for (const k of ["count", "taken", "tips", "refunded", "fees"]) t[k] += r[k];
+      }
+      const all = Object.values(totals);
+      return { text: ["*Square sales, " + steps.day.label + "*", ...rows.map(line), ...(rows.length > 1 ? ["", ...all.map(line), "Best: " + rows[0].name] : [])].join("\n") };
+  - name: posted
+    slack: { action: send, credential: slack, channel: "{{ steps.settings.channel }}", text: "{{ steps.summary.text }}" }
+    retry: { attempts: 3, wait: 1m }

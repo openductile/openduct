@@ -49,8 +49,9 @@ the body with that secret).
 
 ## Tested
 
-Recorded exchanges from MailerLite's documented requests and answers (`tests/`), with made-up data. Not run against a
-live MailerLite account.
+Not run against a live account; tested against recorded exchanges.
+
+Recorded exchanges from MailerLite's documented requests and answers (`tests/`), with made-up data.
 
 Triggers are tested with recorded exchanges and signed deliveries (`tests/trigger_*.yaml`), signatures made as
-MailerLite documents them; none was run against a live account.
+MailerLite documents them.

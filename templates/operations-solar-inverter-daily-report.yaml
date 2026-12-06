@@ -1,0 +1,64 @@
+format: 2
+name: Email a solar inverter's daily output, against yesterday
+description: >-
+  Every evening at 21:00 the inverter is asked over its local Solar API for today's energy, the year's and its total.
+  The email gives today's kWh, the change from yesterday in percent, and the average of the last seven days - and
+  says so plainly when today came in more than a third under that average, which is worth a look at the panels or
+  the inverter's log. Written for Fronius inverters' Solar API; another inverter with a local API needs only its address
+  and the field changed. Needs: the inverter reachable from OpenDuct, and a Gmail sign-in called gmail.
+category: Operations
+trigger:
+  schedule: { every: day, at: "21:00", timezone: Europe/Vienna }
+# What a test runs on: an event as this trigger gives it.
+sample:
+  scheduled_at: "2026-12-03T20:00:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own.
+      inverter: '{{ "http://192.168.1.40" }}'
+      send_to: '{{ "owner@example.com" }}'
+  - name: inverter
+    http:
+      method: GET
+      url: '{{ steps.settings.inverter & "/solar_api/v1/GetInverterRealtimeData.cgi?Scope=System" }}'
+      timeout: 20s
+      fail_on_status: true
+      sample:
+        Head: { Status: { Code: 0 } }
+        Body:
+          Data:
+            DAY_ENERGY: { Unit: Wh, Values: { "1": 18420 } }
+            YEAR_ENERGY: { Unit: Wh, Values: { "1": 6120400 } }
+            TOTAL_ENERGY: { Unit: Wh, Values: { "1": 31877000 } }
+    retry: { attempts: 3, wait: 1m }
+  - name: today
+    set:
+      kwh: "{{ Round(steps.inverter.body.Body.Data.DAY_ENERGY.Values.'1' / 1000, 1) }}"
+  - name: week
+    javascript:
+      # Given the state: the last seven days' kWh, newest last.
+      state: true
+      code: |
+        const days = ((state && state.days) || []).slice(-7);
+        const yesterday = days.length ? days[days.length - 1] : null;
+        const average = days.length ? days.reduce((a, b) => a + b, 0) / days.length : null;
+        return { yesterday, average, days: days.concat([steps.today.kwh]).slice(-7) };
+  - name: remember
+    state:
+      set: { days: "{{ steps.week.days }}" }
+  - name: report
+    gmail:
+      action: send_email
+      credential: gmail
+      to: "{{ steps.settings.send_to }}"
+      subject: '{{ "Solar today: " & steps.today.kwh & " kWh" }}'
+      text: >-
+        {{ "Today the inverter made " & steps.today.kwh & " kWh" &
+        If(IsBlank(steps.week.yesterday), ".",
+           ", " & Round((steps.today.kwh - steps.week.yesterday) / steps.week.yesterday * 100, 1) & "% against yesterday's " &
+           steps.week.yesterday & " kWh, and " & Round(steps.week.average, 1) & " kWh a day on average over the last week.") &
+        If(And(Not(IsBlank(steps.week.average)), steps.today.kwh < steps.week.average * 2 / 3),
+           Char(10) & Char(10) & "That is more than a third under the week's average: worth a look at the panels and the inverter's log.", "") &
+        Char(10) & Char(10) & "This year so far: " & Round(steps.inverter.body.Body.Data.YEAR_ENERGY.Values.'1' / 1000, 0) & " kWh." }}
+    retry: { attempts: 3, wait: 30s }

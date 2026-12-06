@@ -31,6 +31,7 @@ use crate::http::{Answer as Whole, Call, Streamed, json as answer_json, problem}
 use crate::model::{Role, WorkflowRecord, new_id};
 use crate::workflows::{definition_of, workflow_in};
 
+mod during; // chat during a run: questions and uploads
 mod limits;
 mod message;
 mod page;
@@ -43,6 +44,13 @@ pub(crate) struct Chats {
     /// Wrong passwords, by address.
     passwords: crate::auth::Failures,
     conversations: sessions::Conversations,
+}
+
+impl Chats {
+    /// Forgets every conversation this node holds (keeping turned off).
+    pub(crate) async fn forget_all(&self) {
+        self.conversations.forget_all().await;
+    }
 }
 
 /// A workflow's chat, found by its address.

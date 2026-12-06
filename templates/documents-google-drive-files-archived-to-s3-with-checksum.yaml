@@ -1,0 +1,65 @@
+format: 2
+name: Archive whole documents from Google Drive in Amazon S3 with a checksum
+description: >-
+  Each new file in a Drive folder is copied whole to an S3 bucket (or MinIO, Wasabi, R2) under the year and month it
+  arrived, with a SHA-256 checksum file beside it and a line in an archive table - name, size, type, checksum, where
+  it went and its Drive link - so an auditor can prove later that the copy is the file as it was. Google Docs, Sheets
+  and Slides, which have no file of their own, are kept as PDF. Nothing is sent to a model. Needs: a Google Drive
+  sign-in called drive (drive.readonly), and an S3 credential called archive (with its bucket and, if you like, a
+  prefix; PutObject only).
+category: Documents
+trigger:
+  # Change folder_id to your folder's id (from its address: drive.google.com/drive/folders/<id>).
+  google_drive: { when: new_file, credential: drive, folder_id: your-contracts-folder-id, every: 10m }
+# What a test runs on: a new file as this trigger gives it.
+sample:
+  id: 1CoNtRaCtIdAbCdEfGhIjKlMnOpQrSt
+  name: Supply agreement - Harbour Home GmbH.pdf
+  mimeType: application/pdf
+  createdTime: "2026-12-03T08:10:00Z"
+  modifiedTime: "2026-12-03T08:10:00Z"
+  webViewLink: https://drive.google.com/file/d/1CoNtRaCtIdAbCdEfGhIjKlMnOpQrSt/view
+  size: "482113"
+steps:
+  - name: kind
+    set:
+      native: '{{ starts_with(mimeType, "application/vnd.google-apps.") }}'
+      folder: '{{ format_time(Coalesce(createdTime, Now()), "%Y/%m") }}'
+  - name: got
+    if:
+      when: "{{ steps.kind.native }}"
+      then:
+        - name: exported
+          google_drive: { action: export_file, credential: drive, file_id: "{{ id }}", type: application/pdf }
+          retry: { attempts: 3, wait: 30s }
+      else:
+        - name: downloaded
+          google_drive: { action: download_file, credential: drive, file_id: "{{ id }}" }
+          retry: { attempts: 3, wait: 30s }
+  - name: file
+    file_details:
+      file: "{{ If(steps.kind.native, steps.exported, steps.downloaded) }}"
+      name: '{{ regex_replace(name, "[/\\]", "-") & If(steps.kind.native, ".pdf", "") }}'
+  - name: stored
+    storage: { action: write, credential: archive, path: '{{ steps.kind.folder & "/" & steps.file.name }}', file: "{{ steps.file }}" }
+    retry: { attempts: 3, wait: 30s }
+  - name: checksum
+    storage:
+      action: write
+      credential: archive
+      path: '{{ steps.kind.folder & "/" & steps.file.name & ".sha256" }}'
+      # As sha256sum writes it, so `sha256sum -c` checks the copy.
+      file: '{{ steps.file.sha256 & "  " & steps.file.name & Char(10) }}'
+    retry: { attempts: 3, wait: 30s }
+  - name: logged
+    table:
+      name: drive_archive
+      action: insert
+      row:
+        drive_id: "{{ id }}"
+        name: "{{ steps.file.name }}"
+        bytes: "{{ steps.file.size }}"
+        type: "{{ steps.file.type }}"
+        sha256: "{{ steps.file.sha256 }}"
+        stored_at: '{{ steps.kind.folder & "/" & steps.file.name }}'
+        drive_link: "{{ webViewLink }}"

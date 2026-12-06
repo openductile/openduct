@@ -52,17 +52,36 @@ pub(super) async fn take(state: &State, call: &Call, found: Found, origin: Optio
             "too many messages from here: wait a minute",
         );
     }
-    if call.raw.len() > MAX_REQUEST {
+    // chat during a run: a message with files comes as a form, its files kept as the run's.
+    let with_files = call.content_type.starts_with("multipart/form-data");
+    if call.raw.len() > MAX_REQUEST && !(with_files && chat.uploads.is_some()) {
         return refuse(
             StatusCode::PAYLOAD_TOO_LARGE,
             &format!("a message request of at most {MAX_REQUEST} bytes"),
         );
     }
-    let Ok(body) = serde_json::from_slice::<Json>(&call.raw) else {
-        return refuse(
-            StatusCode::BAD_REQUEST,
-            r#"a message is sent as JSON: {"message": "..."}"#,
-        );
+    let (body, files) = if with_files {
+        let uploads = chat.uploads.as_ref();
+        match super::during::read_form(
+            state,
+            &found.record.workspace,
+            uploads,
+            &call.content_type,
+            &call.raw,
+        )
+        .await
+        {
+            Ok(sent) => (Json::Object(sent.fields), sent.files),
+            Err(e) => return refuse(StatusCode::UNPROCESSABLE_ENTITY, &e),
+        }
+    } else {
+        let Ok(body) = serde_json::from_slice::<Json>(&call.raw) else {
+            return refuse(
+                StatusCode::BAD_REQUEST,
+                r#"a message is sent as JSON: {"message": "..."}"#,
+            );
+        };
+        (body, Vec::new())
     };
     if let Some(password) = &chat.password {
         if !limits.passwords.may_try(call.peer) {
@@ -119,35 +138,60 @@ pub(super) async fn take(state: &State, call: &Call, found: Found, origin: Optio
         Ok(f) => f,
         Err(e) => return refuse(StatusCode::SERVICE_UNAVAILABLE, &e),
     };
-    let history = follower.history(&session, chat.history);
-    let reply = new_id();
     let streams = call
         .headers
         .iter()
         .any(|(k, v)| k == "accept" && v.contains("text/event-stream"));
+    // chat during a run: a run that asked a question in this conversation takes this message as its answer.
+    let asked = match super::during::question(state, id, &session).await {
+        Ok(asked) => asked,
+        Err(e) => return refuse(StatusCode::SERVICE_UNAVAILABLE, &e),
+    };
+    let reply = asked.as_ref().map_or_else(new_id, |(_, reply, _)| reply.clone());
     let step = if streams {
         chat.streamed_step(&found.workflow.steps)
     } else {
         None
     };
-    let listening = step.as_ref().map(|_| chat::listen(&reply));
+    let listening = streams.then(|| chat::listen(&reply));
     let Some(waiting) = follower.wait(&reply) else {
         return refuse(
             StatusCode::SERVICE_UNAVAILABLE,
             "the chat is busy: try again in a moment",
         );
     };
-    let value = chat::event_value(&message, &session, &history, &person);
-    let details = chat::event_details(&session, &reply, step.as_deref(), &runner::iso(now_ms()));
-    let run = match queue(state, id, &session, &value, &details).await {
-        Ok(run) => run,
-        Err(e) => return refuse(StatusCode::SERVICE_UNAVAILABLE, &e),
+    let run = if let Some((token, _, run)) = &asked {
+        match super::during::answer(state, token, &message, &files).await {
+            Ok(true) => run.clone(),
+            Ok(false) => {
+                return refuse(
+                    StatusCode::CONFLICT,
+                    "the question had its answer, or its time ran out: send the message again",
+                );
+            }
+            Err(e) => return refuse(StatusCode::SERVICE_UNAVAILABLE, &e),
+        }
+    } else {
+        let history = follower.history(&session, chat.history);
+        let value = chat::event_value_with_files(&message, &session, &history, &person, &Json::Array(files));
+        let details = chat::event_details(&session, &reply, step.as_deref(), &runner::iso(now_ms()));
+        match queue(state, id, &session, &value, &details).await {
+            Ok(run) => run,
+            Err(e) => return refuse(StatusCode::SERVICE_UNAVAILABLE, &e),
+        }
     };
     let said = Said {
         session,
         run,
         error: chat.texts.error.clone(),
     };
+    // installation: runs are on hold - the message is kept, and answered when they resume; nobody waits now.
+    if state.installation.is_held() {
+        let kept = json!({
+            "held": true, "answer": crate::installation::CHAT_KEPT, "session": said.session, "run": said.run,
+        });
+        return cors(boxed(answer_json(StatusCode::ACCEPTED, &kept)), origin.as_deref());
+    }
     if streams {
         return cors(events(waiting, listening, chat.wait, said), origin.as_deref());
     }
@@ -208,18 +252,26 @@ fn shown(run: Option<Json>, said: &Said) -> (&'static str, StatusCode, Json) {
             json!({ "error": "no answer in time", "session": said.session, "run": said.run }),
         );
     };
+    // chat during a run: what the run said to the person before its answer.
+    let messages = chat::during::said(&run);
+    let with_messages = |mut out: Json| {
+        if let (false, Some(fields)) = (messages.is_empty(), out.as_object_mut()) {
+            fields.insert("messages".to_owned(), json!(messages));
+        }
+        out
+    };
     match chat::answer_of(&run) {
         Answer::Said { text, data } => {
             let mut out = json!({ "answer": text, "session": said.session, "run": said.run });
             if let (Some(data), Some(fields)) = (data, out.as_object_mut()) {
                 fields.insert("data".to_owned(), data);
             }
-            ("answer", StatusCode::OK, out)
+            ("answer", StatusCode::OK, with_messages(out))
         }
         Answer::Nothing => (
             "answer",
             StatusCode::OK,
-            json!({ "answer": "", "session": said.session, "run": said.run }),
+            with_messages(json!({ "answer": "", "session": said.session, "run": said.run })),
         ),
         Answer::Failed => (
             "error",
@@ -298,7 +350,7 @@ async fn tell(
     tokio::pin!(deadline);
     let mut ping = tokio::time::interval(PING);
     ping.tick().await;
-    let (mut attempt, mut told) = (0u32, 0usize);
+    let (mut attempt, mut told, mut told_said) = (0u32, 0usize, 0usize);
     loop {
         let changed = async {
             match listening.as_mut() {
@@ -315,7 +367,15 @@ async fn tell(
         };
         let part = match next {
             Next::Done(run) => {
-                let (name, _, data) = shown(run, &said);
+                // chat during a run: what was said and not told yet (a run on another node), before the answer.
+                let rest: Vec<String> = run.as_ref().map(chat::during::said).unwrap_or_default();
+                for text in rest.iter().skip(told_said) {
+                    let _ = sender.send(event("message", &json!({ "text": text }))).await;
+                }
+                let (name, _, mut data) = shown(run, &said);
+                if let Some(fields) = data.as_object_mut() {
+                    fields.remove("messages");
+                }
                 let _ = sender.send(event(name, &data)).await;
                 return;
             }
@@ -334,6 +394,10 @@ async fn tell(
                         told = 0;
                         out.push_str("event: reset\ndata: {}\n\n");
                     }
+                    for text in partial.said.iter().skip(told_said) {
+                        out.push_str(&format!("event: message\ndata: {}\n\n", json!({ "text": text })));
+                    }
+                    told_said = told_said.max(partial.said.len());
                     if let Some(new) = partial.text.get(told..).filter(|t| !t.is_empty()) {
                         out.push_str(&format!("event: text\ndata: {}\n\n", json!({ "text": new })));
                         told = partial.text.len();

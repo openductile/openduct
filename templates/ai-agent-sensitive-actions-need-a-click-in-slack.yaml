@@ -1,0 +1,140 @@
+format: 2
+name: Every AI agent's sensitive action waits for a person's click in Slack, with an audit trail
+description: >-
+  For teams that let AI agents work but never let one act alone where it matters. Before a sensitive action - a user
+  disabled, a firewall rule changed, a payment, a message to a client - an agent asks this workflow, signed in with
+  its own identity from your identity provider (a JWT from Entra ID, Okta or any other). An agent missing from the
+  agent_registry table, or switched off there, is refused at once. Otherwise secrets and personal data are masked, a
+  model sums up the risk in a line for the approver - it never decides - and the request is posted in Slack with
+  Approve and Reject buttons; nothing runs until a person presses one - and only the people you name, signed in to
+  the studio, may: an agent that sees the message cannot approve itself. The agent hears at once that it must wait,
+  and hears the decision at its callback address (only on the hosts you list). Every request and decision is written
+  to the agent_audit table, with who decided. Needs: a jwt credential called agents (your identity provider's public
+  key and the audience your agents' tokens are for), an AI credential called model, a Slack credential called slack,
+  and data tables agent_registry (columns agent, name, status, daily_budget_usd, owner, stopped_reason) and
+  agent_audit (columns at, agent, kind, action, target, risk, decision, decided_by, comment, detail, tokens,
+  cost_usd).
+category: AI
+trigger:
+  # Each agent signs in with a token of its own identity; a caller without one is answered 401 and nothing runs.
+  webhook:
+    credential: agents
+# What a test runs on: an agent asking before it disables a client's user.
+sample:
+  agent: soc-triage-agent
+  action: disable_user
+  target: j.perera@client.example
+  reason: The account signed in from two countries ten minutes apart and failed MFA three times.
+  details: Seen in the sign-in log at 02:14 and 02:21 UTC; the manager is m.silva@client.example.
+  callback_url: https://agents.example.com/callbacks/req-7781
+steps:
+  - name: settings
+    set:
+      # Change these to your own: where requests are posted, whom they mention, who alone may answer (their e-mail
+      # addresses in the studio), and the start of the only addresses an agent's callback may have.
+      channel: '{{ "#agent-approvals" }}'
+      mention: '{{ "<@U0123ABCD>" }}'
+      approvers: '{{ "secops-lead@example.com, it-manager@example.com" }}'
+      callback_start: '{{ "https://agents.example.com/" }}'
+  - name: who
+    set:
+      # The agent is who its token says it is (the JWT's subject). A test run has no sign-in: it reads the sample's.
+      agent: "{{ Coalesce(trigger.jwt.sub, agent) }}"
+  - name: registered
+    table: { name: agent_registry, action: get, where: { agent: "{{ steps.who.agent }}" }, limit: 1 }
+  - name: standing
+    set:
+      status: '{{ If(CountRows(steps.registered) = 0, "unknown", Coalesce(First(steps.registered).status, "unknown")) }}'
+  # An agent that is not registered, or that the spend watch or a person switched off, is refused and logged.
+  - name: refuse
+    if:
+      when: '{{ steps.standing.status <> "active" }}'
+      then:
+        - name: refusal_logged
+          table:
+            name: agent_audit
+            action: insert
+            row:
+              at: "{{ Now() }}"
+              agent: "{{ steps.who.agent }}"
+              kind: refused
+              action: "{{ action }}"
+              target: "{{ target }}"
+              decision: '{{ "refused: the agent is " & steps.standing.status }}'
+        - name: refused
+          respond:
+            status: 403
+            body: { ok: false, decision: refused, why: '{{ "This agent is " & steps.standing.status & " in the registry." }}' }
+  - where: '{{ steps.standing.status = "active" }}'
+  # Secret keys and personal data in the request never reach the model; the approver sees the target as the agent named it.
+  - name: masked
+    guard:
+      text: '{{ "Action: " & action & Char(10) & "On: " & target & Char(10) & "Why: " & reason & Char(10) & "Details: " & Coalesce(details, "none") }}'
+      mask: all
+  - name: risk
+    ai:
+      credential: model
+      prompt: >-
+        {{ "An AI agent asks a person to approve an action. In plain words, for the person deciding: how risky it is
+        (low, medium or high), what it does in one line, and what could go wrong if it is a mistake. Do not decide.
+        Agent: " & steps.who.agent & Char(10) & steps.masked.text }}
+      schema:
+        type: object
+        properties:
+          risk: { enum: [low, medium, high] }
+          summary: { type: string, maxLength: 200 }
+          could_go_wrong: { type: string, maxLength: 300 }
+        required: [risk, summary, could_go_wrong]
+      max_tokens: 400
+    retry: { attempts: 2, wait: 10s }
+    # Without the model the request still goes to a person, marked as not rated.
+    on_error: continue
+  - name: waiting
+    respond:
+      status: 202
+      body: { ok: true, decision: waiting, request: "{{ run.id }}", told_at: "{{ callback_url }}" }
+  - name: decide
+    approval:
+      title: '{{ steps.who.agent & " asks to " & action & ": " & target }}'
+      description: >-
+        {{ "Risk: " & Coalesce(steps.risk.json.risk, "not rated") & " - " & Coalesce(steps.risk.json.summary, "") & Char(10) &
+        "If it is a mistake: " & Coalesce(steps.risk.json.could_go_wrong, "not rated") & Char(10) & steps.masked.text }}
+      comment: true
+      approvers: "{{ steps.settings.approvers }}"
+      via:
+        app: slack
+        credential: slack
+        to: "{{ steps.settings.channel }}"
+        text: >-
+          {{ steps.settings.mention & " " & steps.who.agent & " asks to " & action & " on " & target & " - risk " &
+          Coalesce(steps.risk.json.risk, "not rated") & ". " & Coalesce(steps.risk.json.summary, "") }}
+      timeout: 4h
+      on_timeout: continue
+  - name: logged
+    table:
+      name: agent_audit
+      action: insert
+      row:
+        at: "{{ Now() }}"
+        agent: "{{ steps.who.agent }}"
+        kind: approval
+        action: "{{ action }}"
+        target: "{{ target }}"
+        risk: '{{ Coalesce(steps.risk.json.risk, "not rated") }}'
+        decision: "{{ steps.decide.decision }}"
+        decided_by: "{{ steps.decide.answered_by }}"
+        comment: "{{ steps.decide.comment }}"
+        detail: "{{ steps.masked.text }}"
+  - name: tell_agent
+    if:
+      when: '{{ And(Not(IsBlank(callback_url)), StartsWith(Coalesce(callback_url, ""), steps.settings.callback_start)) }}'
+      then:
+        - name: told
+          http:
+            method: POST
+            url: "{{ callback_url }}"
+            json: { request: "{{ run.id }}", approved: "{{ steps.decide.approved }}", decision: "{{ steps.decide.decision }}", comment: "{{ steps.decide.comment }}" }
+            fail_on_status: true
+            timeout: 20s
+            sample: { ok: true }
+          retry: { attempts: 3, wait: 30s }

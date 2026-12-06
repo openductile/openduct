@@ -165,6 +165,10 @@ impl Effects for Fx {
 }
 
 fn credentials(redis_port: u16) -> Arc<Kept> {
+    credentials_with(redis_port, 1)
+}
+
+fn credentials_with(redis_port: u16, mongo_port: u16) -> Arc<Kept> {
     let c = |kind: &str, fields: &[(&str, String)]| Credential {
         kind: kind.to_owned(),
         fields: fields.iter().map(|(k, v)| ((*k).to_owned(), v.clone())).collect(),
@@ -194,6 +198,10 @@ fn credentials(redis_port: u16) -> Arc<Kept> {
             (
                 "cache".to_owned(),
                 c("redis", &[("url", format!("redis://127.0.0.1:{redis_port}"))]),
+            ),
+            (
+                "docs".to_owned(),
+                c("mongodb", &[("url", format!("mongodb://127.0.0.1:{mongo_port}"))]),
             ),
         ]
         .into(),
@@ -392,11 +400,239 @@ fn a_memory_s_store_and_its_settings_are_checked_when_the_workflow_is_read() {
             .map(|_| ())
             .unwrap_err()
     };
-    assert!(read("        store: files\n").contains("memory.store: broker, postgres, redis or table"));
+    assert!(
+        read("        store: files\n").contains("memory.store: broker, postgres, redis, mongodb or table")
+    );
+    assert!(
+        read("        store: mongodb\n        credential: docs\n")
+            .contains("memory.collection: where it is kept, as support.agent_memory")
+    );
+    assert!(
+        read("        store: mongodb\n        credential: docs\n        collection: agent_memory\n")
+            .contains("memory.collection: database.collection")
+    );
+    assert!(
+        read("        store: redis\n        credential: cache\n        collection: a.b\n")
+            .contains("memory.collection: not a setting of a memory kept in redis")
+    );
     assert!(read("        store: redis\n").contains("memory.credential: the Redis server's credential"));
     assert!(
         read("        store: postgres\n        credential: db\n        table: \"x; DROP\"\n")
             .contains("is not a table name")
     );
     assert!(read("        size: 3\n").contains("not a setting of memory"));
+}
+
+/// A workflow whose agent talks when there is text, and whose `memory` step then does `action`.
+fn with_memory_step(action: &str) -> String {
+    format!(
+        "name: chat\nsteps:\n  - name: talk\n    if:\n      when: \"value.text != ''\"\n      then:\n        - name: helper\n          agent:\n            credential: model\n            input: \"{{{{ value.text }}}}\"\n            memory: {{ key: \"{{{{ value.chat }}}}\", window: 3, store: postgres, credential: db, table: agent_memory, create: true }}\n  - name: mem\n    memory: {{ agent: helper, {action} }}\n"
+    )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_memory_step_reads_adds_to_and_clears_the_agent_s_conversation() {
+    let live = Live::new("127.0.0.1:1", true)
+        .unwrap()
+        .in_workspace("a")
+        .with_secrets(credentials(1));
+    let fx = Fx::new(live);
+    let step = |action: &str, input: Json| {
+        let flow = with_memory_step(action);
+        let fx = &fx;
+        async move { result(&go(&flow, input, fx).await, "mem") }
+    };
+    let read = step("read: true", json!({ "chat": "c1", "text": "one" })).await;
+    assert_eq!(read["key"], "c1");
+    assert_eq!(
+        read["turns"],
+        json!([{ "message": "one", "answer": "answer 1", "tools": [] }])
+    );
+    // A turn added on purpose is given to the agent as its own are.
+    let add = r#"add: { message: "{{ value.m }}", answer: "{{ value.a }}" }"#;
+    let added = step(
+        add,
+        json!({ "chat": "c1", "text": "", "m": "Opening hours?", "a": "10 to 4." }),
+    )
+    .await;
+    assert_eq!(
+        (added["added"].clone(), added["count"].clone()),
+        (json!(1), json!(2))
+    );
+    step("read: true", json!({ "chat": "c1", "text": "two" })).await;
+    assert_eq!(
+        fx.last_messages(),
+        ["one", "answer 1", "Opening hours?", "10 to 4.", "two"]
+    );
+    // The last turns, and as messages an AI step takes.
+    let last = step("read: 2", json!({ "chat": "c1", "text": "" })).await;
+    assert_eq!(last["count"], 2);
+    assert_eq!(
+        last["messages"],
+        json!([
+            { "role": "user", "content": "Opening hours?" }, { "role": "assistant", "content": "10 to 4." },
+            { "role": "user", "content": "two" }, { "role": "assistant", "content": "answer 2" },
+        ])
+    );
+    // Added past the window: the oldest let go.
+    let full = step(
+        add,
+        json!({ "chat": "c1", "text": "", "m": "And Sunday?", "a": "Closed." }),
+    )
+    .await;
+    assert_eq!(full["count"], 3, "the agent's window: {full}");
+    // The last turn cleared, then all of it.
+    let cleared = step("clear: 1", json!({ "chat": "c1", "text": "" })).await;
+    assert_eq!(
+        (cleared["removed"].clone(), cleared["count"].clone()),
+        (json!(1), json!(2))
+    );
+    let all = step("clear: true", json!({ "chat": "c1", "text": "" })).await;
+    assert_eq!(
+        (all["removed"].clone(), all["count"].clone()),
+        (json!(2), json!(0))
+    );
+    assert!(
+        !fx.db.lock().unwrap().rows.contains_key("w.a.chat/helper/c1"),
+        "forgotten"
+    );
+    assert_eq!(
+        step("read: true", json!({ "chat": "c1", "text": "" })).await["count"],
+        0
+    );
+    // Another conversation, named by the step.
+    let other = step(
+        r#"key: "c-{{ value.n }}", read: true"#,
+        json!({ "chat": "c1", "text": "", "n": 2 }),
+    )
+    .await;
+    assert_eq!(
+        (other["key"].clone(), other["count"].clone()),
+        (json!("c-2"), json!(0))
+    );
+    // A test run reads nothing and keeps nothing.
+    let flow = with_memory_step(add);
+    let tested = result(
+        &go(
+            &flow,
+            json!({ "chat": "c1", "text": "", "m": "x", "a": "y" }),
+            &DryRun::default(),
+        )
+        .await,
+        "mem",
+    );
+    assert!(tested.get("test").is_some(), "{tested}");
+    // An empty key or turn is said.
+    let record = go(
+        &with_memory_step(add),
+        json!({ "chat": " ", "text": "", "m": "x", "a": "y" }),
+        &fx,
+    )
+    .await;
+    assert!(vector_support::failed(&record).contains("key: it is empty in this run"));
+    let record = go(
+        &with_memory_step(add),
+        json!({ "chat": "c1", "text": "", "m": "x", "a": "" }),
+        &fx,
+    )
+    .await;
+    assert!(vector_support::failed(&record).contains("add.answer: it is empty in this run"));
+}
+
+#[test]
+fn a_memory_step_names_an_agent_with_memory_and_does_one_thing() {
+    let read = |yaml: &str| openduct_flow::Workflow::parse(yaml).map(|_| ()).unwrap_err();
+    let agent = "name: chat\nsteps:\n  - name: helper\n    agent: { credential: model, input: hi }\n";
+    assert!(
+        read(&format!("{agent}  - memory: {{ agent: nobody, read: true }}\n"))
+            .contains("memory.agent: no agent step is called \"nobody\"")
+    );
+    assert!(
+        read(&format!("{agent}  - memory: {{ agent: helper, read: true }}\n"))
+            .contains("the agent \"helper\" keeps no memory")
+    );
+    let flow = |action: &str| with_memory_step(action);
+    assert!(read(&flow("read: true, clear: true")).contains("one of read, add or clear"));
+    assert!(read(&flow("forget: true")).contains("memory.forget: not a setting of memory"));
+    assert!(read(&flow("read: 0")).contains("memory.read: true, or how many of the last turns, 1 to 100"));
+    assert!(read(&flow("clear: 101")).contains("memory.clear: true, or how many"));
+    assert!(read(&flow("add: { message: hi }")).contains("memory.add.answer: the turn's answer"));
+    assert!(
+        read(&flow("add: { message: hi, answer: ok, role: bot }"))
+            .contains("memory.add.role: not a setting of add")
+    );
+    assert!(openduct_flow::Workflow::parse(&flow("clear: 2")).is_ok());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_memory_in_mongodb_keeps_the_window_and_forgets_on_time() {
+    let (port, state) = native::mongo();
+    let live = Live::new("127.0.0.1:1", true)
+        .unwrap()
+        .in_workspace("a")
+        .with_secrets(credentials_with(1, port));
+    let fx = Fx::new(live);
+    let store = "        store: mongodb\n        credential: docs\n        collection: support.agent_memory\n        create: true\n";
+    rules(&fx, store).await;
+    {
+        let held = state.lock().unwrap();
+        let docs = &held.collections["agent_memory"];
+        let ids: Vec<&str> = docs.iter().map(|d| d.get_str("_id").unwrap()).collect();
+        assert_eq!(
+            ids,
+            ["w.a.chat/helper/c2", "w.a.chat/helper/c1"],
+            "one document a conversation"
+        );
+        let c1 = docs
+            .iter()
+            .find(|d| d.get_str("_id").unwrap() == "w.a.chat/helper/c1")
+            .unwrap();
+        assert_eq!(
+            c1.get_array("turns").unwrap().len(),
+            4,
+            "the reset turn and the next: two turns"
+        );
+        let at = c1.get_datetime("forget_at").unwrap().timestamp_millis();
+        assert!(
+            (at - now_ms() - 3_600_000).abs() < 60_000,
+            "forgotten an hour after its last turn"
+        );
+        let index = native::json_of(&held.indexes[0]);
+        assert_eq!(
+            index,
+            json!({ "key": { "forget_at": 1 }, "name": "openduct_forget_at", "expireAfterSeconds": 0 })
+        );
+        assert!(
+            held.commands.iter().any(|c| c.get_str("delete").is_ok()),
+            "the reset forgot the conversation"
+        );
+    }
+    // A conversation past its time is not given back.
+    {
+        let mut held = state.lock().unwrap();
+        let docs = held.collections.get_mut("agent_memory").unwrap();
+        let c2 = docs
+            .iter_mut()
+            .find(|d| d.get_str("_id").unwrap() == "w.a.chat/helper/c2")
+            .unwrap();
+        c2.insert("forget_at", bson::DateTime::from_millis(now_ms() - 1));
+    }
+    let late = result(
+        &go(&chat(store), json!({ "chat": "c2", "text": "late" }), &fx).await,
+        "helper",
+    );
+    assert_eq!(late["memory"]["recalled"], 0, "{late}");
+    // A test run sends nothing.
+    let sent = state.lock().unwrap().commands.len();
+    let tested = result(
+        &go(
+            &chat(store),
+            json!({ "chat": "c1", "text": "test" }),
+            &DryRun::default(),
+        )
+        .await,
+        "helper",
+    );
+    assert_eq!(tested["test"], "not sent", "{tested}");
+    assert_eq!(state.lock().unwrap().commands.len(), sent);
 }

@@ -1,0 +1,118 @@
+format: 2
+name: Comments on your YouTube videos sorted into questions, praise and complaints
+description: >-
+  Every morning the new comments on your ten latest videos are read and sorted: a question (to answer, so the
+  asker and everyone after them gets help), praise (to like or quote), a complaint (to handle before it grows), or
+  other. Clear cases are sorted by a formula you can read and change - a question mark, words like "love" or
+  "refund"; only the rest go to a model, as their text alone, without who wrote them. Each comment is added to a
+  sheet with its video, kind, likes and link, and the day's complaints and unanswered questions are posted in Slack.
+  Needs: a YouTube sign-in called youtube, an AI credential called model, a Google Sheets sign-in called sheets with
+  a sheet named Comments, and a Slack credential called slack.
+category: AI
+trigger:
+  schedule: { every: day, at: "07:30", timezone: Europe/London }
+sample:
+  scheduled_at: "2026-12-04T07:30:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own.
+      spreadsheet: '{{ "your-spreadsheet-id" }}'
+      channel: '{{ "#community" }}'
+  - name: since
+    javascript:
+      state: true
+      code: |
+        const from = (state && state.since) || new Date(Date.now() - 86400000).toISOString();
+        state.since = new Date().toISOString();
+        return { from };
+  - name: mine
+    youtube: { action: get_channel, credential: youtube }
+    retry: { attempts: 3, wait: 30s }
+  - name: uploads
+    youtube: { action: list_playlist_videos, credential: youtube, playlist_id: "{{ steps.mine.contentDetails.relatedPlaylists.uploads }}" }
+    retry: { attempts: 3, wait: 30s }
+  - name: videos
+    for_each:
+      items: "{{ FirstN(Coalesce(steps.uploads, []), 10) }}"
+      steps:
+        - name: comments
+          youtube: { action: list_comments, credential: youtube, video_id: "{{ item.contentDetails.videoId }}" }
+          retry: { attempts: 3, wait: 30s }
+          on_error: continue
+        - name: fresh
+          set:
+            list: >-
+              {{ ForAll(Filter(Coalesce(steps.comments, []), DateTimeValue(published_at) > DateTimeValue(steps.since.from)) As c,
+              Patch(c, { title: Coalesce(item.snippet.title, "a video") })) }}
+  - name: all
+    set:
+      list: "{{ FirstN(Flatten(ForAll(steps.videos As v, v.fresh.list)), 200) }}"
+  - where: "{{ CountRows(steps.all.list) > 0 }}"
+  # The clear cases by formula.
+  - name: by_rule
+    set:
+      kinds: >-
+        {{ ForAll(steps.all.list As c,
+        If(IsMatch(Lower(c.text), ".*(refund|broken|worst|scam|waste of|does not work|doesn't work|disappointed).*"), "complaint",
+        If(contains(c.text, "?"), "question",
+        If(IsMatch(Lower(c.text), ".*(love|great|thanks|thank you|amazing|brilliant|helpful).*"), "praise", "other")))) }}
+  - name: unclear
+    set:
+      texts: >-
+        {{ ForAll(Filter(ForAll(Sequence(CountRows(steps.all.list)) As n, { n: n, kind: Index(steps.by_rule.kinds, n), text: Index(steps.all.list, n).text }), kind = "other") As u,
+        { n: u.n, text: Left(u.text, 500) }) }}
+  - name: by_model
+    if:
+      when: "{{ CountRows(steps.unclear.texts) > 0 }}"
+      then:
+        - name: sorted
+          ai:
+            credential: model
+            system: >-
+              You sort YouTube comments on a channel's videos. For each, by its n: question (asks something),
+              praise, complaint (unhappy with the video, a product or the channel), or other.
+            prompt: "{{ to_json(steps.unclear.texts) }}"
+            schema:
+              type: object
+              properties:
+                kinds:
+                  type: array
+                  items: { type: object, properties: { n: { type: integer }, kind: { type: string, enum: [question, praise, complaint, other] } }, required: [n, kind] }
+              required: [kinds]
+            max_tokens: 1500
+          retry: { attempts: 2, wait: 30s }
+          on_error: continue
+  - name: sorted_all
+    set:
+      rows: >-
+        {{ ForAll(Sequence(CountRows(steps.all.list)) As i,
+        { comment: Index(steps.all.list, i),
+        kind: If(Index(steps.by_rule.kinds, i) <> "other", Index(steps.by_rule.kinds, i),
+        Coalesce(First(Filter(Coalesce(steps.sorted.json.kinds, []), n = i)).kind, "other")) }) }}
+  - name: written
+    google_sheets:
+      action: add_rows
+      credential: sheets
+      spreadsheet_id: "{{ steps.settings.spreadsheet }}"
+      sheet: Comments
+      rows: >-
+        {{ ForAll(steps.sorted_all.rows As r, [Left(r.comment.published_at, 10), r.comment.title, r.kind, r.comment.text, r.comment.author,
+        r.comment.likes, r.comment.replies, "https://www.youtube.com/watch?v=" & r.comment.video_id & "&lc=" & r.comment.id]) }}
+    retry: { attempts: 3, wait: 30s }
+  - name: to_handle
+    set:
+      list: '{{ Filter(steps.sorted_all.rows, Or(kind = "complaint", And(kind = "question", comment.replies = 0))) }}'
+  - name: told
+    if:
+      when: "{{ CountRows(steps.to_handle.list) > 0 }}"
+      then:
+        - slack:
+            action: send
+            credential: slack
+            channel: "{{ steps.settings.channel }}"
+            text: >-
+              {{ ":speech_balloon: Comments to handle today:" & Char(10) & Concat(ForAll(FirstN(steps.to_handle.list, 20) As r,
+              If(r.kind = "complaint", ":warning: ", ":question: ") & r.comment.title & ": " & Left(r.comment.text, 200) & Char(10) &
+              "https://www.youtube.com/watch?v=" & r.comment.video_id & "&lc=" & r.comment.id), Value, Char(10)) }}
+          retry: { attempts: 3, wait: 15s }

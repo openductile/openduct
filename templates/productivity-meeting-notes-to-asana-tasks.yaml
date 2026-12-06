@@ -1,3 +1,4 @@
+format: 2
 name: Meeting notes into a recap and Asana tasks
 description: >-
   When your meeting tool writes a meeting's transcript into your PostgreSQL database (a meeting_notes table: id, title,
@@ -20,7 +21,7 @@ sample:
     week of January and send the shot list by December 5. Ana: Good. I'll draft the cover copy. Let's meet again on
     the 15th.
 steps:
-  - where: value.transcript != null && size(value.transcript) > 200
+  - where: '{{ And(value.transcript <> Blank(), Len(value.transcript) > 200) }}'
   - name: recap
     summarise:
       credential: model
@@ -32,7 +33,7 @@ steps:
     extract:
       credential: model
       text: "{{ value.transcript }}"
-      instructions: Only actions someone agreed to do. Due days as YYYY-MM-DD; the meeting was on {{ value.held_at }}.
+      instructions: "Only actions someone agreed to do. Due days as YYYY-MM-DD; the meeting was on {{ value.held_at }}."
       schema:
         type: object
         properties:
@@ -49,7 +50,7 @@ steps:
         required: [items]
   - name: tasks
     for_each:
-      items: "has(steps.actions.json.items) && steps.actions.json.items != null ? steps.actions.json.items : []"
+      items: '{{ If(steps.actions.json.items <> Blank(), steps.actions.json.items, []) }}'
       steps:
         - name: task
           http:
@@ -60,7 +61,7 @@ steps:
               data:
                 name: "{{ item.task }} ({{ item.owner }})"
                 notes: "From the meeting {{ value.title }} on {{ value.held_at }}."
-                due_on: "{{ item.due.matches(r'^\\d{4}-\\d{2}-\\d{2}$') ? item.due : null }}"
+                due_on: '{{ If(IsMatch(item.due, "^\d{4}-\d{2}-\d{2}$", "Contains"), item.due, Blank()) }}'
                 # Your Asana project's id: the number in its address.
                 projects: ["1200000000000001"]
             sample: { data: { gid: "1209876543210001", name: Get final prices from suppliers (Raj), permalink_url: "https://app.asana.com/0/1200000000000001/1209876543210001" } }
@@ -68,14 +69,13 @@ steps:
   - name: listed
     set:
       lines: >-
-        has(steps.actions.json.items) && steps.actions.json.items != null
-        ? steps.actions.json.items.map(i, '- ' + i.task + ' (' + i.owner + (i.due != '' ? ', by ' + i.due : '') + ')')
-        : []
+        {{ If(steps.actions.json.items <> Blank(), ForAll(steps.actions.json.items As i, (((("- " & i.task) & " (")
+        & i.owner) & If(i.due <> "", ", by " & i.due, "")) & ")"), []) }}
   - name: send
     gmail:
       action: send_email
       credential: mail
       to: "{{ value.attendees }}"
       subject: "Recap: {{ value.title }}"
-      text: "{{ steps.recap.summary }}\n\nAction items (in Asana):\n{{ size(steps.listed.lines) > 0 ? steps.listed.lines.join('\\n') : 'none agreed' }}"
+      text: "{{ steps.recap.summary }}\n\nAction items (in Asana):\n{{ If((Len(steps.listed.lines) > 0), Concat(steps.listed.lines, Value, Char(10)), \"none agreed\") }}"
     retry: { attempts: 3, wait: 10s }

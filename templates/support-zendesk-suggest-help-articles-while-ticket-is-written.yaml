@@ -1,0 +1,61 @@
+format: 2
+name: Suggest your Zendesk help articles while a customer is still writing their request
+description: >-
+  Your contact form asks this workflow for help articles as a customer writes - when they stop typing for a moment -
+  and shows the ones that answer it under the form, so many find their answer without sending the request. It sends
+  what is written so far; the published articles of your Zendesk help centre that match are found, ranked here by
+  the words they share with it (a title counts double), and the best three are answered with their title, link and
+  first lines. Email addresses, phone numbers and long numbers (an order or a card) are taken out of the text before
+  it is searched, and nothing is kept. No model is used. Needs: a Zendesk credential called zendesk, and on your
+  form's page a few lines that post the subject and text (see the comment below).
+category: Support
+# Your form's page calls this when the customer pauses - a form post, so the browser needs no extra permission:
+#   fetch(ADDRESS, { method: "POST", body: new URLSearchParams({ subject, text }) })
+#     .then((r) => r.json()).then((a) => show(a.articles));
+# The address is public by nature (it is in your page): it only searches articles you have published.
+trigger:
+  webhook: { token: "" }
+# What a test runs on: what the form sends, as a form.
+sample:
+  subject: Refund not here yet
+  text: I sent my order back two weeks ago and I still have not had my refund. Order 100482, card ending 4417.
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the site your form is on, your help centre's language, and how many to show.
+      site: '{{ "https://www.harbourworks.example" }}'
+      locale: '{{ "en-gb" }}'
+      show: "{{ 3 }}"
+  # The words to search for: what is written, without addresses, phone numbers and long numbers.
+  - name: words
+    javascript: |
+      const raw = ((value.subject || "") + " " + (value.text || "")).slice(0, 2000)
+        .replace(/[\w.+-]+@[\w-]+(\.[\w-]+)+/g, " ").replace(/\+?\d[\d\s().-]{6,}\d/g, " ").replace(/\b\d{4,}\b/g, " ");
+      const stop = new Set("a an and are as at be been but by can could did do does for from had has have how i if in into is it its just me my no not of on or our please so still than that the their them then there they this to too up was we were what when where which who why will with would you your hello hi thanks thank regards dear here yet ago got get getting still already ever again also one two three some any need want help know".split(" "));
+      const stem = (w) => { const v = w.length > 4 ? w.replace(/(ings|ing|ions|ion|ments|ment|ed|es|e|s|ly)$/, "") : w; return (v.length > 3 ? v.replace(/[es]$/, "") : v).slice(0, 6); };
+      const words = [...new Set(raw.toLowerCase().split(/[^\p{L}\p{N}]+/u).filter((w) => w.length > 2 && !stop.has(w)))];
+      return { query: words.slice(0, 8).join(" "), stems: [...new Set(words.map(stem))] };
+  - name: looked
+    if:
+      when: "{{ CountRows(steps.words.stems) >= 2 }}"
+      then:
+        - name: found
+          zendesk: { action: search_articles, credential: zendesk, query: "{{ steps.words.query }}", locale: "{{ steps.settings.locale }}", limit: 10 }
+          retry: { attempts: 1, wait: 2s }
+          on_error: continue
+  # Ranked by the words each article shares with what is written - its title twice over - and only those that share two.
+  - name: best
+    javascript: |
+      const stem = (w) => { const v = w.length > 4 ? w.replace(/(ings|ing|ions|ion|ments|ment|ed|es|e|s|ly)$/, "") : w; return (v.length > 3 ? v.replace(/[es]$/, "") : v).slice(0, 6); };
+      const q = new Set(steps.words.stems);
+      const plain = (h) => String(h || "").replace(/<[^>]+>/g, " ").replace(/&nbsp;/g, " ").replace(/&amp;/g, "&").replace(/&#39;/g, "'").replace(/&quot;/g, '"').replace(/\s+/g, " ").trim();
+      const shared = (t) => [...new Set(plain(t).toLowerCase().split(/[^\p{L}\p{N}]+/u).filter((w) => w.length > 2).map(stem))].filter((w) => q.has(w)).length;
+      const list = Array.isArray(steps.found) ? steps.found : [];
+      return list.map((a) => ({ title: String(a.title || ""), url: String(a.html_url || ""), score: shared(a.title) * 2 + shared(a.body), text: plain(a.body) }))
+        .filter((a) => a.url && a.score >= 2).sort((a, b) => b.score - a.score).slice(0, steps.settings.show)
+        .map((a) => ({ title: a.title, url: a.url, snippet: a.text.length > 160 ? a.text.slice(0, 160).replace(/\s+\S*$/, "") + "…" : a.text }));
+  - name: reply
+    respond:
+      status: 200
+      headers: { content-type: application/json, access-control-allow-origin: "{{ steps.settings.site }}" }
+      body: { articles: "{{ steps.best }}" }

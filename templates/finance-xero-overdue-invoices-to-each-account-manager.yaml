@@ -1,0 +1,103 @@
+format: 2
+name: Send each account manager their customers' overdue Xero invoices
+description: >-
+  Each weekday morning the sales invoices in Xero that are past their due date and not fully paid are gathered, and
+  each account manager gets a Slack message with only their own customers' - the customer, invoice number, how many
+  days overdue, what is still owed, oldest first, with a link to each in Xero - so the person who knows the customer
+  makes the call. Who looks after whom comes from Xero's contact groups: put each customer in their manager's group.
+  Invoices of customers in none of the groups go to your finance channel. Nothing is sent to a model. Needs: a Xero
+  credential called xero (that may read invoices and contacts), and a Slack credential called slack (a bot that may
+  message the managers and post in the channel).
+category: Finance
+trigger:
+  schedule: { cron: "0 9 * * 1-5", timezone: Europe/London }
+# What a test runs on: the time the run was due.
+sample:
+  scheduled_at: "2026-12-03T09:00:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: each manager's Xero contact group and their Slack member id (in their profile,
+      # More, Copy member ID), the channel for customers in none of them, your time zone, and the fewest days overdue
+      # that count.
+      managers: >-
+        {{ [ { group: "Lee's accounts", slack: "U04LEEPARK1" },
+             { group: "Ana's accounts", slack: "U04ANABERG2" } ] }}
+      others: '{{ "#finance" }}'
+      zone: '{{ "Europe/London" }}'
+      days: "{{ 1 }}"
+  - name: today
+    set:
+      day: '{{ format_time(scheduled_at, "%Y-%m-%d", steps.settings.zone) }}'
+  - name: invoices
+    xero: { action: list_invoices, credential: xero, statuses: AUTHORISED }
+    retry: { attempts: 3, wait: 2m }
+  - name: overdue
+    javascript: |
+      const today = Date.parse(steps.today.day + "T00:00:00Z");
+      const list = [];
+      for (const i of steps.invoices || []) {
+        const due = String(i.DueDateString || "").slice(0, 10);
+        const owed = Number(i.AmountDue) || 0;
+        if (i.Type !== "ACCREC" || owed <= 0 || !/^\d{4}-\d{2}-\d{2}$/.test(due)) continue;
+        const days = Math.round((today - Date.parse(due + "T00:00:00Z")) / 86400000);
+        if (days < steps.settings.days) continue;
+        list.push({ id: i.InvoiceID, number: i.InvoiceNumber || "(no number)", contact: (i.Contact || {}).ContactID,
+          customer: (i.Contact || {}).Name || "?", days, owed, currency: i.CurrencyCode || "" });
+      }
+      list.sort((a, b) => b.days - a.days);
+      return { list, any: list.length > 0 };
+  - where: "{{ steps.overdue.any }}"
+  - name: groups
+    xero: { action: list_contact_groups, credential: xero }
+    retry: { attempts: 3, wait: 2m }
+  - name: wanted
+    javascript: |
+      // Each manager's group by its name, as written in Xero (capitals aside); a name Xero does not have is said.
+      const byName = {};
+      for (const g of steps.groups || []) if (g.Status !== "DELETED") byName[String(g.Name).trim().toLowerCase()] = g.ContactGroupID;
+      const found = [], missing = [];
+      for (const m of steps.settings.managers) {
+        const id = byName[String(m.group).trim().toLowerCase()];
+        if (id) found.push({ id, slack: m.slack, group: m.group }); else missing.push(m.group);
+      }
+      return { found, missing };
+  - name: members
+    for_each:
+      items: "{{ steps.wanted.found }}"
+      steps:
+        - name: group
+          xero: { action: get_contact_group, credential: xero, group_id: "{{ item.id }}" }
+          retry: { attempts: 3, wait: 2m }
+  - name: messages
+    javascript: |
+      const s = steps.settings, found = steps.wanted.found;
+      const managerOf = {};
+      (steps.members || []).forEach((m, n) => {
+        for (const c of ((m.group || {}).Contacts || [])) if (!(c.ContactID in managerOf)) managerOf[c.ContactID] = found[n].slack;
+      });
+      const money = (n, cur) => (cur + " " + Number(n).toFixed(2).replace(/\B(?=(\d{3})+(?!\d))/g, ",")).trim();
+      const link = (i) => "<https://go.xero.com/AccountsReceivable/View.aspx?InvoiceID=" + i.id + "|" + i.number + ">";
+      const to = {};
+      for (const i of steps.overdue.list) (to[managerOf[i.contact] || s.others] = to[managerOf[i.contact] || s.others] || []).push(i);
+      const out = [];
+      for (const [who, list] of Object.entries(to)) {
+        const totals = {};
+        for (const i of list) totals[i.currency] = (totals[i.currency] || 0) + i.owed;
+        const shown = list.slice(0, 40).map((i) => "- *" + i.customer + "*: " + link(i) + ", " + i.days + " day" + (i.days === 1 ? "" : "s") + " overdue, " + money(i.owed, i.currency) + " owed");
+        const more = list.length > 40 ? "\n…and " + (list.length - 40) + " more in Xero." : "";
+        const total = Object.entries(totals).map(([c, t]) => money(t, c)).join(" + ");
+        const head = who === s.others
+          ? "*Overdue invoices of customers no account manager looks after* (" + list.length + ", " + total + ")"
+          : "*Your customers' overdue invoices* (" + list.length + ", " + total + ") - a call from you helps.";
+        out.push({ channel: who, text: head + "\n" + shown.join("\n") + more });
+      }
+      if (steps.wanted.missing.length) out.push({ channel: s.others, text: "Xero has no contact group called " + steps.wanted.missing.join(", ") + ": its customers' invoices were sent here." });
+      return { out };
+  - name: sent
+    for_each:
+      items: "{{ steps.messages.out }}"
+      steps:
+        - name: message
+          slack: { action: send, credential: slack, channel: "{{ item.channel }}", text: "{{ item.text }}" }
+          retry: { attempts: 3, wait: 1m }

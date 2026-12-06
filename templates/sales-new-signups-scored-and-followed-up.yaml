@@ -1,3 +1,4 @@
+format: 2
 name: New sign-ups scored, logged, and followed up after three days
 description: >-
   For software companies with a free trial or a free plan: each new row in your app's signups table (PostgreSQL) is
@@ -21,13 +22,13 @@ steps:
   - name: settings
     set:
       # Change these to your own.
-      spreadsheet: "'your-spreadsheet-id'"
-      channel: "'#sales'"
+      spreadsheet: '{{ "your-spreadsheet-id" }}'
+      channel: '{{ "#sales" }}'
   - name: profile
     http:
       method: GET
       # Gravatar finds a public profile by the SHA-256 of the email, so the address itself is not sent.
-      url: "https://api.gravatar.com/v3/profiles/{{ sha256(value.email.trim().lowerAscii()) }}"
+      url: 'https://api.gravatar.com/v3/profiles/{{ Hash(Lower(TrimEnds(value.email)), "sha256") }}'
       timeout: 10s
       sample: { display_name: Dana Kim, job_title: Head of Operations, company: Northwind Bikes, location: "Portland, OR" }
     # No public profile is an answer too (404): the score goes on without it.
@@ -45,9 +46,9 @@ steps:
       let points = 0;
       const why = [];
       if (work) { points += 50; why.push("work email"); }
-      if (p.company) { points += 15; why.push(`works at ${p.company}`); }
+      if (p.company) { points += 15; why.push("works at " + p.company); }
       if (p.job_title) { points += senior.test(p.job_title) ? 25 : 10; why.push(p.job_title); }
-      if (value.plan && value.plan !== "free") { points += 10; why.push(`${value.plan} plan`); }
+      if (value.plan && value.plan !== "free") { points += 10; why.push(value.plan + " plan"); }
       return { points: Math.min(points, 100), why: why.join(", ") || "nothing known", domain, work,
                company: p.company || (work ? domain : ""), title: p.job_title || "" };
   - name: log
@@ -71,11 +72,11 @@ steps:
     postgres:
       credential: app_db
       read_only: true
-      sql: SELECT activated_at FROM signups WHERE id = $1
-      params: [value.id]
+      sql: SELECT activated_at FROM signups WHERE id = :id
+      params: { id: '{{ value.id }}' }
   - name: follow_up
     if:
-      when: steps.now.count > 0 && steps.now.rows[0].activated_at == null
+      when: '{{ And(steps.now.count > 0, steps.now.rows[0].activated_at = Blank()) }}'
       then:
         - name: tell
           slack:

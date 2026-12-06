@@ -1,5 +1,6 @@
 # Copyright 2026 Ductile AI, Inc
 # SPDX-License-Identifier: Apache-2.0
+format: 2
 app: x
 name: X (Twitter)
 category: social
@@ -60,10 +61,37 @@ actions:
       query: "{{ input.query }}"
       start_time: "{{ input.since }}"
       max_results: "100"
-      post.fields: "{{ input.fields }}"
+      tweet.fields: "{{ input.fields }}"
     items: "has(value.data) ? value.data : []"
     next: "has(value.meta.next_token) ? {'next_token': value.meta.next_token} : null"
     max_pages: 5
+  find_posts_with_authors:
+    label: Find recent posts, with who wrote them
+    description: >-
+      Posts of the last 7 days a search finds, each with its time, language, likes, reposts and replies, and its
+      author's user name, name and number of followers - newer than a post's id when given; up to 100 a page, 5 pages.
+    method: GET
+    path: /tweets/search/recent
+    inputs:
+      - { name: query, label: "The search, as X writes them (such as @exampleshop OR \"Example Shop\" -is:retweet)", required: true }
+      - { name: since_id, label: "Only posts newer than this one (its id)" }
+    query:
+      query: "{{ input.query }}"
+      since_id: "{{ input.since_id }}"
+      max_results: "100"
+      tweet.fields: "created_at,author_id,public_metrics,lang,conversation_id"
+      expansions: author_id
+      user.fields: "username,name,public_metrics"
+    items: >-
+      has(value.data) ? value.data.map(p, {'id': p.id, 'text': p.text, 'created_at': p.created_at, 'lang': p.lang,
+      'conversation_id': p.conversation_id, 'likes': p.public_metrics.like_count, 'reposts': p.public_metrics.retweet_count,
+      'replies': p.public_metrics.reply_count, 'author_id': p.author_id,
+      'author_username': (has(value.includes) && has(value.includes.users) && value.includes.users.exists(u, u.id == p.author_id) ? value.includes.users.filter(u, u.id == p.author_id)[0].username : ''),
+      'author_name': (has(value.includes) && has(value.includes.users) && value.includes.users.exists(u, u.id == p.author_id) ? value.includes.users.filter(u, u.id == p.author_id)[0].name : ''),
+      'author_followers': (has(value.includes) && has(value.includes.users) && value.includes.users.exists(u, u.id == p.author_id) ? value.includes.users.filter(u, u.id == p.author_id)[0].public_metrics.followers_count : 0)}) : []
+    next: "has(value.meta.next_token) ? {'next_token': value.meta.next_token} : null"
+    max_pages: 5
+    output: { id: text, text: text, created_at: text, lang: text, conversation_id: text, likes: number, reposts: number, replies: number, author_id: text, author_username: text, author_name: text, author_followers: number }
   like:
     label: Like a post
     write: true

@@ -1,0 +1,45 @@
+format: 2
+name: Put each kind of Shopify order event on a topic of its own
+description: >-
+  Every order event your Shopify store sends - placed, paid, updated, cancelled, fulfilled, refunded - comes to one
+  address and is written to a topic of its kind: shop.orders.create, shop.orders.paid, shop.refunds.create and so
+  on, keyed by the order, so all of one order's events stay in order. Each team's workflow (or a Kafka client
+  reading the broker) follows only the kinds it cares about - the warehouse reads paid and cancelled, finance reads
+  paid and refunded - and a new kind needs no change here. A delivery Shopify sends twice is written once. Nothing is
+  sent to a model. Needs: in Shopify's admin (Settings > Notifications > Webhooks), a webhook for each order event you
+  want, in JSON, all to this workflow's address with its token.
+category: E-commerce
+trigger:
+  webhook: { token: "" }
+# What a test runs on: an order as Shopify posts it (the kind is in the X-Shopify-Topic header).
+sample:
+  id: 5891204571234
+  name: "#1442"
+  email: sam.okafor@example.com
+  financial_status: paid
+  total_price: "159.00"
+  currency: GBP
+  updated_at: "2026-12-04T09:14:03+00:00"
+steps:
+  - name: kind
+    set:
+      # orders/paid, refunds/create ... as Shopify names it.
+      name: '{{ Lower(Coalesce(trigger.headers.''x-shopify-topic'', "")) }}'
+      delivery: '{{ Coalesce(trigger.headers.''x-shopify-webhook-id'', sha256(to_json(value))) }}'
+  - name: seen
+    table: { name: shopify_deliveries, action: get, where: { delivery: "{{ steps.kind.delivery }}" }, limit: 1 }
+  - where: "{{ CountRows(steps.seen) = 0 }}"
+  - table: { name: shopify_deliveries, action: insert, row: { delivery: "{{ steps.kind.delivery }}", kind: "{{ steps.kind.name }}", at: "{{ Now() }}" } }
+  # One topic per kind; add a case for a kind you add in Shopify. Anything else goes to shop.other, so nothing is lost.
+  - name: written
+    switch:
+      cases:
+        - { label: placed, when: '{{ steps.kind.name = "orders/create" }}', steps: [{ topic: { name: shop.orders.create, key: "{{ id }}", value: "{{ value }}" } }] }
+        - { label: paid, when: '{{ steps.kind.name = "orders/paid" }}', steps: [{ topic: { name: shop.orders.paid, key: "{{ id }}", value: "{{ value }}" } }] }
+        - { label: updated, when: '{{ steps.kind.name = "orders/updated" }}', steps: [{ topic: { name: shop.orders.updated, key: "{{ id }}", value: "{{ value }}" } }] }
+        - { label: cancelled, when: '{{ steps.kind.name = "orders/cancelled" }}', steps: [{ topic: { name: shop.orders.cancelled, key: "{{ id }}", value: "{{ value }}" } }] }
+        - { label: fulfilled, when: '{{ steps.kind.name = "orders/fulfilled" }}', steps: [{ topic: { name: shop.orders.fulfilled, key: "{{ id }}", value: "{{ value }}" } }] }
+        - { label: refunded, when: '{{ steps.kind.name = "refunds/create" }}', steps: [{ topic: { name: shop.refunds.create, key: "{{ Coalesce(order_id, id) }}", value: "{{ value }}" } }] }
+      default:
+        - topic: { name: shop.other, key: "{{ id }}", value: '{{ Patch(value, { shopify_topic: steps.kind.name }) }}' }
+  - respond: { status: 200, body: { ok: true } }

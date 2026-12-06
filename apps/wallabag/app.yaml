@@ -1,0 +1,124 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# wallabag: written by hand from its developer documentation, https://doc.wallabag.org/developer/api/oauth/ and
+# /developer/api/methods/ (content/developer/api in github.com/wallabag/doc, read 2026-12-04: an API client's id and
+# secret with your user name and password traded at POST /oauth/v2/token, grant_type=password, for an hour's
+# access_token; GET /api/entries.json as {page, limit, pages, total, _embedded: {items}}; POST /api/entries.json {url}
+# answered with the entry), and the parameters its API reference (/api/doc) is made from, in
+# src/Controller/Api/EntryRestController.php of github.com/wallabag/wallabag (archive, starred, sort, order, page,
+# perPage, tags, since, detail; POST {url, title, tags, archive, starred}; PATCH /api/entries/{entry}.json; POST
+# /api/entries/{entry}/tags.json {tags}; refusals as {message}). An API client is allowed the password grant, not
+# client credentials (DeveloperController.php), so each action asks for its token first. Labels and descriptions are
+# our own words.
+format: 2
+app: wallabag
+name: wallabag
+category: productivity
+description: "Your wallabag read-it-later: an article saved by its address with tags, the saved ones listed with their text - unread, archived or starred, of a tag, or changed since a time - and an article archived, starred, retitled or tagged."
+docs: https://doc.wallabag.org/developer/api/oauth/
+base_url_field: address
+sign_in:
+  - id: wallabag_client
+    label: "An API client, with your user name and password"
+    fields:
+      - { name: address, label: "Your wallabag's address, such as https://wallabag.example.com (https://app.wallabag.it for the hosted one)" }
+      - { name: client_id, label: "The API client's ID (API clients management → Create a new client)" }
+      - { name: client_secret, label: "The client's secret", secret: true }
+      - { name: username, label: Your wallabag user name }
+      - { name: password, label: Your password, secret: true }
+error: "status >= 400 && type(value) == map ? (has(value.error_description) && value.error_description != null ? string(value.error_description) : (has(value.message) ? string(value.message) : (has(value.error) && type(value.error) == string ? value.error : (has(value.error) && type(value.error) == map && has(value.error.message) ? string(value.error.message) : 'refused')))) : (status >= 400 && type(value) == string && size(value) > 0 && size(value) < 500 ? value : null)"
+actions:
+  list_entries:
+    label: List saved articles
+    description: "Saved articles, newest first unless said - unread or archived, starred, with all these tags, changed since a time: each with its id, title, address, site, reading time in minutes, whether archived or starred, tags, when saved and changed, and its text (HTML) unless asked without."
+    method: POST
+    path: /oauth/v2/token
+    body: form
+    send: &token { grant_type: password, client_id: "{{ credential.client_id }}", client_secret: "{{ credential.client_secret }}", username: "{{ credential.username }}", password: "{{ credential.password }}" }
+    inputs:
+      - { name: archived, label: "Only archived (true) or only unread (false)", kind: boolean }
+      - { name: starred, label: "Only starred", kind: boolean }
+      - { name: tags, label: "Only those with all these tags, separated by commas" }
+      - { name: since, label: "Only those changed since this time, in seconds since 1970", kind: number }
+      - { name: sort, label: "Sorted by created (the default), updated or archived" }
+      - { name: order, label: "desc (the default) or asc" }
+      - { name: per_page, label: "How many (30 when empty)", kind: number }
+      - { name: without_text, label: "Without each article's text", kind: boolean }
+    then:
+      - method: GET
+        path: /api/entries.json
+        headers: &bearer { Authorization: "Bearer {{ input.previous.access_token }}" }
+        query:
+          archive: '{{ If(IsBlank(input.archived), Blank(), If(input.archived, "1", "0")) }}'
+          starred: '{{ If(Coalesce(input.starred, false), "1", Blank()) }}'
+          tags: "{{ input.tags }}"
+          since: "{{ input.since }}"
+          sort: "{{ input.sort }}"
+          order: "{{ input.order }}"
+          perPage: "{{ Coalesce(input.per_page, 30) }}"
+          detail: '{{ If(Coalesce(input.without_text, false), "metadata", Blank()) }}'
+        result: "type(value) == map && has(value._embedded) && has(value._embedded.items) ? value._embedded.items : []"
+    output: { id: number, title: text, url: text, domain_name: text, reading_time: number, is_archived: number, is_starred: number, tags: list, created_at: text, updated_at: text, content: text, language: text, preview_picture: text }
+  get_entry:
+    label: A saved article
+    description: "One saved article by its id, with its text (HTML), title, address, site, tags, reading time and whether archived or starred."
+    method: POST
+    path: /oauth/v2/token
+    body: form
+    send: *token
+    inputs:
+      - { name: entry_id, label: "The article's id", kind: number, required: true }
+    then:
+      - method: GET
+        path: "/api/entries/{{ input.entry_id }}.json"
+        headers: *bearer
+    output: { id: number, title: text, url: text, domain_name: text, reading_time: number, is_archived: number, is_starred: number, tags: list, created_at: text, content: text }
+  save_url:
+    label: Save an article
+    description: "Saves a web address to read later - wallabag fetches the page and keeps its text - with a title, tags, archived or starred if said. An address saved already gives the article it has."
+    write: true
+    method: POST
+    path: /oauth/v2/token
+    body: form
+    send: *token
+    inputs:
+      - { name: url, label: The address, required: true }
+      - { name: title, label: "A title (the page's own when empty)" }
+      - { name: tags, label: "Tags, separated by commas" }
+      - { name: archive, label: Archived at once, kind: boolean }
+      - { name: starred, label: Starred, kind: boolean }
+    then:
+      - method: POST
+        path: /api/entries.json
+        headers: *bearer
+        send:
+          url: "{{ input.url }}"
+          title: "{{ input.title }}"
+          tags: "{{ input.tags }}"
+          archive: '{{ If(Coalesce(input.archive, false), 1, Blank()) }}'
+          starred: '{{ If(Coalesce(input.starred, false), 1, Blank()) }}'
+    output: { id: number, title: text, url: text, domain_name: text, reading_time: number, tags: list, created_at: text, content: text }
+  update_entry:
+    label: Archive, star or tag an article
+    description: "Changes a saved article: archived or back to unread, starred or not, a new title, or tags added (separated by commas)."
+    write: true
+    method: POST
+    path: /oauth/v2/token
+    body: form
+    send: *token
+    inputs:
+      - { name: entry_id, label: "The article's id", kind: number, required: true }
+      - { name: archive, label: "Archived (true) or unread (false)", kind: boolean }
+      - { name: starred, label: "Starred (true) or not (false)", kind: boolean }
+      - { name: title, label: A new title }
+      - { name: tags, label: "Tags to add, separated by commas" }
+    then:
+      - method: PATCH
+        path: "/api/entries/{{ input.entry_id }}.json"
+        headers: *bearer
+        send:
+          archive: '{{ If(IsBlank(input.archive), Blank(), If(input.archive, 1, 0)) }}'
+          starred: '{{ If(IsBlank(input.starred), Blank(), If(input.starred, 1, 0)) }}'
+          title: "{{ input.title }}"
+          tags: "{{ input.tags }}"
+    output: { id: number, title: text, is_archived: number, is_starred: number, tags: list }

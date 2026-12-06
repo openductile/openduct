@@ -1,0 +1,473 @@
+format: 2
+name: Client invoices from the pay cycle sheet - checked, posted to Slack, approved, then Gmail drafts
+description: >-
+  A recruitment agency's invoices to its client companies, made from the same Google Sheet as the contractors' pay,
+  each in the client's own billing currency, and approved by the finance team in Slack before any is drafted to a
+  client. Someone opens this workflow's form (it asks for a password), names the cycle and the invoice date. Three
+  tabs of the pay sheet are read: Contractors (contractor_id, name), Clients (client, billing_email,
+  billing_currency, payment_terms_days, tax_rate as a percentage such as 20%, approved_units: the hours or days the
+  client signed off for this cycle, and if you like billing_address and po_number) and the cycle's own tab, named
+  as the cycle is (contractor_id, client, units: hours or days, worked, pay_rate, bill_rate, rate_currency). Before
+  anything is made, every row and client is checked: contractors and clients on their tabs, a billing email, a
+  three-letter billing currency, payment terms and a tax rate that are numbers, hours or days and bill rates within
+  your limits and the bill rate not below the pay rate, and each client's rows adding up to what the client
+  approved. The exchange rates from each rate's currency to each billing currency are taken from Wise once, each
+  with its time, and locked for this run; a rate that moved more than you allow since the last one locked stops the
+  run, as does a rate Wise does not give. Any problem stops it before a single invoice is made, and the list goes to
+  Slack. Otherwise each client gets a branded PDF invoice - a line for each contractor (hours or days, bill rate,
+  the exchange rate used), subtotal, tax, total, due date and your payment details - numbered from the
+  pay_invoices table so that no number is used twice, and posted to your finance channel with its summary: client,
+  amount, currency, due date. One form, linked in the channel, lists them all: the finance team ticks the ones it
+  approves. Each approved invoice becomes a Gmail draft to the client's billing address with the PDF attached, for
+  the team to send; the others are marked not approved, their numbers void. Nothing is sent to a client by this
+  workflow. The rates are kept in pay_cycle_rates and every invoice, its figures, decision and draft in
+  pay_invoices. Running a cycle again makes invoices only for clients that have none approved or waiting. A run
+  that fails outright is kept in CatchErr, and the workspace's alerts say so. The PDFs are printed from HTML by
+  Gotenberg, a free program you run yourself (docker run gotenberg/gotenberg:9), so no outside document service
+  sees the figures; on your own network it needs OpenDuct started with --allow-private-network. Nothing is sent to
+  a model. Make the tables once, under Tables - pay_cycle_rates: run, cycle, pair, source, target, provider,
+  rate_time (text), rate (number), locked_at (datetime); pay_invoices: run, cycle, client, number, currency,
+  billing_email, due, status, draft_id, note (text), subtotal, tax, total (number), made_at (datetime). Needs: a
+  Google Sheets sign-in called sheets, a Wise personal API token called wise, a basic credential called pdf_service
+  (the user name and password Gotenberg was started with, if it asks for one), a Slack bot token called slack (in
+  the finance channel, with the chat:write and files:write permissions), and a Gmail sign-in called gmail (it makes
+  drafts: the gmail.compose permission).
+category: Finance
+trigger:
+  form:
+    title: Make the client invoices for a pay cycle
+    description: >-
+      The cycle's tab in the pay sheet is checked, the exchange rates are locked, and an invoice for each client is
+      posted to the finance channel to approve. Nothing goes to a client until someone sends its Gmail draft.
+    # Change this to your own.
+    password: change-this-password
+    fields:
+      - { name: cycle, label: "The cycle, as its tab in the pay sheet is named", type: text, required: true, max_length: 40, placeholder: "2026-12-A" }
+      - { name: invoice_date, label: "The invoice date", type: date, required: true }
+    thanks: The invoices are being made - they appear in the finance channel to approve.
+# What a test runs on: the form's answer.
+sample:
+  cycle: 2026-12-A
+  invoice_date: "2026-12-04"
+steps:
+  - name: settings
+    set:
+      # Change these to your own.
+      # The pay sheet (the id in its address) and its two standing tabs.
+      spreadsheet_id: '{{ "1PayCycleSheetId-change-me" }}'
+      contractors_tab: '{{ "Contractors" }}'
+      clients_tab: '{{ "Clients" }}'
+      # The finance channel's id (in Slack: the channel's details, at the bottom). The Slack app must be in it.
+      channel_id: '{{ "C0FINANCE01" }}'
+      # Your Gotenberg's address.
+      pdf_service: '{{ "https://pdf.brightpath.example" }}'
+      # What the invoices show.
+      company: '{{ "Brightpath Staffing Ltd" }}'
+      company_address: '{{ "12 Harbour Street, Bristol BS1 4AA, United Kingdom" }}'
+      company_email: '{{ "accounts@brightpath.example" }}'
+      tax_id: '{{ "VAT GB000000000" }}'
+      tax_name: '{{ "VAT" }}'
+      payment_details: '{{ "Bank transfer to Brightpath Staffing Ltd, IBAN GB00 TEST 0000 0000 0000 00, quoting the invoice number." }}'
+      brand_colour: '{{ "#0b5fbf" }}'
+      # An https address of your logo, or leave it empty.
+      logo_url: '{{ "" }}'
+      # Invoice numbers: INV-01001, INV-01002 ... the first one this workflow gives.
+      prefix: '{{ "INV-" }}'
+      first_number: "{{ 1001 }}"
+      # The most one row may hold, and the highest bill rate for each currency the rates are agreed in.
+      max_hours: "{{ 220 }}"
+      max_days: "{{ 23 }}"
+      rate_limits: "{{ { GBP: { hours: 250, days: 2000 }, EUR: { hours: 300, days: 2400 }, USD: { hours: 300, days: 2400 } } }}"
+      # How far an exchange rate may move from the last one locked (0.05 is 5%).
+      max_rate_move: "{{ 0.05 }}"
+      # Currencies billed in whole units.
+      whole_currencies: '{{ ["JPY", "KRW", "ISK", "CLP", "VND", "UGX", "XAF", "XOF"] }}'
+  - name: run
+    set:
+      id: "{{ Left(uuid(), 8) }}"
+      at: "{{ Now() }}"
+      dated: '{{ Text(DateValue(value.invoice_date), "d MMMM yyyy") }}'
+  - name: contractor_rows
+    google_sheets: { action: read_rows, credential: sheets, spreadsheet_id: "{{ steps.settings.spreadsheet_id }}", range: "{{ steps.settings.contractors_tab }}", render: UNFORMATTED_VALUE }
+    retry: { attempts: 3, wait: 30s }
+  - name: client_rows
+    google_sheets: { action: read_rows, credential: sheets, spreadsheet_id: "{{ steps.settings.spreadsheet_id }}", range: "{{ steps.settings.clients_tab }}", render: UNFORMATTED_VALUE }
+    retry: { attempts: 3, wait: 30s }
+  - name: cycle_rows
+    google_sheets: { action: read_rows, credential: sheets, spreadsheet_id: "{{ steps.settings.spreadsheet_id }}", range: "{{ value.cycle }}", render: UNFORMATTED_VALUE }
+    retry: { attempts: 3, wait: 30s }
+  # Each tab's rows as records named by its header row (Billing Email is billing_email), each cycle row with its
+  # contractor and client. Only reading and matching here: every sum of money is worked out below, in exact decimals.
+  - name: sheet
+    javascript: |
+      const text = (v) => (v === undefined || v === null ? "" : String(v).trim());
+      const whole = (re, t) => { const m = re.exec(t); return !!m && m.index === 0 && m[0] === t; };
+      const number = (v) => (typeof v === "number" ? v : whole(/-?[0-9]+([.][0-9]+)?/, text(v)) ? Number(text(v)) : null);
+      const records = (rows) => {
+        const all = rows || [];
+        const head = (all[0] || []).map((h) => text(h).toLowerCase().replace(/[^a-z0-9]+/g, "_"));
+        const out = [];
+        all.slice(1).forEach((row, i) => {
+          if (!row || row.every((c) => text(c) === "")) return;
+          const r = { row_number: i + 2 };
+          head.forEach((h, k) => { if (h) r[h] = k < row.length ? row[k] : ""; });
+          out.push(r);
+        });
+        return out;
+      };
+      const contractors = records(steps.contractor_rows);
+      const clients = records(steps.client_rows).map((f) => ({
+        client: text(f.client), row: f.row_number, billing_email: text(f.billing_email).toLowerCase(), billing_currency: text(f.billing_currency).toUpperCase(),
+        terms: number(f.payment_terms_days), tax_rate: text(f.tax_rate) === "" ? 0 : number(f.tax_rate), approved_units: number(f.approved_units),
+        address: text(f.billing_address), po_number: text(f.po_number)
+      }));
+      const lines = records(steps.cycle_rows).map((l) => {
+        const id = text(l.contractor_id);
+        const who = id ? contractors.find((c) => text(c.contractor_id) === id) : undefined;
+        const firm = text(l.client) ? clients.find((f) => f.client.toLowerCase() === text(l.client).toLowerCase()) : undefined;
+        return {
+          row: l.row_number, label: "Row " + l.row_number + (id ? " (" + id + ")" : "") + ": ", contractor_id: id, known: !!who, name: who ? text(who.name) : "",
+          client: firm ? firm.client : text(l.client), client_known: !!firm, billing_currency: firm ? firm.billing_currency : "",
+          units: text(l.units).toLowerCase(), worked: number(l.worked), pay_rate: number(l.pay_rate), bill_rate: number(l.bill_rate),
+          rate_currency: text(l.rate_currency).toUpperCase()
+        };
+      });
+      const code = { test: (c) => whole(/[A-Z]{3}/, c) };
+      const pairs = [...new Set(lines.filter((l) => code.test(l.rate_currency) && code.test(l.billing_currency) && l.rate_currency !== l.billing_currency)
+        .map((l) => l.rate_currency + ">" + l.billing_currency))];
+      return { clients, lines, pairs, used: [...new Set(lines.filter((l) => l.client_known).map((l) => l.client))] };
+  # The rates the invoices need, from Wise, each with its time; and the one locked last for the same pair.
+  - name: rates
+    for_each:
+      items: "{{ steps.sheet.pairs }}"
+      steps:
+        - name: live
+          wise: { action: get_rates, credential: wise, source: "{{ Left(item, 3) }}", target: "{{ Right(item, 3) }}" }
+          retry: { attempts: 3, wait: 30s }
+          on_error: continue
+        - name: before
+          table: { name: pay_cycle_rates, action: get, where: { pair: "{{ item }}" }, sort: -locked_at, limit: 1 }
+        - name: fx
+          set:
+            pair: "{{ item }}"
+            source: "{{ Left(item, 3) }}"
+            target: "{{ Right(item, 3) }}"
+            rate: "{{ If(IsBlank(steps.live.error), Value(First(steps.live).rate), Blank()) }}"
+            time: "{{ If(IsBlank(steps.live.error), First(steps.live).time, Blank()) }}"
+            error: "{{ steps.live.error }}"
+            last_rate: "{{ First(steps.before).rate }}"
+            last_cycle: "{{ First(steps.before).cycle }}"
+  - name: locked
+    set:
+      list: "{{ ForAll(steps.rates As r, r.fx) }}"
+  # What would put a wrong figure on an invoice: anything found stops the run below, before an invoice is made.
+  - name: checks
+    javascript: |
+      const whole = (re, t) => { const m = re.exec(t); return !!m && m.index === 0 && m[0] === t; };
+      const s = steps.settings, lines = steps.sheet.lines, code = { test: (c) => whole(/[A-Z]{3}/, c) }, found = [];
+      if (!lines.length) found.push("The tab " + value.cycle + " has no rows under its header row, or is not in the sheet.");
+      lines.forEach((l) => {
+        const at = l.label, limit = ((s.rate_limits || {})[l.rate_currency] || {})[l.units];
+        if (!l.contractor_id) found.push(at + "no contractor_id.");
+        else if (!l.known) found.push(at + "not on the " + s.contractors_tab + " tab.");
+        else if (!l.name) found.push(at + "the contractor has no name.");
+        if (!l.client) found.push(at + "no client.");
+        else if (!l.client_known) found.push(at + "the client " + l.client + " is not on the " + s.clients_tab + " tab.");
+        if (l.units !== "hours" && l.units !== "days") found.push(at + "units must be hours or days.");
+        if (l.worked === null || l.worked <= 0) found.push(at + "worked is not a number above 0.");
+        else if (l.units === "hours" && l.worked > s.max_hours) found.push(at + l.worked + " hours is more than " + s.max_hours + ".");
+        else if (l.units === "days" && l.worked > s.max_days) found.push(at + l.worked + " days is more than " + s.max_days + ".");
+        if (l.bill_rate === null || l.bill_rate <= 0) found.push(at + "bill_rate is missing.");
+        else if (l.pay_rate > 0 && l.bill_rate < l.pay_rate) found.push(at + "bill_rate " + l.bill_rate + " is below pay_rate " + l.pay_rate + ".");
+        if (!code.test(l.rate_currency)) found.push(at + "rate_currency is not a three-letter code (GBP).");
+        else if (l.units === "hours" || l.units === "days") {
+          if (limit === undefined) found.push(at + "no rate limit is set for " + l.rate_currency + " " + l.units + " in the settings.");
+          else if (l.bill_rate > limit) found.push(at + "bill_rate above the limit of " + limit + " " + l.rate_currency + " for " + l.units + ".");
+        }
+      });
+      // Each client invoiced: its details, and its rows adding up to what it signed off for this cycle.
+      steps.sheet.used.forEach((name) => {
+        const f = steps.sheet.clients.find((c) => c.client === name), at = "Client " + name + ": ";
+        if (!whole(/[^@ ]+@[^@ ]+[.][^@ ]+/, f.billing_email)) found.push(at + "billing_email is missing or not an email address.");
+        if (!code.test(f.billing_currency)) found.push(at + "billing_currency is not a three-letter code (EUR).");
+        if (f.terms === null || f.terms < 0 || f.terms > 120) found.push(at + "payment_terms_days is not a number of days from 0 to 120.");
+        if (f.tax_rate === null || f.tax_rate < 0 || f.tax_rate > 0.5) found.push(at + "tax_rate is not a percentage from 0% to 50% (format the column as %).");
+        const total = lines.filter((l) => l.client === name).reduce((t, l) => t + (l.worked || 0), 0);
+        if (f.approved_units === null) found.push(at + "no approved_units on the " + s.clients_tab + " tab.");
+        else if (Math.abs(total - f.approved_units) > 0.001) found.push(at + "its rows add up to " + total + " but the client approved " + f.approved_units + ".");
+      });
+      steps.locked.list.forEach((x) => {
+        if (x.error) found.push("No exchange rate from Wise for " + x.source + " to " + x.target + ": " + x.error);
+        else if (!(x.rate > 0)) found.push("Wise gave no usable rate for " + x.source + " to " + x.target + ".");
+        else if (x.last_rate > 0 && Math.abs(x.rate / x.last_rate - 1) > s.max_rate_move)
+          found.push(x.source + " to " + x.target + " is " + x.rate + ", " + (Math.abs(x.rate / x.last_rate - 1) * 100).toFixed(1) + "% away from " + x.last_rate + " locked for cycle " + x.last_cycle + ".");
+      });
+      return { problems: found };
+  # Any problem: nothing is made.
+  - name: stop_on_problems
+    if:
+      when: "{{ CountRows(steps.checks.problems) > 0 }}"
+      then:
+        - name: problems_told
+          slack:
+            action: send
+            credential: slack
+            channel: "{{ steps.settings.channel_id }}"
+            text: >-
+              {{ ":warning: Invoices for pay cycle " & value.cycle & " stopped before any was made - " & CountRows(steps.checks.problems) &
+              If(CountRows(steps.checks.problems) = 1, " thing", " things") & " to put right:" & Char(10) &
+              Concat(FirstN(steps.checks.problems, 30) As p, "- " & p, Char(10)) &
+              If(CountRows(steps.checks.problems) > 30, Char(10) & "...and " & (CountRows(steps.checks.problems) - 30) & " more.", "") &
+              Char(10) & "Fix them and make the invoices again from the form." }}
+          retry: { attempts: 3, wait: 30s }
+        - stop: {}
+  # Clients already invoiced for this cycle, approved or waiting: never invoiced twice.
+  - name: invoiced_before
+    table:
+      name: pay_invoices
+      action: get
+      where: '{{ And(row.cycle = value.cycle, Or(row.status = "waiting for approval", row.status = "approved, draft made", row.status = "approved")) }}'
+      limit: 10000
+  # Every line in the client's billing currency, at the rate locked for this run, rounded to the cent (or whole unit).
+  - name: amounts
+    set:
+      list: >-
+        {{ ForAll(steps.sheet.lines As m, With({ x: First(Filter(steps.locked.list As f, f.pair = m.rate_currency & ">" & m.billing_currency)),
+             dp: If(m.billing_currency in steps.settings.whole_currencies, 0, 2) },
+           With({ fx: If(m.rate_currency = m.billing_currency, 1, x.rate) },
+             Patch(m, { fx: fx, dp: dp, amount: Round(m.worked * m.bill_rate, 2), billed: Round(m.worked * m.bill_rate * fx, dp),
+               fx_text: If(fx = 1, "", "1 " & m.rate_currency & " = " & Text(fx, "0.000000") & " " & m.billing_currency & " (Wise, " & x.time & ")") })))) }}
+  # Each client's invoice: its lines, subtotal, tax, total and due date.
+  - name: invoices
+    set:
+      list: >-
+        {{ ForAll(Filter(steps.sheet.used As c0, Not(c0 in ForAll(steps.invoiced_before As r, r.client))) As cl,
+           With({ rows: Filter(steps.amounts.list As b, b.client = cl), firm: First(Filter(steps.sheet.clients As f, f.client = cl)) }, {
+             client: cl, email: firm.billing_email, address: firm.address, po_number: firm.po_number, currency: firm.billing_currency,
+             format: If(First(rows).dp = 0, "#,##0", "#,##0.00"), lines: rows, tax_rate: firm.tax_rate,
+             subtotal: Sum(rows As g, g.billed), tax: Round(Sum(rows As g2, g2.billed) * firm.tax_rate, First(rows).dp),
+             total: Sum(rows As g3, g3.billed) + Round(Sum(rows As g4, g4.billed) * firm.tax_rate, First(rows).dp),
+             due: format_time(add_time(DateValue(value.invoice_date), firm.terms, "days"), "%Y-%m-%d"),
+             due_shown: Text(add_time(DateValue(value.invoice_date), firm.terms, "days"), "d MMMM yyyy"),
+             rates: Concat(Distinct(ForAll(Filter(rows As q, q.fx_text <> "") As q2, q2.fx_text)) As t, t, "; ") })) }}
+  - name: stop_if_nothing_left
+    if:
+      when: "{{ CountRows(steps.invoices.list) = 0 }}"
+      then:
+        - name: nothing_left_told
+          slack:
+            action: send
+            credential: slack
+            channel: "{{ steps.settings.channel_id }}"
+            text: "Pay cycle {{ value.cycle }}: every client already has an invoice approved or waiting - nothing new to make."
+          retry: { attempts: 3, wait: 30s }
+        - stop: {}
+  # The rates, kept as locked: what every figure on these invoices was worked out with.
+  - name: rates_kept
+    table:
+      name: pay_cycle_rates
+      action: insert
+      rows: >-
+        {{ ForAll(steps.locked.list As x, { run: steps.run.id, cycle: value.cycle, pair: x.pair, source: x.source, target: x.target,
+           provider: "Wise", rate: x.rate, rate_time: x.time, locked_at: steps.run.at }) }}
+  # One row each: its id gives the invoice its number, one no other invoice has.
+  - name: numbered
+    table:
+      name: pay_invoices
+      action: insert
+      rows: >-
+        {{ ForAll(steps.invoices.list As i, { run: steps.run.id, cycle: value.cycle, client: i.client, currency: i.currency, billing_email: i.email,
+           subtotal: i.subtotal, tax: i.tax, total: i.total, due: i.due, status: "waiting for approval", made_at: steps.run.at }) }}
+  - name: invoice_docs
+    for_each:
+      items: "{{ steps.invoices.list }}"
+      steps:
+        - name: this
+          set:
+            id: "{{ Index(steps.numbered.rows, index + 1).id }}"
+            number: "{{ steps.settings.prefix & pad_left(Text(steps.settings.first_number - 1 + Index(steps.numbered.rows, index + 1).id), 5, \"0\") }}"
+        - name: invoice_page
+          set:
+            lines: >-
+              {{ Concat(item.lines As l, "<tr><td>" & htmlencode(l.name) & "</td><td class=""num"">" & Text(l.worked, "#,##0.##") & " " & l.units & " x " &
+              Text(l.bill_rate, "#,##0.00") & " " & l.rate_currency & "</td><td class=""num"">" & Text(l.amount, "#,##0.00") & " " & l.rate_currency &
+              "</td><td class=""num"">" & If(l.fx = 1, "-", Text(l.fx, "0.000000")) & "</td><td class=""num"">" & Text(l.billed, item.format) & " " & item.currency & "</td></tr>", "") }}
+            logo: '{{ If(IsBlank(steps.settings.logo_url), "", "<img src=""" & htmlencode(steps.settings.logo_url) & """ alt="""">") }}'
+        - name: invoice_html
+          convert:
+            format: html
+            name: index.html
+            text: >-
+              <!doctype html><html><head><meta charset="utf-8"><style>@page { size: A4; margin: 16mm }
+              body { font-family: Helvetica, Arial, sans-serif; color: #1d2733; font-size: 10.5pt; -webkit-print-color-adjust: exact; print-color-adjust: exact }
+              .bar { background: {{ steps.settings.brand_colour }}; color: #fff; padding: 14px 18px } .bar h1 { margin: 0; font-size: 18pt; display: inline-block; vertical-align: middle }
+              .bar img { height: 34px; margin-right: 12px; vertical-align: middle } .from { text-align: right; font-size: 9pt; margin-top: 8px }
+              table { width: 100%; border-collapse: collapse; margin-top: 16px } th { text-align: left; border-bottom: 2px solid {{ steps.settings.brand_colour }}; padding: 6px 4px; font-size: 9pt }
+              td { border-bottom: 1px solid #dde3ea; padding: 6px 4px; vertical-align: top } .num { text-align: right; white-space: nowrap } .meta td { border: none; padding: 2px 4px }
+              .total td { font-weight: bold; border-bottom: none } .small { color: #5b6878; font-size: 8.5pt; margin-top: 18px }</style></head><body>
+              <div class="bar">{{ steps.invoice_page.logo }}<h1>Invoice {{ steps.this.number }}</h1></div>
+              <div class="from"><b>{{ htmlencode(steps.settings.company) }}</b><br>{{ htmlencode(steps.settings.company_address) }}<br>{{ htmlencode(steps.settings.company_email) }}<br>{{ htmlencode(steps.settings.tax_id) }}</div>
+              <table class="meta"><tr><td>Bill to<br><b>{{ htmlencode(item.client) }}</b><br>{{ htmlencode(item.address) }}{{ If(item.po_number = "", "", "<br>PO " & htmlencode(item.po_number)) }}</td>
+              <td>Invoice date<br><b>{{ steps.run.dated }}</b></td><td>Due date<br><b>{{ item.due_shown }}</b></td><td>Pay cycle<br><b>{{ htmlencode(value.cycle) }}</b></td></tr></table>
+              <table><tr><th>Contractor</th><th class="num">Worked x rate</th><th class="num">Amount</th><th class="num">Exchange rate</th><th class="num">In {{ item.currency }}</th></tr>
+              {{ steps.invoice_page.lines }}
+              <tr class="total"><td colspan="4">Subtotal</td><td class="num">{{ Text(item.subtotal, item.format) }} {{ item.currency }}</td></tr>
+              <tr><td colspan="4">{{ htmlencode(steps.settings.tax_name) }} {{ Text(item.tax_rate * 100, "0.##") }}%</td><td class="num">{{ Text(item.tax, item.format) }} {{ item.currency }}</td></tr>
+              <tr class="total"><td colspan="4">Total due by {{ item.due_shown }}</td><td class="num">{{ Text(item.total, item.format) }} {{ item.currency }}</td></tr></table>
+              <p class="small">{{ htmlencode(steps.settings.payment_details) }}</p>
+              <p class="small">{{ If(item.rates = "", "No exchange rate was needed: the rates are agreed in " & item.currency & ".", "Exchange rates used, locked when this invoice was made: " & item.rates & ". Each line is converted at that rate and rounded.") }}</p></body></html>
+        - name: invoice_pdf
+          http:
+            method: POST
+            url: "{{ steps.settings.pdf_service }}/forms/chromium/convert/html"
+            credential: pdf_service
+            multipart:
+              files: { file: "{{ steps.invoice_html }}", name: index.html }
+              preferCssPageSize: "true"
+              printBackground: "true"
+            response: file
+            fail_on_status: true
+            timeout: 60s
+            # What a test reads instead of the PDF.
+            sample: "%PDF-1.7 invoice"
+          retry: { attempts: 3, wait: 30s }
+          on_error: continue
+        - name: posted
+          if:
+            when: "{{ IsBlank(steps.invoice_pdf.error) }}"
+            then:
+              - name: invoice_posted
+                slack:
+                  action: upload_file
+                  credential: slack
+                  channel: "{{ steps.settings.channel_id }}"
+                  file: "{{ steps.invoice_pdf.body }}"
+                  filename: "Invoice {{ steps.this.number }}.pdf"
+                  title: "Invoice {{ steps.this.number }} - {{ item.client }}"
+                  comment: >-
+                    {{ "Invoice " & steps.this.number & " - " & item.client & " - " & Text(item.total, item.format) & " " & item.currency &
+                    " - due " & item.due_shown & " (pay cycle " & value.cycle & ")" }}
+                retry: { attempts: 3, wait: 30s }
+                on_error: continue
+        - name: made
+          set:
+            id: "{{ steps.this.id }}"
+            number: "{{ steps.this.number }}"
+            client: "{{ item.client }}"
+            email: "{{ item.email }}"
+            total: "{{ item.total }}"
+            currency: "{{ item.currency }}"
+            format: "{{ item.format }}"
+            due_shown: "{{ item.due_shown }}"
+            label: '{{ steps.this.number & " - " & item.client & " - " & Text(item.total, item.format) & " " & item.currency & " - due " & item.due_shown }}'
+            pdf: "{{ steps.invoice_pdf.body }}"
+            error: "{{ Coalesce(steps.invoice_pdf.error, steps.invoice_posted.error) }}"
+        - name: numbered_row
+          table:
+            name: pay_invoices
+            action: update
+            where: "{{ row.id = steps.this.id }}"
+            set:
+              number: "{{ steps.this.number }}"
+              status: '{{ If(IsBlank(steps.made.error), "waiting for approval", "failed") }}'
+              note: "{{ steps.made.error }}"
+  - name: ready
+    set:
+      list: "{{ Filter(ForAll(steps.invoice_docs As d, d.made) As m, IsBlank(m.error)) }}"
+      failed: "{{ Filter(ForAll(steps.invoice_docs As d, d.made) As m, Not(IsBlank(m.error))) }}"
+  - name: stop_if_none_made
+    if:
+      when: "{{ CountRows(steps.ready.list) = 0 }}"
+      then:
+        - name: none_made_told
+          slack:
+            action: send
+            credential: slack
+            channel: "{{ steps.settings.channel_id }}"
+            text: >-
+              {{ ":warning: No invoice for pay cycle " & value.cycle & " could be made: " &
+              Concat(steps.ready.failed As f, f.client & " (" & Left(f.error, 160) & ")", "; ") }}
+          retry: { attempts: 3, wait: 30s }
+        - stop: {}
+  - name: approval_asked
+    slack:
+      action: send
+      credential: slack
+      channel: "{{ steps.settings.channel_id }}"
+      text: >-
+        {{ ":page_facing_up: " & CountRows(steps.ready.list) & " invoice" & If(CountRows(steps.ready.list) = 1, "", "s") & " for pay cycle " & value.cycle &
+        " posted above, dated " & steps.run.dated & ". Total: " &
+        Concat(Distinct(ForAll(steps.ready.list As a, a.currency)) As cur, Text(Sum(Filter(steps.ready.list As b, b.currency = cur) As c, c.total), First(Filter(steps.ready.list As b2, b2.currency = cur)).format) & " " & cur, ", ") & "." &
+        If(CountRows(steps.ready.failed) = 0, "", Char(10) & "Not made: " & Concat(steps.ready.failed As f, f.client & " (" & Left(f.error, 160) & ")", "; ") & ".") &
+        Char(10) & "Tick the ones you approve - each becomes a Gmail draft to the client, for you to send: " & links.decide }}
+    retry: { attempts: 3, wait: 30s }
+  - name: decide
+    form:
+      title: "Invoices for pay cycle {{ value.cycle }}"
+      description: Each invoice ticked becomes a Gmail draft to the client's billing address, with its PDF. The others are marked not approved and their numbers void.
+      fields:
+        - { name: approved, label: Approve these invoices, type: checkbox, options: "{{ ForAll(steps.ready.list As m, m.label) }}" }
+        - { name: note, label: "A note for the record (why one is not approved)", type: long_text, max_length: 1000 }
+      button: Done
+      timeout: 3d
+      on_timeout: continue
+  - name: decisions
+    for_each:
+      items: "{{ steps.ready.list }}"
+      steps:
+        - name: chosen
+          if:
+            when: "{{ And(Not(steps.decide.timed_out), item.label in Coalesce(steps.decide.approved, [])) }}"
+            then:
+              - name: invoice_base64
+                extract_file: { file: "{{ item.pdf }}", format: base64 }
+              - name: draft
+                gmail:
+                  action: create_draft
+                  credential: gmail
+                  to: "{{ item.email }}"
+                  subject: "Invoice {{ item.number }} from {{ steps.settings.company }}"
+                  text: >-
+                    {{ "Hello," & Char(10) & Char(10) & "Please find attached invoice " & item.number & " for pay cycle " & value.cycle & ": " &
+                    Text(item.total, item.format) & " " & item.currency & ", due by " & item.due_shown & "." & Char(10) & Char(10) &
+                    steps.settings.payment_details & Char(10) & Char(10) & steps.settings.company & Char(10) & steps.settings.company_email }}
+                  attachments: '{{ [{ name: "Invoice " & item.number & ".pdf", type: "application/pdf", base64: steps.invoice_base64.base64 }] }}'
+                retry: { attempts: 3, wait: 30s }
+                on_error: continue
+        - name: decided
+          set:
+            number: "{{ item.number }}"
+            client: "{{ item.client }}"
+            approved: "{{ And(Not(steps.decide.timed_out), item.label in Coalesce(steps.decide.approved, [])) }}"
+            draft_id: "{{ steps.draft.id }}"
+            error: "{{ steps.draft.error }}"
+        - name: recorded
+          table:
+            name: pay_invoices
+            action: update
+            where: "{{ row.id = item.id }}"
+            set:
+              status: >-
+                {{ If(steps.decide.timed_out, "no answer", If(Not(steps.decided.approved), "not approved",
+                If(IsBlank(steps.decided.error), "approved, draft made", "approved"))) }}
+              draft_id: "{{ steps.decided.draft_id }}"
+              note: "{{ Coalesce(steps.decided.error, steps.decide.note) }}"
+  - name: outcome
+    set:
+      drafted: "{{ Filter(ForAll(steps.decisions As d, d.decided) As x, And(x.approved, IsBlank(x.error))) }}"
+      not_drafted: "{{ Filter(ForAll(steps.decisions As d, d.decided) As x, And(x.approved, Not(IsBlank(x.error)))) }}"
+      refused: "{{ Filter(ForAll(steps.decisions As d, d.decided) As x, Not(x.approved)) }}"
+  - name: outcome_told
+    slack:
+      action: send
+      credential: slack
+      channel: "{{ steps.settings.channel_id }}"
+      text: >-
+        {{ If(steps.decide.timed_out, "Invoices for pay cycle " & value.cycle & " had no answer in three days: none was drafted (pay_invoices says no answer).",
+        "Invoices for pay cycle " & value.cycle & ": " & CountRows(steps.outcome.drafted) & " approved and waiting in Gmail Drafts to be sent" &
+        If(CountRows(steps.outcome.drafted) = 0, "", " (" & Concat(steps.outcome.drafted As d, d.number & " " & d.client, ", ") & ")") & "." &
+        If(CountRows(steps.outcome.refused) = 0, "", Char(10) & "Not approved, numbers void: " & Concat(steps.outcome.refused As r, r.number & " " & r.client, ", ") & ".") &
+        If(CountRows(steps.outcome.not_drafted) = 0, "", Char(10) & ":warning: Approved but the draft failed - make it by hand: " &
+          Concat(steps.outcome.not_drafted As n, n.number & " " & n.client & " (" & Left(n.error, 160) & ")", ", ") & ".") &
+        If(IsBlank(steps.decide.note), "", Char(10) & "Note: " & steps.decide.note)) }}
+    retry: { attempts: 3, wait: 30s }

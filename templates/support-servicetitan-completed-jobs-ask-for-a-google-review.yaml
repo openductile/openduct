@@ -1,0 +1,73 @@
+format: 2
+name: Ask for a Google review after each completed ServiceTitan job
+description: >-
+  For plumbing, HVAC and electrical firms: when a job is completed in ServiceTitan, the customer gets a short text
+  thanking them by name and asking for a Google review, with the link that opens the review box of your Google
+  Business Profile - so reviews come in while the visit is fresh. Only jobs worth asking about are asked: completed,
+  of at least the amount you set (150 by default), not a no-charge visit, a recall or a warranty call, and for a
+  residential customer whose mobile number has not opted out of texts. A note on the job says the request was sent,
+  so nobody asks twice. Nothing is sent to a model. Needs: a ServiceTitan credential called servicetitan, a Twilio
+  credential called twilio with your Twilio number below, and your profile's review link (in Google Business
+  Profile, Ask for reviews).
+category: Support
+trigger:
+  servicetitan: { when: job_completed, credential: servicetitan, every: 10m }
+# What a test runs on: a job as the trigger gives it.
+sample:
+  id: 61200002
+  jobNumber: "61200002"
+  customerId: 3300001
+  locationId: 3300002
+  jobStatus: Completed
+  total: 412.5
+  completedOn: "2026-12-04T21:42:00Z"
+  noCharge: false
+  recallForId: null
+  warrantyId: null
+  summary: Replaced the water heater's anode rod.
+steps:
+  - name: settings
+    set:
+      # Change these to your own: your business's name, your Twilio number, the least a job must come to, and the
+      # review link from Google Business Profile (Ask for reviews).
+      business: '{{ "Harbour Plumbing" }}'
+      from: '{{ "+15550100099" }}'
+      min_total: "{{ 150 }}"
+      review_link: '{{ "https://g.page/r/CExampleReviewLink/review" }}'
+  - name: decide
+    set:
+      action: >-
+        {{ If(And(Coalesce(total, 0) >= steps.settings.min_total, jobStatus = "Completed", Not(Coalesce(noCharge, false)),
+          IsBlank(recallForId), IsBlank(warrantyId)), "ask", "skip") }}
+  - where: '{{ steps.decide.action = "ask" }}'
+  - name: customer
+    servicetitan: { action: get_customer, credential: servicetitan, customer_id: "{{ customerId }}" }
+    retry: { attempts: 3, wait: 30s }
+  - where: '{{ steps.customer.type <> "Commercial" }}'
+  - name: contacts
+    servicetitan: { action: list_customer_contacts, credential: servicetitan, customer_id: "{{ customerId }}" }
+    retry: { attempts: 3, wait: 30s }
+  - name: phone
+    set:
+      to: >-
+        {{ First(Filter(Coalesce(steps.contacts, []) As c, And(c.type = "MobilePhone",
+          Not(Coalesce(c.phoneSettings.doNotText, false))))).value }}
+  - where: '{{ Not(IsBlank(steps.phone.to)) }}'
+  - name: asked
+    twilio:
+      action: send_sms
+      credential: twilio
+      to: "{{ steps.phone.to }}"
+      from: "{{ steps.settings.from }}"
+      text: >-
+        {{ "Hi " & first(split(trim(steps.customer.name), " ")) & ", thank you for choosing " & steps.settings.business &
+        " today. If you were happy with the work, a short Google review helps a lot: " & steps.settings.review_link &
+        " Reply STOP to opt out." }}
+    retry: { attempts: 3, wait: 30s }
+  - name: noted
+    servicetitan:
+      action: add_job_note
+      credential: servicetitan
+      job_id: "{{ id }}"
+      text: "Google review request texted to the customer."
+    retry: { attempts: 3, wait: 30s }

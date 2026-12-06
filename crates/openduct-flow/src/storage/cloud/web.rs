@@ -67,9 +67,10 @@ impl Budget {
 pub(crate) fn request(
     method: &str,
     url: String,
-    headers: Vec<(String, String)>,
+    mut headers: Vec<(String, String)>,
     body: Option<(String, Vec<u8>)>,
 ) -> HttpRequest {
+    as_kept(&mut headers);
     HttpRequest {
         read: matches!(method, "GET" | "HEAD"),
         method: method.to_owned(),
@@ -78,6 +79,17 @@ pub(crate) fn request(
         query: Vec::new(),
         body,
         timeout: REQUEST_TIME,
+    }
+}
+
+/// A file's bytes as the place keeps them: one kept packed (`Content-Encoding: gzip` among its details) is read
+/// packed, as it was written, not unpacked as an answer asked for packed would be. After any signature: none signs it.
+pub(crate) fn as_kept(headers: &mut Vec<(String, String)>) {
+    if !headers
+        .iter()
+        .any(|(k, _)| k.eq_ignore_ascii_case("accept-encoding"))
+    {
+        headers.push(("accept-encoding".to_owned(), "identity".to_owned()));
     }
 }
 
@@ -242,6 +254,21 @@ mod tests {
             r#"{"path":"/\u00fcber\u007f\ud83d\ude00"}"#
         );
         assert_eq!(query(&[("prefix", "in/".to_owned())]), "prefix=in%2F");
+    }
+
+    #[test]
+    fn a_place_reads_a_file_as_it_is_kept_not_unpacked() {
+        let r = request(
+            "GET",
+            "https://store.example/f.csv.gz".to_owned(),
+            Vec::new(),
+            None,
+        );
+        assert_eq!(r.headers, [("accept-encoding".to_owned(), "identity".to_owned())]);
+        // One the request names itself stays, alone.
+        let own = vec![("Accept-Encoding".to_owned(), "gzip".to_owned())];
+        let r = request("GET", "https://store.example/f".to_owned(), own.clone(), None);
+        assert_eq!(r.headers, own);
     }
 
     #[test]

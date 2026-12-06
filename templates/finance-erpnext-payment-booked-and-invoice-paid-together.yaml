@@ -1,0 +1,117 @@
+format: 2
+name: Book a payment and mark the invoice paid in one ERPNext transaction
+description: >-
+  When your bank or payment provider tells you a customer has paid an invoice, the payment is booked in ERPNext as a
+  submitted payment entry against that invoice - and ERPNext lowers the invoice's outstanding amount (to paid, when it
+  is all there) in the same request, so the payment and the invoice change together or not at all. Each notice is
+  first written to a PostgreSQL table by its payment id: one sent again is answered and not booked twice, and the
+  table keeps what happened to each - booked, with its payment entry, or refused, with ERPNext's reason, to fix and
+  send again. Nothing is sent to a model. Needs: an ERPNext credential called erpnext (a user allowed to submit
+  payment entries), a PostgreSQL credential called books_db with a payments_received table (payment_id primary key,
+  invoice, amount, currency, paid_at, status, payment_entry, reason, updated_at), and the bank or provider set to post
+  each payment to this workflow's address with its token.
+category: Finance
+trigger:
+  # Left empty here: each workflow made from the template is given a token of its own.
+  webhook: { token: "" }
+# What a test runs on: a payment as your bank or provider sends it.
+sample:
+  payment_id: pay_20261204_000913
+  invoice: ACC-SINV-2026-00041
+  amount: "420.00"
+  currency: EUR
+  paid_at: "2026-12-04T09:12:00Z"
+  bank_reference: SEPA-CT-7781-0042
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the bank account in ERPNext the money arrives in, and how it was paid.
+      bank_account: '{{ "Harbour Foods - Main" }}'
+      mode_of_payment: '{{ "Wire Transfer" }}'
+  - name: payment
+    set:
+      # What is booked: the invoice, the amount to the cent, and when it was noted.
+      values: "{{ { invoice: Trim(Coalesce(value.invoice, \"\")), paid: round(to_number(value.amount), 2), at: Now() } }}"
+  - name: valid
+    if:
+      when: "{{ Or(IsBlank(value.payment_id), IsBlank(steps.payment.values.invoice), Coalesce(steps.payment.values.paid, 0) <= 0) }}"
+      then:
+        - respond: { status: 422, body: { ok: false, reason: "a payment needs payment_id, invoice and an amount above 0" } }
+        - stop: {}
+  # Claimed once: a notice sent again finds its row and is not booked again (one refused before may be tried again).
+  - name: claimed
+    postgres:
+      credential: books_db
+      sql: >-
+        INSERT INTO payments_received (payment_id, invoice, amount, currency, paid_at, status, updated_at)
+        VALUES (:id, :invoice, :amount::numeric, :currency, :paid_at::timestamptz, 'booking', now())
+        ON CONFLICT (payment_id) DO UPDATE SET status = 'booking', updated_at = now()
+        WHERE payments_received.status = 'refused'
+        RETURNING payment_id
+      params:
+        id: "{{ value.payment_id }}"
+        invoice: "{{ steps.payment.values.invoice }}"
+        amount: "{{ steps.payment.values.paid }}"
+        currency: '{{ Coalesce(value.currency, "") }}'
+        paid_at: "{{ Coalesce(value.paid_at, steps.payment.values.at) }}"
+    retry: { attempts: 5, wait: 10s }
+  # A test run sends nothing to the database, so it has no row back: it goes on as a first notice would.
+  - name: first
+    set:
+      yes: '{{ Or(CountRows(Coalesce(steps.claimed.rows, [])) > 0, steps.claimed.test = "not run") }}'
+  - name: again
+    if:
+      when: "{{ Not(steps.first.yes) }}"
+      then:
+        - respond: { status: 200, body: { ok: true, duplicate: true, payment_id: "{{ value.payment_id }}" } }
+        - stop: {}
+  - name: draft
+    erpnext:
+      action: draft_payment
+      credential: erpnext
+      name: "{{ steps.payment.values.invoice }}"
+      amount: "{{ steps.payment.values.paid }}"
+      bank_account: "{{ steps.settings.bank_account }}"
+      reference_date: '{{ format_time(Coalesce(value.paid_at, steps.payment.values.at), "%Y-%m-%d") }}'
+    retry: { attempts: 3, wait: 30s }
+    on_error: continue
+  # One request: the payment entry is submitted and the invoice's outstanding amount brought down with it.
+  - name: booked
+    if:
+      when: "{{ IsBlank(steps.draft.error) }}"
+      then:
+        - name: entry
+          erpnext:
+            action: create_record
+            credential: erpnext
+            doctype: Payment Entry
+            submit: true
+            fields: >-
+              {{ Patch(steps.draft, { mode_of_payment: steps.settings.mode_of_payment,
+              reference_no: Coalesce(value.bank_reference, value.payment_id),
+              reference_date: format_time(Coalesce(value.paid_at, steps.payment.values.at), "%Y-%m-%d"),
+              remarks: "Payment " & value.payment_id & " for " & steps.payment.values.invoice }) }}
+          on_error: continue
+  - name: outcome
+    set:
+      ok: "{{ And(IsBlank(steps.draft.error), IsBlank(steps.entry.error)) }}"
+      reason: '{{ Coalesce(steps.draft.error, steps.entry.error, "") }}'
+  - name: noted
+    postgres:
+      credential: books_db
+      sql: >-
+        UPDATE payments_received SET status = :status, payment_entry = :entry, reason = :reason, updated_at = now()
+        WHERE payment_id = :id
+      params:
+        id: "{{ value.payment_id }}"
+        status: '{{ If(steps.outcome.ok, "booked", "refused") }}'
+        entry: '{{ If(steps.outcome.ok, steps.entry.name, "") }}'
+        reason: "{{ steps.outcome.reason }}"
+    retry: { attempts: 5, wait: 10s }
+  - name: answer
+    if:
+      when: "{{ steps.outcome.ok }}"
+      then:
+        - respond: { status: 200, body: { ok: true, payment_entry: "{{ steps.entry.name }}", invoice: "{{ steps.payment.values.invoice }}" } }
+      else:
+        - respond: { status: 422, body: { ok: false, invoice: "{{ steps.payment.values.invoice }}", reason: "{{ steps.outcome.reason }}" } }

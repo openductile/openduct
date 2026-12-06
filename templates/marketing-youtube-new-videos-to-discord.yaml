@@ -1,0 +1,48 @@
+format: 2
+name: Share each new YouTube video in a Discord channel
+description: >-
+  Every 15 minutes your YouTube channel is checked, and each video that has just gone public is shared in your
+  Discord server: its title, its link (Discord shows the player beneath) and, if you like, the first lines of its
+  description and a mention of a role - such as the people who asked to hear about new videos. Scheduled, private
+  and unlisted videos are shared when they go public. The first check only notes the videos already there. Nothing is
+  sent to a model. Needs: a YouTube sign-in called youtube, and a Discord credential called discord (a webhook of the
+  channel, or a bot with the channel set below).
+category: Marketing
+trigger:
+  # Your channel's id: UC... (YouTube Studio, Customisation, Basic info, the channel's address).
+  youtube: { when: new_video, credential: youtube, channel_id: UCx7Rk2mPq9TzA4bLc0dEfGh }
+# What a test runs on: a video as this trigger gives it.
+sample:
+  id: vid3
+  title: Five ways to fold a shirt
+  description: "Fold shirts in seconds, for drawers or a suitcase.\n\nChapters:\n0:00 Intro\n0:40 The quick fold\n\n#laundry #tidy"
+  url: https://www.youtube.com/watch?v=vid3
+  thumbnail: https://i.ytimg.com/vi/vid3/hqdefault.jpg
+  published_at: "2026-12-03T14:00:00Z"
+  channel: Tidy Home
+  channel_id: UCx7Rk2mPq9TzA4bLc0dEfGh
+steps:
+  - name: settings
+    set:
+      # Change these to your own: a role to mention (its id, from the role's menu with Developer Mode on; none when
+      # empty), whether to add the description's first lines, and the channel's id when Discord is a bot.
+      role: '{{ "" }}'
+      with_description: "{{ true }}"
+      channel: '{{ "" }}'
+  - name: message
+    javascript: |
+      const s = steps.settings;
+      // The description's opening: up to its first blank line, without links, chapters or hashtags, at most 300 characters.
+      const lead = String(value.description || "").split(/\n\s*\n/)[0].split("\n")
+        .filter((l) => !/^\s*(\d{1,2}:)?\d{1,2}:\d{2}\b|^\s*#\w|https?:\/\//.test(l)).join(" ").trim();
+      const cut = lead.length > 300 ? lead.slice(0, 300).replace(/\s+\S*$/, "") + "…" : lead;
+      const ping = s.role ? "<@&" + s.role + "> " : "";
+      const safe = (t) => String(t).replace(/@(everyone|here)/g, "@​$1");
+      return { text: ping + "New video: **" + safe(value.title) + "**" + (s.with_description && cut ? "\n" + safe(cut) : "") + "\n" + value.url };
+  - name: shared
+    discord:
+      action: send
+      credential: discord
+      text: "{{ steps.message.text }}"
+      channel_id: '{{ If(IsBlank(steps.settings.channel), Blank(), steps.settings.channel) }}'
+    retry: { attempts: 3, wait: 1m }

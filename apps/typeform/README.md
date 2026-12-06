@@ -20,8 +20,9 @@ In Typeform, **Account → Your settings → Personal tokens → Generate a new 
 
 ## Tested
 
+Run against a live test account on 2026-11-16 (a Typeform account): List forms and a form's answers worked. Triggers are
+tested against recorded exchanges only.
+
 Recorded exchanges from Typeform's documented requests and answers (`tests/`).
 
-Run against a Typeform account on 2026-11-16: List forms and a form's answers worked.
-
-Triggers are tested with recorded exchanges and signed deliveries (`tests/trigger_*.yaml`), signatures made as the app documents them; none was run against a live account.
+Triggers are tested with recorded exchanges and signed deliveries (`tests/trigger_*.yaml`), signatures made as the app documents them.

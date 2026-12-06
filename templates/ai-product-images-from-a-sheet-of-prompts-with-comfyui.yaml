@@ -1,0 +1,105 @@
+format: 2
+name: Product images from a sheet of prompts, made on your own ComfyUI
+description: >-
+  Add a product to a Google Sheet - what it is, the scenes you want it in, a seed - and your own ComfyUI makes one
+  image for each scene: "ceramic mug, matte sage green, on a light oak table, studio light", then the same mug on
+  plain white, and in a sunny kitchen. It uses the workflow you saved from ComfyUI with your model and settings, so
+  every image has your look. The images are saved in a Google Drive folder and their links written back into the
+  product's row, ready for the shop listing or the designer to pick from. Prompts and images stay between your
+  sheet, your ComfyUI and your Drive; nothing is sent to an outside model. Needs: a Google Sheets credential called
+  sheets, a ComfyUI credential called comfyui, and a Google Drive credential called drive.
+category: AI
+trigger:
+  google_sheets: { when: new_row, credential: sheets, spreadsheet_id: 1AbCdEfGhIjKlMnOpQrStUvWxYz0123456789example, sheet: Products }
+# What a test runs on: a row as the trigger gives it (columns by the header's names).
+sample:
+  row_number: 7
+  product: ceramic mug, matte sage green
+  scenes: on a light oak table; on plain white; in a sunny kitchen
+  seed: "4242"
+  images: ""
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the spreadsheet (the trigger's too) and the column the links go in, the Drive
+      # folder, and your workflow - in ComfyUI, Workflow > Export (API), with __PROMPT__ where the prompt goes and
+      # __SEED__ as the seed.
+      spreadsheet_id: '{{ "1AbCdEfGhIjKlMnOpQrStUvWxYz0123456789example" }}'
+      links_column: '{{ "Products!E" }}'
+      folder_id: '{{ "1DrIvEfOlDeRiDexample" }}'
+      workflow: >-
+        {{ "{""3"": {""class_type"": ""KSampler"", ""inputs"": {""seed"": __SEED__, ""steps"": 25, ""cfg"": 6.5, ""sampler_name"": ""euler"",
+        ""scheduler"": ""normal"", ""denoise"": 1, ""model"": [""4"", 0], ""positive"": [""6"", 0], ""negative"": [""7"", 0], ""latent_image"": [""5"", 0]}},
+        ""4"": {""class_type"": ""CheckpointLoaderSimple"", ""inputs"": {""ckpt_name"": ""your-model.safetensors""}},
+        ""5"": {""class_type"": ""EmptyLatentImage"", ""inputs"": {""width"": 1024, ""height"": 1024, ""batch_size"": 1}},
+        ""6"": {""class_type"": ""CLIPTextEncode"", ""inputs"": {""text"": ""__PROMPT__"", ""clip"": [""4"", 1]}},
+        ""7"": {""class_type"": ""CLIPTextEncode"", ""inputs"": {""text"": ""text, watermark, blurry"", ""clip"": [""4"", 1]}},
+        ""8"": {""class_type"": ""VAEDecode"", ""inputs"": {""samples"": [""3"", 0], ""vae"": [""4"", 2]}},
+        ""9"": {""class_type"": ""SaveImage"", ""inputs"": {""filename_prefix"": ""product"", ""images"": [""8"", 0]}}}" }}
+  # One row, many images: a job for each scene.
+  - name: jobs
+    set:
+      list: >-
+        {{ ForAll(Filter(Split(Coalesce(value.scenes, "on plain white"), ";") As p, Len(Trim(p)) > 0) As s,
+        {prompt: Trim(value.product) & ", " & Trim(s) & ", studio light", seed: Coalesce(Value(value.seed), 1), scene: Trim(s)}) }}
+  - where: "{{ And(Not(IsBlank(value.product)), CountRows(steps.jobs.list) > 0) }}"
+  - name: each_job
+    for_each:
+      items: "{{ steps.jobs.list }}"
+      steps:
+        - name: job
+          set:
+            scene: "{{ item.scene }}"
+            # The prompt as JSON text (its quotes escaped), put in the workflow in place of __PROMPT__.
+            workflow: >-
+              {{ ParseJSON(Substitute(Substitute(steps.settings.workflow, "__SEED__", Text(item.seed)),
+              "__PROMPT__", Mid(JSON(item.prompt), 2, Len(JSON(item.prompt)) - 2))) }}
+        - name: queued
+          comfyui: { action: queue_prompt, credential: comfyui, workflow: "{{ steps.job.workflow }}", client_id: sheet-images }
+          retry: { attempts: 3, wait: 30s }
+        # Asked every 15 seconds, for up to 10 minutes, until ComfyUI has finished.
+        - name: polls
+          for_each:
+            items: "{{ sequence(40) }}"
+            steps:
+              - wait: 15s
+              - name: progress
+                comfyui: { action: get_images, credential: comfyui, prompt_id: "{{ steps.queued.prompt_id }}" }
+                retry: { attempts: 3, wait: 30s }
+              - name: finished
+                if:
+                  when: "{{ steps.progress.done }}"
+                  then:
+                    - stop: {}
+        - name: result
+          comfyui: { action: get_images, credential: comfyui, prompt_id: "{{ steps.queued.prompt_id }}" }
+          retry: { attempts: 3, wait: 30s }
+        - name: saved
+          for_each:
+            items: "{{ Coalesce(steps.result.images, []) }}"
+            steps:
+              - name: image
+                comfyui: { action: download_image, credential: comfyui, filename: "{{ item.filename }}", subfolder: "{{ item.subfolder }}" }
+                retry: { attempts: 3, wait: 30s }
+              - name: uploaded
+                google_drive:
+                  action: upload_file
+                  credential: drive
+                  file: "{{ steps.image }}"
+                  name: '{{ Left(regex_replace(Lower(value.product & " " & steps.job.scene), "[^a-z0-9]+", "-"), 80) & "-" & item.filename }}'
+                  folder_id: "{{ steps.settings.folder_id }}"
+                retry: { attempts: 3, wait: 30s }
+              - name: link
+                set:
+                  text: '{{ steps.job.scene & ": " & Coalesce(steps.uploaded.webViewLink, steps.uploaded.link, "") }}'
+  - name: links
+    set:
+      lines: "{{ Flatten(ForAll(steps.each_job As j, ForAll(Coalesce(j.saved, []) As s, s.link.text))) }}"
+  - name: written
+    google_sheets:
+      action: set_rows
+      credential: sheets
+      spreadsheet_id: "{{ steps.settings.spreadsheet_id }}"
+      range: "{{ steps.settings.links_column & Text(value.row_number) }}"
+      rows: "{{ [[Concat(steps.links.lines, Value, Char(10))]] }}"
+    retry: { attempts: 3, wait: 30s }

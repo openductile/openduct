@@ -1,0 +1,186 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# SeaTable: written by hand from SeaTable's own API descriptions, base_operations.yaml and authentication.yaml of
+# https://github.com/seatable/openapi at commit 5fbfefb0f4b9ca1dcf8857d3a7875911ea8d8aa7 (OpenAPI 3; the repository
+# names no licence, so every label and description here is in our own words), and its API reference,
+# https://api.seatable.com.
+#
+# A base's API token does not open the base itself: it is traded for a short-lived base token, and the base is then
+# asked with that. So each action is two requests: the trade, then (`then:`) the request to the base.
+format: 2
+app: seatable
+name: SeaTable
+category: database
+description: "Rows of a SeaTable base - read, added, changed and removed - its tables and columns, and SQL over the base."
+docs: "https://api.seatable.com/reference/introduction"
+hosts: [cloud.seatable.io]
+base_url: "https://cloud.seatable.io"
+base_url_field: address
+sign_in:
+  - id: seatable
+    label: "A base's API token"
+    fields:
+      - { name: api_token, label: "The API token of the base (SeaTable, the base's ⋯ menu, Advanced, API tokens)", secret: true }
+      - { name: address, label: "Your own SeaTable server's address, such as https://seatable.example.com (SeaTable Cloud when empty)", optional: true }
+    # No header here: the API token goes on the trade alone (each action's own request), the base token on the rest.
+error: >-
+  status < 400 ? null
+  : (has(value.error_msg) ? value.error_msg : (has(value.error_message) ? value.error_message : (has(value.detail) ? string(value.detail) : null)))
+default_action: add_row
+actions:
+  list_rows:
+    label: "List a table's rows"
+    description: "Rows of a table, or of one of its views (filtered and sorted as the view is), by their columns' names; up to 1,000 at a time."
+    method: GET
+    path: &trade /api/v2.1/dtable/app-access-token/
+    headers: &api_token { Authorization: 'Bearer {{ credential.api_token }}' }
+    inputs:
+      - &table_name { name: table_name, label: "The table's name", required: true }
+      - { name: view_name, label: "Only the rows of this view, in its order" }
+      - { name: start, label: "Pass this many rows first (0 by default)", kind: number }
+      - { name: limit, label: "At most this many rows (1,000 at most and by default)", kind: number }
+    then:
+      - method: GET
+        path: '/api-gateway/api/v2/dtables/{{ input.previous.dtable_uuid }}/rows/'
+        headers: &base_token { Authorization: 'Bearer {{ input.previous.access_token }}' }
+        query:
+          table_name: '{{ input.table_name }}'
+          view_name: '{{ input.view_name }}'
+          start: '{{ input.start }}'
+          limit: '{{ input.limit }}'
+          convert_keys: "true"
+        result: value.rows
+    output: &row { _id: text, _mtime: text, _ctime: text }
+  get_row:
+    label: "Look up a row"
+    description: "One row of a table, by its columns' names."
+    method: GET
+    path: *trade
+    headers: *api_token
+    inputs:
+      - *table_name
+      - &row_id { name: row_id, label: "The row's id (its _id)", required: true }
+    then:
+      - method: GET
+        path: '/api-gateway/api/v2/dtables/{{ input.previous.dtable_uuid }}/rows/{{ input.row_id }}/'
+        headers: *base_token
+        query: { table_name: '{{ input.table_name }}', convert_keys: "true" }
+    output: *row
+  add_row:
+    label: "Add a row"
+    description: "A new row at the end of a table, its cells given by their columns' names."
+    write: true
+    method: GET
+    path: *trade
+    headers: *api_token
+    inputs:
+      - *table_name
+      - { name: row, label: "The row's cells, by column name, as a record (such as Name: Ann, Status: Open)", required: true, kind: record }
+    then:
+      - method: POST
+        path: '/api-gateway/api/v2/dtables/{{ input.previous.dtable_uuid }}/rows/'
+        headers: *base_token
+        send: { table_name: '{{ input.table_name }}', rows: ['{{ input.row }}'] }
+        result: value.first_row
+    output: *row
+  add_rows:
+    label: "Add many rows"
+    description: "Up to 1,000 new rows at the end of a table at once; gives their ids."
+    write: true
+    method: GET
+    path: *trade
+    headers: *api_token
+    inputs:
+      - *table_name
+      - { name: rows, label: "The rows: a list of records of cells by column name, such as [{Name: Ann}, {Name: Bo}]", required: true, kind: list }
+    then:
+      - method: POST
+        path: '/api-gateway/api/v2/dtables/{{ input.previous.dtable_uuid }}/rows/'
+        headers: *base_token
+        send: { table_name: '{{ input.table_name }}', rows: '{{ input.rows }}' }
+    output: { inserted_row_count: number, row_ids: list, first_row: record }
+  update_row:
+    label: "Change a row"
+    description: "Some cells of a row given new values; the others stay as they are."
+    write: true
+    method: GET
+    path: *trade
+    headers: *api_token
+    inputs:
+      - *table_name
+      - *row_id
+      - { name: row, label: "The cells' new values, by column name, as a record", required: true, kind: record }
+    then:
+      - method: PUT
+        path: '/api-gateway/api/v2/dtables/{{ input.previous.dtable_uuid }}/rows/'
+        headers: *base_token
+        send: { table_name: '{{ input.table_name }}', updates: [{ row_id: '{{ input.row_id }}', row: '{{ input.row }}' }] }
+    output: { success: boolean }
+  update_rows:
+    label: "Change many rows"
+    description: "Up to 1,000 rows changed at once, each by its id."
+    write: true
+    method: GET
+    path: *trade
+    headers: *api_token
+    inputs:
+      - *table_name
+      - { name: updates, label: "The changes: a list such as [{row_id: Bko1e60YT-egit2SljWSZA, row: {Status: Done}}]", required: true, kind: list }
+    then:
+      - method: PUT
+        path: '/api-gateway/api/v2/dtables/{{ input.previous.dtable_uuid }}/rows/'
+        headers: *base_token
+        send: { table_name: '{{ input.table_name }}', updates: '{{ input.updates }}' }
+    output: { success: boolean }
+  delete_rows:
+    label: "Delete rows"
+    description: "Rows removed from a table, by their ids; says how many."
+    write: true
+    method: GET
+    path: *trade
+    headers: *api_token
+    inputs:
+      - *table_name
+      - { name: row_ids, label: "The rows' ids, as a list", required: true, kind: list }
+    then:
+      - method: DELETE
+        path: '/api-gateway/api/v2/dtables/{{ input.previous.dtable_uuid }}/rows/'
+        headers: *base_token
+        send: { table_name: '{{ input.table_name }}', row_ids: '{{ input.row_ids }}' }
+    output: { deleted_rows: number }
+  run_sql:
+    label: "Ask the base with SQL"
+    description: "Runs one SQL statement over the base's tables - a SELECT with WHERE, ORDER BY, GROUP BY, LIMIT - and gives its rows by column name."
+    write: true
+    method: GET
+    path: *trade
+    headers: *api_token
+    inputs:
+      - { name: sql, label: "The statement, such as select Name, Total from Orders where Total > ? limit 100", required: true }
+      - { name: parameters, label: "The values for its ? marks, in order, as a list", kind: list }
+    then:
+      - method: POST
+        path: '/api-gateway/api/v2/dtables/{{ input.previous.dtable_uuid }}/sql/'
+        headers: *base_token
+        send: { sql: '{{ input.sql }}', parameters: '{{ input.parameters }}', convert_keys: true }
+        result: value.results
+  list_tables:
+    label: "List tables and columns"
+    description: "The tables of the base, each with its columns (name, kind) and views."
+    method: GET
+    path: *trade
+    headers: *api_token
+    then:
+      - method: GET
+        path: '/api-gateway/api/v2/dtables/{{ input.previous.dtable_uuid }}/metadata/'
+        headers: *base_token
+        result: value.metadata.tables
+    output: { _id: text, name: text, columns: list, views: list }
+  get_base:
+    label: "Look up the base"
+    description: "The name and id of the base the token is of, and the workspace it is in."
+    method: GET
+    path: *trade
+    headers: *api_token
+    result: "{'dtable_name': value.dtable_name, 'dtable_uuid': value.dtable_uuid, 'workspace_id': value.workspace_id, 'app_name': value.app_name}"
+    output: { dtable_name: text, dtable_uuid: text, workspace_id: number, app_name: text }

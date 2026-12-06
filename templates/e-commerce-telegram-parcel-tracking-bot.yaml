@@ -1,3 +1,4 @@
+format: 2
 name: A Telegram bot that tracks a parcel
 description: >-
   Customers send your shop's Telegram bot their tracking number, in a sentence or on its own; the bot looks it up in
@@ -17,16 +18,16 @@ sample:
   text: "Hi! Where is my parcel? 1Z999AA10123456784."
 steps:
   # Photos, stickers and the like have no text: nothing to look up.
-  - where: value.text != null
+  - where: '{{ value.text <> Blank() }}'
   - name: asked
     set:
       # The first word of 8 to 34 letters and digits, with at least one digit in it.
       number: >-
-        cel.bind(words, regex.replace(value.text.upperAscii(), '[^A-Z0-9]+', ' ').split(' ').filter(w, size(w) >= 8 && size(w) <= 34 && w.matches('[0-9]')),
-          size(words) > 0 ? words[0] : null)
+        {{ First(Filter(Split(regex_replace(Upper(value.text), "[^A-Z0-9]+", " "), " ") As w, And(Len(w) >= 8,
+        Len(w) <= 34, IsMatch(w, "[0-9]", "Contains")))) }}
   - name: no_number
     if:
-      when: steps.asked.number == null
+      when: '{{ steps.asked.number = Blank() }}'
       then:
         - name: how_to
           telegram:
@@ -53,27 +54,29 @@ steps:
     retry: { attempts: 3, wait: 10s }
   - name: found
     set:
-      parcel: "size(steps.tracking.body.data.trackings) > 0 ? steps.tracking.body.data.trackings[0] : null"
+      parcel: >-
+        {{ If(Len(steps.tracking.body.data.trackings) > 0, steps.tracking.body.data.trackings[0], Blank()) }}
   - name: status
     set:
       words: >-
-        steps.found.parcel == null ? null :
-        cel.bind(tags, {'Pending': 'is waiting for its first scan', 'InfoReceived': 'has been handed to the carrier',
-          'InTransit': 'is on its way', 'OutForDelivery': 'is out for delivery today', 'AttemptFail': 'could not be delivered - the carrier will try again',
-          'Delivered': 'has been delivered', 'AvailableForPickup': 'is waiting for you at the pick-up point', 'Exception': 'has a problem - we are looking into it',
-          'Expired': 'has not been scanned for a long time - we are looking into it'},
-          steps.found.parcel.tag in tags ? tags[steps.found.parcel.tag] : 'is with the carrier')
+        {{ If(IsBlank(steps.found.parcel), Blank(), get({ Pending: "is waiting for its first scan", InfoReceived:
+        "has been handed to the carrier", InTransit: "is on its way", OutForDelivery: "is out for delivery today",
+        AttemptFail: "could not be delivered - the carrier will try again", Delivered: "has been delivered",
+        AvailableForPickup: "is waiting for you at the pick-up point", Exception:
+        "has a problem - we are looking into it", Expired:
+        "has not been scanned for a long time - we are looking into it" }, steps.found.parcel.tag,
+        "is with the carrier")) }}
       last: >-
-        steps.found.parcel == null || size(steps.found.parcel.checkpoints) == 0 ? '' :
-        cel.bind(c, steps.found.parcel.checkpoints[size(steps.found.parcel.checkpoints) - 1],
-          'Last scan: ' + c.message + (c.location != null ? ' in ' + c.location : '') + ', ' + c.checkpoint_time.substring(0, 10) + '.')
-      arrives: "steps.found.parcel == null || steps.found.parcel.expected_delivery == null ? '' : 'It should arrive on ' + steps.found.parcel.expected_delivery.substring(0, 10) + '.'"
+        {{ If(CountRows(Coalesce(steps.found.parcel.checkpoints, [])) = 0, "", With({ c:
+        Last(steps.found.parcel.checkpoints) }, "Last scan: " & c.message & If(IsBlank(c.location), "", " in " &
+        c.location) & ", " & Left(c.checkpoint_time, 10) & ".")) }}
+      arrives: >-
+        {{ If(Or(steps.found.parcel = Blank(), steps.found.parcel.expected_delivery = Blank()), "",
+        ("It should arrive on " & Mid(steps.found.parcel.expected_delivery, 1, 10)) & ".") }}
   - name: reply
     telegram:
       credential: bot
       chat_id: "{{ value.chat.id }}"
       text: >-
-        {{ steps.found.parcel == null
-          ? 'I could not find ' + steps.asked.number + ' yet. If you ordered in the last day, try again tomorrow, or reply here and we will look.'
-          : 'Your parcel ' + steps.asked.number + ' ' + steps.status.words + '. ' + steps.status.arrives + ' ' + steps.status.last }}
+        {{ If((steps.found.parcel = Blank()), (("I could not find " & steps.asked.number) & " yet. If you ordered in the last day, try again tomorrow, or reply here and we will look."), ((((((("Your parcel " & steps.asked.number) & " ") & steps.status.words) & ". ") & steps.status.arrives) & " ") & steps.status.last)) }}
     retry: { attempts: 3, wait: 10s }

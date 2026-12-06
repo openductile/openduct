@@ -7,6 +7,7 @@
 
 import type { Step } from "./api";
 import { Area, CredentialPicker, JsonField, ModelPicker, Text } from "./Steps";
+import { ModelFallback, ModelFiles } from "./StepsModelMore";
 
 type Fields = Record<string, unknown>;
 type Put = (name: string, value: unknown) => void;
@@ -139,6 +140,7 @@ function ModelFields(props: { kind: string; fields: Fields; set: Put; textHint: 
         <ModelPicker credential={String(fields.credential ?? "")} value={String(fields.model ?? "")} onChange={(v) => set("model", v || undefined)} />
       </div>
       <Area label="Text" hint={props.textHint} value={typeof fields.text === "string" ? fields.text : JSON.stringify(fields.text ?? "")} onChange={(v) => set("text", v)} />
+      {props.kind !== "summarise" && <ModelFiles fields={fields} set={set} />}
     </>
   );
 }
@@ -158,6 +160,7 @@ function MoreForTheModel({ fields, set }: { fields: Fields; set: Put }) {
           <input type="number" min={1} value={String(fields.max_tokens ?? "")} onChange={(e) => set("max_tokens", e.target.value === "" ? undefined : Number(e.target.value))} />
         </label>
       </div>
+      <ModelFallback fields={fields} set={set} />
     </details>
   );
 }
@@ -175,7 +178,7 @@ export function AiStepBody(props: { kind: string; fields: Fields; set: Put; setB
     case "classify":
       return (
         <>
-          <ModelFields kind={kind} fields={fields} set={set} textHint="what to sort, with {{ }} for values" />
+          <ModelFields kind={kind} fields={fields} set={set} textHint="what to sort, text, with formulas in {{ }}" />
           <Choices label="Category" least={1} value={(Array.isArray(fields.categories) ? fields.categories : []) as Choice[]} onChange={(v) => set("categories", v)} />
           <div className="row">
             <label className="check">
@@ -198,7 +201,7 @@ export function AiStepBody(props: { kind: string; fields: Fields; set: Put; setB
     case "sentiment":
       return (
         <>
-          <ModelFields kind={kind} fields={fields} set={set} textHint="what to read, with {{ }} for values" />
+          <ModelFields kind={kind} fields={fields} set={set} textHint="what to read, text, with formulas in {{ }}" />
           <Choices label="Label" least={2} value={(Array.isArray(fields.labels) ? fields.labels : ["positive", "neutral", "negative"]) as Choice[]} onChange={(v) => set("labels", v)} />
           <p className="hint">Gives steps.&lt;this step&gt;.label and .score (0 to 1: how strongly the text carries it); each label's steps are its branch on the canvas.</p>
           <MoreForTheModel fields={fields} set={set} />
@@ -241,7 +244,7 @@ export function AiStepBody(props: { kind: string; fields: Fields; set: Put; setB
     default:
       return (
         <>
-          <ModelFields kind={kind} fields={fields} set={set} textHint="a text, or a list of texts, as {{ value.messages }}" />
+          <ModelFields kind={kind} fields={fields} set={set} textHint='="a text, or a list of texts, as " & value.messages' />
           <div className="row">
             <Text label="Length" value={String(fields.length ?? "")} onChange={(v) => set("length", v || undefined)} placeholder="short, medium, long, or 3 sentences" />
             <Text label="Style" value={String(fields.style ?? "")} onChange={(v) => set("style", v || undefined)} placeholder="bullets, prose, or for a customer" />

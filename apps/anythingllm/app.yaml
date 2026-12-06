@@ -1,0 +1,57 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# AnythingLLM: written by hand from AnythingLLM's developer API description (Mintplex-Labs/anything-llm, master:
+# server/swagger/openapi.json, MIT, read 2026-12-04), which every instance also serves at /api/docs: List all
+# current workspaces (GET /api/v1/workspaces) and Chat with a workspace (POST /api/v1/workspace/{slug}/chat).
+format: 2
+app: anythingllm
+name: AnythingLLM
+category: ai
+description: Questions answered from the documents of an AnythingLLM workspace, with the sources used - on your own server or desktop.
+docs: https://docs.anythingllm.com
+base_url_field: url
+sign_in:
+  - id: anythingllm
+    label: An API key
+    fields:
+      - { name: url, label: "Your AnythingLLM's address, such as https://anythingllm.example.com" }
+      - { name: api_key, label: "An API key, made in AnythingLLM's settings (by an admin)", secret: true }
+    headers:
+      Authorization: "Bearer {{ credential.api_key }}"
+      Accept: application/json
+# A chat that fails answers 200 with type "abort" and the reason in error; a refused key, 403 and message.
+error: >-
+  type(value) == map && 'type' in value && value.type == 'abort'
+  ? ('error' in value && value.error != null && string(value.error) != '' ? string(value.error) : 'AnythingLLM stopped the chat')
+  : (status >= 400 && type(value) == map && 'message' in value ? string(value.message)
+  : (status >= 400 && type(value) == map && 'error' in value ? string(value.error) : null))
+default_action: chat
+actions:
+  chat:
+    label: Ask a workspace
+    description: >-
+      A message to a workspace, answered by its model from the workspace's documents - only from them in query mode,
+      from them and the model's own knowledge in chat mode - with the sources it used (each document's title and the
+      piece of it). A session id keeps one conversation's messages together.
+    write: true
+    method: POST
+    path: "/api/v1/workspace/{{ input.workspace }}/chat"
+    inputs:
+      - &workspace { name: workspace, label: "The workspace's slug (in its address, such as handbook)", required: true }
+      - { name: message, label: The message, required: true }
+      - { name: mode, label: "query (its documents only), chat, or automatic" }
+      - { name: session_id, label: "A conversation's id of your own, to keep its messages together" }
+      - { name: reset, label: "Start the conversation afresh", kind: boolean }
+    send:
+      message: "{{ input.message }}"
+      mode: '{{ Coalesce(input.mode, "query") }}'
+      sessionId: "{{ input.session_id }}"
+      reset: "{{ input.reset }}"
+    output: { id: text, type: text, textResponse: text, sources: list, close: boolean, error: text }
+  list_workspaces:
+    label: List workspaces
+    description: The instance's workspaces, each with its id, name and slug (which Ask a workspace takes).
+    method: GET
+    path: /api/v1/workspaces
+    items: "has(value.workspaces) ? value.workspaces : []"
+    output: { id: number, name: text, slug: text, createdAt: text, lastUpdatedAt: text }

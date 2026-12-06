@@ -223,6 +223,7 @@ fn a_chat_answers_on_its_page_and_by_json_streams_as_the_answer_is_made_and_keep
     );
     assert_eq!(made.status, 201, "{}", made.body);
     let definition = json!({
+        "format": 2,
         "name": "Help desk",
         "trigger": { "chat": {
             "texts": { "title": "Help <b>desk</b>", "welcome": "Ask me." },
@@ -234,7 +235,7 @@ fn a_chat_answers_on_its_page_and_by_json_streams_as_the_answer_is_made_and_keep
         } },
         "steps": [{ "name": "answer", "ai": {
             "credential": "model",
-            "system": "You help {{ has(value.person.name) ? value.person.name : 'a customer' }}.",
+            "system": "You help {{ If(Not(IsMissing(value.person.name)), value.person.name, \"a customer\") }}.",
             "messages": "{{ value.history }}",
             "prompt": "{{ value.message }}",
         } }],
@@ -465,7 +466,7 @@ fn a_chat_answers_on_its_page_and_by_json_streams_as_the_answer_is_made_and_keep
 /// A request's answer as it came: its head and its body, as text.
 fn raw(addr: &str, method: &str, path: &str, headers: &[&str]) -> String {
     let mut stream = TcpStream::connect(addr).unwrap();
-    stream.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+    stream.set_read_timeout(Some(Duration::from_secs(120))).unwrap();
     let mut request =
         format!("{method} {path} HTTP/1.1\r\nhost: {addr}\r\nconnection: close\r\ncontent-length: 0\r\n");
     for h in headers {

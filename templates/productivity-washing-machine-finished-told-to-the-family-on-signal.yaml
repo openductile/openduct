@@ -1,0 +1,67 @@
+format: 2
+name: Tell the family on Signal when the washing machine finishes
+description: >-
+  The washing machine's smart plug is read in Home Assistant every minute. While the machine runs it draws far more
+  than when it stands; once it has drawn less than a few watts for three minutes after running, the wash is done and
+  the family's Signal group gets one message: "The washing machine has finished (1 h 42 min). Time to hang it up." -
+  once a wash, not again until the machine has run again. The quiet pauses in a wash, when the drum only soaks, are
+  shorter than the three minutes, so they send nothing; change the minutes and watts to suit your machine. Nothing is
+  sent to a model. Needs: a Home Assistant credential called home_assistant (the plug's power sensor, in watts), and a
+  Signal credential called signal (your signal-cli REST API server and its registered number).
+category: Productivity
+trigger:
+  schedule: { every: 1m }
+# What a test runs on: the time the schedule was due.
+sample:
+  scheduled_at: "2026-12-04T11:42:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the plug's power sensor, the family's Signal group (its id from List groups, or
+      # phone numbers), the watts above which the machine is running, below which it stands, and for how long.
+      sensor: '{{ "sensor.washing_machine_plug_power" }}'
+      recipients: '{{ ["group.ZmFtaWx5LWdyb3VwLWlkLWV4YW1wbGU="] }}'
+      running_above_w: '{{ 10 }}'
+      standing_below_w: '{{ 5 }}'
+      quiet_minutes: '{{ 3 }}'
+  - name: power
+    home_assistant: { action: get_state, credential: home_assistant, entity_id: "{{ steps.settings.sensor }}" }
+    retry: { attempts: 3, wait: 30s }
+  - name: now
+    set:
+      power_w: '{{ If(IsNumeric(steps.power.state), Value(steps.power.state), Blank()) }}'
+      at: '{{ Now() }}'
+  # A reading the plug could not give (unavailable) changes nothing.
+  - where: '{{ Not(IsBlank(steps.now.power_w)) }}'
+  - name: running
+    if:
+      when: '{{ steps.now.power_w > steps.settings.running_above_w }}'
+      then:
+        - name: mark_running
+          state:
+            set:
+              running: true
+              started: '{{ If(state.running = true, state.started, steps.now.at) }}'
+              last_high: '{{ steps.now.at }}'
+  - name: finished
+    if:
+      when: >-
+        {{ And(state.running = true, Not(IsBlank(state.last_high)), steps.now.power_w < steps.settings.standing_below_w,
+        diff_time(steps.now.at, state.last_high, "minutes") >= steps.settings.quiet_minutes) }}
+      then:
+        - name: took
+          set:
+            minutes: '{{ If(IsBlank(state.started), Blank(), diff_time(state.last_high, state.started, "minutes")) }}'
+        - name: tell
+          signal:
+            action: send
+            credential: signal
+            recipients: "{{ steps.settings.recipients }}"
+            message: >-
+              {{ "The washing machine has finished" &
+              If(IsBlank(steps.took.minutes), "", " (" & If(steps.took.minutes >= 60, Int(steps.took.minutes / 60) & " h ", "") & Mod(steps.took.minutes, 60) & " min)") &
+              ". Time to hang it up." }}
+          retry: { attempts: 3, wait: 30s }
+        - name: mark_done
+          state:
+            set: { running: false, started: null, last_high: null }

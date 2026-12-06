@@ -15,7 +15,7 @@ openduct workflow check <file>  check a workflow file: its trigger, every step, 
 openduct workflow test <file> --input <events>   run a workflow on sample events, sending nothing
 openduct app new|check|test|try|list            build an app (see apps.md)
 openduct cluster status|rebalance|remove-broker  a cluster's brokers and partitions
-openduct user add|remove <name> a name that may sign in with SCRAM (password from standard input)
+openduct user add|remove --file <file> --name <name>   a name that may sign in with SCRAM (password from standard input)
 openduct health                 exit 0 if a broker answers, 1 if not
 openduct --version              the version
 openduct <command> --help       the help for one command
@@ -31,16 +31,18 @@ settings:
 | Setting | What it does |
 |---|---|
 | `--studio-listen <addr>` | Where the studio listens: `127.0.0.1:5480` by default, this machine only. `0.0.0.0:5480` accepts others: put it behind HTTPS, and name it with `--studio-host`. |
+| `--studio-setup-token-file <file>` | A file holding the setup token (one line, 16 characters or more): the studio's first account is made only with it. Without this, a studio that listens beyond `127.0.0.1` makes a token at its start and writes it to its output (`Setup token:`); one on `127.0.0.1` asks for none ([the first account](../security.md#the-first-account)). Also `OPENDUCT_STUDIO_SETUP_TOKEN_FILE`. |
 | `--studio-host <name>` | A name the studio is reached by (`flows.example.com`), beside localhost and its address. A request naming any other is refused. |
 | `--studio-secure-cookies` | Mark session cookies Secure: the studio is reached over HTTPS, through a proxy that ends TLS. |
 | `--allow-private-network` | Let workflows and the studio's pipelines reach this machine's own network (localhost, private ranges, link-local) - a model server or a database beside OpenDuct. Off by default. |
+| `--model-calls-unmasked` | Send workflows' models the text as it is. By default the values with a recognisable shape in a request to a model - e-mail addresses, phone numbers, cards, IBANs, IP addresses, national id numbers, keys, tokens, passwords in links - are replaced by numbered placeholders before it leaves and put back in the answer; names, postal addresses, free text and files' contents are not ([AI steps](../ai-steps.md#what-is-masked-before-a-model-is-asked)). For models of your own, on your own machines. Also `OPENDUCT_MODEL_CALLS_UNMASKED=true`. |
 | `--apps-dir <dir>` | A folder of apps of your own (`<dir>/<id>/app.yaml`), beside those OpenDuct comes with ([apps](../apps.md)). |
 
 ## openduct workflow, app, cluster, user
 
 | Command | What it does |
 |---|---|
-| `workflow check <file>` | Read a workflow file (YAML or JSON) and say what is wrong, and where, without running it. |
+| `workflow check <file>` | Read a workflow file (YAML or JSON) and say what is wrong, and where, without running it. Then what to look at before it goes live: no `retry` or `on_error` on any step that reaches outside, a webhook with no `token`, a key written into a step, more than 30 steps, four steps in a row that only shape data, an HTTP step that takes any certificate. `--strict` fails on any of these. |
 | `workflow test <file> --input <events>` | Run it on sample events, one JSON value per line, sending nothing: each run, step by step. |
 | `app new <id>` | Start an app: a folder with its definition, a README and a recorded test, ready to change. |
 | `app check [dirs]` / `app test [dirs]` | Check apps' definitions / run their recorded exchanges, with no account and no network. |
@@ -49,7 +51,7 @@ settings:
 | `cluster status` | The brokers, how many partitions each holds and leads, and the moves under way. |
 | `cluster rebalance` | Spread the partitions evenly over the brokers, moving as few as possible. |
 | `cluster remove-broker <id>` | Take a broker out: its partitions move to the others first. |
-| `user add <name>` / `user remove <name>` | A name that may sign in with SCRAM; the password is read from standard input, never from an argument. |
+| `user add --file <file> --name <name>` / `user remove --file <file> --name <name>` | A name that may sign in with SCRAM, in the credentials file (`--file`, or `OPENDUCT_CREDENTIALS_FILE`); the password is read from standard input, never from an argument. |
 
 ## openduct serve
 

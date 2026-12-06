@@ -1,0 +1,37 @@
+format: 2
+name: Warn the team when the server's disk fills up
+description: >-
+  Every hour, ask the machine OpenDuct runs on how full its disk is - with the df program, which the installation's
+  admin allows by name - and e-mail the team when it passes 85%. Needs: OpenDuct started with --allow-commands and
+  --command df=/bin/df (a test run runs nothing and uses the sample below), and mail (smtp).
+category: Engineering
+trigger:
+  schedule: { every: 1h }
+# What a test runs on: an event as this trigger gives it.
+sample:
+  scheduled_at: '2026-11-17T09:00:00Z'
+steps:
+  - name: disk
+    command:
+      # The admin's name for the program (--command df=/bin/df); each argument is one item.
+      program: df
+      args: ["-Pk", "/"]
+      timeout: 10s
+      # What a test run gives instead of running it.
+      sample:
+        exit_code: 0
+        stdout: "Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/sda1 103081248 92773124 10308124 90% /\n"
+        stderr: ""
+  - name: used
+    javascript: |
+      // The last line of df -Pk: filesystem, size, used, free (in KiB), percent, where it is mounted.
+      const line = (steps.disk.stdout || "").trim().split("\n").pop() || "";
+      const cols = line.trim().split(/\s+/);
+      return { percent: parseInt(cols[4], 10) || 0, free_gb: Math.round((parseInt(cols[3], 10) || 0) / 1048576) };
+  - where: '{{ steps.used.percent >= 85 }}'
+  - name: warn
+    email:
+      credential: mail
+      to: ops@example.com
+      subject: 'Disk {{ steps.used.percent }}% full on the OpenDuct server'
+      text: 'The disk is {{ steps.used.percent }}% full: {{ steps.used.free_gb }} GB left. Clear old files or grow it before it stops the work.'

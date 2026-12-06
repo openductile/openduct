@@ -29,7 +29,7 @@ use crate::model::{Step, Tree};
 use crate::run::Effects;
 use crate::template::Template;
 
-mod classify;
+pub(crate) mod classify; // a guard's topics are judged as a classify step sorts
 mod extract;
 mod summarise;
 
@@ -127,6 +127,16 @@ impl AiStep {
             .chain(other.map(Vec::as_slice))
     }
 
+    /// Each route's steps, to change: a `memory` step's agent found when the workflow is read.
+    pub(crate) fn routes_mut(&mut self) -> impl Iterator<Item = &mut Vec<Step>> {
+        let (labels, other): (&mut [Label], Option<&mut Vec<Step>>) = match &mut self.task {
+            Task::Classify { labels, other, .. } => (labels, other.as_mut()),
+            Task::Sentiment { labels } => (labels, None),
+            _ => (&mut [], None),
+        };
+        labels.iter_mut().map(|l| &mut l.steps).chain(other)
+    }
+
     /// The steps a route runs.
     pub(crate) fn steps_of(&self, route: Route) -> &[Step] {
         match (&self.task, route) {
@@ -152,7 +162,12 @@ pub(crate) struct Did {
 }
 
 /// Does the step's task: its model asked (more than once, for a repair or a long text), through the run's effects.
-pub(crate) async fn run(step: &AiStep, effects: &dyn Effects, env: &Env<'_>) -> Result<Did, String> {
+pub(crate) async fn run(
+    step: &AiStep,
+    effects: &dyn Effects,
+    env: &Env<'_>,
+    files: &crate::files::RunFiles,
+) -> Result<Did, String> {
     let credential = effects.credential(&step.credential)?;
     if !matches!(credential.kind.as_str(), "ai" | "test") {
         return Err(format!(
@@ -177,13 +192,33 @@ pub(crate) async fn run(step: &AiStep, effects: &dyn Effects, env: &Env<'_>) -> 
         Some(tree) => crate::run::tree(tree, env).map_err(|e| format!("text: {e}"))?,
         None => Value::Null,
     };
+    // The files the model is given beside the text: with them, the text may be left out.
+    let given = match fields.remove("files") {
+        Some(named) => crate::ai_media::read(effects, files, &named).await?,
+        None => Vec::new(),
+    };
+    let text = match text {
+        Value::Null if !given.is_empty() => Value::text("(in the files given with this message)"),
+        other => other,
+    };
+    // The models asked when the step's own fails for its own reasons, in order.
+    let mut fallbacks = Vec::new();
+    if let Some(named) = fields.remove("fallback") {
+        for fallback in crate::ai_fallback::of_value(&named)? {
+            let credential = crate::ai_fallback::credential(effects, &fallback)?;
+            fallbacks.push((fallback, credential));
+        }
+    }
     let call = Call {
         effects,
         credential: &credential,
         fields,
         instructions,
+        given,
+        fallbacks,
+        chosen: std::sync::atomic::AtomicUsize::new(0),
     };
-    match &step.task {
+    let mut did = match &step.task {
         Task::Classify {
             labels,
             several,
@@ -195,7 +230,16 @@ pub(crate) async fn run(step: &AiStep, effects: &dyn Effects, env: &Env<'_>) -> 
             summarise::summarise(&call, &texts(&text), length.as_deref(), style.as_deref(), *piece).await
         }
         Task::Ask { schema } => extract::ask(&call, schema).await,
+    }?;
+    if !call.given.is_empty()
+        && let Value::Record(record) = &mut did.result
+    {
+        std::sync::Arc::make_mut(record).insert(
+            "files".to_owned(),
+            Value::from_json(&crate::ai_media::described(&call.given)),
+        );
     }
+    Ok(did)
 }
 
 /// A step's text, as one: a list or a record as its JSON.
@@ -240,6 +284,12 @@ pub(crate) struct Call<'a> {
     pub(crate) fields: BTreeMap<String, Value>,
     /// The step's own instructions, worked out ("" when it has none).
     pub(crate) instructions: String,
+    /// The run's files the model is given with each request.
+    pub(crate) given: Vec<crate::ai_media::Given>,
+    /// The fallback models, each with its credential.
+    pub(crate) fallbacks: Vec<(crate::ai_fallback::Fallback, Credential)>,
+    /// The model that answered last (0: the step's own; then its fallbacks): the step's later calls start there.
+    pub(crate) chosen: std::sync::atomic::AtomicUsize,
 }
 
 /// A model's answer: the `ai` step's result for it, or - in a test run, which asks no model - the request shown.
@@ -275,24 +325,67 @@ impl Call<'_> {
         fields
     }
 
+    /// The request for one call: the `ai` step's, with the step's files.
+    async fn request(
+        &self,
+        credential: &Credential,
+        fields: &BTreeMap<String, Value>,
+    ) -> Result<crate::run::HttpRequest, String> {
+        let mut request = crate::ai::chat_request(credential, fields)?;
+        crate::ai_media::attach(&mut request, credential, &self.given).await?;
+        Ok(request)
+    }
+
+    /// One model asked: a sampling setting it refuses is left out and it is asked again, once. Its answer, and the
+    /// settings left out.
+    async fn ask_of(
+        &self,
+        credential: &Credential,
+        fields: &mut BTreeMap<String, Value>,
+    ) -> Result<(Value, Vec<&'static str>), String> {
+        // Personal data and secrets masked on the way, and put back in the answer.
+        let mut answer = crate::masking::send(self.effects, self.request(credential, fields).await?).await?;
+        let ignored = crate::ai::refused(&answer, fields);
+        if !ignored.is_empty() {
+            answer = crate::masking::send(self.effects, self.request(credential, fields).await?).await?;
+        }
+        Ok((answer, ignored))
+    }
+
     /// One model call, as the `ai` step makes it: a sampling setting the model refuses is left out and it is asked
     /// again, once.
     pub(crate) async fn ask(&self, fields: &mut BTreeMap<String, Value>) -> Result<Asked, String> {
-        let asked = Instant::now();
-        let mut answer = self
-            .effects
-            .http(crate::ai::chat_request(self.credential, fields)?)
-            .await?;
-        let ignored = crate::ai::refused_settings(&answer);
-        if !ignored.is_empty() {
-            for setting in &ignored {
-                fields.remove(*setting);
+        use std::sync::atomic::Ordering::Relaxed;
+        let mut because = String::new();
+        let mut at = self.chosen.load(Relaxed);
+        let (credential, answer, ignored, asked) = loop {
+            let (credential, mut these) = match at.checked_sub(1).and_then(|f| self.fallbacks.get(f)) {
+                Some((fallback, credential)) => {
+                    (credential, crate::ai_fallback::fields_for(fields, fallback))
+                }
+                None => (self.credential, fields.clone()),
+            };
+            let asked = Instant::now();
+            let outcome = self.ask_of(credential, &mut these).await;
+            let reason = match &outcome {
+                Ok((answer, _)) => crate::ai_fallback::reason(&as_json(answer)),
+                Err(e) => Some(format!("it could not be reached: {e}")),
+            };
+            match reason {
+                Some(reason) if at < self.fallbacks.len() => {
+                    because = reason;
+                    at += 1;
+                }
+                _ => {
+                    self.chosen.store(at, Relaxed);
+                    let (answer, ignored) = outcome?;
+                    if at == 0 {
+                        *fields = these;
+                    }
+                    break (credential, answer, ignored, asked);
+                }
             }
-            answer = self
-                .effects
-                .http(crate::ai::chat_request(self.credential, fields)?)
-                .await?;
-        }
+        };
         let ms = millis(asked);
         let shown = as_json(&answer);
         if shown.get("test").is_some() {
@@ -302,11 +395,20 @@ impl Call<'_> {
         let mut plain = fields.clone();
         plain.remove("json");
         plain.remove("response_format");
-        let mut result = as_json(&crate::apps::answer("ai", self.credential, &plain, answer, ms)?);
-        if !ignored.is_empty()
-            && let Some(metrics) = result.get_mut("metrics")
-        {
-            put(metrics, "ignored_settings", json!(ignored));
+        let mut result = as_json(&crate::apps::answer("ai", credential, &plain, answer, ms)?);
+        if let Some(metrics) = result.get_mut("metrics") {
+            if !ignored.is_empty() {
+                put(metrics, "ignored_settings", json!(ignored));
+            }
+            if let Some((fallback, _)) = at.checked_sub(1).and_then(|f| self.fallbacks.get(f))
+                && !because.is_empty()
+            {
+                put(
+                    metrics,
+                    "fallback",
+                    crate::ai_fallback::record(fallback, &because),
+                );
+            }
         }
         Ok(Asked::Answered(result))
     }

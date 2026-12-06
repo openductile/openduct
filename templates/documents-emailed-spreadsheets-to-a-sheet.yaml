@@ -1,3 +1,4 @@
+format: 2
 name: Spreadsheets sent by email, rows into one Google Sheet
 description: >-
   For teams that get orders, stock counts or price lists from partners as CSV or Excel attachments: point your inbound
@@ -27,31 +28,31 @@ steps:
   - name: settings
     set:
       # Change this to your own spreadsheet.
-      spreadsheet: "'your-spreadsheet-id'"
+      spreadsheet: '{{ "your-spreadsheet-id" }}'
       sheets: >-
-        has(value.Attachments) ? value.Attachments.filter(a,
-          a.Name.lowerAscii().endsWith('.csv') || a.Name.lowerAscii().endsWith('.xlsx')) : []
+        {{ If(Not(IsMissing(value.Attachments)), Filter(value.Attachments As a, Or(EndsWith(Lower(a.Name), ".csv"),
+        EndsWith(Lower(a.Name), ".xlsx"))), []) }}
       others: >-
-        has(value.Attachments) ? value.Attachments.filter(a,
-          !(a.Name.lowerAscii().endsWith('.csv') || a.Name.lowerAscii().endsWith('.xlsx'))).map(a, a.Name) : []
+        {{ If(Not(IsMissing(value.Attachments)), ForAll(Filter(value.Attachments As a,
+        Not(Or(EndsWith(Lower(a.Name), ".csv"), EndsWith(Lower(a.Name), ".xlsx")))) As a, a.Name), []) }}
   - name: today
     datetime: {}
   - name: each_attachment
     for_each:
-      items: steps.settings.sheets
+      items: '{{ steps.settings.sheets }}'
       steps:
         - name: file
           convert:
             format: base64
-            base64: item.Content
+            base64: '{{ item.Content }}'
             name: "{{ item.Name }}"
         - name: rows
-          extract_file: { file: steps.file }
+          extract_file: { file: '{{ steps.file }}' }
         - name: attachment
-          set: { name: item.Name }
+          set: { name: '{{ item.Name }}' }
         - name: each_row
           for_each:
-            items: steps.rows.rows
+            items: '{{ steps.rows.rows }}'
             steps:
               - name: add
                 google_sheets:
@@ -60,12 +61,12 @@ steps:
                   spreadsheet_id: "{{ steps.settings.spreadsheet }}"
                   sheet: Received
                   # The day, who sent it, the file, then the row's own cells in the file's order.
-                  values: "{{ [steps.today.date, value.From, steps.attachment.name] + steps.rows.columns.map(c, item[c] == null ? '' : string(item[c])) }}"
+                  values: '{{ [steps.today.date, value.From, steps.attachment.name] + ForAll(steps.rows.columns As c, If((item[c] = Blank()), "", Text(item[c]))) }}'
                 retry: { attempts: 3, wait: 10s }
   - name: reply
     respond:
       status: 200
       body:
-        added: "{{ steps.each_attachment.map(a, size(a.rows.rows)).sum() }}"
-        files: "{{ steps.settings.sheets.map(a, a.Name) }}"
+        added: "{{ Sum(ForAll(steps.each_attachment As a, Len(a.rows.rows))) }}"
+        files: "{{ ForAll(steps.settings.sheets As a, a.Name) }}"
         passed_over: "{{ steps.settings.others }}"

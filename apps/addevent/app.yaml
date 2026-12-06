@@ -1,0 +1,150 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# AddEvent: written by hand from AddEvent's Calendar and Event API (v2.14.0) reference, https://docs.addevent.com
+# (read 2026-12-04): Authentication (the API key as a Bearer token), Create an event, Update an event, Retrieve an
+# event, Search events (calendar_ids, datetime_min, datetime_max, search, custom_data_key and _value, page,
+# page_size up to 20, sort_by, sort_order; pagination.next_page), Search calendars, Create an RSVP attendee (email,
+# attending going/maybe/not-going, notify, rsvp_form_data with the name) and Response codes & errors ({error_id,
+# message}).
+format: 2
+app: addevent
+name: AddEvent
+category: marketing
+description: "Events in AddEvent with their add-to-calendar landing pages - made, changed, found and read - their calendars, and RSVP attendees added."
+docs: https://docs.addevent.com
+hosts: [api.addevent.com]
+base_url: https://api.addevent.com/calevent/v2
+sign_in:
+  - id: addevent
+    label: An API key
+    fields:
+      - { name: api_key, label: "The API key (AddEvent's dashboard - Account - Settings)", secret: true }
+    headers: { Authorization: "Bearer {{ credential.api_key }}", Accept: application/json }
+error: "status < 400 ? null : (has(value.message) ? string(value.message) + (has(value.error_id) ? ' (' + string(value.error_id) + ')' : '') : null)"
+actions:
+  create_event:
+    label: Make an event
+    description: "An event on a calendar - its title, start and end in a time zone (or all day), description, location, organizer and reminder - with its add-to-calendar page (link_long, link_short) to share."
+    write: true
+    method: POST
+    path: /events
+    inputs: &event_inputs
+      - { name: title, label: Title, required: true }
+      - { name: datetime_start, label: "Starts (such as 2026-12-10 18:00:00)", required: true }
+      - { name: datetime_end, label: "Ends (such as 2026-12-10 19:30:00)", required: true }
+      - { name: timezone, label: "Time zone (such as Europe/London)", required: true }
+      - { name: calendar_id, label: "On this calendar (the default one when empty)" }
+      - { name: all_day_event, label: All day, kind: boolean }
+      - { name: description, label: "Description (plain text or simple HTML)" }
+      - { name: location, label: "Location: an address or a meeting link" }
+      - { name: organizer_name, label: "Organizer's name (with their email)" }
+      - { name: organizer_email, label: "Organizer's email (with their name)" }
+      - { name: reminder, label: "Remind this many minutes before", kind: number }
+      - { name: rsvp_enabled, label: "Ask people to RSVP before adding it", kind: boolean }
+      - { name: custom_data, label: "Data of your own (such as {signup_list: spring-webinar})", kind: record }
+    send: &event_send
+      title: "{{ input.title }}"
+      datetime_start: "{{ input.datetime_start }}"
+      datetime_end: "{{ input.datetime_end }}"
+      timezone: "{{ input.timezone }}"
+      calendar_id: "{{ input.calendar_id }}"
+      all_day_event: "{{ input.all_day_event }}"
+      description: "{{ input.description }}"
+      location: "{{ input.location }}"
+      organizer_name: "{{ input.organizer_name }}"
+      organizer_email: "{{ input.organizer_email }}"
+      reminder: "{{ input.reminder }}"
+      rsvp_enabled: "{{ input.rsvp_enabled }}"
+      custom_data: "{{ input.custom_data }}"
+    output: &event { id: text, unique_key: text, title: text, calendar_id: text, datetime_start: text, datetime_end: text, all_day_event: boolean, timezone: text, description: text, location: text, organizer_name: text, organizer_email: text, reminder: number, rsvp_enabled: boolean, rsvp: record, custom_data: record, link_long: text, link_short: text, created: text, modified: text }
+  update_event:
+    label: Change an event
+    description: "An event's title, times, description, location or other details changed; the rest left as they are."
+    write: true
+    method: PATCH
+    path: "/events/{{ input.event_id }}"
+    inputs:
+      - &event_id { name: event_id, label: "The event's id", required: true }
+      - { name: title, label: Title }
+      - { name: datetime_start, label: "Starts (such as 2026-12-10 18:00:00)" }
+      - { name: datetime_end, label: "Ends (such as 2026-12-10 19:30:00)" }
+      - { name: timezone, label: "Time zone (such as Europe/London)" }
+      - { name: description, label: Description }
+      - { name: location, label: Location }
+      - { name: reminder, label: "Remind this many minutes before", kind: number }
+      - { name: custom_data, label: "Data of your own", kind: record }
+    send:
+      title: "{{ input.title }}"
+      datetime_start: "{{ input.datetime_start }}"
+      datetime_end: "{{ input.datetime_end }}"
+      timezone: "{{ input.timezone }}"
+      description: "{{ input.description }}"
+      location: "{{ input.location }}"
+      reminder: "{{ input.reminder }}"
+      custom_data: "{{ input.custom_data }}"
+    output: *event
+  get_event:
+    label: Get an event
+    description: "One event with its add-to-calendar links and RSVP counts."
+    method: GET
+    path: "/events/{{ input.event_id }}"
+    inputs:
+      - *event_id
+    output: *event
+  list_events:
+    label: Find events
+    description: "Events - on some calendars, between two times, with words in them, or with a value of your own in their custom data - sorted; up to 500."
+    method: GET
+    path: /events
+    inputs:
+      - { name: calendar_ids, label: "Only on these calendars (ids, with commas)" }
+      - { name: from, label: "Ending after (such as 2026-12-01 00:00:00)" }
+      - { name: until, label: "Starting before (such as 2026-12-31 23:59:59)" }
+      - { name: search, label: "Words in the title, description or location" }
+      - { name: custom_data_key, label: "With this key in their custom data ..." }
+      - { name: custom_data_value, label: "... holding this value" }
+      - { name: sort_by, label: "Sorted by created, title, calendar_id or datetime_start" }
+      - { name: sort_order, label: "asc or desc" }
+    query:
+      calendar_ids: "{{ input.calendar_ids }}"
+      datetime_min: "{{ input.from }}"
+      datetime_max: "{{ input.until }}"
+      search: "{{ input.search }}"
+      custom_data_key: "{{ input.custom_data_key }}"
+      custom_data_value: "{{ input.custom_data_value }}"
+      sort_by: "{{ input.sort_by }}"
+      sort_order: "{{ input.sort_order }}"
+      page_size: "20"
+    items: "has(value.events) ? value.events : []"
+    next: "has(value.pagination) && has(value.pagination.next_page) && value.pagination.next_page != null ? {'page': string(value.pagination.next_page)} : null"
+    max_pages: 25
+    output: *event
+  list_calendars:
+    label: List calendars
+    description: "The account's calendars, each with its id, title, time zone, whether it is the default one, and its subscribe page."
+    method: GET
+    path: /calendars
+    query: { page_size: "20" }
+    items: "has(value.calendars) ? value.calendars : []"
+    next: "has(value.pagination) && has(value.pagination.next_page) && value.pagination.next_page != null ? {'page': string(value.pagination.next_page)} : null"
+    max_pages: 10
+    output: { id: text, unique_key: text, title: text, timezone: text, is_default_calendar: boolean, description: text, link_long: text, link_short: text, created: text }
+  add_rsvp_attendee:
+    label: Add an RSVP attendee
+    description: "Someone added to an event's RSVP list - going, maybe or not going - with their name; AddEvent emails them about the event when asked to."
+    write: true
+    method: POST
+    path: "/events/{{ input.event_id }}/rsvps"
+    inputs:
+      - *event_id
+      - { name: email, label: Their email, required: true }
+      - { name: name, label: Their name, required: true }
+      - { name: attending, label: "going, maybe or not-going", description: "going when empty" }
+      - { name: notify, label: "Send AddEvent's confirmation and organizer emails", kind: boolean }
+      - { name: form_data, label: "Other answers of the event's RSVP form", kind: record }
+    send:
+      email: "{{ input.email }}"
+      attending: '{{ Coalesce(input.attending, "going") }}'
+      notify: '{{ If(input.notify = true, "active", Blank()) }}'
+      rsvp_form_data: '{{ merge(Coalesce(input.form_data, {}), { name: input.name }) }}'
+    output: { id: text, event_id: text, email: text, attending: text, rsvp_form_data: record, created: text }

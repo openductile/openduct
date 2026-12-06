@@ -1,0 +1,117 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Paperless-ngx: written by hand from its documentation (docs/api.md and docs/usage.md of paperless-ngx/paperless-ngx,
+# read 2026-12-04) and, for the fields and filters its pages do not list, its source (src/documents/serialisers.py,
+# filters.py, views.py; src/paperless/views.py for the pages). GPL-3.0; nothing of it is copied here.
+format: 2
+app: paperless_ngx
+name: Paperless-ngx
+category: documents
+description: "Your own Paperless-ngx: scanned documents read, found, titled, tagged and filed, with notes."
+docs: "https://docs.paperless-ngx.com/api/"
+base_url_field: address
+sign_in:
+  - id: paperless_ngx
+    label: "An API token"
+    fields:
+      - { name: address, label: "Your Paperless-ngx's address, such as https://paperless.example.com" }
+      - { name: token, label: "An API token (My Profile → API Auth Token)", secret: true }
+    headers: { Authorization: "Token {{ credential.token }}" }
+# Paperless-ngx's refusals: a detail, or each field's reasons.
+error: >-
+  status < 400 ? null
+  : (type(value) == map && has(value.detail) ? string(value.detail)
+    : (type(value) == map && size(value) > 0 ? value.map(k, k + ': ' + string(value[k])).join('; ') : null))
+actions:
+  get_document:
+    label: "Get a document"
+    description: "One document: its title, text (from OCR), correspondent, type, storage path, tags, custom fields, dates and notes."
+    method: GET
+    path: "/api/documents/{{ input.document_id }}/"
+    inputs:
+      - { name: document_id, label: "The document's id (doc_id in a workflow's webhook)", required: true, kind: number }
+    output: &document
+      id: number
+      title: text
+      content: text
+      correspondent: number
+      document_type: number
+      storage_path: number
+      tags: list
+      created: text
+      added: text
+      modified: text
+      archive_serial_number: number
+      original_file_name: text
+      custom_fields: list
+      notes: list
+      page_count: number
+      mime_type: text
+  find_documents:
+    label: "Find documents"
+    description: "Documents by a full-text search, a tag, a correspondent or the documents like one; every page, up to 500."
+    method: GET
+    path: /api/documents/
+    inputs:
+      - { name: query, label: "A full-text search (Paperless-ngx's search: words, tag:invoice, created:[2026 to 2027]...)" }
+      - { name: tag_ids, label: "Only those with all these tags (their ids, with commas)" }
+      - { name: correspondent_id, label: "Only this correspondent's (its id)", kind: number }
+      - { name: like_document_id, label: "Only those like this document (its id)", kind: number }
+    query:
+      query: "{{ input.query }}"
+      tags__id__all: "{{ input.tag_ids }}"
+      correspondent__id: "{{ input.correspondent_id }}"
+      more_like_id: "{{ input.like_document_id }}"
+      page_size: "100"
+    items: value.results
+    next: "has(value.next) && value.next != null ? {'page': string((page == null || !has(page.page) ? 1 : int(page.page)) + 1)} : null"
+    max_pages: 5
+    output: *document
+  update_document:
+    label: "Change a document"
+    description: "A document's title, correspondent, type, storage path, created date, tags (the whole list) or custom fields."
+    write: true
+    method: PATCH
+    path: "/api/documents/{{ input.document_id }}/"
+    inputs:
+      - { name: document_id, label: "The document's id", required: true, kind: number }
+      - { name: title, label: "Its title" }
+      - { name: correspondent_id, label: "Its correspondent (an id)", kind: number }
+      - { name: document_type_id, label: "Its document type (an id)", kind: number }
+      - { name: storage_path_id, label: "Its storage path (an id)", kind: number }
+      - { name: created, label: "Its created date (such as 2026-11-28)" }
+      - { name: tag_ids, label: "Its tags: the whole list of ids, those it has kept included", kind: list }
+      - { name: custom_fields, label: "Its custom fields: a list of {field: id, value: ...} (a monetary value as EUR84.20)", kind: list }
+    send:
+      title: "{{ input.title }}"
+      correspondent: "{{ input.correspondent_id }}"
+      document_type: "{{ input.document_type_id }}"
+      storage_path: "{{ input.storage_path_id }}"
+      created: "{{ input.created }}"
+      tags: "{{ input.tag_ids }}"
+      custom_fields: "{{ input.custom_fields }}"
+    output: *document
+  add_note:
+    label: "Add a note to a document"
+    description: "A note on a document, shown in its Notes tab; gives every note it has."
+    write: true
+    method: POST
+    path: "/api/documents/{{ input.document_id }}/notes/"
+    inputs:
+      - { name: document_id, label: "The document's id", required: true, kind: number }
+      - { name: note, label: "The note", required: true }
+    send: { note: "{{ input.note }}" }
+    result: "{'notes': value}"
+    output: { notes: list }
+  list_labels:
+    label: "List tags, correspondents, types, storage paths or custom fields"
+    description: "Every tag, correspondent, document type, storage path or custom field, with its id and name; every page."
+    method: GET
+    path: "/api/{{ input.kind }}/"
+    inputs:
+      - { name: kind, label: "Which: tags, correspondents, document_types, storage_paths or custom_fields", required: true }
+    query: { page_size: "100" }
+    items: value.results
+    next: "has(value.next) && value.next != null ? {'page': string((page == null || !has(page.page) ? 1 : int(page.page)) + 1)} : null"
+    max_pages: 10
+    output: { id: number, name: text, slug: text, match: text, matching_algorithm: number, document_count: number, data_type: text, path: text, color: text, is_inbox_tag: boolean }

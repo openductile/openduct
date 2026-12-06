@@ -1,0 +1,123 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Teachable: written by hand from Teachable's API reference (teachable-public-api, https://docs.teachable.com/reference,
+# its OpenAPI per endpoint, read 2026-12-04) and its guides: Quickstart (the apiKey header, Growth plan and up),
+# Pagination (page, per and the meta record), Webhooks overview and "Webhook events and data" (a JSON list of events,
+# each {type, id, created, hook_event_id, object}, made in Settings → Webhooks, with no signature). Refusals are
+# {message} (text or a list of texts).
+format: 2
+app: teachable
+name: Teachable
+category: education
+description: "An online school on Teachable: courses, students (found, added, enrolled), sales transactions, and a run for each enrolment, sale or other school event."
+docs: https://docs.teachable.com/reference
+hosts: [developers.teachable.com]
+base_url: https://developers.teachable.com/v1
+sign_in:
+  - id: teachable
+    label: An API key
+    fields:
+      - { name: api_key, label: "The API key (school admin → Settings → API → Create API Key)", secret: true }
+      - { name: webhook_token, label: "A token of your choice for webhooks, put after the address as ?token=...", secret: true, optional: true }
+    headers: { apiKey: "{{ credential.api_key }}", Accept: application/json }
+error: >-
+  status < 400 ? null
+  : (has(value.message) ? (type(value.message) == list ? value.message.join('; ') : string(value.message)) : null)
+actions:
+  list_courses:
+    label: List courses
+    description: "The school's courses - by name, or only those published - each with its heading, description and image, every page."
+    method: GET
+    path: /courses
+    inputs:
+      - { name: name, label: "Only courses with this name" }
+      - { name: is_published, label: "Only published (true) or unpublished (false) courses", kind: boolean }
+    query: { name: "{{ input.name }}", is_published: "{{ input.is_published }}", per: "20" }
+    items: value.courses
+    next: "value.meta.page < value.meta.number_of_pages ? {'page': string(value.meta.page + 1)} : null"
+    max_pages: 25
+    output: { id: number, name: text, heading: text, description: text, is_published: boolean, image_url: text }
+  find_users:
+    label: Find students
+    description: "The school's users - one by email, or all - with their name and id, every page up to 2,000."
+    method: GET
+    path: /users
+    inputs:
+      - { name: email, label: "Only the user with this email" }
+    query: { email: "{{ input.email }}", per: "20" }
+    items: value.users
+    next: "value.meta.page < value.meta.number_of_pages ? {'page': string(value.meta.page + 1)} : null"
+    max_pages: 100
+    output: { id: number, name: text, email: text }
+  get_user:
+    label: Get a student
+    description: "One user: name, email, role, tags, and each course they are or were enrolled in, with when, whether still enrolled and how far through."
+    method: GET
+    path: "/users/{{ input.user_id }}"
+    inputs:
+      - { name: user_id, label: "The user's id", kind: number, required: true }
+    output: { id: number, name: text, email: text, role: text, courses: list, tags: list }
+  create_user:
+    label: Add a student
+    description: "A new user of the school (a student), with a name, an optional password and a signup source - such as an id from another system."
+    write: true
+    method: POST
+    path: /users
+    inputs:
+      - { name: email, label: Email, required: true }
+      - { name: name, label: Name }
+      - { name: password, label: "A password, at least 6 characters (Teachable sends no password otherwise)" }
+      - { name: src, label: "The signup source, or an id from another system" }
+    send: { email: "{{ input.email }}", name: "{{ input.name }}", password: "{{ input.password }}", src: "{{ input.src }}" }
+    output: { id: number, name: text, email: text, role: text, courses: list }
+  enroll:
+    label: Enrol a student in a course
+    description: "A user enrolled in a course, as a purchase or a manual enrolment would."
+    write: true
+    method: POST
+    path: /enroll
+    inputs:
+      - { name: user_id, label: "The user's id", kind: number, required: true }
+      - { name: course_id, label: "The course's id", kind: number, required: true }
+    send: { user_id: "{{ input.user_id }}", course_id: "{{ input.course_id }}" }
+    result: "{'enrolled': true}"
+    output: { enrolled: boolean }
+  list_transactions:
+    label: List sales transactions
+    description: "Payments made in the school - between two dates, for a course or a user, refunded or not - each with its charge, price, tax, currency and refunds (amounts in cents). New ones can take two minutes to show."
+    method: GET
+    path: /transactions
+    inputs:
+      - { name: start, label: "From this time (such as 2026-11-01T00:00:00Z)" }
+      - { name: end, label: "Until this time" }
+      - { name: course_id, label: "Only for this course", kind: number }
+      - { name: user_id, label: "Only for this user", kind: number }
+      - { name: is_fully_refunded, label: "Only refunded (true) or not (false)", kind: boolean }
+    query:
+      start: "{{ input.start }}"
+      end: "{{ input.end }}"
+      course_id: "{{ input.course_id }}"
+      user_id: "{{ input.user_id }}"
+      is_fully_refunded: "{{ input.is_fully_refunded }}"
+      per: "20"
+    items: value.transactions
+    next: "value.meta.page < value.meta.number_of_pages ? {'page': string(value.meta.page + 1)} : null"
+    max_pages: 50
+    output: { id: number, user_id: number, pricing_plan_id: number, sale_id: number, created_at: text, purchased_at: text, charge: number, final_price: number, currency: text, tax_charge: number, revenue: number, status: text, refunded_at: text, amount_refunded: number }
+triggers:
+  school_event:
+    label: "A school event"
+    description: "Each event a Teachable webhook sends - a new enrolment, a course completed, a sale, a transaction, a new user, and the like - one run each: {type, id, created, object}."
+    inputs:
+      - { name: events, label: "Which events, such as Enrollment.created,Sale.created (all when empty)" }
+    webhook:
+      # Teachable signs nothing: the address carries a token of the credential's (…?token=), which must match.
+      signature: { algorithm: body_token, token: "has(query.token) ? query.token : ''" }
+      secret: webhook_token
+      events: >-
+        (type(value) == list ? value : [value]).filter(e, input.events == null || input.events == ''
+        || e.type in input.events.split(','))
+      setup: >-
+        In Teachable, Settings → Webhooks → New webhook: this address followed by ?token= and the credential's webhook
+        token, and the event (one webhook for each event wanted). The credential's webhook token is any long random
+        text you choose.

@@ -1,0 +1,43 @@
+format: 2
+name: Urgent Zendesk tickets, told to the support channel in Teams
+description: >-
+  Zendesk is asked every five minutes for tickets opened or changed. A ticket whose priority is urgent is posted to
+  your support channel in Microsoft Teams - its number, subject and the start of its text - once: the workflow keeps
+  the numbers it has posted, so a ticket changed again is not told twice. Needs: zendesk, teams.
+category: Support
+trigger:
+  zendesk: { when: updated_ticket, credential: zendesk, every: 5m }
+# What a test runs on: a ticket as this trigger gives it.
+sample:
+  id: 5521
+  subject: Card machine is down in both shops
+  description: Neither card machine takes payments since we opened. We are turning customers away.
+  priority: urgent
+  status: open
+  updated_at: '2026-11-27T10:00:00Z'
+steps:
+  - where: '{{ value.priority = "urgent" }}'
+  # The numbers posted before, kept between runs.
+  - name: memory
+    javascript:
+      state: true
+      code: |
+        return { already_posted: state.posted || [] };
+  - where: '{{ Not(value.id exactin steps.memory.already_posted) }}'
+  - name: post
+    teams:
+      action: send_channel_message
+      credential: teams
+      # Your team's and channel's ids: the List teams and List channels actions give them.
+      team_id: your-team-id
+      channel_id: your-channel-id
+      subject: 'Urgent ticket #{{ value.id }}'
+      text: '{{ value.subject }} - {{ Mid(value.description, 1, Min(Len(value.description), 280) - 0) }}'
+    retry: { attempts: 3, wait: 15s }
+  # Remembered only once it is posted; the last 500 numbers are kept.
+  - name: remember
+    javascript:
+      state: true
+      code: |
+        state.posted = [...(state.posted || []), value.id].slice(-500);
+        return { kept: state.posted.length };

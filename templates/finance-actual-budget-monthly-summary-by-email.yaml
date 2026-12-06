@@ -1,0 +1,92 @@
+format: 2
+name: Email last month's budget summary from Actual Budget
+description: >-
+  On the first of each month you get one email with how last month went in Actual Budget: income, what was spent and
+  what was budgeted in all, then each category - "Groceries: 412.30 of 450.00" - those that went over first and marked,
+  so the talk about money starts from the numbers. It is read from your own Actual server with Actual's own
+  programming interface (Actual has no web API), and the budget is kept in a folder on the OpenDuct machine between
+  runs. Hidden categories are left out. Nothing is sent to a model. Needs: Node.js on the OpenDuct machine with the
+  @actual-app/api package installed in a folder (npm install @actual-app/api), OpenDuct started with
+  --allow-commands --command node=<node's path> --files-root actual=<that folder>, a bearer credential called actual
+  holding your Actual server's password as its token, and a Gmail credential called gmail.
+category: Finance
+trigger:
+  schedule: { every: month, on: [1], at: "08:00", timezone: Europe/Berlin }
+# What a test runs on: an event as this trigger gives it.
+sample:
+  scheduled_at: "2026-12-01T07:00:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: your Actual server's address, the budget's Sync ID (Settings → Show advanced
+      # settings), the currency shown, and who gets the email.
+      server: '{{ "https://actual.home.example" }}'
+      sync_id: '{{ "1cfdbb80-6274-49bf-b0c2-737235a4c81f" }}'
+      currency: '{{ "EUR" }}'
+      to: '{{ "ana@home.example, bo@home.example" }}'
+  # Last month: the day before the first of this month.
+  - name: period
+    set:
+      month: '{{ format_time(add_time(parse_time(format_time(Now(), "%Y-%m") & "-01T12:00:00Z"), -1, "days"), "%Y-%m") }}'
+  - name: budget
+    command:
+      program: node
+      args:
+        - "-e"
+        - |
+          const api = require('@actual-app/api');
+          const fs = require('fs');
+          fs.mkdirSync('cache', { recursive: true });
+          (async () => {
+            await api.init({ dataDir: 'cache', serverURL: process.env.ACTUAL_URL, password: process.env.ACTUAL_PASSWORD });
+            await api.downloadBudget(process.env.ACTUAL_SYNC_ID);
+            const month = await api.getBudgetMonth(process.argv[1]);
+            process.stdout.write(JSON.stringify(month));
+            await api.shutdown();
+          })().catch((e) => { process.stderr.write(String(e && e.message ? e.message : e)); process.exit(1); });
+        - "{{ steps.period.month }}"
+      env: { ACTUAL_URL: "{{ steps.settings.server }}", ACTUAL_SYNC_ID: "{{ steps.settings.sync_id }}" }
+      secrets: { ACTUAL_PASSWORD: actual.token }
+      root: actual
+      timeout: 3m
+      max_output: 8MB
+      sample:
+        exit_code: 0
+        stdout: >-
+          {"month":"2026-11","totalBudgeted":-182000,"totalIncome":310000,"totalSpent":-169420,"totalBalance":12580,
+          "categoryGroups":[{"id":"g1","name":"Usual Expenses","is_income":false,"hidden":false,"categories":[
+          {"id":"c1","name":"Groceries","is_income":false,"hidden":false,"budgeted":45000,"spent":-41230,"balance":3770},
+          {"id":"c2","name":"Eating out","is_income":false,"hidden":false,"budgeted":12000,"spent":-15880,"balance":-3880},
+          {"id":"c3","name":"Fuel","is_income":false,"hidden":false,"budgeted":15000,"spent":-11210,"balance":3790}]},
+          {"id":"g2","name":"Income","is_income":true,"hidden":false,"categories":[{"id":"c9","name":"Salary","is_income":true,"hidden":false,"received":310000}]}]}
+        stderr: ""
+        ms: 6120
+  - name: month
+    set:
+      data: "{{ parse_json(steps.budget.stdout) }}"
+  - name: categories
+    set:
+      list: >-
+        {{ map(filter(flatten(map(filter(coalesce(steps.month.data.categoryGroups, []), g -> And(Not(coalesce(g.is_income, false)), Not(coalesce(g.hidden, false)))),
+             g -> coalesce(g.categories, []))), c -> Not(coalesce(c.hidden, false))),
+           c -> {name: c.name, spent: round(-1 * coalesce(c.spent, 0) / 100, 2), budgeted: round(coalesce(c.budgeted, 0) / 100, 2)}) }}
+  - name: summary
+    set:
+      over: "{{ filter(steps.categories.list, c -> c.spent > c.budgeted) }}"
+      lines: >-
+        {{ join(map(Sort(steps.categories.list, budgeted - spent), c -> c.name & ": " & fixed(c.spent, 2) & " of " & fixed(c.budgeted, 2) &
+             If(c.spent > c.budgeted, "  <- over by " & fixed(c.spent - c.budgeted, 2), "")), Char(10)) }}
+  - name: email
+    gmail:
+      action: send_email
+      credential: gmail
+      to: "{{ steps.settings.to }}"
+      subject: >-
+        {{ "Budget " & steps.period.month & ": spent " & fixed(-1 * coalesce(steps.month.data.totalSpent, 0) / 100, 2) & " " & steps.settings.currency &
+           If(CountRows(steps.summary.over) = 0, ", every category within budget", ", " & CountRows(steps.summary.over) & " over budget") }}
+      text: >-
+        {{ "Income: " & fixed(coalesce(steps.month.data.totalIncome, 0) / 100, 2) & " " & steps.settings.currency & Char(10) &
+           "Spent: " & fixed(-1 * coalesce(steps.month.data.totalSpent, 0) / 100, 2) & " " & steps.settings.currency & Char(10) &
+           "Budgeted: " & fixed(Abs(coalesce(steps.month.data.totalBudgeted, 0)) / 100, 2) & " " & steps.settings.currency & Char(10) & Char(10) &
+           "By category (spent of budgeted, " & steps.settings.currency & "):" & Char(10) & steps.summary.lines }}
+    retry: { attempts: 3, wait: 30s }

@@ -53,8 +53,9 @@ the operations.
 
 ## Tested
 
-Recorded exchanges (`tests/`) made from the API descriptions and their example answers, with made-up values. Not run
-against a live CoinGecko account.
+Not run against a live account; tested against recorded exchanges.
+
+Recorded exchanges (`tests/`) made from the API descriptions and their example answers, with made-up values.
 
 ```sh
 openduct app check apps/coingecko --bar 80

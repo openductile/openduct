@@ -1,0 +1,57 @@
+format: 2
+name: Add Donorbox donors who asked to join your mailing list to Mailchimp
+description: >-
+  Each new donation on your Donorbox forms is looked at within minutes, and the donor - first name, last name and
+  email, nothing else - is added to your Mailchimp audience when they ticked "join the mailing list" on the form. Donors
+  who did not tick it can be sent Mailchimp's confirmation email instead (they are added only once they confirm), or
+  left out: you choose. Anonymous donations, refunded ones and donors already on the audience are left as they are.
+  Nothing is sent to a model. Needs: a Donorbox credential called donorbox (the login email and an API key, from
+  Donorbox's API add-on) and a Mailchimp credential called mailchimp.
+category: Marketing
+trigger:
+  donorbox: { when: new_donation, credential: donorbox, every: 5m }
+# What a test runs on: a donation as the trigger gives it.
+sample:
+  id: 9001
+  campaign: { id: 61, name: Winter Food Drive }
+  donor: { id: 384, name: Ana Weber, first_name: Ana, last_name: Weber, email: ana.weber@mail.example }
+  amount: "50.0"
+  formatted_amount: "50 USD"
+  currency: USD
+  recurring: false
+  status: paid
+  donation_type: stripe
+  donation_date: "2026-12-03T17:54:13.432Z"
+  anonymous_donation: false
+  join_mailing_list: true
+  amount_refunded: "0.0"
+steps:
+  - name: settings
+    set:
+      # Change these to your own.
+      audience_id: '{{ "a1b2c3d4e5" }}'
+      # Donors who did not tick "join the mailing list": "confirm" sends them Mailchimp's confirmation email, "skip"
+      # leaves them out.
+      not_ticked: '{{ "skip" }}'
+  # Only the fields Mailchimp needs go on.
+  - name: donor
+    set:
+      email: '{{ Lower(Trim(Coalesce(value.donor.email, ""))) }}'
+      first_name: "{{ value.donor.first_name }}"
+      last_name: "{{ value.donor.last_name }}"
+      ticked: "{{ Coalesce(value.join_mailing_list, false) }}"
+  - where: >-
+      {{ And(Not(IsBlank(steps.donor.email)), Not(Coalesce(value.anonymous_donation, false)), value.status = "paid",
+      Or(steps.donor.ticked, steps.settings.not_ticked = "confirm")) }}
+  - name: added
+    mailchimp:
+      action: add_contact
+      credential: mailchimp
+      list_id: "{{ steps.settings.audience_id }}"
+      email: "{{ steps.donor.email }}"
+      status: '{{ If(steps.donor.ticked, "subscribed", "pending") }}'
+      first_name: "{{ steps.donor.first_name }}"
+      last_name: "{{ steps.donor.last_name }}"
+    retry: { attempts: 3, wait: 30s }
+    # A donor already on the audience (Mailchimp answers "Member Exists") is left as they are.
+    on_error: continue

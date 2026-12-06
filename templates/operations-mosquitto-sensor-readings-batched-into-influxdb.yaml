@@ -1,0 +1,59 @@
+format: 2
+name: Store Eclipse Mosquitto sensor readings in InfluxDB for trend charts
+description: >-
+  For plants whose sensors publish to an Eclipse Mosquitto broker: a pipeline brings each reading into the
+  plant.readings topic, and this workflow gathers them and writes them to InfluxDB together, about every ten
+  seconds - one request for many points instead of one for each - as time-series points labelled with the site, the
+  line and the tag, so Grafana or InfluxDB's own explorer can chart any tag over a shift, a day or a month. The site
+  is written in capitals and each value rounded to three places, so two gateways that write a site differently still
+  chart as one. A batch is sent by the first reading that comes once ten seconds have passed, so a sensor stream
+  keeps it moving; a batch InfluxDB refuses fails its run, which keeps the readings it held. Nothing is sent to a
+  model. Needs: a pipeline from Mosquitto into the plant.readings topic (see the MQTT connector), and an InfluxDB
+  credential called influxdb (InfluxDB 3: its address and a token that may write).
+category: Operations
+trigger:
+  # Each reading as the pipeline from Mosquitto writes it, keyed by its MQTT topic.
+  topic: { name: plant.readings }
+# What a test runs on: one reading as the gateway publishes it (seconds since 1970).
+sample:
+  site: leeds
+  line: L2
+  tag: oven_temp
+  value: 182.43719
+  ts: 1796371200
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the database, the table, and how long a batch gathers (seconds).
+      database: '{{ "plant" }}'
+      table: '{{ "readings" }}'
+      batch_seconds: "{{ 10 }}"
+  - where: '{{ And(Not(IsBlank(site)), Not(IsBlank(tag)), isnumeric(value.value), isnumeric(ts)) }}'
+  # One reading as a point; a tag's value has its spaces, commas and equals signs escaped, as line protocol asks.
+  - name: point
+    set:
+      line: >-
+        {{ steps.settings.table & ",site=" & regex_replace(Upper(Trim(site)), "([ ,=])", "\$1") &
+        ",line=" & regex_replace(Trim(line), "([ ,=])", "\$1") & ",tag=" & regex_replace(Trim(tag), "([ ,=])", "\$1") &
+        " value=" & round(value.value, 3) & " " & ts }}
+  - name: batch
+    javascript:
+      state: true
+      code: |
+        // The readings gathered since the last write, kept between runs; a batch goes once it is old enough.
+        const held = (state && state.held) || [];
+        const since = (state && state.since) || Date.now();
+        held.push(steps.point.line);
+        const due = Date.now() - since >= Number(steps.settings.batch_seconds) * 1000 || held.length >= 5000;
+        if (due) { state.held = []; state.since = Date.now(); }
+        else { state.held = held; state.since = since; }
+        return { due, lines: due ? held : [], count: due ? held.length : 0 };
+  - where: "{{ steps.batch.due }}"
+  - name: written
+    influxdb:
+      action: write_lines
+      credential: influxdb
+      database: "{{ steps.settings.database }}"
+      lines: '{{ Concat(steps.batch.lines, Value, Char(10)) }}'
+      precision: second
+    retry: { attempts: 3, wait: 30s }

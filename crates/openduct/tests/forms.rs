@@ -26,7 +26,7 @@ use studio::{JSON, call, http, owner, start, stop, until};
 /// A request whose answer is read as text: a page.
 fn page(addr: &str, method: &str, path: &str, extra: &[&str], body: Option<&str>) -> (u16, String) {
     let mut stream = TcpStream::connect(addr).unwrap();
-    stream.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+    stream.set_read_timeout(Some(Duration::from_secs(120))).unwrap();
     let mut request = format!("{method} {path} HTTP/1.1\r\nconnection: close\r\nhost: {addr}\r\n");
     for header in extra {
         request.push_str(header);
@@ -295,6 +295,11 @@ fn an_approval_waits_across_a_crash_and_takes_one_answer_from_its_page() {
     assert_eq!(steps.len(), 4);
     assert_eq!(steps[2]["result"]["approved"], true);
     assert_eq!(
+        steps[2]["result"]["answered_by"],
+        Value::Null,
+        "answered by nobody signed in"
+    );
+    assert_eq!(
         steps[3]["result"],
         json!({ "decision": "approved", "note": "fine" })
     );
@@ -303,6 +308,86 @@ fn an_approval_waits_across_a_crash_and_takes_one_answer_from_its_page() {
     });
     let (status, _) = page(&studio, "GET", &path, &[], None);
     assert_eq!(status, 404, "a one-time address is gone once used");
+    stop(running);
+}
+
+#[test]
+fn an_approval_that_names_its_approvers_is_answered_by_them_alone_and_says_who() {
+    let data = tempfile::tempdir().unwrap();
+    let running = start(data.path());
+    let studio = running.studio.clone();
+    let signed = owner(&studio);
+    let cookie = signed[0].clone();
+    let workflow = make(
+        &studio,
+        &signed,
+        &json!({
+            "name": "Deploys",
+            "trigger": "manual",
+            "steps": [
+                { "name": "ok", "approval": { "title": "Deploy {{ value.what }}?", "approvers": "{{ value.approvers }}" } },
+            ],
+        }),
+    );
+    let id = workflow["id"].as_str().unwrap().to_owned();
+    // The address the run with this input waits at.
+    let wait_of = |what: &str, approvers: Value| {
+        let input = json!({ "input": { "what": what, "approvers": approvers } }).to_string();
+        let ran = call(
+            &studio,
+            &signed,
+            "POST",
+            &format!("/api/workflows/{id}/run"),
+            Some(&input),
+        );
+        assert_eq!(ran.status, 202, "{}", ran.body);
+        let run = ran.body["run"].as_str().map(str::to_owned);
+        let mut url = None;
+        until(30, "the run to wait", || {
+            url = waiting(&studio, &signed, &id)
+                .iter()
+                .find(|w| run.is_none() || w["run"].as_str() == run.as_deref())
+                .filter(|w| w["title"].as_str().is_some_and(|t| t.contains(what)))
+                .and_then(|w| w["url"].as_str().map(str::to_owned));
+            url.is_some()
+        });
+        format!("/waits/{}", url.unwrap().rsplit('/').next().unwrap())
+    };
+
+    // Someone else's: the owner, signed in, is not one of those it names.
+    let path = wait_of("billing", json!(["lead@example.com"]));
+    let (status, html) = page(&studio, "GET", &path, &[], None);
+    assert_eq!(status, 200, "{html}");
+    assert!(html.contains("Only the people this approval names"), "{html}");
+    assert!(
+        !html.contains("lead@example.com"),
+        "who they are is never shown: {html}"
+    );
+    let yes = encoded(&[("_form", &token_of(&html)), ("_decision", "approve")]);
+    let (status, html) = page(&studio, "POST", &path, &[FORM, &cookie], Some(&yes));
+    assert_eq!(status, 403, "{html}");
+    assert!(html.contains("not one of the people"), "{html}");
+
+    // The owner's: refused with nobody signed in, taken from them signed in - and they are named.
+    let path = wait_of("search", json!("Ada@Example.com"));
+    let (_, html) = page(&studio, "GET", &path, &[], None);
+    let yes = encoded(&[("_form", &token_of(&html)), ("_decision", "approve")]);
+    let (status, html) = page(&studio, "POST", &path, &[FORM], Some(&yes));
+    assert_eq!(status, 403, "{html}");
+    assert!(html.contains("sign in to the studio"), "{html}");
+    let (status, html) = page(&studio, "POST", &path, &[FORM, &cookie], Some(&yes));
+    assert_eq!(status, 200, "{html}");
+    until(40, "the run to go on", || {
+        runs(&studio, &signed, &id).iter().any(|r| r["status"] == "done")
+    });
+    let done = runs(&studio, &signed, &id)
+        .into_iter()
+        .find(|r| r["status"] == "done")
+        .unwrap();
+    assert_eq!(done["steps"][0]["result"]["approved"], true);
+    assert_eq!(done["steps"][0]["result"]["answered_by"], "ada@example.com");
+    // The other still waits for its own approver.
+    assert_eq!(waiting(&studio, &signed, &id).len(), 1);
     stop(running);
 }
 

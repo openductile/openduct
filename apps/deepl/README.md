@@ -41,9 +41,11 @@ their characters); the glossary changes are writes, which a preview shows and do
 
 ## Tested
 
+Not run against a live account; tested against recorded exchanges.
+
 Recorded exchanges (`tests/`), first made from the API description's schemas and then written by hand with made-up
 values: every action, a Free key sent to `api-free.deepl.com`, two pages of style rule lists, and the character limit
-reached (456) refused in DeepL's words. Not run against a live DeepL account.
+reached (456) refused in DeepL's words.
 
 ```sh
 openduct app check apps/deepl --bar 80

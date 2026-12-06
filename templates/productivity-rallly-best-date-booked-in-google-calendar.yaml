@@ -1,0 +1,81 @@
+format: 2
+name: Pick the date that suits everyone in Rallly and book it in Google Calendar
+description: >-
+  When your Rallly poll has had its answers, send its link through this form: the date (or time slot) the most
+  people said yes to is picked - "if need be" answers break a tie - and the event is added to your Google Calendar
+  with the poll's title and place, how many can come, and the people who answered invited when you want them to be.
+  A poll over whole days gets the start time and length you set; a poll over time slots keeps its own. Rallly's API
+  cannot close a poll, so mark the chosen date in Rallly yourself if you want Rallly to tell everyone. Nothing is
+  sent to a model. Needs: a Rallly credential called rallly (an API key from Rallly's Pro plan) and a Google
+  Calendar credential called calendar.
+category: Productivity
+trigger:
+  form:
+    title: Book the best date of a Rallly poll
+    fields:
+      - { name: poll, label: "The poll's link or id", type: text, required: true, max_length: 200, placeholder: "https://app.rallly.co/invite/Xk3pQ9vLm2Ab" }
+      - { name: invite, label: "Invite everyone who answered to the event", type: checkbox }
+    thanks: Thank you - the event is being added to the calendar.
+# What a test runs on: an answer as the form gives it.
+sample:
+  poll: "https://app.rallly.co/invite/Xk3pQ9vLm2Ab"
+  invite: true
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the calendar (primary for your own), and for a poll over whole days the time the
+      # event starts, how long it lasts and the time zone.
+      calendar_id: '{{ "primary" }}'
+      day_starts_at: '{{ "18:30" }}'
+      day_length_minutes: "{{ 180 }}"
+      time_zone: '{{ "Europe/Berlin" }}'
+  - name: poll_id
+    set:
+      # The last part of the link (after /invite/ or /poll/), or the id itself.
+      id: '{{ Last(Filter(split(regex_replace(Trim(value.poll), "[?#].*", ""), "/") As p, p <> "")) }}'
+  - name: poll
+    rallly: { action: get_poll, credential: rallly, poll_id: "{{ steps.poll_id.id }}" }
+    retry: { attempts: 3, wait: 30s }
+  - name: results
+    rallly: { action: get_results, credential: rallly, poll_id: "{{ steps.poll_id.id }}" }
+    retry: { attempts: 3, wait: 30s }
+  # Each option's yes and if-need-be counts; the most yes wins, if-need-be breaks a tie.
+  - name: counted
+    set:
+      options: >-
+        {{ ForAll(Coalesce(steps.results.options, []) As o, Patch(o, {
+        yes: Coalesce(First(Filter(o.votes As v, v.type = "yes")).count, 0),
+        maybe: Coalesce(First(Filter(o.votes As v, v.type = "ifNeedBe")).count, 0) })) }}
+  - name: best
+    set:
+      option: '{{ First(Sort(steps.counted.options, yes * 1000 + maybe, "desc")) }}'
+  - where: "{{ And(Not(IsBlank(steps.best.option)), steps.best.option.yes > 0) }}"
+  - name: when
+    set:
+      start: >-
+        {{ If(IsBlank(steps.best.option.startTime),
+        format_time(parse_time(steps.best.option.date & " " & steps.settings.day_starts_at, "%Y-%m-%d %H:%M", steps.settings.time_zone), "%Y-%m-%dT%H:%M:%SZ"),
+        format_time(parse_time(steps.best.option.startTime), "%Y-%m-%dT%H:%M:%SZ")) }}
+      minutes: "{{ If(IsBlank(steps.best.option.startTime), steps.settings.day_length_minutes, Coalesce(steps.best.option.duration, 60)) }}"
+  - name: people
+    if:
+      when: "{{ Coalesce(value.invite, false) }}"
+      then:
+        - name: participants
+          rallly: { action: list_participants, credential: rallly, poll_id: "{{ steps.poll_id.id }}" }
+          retry: { attempts: 3, wait: 30s }
+  - name: booked
+    google_calendar:
+      action: add_event
+      credential: calendar
+      calendar_id: "{{ steps.settings.calendar_id }}"
+      title: "{{ steps.poll.title }}"
+      start: "{{ steps.when.start }}"
+      end: '{{ format_time(add_time(parse_time(steps.when.start), steps.when.minutes, "minutes"), "%Y-%m-%dT%H:%M:%SZ") }}'
+      description: >-
+        {{ If(IsBlank(steps.poll.location), "", "Where: " & steps.poll.location & Char(10)) &
+        steps.best.option.yes & " of " & Coalesce(steps.results.participantCount, 0) & " can come" &
+        If(steps.best.option.maybe > 0, ", " & steps.best.option.maybe & " if need be", "") & "." & Char(10) &
+        "Chosen in Rallly: " & Coalesce(steps.poll.inviteUrl, "") }}
+      attendees: '{{ If(Coalesce(value.invite, false), Filter(ForAll(Coalesce(steps.participants, []) As p, Coalesce(p.email, "")) As e, e <> ""), Blank()) }}'
+    retry: { attempts: 3, wait: 30s }

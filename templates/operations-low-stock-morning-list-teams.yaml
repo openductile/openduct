@@ -1,0 +1,62 @@
+format: 2
+name: Products with fewer than ten left, sent to you in Teams each morning
+description: >-
+  Every morning at 7:00 your Shopify products are read with their stock, and every product variant with fewer than 10
+  left is listed in one Microsoft Teams chat message to you, the lowest first, so reorders happen before the shelf is
+  empty. A morning with nothing low sends nothing. Needs: shop_token (a header credential: the name
+  X-Shopify-Access-Token and an Admin API token that may read products), teams.
+category: Operations
+trigger:
+  schedule: { every: day, at: "07:00", timezone: America/Los_Angeles }
+# What a test runs on: an event as this trigger gives it.
+sample:
+  scheduled_at: '2026-11-27T15:00:00Z'
+steps:
+  # The first 250 products: a larger shop reads the next pages too (Shopify's Link header names them).
+  - name: products
+    http:
+      url: https://your-shop.myshopify.com/admin/api/2025-01/products.json
+      credential: shop_token
+      query: { limit: "250", status: active, fields: "id,title,variants" }
+      sample:
+        products:
+          - id: 7001
+            title: Ceramic mug
+            variants:
+              - { id: 1, title: Blue, sku: MUG-BL, inventory_quantity: 6, inventory_management: shopify }
+              - { id: 2, title: White, sku: MUG-WH, inventory_quantity: 48, inventory_management: shopify }
+          - id: 7002
+            title: Linen tea towel
+            variants:
+              - { id: 3, title: Default Title, sku: TOW-01, inventory_quantity: 2, inventory_management: shopify }
+          - id: 7003
+            title: Gift card
+            variants:
+              - { id: 4, title: Default Title, sku: GIFT, inventory_quantity: 0, inventory_management: null }
+    retry: { attempts: 3, wait: 30s }
+  # One line a variant whose stock Shopify tracks.
+  - name: stock
+    javascript: |
+      const out = [];
+      for (const p of (steps.products.body && steps.products.body.products) || []) {
+        for (const v of p.variants || []) {
+          if (v.inventory_management !== "shopify") continue;
+          const title = v.title && v.title !== "Default Title" ? p.title + " (" + v.title + ")" : p.title;
+          out.push({ title, sku: v.sku || "", inventory_quantity: Number(v.inventory_quantity) || 0 });
+        }
+      }
+      return out;
+  - name: low
+    list:
+      items: '{{ steps.stock }}'
+      filter: '{{ item.inventory_quantity < 10 }}'
+      sort: '{{ item.inventory_quantity }}'
+  - where: '{{ Len(steps.low) > 0 }}'
+  - name: tell
+    teams:
+      action: send_chat_message
+      credential: teams
+      # The id of a chat with yourself, or with whoever reorders.
+      chat_id: your-chat-id
+      text: '{{ Len(steps.low) }} low on stock (fewer than 10 left): {{ Concat(ForAll(steps.low As v, (((v.title & " - ") & Text(v.inventory_quantity)) & " left")), Value, "; ") }}'
+    retry: { attempts: 3, wait: 15s }

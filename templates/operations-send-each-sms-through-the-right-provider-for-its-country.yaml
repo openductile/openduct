@@ -1,0 +1,116 @@
+format: 2
+name: Send each SMS through the right provider for its country
+description: >-
+  One address for all your text messages - appointment reminders, delivery notices, one-time codes - that sends each
+  one through the provider that serves its country best: India through MSG91 (with your approved template, as India's
+  rules require), Kenya, Nigeria and Tanzania through Africa's Talking, Germany and Austria through seven.io, and
+  everywhere else through ClickSend. Your shop, booking system or app calls it with {"to": "+254711000000", "text":
+  "..."} and gets back which provider sent it and its message id; a message a provider refused fails with that
+  provider's words, so the caller can try again or fall back. The countries and providers are a list in the first step,
+  easy to change. A daily cap stops runaway sending (a loop in the calling system) at the number you set. Nothing is
+  sent to a model. Needs: an MSG91 credential called msg91, an Africa's Talking credential called africas_talking, a
+  seven.io credential called seven, and a ClickSend credential called clicksend.
+category: Operations
+trigger:
+  # Left empty here: each workflow made from the template is given a token of its own (sent as a header, a bearer
+  # token or ?token=).
+  webhook: { token: "" }
+# What a test runs on: a request as the calling system sends it.
+sample:
+  to: "+254 711 000 000"
+  text: "Duka: your order 1042 is ready for collection."
+  reference: order-1042
+steps:
+  - name: settings
+    set:
+      # Change these to your own: which provider takes which country codes, your MSG91 template (approved, with one
+      # variable that holds the whole text) and the variable's name, sender names, and the most texts a day.
+      routes: >-
+        {{ [{prefix: "+91", provider: "msg91"}, {prefix: "+254", provider: "africas_talking"},
+            {prefix: "+234", provider: "africas_talking"}, {prefix: "+255", provider: "africas_talking"},
+            {prefix: "+49", provider: "seven"}, {prefix: "+43", provider: "seven"}] }}
+      fallback: '{{ "clicksend" }}'
+      msg91_template_id: '{{ "64f0c0ffee0000000000abcd" }}'
+      msg91_variable: '{{ "message" }}'
+      sender_name: '{{ "SHOPEXAMPL" }}'
+      daily_cap: '{{ 500 }}'
+  # The number with only digits and a leading +; the text as given.
+  - name: request
+    set:
+      to: '{{ "+" & regex_replace(Coalesce(value.to, ""), "[^0-9]", "") }}'
+      text: '{{ Trim(Coalesce(value.text, "")) }}'
+  - name: valid
+    if:
+      when: '{{ Or(Len(steps.request.to) < 9, IsBlank(steps.request.text)) }}'
+      then:
+        - name: bad_request
+          respond:
+            status: 400
+            body: { error: "Send a phone number with its country code as to, and the message as text." }
+        - stop: {}
+  # Today's count, kept between runs.
+  - name: sent_today
+    state:
+      set:
+        sms_day: '{{ format_time(Now(), "%Y-%m-%d") }}'
+        sms_count: '{{ If(state.sms_day = format_time(Now(), "%Y-%m-%d"), Coalesce(state.sms_count, 0) + 1, 1) }}'
+  - name: capped
+    if:
+      when: '{{ steps.sent_today.sms_count > steps.settings.daily_cap }}'
+      then:
+        - name: over_cap
+          respond:
+            status: 429
+            body: { error: "Today's limit of texts is reached." }
+        - stop: {}
+  # The formula picks the route: the longest country code that matches, else the fallback.
+  - name: route
+    set:
+      provider: >-
+        {{ Coalesce(First(Sort(Filter(steps.settings.routes As r, StartsWith(steps.request.to, r.prefix)) As m,
+        Len(m.prefix), "desc")).provider, steps.settings.fallback) }}
+  - name: send
+    switch:
+      cases:
+        - label: msg91
+          when: '{{ steps.route.provider = "msg91" }}'
+          steps:
+            - name: by_msg91
+              msg91:
+                action: send_sms
+                credential: msg91
+                template_id: '{{ steps.settings.msg91_template_id }}'
+                recipients: '{{ [Patch({mobiles: Mid(steps.request.to, 2, 20)}, ParseJSON("{""" & steps.settings.msg91_variable & """: " & JSON(steps.request.text) & "}"))] }}'
+              retry: { attempts: 3, wait: 30s }
+            - name: sent_msg91
+              set: { id: '{{ Coalesce(steps.by_msg91.message, "") }}' }
+        - label: africas_talking
+          when: '{{ steps.route.provider = "africas_talking" }}'
+          steps:
+            - name: by_africas_talking
+              africas_talking: { action: send_sms, credential: africas_talking, to: '{{ steps.request.to }}', message: '{{ steps.request.text }}', from: '{{ steps.settings.sender_name }}' }
+              retry: { attempts: 3, wait: 30s }
+            - name: sent_africas_talking
+              set: { id: '{{ First(steps.by_africas_talking).messageId }}' }
+        - label: seven
+          when: '{{ steps.route.provider = "seven" }}'
+          steps:
+            - name: by_seven
+              seven: { action: send_sms, credential: seven, to: '{{ steps.request.to }}', text: '{{ steps.request.text }}', from: '{{ Left(steps.settings.sender_name, 11) }}' }
+              retry: { attempts: 3, wait: 30s }
+            - name: sent_seven
+              set: { id: '{{ Coalesce(First(Coalesce(steps.by_seven.messages, [])).id, "") }}' }
+      default:
+        - name: by_clicksend
+          clicksend: { action: send_sms, credential: clicksend, to: '{{ steps.request.to }}', body: '{{ steps.request.text }}', reference: '{{ value.reference }}' }
+          retry: { attempts: 3, wait: 30s }
+        - name: sent_clicksend
+          set: { id: '{{ steps.by_clicksend.message_id }}' }
+  - name: answer
+    respond:
+      status: 200
+      body:
+        provider: '{{ steps.route.provider }}'
+        to: '{{ steps.request.to }}'
+        message_id: '{{ Coalesce(steps.sent_msg91.id, steps.sent_africas_talking.id, steps.sent_seven.id, steps.sent_clicksend.id) }}'
+        reference: '{{ value.reference }}'

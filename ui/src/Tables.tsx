@@ -68,7 +68,7 @@ function States(props: { canEdit: boolean }) {
   return (
     <section className="table-states" aria-label="Kept by workflows">
       <h2>Kept by workflows</h2>
-      <p className="hint">What each workflow keeps between its runs (its state steps, and scripts given the state).</p>
+      <p className="hint">What each workflow keeps between its runs: its state steps, scripts given the state, and the keys its only-new steps remember (Clear makes every item new again).</p>
       <table className="compact">
         <thead>
           <tr>

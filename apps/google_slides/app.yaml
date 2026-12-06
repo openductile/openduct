@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Google Slides: written by hand from Google's Slides API reference and its discovery document
 # (https://slides.googleapis.com/$discovery/rest?version=v1, revision 20261118, read 2026-11-27).
+format: 2
 app: google_slides
 name: Google Slides
 category: files
@@ -30,13 +31,13 @@ actions:
     # Copying is Google Drive's: the request goes to Drive's address.
     by:
       google_slides:
-        url: "https://www.googleapis.com/drive/v3/files/{{ input.presentation.contains('/d/') ? regex.extract(input.presentation, r'/d/([A-Za-z0-9_-]+)') : input.presentation }}/copy"
+        url: 'https://www.googleapis.com/drive/v3/files/{{ If(IsBlank(input.presentation), Blank(), If(("/d/" exactin input.presentation), If(IsBlank(input.presentation), Blank(), Index(Match(input.presentation, "/d/([A-Za-z0-9_-]+)").SubMatches, 1)), input.presentation)) }}/copy'
     inputs:
       - { name: presentation, label: "The presentation: its address or its id", required: true }
       - { name: name, label: "The copy's name", required: true }
       - { name: folder_id, label: "The folder it goes in (its id; the original's when empty)" }
     query: { supportsAllDrives: "true", fields: "id,name" }
-    send: { name: "{{ input.name }}", parents: "{{ [input.folder_id] }}" }
+    send: { name: "{{ input.name }}", parents: "{{ If(IsBlank(input.folder_id), Blank(), [input.folder_id]) }}" }
     result: "{'id': value.id, 'name': value.name, 'url': 'https://docs.google.com/presentation/d/' + value.id + '/edit'}"
     output: { id: text, name: text, url: text }
   make_presentation:
@@ -54,7 +55,7 @@ actions:
     label: "Read a presentation"
     description: "Its title and each slide's id and text, in order (pictures, charts and tables are left out)."
     method: GET
-    path: &doc "/presentations/{{ input.presentation.contains('/d/') ? regex.extract(input.presentation, r'/d/([A-Za-z0-9_-]+)') : input.presentation }}"
+    path: &doc '/presentations/{{ If(IsBlank(input.presentation), Blank(), If(("/d/" exactin input.presentation), If(IsBlank(input.presentation), Blank(), Index(Match(input.presentation, "/d/([A-Za-z0-9_-]+)").SubMatches, 1)), input.presentation)) }}'
     inputs:
       - &presentation { name: presentation, label: "The presentation: its address or its id", required: true }
     result: >-
@@ -67,7 +68,7 @@ actions:
     label: "Read a slide"
     description: "One slide as Google keeps it: its shapes, pictures, tables and their places."
     method: GET
-    path: "/presentations/{{ input.presentation.contains('/d/') ? regex.extract(input.presentation, r'/d/([A-Za-z0-9_-]+)') : input.presentation }}/pages/{{ input.slide_id }}"
+    path: '/presentations/{{ If(IsBlank(input.presentation), Blank(), If(("/d/" exactin input.presentation), If(IsBlank(input.presentation), Blank(), Index(Match(input.presentation, "/d/([A-Za-z0-9_-]+)").SubMatches, 1)), input.presentation)) }}/pages/{{ input.slide_id }}'
     inputs:
       - *presentation
       - { name: slide_id, label: "The slide's id", required: true }
@@ -76,7 +77,7 @@ actions:
     label: "Picture of a slide"
     description: "An address of a PNG picture of one slide, for an email or a message. It works for 30 minutes, for anyone who has it."
     method: GET
-    path: "/presentations/{{ input.presentation.contains('/d/') ? regex.extract(input.presentation, r'/d/([A-Za-z0-9_-]+)') : input.presentation }}/pages/{{ input.slide_id }}/thumbnail"
+    path: '/presentations/{{ If(IsBlank(input.presentation), Blank(), If(("/d/" exactin input.presentation), If(IsBlank(input.presentation), Blank(), Index(Match(input.presentation, "/d/([A-Za-z0-9_-]+)").SubMatches, 1)), input.presentation)) }}/pages/{{ input.slide_id }}/thumbnail'
     inputs:
       - *presentation
       - { name: slide_id, label: "The slide's id", required: true }
@@ -85,18 +86,18 @@ actions:
     output: { width: number, height: number, contentUrl: text }
   fill_placeholders:
     label: "Fill in placeholders"
-    description: "Every placeholder of a presentation replaced with its value - such as {{name}} with Ann on every slide - in one go; gives how many places changed."
+    description: "Every placeholder of a presentation replaced with its value - such as {{ name }} with Ann on every slide - in one go; gives how many places changed."
     write: true
     method: POST
-    path: &batch "/presentations/{{ input.presentation.contains('/d/') ? regex.extract(input.presentation, r'/d/([A-Za-z0-9_-]+)') : input.presentation }}:batchUpdate"
+    path: &batch '/presentations/{{ If(IsBlank(input.presentation), Blank(), If(("/d/" exactin input.presentation), If(IsBlank(input.presentation), Blank(), Index(Match(input.presentation, "/d/([A-Za-z0-9_-]+)").SubMatches, 1)), input.presentation)) }}:batchUpdate'
     inputs:
       - *presentation
       - name: values
-        label: "Each placeholder and its value, as a record (such as {{name}}: Ann)"
+        label: "Each placeholder and its value, as a record (such as {{ name }}: Ann)"
         required: true
         kind: record
     send:
-      requests: "{{ input.values.map(k, {'replaceAllText': {'containsText': {'text': k, 'matchCase': true}, 'replaceText': string(input.values[k]) } }) }}"
+      requests: "{{ If(IsBlank(input.values), Blank(), ForAll(input.values As k, { replaceAllText: { containsText: { text: k, matchCase: true }, replaceText: Text(input.values[k]) } })) }}"
     # Google leaves a count out when it is 0.
     result: "{'id': value.presentationId, 'replaced': value.replies.map(r, has(r.replaceAllText) && has(r.replaceAllText.occurrencesChanged) ? r.replaceAllText.occurrencesChanged : 0).sum()}"
     output: { id: text, replaced: number }
@@ -115,20 +116,20 @@ actions:
     send:
       requests:
         - replaceAllText:
-            containsText: { text: "{{ input.find }}", matchCase: "{{ input.match_case == true }}" }
-            replaceText: "{{ has(input.replace_with) && input.replace_with != null ? input.replace_with : '' }}"
-            pageObjectIds: "{{ input.slide_ids.split(',').map(s, s.trim()) }}"
+            containsText: { text: "{{ input.find }}", matchCase: "{{ If(IsMissing(input.match_case), Blank(), input.match_case = true) }}" }
+            replaceText: '{{ If(And(Not(IsMissing(input.replace_with)), (input.replace_with <> Blank())), input.replace_with, "") }}'
+            pageObjectIds: '{{ If(IsBlank(input.slide_ids), Blank(), ForAll(Split(input.slide_ids, ",") As s, TrimEnds(s))) }}'
     result: "{'id': value.presentationId, 'replaced': has(value.replies[0].replaceAllText.occurrencesChanged) ? value.replies[0].replaceAllText.occurrencesChanged : 0}"
     output: { id: text, replaced: number }
   replace_with_picture:
     label: "Put a picture in place of a shape"
-    description: "Every shape that says a given text (such as {{logo}}) replaced with a picture from an address, fitted to the shape."
+    description: "Every shape that says a given text (such as {{ logo }}) replaced with a picture from an address, fitted to the shape."
     write: true
     method: POST
     path: *batch
     inputs:
       - *presentation
-      - { name: find, label: "The text the shapes say, such as {{logo}}", required: true }
+      - { name: find, label: "The text the shapes say, such as {{ logo }}", required: true }
       - { name: picture_url, label: "The picture's address (public, PNG, JPEG or GIF, under 50 MB)", required: true }
       - { name: crop, label: "Fill the shape and crop the picture (rather than fit it inside)", kind: boolean }
     send:
@@ -136,7 +137,7 @@ actions:
         - replaceAllShapesWithImage:
             containsText: { text: "{{ input.find }}", matchCase: true }
             imageUrl: "{{ input.picture_url }}"
-            imageReplaceMethod: "{{ has(input.crop) && input.crop == true ? 'CENTER_CROP' : 'CENTER_INSIDE' }}"
+            imageReplaceMethod: '{{ If(And(Not(IsMissing(input.crop)), (input.crop = true)), "CENTER_CROP", "CENTER_INSIDE") }}'
     result: "{'id': value.presentationId, 'replaced': has(value.replies[0].replaceAllShapesWithImage.occurrencesChanged) ? value.replies[0].replaceAllShapesWithImage.occurrencesChanged : 0}"
     output: { id: text, replaced: number }
   add_slide:
@@ -155,7 +156,7 @@ actions:
       requests:
         - createSlide:
             insertionIndex: "{{ input.position }}"
-            slideLayoutReference: { predefinedLayout: "{{ has(input.layout) && input.layout != null ? input.layout : 'TITLE_AND_BODY' }}" }
+            slideLayoutReference: { predefinedLayout: '{{ If(And(Not(IsMissing(input.layout)), (input.layout <> Blank())), input.layout, "TITLE_AND_BODY") }}' }
     result: "{'id': value.presentationId, 'slide_id': value.replies[0].createSlide.objectId}"
     output: { id: text, slide_id: text }
   duplicate_slide:
@@ -184,7 +185,7 @@ actions:
     send:
       requests:
         - updateSlidesPosition:
-            slideObjectIds: "{{ input.slide_ids.split(',').map(s, s.trim()) }}"
+            slideObjectIds: '{{ If(IsBlank(input.slide_ids), Blank(), ForAll(Split(input.slide_ids, ",") As s, TrimEnds(s))) }}'
             insertionIndex: "{{ input.position }}"
     result: "{'id': value.presentationId, 'moved': true}"
     output: { id: text, moved: boolean }

@@ -1,0 +1,85 @@
+format: 2
+name: Turn a website into a knowledge base in Qdrant with Firecrawl
+description: >-
+  Press Run with a site's address: Firecrawl lists the site's pages (from its sitemap and links), reads up to 50 of
+  them as clean text - menus and footers left out - and each page is cut into passages at its headings, made into
+  vectors and kept in the Qdrant collection called website (its name is in the keep step) with the page's address
+  and title. Run it again to refresh: a page kept again replaces its old passages. The collection is then ready for
+  the template Answer from documents kept in Qdrant. Needs: a bearer credential called firecrawl (your Firecrawl API
+  key), an AI credential called model for the vectors, and a Qdrant credential called vectors.
+category: AI
+trigger: manual
+# What you give it when you press Run.
+sample:
+  site: https://docs.example.com
+  max_pages: 50
+steps:
+  - name: pages
+    http:
+      method: POST
+      url: https://api.firecrawl.dev/v2/map
+      credential: firecrawl
+      json: { url: "{{ site }}", limit: "{{ Min(Coalesce(max_pages, 50), 500) }}", sitemap: include, includeSubdomains: false }
+      timeout: 60s
+      fail_on_status: true
+      sample:
+        success: true
+        links:
+          - { url: "https://docs.example.com/getting-started", title: Getting started }
+          - { url: "https://docs.example.com/billing/refunds", title: Refunds }
+    retry: { attempts: 3, wait: 30s }
+  - name: read
+    for_each:
+      items: "{{ FirstN(steps.pages.body.links, Min(Coalesce(max_pages, 50), 500)) }}"
+      steps:
+        - name: page
+          http:
+            method: POST
+            url: https://api.firecrawl.dev/v2/scrape
+            credential: firecrawl
+            json: { url: "{{ item.url }}", formats: [markdown], onlyMainContent: true }
+            timeout: 60s
+            fail_on_status: true
+            sample:
+              success: true
+              data:
+                markdown: |-
+                  # Refunds
+
+                  ## How long a refund takes
+                  A refund reaches your card 5 to 10 working days after we approve it.
+
+                  ## Who can ask
+                  Anyone who bought in the last 30 days, with the order number.
+                metadata: { title: Refunds - Example Docs, sourceURL: "https://docs.example.com/billing/refunds", statusCode: 200 }
+          retry: { attempts: 2, wait: 20s }
+          # A page that cannot be read is passed over, not the whole site.
+          on_error: continue
+        - name: text
+          set:
+            url: "{{ item.url }}"
+            title: '{{ Coalesce(steps.page.body.data.metadata.title, item.title, item.url) }}'
+            markdown: '{{ Coalesce(steps.page.body.data.markdown, "") }}'
+  - name: split
+    split_text:
+      documents: >-
+        {{ ForAll(Filter(steps.read, Len(text.markdown) > 100) As p,
+           { text: p.text.markdown, source: p.text.url, metadata: { title: p.text.title, site: site } }) }}
+      by: markdown
+      size: 1200
+      overlap: 150
+  - name: keep
+    vector_store:
+      action: add
+      store: qdrant
+      credential: vectors
+      collection: website
+      create: true
+      embed_with: model
+      pieces: "{{ steps.split.pieces }}"
+    retry: { attempts: 3, wait: 30s }
+  - name: done
+    set:
+      pages_listed: "{{ CountRows(steps.pages.body.links) }}"
+      pages_kept: "{{ CountRows(Filter(steps.read, Len(text.markdown) > 100)) }}"
+      passages: "{{ CountRows(steps.split.pieces) }}"

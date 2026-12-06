@@ -1,0 +1,59 @@
+format: 2
+name: Put a gateway with a cache in front of the OpenWeatherMap API
+description: >-
+  One address - and one tool for AI assistants on your MCP server - that every workflow asks for a place's weather:
+  "Hamburg" or "Leeds, GB" in, the place found, today's conditions and the next hours out, in one short shape. The
+  answer is kept in Redis for ten minutes per place, so a hundred workflows asking about the same city make one call,
+  you stay inside OpenWeatherMap's free calls, and the API key lives in one credential instead of in every
+  workflow. Nothing is sent to a model. Needs: an OpenWeatherMap credential called openweathermap, and a Redis
+  credential called cache.
+category: Operations
+trigger:
+  webhook: { token: "" }
+# What a test runs on: a question as another workflow sends it.
+sample:
+  place: Hamburg, DE
+  units: metric
+steps:
+  - name: ask
+    set:
+      place: '{{ Trim(Coalesce(place, "")) }}'
+      units: '{{ If(Lower(Coalesce(units, "metric")) = "imperial", "imperial", "metric") }}'
+      key: '{{ "cache:weather:" & Lower(regex_replace(Trim(Coalesce(place, "")), "\s+", "")) & ":" & Lower(Coalesce(units, "metric")) }}'
+  - where: "{{ Not(IsBlank(steps.ask.place)) }}"
+  - name: cached
+    redis: { action: get, credential: cache, key: "{{ steps.ask.key }}" }
+    on_error: continue
+  - name: from_cache
+    if:
+      when: "{{ steps.cached.found }}"
+      then:
+        - respond: { status: 200, body: "{{ Patch(steps.cached.value, { cached: true }) }}" }
+        - stop: {}
+  - name: found
+    openweathermap: { action: find_place, credential: openweathermap, place: "{{ steps.ask.place }}", limit: 1 }
+    retry: { attempts: 3, wait: 5s }
+  - name: unknown
+    if:
+      when: "{{ CountRows(Coalesce(steps.found, [])) = 0 }}"
+      then:
+        - respond: { status: 404, body: { error: '{{ "No place called " & steps.ask.place & " was found." }}' } }
+        - stop: {}
+  - name: now
+    openweathermap: { action: current_weather, credential: openweathermap, lat: "{{ First(steps.found).lat }}", lon: "{{ First(steps.found).lon }}", units: "{{ steps.ask.units }}" }
+    retry: { attempts: 3, wait: 5s }
+  - name: next
+    openweathermap: { action: forecast, credential: openweathermap, lat: "{{ First(steps.found).lat }}", lon: "{{ First(steps.found).lon }}", count: 4, units: "{{ steps.ask.units }}" }
+    retry: { attempts: 3, wait: 5s }
+  - name: answer
+    set:
+      weather: >-
+        {{ { place: First(steps.found).name & ", " & First(steps.found).country, units: steps.ask.units,
+        now: { temp: steps.now.main.temp, feels_like: steps.now.main.feels_like, sky: First(steps.now.weather).description,
+        wind: steps.now.wind.speed }, next_hours: ForAll(Coalesce(steps.next.list, []) As h, { at: h.dt_txt,
+        temp: h.main.temp, sky: First(h.weather).description, rain_chance: Round(Coalesce(h.pop, 0) * 100, 0) }),
+        asked_at: Now(), cached: false } }}
+  - name: kept
+    redis: { action: set, credential: cache, key: "{{ steps.ask.key }}", value: "{{ steps.answer.weather }}", ttl: 10m }
+    on_error: continue
+  - respond: { status: 200, body: "{{ steps.answer.weather }}" }

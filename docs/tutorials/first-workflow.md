@@ -60,16 +60,16 @@ The sample is kept with the workflow when you save it.
 Typeform sends the answers as a list, each with the `ref` you gave its question. Add a **Set fields** step called
 `answers`, with one field for each answer you need:
 
-| Field | Expression |
+| Field | Formula |
 |---|---|
-| `name` | `value.form_response.answers.filter(a, a.field.ref == 'name')[0].text` |
-| `email` | `value.form_response.answers.filter(a, a.field.ref == 'email')[0].email` |
-| `product` | `value.form_response.answers.filter(a, a.field.ref == 'product')[0].choice.label` |
+| `name` | `{{ Lookup(value.form_response.answers, field.ref = "name").text }}` |
+| `email` | `{{ Lookup(value.form_response.answers, field.ref = "email").email }}` |
+| `product` | `{{ Lookup(value.form_response.answers, field.ref = "product").choice.label }}` |
 
 The step's window shows its **Input** on the left - the sample, field by field - its settings in the middle, and its
 **Output** on the right after a test. Click a field on the left to put it into the box you are writing in.
 
-![The Set fields step: the sample's fields, the three expressions, and what they gave](../images/tutorials/08-step-set-fields.png)
+![The Set fields step: the sample's fields, the three formulas, and what they gave](../images/tutorials/08-step-set-fields.png)
 
 ## 6. Add the contact to HubSpot
 
@@ -109,7 +109,7 @@ In Typeform, **Connect → Webhooks → Add a webhook**, and paste the workflow'
 added. Typeform's **Send test request** sends a sample answer: it appears under **Runs** at once.
 
 The studio must be reachable from the internet for that - behind HTTPS, with `--studio-host` naming it: see
-[deployment](../deployment.md#the-studio-and-workflows-in-a-cluster).
+[deployment](../cluster.md#the-studio-and-workflows-in-a-cluster).
 
 ## 10. Watch it run
 
@@ -123,19 +123,20 @@ The studio must be reachable from the internet for that - behind HTTPS, with `--
 The studio keeps the workflow as YAML; `openduct workflow check` and `openduct workflow test` read the same file.
 
 ```yaml
+format: 2
 name: Order form to HubSpot and Slack
 trigger:
   webhook: { token: your-own-token }
 steps:
   - name: answers
     set:
-      name: "value.form_response.answers.filter(a, a.field.ref == 'name')[0].text"
-      email: "value.form_response.answers.filter(a, a.field.ref == 'email')[0].email"
-      product: "value.form_response.answers.filter(a, a.field.ref == 'product')[0].choice.label"
+      name: '{{ Lookup(value.form_response.answers, field.ref = "name").text }}'
+      email: '{{ Lookup(value.form_response.answers, field.ref = "email").email }}'
+      product: '{{ Lookup(value.form_response.answers, field.ref = "product").choice.label }}'
   - name: contact
-    hubspot: { action: create_contact, credential: shop-hubspot, email: "{{ steps.answers.email }}", firstname: "{{ steps.answers.name }}" }
+    hubspot: { action: create_contact, credential: shop-hubspot, email: '{{ steps.answers.email }}', firstname: '{{ steps.answers.name }}' }
   - name: tell_team
-    slack: { credential: team-slack, text: "New order from {{ steps.answers.name }} ({{ steps.answers.email }}): {{ steps.answers.product }}" }
+    slack: { credential: team-slack, text: 'New order from {{ steps.answers.name }} ({{ steps.answers.email }}): {{ steps.answers.product }}' }
 ```
 
 Next: [the other triggers](triggers.md), [other forms](forms.md), and [building an app](build-an-app.md) for a

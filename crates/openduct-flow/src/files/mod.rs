@@ -25,14 +25,19 @@ use crate::run::Effects;
 use crate::template::Template;
 
 mod csv;
+mod docx;
 mod extract;
 mod html;
+mod ics;
 pub mod multipart;
+mod ods;
 mod pdf;
+mod rtf;
 pub(crate) mod steps;
 mod xls;
+mod xls_write;
 mod xlsx;
-mod xml;
+pub(crate) mod xml;
 pub(crate) mod zip; // storage: archives packed and unpacked
 
 /// The largest file.
@@ -94,6 +99,10 @@ pub enum Format {
     Html,
     Pdf,
     Base64,
+    Ods,
+    Docx,
+    Rtf,
+    Ics,
 }
 
 impl Format {
@@ -107,6 +116,10 @@ impl Format {
             "html" => Self::Html,
             "pdf" => Self::Pdf,
             "base64" => Self::Base64,
+            "ods" => Self::Ods,
+            "docx" => Self::Docx,
+            "rtf" => Self::Rtf,
+            "ics" => Self::Ics,
             _ => return None,
         })
     }
@@ -121,6 +134,10 @@ impl Format {
             Self::Html => "html",
             Self::Pdf => "pdf",
             Self::Base64 => "base64",
+            Self::Ods => "ods",
+            Self::Docx => "docx",
+            Self::Rtf => "rtf",
+            Self::Ics => "ics",
         }
     }
 
@@ -138,6 +155,13 @@ impl Format {
             Self::Html => ("text/html", "html"),
             Self::Pdf => ("application/pdf", "pdf"),
             Self::Base64 => ("application/octet-stream", "bin"),
+            Self::Ods => ("application/vnd.oasis.opendocument.spreadsheet", "ods"),
+            Self::Docx => (
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                "docx",
+            ),
+            Self::Rtf => ("application/rtf", "rtf"),
+            Self::Ics => ("text/calendar", "ics"),
         }
     }
 
@@ -147,6 +171,10 @@ impl Format {
         let by_type = [
             ("csv", Self::Csv),
             ("spreadsheetml", Self::Xlsx),
+            ("opendocument.spreadsheet", Self::Ods),
+            ("wordprocessingml", Self::Docx),
+            ("rtf", Self::Rtf),
+            ("calendar", Self::Ics),
             ("ms-excel", Self::Xls),
             ("json", Self::Json),
             ("pdf", Self::Pdf),
@@ -165,6 +193,10 @@ impl Format {
             "txt" | "md" | "log" => Self::Text,
             "html" | "htm" => Self::Html,
             "pdf" => Self::Pdf,
+            "ods" => Self::Ods,
+            "docx" => Self::Docx,
+            "rtf" => Self::Rtf,
+            "ics" | "ical" | "ifb" => Self::Ics,
             _ => return None,
         })
     }
@@ -181,6 +213,10 @@ pub struct Extract {
     /// Whether the first row names the columns (CSV and spreadsheets).
     pub header: bool,
     pub delimiter: u8,
+    /// A PDF's text page by page as well (`page_texts`).
+    pub by_page: bool,
+    /// A tab between a PDF table's columns.
+    pub columns: bool,
 }
 
 /// A `convert` step: a file made of rows, a value, text or Base64.
@@ -482,6 +518,8 @@ pub fn extract_bytes(
         sheet: None,
         header: true,
         delimiter: b',',
+        by_page: false,
+        columns: false,
     };
     extract::extract(&file, &asked)
 }

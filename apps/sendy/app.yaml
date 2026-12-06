@@ -1,0 +1,182 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Sendy: paths, fields and answers from Sendy's API page, https://sendy.co/api (for Sendy 7.1.8; read 2026-11-28).
+# Sendy publishes no machine-readable description and states no licence for the page, so the labels and descriptions
+# here are our own words. Written by hand.
+format: 2
+app: sendy
+name: Sendy
+category: email
+description: Subscribers, lists and campaigns of a Sendy newsletter installation, on your own server.
+docs: https://sendy.co/api
+# Sendy runs on a server of your own: the credential says where.
+base_url_field: site_url
+sign_in:
+  - id: sendy
+    label: An API key
+    # Sendy takes the key as a field of every request, which each action puts there.
+    fields:
+      - { name: site_url, label: "The Sendy installation's address, such as https://sendy.example.com" }
+      - { name: api_key, label: "The API key (Sendy: Settings)", secret: true }
+actions:
+  subscribe:
+    label: Add a subscriber
+    description: Someone added to a list - or, when they are on it already, their name and details changed.
+    write: true
+    method: POST
+    path: /subscribe
+    body: form
+    inputs:
+      - { name: list_id, label: "The list's id (View all lists, the column ID)", required: true }
+      - { name: email, label: Email, required: true }
+      - { name: name, label: Name }
+      - { name: country, label: "Their country (two letters, such as US)" }
+      - { name: ipaddress, label: "Their IP address" }
+      - { name: referrer, label: "The page they signed up on (a web address)" }
+      - { name: gdpr, label: "They signed up in a way that meets the GDPR", kind: boolean }
+      - { name: silent, label: "Add them at once, even to a list that asks people to confirm", kind: boolean }
+    send:
+      api_key: '{{ credential.api_key }}'
+      list: '{{ input.list_id }}'
+      email: '{{ input.email }}'
+      name: '{{ input.name }}'
+      country: '{{ input.country }}'
+      ipaddress: '{{ input.ipaddress }}'
+      referrer: '{{ input.referrer }}'
+      gdpr: '{{ If(IsMissing(input.gdpr), Blank(), If((input.gdpr = true), "true", Blank())) }}'
+      silent: '{{ If(IsMissing(input.silent), Blank(), If((input.silent = true), "true", Blank())) }}'
+      boolean: "true"
+    # Sendy answers 200 with plain words: true (or 1) when done, else what is wrong.
+    error: &unless_true "string(value) == 'true' || string(value) == '1' ? null : string(value)"
+    result: "{'subscribed': true}"
+    output: { subscribed: boolean }
+  unsubscribe:
+    label: Unsubscribe a subscriber
+    description: Someone marked as unsubscribed on a list; they stay on it, and get no more of its campaigns.
+    write: true
+    method: POST
+    path: /unsubscribe
+    body: form
+    inputs:
+      - { name: list_id, label: "The list's id (View all lists, the column ID)", required: true }
+      - { name: email, label: Email, required: true }
+    send: { list: '{{ input.list_id }}', email: '{{ input.email }}', boolean: "true" }
+    error: *unless_true
+    result: "{'unsubscribed': true}"
+    output: { unsubscribed: boolean }
+  delete_subscriber:
+    label: Delete a subscriber
+    description: Someone taken off a list altogether.
+    write: true
+    method: POST
+    path: /api/subscribers/delete.php
+    body: form
+    inputs:
+      - { name: list_id, label: "The list's id (View all lists, the column ID)", required: true }
+      - { name: email, label: Email, required: true }
+    send: { api_key: '{{ credential.api_key }}', list_id: '{{ input.list_id }}', email: '{{ input.email }}' }
+    error: *unless_true
+    result: "{'deleted': true}"
+    output: { deleted: boolean }
+  get_subscription_status:
+    label: Look up a subscriber's status
+    description: Where someone stands on a list - Subscribed, Unsubscribed, Unconfirmed, Bounced, Soft bounced or Complained.
+    method: POST
+    path: /api/subscribers/subscription-status.php
+    body: form
+    inputs:
+      - { name: list_id, label: "The list's id (View all lists, the column ID)", required: true }
+      - { name: email, label: Email, required: true }
+    send: { api_key: '{{ credential.api_key }}', list_id: '{{ input.list_id }}', email: '{{ input.email }}' }
+    error: "string(value) in ['Subscribed', 'Unsubscribed', 'Unconfirmed', 'Bounced', 'Soft bounced', 'Complained'] ? null : string(value)"
+    result: "{'status': string(value)}"
+    output: { status: text }
+  get_active_subscriber_count:
+    label: Count a list's active subscribers
+    description: How many people on a list are subscribed now.
+    method: POST
+    path: /api/subscribers/active-subscriber-count.php
+    body: form
+    inputs: [{ name: list_id, label: "The list's id (View all lists, the column ID)", required: true }]
+    send: { api_key: '{{ credential.api_key }}', list_id: '{{ input.list_id }}' }
+    error: "string(value).matches('^[0-9]+$') ? null : string(value)"
+    result: "{'count': int(string(value))}"
+    output: { count: number }
+  get_lists:
+    label: List a brand's lists
+    description: The lists of one brand, with their ids and names, as Sendy gives them.
+    method: POST
+    path: /api/lists/get-lists.php
+    body: form
+    inputs:
+      - { name: brand_id, label: "The brand's id (the Brands page, the column ID)", required: true }
+      - { name: include_hidden, label: "With the hidden lists too", kind: boolean }
+    send:
+      api_key: '{{ credential.api_key }}'
+      brand_id: '{{ input.brand_id }}'
+      include_hidden: '{{ If(IsMissing(input.include_hidden), Blank(), If((input.include_hidden = true), "yes", Blank())) }}'
+    # A refusal comes as plain words in place of the JSON.
+    error: &unless_json "type(value) == string ? value : null"
+    result: "{'lists': value}"
+    output: { lists: record }
+  get_brands:
+    label: List brands
+    description: Every brand of the installation, with its id and name, as Sendy gives them.
+    method: POST
+    path: /api/brands/get-brands.php
+    body: form
+    send: { api_key: '{{ credential.api_key }}' }
+    error: *unless_json
+    result: "{'brands': value}"
+    output: { brands: record }
+  create_campaign:
+    label: Write or send a campaign
+    description: >-
+      A campaign saved as a draft for a brand - or sent now, or at a time given, to some lists or segments. Sending
+      and scheduling need Sendy's sending cron job to be set up.
+    write: true
+    method: POST
+    path: /api/campaigns/create.php
+    body: form
+    inputs:
+      - { name: from_name, label: "The sender's name", required: true }
+      - { name: from_email, label: "The address it is sent from", required: true }
+      - { name: reply_to, label: "The address replies go to", required: true }
+      - { name: title, label: "The campaign's title, for yourself" }
+      - { name: subject, label: Subject, required: true }
+      - { name: html_text, label: "The email in HTML", required: true }
+      - { name: plain_text, label: "The email in plain text" }
+      - { name: brand_id, label: "The brand's id (needed for a draft)" }
+      - { name: send_campaign, label: "Send it (or schedule it), rather than save a draft", kind: boolean }
+      - { name: list_ids, label: "Send to these lists (their ids, with commas)" }
+      - { name: segment_ids, label: "Or to these segments (their ids, with commas)" }
+      - { name: exclude_list_ids, label: "But not to these lists (their ids, with commas)" }
+      - { name: exclude_segments_ids, label: "Nor to these segments (their ids, with commas)" }
+      - { name: schedule_date_time, label: "Send it later, such as June 15, 2027 6:05pm (minutes in fives)" }
+      - { name: schedule_timezone, label: "The time zone of that time, such as America/New_York" }
+      - { name: track_opens, label: "Note opens: 0 no, 1 yes, 2 without saying who" }
+      - { name: track_clicks, label: "Note clicks: 0 no, 1 yes, 2 without saying who" }
+      - { name: query_string, label: "Text added to every link, such as utm_source=newsletter" }
+    send:
+      api_key: '{{ credential.api_key }}'
+      from_name: '{{ input.from_name }}'
+      from_email: '{{ input.from_email }}'
+      reply_to: '{{ input.reply_to }}'
+      title: '{{ input.title }}'
+      subject: '{{ input.subject }}'
+      html_text: '{{ input.html_text }}'
+      plain_text: '{{ input.plain_text }}'
+      brand_id: '{{ input.brand_id }}'
+      send_campaign: '{{ If(IsMissing(input.send_campaign), Blank(), If((input.send_campaign = true), "1", Blank())) }}'
+      list_ids: '{{ input.list_ids }}'
+      segment_ids: '{{ input.segment_ids }}'
+      exclude_list_ids: '{{ input.exclude_list_ids }}'
+      exclude_segments_ids: '{{ input.exclude_segments_ids }}'
+      schedule_date_time: '{{ input.schedule_date_time }}'
+      schedule_timezone: '{{ input.schedule_timezone }}'
+      track_opens: '{{ input.track_opens }}'
+      track_clicks: '{{ input.track_clicks }}'
+      query_string: '{{ input.query_string }}'
+    error: "string(value).startsWith('Campaign') ? null : string(value)"
+    result: "{'result': string(value)}"
+    output: { result: text }

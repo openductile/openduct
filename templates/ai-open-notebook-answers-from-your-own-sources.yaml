@@ -1,0 +1,61 @@
+format: 2
+name: A notebook that answers from your own sources with Open Notebook
+description: >-
+  A chat page for your team, with a password, that answers questions from the documents, web pages and notes you keep
+  in Open Notebook on your own server - supplier terms, product sheets, meeting notes, research - and says which
+  sources each answer came from, by their titles, so anyone can open them and check. Ask "which supplier gives the
+  longest warranty?" and get the answer with "Sources: Nordtech terms 2026". It answers from one notebook or from all
+  of them, using the models you set as defaults in Open Notebook. Open Notebook names the sources an answer used, not
+  the page in them. The question goes to Open Notebook and the models set there; nothing else is sent to a model.
+  Needs: an Open Notebook credential called notebook (its API's address, such as http://<server>:5055, and its
+  password when one is set) and - when it is on your local network - OpenDuct started with --allow-private-network.
+category: AI
+trigger:
+  chat:
+    texts:
+      title: Ask our notebook
+      welcome: Ask a question - the answer comes from our own sources, with their titles.
+      placeholder: Which supplier gives the longest warranty?
+    origins: []
+    # Set a password of your own: the chat reads your own documents.
+    password: change-this-password
+    history: 10
+    limits: { message: 1000, per_session: 40, per_address: 120 }
+# What a test runs on: a message as this trigger gives it.
+sample:
+  message: Which supplier gives the longest warranty?
+  session: 6f1e2d3c4b5a69788796a5b4c3d2e1f0
+  history: []
+  person: {}
+steps:
+  - name: settings
+    set:
+      # Change these to your own: one notebook's id (notebook:..., from List notebooks), or empty for all of them.
+      notebook_id: '{{ "" }}'
+  - name: models
+    open_notebook: { action: get_default_models, credential: notebook }
+    retry: { attempts: 3, wait: 10s }
+  - name: answer
+    open_notebook:
+      action: ask
+      credential: notebook
+      question: "{{ value.message }}"
+      notebook_id: "{{ If(IsBlank(steps.settings.notebook_id), Blank(), steps.settings.notebook_id) }}"
+      strategy_model: "{{ steps.models.default_chat_model }}"
+      answer_model: "{{ steps.models.default_chat_model }}"
+      final_answer_model: "{{ Coalesce(steps.models.large_context_model, steps.models.default_chat_model) }}"
+    retry: { attempts: 2, wait: 10s }
+  - name: sources
+    open_notebook: { action: list_sources, credential: notebook, notebook_id: "{{ If(IsBlank(steps.settings.notebook_id), Blank(), steps.settings.notebook_id) }}" }
+    retry: { attempts: 3, wait: 10s }
+  # The formula shapes the answer: the source ids it names become their titles.
+  - name: shaped
+    set:
+      text: >-
+        {{ With({ said: Coalesce(steps.answer.answer, "") },
+        trim(regex_replace(said, "[ ]*\[(source|note|source_insight):[^\]]+\]", "")) &
+        With({ used: Filter(Coalesce(steps.sources, []), contains(said, id)) },
+        If(CountRows(used) = 0, "", Char(10) & Char(10) & "Sources: " & Concat(used, title, "; ")))) }}
+  - name: reply
+    respond:
+      body: { text: '{{ If(IsBlank(steps.shaped.text), "No answer was found in the sources.", steps.shaped.text) }}' }

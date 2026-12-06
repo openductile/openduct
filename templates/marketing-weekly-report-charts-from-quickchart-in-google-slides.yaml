@@ -1,0 +1,87 @@
+format: 2
+name: Charts for your weekly report made with QuickChart and put in Google Slides
+description: >-
+  Every Monday morning your weekly figures - kept a row a week in a Google Sheet - become this week's report deck:
+  a copy of your Google Slides template, with a line chart of revenue over the last 12 weeks and a bar chart of
+  orders, drawn by QuickChart, put where the template says [revenue chart] and [orders chart], and the week's
+  numbers and their change from the week before written where it says [week], [revenue], [revenue change], [orders]
+  and [orders change]. The deck is ready to present or share without anyone pasting a chart. Nothing is sent to a
+  model. Needs: a Google Sheets sign-in called sheets (a sheet named Weekly: Week, Revenue, Orders), a Google Slides
+  sign-in called slides, and a QuickChart credential called quickchart (an empty one works on the free plan).
+category: Marketing
+trigger:
+  schedule: { every: week, on: [monday], at: "07:30", timezone: Europe/London }
+sample:
+  scheduled_at: "2026-12-07T07:30:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the figures' spreadsheet, the template deck, the folder reports go in, the currency.
+      spreadsheet: '{{ "your-spreadsheet-id" }}'
+      template: '{{ "your-template-presentation-id" }}'
+      folder: '{{ "your-reports-folder-id" }}'
+      currency: '{{ "EUR" }}'
+  - name: sheet
+    google_sheets: { action: read_rows, credential: sheets, spreadsheet_id: "{{ steps.settings.spreadsheet }}", range: "Weekly!A1:C200" }
+    retry: { attempts: 3, wait: 30s }
+  # The rows under the header, as numbers: the last 12 weeks.
+  - name: weeks
+    set:
+      list: >-
+        {{ LastN(ForAll(Filter(Coalesce(steps.sheet, []), And(CountRows(Value) >= 3, Not(IsBlank(Index(Value, 1))), Lower(Index(Value, 1)) <> "week")) As r,
+        { week: Text(Index(r, 1)), revenue: Coalesce(Value(Substitute(Text(Index(r, 2)), ",", "")), 0), orders: Coalesce(Value(Text(Index(r, 3))), 0) }), 12) }}
+  - where: "{{ CountRows(steps.weeks.list) >= 2 }}"
+  - name: now
+    set:
+      this: "{{ Last(steps.weeks.list) }}"
+      before: "{{ Index(steps.weeks.list, CountRows(steps.weeks.list) - 1) }}"
+  - name: revenue_chart
+    quickchart:
+      action: create_chart_link
+      credential: quickchart
+      width: 900
+      height: 420
+      background_color: white
+      chart: >-
+        {{ { type: "line", data: { labels: ForAll(steps.weeks.list As w, w.week),
+        datasets: [{ label: "Revenue (" & steps.settings.currency & ")", data: ForAll(steps.weeks.list As w, w.revenue), borderColor: "#0b5fbf", fill: false }] },
+        options: { legend: { display: false }, title: { display: true, text: "Revenue, last 12 weeks" } } } }}
+    retry: { attempts: 3, wait: 30s }
+  - name: orders_chart
+    quickchart:
+      action: create_chart_link
+      credential: quickchart
+      width: 900
+      height: 420
+      background_color: white
+      chart: >-
+        {{ { type: "bar", data: { labels: ForAll(steps.weeks.list As w, w.week),
+        datasets: [{ label: "Orders", data: ForAll(steps.weeks.list As w, w.orders), backgroundColor: "#12864a" }] },
+        options: { legend: { display: false }, title: { display: true, text: "Orders, last 12 weeks" } } } }}
+    retry: { attempts: 3, wait: 30s }
+  - name: deck
+    google_slides:
+      action: copy_presentation
+      credential: slides
+      presentation: "{{ steps.settings.template }}"
+      name: '{{ "Weekly report - " & steps.now.this.week }}'
+      folder_id: "{{ steps.settings.folder }}"
+    retry: { attempts: 3, wait: 30s }
+  - name: numbers
+    google_slides:
+      action: fill_placeholders
+      credential: slides
+      presentation: "{{ steps.deck.id }}"
+      values: >-
+        {{ { "[week]": steps.now.this.week,
+        "[revenue]": Text(steps.now.this.revenue, "#,##0") & " " & steps.settings.currency,
+        "[revenue change]": If(steps.now.before.revenue = 0, "-", If(steps.now.this.revenue >= steps.now.before.revenue, "+", "") & Text((steps.now.this.revenue - steps.now.before.revenue) / steps.now.before.revenue * 100, "0.0") & "%"),
+        "[orders]": Text(steps.now.this.orders, "#,##0"),
+        "[orders change]": If(steps.now.before.orders = 0, "-", If(steps.now.this.orders >= steps.now.before.orders, "+", "") & Text((steps.now.this.orders - steps.now.before.orders) / steps.now.before.orders * 100, "0.0") & "%") } }}
+    retry: { attempts: 3, wait: 30s }
+  - name: revenue_picture
+    google_slides: { action: replace_with_picture, credential: slides, presentation: "{{ steps.deck.id }}", find: "[revenue chart]", picture_url: "{{ steps.revenue_chart.url }}" }
+    retry: { attempts: 3, wait: 30s }
+  - name: orders_picture
+    google_slides: { action: replace_with_picture, credential: slides, presentation: "{{ steps.deck.id }}", find: "[orders chart]", picture_url: "{{ steps.orders_chart.url }}" }
+    retry: { attempts: 3, wait: 30s }

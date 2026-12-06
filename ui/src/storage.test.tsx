@@ -39,7 +39,7 @@ describe("storage", () => {
     for (const kind of ["storage", "compress", "redis"]) expect(KINDS.some((k) => k.kind === kind)).toBe(true);
     expect(TAKES.storage).toEqual(["sftp", "ftp", "s3", "azure_blob", "gcs", "dropbox", "box", "box_token", "microsoft_365", "google_drive"]); // storage places
     expect(TAKES.redis).toEqual(["redis"]);
-    expect(fresh("storage", new Set())).toEqual({ name: "storage_1", storage: { action: "list", credential: "", path: "in" } });
+    expect(fresh("storage", new Set())).toEqual({ name: "storage_1", storage: { action: "list", credential: "", path: "in" } , retry: { attempts: 3, wait: "5s" } });
     expect(summaryOf("storage", { storage: { action: "read", credential: "partner", path: "in/orders.csv" } })).toBe("read in/orders.csv - partner");
     expect(summaryOf("storage", { storage: { action: "list", root: "inbox" } })).toBe("list the top - folder inbox");
     expect(summaryOf("compress", { compress: { action: "pack", format: "zip", name: "all.zip" } })).toBe("pack zip all.zip");

@@ -1,0 +1,101 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# CrowdSec: written by hand from the Local API's description, https://github.com/crowdsecurity/crowdsec/blob/master/pkg/models/localapi_swagger.yaml
+# (version 1.0.0, read 2026-12-04), with the HTTP notification plugin's page,
+# https://docs.crowdsec.net/docs/local_api/notification_plugins/http: a bouncer's key in X-Api-Key; GET /v1/decisions
+# (ip, range, scope, value, type, origins, scenarios_containing, scenarios_not_containing; answered a list of
+# decisions {id, uuid, origin, type, scope, value, duration, until, scenario, simulated}, or null for none); GET
+# /v1/decisions/stream (startup, scopes, origins...; answered {new, deleted}); the HTTP plugin posts a list of alerts
+# (scenario, message, source {scope, value, ip, range, as_name, cn}, decisions, events_count, start_at, stop_at...)
+# with the headers its configuration names.
+format: 2
+app: crowdsec
+name: CrowdSec
+category: security
+description: "Your own CrowdSec's decisions - the addresses it bans or challenges, why and until when - looked up or taken as they change, and a run for each new decision or each alert it sends."
+docs: https://docs.crowdsec.net/docs/local_api/intro
+base_url_field: address
+sign_in:
+  - id: crowdsec
+    label: "Your CrowdSec Local API's address and a bouncer key"
+    fields:
+      - { name: address, label: "The Local API's address, such as http://crowdsec.home.example:8080" }
+      - { name: api_key, label: "A bouncer key for the workflows alone (cscli bouncers add openduct)", secret: true }
+      - { name: webhook_token, label: "For alerts: a token of your own, which the HTTP plugin sends in X-OpenDuct-Token", secret: true }
+    headers: { X-Api-Key: "{{ credential.api_key }}" }
+# The Local API refuses with {message, errors}.
+error: "status >= 400 ? (type(value) == map && has(value.message) ? value.message : (type(value) == string && size(value) > 0 && size(value) < 300 ? value : null)) : null"
+actions:
+  list_decisions:
+    label: Find decisions
+    description: "The active decisions - bans, captchas - for an address, a range, a scope and value, of a type, from some origins (crowdsec for your own, cscli for those made by hand, CAPI or lists for the community's) or scenarios; each with its scenario, how long it lasts and until when."
+    method: GET
+    path: /v1/decisions
+    inputs:
+      - { name: ip, label: "For this IP address (and the ranges that hold it)" }
+      - { name: range, label: "Or for this range (192.0.2.0/24)" }
+      - { name: scope, label: "Or of this scope (Ip, Range, Country, AS...) with the value below" }
+      - { name: value, label: "The value in that scope" }
+      - { name: type, label: "Of this type: ban, captcha..." }
+      - { name: origins, label: "From these origins, separated by commas: crowdsec, cscli, CAPI, lists, cscli-import, appsec" }
+      - { name: scenarios, label: "Whose scenario holds one of these words, separated by commas (ssh, http)" }
+    query:
+      ip: "{{ input.ip }}"
+      range: "{{ input.range }}"
+      scope: "{{ input.scope }}"
+      value: "{{ input.value }}"
+      type: "{{ input.type }}"
+      origins: "{{ input.origins }}"
+      scenarios_containing: "{{ input.scenarios }}"
+    items: "value == null ? [] : value"
+    output: &decision { id: number, uuid: text, origin: text, type: text, scope: text, value: text, duration: text, until: text, scenario: text, simulated: boolean }
+  get_changes:
+    label: Decisions added and removed
+    description: "What changed since this bouncer key last asked - the decisions added (new) and those that ended or were removed (deleted) - or, from the start, every active one; as a firewall would ask, to stay in step."
+    method: GET
+    path: /v1/decisions/stream
+    inputs:
+      - { name: from_start, label: "Every active decision, not only what changed", kind: boolean }
+      - { name: origins, label: "From these origins, separated by commas: crowdsec, cscli, CAPI, lists" }
+      - { name: scopes, label: "Of these scopes, separated by commas (ip, range; ip when empty)" }
+    query:
+      startup: '{{ If(input.from_start = true, "true", Blank()) }}'
+      origins: "{{ input.origins }}"
+      scopes: "{{ input.scopes }}"
+    result: "{'new': has(value.new) && value.new != null ? value.new : [], 'deleted': has(value.deleted) && value.deleted != null ? value.deleted : []}"
+    output: { new: list, deleted: list }
+triggers:
+  new_decision:
+    label: A new decision
+    description: >-
+      Each new decision of your CrowdSec - your own engine's and those made by hand, by default; or of the origins
+      named - asked for every minute: the address or range, the scenario that caught it, its type (ban, captcha), how
+      long it lasts and until when.
+    inputs:
+      - { name: origins, label: "From these origins, separated by commas", description: "crowdsec,cscli when empty (your own and those made by hand)" }
+      - { name: scenarios, label: "Only scenarios holding one of these words, separated by commas" }
+    poll:
+      method: GET
+      path: /v1/decisions
+      query:
+        origins: '{{ Coalesce(input.origins, "crowdsec,cscli") }}'
+        scenarios_containing: "{{ input.scenarios }}"
+      items: "value == null ? [] : value"
+      id: string(item.id)
+      every: 1m
+  alert:
+    label: An alert
+    description: >-
+      Each alert your CrowdSec sends through its HTTP notification plugin, as it happens: the scenario, the message,
+      the source (scope, value, ip, range, country, AS), the events counted, when it started and stopped, and the
+      decisions taken. The plugin sends the alerts of a moment together; each is a run of its own.
+    webhook:
+      signature: { header: x-openduct-token, algorithm: token }
+      secret: webhook_token
+      id: "type(value) == list ? value.map(a, (has(a.uuid) ? a.uuid : '') + '/' + a.scenario + '/' + a.start_at + '/' + (has(a.source) ? a.source.value : '')).join(',') : ''"
+      events: "type(value) == list ? value : [value]"
+      setup: >-
+        On the CrowdSec server, in /etc/crowdsec/notifications/http.yaml: the workflow's address as url, method POST,
+        the default format (the alerts as JSON), and under headers X-OpenDuct-Token with the credential's webhook token
+        and Content-Type application/json. Then name http_default under notifications in /etc/crowdsec/profiles.yaml and restart
+        CrowdSec; cscli notifications test http_default sends a test alert.

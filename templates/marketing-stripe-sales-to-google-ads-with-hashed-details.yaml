@@ -1,0 +1,59 @@
+format: 2
+name: Send Stripe sales to Google Ads as conversions, with the email and phone hashed
+description: >-
+  Each paid Stripe checkout is told to Google Ads as an offline conversion - the conversion action, when, its value
+  and the order - so Ads learns which clicks became sales. The customer is matched by the ad click's gclid when your
+  checkout kept it, and otherwise by enhanced conversions: the email and phone are normalised as Google asks (lower
+  case, no spaces, Gmail dots removed, phone in +country form) and SHA-256 hashed here, so only hashes leave your
+  system. Nothing else about the customer is sent. Nothing is sent to a model. Needs: a Stripe credential called
+  stripe, and a Google Ads sign-in called google_ads; your developer token and conversion action in settings.
+category: Marketing
+trigger:
+  stripe: { when: event, credential: stripe, events: checkout.session.completed }
+# What a test runs on: an event as Stripe sends it.
+sample:
+  id: evt_1QfA2b3C4d5E6f7G
+  type: checkout.session.completed
+  data:
+    object:
+      id: cs_live_a1B2c3D4e5F6
+      created: 1796461200
+      currency: eur
+      amount_total: 26490
+      payment_status: paid
+      customer_details: { email: " Ana.Berg@Example.com", phone: "+49 40 5550182" }
+      metadata: { order: WEB-10442, gclid: "" }
+steps:
+  - name: settings
+    set:
+      # Change these to your own (the developer token sits here until a sign-in can carry it).
+      customer_id: '{{ "123-456-7890" }}'
+      conversion_action: '{{ "customers/1234567890/conversionActions/987654321" }}'
+      developer_token: '{{ "your-developer-token" }}'
+  - where: '{{ data.object.payment_status = "paid" }}'
+  - name: who
+    set:
+      email: >-
+        {{ If(IsMatch(Lower(Trim(Coalesce(data.object.customer_details.email, ""))), ".*@(gmail|googlemail)[.]com"),
+        Substitute(regex_extract(Lower(Trim(data.object.customer_details.email)), "^([^@]+)@", 1), ".", "") & "@gmail.com",
+        Lower(Trim(Coalesce(data.object.customer_details.email, "")))) }}
+      phone: '{{ regex_replace(Coalesce(data.object.customer_details.phone, ""), "[^0-9+]", "") }}'
+      gclid: '{{ Trim(Coalesce(data.object.metadata.gclid, "")) }}'
+  - name: conversion
+    set:
+      one: >-
+        {{ Patch({ conversionAction: steps.settings.conversion_action,
+        conversionDateTime: format_time(from_unix(data.object.created), "%Y-%m-%d %H:%M:%S+00:00"),
+        conversionValue: data.object.amount_total / 100, currencyCode: Upper(data.object.currency),
+        orderId: Coalesce(data.object.metadata.order, data.object.id) },
+        If(IsBlank(steps.who.gclid), { userIdentifiers: Filter([If(IsBlank(steps.who.email), Blank(), { hashedEmail: sha256(steps.who.email) }),
+        If(starts_with(steps.who.phone, "+"), { hashedPhoneNumber: sha256(steps.who.phone) }, Blank())], Not(IsBlank(Value))) },
+        { gclid: steps.who.gclid })) }}
+  - name: sent
+    google_ads:
+      action: upload_click_conversions
+      credential: google_ads
+      customer_id: "{{ steps.settings.customer_id }}"
+      developer_token: "{{ steps.settings.developer_token }}"
+      conversions: "{{ [steps.conversion.one] }}"
+    retry: { attempts: 3, wait: 1m }

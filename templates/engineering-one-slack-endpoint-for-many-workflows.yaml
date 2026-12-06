@@ -1,0 +1,56 @@
+format: 2
+name: Take every Slack message on one address and hand each to the workflow it is for
+description: >-
+  Slack's Events API sends every message in your workspace to one address; this workflow is that address. Each
+  message is read once - who sent it, where, and what it asks - and handed on to a topic other workflows start on:
+  orders talk to chat.orders, "@ops" and incidents to chat.ops, expense questions to chat.finance, and the rest
+  nowhere. Adding a new workflow is a new rule here, not another Slack app with its own address and secret. Bots and
+  edits are left out. Nothing is sent to a model. Needs: a Slack credential called slack with the app's signing
+  secret (set the app's Event Subscriptions URL to this workflow's address, with message.channels).
+category: Engineering
+trigger:
+  slack: { when: message, credential: slack }
+# What a test runs on: an event as Slack sends it.
+sample:
+  type: event_callback
+  team_id: T01EXAMPLE
+  event:
+    type: message
+    channel: C05ORDERS
+    user: U04ABC123
+    text: "Order 10442 for Harbour Home is stuck in packing - can someone look?"
+    ts: "1796461200.001200"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: channel ids (from each channel's details) and the words that send a message on.
+      orders_channels: '{{ ["C05ORDERS"] }}'
+  - name: message
+    set:
+      source: '{{ Lower(Coalesce(event.type, "")) }}'
+      text: '{{ Coalesce(event.text, "") }}'
+      words: '{{ Lower(Coalesce(event.text, "")) }}'
+      channel: '{{ Coalesce(event.channel, "") }}'
+      sender: '{{ Coalesce(event.user, "") }}'
+      human: '{{ And(IsBlank(event.bot_id), IsBlank(event.subtype), Not(IsBlank(event.user))) }}'
+  - where: '{{ And(steps.message.source = "message", steps.message.human) }}'
+  - name: envelope
+    set:
+      value: >-
+        {{ { channel: steps.message.channel, sender: steps.message.sender, text: steps.message.text, ts: event.ts,
+        thread: Coalesce(event.thread_ts, event.ts), team: team_id } }}
+  - name: handed
+    switch:
+      cases:
+        - label: orders
+          when: '{{ Or(CountRows(Filter(steps.settings.orders_channels, Value = steps.message.channel)) > 0, IsMatch(steps.message.words, ".*\border\s*#?\d{3,}.*")) }}'
+          steps:
+            - topic: { name: chat.orders, key: "{{ steps.message.channel }}", value: "{{ steps.envelope.value }}" }
+        - label: ops
+          when: '{{ IsMatch(steps.message.words, ".*(@ops|incident|outage|is down|500 error).*") }}'
+          steps:
+            - topic: { name: chat.ops, key: "{{ steps.message.channel }}", value: "{{ steps.envelope.value }}" }
+        - label: finance
+          when: '{{ IsMatch(steps.message.words, ".*(expense|receipt|reimburse|invoice).*") }}'
+          steps:
+            - topic: { name: chat.finance, key: "{{ steps.message.channel }}", value: "{{ steps.envelope.value }}" }

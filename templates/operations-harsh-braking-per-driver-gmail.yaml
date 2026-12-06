@@ -1,0 +1,63 @@
+format: 2
+name: Email the fleet manager each driver's harsh braking when the vehicle is switched off
+description: >-
+  For fleets whose telematics gateways post CAN-bus events to a webhook. Each deceleration harder than 4.5 m/s² is
+  kept, with where and how fast; when the vehicle's ignition goes off, the fleet manager gets one email with that
+  driver's harsh-braking events of the shift - time, speed and a map link for each - and the kept events are cleared.
+  A shift without one sends nothing. Needs: a data table called harsh_braking (columns vehicle, driver, at, speed_kmh,
+  accel_ms2, lat, lon), and a Gmail sign-in called gmail. Point your gateway's events at the workflow's address.
+category: Operations
+trigger:
+  webhook: {}
+# What a test runs on: one harsh deceleration as a gateway posts it.
+sample:
+  type: decel
+  vehicle: VAN-07
+  driver: Priya Natarajan
+  accel_ms2: -5.8
+  speed_kmh: 62
+  lat: 52.5163
+  lon: 13.3777
+  at: "2026-12-03T14:22:41Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own.
+      send_to: '{{ "fleet.manager@example.com" }}'
+      timezone: '{{ "Europe/Berlin" }}'
+  - name: harsh
+    if:
+      # A deceleration harder than 4.5 m/s²: kept for the shift's email.
+      when: '{{ And(type = "decel", accel_ms2 < -4.5) }}'
+      then:
+        - name: keep
+          table:
+            name: harsh_braking
+            action: insert
+            row: { vehicle: "{{ vehicle }}", driver: "{{ driver }}", at: "{{ at }}", speed_kmh: "{{ speed_kmh }}",
+                   accel_ms2: "{{ accel_ms2 }}", lat: "{{ lat }}", lon: "{{ lon }}" }
+  - name: shift_over
+    if:
+      when: '{{ type = "ignition_off" }}'
+      then:
+        - name: events
+          table: { name: harsh_braking, action: get, where: { vehicle: "{{ vehicle }}" }, sort: at, limit: 500 }
+        - name: any
+          if:
+            when: "{{ CountRows(steps.events) > 0 }}"
+            then:
+              - name: email
+                gmail:
+                  action: send_email
+                  credential: gmail
+                  to: "{{ steps.settings.send_to }}"
+                  subject: '{{ "Harsh braking: " & driver & " in " & vehicle & ", " & CountRows(steps.events) & " times" }}'
+                  text: >-
+                    {{ driver & " braked harder than 4.5 m/s² " & CountRows(steps.events) & " times in " & vehicle &
+                    " this shift (hardest " & Min(steps.events, accel_ms2) & " m/s²):" & Char(10) & Char(10) &
+                    Concat(steps.events, format_time(at, "%H:%M", steps.settings.timezone) & " at " & speed_kmh &
+                      " km/h, " & accel_ms2 & " m/s² - https://www.openstreetmap.org/?mlat=" & lat & "&mlon=" & lon,
+                      Char(10)) }}
+                retry: { attempts: 3, wait: 30s }
+              - name: clear
+                table: { name: harsh_braking, action: delete, where: { vehicle: "{{ vehicle }}" } }

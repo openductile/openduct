@@ -1,0 +1,62 @@
+format: 2
+name: Hold GitHub issues that are missing what you need, and ask for it
+description: >-
+  Each new issue in your repository (delivered by GitHub, its signature checked by the trigger) is checked for what
+  your team needs before anyone works on it: steps to reproduce, what was expected, the version, and the logs for a
+  crash. One that has it all goes on as usual. One that does not gets a "needs info" label and a friendly comment
+  listing exactly what is missing, and is kept in a review list - so nothing is lost, the reporter knows what to add,
+  and nobody spends time on a guess. Issues from your own team are left alone. Nothing is sent to a model. Needs: a
+  GitHub credential called github (issues: read and write; webhooks for the repository).
+category: Engineering
+trigger:
+  github: { when: new_issue, credential: github, owner: harbour-home, repo: shop }
+# What a test runs on: a new issue as GitHub sends it.
+sample:
+  action: opened
+  issue:
+    number: 418
+    title: Checkout crashes
+    html_url: https://github.com/harbour-home/shop/issues/418
+    body: "When I click pay the page goes white.\n\nExpected: the payment page.\n"
+    user: { login: ana-berg }
+    author_association: NONE
+    labels: []
+steps:
+  - name: settings
+    set:
+      # Change these to your own: what an issue must say, and who counts as your team.
+      team: '{{ ["OWNER", "MEMBER", "COLLABORATOR"] }}'
+  - where: "{{ CountRows(Filter(steps.settings.team, Value = issue.author_association)) = 0 }}"
+  - name: check
+    javascript: |
+      const b = (value.issue.body || "").toLowerCase(), t = (value.issue.title || "").toLowerCase();
+      const missing = [];
+      if (!/(steps to reproduce|to reproduce|steps:|1\.\s)/.test(b)) missing.push("the steps to make it happen again");
+      if (!/(expected|should)/.test(b)) missing.push("what you expected to happen");
+      if (!/(version|v\d+\.\d+|\b\d+\.\d+\.\d+\b)/.test(b)) missing.push("the version you are on");
+      if (/(crash|error|exception|white|500)/.test(b + " " + t) && !/(```|log|stack|trace)/.test(b)) missing.push("the error or log it shows");
+      return { ok: missing.length === 0, missing };
+  - where: "{{ Not(steps.check.ok) }}"
+  - name: labelled
+    github: { action: add_labels, credential: github, owner: harbour-home, repo: shop, number: "{{ issue.number }}", labels: '{{ ["needs info"] }}' }
+    retry: { attempts: 3, wait: 30s }
+  - name: asked
+    github:
+      action: comment_on_issue
+      credential: github
+      owner: harbour-home
+      repo: shop
+      number: "{{ issue.number }}"
+      body: >-
+        {{ "Thank you for reporting this, @" & issue.user.login & ". To look into it we need a little more:" & Char(10) &
+        Concat(steps.check.missing, "- " & Value, Char(10)) & Char(10) & Char(10) & "Please add these to the issue and we will pick it up." }}
+    retry: { attempts: 3, wait: 30s }
+  - name: review
+    table:
+      name: issues_for_review
+      action: insert
+      row:
+        number: "{{ issue.number }}"
+        title: "{{ issue.title }}"
+        link: "{{ issue.html_url }}"
+        missing: '{{ Concat(steps.check.missing, Value, "; ") }}'

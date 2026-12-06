@@ -1,0 +1,59 @@
+format: 2
+name: Turn a Mealie recipe into a Todoist shopping list
+description: >-
+  Pick "Shopping list" in a recipe's menu in Mealie, and Todoist gets a task "Shop for Pasta Fagioli (4 servings)"
+  with one sub-task for each ingredient - "400 g cannellini beans, drained", "2 carrot", "1 l vegetable stock" - to tick off in
+  the shop, on anyone's phone that shares the project. Ingredients Mealie has parsed are written as amount, unit and
+  food, with the recipe's note on each line kept beside it; ones it has not parsed come over as written. The recipe is
+  read back from Mealie by its name in the address, so what lands in Todoist is what the recipe holds now. Nothing is
+  sent to a model. Needs: a Mealie credential called mealie (its address, an API token and an action token of your
+  choice), a Mealie Recipe Action of type post (household settings → Recipe Actions) whose address is this workflow's
+  followed by ?token=<the action token>, and a Todoist credential called todoist.
+category: Productivity
+trigger:
+  mealie: { when: recipe_sent, credential: mealie }
+# What a test runs on: a recipe as Mealie's Recipe Action sends it.
+sample:
+  id: 1f2e3d4c-5b6a-4987-8c6d-5e4f3a2b1c0d
+  name: Pasta Fagioli
+  slug: pasta-fagioli
+  recipe_servings: 4
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the Todoist project the list goes to (its id; the Inbox when empty) and a label.
+      project_id: '{{ "2203306141" }}'
+      label: '{{ "groceries" }}'
+  - name: recipe
+    mealie: { action: get_recipe, credential: mealie, slug: "{{ value.slug }}" }
+    retry: { attempts: 3, wait: 30s }
+  # One line for each ingredient: amount, unit and food when Mealie has parsed it, the line as written when not.
+  - name: lines
+    set:
+      list: >-
+        {{ filter(map(coalesce(steps.recipe.recipeIngredient, []), i -> If(IsBlank(i.food.name), trim(coalesce(i.display, i.note, "")),
+             trim(If(coalesce(i.quantity, 0) > 0, Text(i.quantity) & " ", "") & If(IsBlank(i.unit), "", coalesce(i.unit.abbreviation, i.unit.name) & " ") & i.food.name &
+               If(IsBlank(trim(i.note)), "", ", " & trim(i.note))))),
+           l -> Not(IsBlank(l))) }}
+  - where: "{{ CountRows(steps.lines.list) > 0 }}"
+  - name: list
+    todoist:
+      action: create_task
+      credential: todoist
+      content: '{{ "Shop for " & steps.recipe.name & If(coalesce(steps.recipe.recipeServings, 0) > 0, " (" & Text(steps.recipe.recipeServings) & " servings)", "") }}'
+      project_id: "{{ steps.settings.project_id }}"
+      labels: "{{ steps.settings.label }}"
+    retry: { attempts: 3, wait: 30s }
+  - name: ingredients
+    for_each:
+      items: "{{ steps.lines.list }}"
+      steps:
+        - name: ingredient
+          todoist:
+            action: create_task
+            credential: todoist
+            content: "{{ item }}"
+            parent_id: "{{ steps.list.id }}"
+            project_id: "{{ steps.settings.project_id }}"
+            labels: "{{ steps.settings.label }}"
+          retry: { attempts: 3, wait: 30s }

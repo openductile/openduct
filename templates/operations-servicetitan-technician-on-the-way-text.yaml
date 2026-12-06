@@ -1,0 +1,69 @@
+format: 2
+name: Text the customer when a ServiceTitan technician is on the way
+description: >-
+  For plumbing, HVAC and electrical firms: the moment a technician is dispatched in ServiceTitan, the customer gets a
+  text - "Hi Ana, Bo from Harbour Plumbing is on the way, arriving by 15:00." - so they are home and the door is
+  open, and fewer calls come in asking where the technician is. The arrival time is the end of the appointment's
+  arrival window, or - when it has none, or it has passed - now plus the time a drive usually takes (set below). The text goes to the
+  customer's mobile number, and never to a number that has opted out of texts in ServiceTitan; a note on the job
+  says it was sent. Nothing is sent to a model. Needs: a ServiceTitan credential called servicetitan and a Twilio
+  credential called twilio, with your Twilio number below.
+category: Operations
+trigger:
+  servicetitan: { when: appointment_dispatched, credential: servicetitan, every: 2m }
+# What a test runs on: an appointment as the trigger gives it.
+sample:
+  id: 71200002
+  jobId: 61200006
+  customerId: 3300001
+  appointmentNumber: "61200006-1"
+  start: "2026-12-04T22:00:00Z"
+  end: "2026-12-05T00:00:00Z"
+  arrivalWindowStart: "2026-12-04T22:00:00Z"
+  arrivalWindowEnd: "2026-12-04T23:00:00Z"
+  status: Dispatched
+  modifiedOn: "2026-12-04T21:58:10Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: your business's name, your Twilio number, your time zone, and how long a drive
+      # usually takes, for an appointment with no arrival window (or one already passed).
+      business: '{{ "Harbour Plumbing" }}'
+      from: '{{ "+15550100099" }}'
+      timezone: '{{ "America/Los_Angeles" }}'
+      eta_minutes: "{{ 45 }}"
+  - name: crew
+    servicetitan: { action: list_assignments, credential: servicetitan, appointment_ids: "{{ id }}" }
+    retry: { attempts: 3, wait: 30s }
+  - name: customer
+    servicetitan: { action: get_customer, credential: servicetitan, customer_id: "{{ customerId }}" }
+    retry: { attempts: 3, wait: 30s }
+  - name: contacts
+    servicetitan: { action: list_customer_contacts, credential: servicetitan, customer_id: "{{ customerId }}" }
+    retry: { attempts: 3, wait: 30s }
+  # A mobile number that takes texts.
+  - name: phone
+    set:
+      to: >-
+        {{ First(Filter(Coalesce(steps.contacts, []) As c, And(c.type = "MobilePhone",
+          Not(Coalesce(c.phoneSettings.doNotText, false))))).value }}
+  - where: '{{ Not(IsBlank(steps.phone.to)) }}'
+  - name: message
+    set:
+      text: >-
+        {{ concat("Hi ", If(steps.customer.type = "Commercial", "there", first(split(trim(steps.customer.name), " "))), ", ",
+          Coalesce(first(split(trim(First(Filter(Coalesce(steps.crew, []) As a, a.active)).technicianName), " ")), "your technician"),
+          " from ", steps.settings.business, " is on the way, arriving by ",
+          format_time(If(Or(IsBlank(arrivalWindowEnd), parse_time(Coalesce(arrivalWindowEnd, "2000-01-01T00:00:00Z")) < Now()),
+            add_time(Now(), steps.settings.eta_minutes, "minutes"), parse_time(arrivalWindowEnd)), "%H:%M", steps.settings.timezone),
+          ".") }}
+  - name: texted
+    twilio: { action: send_sms, credential: twilio, to: "{{ steps.phone.to }}", from: "{{ steps.settings.from }}", text: "{{ steps.message.text }}" }
+    retry: { attempts: 3, wait: 30s }
+  - name: noted
+    servicetitan:
+      action: add_job_note
+      credential: servicetitan
+      job_id: "{{ jobId }}"
+      text: '{{ "On-the-way text sent to the customer at " & format_time(Now(), "%H:%M", steps.settings.timezone) & ": " & steps.message.text }}'
+    retry: { attempts: 3, wait: 30s }

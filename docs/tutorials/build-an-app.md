@@ -26,6 +26,7 @@ ntfy's [publishing API](https://docs.ntfy.sh/publish/) takes a JSON message post
 token. That is all the definition says:
 
 ```yaml
+format: 2
 app: ntfy
 name: ntfy
 category: messaging
@@ -41,7 +42,7 @@ sign_in:
       - { name: token, label: "The access token (tk_...)", secret: true }
       - { name: server, label: "Your own server (ntfy.sh when empty)", optional: true }
     headers:
-      Authorization: "Bearer {{ credential.token }}"
+      Authorization: 'Bearer {{ credential.token }}'
 error: value.error                # what a refusal says, read from ntfy's answer
 default_action: send
 actions:
@@ -57,15 +58,15 @@ actions:
       - { name: priority, label: "1 (least) to 5 (most urgent); 3 when empty", kind: number }
       - { name: click, label: An address to open when it is tapped }
     send:
-      topic: "{{ input.topic }}"
-      message: "{{ input.message }}"
-      title: "{{ input.title }}"
-      priority: "{{ input.priority == null ? null : int(input.priority) }}"
-      click: "{{ input.click }}"
+      topic: '{{ input.topic }}'
+      message: '{{ input.message }}'
+      title: '{{ input.title }}'
+      priority: '{{ If(input.priority = Blank(), Blank(), Value(input.priority)) }}'
+      click: '{{ input.click }}'
 ```
 
 - Each **input** becomes a box in the studio's form, labelled as written here.
-- **Templates** (`{{ }}`) and expressions are [CEL](../expressions.md): `input` is the step's inputs, `credential`
+- **A field is text, with formulas between `{{` and `}}`** (`format: 2` says so): in one, `input` is the step's inputs, `credential`
   the credential's fields. An input left empty is left out of the body.
 - An app that lists things adds `items` and `next` to read page after page; one signed in at the vendor adds
   `oauth2`. Both are in [docs/apps.md](../apps.md#the-definition).
@@ -156,7 +157,7 @@ openduct start --data-dir ./data --apps-dir examples/apps
 
 The app is a step like any other, its form made from the definition:
 
-![Add a step: the ntfy app found by its name](../images/tutorials/11-add-step.png)
+![Add a step: search for the app by its name](../images/tutorials/11-add-step.png)
 
 Add an **ntfy** credential with your token under Credentials, then the step: a topic, and a message such as
 `New order {{ value.id }}: {{ value.total }}`. Test it - the request shows, nothing is sent - and turn the workflow on.

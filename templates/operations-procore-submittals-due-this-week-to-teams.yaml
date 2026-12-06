@@ -1,0 +1,75 @@
+format: 2
+name: Warn the team about Procore submittals due this week in Microsoft Teams
+description: >-
+  Each Monday at 7, the open submittals of your active Procore projects that are due in the next seven days - and
+  those already overdue - are posted to a Microsoft Teams channel, project by project: the number, the title, the day
+  it is due, the contractor responsible and who has the ball now, overdue ones first and marked. The site and the
+  office start the week knowing which shop drawings and samples must come in before materials can be ordered, without
+  opening each project's log. Closed submittals are left out, and when nothing is due the channel gets no message.
+  Nothing is sent to a model. Needs: a Procore credential called procore, and a Microsoft Teams credential called
+  teams.
+category: Operations
+trigger:
+  schedule: { every: week, on: [monday], at: "07:00", timezone: America/Chicago }
+# What a test runs on: an event as this trigger gives it.
+sample:
+  scheduled_at: '2026-12-07T13:00:00Z'
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the Teams team and channel, how many days ahead count as this week, and the time
+      # zone of "today".
+      team_id: '{{ "fbe2bf47-16c8-47cf-b4a5-4b9b187c508b" }}'
+      channel_id: '{{ "19:4a95f7d8db4c4e7fae857bcebe0623e6@thread.tacv2" }}'
+      days_ahead: "{{ 7 }}"
+      zone: '{{ "America/Chicago" }}'
+  - name: days
+    set:
+      today: '{{ format_time(Now(), "%Y-%m-%d", steps.settings.zone) }}'
+      until: '{{ format_time(add_time(Now(), steps.settings.days_ahead, "days"), "%Y-%m-%d", steps.settings.zone) }}'
+  - name: projects
+    procore: { action: list_projects, credential: procore }
+    retry: { attempts: 3, wait: 30s }
+  - name: each_project
+    for_each:
+      items: "{{ Coalesce(steps.projects, []) }}"
+      steps:
+        - name: submittals
+          procore: { action: list_submittals, credential: procore, project_id: "{{ item.id }}" }
+          retry: { attempts: 3, wait: 30s }
+        - name: due
+          set:
+            list: >-
+              {{ Filter(Coalesce(steps.submittals, []) As s,
+                And(Not(IsBlank(s.due_date)), Left(s.due_date, 10) <= steps.days.until,
+                  Not(Lower(Coalesce(s.status.status, s.status.name, "")) in ["closed", "void", "approved"]))) }}
+        - name: lines
+          set:
+            html: >-
+              {{ If(CountRows(steps.due.list) = 0, "",
+                "<b>" & Coalesce(item.display_name, item.name) & "</b><br>" &
+                Concat(Sort(steps.due.list As s, Left(s.due_date, 10)) As s,
+                  If(Left(s.due_date, 10) < steps.days.today, "OVERDUE ", "") &
+                  Coalesce(s.formatted_number, s.number, "") & " " & s.title & " - due " &
+                  format_time(parse_time(Left(s.due_date, 10), "%Y-%m-%d", "UTC"), "%a %d %b") &
+                  If(IsBlank(s.responsible_contractor.name), "", " - " & s.responsible_contractor.name) &
+                  If(CountRows(Coalesce(s.ball_in_court, [])) = 0, "", " - ball with " & Concat(s.ball_in_court As b, b.name, ", ")),
+                  "<br>")) }}
+            count: "{{ CountRows(steps.due.list) }}"
+            overdue: '{{ CountRows(Filter(steps.due.list As s, Left(s.due_date, 10) < steps.days.today)) }}'
+  - name: totals
+    set:
+      due: '{{ Sum(ForAll(steps.each_project As p, p.lines.count)) }}'
+      overdue: '{{ Sum(ForAll(steps.each_project As p, p.lines.overdue)) }}'
+      html: '{{ Concat(Filter(ForAll(steps.each_project As p, p.lines.html) As h, h <> ""), Value, "<br><br>") }}'
+  - where: "{{ steps.totals.due > 0 }}"
+  - name: posted
+    teams:
+      action: send_channel_message
+      credential: teams
+      team_id: "{{ steps.settings.team_id }}"
+      channel_id: "{{ steps.settings.channel_id }}"
+      format: html
+      subject: '{{ "Submittals due by " & format_time(parse_time(steps.days.until, "%Y-%m-%d", "UTC"), "%A %d %B") & ": " & steps.totals.due & If(steps.totals.overdue > 0, ", " & steps.totals.overdue & " overdue", "") }}'
+      text: "{{ steps.totals.html }}"
+    retry: { attempts: 3, wait: 30s }

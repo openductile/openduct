@@ -1,0 +1,155 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# SimplyRETS: written by hand from SimplyRETS's API description, https://docs.simplyrets.com/api/simplyrets-openapi.yaml
+# (shown at https://docs.simplyrets.com/api/index.html, read 2026-12-04): HTTP basic sign-in with an app's key and
+# secret, GET /properties (its search parameters, sort, limit up to 500, the Link header to the next page), GET
+# /properties/{mlsId}, GET /openhouses, and the {error, message} refusals. Labels and descriptions are our own words.
+format: 2
+app: simplyrets
+name: SimplyRETS
+category: data
+description: "MLS listings and open houses through SimplyRETS: searched, read one by one, and each new listing as it comes."
+docs: https://docs.simplyrets.com/api/index.html
+hosts: [api.simplyrets.com]
+base_url: https://api.simplyrets.com
+sign_in:
+  - id: simplyrets
+    label: An app's API key and secret
+    fields:
+      - { name: api_key, label: "The app's API key (SimplyRETS account - Apps)" }
+      - { name: api_secret, label: "The app's API secret", secret: true }
+    basic: { username: "{{ credential.api_key }}", password: "{{ credential.api_secret }}" }
+error: "status < 400 ? null : (has(value.message) ? value.message : null)"
+actions:
+  find_listings:
+    label: Find listings
+    description: >-
+      Listings from the MLS: by words (an MLS number, street, city, zip code), status, type, price, bedrooms, bathrooms,
+      size, city, zip code, listing agent or brokerage, listed or changed since a date; newest first or as asked;
+      up to 2,500.
+    method: GET
+    path: /properties
+    inputs:
+      - { name: q, label: "Words to look for (an MLS number, a street, a city, a zip code)" }
+      - { name: status, label: "Active (by default), Pending, Closed, ActiveUnderContract, ComingSoon ..." }
+      - { name: type, label: "residential, rental, condominium, multifamily, land, commercial ... (residential and rental when empty)" }
+      - { name: min_price, label: Lowest price, kind: number }
+      - { name: max_price, label: Highest price, kind: number }
+      - { name: min_beds, label: Fewest bedrooms, kind: number }
+      - { name: min_baths, label: Fewest bathrooms, kind: number }
+      - { name: min_area, label: "Smallest size, in square feet", kind: number }
+      - { name: city, label: City }
+      - { name: postal_code, label: "Zip or postal code" }
+      - { name: agent, label: "Listed by this agent (their MLS id)" }
+      - { name: broker, label: "Listed by this brokerage (its MLS broker id)" }
+      - { name: min_list_date, label: "Listed on or after (such as 2026-12-01)" }
+      - { name: modified, label: "Changed on or after (such as 2026-12-01T09:00:00Z)" }
+      - { name: sort, label: "-listdate (newest first, by default), listdate, listprice, -listprice, beds, -beds ..." }
+      - { name: vendor, label: "The MLS (vendor id), on an app with several" }
+    query:
+      q: "{{ input.q }}"
+      status: "{{ input.status }}"
+      type: "{{ input.type }}"
+      minprice: "{{ input.min_price }}"
+      maxprice: "{{ input.max_price }}"
+      minbeds: "{{ input.min_beds }}"
+      minbaths: "{{ input.min_baths }}"
+      minarea: "{{ input.min_area }}"
+      cities: "{{ input.city }}"
+      postalCodes: "{{ input.postal_code }}"
+      agent: "{{ input.agent }}"
+      brokers: "{{ input.broker }}"
+      minlistdate: "{{ input.min_list_date }}"
+      modified: "{{ input.modified }}"
+      sort: '{{ Coalesce(input.sort, "-listdate") }}'
+      vendor: "{{ input.vendor }}"
+      limit: "500"
+    items: value
+    next: links.next
+    max_pages: 5
+    output: &listing
+      mlsId: number
+      listingId: text
+      listPrice: number
+      originalListPrice: number
+      listDate: text
+      modified: text
+      remarks: text
+      address: record
+      property: record
+      mls: record
+      geo: record
+      agent: record
+      coAgent: record
+      office: record
+      photos: list
+      school: record
+      tax: record
+      association: record
+      sales: record
+      virtualTourUrl: text
+      disclaimer: text
+  get_listing:
+    label: Look up a listing
+    description: "One listing by its SimplyRETS id (mlsId): price, address, rooms, features, remarks, photos, agent and office."
+    method: GET
+    path: "/properties/{{ input.mls_id }}"
+    inputs:
+      - { name: mls_id, label: "The listing's SimplyRETS id (mlsId, not the MLS number)", required: true }
+      - { name: vendor, label: "The MLS (vendor id), on an app with several" }
+    query: { vendor: "{{ input.vendor }}" }
+    output: *listing
+  find_open_houses:
+    label: Find open houses
+    description: "Open houses from the MLS, with their listing: of a listing, an agent or a brokerage, in a city, from a date, by price and bedrooms; up to 2,500."
+    method: GET
+    path: /openhouses
+    inputs:
+      - { name: listing_id, label: "Only this listing's (its MLS number)" }
+      - { name: agent, label: "Only this agent's listings (their MLS id)" }
+      - { name: broker, label: "Only this brokerage's (its MLS broker id)" }
+      - { name: city, label: City }
+      - { name: start_date, label: "From this date (such as 2026-12-06)" }
+      - { name: min_price, label: Lowest price, kind: number }
+      - { name: max_price, label: Highest price, kind: number }
+      - { name: vendor, label: "The MLS (vendor id), on an app with several" }
+    query:
+      listingId: "{{ input.listing_id }}"
+      agent: "{{ input.agent }}"
+      brokers: "{{ input.broker }}"
+      cities: "{{ input.city }}"
+      startdate: "{{ input.start_date }}"
+      minprice: "{{ input.min_price }}"
+      maxprice: "{{ input.max_price }}"
+      vendor: "{{ input.vendor }}"
+      limit: "500"
+    items: value
+    next: links.next
+    max_pages: 5
+    output: { openHouseId: text, openHouseKey: text, type: text, startTime: text, endTime: text, description: text, refreshments: text, listing: record }
+triggers:
+  new_listing:
+    label: A new listing
+    description: "Each listing that comes on the market (newest first), asked for every so often; of an agent, a brokerage, a city or a type when named."
+    inputs:
+      - { name: agent, label: "Only this agent's (their MLS id)" }
+      - { name: broker, label: "Only this brokerage's (its MLS broker id)" }
+      - { name: city, label: City }
+      - { name: type, label: "residential, rental, condominium ... (residential and rental when empty)" }
+      - { name: vendor, label: "The MLS (vendor id), on an app with several" }
+    poll:
+      method: GET
+      path: /properties
+      query:
+        agent: "{{ input.agent }}"
+        brokers: "{{ input.broker }}"
+        cities: "{{ input.city }}"
+        type: "{{ input.type }}"
+        vendor: "{{ input.vendor }}"
+        sort: "-listdate"
+        limit: "100"
+      items: value
+      next: links.next
+      newest_first: true
+      id: string(item.mlsId)
+      every: 15m

@@ -1,0 +1,137 @@
+format: 2
+name: Answer staff in Slack only from the Google Drive documents they may open themselves
+description: >-
+  Staff ask your Slack app in a direct message - "what is the travel allowance for managers?" - and the documents
+  in your Google Drive folder that match are found. Before any is read, its sharing is checked against the asker:
+  who they are comes from Slack (their work email), their groups from Google Workspace, and a document is used
+  only when it is shared with them, with one of their groups, with your whole domain or with anyone who has the
+  link - so an answer never comes from a document they could not open, and those are never named. The passages
+  closest to the question are picked here, and a model answers from them alone, linking the documents it used.
+  Email addresses and phone numbers in the question are taken out first. Needs: a Slack credential called slack
+  (the app, with its signing secret, reading direct messages, with users:read.email), a Google Drive credential
+  called drive (an account that may read every document in the folder), a Google Workspace Admin credential called
+  admin (reading groups), and an AI credential called model.
+category: HR
+trigger:
+  slack: { when: message, credential: slack }
+# What a test runs on: a direct message as Slack sends it.
+sample:
+  type: message
+  channel: D024BE91L
+  channel_type: im
+  user: U024BE7LH
+  text: What is the travel allowance for managers?
+  ts: "1796300000.000300"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the Drive folder of documents (its id, from its address), and your domain.
+      folder: '{{ "1FoLdErIdAbCdEfGhIjKlMnOpQrStUv" }}'
+      domain: '{{ "harbourworks.example" }}'
+  - where: '{{ And(channel_type = "im", IsBlank(bot_id), IsBlank(subtype)) }}'
+  - name: who
+    slack: { action: get_user, credential: slack, user: "{{ user }}" }
+    retry: { attempts: 2, wait: 5s }
+  - name: asker
+    set:
+      email: '{{ Lower(Coalesce(steps.who.profile.email, "")) }}'
+  - name: known
+    if:
+      when: '{{ Not(EndsWith(steps.asker.email, "@" & steps.settings.domain)) }}'
+      then:
+        - name: outside
+          slack: { action: reply, credential: slack, channel: "{{ channel }}", thread_ts: "{{ ts }}", text: "I can only answer people with a work account here." }
+        - stop: {}
+  - name: groups
+    google_workspace_admin: { action: list_groups, credential: admin, user: "{{ steps.asker.email }}" }
+    retry: { attempts: 2, wait: 5s }
+  - name: question
+    javascript: |
+      const text = String(value.text || "").replace(/<@[A-Z0-9]+>/g, "").replace(/<mailto:[^|>]+\|[^>]+>/g, "[email]").replace(/[\w.+-]+@[\w-]+(\.[\w-]+)+/g, "[email]")
+        .replace(/\+\d[\d\s().\/-]{7,}\d|\(\d{3}\)\s?\d{3}[\s.-]\d{4}|\b0\d{2,4}[\s\/-]\d{3,4}[\s-]?\d{0,5}\b|\b\d{3}[\s.-]\d{3}[\s.-]\d{4}\b/g, "[phone]").trim().slice(0, 1200);
+      const stop = new Set("a an and are as at be by can could do does for from has have how i if in is it its my of on or the to we what when where which who will with you your me am our any there this that much many".split(" "));
+      const words = [...new Set(text.toLowerCase().replace(/\[(email|phone)\]/g, " ").split(/[^\p{L}\p{N}]+/u).filter((w) => w.length > 2 && !stop.has(w)))];
+      const esc = (w) => w.replace(/\\/g, "\\\\").replace(/'/g, "\\'");
+      const q = words.length ? "'" + steps.settings.folder + "' in parents and trashed = false and (" + words.slice(0, 6).map((w) => "fullText contains '" + esc(w) + "'").join(" or ") + ")" : "";
+      return { text, words, q };
+  - where: "{{ Not(IsBlank(steps.question.q)) }}"
+  - name: found
+    google_drive: { action: find_files, credential: drive, q: "{{ steps.question.q }}" }
+    retry: { attempts: 2, wait: 10s }
+  - name: candidates
+    set:
+      files: '{{ FirstN(Filter(Coalesce(steps.found, []), mimeType in ["application/vnd.google-apps.document", "application/pdf", "text/plain"]), 8) }}'
+  - name: shared
+    for_each:
+      items: "{{ steps.candidates.files }}"
+      steps:
+        - name: permissions
+          google_drive: { action: list_permissions, credential: drive, file_id: "{{ item.id }}" }
+          retry: { attempts: 2, wait: 5s }
+          on_error: continue
+  # Checked here, never by a model: a document the asker may not open is left out before anything of it is read.
+  - name: allowed
+    javascript: |
+      const me = steps.asker.email, domain = steps.settings.domain.toLowerCase();
+      const mine = new Set((steps.groups || []).map((g) => String(g.email || "").toLowerCase()).concat([me]));
+      return steps.candidates.files.filter((f, i) => {
+        const r = (steps.shared || [])[i] || {};
+        if (!Array.isArray(r.permissions)) return false;
+        return r.permissions.some((p) => !p.deleted && (p.type === "anyone" || (p.type === "domain" && String(p.domain || "").toLowerCase() === domain)
+          || ((p.type === "user" || p.type === "group") && mine.has(String(p.emailAddress || "").toLowerCase()))));
+      }).slice(0, 4);
+  - name: read
+    for_each:
+      items: "{{ steps.allowed }}"
+      steps:
+        - name: fetched
+          if:
+            when: '{{ item.mimeType = "application/vnd.google-apps.document" }}'
+            then:
+              - name: exported
+                google_drive: { action: export_file, credential: drive, file_id: "{{ item.id }}", type: text/plain }
+                retry: { attempts: 2, wait: 10s }
+            else:
+              - name: downloaded
+                google_drive: { action: download_file, credential: drive, file_id: "{{ item.id }}" }
+                retry: { attempts: 2, wait: 10s }
+        - name: content
+          extract_file: { file: "{{ Coalesce(steps.exported, steps.downloaded) }}", by_page: true }
+          on_error: continue
+  - name: passages
+    javascript: |
+      const stop = new Set("a an and are as at be by can could do does for from has have how i if in is it its my of on or the to we what when where which who will with you your me am our any there this that".split(" "));
+      const stem = (w) => (w.length > 4 ? w.replace(/(ings|ing|ions|ion|ments|ment|ed|es|e|s|ly)$/, "") : w).slice(0, 5);
+      const words = (t) => new Set(String(t).toLowerCase().split(/[^\p{L}\p{N}]+/u).filter((w) => w.length > 2 && !stop.has(w)).map(stem));
+      const q = words(steps.question.text);
+      const out = [];
+      (steps.read || []).forEach((r, i) => {
+        const f = steps.allowed[i], c = r.content || {};
+        if (!f || !c || c.error) return;
+        const pages = Array.isArray(c.page_texts) ? c.page_texts : [String(c.text || "")];
+        pages.forEach((page, k) => String(page).split(/\n\s*\n/).map((p) => p.trim()).filter((p) => p.length > 30)
+          .forEach((p) => out.push({ name: f.name, link: f.webViewLink || "", page: Array.isArray(c.page_texts) ? k + 1 : null, text: p.slice(0, 1000) })));
+      });
+      return out.map((p) => ({ ...p, score: [...words(p.text)].filter((w) => q.has(w)).length })).filter((p) => p.score > 0)
+        .sort((a, b) => b.score - a.score).slice(0, 6).map((p, i) => ({ n: i + 1, ...p }));
+  - name: answer
+    ai:
+      credential: model
+      system: >-
+        You answer a colleague's question using only the passages given, numbered. Answer briefly and plainly, in
+        the language of the question, and end each point with the passage numbers it rests on in brackets, like [2].
+        If the passages do not answer it, say only: I could not find this in the documents you can open. [none]
+      prompt: '{{ If(CountRows(steps.passages) = 0, "(No passage matched.)", Concat(steps.passages, "Passage " & n & " (" & name & If(IsBlank(page), "", ", page " & page) & "):" & Char(10) & text, Char(10) & Char(10))) & Char(10) & Char(10) & "Question: " & steps.question.text }}'
+      temperature: 0
+      max_tokens: 600
+    retry: { attempts: 2, wait: 10s }
+  - name: reply
+    javascript: |
+      const said = String((steps.answer || {}).text || "").trim();
+      if (!steps.passages.length || /\[none\]/i.test(said)) return { text: "I could not find this in the documents you can open." };
+      const used = [...new Set([...said.matchAll(/\[(\d+)\]/g)].map((x) => Number(x[1])))];
+      const docs = [...new Map(steps.passages.filter((p) => used.includes(p.n)).map((p) => [p.link || p.name, p.link ? "<" + p.link + "|" + p.name + ">" : p.name])).values()];
+      return { text: said + (docs.length ? "\n\n" + docs.join(" · ") : "") };
+  - name: answered
+    slack: { action: reply, credential: slack, channel: "{{ channel }}", thread_ts: "{{ ts }}", text: "{{ steps.reply.text }}" }
+    retry: { attempts: 3, wait: 10s }

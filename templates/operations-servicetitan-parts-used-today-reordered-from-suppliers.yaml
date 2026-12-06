@@ -1,0 +1,110 @@
+format: 2
+name: Reorder the parts used on today's ServiceTitan jobs from each supplier, at the end of the day
+description: >-
+  Every weekday at 5:30 pm the materials on the day's job invoices in ServiceTitan are added up - the parts your
+  technicians used from their trucks and the shelf - and grouped by each part's primary vendor in the pricebook. Each
+  supplier you have an email address for gets one order by email: their own part numbers (or your SKU codes), the
+  quantity of each, and your account name, so the stock used today is back by tomorrow or the next delivery. The
+  office gets a summary of everything ordered, with the jobs each part went on and the parts whose vendor has no
+  email address here (or none in the pricebook), to order by hand. Only stocked materials are counted unless you
+  change it. Nothing is sent to a model. Needs: a ServiceTitan credential called servicetitan (an app with read access
+  to Invoices and Pricebook Materials) and a Gmail credential called gmail.
+category: Operations
+trigger:
+  schedule: { every: weekday, at: "17:30", timezone: America/Chicago }
+# What a test runs on: the time the schedule was due.
+sample:
+  scheduled_at: "2026-12-04T23:30:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: your time zone (as in the schedule), your name on the orders, where the summary goes,
+      # each supplier's order email (their name as in ServiceTitan's pricebook), and whether parts not stocked count.
+      time_zone: '{{ "America/Chicago" }}'
+      account_name: '{{ "Harbour Plumbing, account 10442" }}'
+      office_email: '{{ "office@harbourplumbing.example" }}'
+      suppliers: >-
+        {{ [ { name: "Harbour Plumbing Supply", email: "orders@harbourplumbingsupply.example" },
+             { name: "Lakeside Electric Wholesale", email: "sales@lakesideelectric.example" } ] }}
+      stocked_only: "{{ true }}"
+  - name: day
+    set:
+      date: '{{ format_time(Now(), "%Y-%m-%d", steps.settings.time_zone) }}'
+  - name: day_start
+    set:
+      utc: '{{ format_time(parse_time(steps.day.date & " 00:00", "%Y-%m-%d %H:%M", steps.settings.time_zone), "%Y-%m-%dT%H:%M:%SZ") }}'
+  - name: invoices
+    servicetitan: { action: list_invoices, credential: servicetitan, invoiced_since: "{{ steps.day_start.utc }}" }
+    retry: { attempts: 3, wait: 30s }
+  # Each material used on a job invoice today.
+  - name: used
+    set:
+      parts: >-
+        {{ Flatten(ForAll(Filter(Coalesce(steps.invoices, []) As inv, And(Coalesce(inv.active, true), Not(IsBlank(inv.job)))) As inv,
+        ForAll(Filter(Coalesce(inv.items, []) As it, And(it.type = "Material", Value(Coalesce(it.quantity, "0")) > 0)) As it,
+        { sku_id: it.skuId, sku: it.skuName, qty: Value(it.quantity), job: inv.job.number }))) }}
+  - where: "{{ CountRows(steps.used.parts) > 0 }}"
+  # The pricebook's details for each part, 50 at a time.
+  - name: lookup
+    for_each:
+      items: >-
+        {{ ForAll(sequence(RoundUp(CountRows(Distinct(ForAll(steps.used.parts As p, p.sku_id))) / 50, 0)) As n,
+        Concat(FirstN(LastN(Distinct(ForAll(steps.used.parts As p, p.sku_id)),
+        CountRows(Distinct(ForAll(steps.used.parts As p, p.sku_id))) - (n - 1) * 50), 50) As i, Text(i), ",")) }}
+      steps:
+        - name: materials
+          servicetitan: { action: list_materials, credential: servicetitan, ids: "{{ item }}" }
+          retry: { attempts: 3, wait: 30s }
+  # One order per supplier: each part once, with its quantity added up and the jobs it went on.
+  - name: orders
+    javascript: |
+      const s = steps.settings;
+      const mats = {};
+      (steps.lookup || []).forEach((r) => (r.materials || []).forEach((m) => { mats[m.id] = m; }));
+      const emails = {};
+      (s.suppliers || []).forEach((x) => { emails[String(x.name).trim().toLowerCase()] = x.email; });
+      const groups = {};
+      steps.used.parts.forEach((p) => {
+        const m = mats[p.sku_id] || {};
+        if (s.stocked_only && m.isInventory === false) return;
+        const v = (m.primaryVendor && m.primaryVendor.vendorName) || "";
+        const g = groups[v] || (groups[v] = { supplier: v, email: emails[v.trim().toLowerCase()] || "", lines: {} });
+        const l = g.lines[p.sku_id] || (g.lines[p.sku_id] = { code: m.code || p.sku, name: m.displayName || p.sku,
+          part: (m.primaryVendor && m.primaryVendor.vendorPart) || "", unit: m.unitOfMeasure || "", qty: 0, jobs: [] });
+        l.qty += Number(p.qty) || 0;
+        if (l.jobs.indexOf(p.job) < 0) l.jobs.push(p.job);
+      });
+      const list = Object.keys(groups).map((k) => {
+        const g = groups[k];
+        return { supplier: g.supplier, email: g.email, lines: Object.keys(g.lines).map((id) => g.lines[id]) };
+      });
+      return { to_send: list.filter((g) => g.supplier && g.email), by_hand: list.filter((g) => !(g.supplier && g.email)) };
+  - name: send_orders
+    for_each:
+      items: "{{ steps.orders.to_send }}"
+      steps:
+        - name: order_email
+          gmail:
+            action: send_email
+            credential: gmail
+            to: "{{ item.email }}"
+            subject: '{{ "Order from " & steps.settings.account_name & " - " & steps.day.date }}'
+            text: >-
+              {{ "Hello " & item.supplier & "," & Char(10) & Char(10) & "Please send the following:" & Char(10) & Char(10) &
+              Concat(item.lines As l, "- " & l.qty & If(IsBlank(l.unit), "", " " & l.unit) & " x " & If(IsBlank(l.part), l.code, l.part) & " (" & l.name & ")", Char(10)) &
+              Char(10) & Char(10) & "Thank you," & Char(10) & steps.settings.account_name }}
+          retry: { attempts: 3, wait: 30s }
+  - name: summary
+    gmail:
+      action: send_email
+      credential: gmail
+      to: "{{ steps.settings.office_email }}"
+      subject: '{{ "Parts used on " & steps.day.date & ": " & CountRows(steps.orders.to_send) & " order" & If(CountRows(steps.orders.to_send) = 1, "", "s") & " sent" }}'
+      text: >-
+        {{ If(CountRows(steps.orders.to_send) = 0, "No supplier orders were sent today.", "Sent to suppliers:" & Char(10) &
+        Concat(steps.orders.to_send As g, g.supplier & " (" & g.email & ")" & Char(10) &
+          Concat(g.lines As l, "  - " & l.qty & " x " & l.code & " " & l.name & " - jobs " & Concat(l.jobs As j, j, ", "), Char(10)), Char(10) & Char(10))) &
+        If(CountRows(steps.orders.by_hand) = 0, "", Char(10) & Char(10) & "To order by hand (no supplier email here):" & Char(10) &
+        Concat(steps.orders.by_hand As g, If(IsBlank(g.supplier), "No primary vendor in the pricebook", g.supplier) & Char(10) &
+          Concat(g.lines As l, "  - " & l.qty & " x " & l.code & " " & l.name & " - jobs " & Concat(l.jobs As j, j, ", "), Char(10)), Char(10) & Char(10))) }}
+    retry: { attempts: 3, wait: 30s }

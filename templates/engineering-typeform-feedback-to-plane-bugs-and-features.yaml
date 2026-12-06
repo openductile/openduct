@@ -1,0 +1,88 @@
+format: 2
+name: Turn customer feedback from a Typeform form into Plane work items
+description: >-
+  Your feedback form in Typeform asks which product it is about, whether it is a bug or a feature idea, and what
+  happened. Each answer marked as a bug or a feature becomes a work item in that product's Plane project, labelled
+  Bug or Feature, titled from the feedback's first line, with the customer's words quoted whole and who sent it
+  (company and email) underneath - so the team reads the customer, not a summary. Answers marked as anything else are
+  passed over, and an answer Typeform sends twice makes one work item. Nothing is sent to a model. Needs: a Typeform
+  credential called typeform, and a Plane credential called plane (projects with the labels Bug and Feature).
+category: Engineering
+trigger:
+  # Change these to your own: the feedback form's id (in its address).
+  typeform: { when: new_answer, credential: typeform, form_id: Fb8kQz2W }
+# What a test runs on: an answer as Typeform sends it.
+sample:
+  form_id: Fb8kQz2W
+  token: r7k2m9q4x1
+  submitted_at: "2026-12-04T09:38:51Z"
+  answers:
+    - { type: choice, choice: { label: Shop app }, field: { id: f1, type: multiple_choice, ref: product } }
+    - { type: choices, choices: { labels: [Bug] }, field: { id: f2, type: multiple_choice, ref: kind } }
+    - { type: text, text: "The basket empties when I switch to the card payment.\nIt happened twice today on my phone.", field: { id: f3, type: long_text, ref: feedback } }
+    - { type: text, text: Bo Foods Ltd, field: { id: f4, type: short_text, ref: company } }
+    - { type: email, email: bo@bofoods.example, field: { id: f5, type: email, ref: email } }
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the workspace's slug, each product's project id (as the form names the product),
+      # the project for products not listed, and the priority a bug starts with.
+      workspace: '{{ "harbourworks" }}'
+      projects: >-
+        {{ [{ product: "Shop app", project_id: "0f5b6c1e-2d3a-4b7c-9e8f-1a2b3c4d5e6f" },
+        { product: "Website", project_id: "7a8b9c0d-1e2f-4a5b-8c6d-7e8f9a0b1c2d" }] }}
+      other_project_id: '{{ "7a8b9c0d-1e2f-4a5b-8c6d-7e8f9a0b1c2d" }}'
+      bug_priority: '{{ "medium" }}'
+  # The answers by their fields' refs (set in the form's question settings: product, kind, feedback, company, email).
+  - name: answer
+    javascript: |
+      const by = {};
+      for (const a of (value.answers || [])) {
+        const ref = ((a.field || {}).ref) || "";
+        let v = a.text ?? a.email ?? (a.choice && a.choice.label) ?? (a.choices && a.choices.labels) ?? a.number ?? a.phone_number ?? a.url ?? "";
+        by[ref] = v;
+      }
+      const tags = [].concat(by.kind || []).map((t) => String(t).toLowerCase());
+      return {
+        product: String(by.product || ""), tags,
+        feedback: String(by.feedback || "").trim(), company: String(by.company || ""), email: String(by.email || "")
+      };
+  - name: kind
+    set:
+      label: >-
+        {{ If("bug" in steps.answer.tags, "Bug",
+        If(Or("feature" in steps.answer.tags, "feature request" in steps.answer.tags, "feature idea" in steps.answer.tags), "Feature", "")) }}
+      project_id: '{{ Coalesce(First(Filter(steps.settings.projects As p, Lower(p.product) = Lower(steps.answer.product))).project_id, steps.settings.other_project_id) }}'
+  - where: '{{ And(steps.kind.label <> "", Len(steps.answer.feedback) > 0) }}'
+  # Made once: an answer sent again finds the work item it made.
+  - name: made_before
+    plane: { action: list_work_items, credential: plane, workspace: "{{ steps.settings.workspace }}", project_id: "{{ steps.kind.project_id }}", external_id: "{{ value.token }}", external_source: typeform }
+    retry: { attempts: 3, wait: 30s }
+  - where: "{{ CountRows(Coalesce(steps.made_before, [])) = 0 }}"
+  - name: labels
+    plane: { action: list_labels, credential: plane, workspace: "{{ steps.settings.workspace }}", project_id: "{{ steps.kind.project_id }}" }
+    retry: { attempts: 3, wait: 30s }
+  - name: text
+    javascript: |
+      const esc = (t) => String(t).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+      const f = steps.answer.feedback;
+      const first = f.split("\n")[0].trim();
+      const title = steps.kind.label + ": " + (first.length > 90 ? first.slice(0, 87).trim() + "..." : first);
+      const who = [steps.answer.company, steps.answer.email].filter((x) => x).map(esc).join(", ") || "an unnamed customer";
+      const html = "<blockquote>" + esc(f).replace(/\n/g, "<br>") + "</blockquote>" +
+        "<p>From " + who + (steps.answer.product ? ", about " + esc(steps.answer.product) : "") +
+        ", through the feedback form on " + String(value.submitted_at || "").slice(0, 10) + ".</p>";
+      return { title, html };
+  - name: work_item
+    plane:
+      action: create_work_item
+      credential: plane
+      workspace: "{{ steps.settings.workspace }}"
+      project_id: "{{ steps.kind.project_id }}"
+      name: "{{ steps.text.title }}"
+      description_html: "{{ steps.text.html }}"
+      priority: '{{ If(steps.kind.label = "Bug", steps.settings.bug_priority, "none") }}'
+      labels: "{{ ForAll(Filter(Coalesce(steps.labels, []) As l, Lower(l.name) = Lower(steps.kind.label)) As m, m.id) }}"
+      external_id: "{{ value.token }}"
+      external_source: typeform
+    retry: { attempts: 3, wait: 30s }

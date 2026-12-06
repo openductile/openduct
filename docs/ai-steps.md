@@ -18,6 +18,12 @@ Beside their own settings, classify, sentiment, extract and summarise take the m
 credential's when left out), `temperature`, `top_p`, `max_tokens`, and `instructions` - more for the model to go by,
 beside the step's own. A setting the model refuses (`temperature`, say) is left out and the model asked again.
 
+**`max_tokens` is the answer's.** Some services let a model think before it answers and count that against the same
+limit, so a short limit could give an answer cut off in its first lines, or none. A step therefore asks for no
+thinking; a service that wants that said another way is asked again its way. `thinking: true` lets the model think
+as its service does by default - give `max_tokens` room for it. An answer that ends at the limit with no text at all
+fails the step, saying to raise `max_tokens`, rather than passing on an empty text.
+
 ## Answers held to a schema
 
 Classify, sentiment and extract - and Ask AI with a `schema` - ask for JSON and check it:
@@ -39,7 +45,7 @@ model. Any other keyword is refused when the workflow is checked, rather than pa
 - name: plan
   ai:
     credential: model
-    prompt: "Plan {{ value.days }} days in {{ value.city }}"
+    prompt: 'Plan {{ value.days }} days in {{ value.city }}'
     schema:
       type: object
       properties:
@@ -54,19 +60,19 @@ model. Any other keyword is refused when the workflow is checked, rather than pa
 - name: sort
   classify:
     credential: model
-    text: "{{ value.subject }}. {{ value.text }}"
+    text: '{{ value.subject }}. {{ value.text }}'
     categories:
       - name: refund
         description: Asks for money back
         steps:
-          - topic: { name: refunds, value: "{{ value }}" }
+          - topic: { name: refunds, value: '{{ value }}' }
       - name: bug
         description: Something does not work
         steps:
-          - slack: { credential: team, channel: "#bugs", text: "{{ value.text }}" }
+          - slack: { credential: team, channel: "#bugs", text: '{{ value.text }}' }
       - question            # a name alone: no description, no steps
     default:                # when none fits: the category is other
-      - topic: { name: support.other, value: "{{ value }}" }
+      - topic: { name: support.other, value: '{{ value }}' }
 ```
 
 - `categories`: 1 to 50, each a name or `{name, description, steps}`; names are unique (whatever their case).
@@ -83,14 +89,14 @@ model. Any other keyword is refused when the workflow is checked, rather than pa
 - name: mood
   sentiment:
     credential: model
-    text: "{{ value.review }}"
+    text: '{{ value.review }}'
     labels:                 # optional: positive, neutral, negative when left out
       - positive
       - neutral
       - name: negative
         description: Unhappy, angry or disappointed
         steps:
-          - slack: { credential: team, channel: "#care", text: "Unhappy: {{ value.review }}" }
+          - slack: { credential: team, channel: "#care", text: 'Unhappy: {{ value.review }}' }
 ```
 
 The result: `label`, and `score` - how strongly the text carries it, from 0 to 1. Labels are 2 to 50, as categories
@@ -102,7 +108,7 @@ are; each label's steps run when it is the one.
 - name: lead
   extract:
     credential: model
-    text: "{{ value.text }}"
+    text: '{{ value.text }}'
     fields:
       - { name: name, description: "the person's full name" }
       - { name: email, type: string, required: true }
@@ -125,7 +131,7 @@ are; each label's steps run when it is the one.
 - name: digest
   summarise:
     credential: model
-    text: "{{ value.messages }}"   # a text, or a list of texts
+    text: '{{ value.messages }}'   # a text, or a list of texts
     length: short                  # short, medium, long - or your own words: 3 sentences, under 50 words
     style: bullets                 # bullets, prose - or your own words: for a customer, warmly
 ```
@@ -135,6 +141,221 @@ longer input is cut into pieces at paragraph or sentence ends, each piece noted 
 again while they are too long for one piece, and the summary written from them. The result: `summary`, `pieces`, and
 `metrics.calls`; `usage` counts every call, `transcript` is the summary's own. An input of more than 40 pieces is
 refused, with what to change.
+
+## Files: pictures, audio, video and documents
+
+Ask AI, classify, sentiment, extract and an agent take `files`: a file of the run, or a list of them (a webhook's
+upload, an e-mail's attachment, an HTTP answer, a convert step's file). They go to the model beside the prompt, in
+the form its service takes. With files, classify, sentiment and extract need no `text`.
+
+```yaml
+- name: receipt
+  extract:
+    credential: model
+    files: '{{ value.photo }}'          # or a list: ['{{ value.front }}', '{{ value.back }}']
+    fields:
+      - { name: total, type: number }
+      - { name: shop }
+      - { name: day, type: date }
+- name: look
+  ai:
+    credential: model
+    prompt: Is the parcel in this photo damaged? Answer yes or no, then why.
+    files: '{{ steps.download.body }}'
+```
+
+| A file that is | goes to the model |
+|---|---|
+| a picture (PNG, JPEG, WebP, GIF; HEIC on Gemini) | as a picture, where the service takes pictures |
+| audio (WAV, MP3) | as audio, where the service takes it in a conversation (OpenAI, Gemini, OpenRouter, other services in the standard's form); any other is refused, saying to transcribe it first |
+| video (MP4, MPEG, MOV, WebM) | as video, only on OpenRouter, the one service here that documents taking it in its chat API |
+| a PDF | whole, to OpenAI, Azure OpenAI, Anthropic and OpenRouter, which read its pages themselves; as its text to the others (a PDF with no text - a scan - is then refused) |
+| text, CSV, JSON, XML, Markdown, a web page, a spreadsheet | as its text, to every service |
+
+What each service takes is checked before anything is sent, from its own documentation (read 2026-12-04): a kind it
+does not take, a picture too large (Anthropic: 7.5 MB as a file, 10 MB once encoded; Mistral AI: 10 MB) or too many
+pictures (Mistral AI: 8; Groq: 5) fails the step, saying which file and why. DeepSeek and Amazon Bedrock's
+OpenAI-compatible endpoint take text only. A service is known by the one the credential was made from, or by its
+address; any other is taken in its API's standard form. Whether a given model reads pictures is the model's: one that
+does not says so, and the step fails with its words.
+
+- At most 20 files a call, 200,000 characters of text from them, and a run's limits on files (10 MiB a file, 32 MiB
+  a run). Word files are not read yet: save one as a PDF.
+- The step's result lists the files it gave (`files`: each one's name, type and size), and so does an agent's
+  transcript. A test run shows the request with each file's Base64 said by its size.
+- An agent gives its files with its input on every turn (each turn's request is the whole conversation).
+
+## A fallback model
+
+`fallback` names another model, or up to three, asked in order when the step's own fails for its own reasons: it
+cannot be reached, it is busy or down (429, a 5xx, a timeout), it turns the key or the model away (401, 403, 404), or
+it refuses to answer (a content filter). An answer the step finds wrong does not, nor a request the step got wrong (a
+400): those fail the step as before. Each fallback is a credential - any service - and, when not the credential's
+own, its model:
+
+```yaml
+- name: answer
+  ai:
+    credential: main-model
+    prompt: '{{ value.question }}'
+    fallback:
+      - { credential: second-model, model: small-2 }
+      - local-model                     # the credential's own model
+```
+
+Ask AI, classify, sentiment, extract, summarise and an agent take it. The step's record says which answered and why
+the one before did not (`metrics.fallback`; an agent's `fallback`, each time one took over). An agent's fallback,
+once it answers, keeps the turns after; a step's later calls (a repair turn, a summary's pieces) go to the model that
+answered.
+
+## Transcribe audio, make a picture, read a text aloud
+
+Three steps ask a model for something other than an answer. Each takes an `ai` credential and names its `model`
+(the credential's own model is the one it talks to); each goes to the credential's service the way that service's
+own documentation says (read 2026-12-04), and a service that documents no way to do it is refused before anything is
+sent, saying which services do.
+
+```yaml
+- name: words
+  transcribe:
+    credential: model
+    file: '{{ value.recording }}'      # an audio or video file of the run
+    model: gpt-transcribe
+    language: en                       # optional: helps the model
+    prompt: Box Co, Anne Lee           # optional: words and names it may hear
+    timestamps: segments               # optional: segments or words
+- name: cover
+  make_image:
+    credential: model
+    model: gpt-image-2.5-flare
+    prompt: 'A watercolour of {{ value.product }} on a kitchen table'
+    size: 1024x1024                    # optional, as the service names sizes (Together AI's stay its default); quality too
+    count: 2                           # 1 to 4
+    name: cover                        # the files: cover-1.png, cover-2.png
+- name: voice
+  speak:
+    credential: model
+    model: gpt-4o-mini-tts
+    voice: marin
+    text: '{{ steps.reply.text }}'
+    instructions: Warm and unhurried   # optional, where the service takes them
+    format: mp3                        # mp3 (the default), wav, opus, aac, flac or pcm
+```
+
+| Step | Services | Its result |
+|---|---|---|
+| `transcribe` | OpenAI, Azure OpenAI, Groq, Together AI and servers of your own (the standard `/audio/transcriptions`, the file sent as a form's part); Mistral AI (its own timestamps field); Google Gemini (asked through its chat API to write the words down: WAV and MP3, no timestamps) | `text`, and `language`, `duration`, `segments` (each `start`, `end`, `text`, and `speaker` when the model tells speakers apart) and `words` when the service gives them; the recording's `file` (name, type, size) |
+| `make_image` | OpenAI, Azure OpenAI, Google Gemini, xAI, Together AI and servers of your own (the standard `/images/generations`); each picture read whether it comes as Base64 or at an address | `file` (the first) and `files`, each a file of the run, its type known from its bytes; `revised_prompts` when the model rewrote the description |
+| `speak` | OpenAI, Azure OpenAI, Groq and servers of your own (the standard `/audio/speech`); Mistral AI (its voice named `voice_id`, its audio sent back as Base64) | `file`: the audio, a file of the run (`speech.mp3` unless `name` and `format` say otherwise) |
+
+Anthropic, DeepSeek, Amazon Bedrock's OpenAI-compatible endpoint and OpenRouter do none of the three through an API
+these steps use; xAI makes pictures but does not transcribe or speak; Groq and Mistral AI do not make pictures;
+Gemini does not speak through its OpenAI-compatible API.
+
+The model names above are the ones each service's own page gave on 2026-12-04 - others: Groq's
+`whisper-large-v3-turbo` and `canopylabs/orpheus-v1-english`, Mistral AI's `voxtral-mini-latest`, Gemini's
+`gemini-2.5-flash-image`, xAI's `grok-imagine-image-2.0`. Services rename and retire models: OpenAI says its speech
+models (`gpt-4o-mini-tts`, `tts-1`, `tts-1-hd`) shut down on 2027-01-06, and its transcription models other than
+`gpt-transcribe` on 2027-02-26. Whether a model takes timestamps, a language or instructions is the model's: one that
+does not answers so, and the step fails with its words.
+
+- A recording, a picture and an audio file are a run's files: at most 10 MiB each, 20 made in a run.
+- A picture's description is at most 32,000 characters; a text read aloud at most 10,000 (split a longer one with
+  Split text and speak each piece).
+- A test run shows each request - a recording by its size - and sends nothing.
+- Video is not made: OpenAI's Videos API was shut down on 2026-09-24, and Gemini's video models are not offered
+  through its OpenAI-compatible API.
+
+## What is masked before a model is asked
+
+Masking replaces values that have a recognisable shape. It does not know who a text is about: a person's name, a
+postal address and the contents of a file reach the model as they are ([what is not masked](#what-is-not-masked),
+and how to keep those out).
+
+Before a request leaves for a model, the personal data and secrets in it that have such a shape are found and each
+is replaced by a numbered placeholder: `ann.lee@mail.example` becomes `[email 1]`, a second address `[email 2]`, an API key
+`[secret 1]`. The same value has the same placeholder wherever it is in the request, so the model can still tell two
+people apart and say which one it means. When the answer comes back, each placeholder the model wrote is replaced by
+its value again - in its text, and in the arguments of the tools an agent calls - so the step's result, and what a
+tool is given, has the real values. A placeholder the model made up is left as it wrote it.
+
+It is done for each request OpenDuct sends a model as JSON, with no setting and no model of its own: the AI steps,
+every turn of an agent (what it asked its tools and what they returned among it, whatever the fields are called), a chat's answer as it is streamed, a guard's topics, retrieval (the question, the
+passages, the texts embedded, the reranking), computer use, a picture's description and a text read aloud.
+
+- **What is found**: what a guard finds ([below](#guard-a-text)) - e-mail addresses, phone numbers, payment cards
+  (that pass the Luhn check), IBANs (that pass theirs), IP addresses, national id numbers of the kinds listed there
+  (that pass their checks), keys and tokens of the well-known services' shapes, JSON web tokens, private keys,
+  bearer and basic credentials, and passwords in links or beside their names. Nothing else is found.
+- **What is kept**: the values and their placeholders are held in memory for that one call, and let go when its
+  answer is back. They are never written down, logged, or put in a run's record. A step's record says only how many
+  of each kind its calls masked - `masked: {email: 2, secret: 1}`, added up over its calls (a value sent in three
+  calls counts three times).
+- <a id="what-is-not-masked"></a>**What is not masked**: a person's name, a postal address, a date of birth, an
+  account or customer number, a password or a key with no shape listed above, and anything a text says about someone
+  in plain words - none has a shape to find. Nor is what is inside a file given to a model (a picture, a recording, a
+  PDF: its bytes go as they are, and so does a recording sent to be transcribed), nor a request's own settings where
+  the request's format puts them - the model's name, tools' names and schemas, ids. A text read aloud has no answer
+  to put values back in: `speak` reads `[email 1]` out as it is. An app's action is sent as its app defines it, an AI
+  service's app among them (what such a service keeps, indexes or translates must be the real text): a guard step
+  before it masks what it is given.
+- **To keep the rest out**: give the step only the fields the model needs (`{{ order.items }}`, not the whole
+  order); put a [guard step](#guard-a-text) before it with your own words and patterns, which stops or masks what
+  they match; give a model no file that holds what it must not see; or use a model on your own machines
+  (Ollama, LM Studio: [services](#services)), where nothing leaves.
+- **A test run** shows the request as the model would be sent it: with its placeholders.
+- **Turned off** for a whole installation - its models are its own, on its own machines, say - by starting it with
+  `openduct start --model-calls-unmasked` (or `OPENDUCT_MODEL_CALLS_UNMASKED=true`). Every workflow's models are then
+  sent the text as it is. It is never a workflow's own choice.
+
+## Guard a text
+
+The `guard` step (*Guard a text*) checks a text before it goes on - to a model, to a person, out of the workflow.
+Personal data and secret keys are found by their shapes and masked; words, patterns, links, topics and a JSON
+shape refuse the text:
+
+```yaml
+- name: checked
+  guard:
+    text: "{{ value.message }}"
+    mask: personal                       # or all (with secrets), or a list: email, phone, card, iban, ip, national_id, secret
+    refuse:
+      found: [secret]                    # kinds that refuse the text when found at all
+      words: [wire transfer, gift cards] # words or phrases, any case
+      patterns: ['\bORD-\d{6}\b']
+      links: { allow: [shop.example] }   # a link to any other host refuses it; links: true - any link
+      topics: [politics, medical advice] # judged by a model
+      json: { schema: { type: object, required: [order] } }   # or json: true
+    credential: model                    # the model that judges topics; model: picks another of its models
+    stop: false                          # true: a refused text fails the step
+- name: answer
+  if:
+    when: "steps.checked.passed"
+    then:
+      - ai: { credential: model, prompt: "{{ steps.checked.text }}" }
+```
+
+- **What it gives**: `text` (masked), `passed`, `refused` (each `{check, why}`), `found` (each `{kind, start,
+  end}`: where, never the value) and `masked` (how many).
+- **Found without a model**: e-mail addresses; phone numbers - 8 to 15 digits after a `+` or with spaces, dashes,
+  dots or brackets between their groups (a bare run of digits, a date and time, an id that starts with a year, an
+  amount or an order's `#1001` is left alone); payment card numbers that pass the Luhn check; IBANs that pass their mod-97 check; IP addresses; national
+  id numbers that pass their own checks (a US Social Security number written `123-45-6789`, a Brazilian CPF, an
+  Indian Aadhaar number, a Spanish DNI or NIE); and secrets - keys by the shapes services give them (OpenAI,
+  Anthropic, Stripe, AWS, GitHub, GitLab, Slack, Google, SendGrid, Hugging Face, Shopify, npm and more), private key
+  blocks, JSON web tokens, bearer and basic credentials, passwords in links (`https://user:password@host`,
+  `?token=...`) and beside their names (`password: ...`, `"api_key": "..."`). A mask writes the kind in brackets:
+  `[email]`, `[national id]`. Names and street addresses are not found: they have no shape.
+- **Topics** are judged by a model, on the masked text - so nothing the guard masks reaches it - and only when
+  nothing else refused the text. A topic may be anything a model can tell: `attempts to get around the assistant's
+  instructions` catches most tries to talk a model out of its instructions.
+- **An agent's guard**: `guard` on an agent step takes the same settings (but `text` and `stop`) and checks the
+  agent's input before the model reads it - masked, or, refused, answered with its `refusal` (`I can't help with
+  that.` unless it says) without asking the model - and its answer before it is given: masked, or replaced by the
+  refusal. Its topics are judged by the agent's own model unless the guard names a credential. The record says what
+  each check found under `guard`.
+- **Bounds**: a text of at most 512 KiB; at most 200 words, hosts and topics, 20 patterns of 500 characters each,
+  each compiled when the workflow is read. A test run judges no topic, and says so.
 
 ## Limits
 

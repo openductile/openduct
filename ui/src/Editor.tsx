@@ -29,8 +29,8 @@ import { triggerSummary } from "./flow/look";
 import { insertAt, moveAt, removeAt, replaceAt, stepAt, type StepPath } from "./flow/paths";
 import { CredentialsContext, JsonField, StepCard, fresh, names, registerApps } from "./Steps";
 import { Promote, SourceOf } from "./Promote"; // developer CI/CD
-import { AgentCalls } from "./StepsAgent"; // G2 AI agents
-import { FilesIn } from "./StepsFiles"; // G6 files
+import { AgentCalls } from "./StepsAgent"; // AI agents
+import { FilesIn } from "./StepsFiles"; // files
 import { TestNote } from "./TestNote"; // test runs
 
 type Tab = "build" | "history" | "aside" | "versions";
@@ -235,6 +235,18 @@ export function Editor(props: {
         {tab === "build" && <TryBar id={record.id} definition={definition} active={record.active} onRun={setRun} input={sample} setInput={setSample} />}
         {actions}
       </div>
+      {record.look && record.look.length > 0 && (
+        <details className="look-first">
+          <summary>
+            {record.look.length === 1 ? "1 thing" : `${record.look.length} things`} to look at before it goes live
+          </summary>
+          <ul>
+            {record.look.map((w) => (
+              <li key={`${w.code}:${w.step ?? ""}`}>{w.text}</li>
+            ))}
+          </ul>
+        </details>
+      )}
       {message && <p className={message.kind === "error" ? "error banner" : "ok banner"}>{message.text}</p>}
       {tab === "build" && (
         <div className="build-canvas">
@@ -247,7 +259,9 @@ export function Editor(props: {
           />
           {selection?.kind === "trigger" && (
             <Popup label="Starts when" title={<h3>Starts when</h3>} onClose={() => setSelection(null)} footer={windowFoot}>
-              <TriggerSettings definition={definition} record={record} onChange={edit} />
+              <CredentialsContext.Provider value={credentials}>
+                <TriggerSettings definition={definition} record={record} onChange={edit} />
+              </CredentialsContext.Provider>
             </Popup>
           )}
           {selection?.kind === "step" && selected && (
@@ -506,14 +520,36 @@ function TryBar(props: {
   );
 }
 
+/** What a run saved with it, to find it by: its run_data steps' names and values. */
+export function RunData({ data }: { data: Record<string, string> }) {
+  return (
+    <span className="run-data">
+      {Object.entries(data).map(([k, v]) => (
+        <code key={k} title={`Find its runs with ${k}=${v} in the Runs page's search`}>
+          {k}={v}
+        </code>
+      ))}
+    </span>
+  );
+}
+
 export function RunView({ run }: { run: Run }) {
   return (
     <div className="run">
       <p>
         <span className={`status ${run.status}`}>{run.status}</span> in {run.ms} ms
         {run.error && <span className="error"> - {run.error}</span>}
+        {run.data && <RunData data={run.data} />}
+        {run.trace && (
+          <span className="muted run-trace" title="The OpenTelemetry trace this run is in: look it up by this id in your tracing backend">
+            {" "}
+            - trace <code>{run.trace}</code>
+          </span>
+        )}
       </p>
-      <FilesIn value={run.event} label="Files it was given" /> {/* G6 files */}
+      {run.hidden && <p className="hint">This workflow hides its runs&apos; values: its steps, how they ended and how long they took are shown, never what they read or gave.</p>}
+      {run.kept === "steps" && <p className="hint">Only its steps were kept: how each ended and how long it took. The workflow&apos;s settings keep no values of such runs.</p>}
+      <FilesIn value={run.event} label="Files it was given" /> {/* files */}
       <ol className="results">
         {run.steps.map((s, i) => (
           <li key={i} className={s.error ? "failed" : ""}>
@@ -524,7 +560,7 @@ export function RunView({ run }: { run: Run }) {
                 {s.error && <span className="error"> - {s.error}</span>}
               </summary>
               {isAi(s) ? <AiResult step={s} /> : <pre>{JSON.stringify(s.result, null, 2)}</pre>}
-              <FilesIn value={s.result} /> {/* G6 files */}
+              <FilesIn value={s.result} /> {/* files */}
               <TestNote step={s} /> {/* test runs */}
               {s.logs && s.logs.length > 0 && (
                 <>
@@ -656,7 +692,7 @@ type AiShown = {
 };
 
 export function isAi(step: StepRun) {
-  const ai = step.kind === "ai" || step.kind === "agent" || ["classify", "sentiment", "extract", "summarise"].includes(step.kind); // G7 more AI steps, G2 AI agents
+  const ai = step.kind === "ai" || step.kind === "agent" || ["classify", "sentiment", "extract", "summarise"].includes(step.kind); // more AI steps, AI agents
   return ai && Array.isArray((step.result as AiShown | null)?.transcript);
 }
 

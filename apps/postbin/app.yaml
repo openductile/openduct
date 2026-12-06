@@ -1,0 +1,70 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# PostBin: written by hand from PostBin's API documentation, https://www.postb.in/api (fetched 2026-11-28).
+# Labels and descriptions are our own words.
+format: 2
+app: postbin
+name: PostBin
+category: developer
+description: Throwaway addresses (bins) from PostBin that keep whatever is sent to them for 30 minutes, to see exactly what a workflow or another service sends.
+docs: https://www.postb.in/api
+hosts: [www.postb.in]
+base_url: https://www.postb.in
+sign_in:
+  # PostBin needs no account: a credential of this kind holds nothing.
+  - id: postbin
+    label: "No sign-in: PostBin is open to all"
+error: "status >= 400 && value != null && has(value.msg) ? value.msg : null"
+actions:
+  create_bin:
+    label: Make a bin
+    description: A new bin; what is sent to its address (https://www.postb.in/ and its id) is kept for 30 minutes.
+    write: true
+    method: POST
+    path: /api/bin
+    body: none
+    output: &bin { binId: text, now: number, expires: number }
+  get_bin:
+    label: Look up a bin
+    description: A bin by its id - when it was made and when it will be gone.
+    method: GET
+    path: '/api/bin/{{ input.bin_id }}'
+    inputs: [{ name: bin_id, label: "The bin's id", required: true }]
+    output: *bin
+  delete_bin:
+    label: Delete a bin
+    description: A bin and everything sent to it are removed; PostBin says so even for a bin that is not there.
+    write: true
+    method: DELETE
+    path: '/api/bin/{{ input.bin_id }}'
+    inputs: [{ name: bin_id, label: "The bin's id", required: true }]
+    output: { msg: text }
+  send_to_bin:
+    label: Send data to a bin
+    description: A request with the data given is sent to a bin's address, to be read back later; gives the request's id.
+    write: true
+    method: POST
+    path: '/{{ input.bin_id }}'
+    inputs:
+      - { name: bin_id, label: "The bin's id", required: true }
+      - { name: data, label: "The data to send (as JSON)", kind: record }
+    send: '{{ If(And(Not(IsMissing(input.data)), (input.data <> Blank())), input.data, {  }) }}'
+    result: "{'reqId': value}"
+    output: { reqId: text }
+  get_request:
+    label: Look up a request
+    description: One request a bin received, by its id - its method, headers, query, body and the address it came from.
+    method: GET
+    path: '/api/bin/{{ input.bin_id }}/req/{{ input.req_id }}'
+    inputs:
+      - { name: bin_id, label: "The bin's id", required: true }
+      - { name: req_id, label: "The request's id, which the bin answered with", required: true }
+    output: &request { method: text, path: text, headers: record, query: record, body: record, ip: text, binId: text, reqId: text, inserted: number }
+  shift_request:
+    label: Take the oldest request
+    description: The oldest request still in a bin is given and removed from it - the next call gives the one after.
+    write: true
+    method: GET
+    path: '/api/bin/{{ input.bin_id }}/req/shift'
+    inputs: [{ name: bin_id, label: "The bin's id", required: true }]
+    output: *request

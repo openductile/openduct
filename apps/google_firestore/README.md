@@ -58,7 +58,8 @@ them: each value with its kind, such as `{"total": {"doubleValue": 42.5}, "name"
 
 ## Tested
 
-Recorded exchanges from Google's documented requests and answers (`tests/`), with made-up data. Not run against a
-live Firestore database.
+Not run against a live account; tested against recorded exchanges.
 
-Triggers are tested with recorded exchanges (`tests/trigger_*.yaml`); none was run against a live account.
+Recorded exchanges from Google's documented requests and answers (`tests/`), with made-up data.
+
+Triggers are tested with recorded exchanges (`tests/trigger_*.yaml`).

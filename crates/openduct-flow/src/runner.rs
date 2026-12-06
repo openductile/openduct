@@ -28,21 +28,25 @@ use tokio::time::MissedTickBehavior;
 use crate::model::{Trigger, Workflow};
 use crate::run::{Effects, Event, Outcome, run};
 
+pub(crate) use keep::keep;
+
 mod feed_poll; // web
+mod hold; // the installation's hold
+mod keep; // a run kept in its history, a failed one set aside and sent on
 mod messaging; // messaging
-mod polling; // G3 app triggers
+pub(crate) mod polling; // app triggers
 mod resume;
 mod rows; // sql databases
 mod storage_poll; // storage
 
+pub use hold::{Hold, skipped_words};
+
 /// The prefix of every topic and group a workflow has.
 pub const PREFIX: &str = "__openduct.flow.";
-/// How long a workflow's history is kept.
-pub const HISTORY: Duration = Duration::from_secs(14 * 24 * 3600);
+/// How long a workflow's history is kept unless its installation or the workflow says (see [`crate::runs::keep`]).
+pub const HISTORY: Duration = crate::runs::keep::DEFAULT_FOR;
 /// The partitions of a workflow's own topic: as many nodes as this can share its runs.
 pub const PARTITIONS: i32 = 4;
-/// The largest event kept in a run's history, in bytes as JSON; a larger one is shown cut short.
-const SHOWN_EVENT: usize = 64 * 1024;
 const SESSION_MS: i32 = 30_000;
 const HEARTBEAT: Duration = Duration::from_secs(3);
 
@@ -64,6 +68,11 @@ impl Topics {
             group: format!("{PREFIX}{id}"),
         }
     }
+
+    /// The workflow's id.
+    pub fn id(&self) -> &str {
+        self.group.strip_prefix(PREFIX).unwrap_or(&self.group)
+    }
 }
 
 /// An event as a workflow's own topic holds it.
@@ -83,7 +92,7 @@ pub async fn prepare(client: &mut Routed, id: &str) -> Result<(), String> {
         .into_iter()
         .map(|t| t.name)
         .collect();
-    let history = i64::try_from(HISTORY.as_millis()).unwrap_or(i64::MAX);
+    let history = crate::runs::keep::new_history_ms();
     for (name, partitions, retention) in [
         (&topics.input, PARTITIONS, None),
         (&topics.runs, 1, Some(history)),
@@ -122,7 +131,7 @@ pub async fn queue(client: &mut Routed, id: &str, value: &Json, details: &Json) 
 }
 
 /// The header a CatchErr record counts its hops in: how many "when a workflow fails" runs, each failing, led to it.
-const HOPS: &str = "openduct-hops";
+pub(crate) const HOPS: &str = "openduct-hops";
 
 /// The most hops a failure takes: past it, a chain of workflows started by each other's failures stops.
 const MAX_HOPS: u32 = 3;
@@ -140,7 +149,7 @@ fn hops_of(record: &kafka_protocol::records::Record) -> u32 {
 /// The partition every scheduled run is queued to: each node of a cluster queues each one, and the one member of the
 /// group that reads this partition runs each time once. It holds nothing else (`turn_for`), so the claim of a time -
 /// its place committed before it runs (`Runner::claim`) - is never held back by a run of another kind before it.
-const SCHEDULE_PARTITION: i32 = 0;
+pub(crate) const SCHEDULE_PARTITION: i32 = 0;
 
 /// The partition a run of any other kind (a webhook's delivery, the Run button) is queued to: turn by turn over all but
 /// the schedule's partition - over all of them only in a topic that has no other.
@@ -253,9 +262,21 @@ pub async fn serve(
     workflow: Arc<Workflow>,
     shared: Arc<Shared>,
     effects: Arc<dyn Effects>,
-    mut stop: watch::Receiver<bool>,
+    stop: watch::Receiver<bool>,
 ) -> Result<(), String> {
-    let mut runner = Runner::start(workflow, shared, effects).await?;
+    serve_with_hold(workflow, shared, effects, stop, Hold::never()).await
+}
+
+/// [`serve`], with the installation's hold: while it is on, nothing new starts (runner/hold.rs).
+pub async fn serve_with_hold(
+    workflow: Arc<Workflow>,
+    shared: Arc<Shared>,
+    effects: Arc<dyn Effects>,
+    mut stop: watch::Receiver<bool>,
+    hold: Hold,
+) -> Result<(), String> {
+    let mut runner = Runner::start(workflow, shared, effects, hold).await?;
+    let mut hold = runner.hold.clone();
     let mut beat = tokio::time::interval(HEARTBEAT);
     beat.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut tick = tokio::time::interval(COMMIT_EVERY);
@@ -270,7 +291,7 @@ pub async fn serve(
         if !is_fetching && runner.wants_more() {
             let shared = Arc::clone(&runner.shared);
             let source = runner.source.clone();
-            let from: Vec<(i32, i64)> = runner.progress.fetch_at.iter().map(|(p, o)| (*p, *o)).collect();
+            let from = runner.reading();
             fetching = Box::pin(async move { shared.fetch(&source, &from).await });
             is_fetching = true;
         }
@@ -286,6 +307,13 @@ pub async fn serve(
             }
             _ = tick.tick() => runner.commit().await? == GroupState::Rebalancing,
             _ = beat.tick() => runner.heartbeat().await? == GroupState::Rebalancing,
+            // Held or released: what is being read is for the partitions read before - asked again, of the ones read
+            // now. A read waits until something comes, and the schedule's partition may stay empty for long.
+            () = hold.changed() => {
+                fetching = Box::pin(std::future::pending());
+                is_fetching = false;
+                false
+            }
             _ = stop.changed() => break,
         };
         if rejoin {
@@ -394,6 +422,8 @@ struct Runner {
     busy: HashSet<(i32, Bytes)>,
     /// Records past the committed place that already have their run (runner/resume.rs).
     done: HashSet<(i32, i64)>,
+    /// Whether the installation holds new runs (runner/hold.rs).
+    hold: Hold,
 }
 
 impl Runner {
@@ -401,11 +431,14 @@ impl Runner {
         workflow: Arc<Workflow>,
         shared: Arc<Shared>,
         effects: Arc<dyn Effects>,
+        hold: Hold,
     ) -> Result<Self, String> {
         let fail = |e: ClientError| format!("workflow {}: {e}", workflow.id);
         let topics = Topics::of(&workflow.id);
         let mut client = shared.lend().await.map_err(fail)?;
         prepare(&mut client, &workflow.id).await?;
+        // How long its history keeps runs, as the workflow (or the installation) says.
+        crate::runs::keep::retain(&mut client, &topics.runs, &workflow.runs.keep.keeping()).await;
         let (source, earliest, enveloped) = match &workflow.trigger {
             Trigger::Topic { name, earliest } => (name.clone(), *earliest, false),
             // The other workflow's CatchErr, from what fails from now on (its topics made, should it never have run).
@@ -448,6 +481,7 @@ impl Runner {
             running: JoinSet::new(),
             busy: HashSet::new(),
             done: HashSet::new(),
+            hold,
         };
         runner.read_positions().await?;
         Ok(runner)
@@ -479,8 +513,10 @@ impl Runner {
     }
 
     /// Whether to read more: it holds partitions, and few records wait to run.
+    /// While runs are held, only the schedule's partition is read: its times start at once (to be skipped).
     fn wants_more(&self) -> bool {
-        !self.member.partitions.is_empty() && self.held.len() < self.at_once
+        !self.reading().is_empty()
+            && (self.held.len() < self.at_once || (self.hold.is_on() && self.partitions > 1))
     }
 
     /// The records read, each to run - those that are not run (a failure past its hops, a time already run) passed.
@@ -521,7 +557,7 @@ impl Runner {
     }
 
     fn take(&mut self, partition: i32, record: &kafka_protocol::records::Record) {
-        // G3 app triggers: what a workflow's polls have seen is kept beside its events, not run.
+        // app triggers: what a workflow's polls have seen is kept beside its events, not run.
         // Its run is already in the history (a runner died before its place was committed): passed by.
         if polling::is_seen(record) || self.done.remove(&(partition, record.offset)) {
             return;
@@ -580,6 +616,11 @@ impl Runner {
             }
             let lane = item.key.clone().map(|k| (item.partition, k));
             match lane {
+                // While runs are held, it waits - and so does every record after it with its key.
+                lane if !self.may_start(&item) => {
+                    blocked.extend(lane);
+                    kept.push_back(item);
+                }
                 Some(lane) if self.busy.contains(&lane) || blocked.contains(&lane) => {
                     blocked.insert(lane);
                     kept.push_back(item);
@@ -595,7 +636,20 @@ impl Runner {
         self.held = kept;
     }
 
+    /// A claimed time's work that is not a run - a poll, a renewal - counted as going while it goes.
+    fn work(&mut self, item: Item, job: impl Future<Output = ()> + Send + 'static) {
+        self.running.spawn(async move {
+            let _going = crate::usage::Going::poll();
+            job.await;
+            (item.partition, item.offset, item.key, Ok(()))
+        });
+    }
+
     fn launch(&mut self, item: Item) {
+        // The installation's hold: a schedule's time is skipped, a poll's let go (runner/hold.rs).
+        let Some(item) = self.held_back(item) else {
+            return;
+        };
         // sql databases: a claimed time of a workflow a table's rows start is a poll of the table, not a run.
         if item.claimed
             && let Some(job) = rows::tick(
@@ -607,11 +661,7 @@ impl Runner {
                 &item.event,
             )
         {
-            self.running.spawn(async move {
-                job.await;
-                (item.partition, item.offset, item.key, Ok(()))
-            });
-            return;
+            return self.work(item, job);
         }
         // web: a claimed time of a workflow a feed's new items start is a poll of the feed, not a run.
         let Some(item) = feed_poll::launch(self, item) else {
@@ -631,13 +681,9 @@ impl Runner {
                 topics,
                 slot,
             );
-            self.running.spawn(async move {
-                job.await;
-                (item.partition, item.offset, item.key, Ok(()))
-            });
-            return;
+            return self.work(item, job);
         }
-        // G3 app triggers: a claimed time of a workflow an app's poll starts is a poll, not a run.
+        // app triggers: a claimed time of a workflow an app's poll starts is a poll, not a run.
         if item.claimed
             && polling::polls(&self.workflow).is_some()
             && let Some(slot) = slot_of(&item.event)
@@ -651,11 +697,7 @@ impl Runner {
                 topics,
                 slot,
             );
-            self.running.spawn(async move {
-                job.await;
-                (item.partition, item.offset, item.key, Ok(()))
-            });
-            return;
+            return self.work(item, job);
         }
         // messaging: a claimed time of a workflow a mailbox's poll starts is a poll; of an app webhook whose
         // registration runs out, a renewal - neither is a run.
@@ -669,17 +711,15 @@ impl Runner {
                 &item.event,
             )
         {
-            self.running.spawn(async move {
-                job.await;
-                (item.partition, item.offset, item.key, Ok(()))
-            });
-            return;
+            return self.work(item, job);
         }
         let workflow = Arc::clone(&self.workflow);
         let effects = Arc::clone(&self.effects);
         let shared = Arc::clone(&self.shared);
-        let topics = Arc::clone(&self.topics);
-        self.running.spawn(async move {
+        // What the run uses is counted on its own task, and kept with it in its history (usage.rs).
+        self.running.spawn(crate::usage::counted(async move {
+            let _going = crate::usage::Going::run();
+            crate::usage::received(item.original.as_ref().map_or(0, Bytes::len));
             // forms-and-resume: a workflow with steps that wait, and a run taken up again, are run by `waits`.
             if crate::waits::takes(&workflow, &item.event) {
                 let taken = crate::waits::Taken {
@@ -688,7 +728,7 @@ impl Runner {
                     original: item.original.as_ref(),
                     hops: item.hops,
                 };
-                let kept = crate::waits::launch(&workflow, &shared, &topics, effects.as_ref(), taken).await;
+                let kept = crate::waits::launch(&workflow, &shared, effects.as_ref(), taken).await;
                 return (item.partition, item.offset, item.key, kept);
             }
             let outcome = run(&workflow, &item.event, effects.as_ref()).await;
@@ -704,7 +744,7 @@ impl Runner {
             let id = format!("{}-{}", item.partition, item.offset);
             let kept = keep(
                 &shared,
-                &topics,
+                &workflow,
                 &id,
                 &item.event,
                 &outcome,
@@ -713,7 +753,7 @@ impl Runner {
             )
             .await;
             (item.partition, item.offset, item.key, kept)
-        });
+        }));
     }
 
     fn finished(&mut self, done: Result<Finished, tokio::task::JoinError>) -> Result<(), String> {
@@ -856,62 +896,6 @@ fn event_of(
             "timestamp": record.timestamp,
         })),
     }
-}
-
-/// The run in the history; the event set aside when the run failed.
-// forms-and-resume: also kept by `waits`.
-pub(crate) async fn keep(
-    shared: &Shared,
-    topics: &Topics,
-    id: &str,
-    event: &Event,
-    outcome: &crate::run::RunRecord,
-    original: Option<&Bytes>,
-    hops: u32,
-) -> Result<(), String> {
-    let mut shown: Json = serde_json::from_str(&event.value.to_json()).unwrap_or(Json::Null);
-    if shown.to_string().len() > SHOWN_EVENT {
-        shown = json!({ "cut short": format!("an event of more than {SHOWN_EVENT} bytes") });
-    }
-    let mut history = outcome.to_json();
-    if let Some(fields) = history.as_object_mut() {
-        fields.insert("run".to_owned(), json!(id));
-        fields.insert("at".to_owned(), json!(now_ms()));
-        fields.insert("event".to_owned(), shown);
-        fields.insert(
-            "trigger".to_owned(),
-            serde_json::from_str(&event.details.to_json()).unwrap_or(Json::Null),
-        );
-    }
-    let message = Outgoing {
-        key: Some(Bytes::from(id.as_bytes().to_vec())),
-        value: Some(Bytes::from(history.to_string().into_bytes())),
-        headers: Vec::new(),
-    };
-    // Written with whatever else the node writes at that moment: one request for many runs.
-    shared
-        .produce(&topics.runs, 0, vec![message])
-        .await
-        .map_err(|e| format!("cannot keep the run: {e}"))?;
-    if let Outcome::Failed { at, error } = &outcome.outcome {
-        let aside = Outgoing {
-            key: Some(Bytes::from(id.as_bytes().to_vec())),
-            value: original.cloned(),
-            headers: vec![
-                (
-                    "openduct-error".to_owned(),
-                    Bytes::from(format!("{at}: {error}").into_bytes()),
-                ),
-                ("openduct-run".to_owned(), Bytes::from(id.as_bytes().to_vec())),
-                (HOPS.to_owned(), Bytes::from(hops.to_string().into_bytes())),
-            ],
-        };
-        shared
-            .produce(&topics.failed, 0, vec![aside])
-            .await
-            .map_err(|e| format!("cannot send the record to CatchErr: {e}"))?;
-    }
-    Ok(())
 }
 
 /// Writes a tick of `every` to the workflow's own topic, on the interval, counted from midnight UTC. In a cluster every

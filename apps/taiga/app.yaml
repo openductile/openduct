@@ -1,0 +1,463 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Taiga, written by hand from Taiga's own API reference (https://docs.taiga.io/api.html) and webhook reference
+# (https://docs.taiga.io/webhooks.html); their source, github.com/taigaio/taiga-doc at 7455fd37cb16. Read 2026-11-28.
+# Taiga signs in with a user name and password that are traded for a token (POST /api/v1/auth): each action asks for
+# the token first, then makes its own request with it.
+format: 2
+app: taiga
+name: Taiga
+category: productivity
+description: Projects of Taiga, their user stories, tasks, issues and sprints, read, added, changed and removed.
+docs: "https://docs.taiga.io/api.html"
+hosts: [api.taiga.io]
+base_url: "https://api.taiga.io"
+base_url_field: url
+sign_in:
+  - id: taiga
+    label: "A user name and password"
+    fields:
+      - { name: username, label: "The user name or email" }
+      - { name: password, label: "The password", secret: true }
+      - { name: url, label: "Your own Taiga's address, such as https://taiga.example.com (Taiga's cloud when empty)", optional: true }
+default_action: create_user_story
+actions:
+  list_projects:
+    label: "List projects"
+    description: "The projects there are; only those a member is in, if given."
+    method: POST
+    path: /api/v1/auth
+    inputs:
+      - { name: member, label: "Only projects this member is in (the user's id, from Who am I)", kind: number }
+      - { name: order_by, label: "In the order of, such as memberships__user_order or total_activity" }
+    send: &login { type: normal, username: '{{ credential.username }}', password: '{{ credential.password }}' }
+    then:
+      - method: GET
+        path: /api/v1/projects
+        query: { member: '{{ input.member }}', order_by: '{{ input.order_by }}' }
+        headers: &token_all { Authorization: 'Bearer {{ input.previous.auth_token }}', x-disable-pagination: "True" }
+    output: &project { id: number, name: text, slug: text, description: text, created_date: text, modified_date: text, owner: record, members: list, is_private: boolean, is_backlog_activated: boolean, is_kanban_activated: boolean, is_issues_activated: boolean, is_wiki_activated: boolean, i_am_member: boolean, i_am_admin: boolean, i_am_owner: boolean, tags: list, total_milestones: number, total_story_points: number }
+  get_project:
+    label: "Look up a project"
+    description: "One project, by its id."
+    method: POST
+    path: /api/v1/auth
+    inputs:
+      - { name: project_id, label: "The project's id", required: true, kind: number }
+    send: *login
+    then:
+      - method: GET
+        path: '/api/v1/projects/{{ input.project_id }}'
+        headers: &token { Authorization: 'Bearer {{ input.previous.auth_token }}' }
+    output: *project
+  get_project_by_slug:
+    label: "Look up a project by its slug"
+    description: "One project, by the slug in its address (the project-0 of /project/project-0)."
+    method: POST
+    path: /api/v1/auth
+    inputs:
+      - { name: slug, label: "The project's slug", required: true }
+    send: *login
+    then:
+      - method: GET
+        path: /api/v1/projects/by_slug
+        query: { slug: '{{ input.slug }}' }
+        headers: *token
+    output: *project
+  list_user_stories:
+    label: "List user stories"
+    description: "The user stories of a project; only those of a sprint, a status, a person or some tags, if given."
+    method: POST
+    path: /api/v1/auth
+    inputs:
+      - &project_filter { name: project, label: "The project's id", required: true, kind: number }
+      - { name: milestone, label: "Only those of this sprint (its id)", kind: number }
+      - { name: status, label: "Only those of this status (its id)", kind: number }
+      - &assigned_filter { name: assigned_to, label: "Only those assigned to this user (the id)", kind: number }
+      - &tags_filter { name: tags, label: "Only those with these tags, separated by commas" }
+      - &closed_filter { name: closed, label: "Only closed ones (true) or only open ones (false)", kind: boolean }
+    send: *login
+    then:
+      - method: GET
+        path: /api/v1/userstories
+        query: { project: '{{ input.project }}', milestone: '{{ input.milestone }}', status: '{{ input.status }}', assigned_to: '{{ input.assigned_to }}', tags: '{{ input.tags }}', status__is_closed: '{{ input.closed }}' }
+        headers: *token_all
+    output: &story { id: number, ref: number, subject: text, description: text, project: number, status: number, status_extra_info: record, milestone: number, milestone_name: text, assigned_to: number, assigned_to_extra_info: record, owner: number, is_closed: boolean, is_blocked: boolean, blocked_note: text, tags: list, points: record, total_points: number, due_date: text, created_date: text, modified_date: text, finish_date: text, version: number, watchers: list }
+  get_user_story:
+    label: "Look up a user story"
+    description: "One user story, by its id."
+    method: POST
+    path: /api/v1/auth
+    inputs:
+      - &story_id { name: user_story_id, label: "The user story's id", required: true, kind: number }
+    send: *login
+    then:
+      - method: GET
+        path: '/api/v1/userstories/{{ input.user_story_id }}'
+        headers: *token
+    output: *story
+  create_user_story:
+    label: "Add a user story"
+    description: "A new user story in a project's backlog, or in a sprint if given."
+    write: true
+    method: POST
+    path: /api/v1/auth
+    inputs:
+      - *project_filter
+      - &subject { name: subject, label: "Its subject", required: true }
+      - &description { name: description, label: "Its description" }
+      - &status { name: status, label: "Its status (the id, from the statuses' list)", kind: number }
+      - &assigned_to { name: assigned_to, label: "Who it is assigned to (the user's id)", kind: number }
+      - &milestone { name: milestone, label: "Its sprint (the id)", kind: number }
+      - &tags { name: tags, label: "Its tags, as a list", kind: list }
+      - &is_blocked { name: is_blocked, label: "Whether it is blocked", kind: boolean }
+      - &blocked_note { name: blocked_note, label: "Why it is blocked" }
+    send: *login
+    then:
+      - method: POST
+        path: /api/v1/userstories
+        headers: *token
+        send: { project: '{{ input.project }}', subject: '{{ input.subject }}', description: '{{ input.description }}', status: '{{ input.status }}', assigned_to: '{{ input.assigned_to }}', milestone: '{{ input.milestone }}', tags: '{{ input.tags }}', is_blocked: '{{ input.is_blocked }}', blocked_note: '{{ input.blocked_note }}' }
+    output: *story
+  update_user_story:
+    label: "Change a user story"
+    description: "Some of a user story given anew; the rest stays. Taiga asks for the version the story has now."
+    write: true
+    method: POST
+    path: /api/v1/auth
+    inputs:
+      - *story_id
+      - &version { name: version, label: "Its version now (from looking it up)", required: true, kind: number }
+      - &subject_new { name: subject, label: "Its new subject" }
+      - *description
+      - *status
+      - *assigned_to
+      - *milestone
+      - *tags
+      - *is_blocked
+      - *blocked_note
+    send: *login
+    then:
+      - method: PATCH
+        path: '/api/v1/userstories/{{ input.user_story_id }}'
+        headers: *token
+        send: &change { version: '{{ input.version }}', subject: '{{ input.subject }}', description: '{{ input.description }}', status: '{{ input.status }}', assigned_to: '{{ input.assigned_to }}', milestone: '{{ input.milestone }}', tags: '{{ input.tags }}', is_blocked: '{{ input.is_blocked }}', blocked_note: '{{ input.blocked_note }}' }
+    output: *story
+  delete_user_story:
+    label: "Delete a user story"
+    description: "A user story removed from its project."
+    write: true
+    method: POST
+    path: /api/v1/auth
+    inputs: [*story_id]
+    send: *login
+    then:
+      - method: DELETE
+        path: '/api/v1/userstories/{{ input.user_story_id }}'
+        headers: *token
+        result: "{'deleted': true}"
+    output: &deleted { deleted: boolean }
+  list_tasks:
+    label: "List tasks"
+    description: "The tasks of a project; only those of a user story, a sprint, a status, a person or some tags, if given."
+    method: POST
+    path: /api/v1/auth
+    inputs:
+      - *project_filter
+      - { name: user_story, label: "Only those of this user story (its id)", kind: number }
+      - { name: milestone, label: "Only those of this sprint (its id)", kind: number }
+      - { name: status, label: "Only those of this status (its id)", kind: number }
+      - *assigned_filter
+      - *tags_filter
+      - *closed_filter
+    send: *login
+    then:
+      - method: GET
+        path: /api/v1/tasks
+        query: { project: '{{ input.project }}', user_story: '{{ input.user_story }}', milestone: '{{ input.milestone }}', status: '{{ input.status }}', assigned_to: '{{ input.assigned_to }}', tags: '{{ input.tags }}', status__is_closed: '{{ input.closed }}' }
+        headers: *token_all
+    output: &task { id: number, ref: number, subject: text, description: text, project: number, user_story: number, user_story_extra_info: record, status: number, status_extra_info: record, milestone: number, milestone_slug: text, assigned_to: number, assigned_to_extra_info: record, owner: number, is_closed: boolean, is_blocked: boolean, blocked_note: text, tags: list, due_date: text, created_date: text, modified_date: text, finished_date: text, version: number, watchers: list }
+  get_task:
+    label: "Look up a task"
+    description: "One task, by its id."
+    method: POST
+    path: /api/v1/auth
+    inputs:
+      - &task_id { name: task_id, label: "The task's id", required: true, kind: number }
+    send: *login
+    then:
+      - method: GET
+        path: '/api/v1/tasks/{{ input.task_id }}'
+        headers: *token
+    output: *task
+  create_task:
+    label: "Add a task"
+    description: "A new task in a project, under a user story if given."
+    write: true
+    method: POST
+    path: /api/v1/auth
+    inputs:
+      - *project_filter
+      - *subject
+      - *description
+      - { name: user_story, label: "The user story it is part of (the id)", kind: number }
+      - *status
+      - *assigned_to
+      - *milestone
+      - *tags
+      - *is_blocked
+      - *blocked_note
+    send: *login
+    then:
+      - method: POST
+        path: /api/v1/tasks
+        headers: *token
+        send: { project: '{{ input.project }}', subject: '{{ input.subject }}', description: '{{ input.description }}', user_story: '{{ input.user_story }}', status: '{{ input.status }}', assigned_to: '{{ input.assigned_to }}', milestone: '{{ input.milestone }}', tags: '{{ input.tags }}', is_blocked: '{{ input.is_blocked }}', blocked_note: '{{ input.blocked_note }}' }
+    output: *task
+  update_task:
+    label: "Change a task"
+    description: "Some of a task given anew; the rest stays. Taiga asks for the version the task has now."
+    write: true
+    method: POST
+    path: /api/v1/auth
+    inputs:
+      - *task_id
+      - *version
+      - *subject_new
+      - *description
+      - *status
+      - *assigned_to
+      - *milestone
+      - *tags
+      - *is_blocked
+      - *blocked_note
+    send: *login
+    then:
+      - method: PATCH
+        path: '/api/v1/tasks/{{ input.task_id }}'
+        headers: *token
+        send: *change
+    output: *task
+  delete_task:
+    label: "Delete a task"
+    description: "A task removed from its project."
+    write: true
+    method: POST
+    path: /api/v1/auth
+    inputs: [*task_id]
+    send: *login
+    then:
+      - method: DELETE
+        path: '/api/v1/tasks/{{ input.task_id }}'
+        headers: *token
+        result: "{'deleted': true}"
+    output: *deleted
+  list_issues:
+    label: "List issues"
+    description: "The issues of a project; only those of a status, a severity, a priority, a kind, a person or some tags, if given."
+    method: POST
+    path: /api/v1/auth
+    inputs:
+      - *project_filter
+      - { name: status, label: "Only those of this status (its id)", kind: number }
+      - { name: severity, label: "Only those of this severity (its id)", kind: number }
+      - { name: priority, label: "Only those of this priority (its id)", kind: number }
+      - { name: type, label: "Only those of this kind (the issue type's id)", kind: number }
+      - *assigned_filter
+      - *tags_filter
+      - *closed_filter
+      - { name: order_by, label: "In the order of: type, severity, status, priority, created_date, modified_date, owner, assigned_to or subject" }
+    send: *login
+    then:
+      - method: GET
+        path: /api/v1/issues
+        query: { project: '{{ input.project }}', status: '{{ input.status }}', severity: '{{ input.severity }}', priority: '{{ input.priority }}', type: '{{ input.type }}', assigned_to: '{{ input.assigned_to }}', tags: '{{ input.tags }}', status__is_closed: '{{ input.closed }}', order_by: '{{ input.order_by }}' }
+        headers: *token_all
+    output: &issue { id: number, ref: number, subject: text, description: text, project: number, status: number, status_extra_info: record, severity: number, priority: number, type: number, milestone: number, assigned_to: number, assigned_to_extra_info: record, owner: number, is_closed: boolean, is_blocked: boolean, blocked_note: text, tags: list, due_date: text, created_date: text, modified_date: text, finished_date: text, version: number, watchers: list }
+  get_issue:
+    label: "Look up an issue"
+    description: "One issue, by its id."
+    method: POST
+    path: /api/v1/auth
+    inputs:
+      - &issue_id { name: issue_id, label: "The issue's id", required: true, kind: number }
+    send: *login
+    then:
+      - method: GET
+        path: '/api/v1/issues/{{ input.issue_id }}'
+        headers: *token
+    output: *issue
+  create_issue:
+    label: "Add an issue"
+    description: "A new issue in a project, with its kind, severity and priority if given."
+    write: true
+    method: POST
+    path: /api/v1/auth
+    inputs:
+      - *project_filter
+      - *subject
+      - *description
+      - &type { name: type, label: "Its kind (the issue type's id)", kind: number }
+      - &severity { name: severity, label: "Its severity (the id)", kind: number }
+      - &priority { name: priority, label: "Its priority (the id)", kind: number }
+      - *status
+      - *assigned_to
+      - *milestone
+      - *tags
+      - *is_blocked
+      - *blocked_note
+    send: *login
+    then:
+      - method: POST
+        path: /api/v1/issues
+        headers: *token
+        send: { project: '{{ input.project }}', subject: '{{ input.subject }}', description: '{{ input.description }}', type: '{{ input.type }}', severity: '{{ input.severity }}', priority: '{{ input.priority }}', status: '{{ input.status }}', assigned_to: '{{ input.assigned_to }}', milestone: '{{ input.milestone }}', tags: '{{ input.tags }}', is_blocked: '{{ input.is_blocked }}', blocked_note: '{{ input.blocked_note }}' }
+    output: *issue
+  update_issue:
+    label: "Change an issue"
+    description: "Some of an issue given anew; the rest stays. Taiga asks for the version the issue has now."
+    write: true
+    method: POST
+    path: /api/v1/auth
+    inputs:
+      - *issue_id
+      - *version
+      - *subject_new
+      - *description
+      - *type
+      - *severity
+      - *priority
+      - *status
+      - *assigned_to
+      - *milestone
+      - *tags
+      - *is_blocked
+      - *blocked_note
+    send: *login
+    then:
+      - method: PATCH
+        path: '/api/v1/issues/{{ input.issue_id }}'
+        headers: *token
+        send: { version: '{{ input.version }}', subject: '{{ input.subject }}', description: '{{ input.description }}', type: '{{ input.type }}', severity: '{{ input.severity }}', priority: '{{ input.priority }}', status: '{{ input.status }}', assigned_to: '{{ input.assigned_to }}', milestone: '{{ input.milestone }}', tags: '{{ input.tags }}', is_blocked: '{{ input.is_blocked }}', blocked_note: '{{ input.blocked_note }}' }
+    output: *issue
+  delete_issue:
+    label: "Delete an issue"
+    description: "An issue removed from its project."
+    write: true
+    method: POST
+    path: /api/v1/auth
+    inputs: [*issue_id]
+    send: *login
+    then:
+      - method: DELETE
+        path: '/api/v1/issues/{{ input.issue_id }}'
+        headers: *token
+        result: "{'deleted': true}"
+    output: *deleted
+  list_milestones:
+    label: "List sprints"
+    description: "The sprints (milestones) of a project; only closed or only open ones, if said."
+    method: POST
+    path: /api/v1/auth
+    inputs:
+      - *project_filter
+      - { name: closed, label: "Only closed ones (true) or only open ones (false)", kind: boolean }
+    send: *login
+    then:
+      - method: GET
+        path: /api/v1/milestones
+        query: { project: '{{ input.project }}', closed: '{{ input.closed }}' }
+        headers: *token_all
+    output: { id: number, name: text, slug: text, project: number, owner: number, estimated_start: text, estimated_finish: text, closed: boolean, closed_points: number, total_points: number, user_stories: list, created_date: text, modified_date: text }
+  list_user_story_statuses:
+    label: "List user story statuses"
+    description: "The statuses a project's user stories may have, with their ids."
+    method: POST
+    path: /api/v1/auth
+    inputs: [*project_filter]
+    send: *login
+    then:
+      - method: GET
+        path: /api/v1/userstory-statuses
+        query: &by_project { project: '{{ input.project }}' }
+        headers: *token_all
+    output: &a_status { id: number, name: text, slug: text, color: text, order: number, is_closed: boolean, project: number }
+  list_task_statuses:
+    label: "List task statuses"
+    description: "The statuses a project's tasks may have, with their ids."
+    method: POST
+    path: /api/v1/auth
+    inputs: [*project_filter]
+    send: *login
+    then:
+      - method: GET
+        path: /api/v1/task-statuses
+        query: *by_project
+        headers: *token_all
+    output: *a_status
+  list_issue_statuses:
+    label: "List issue statuses"
+    description: "The statuses a project's issues may have, with their ids."
+    method: POST
+    path: /api/v1/auth
+    inputs: [*project_filter]
+    send: *login
+    then:
+      - method: GET
+        path: /api/v1/issue-statuses
+        query: *by_project
+        headers: *token_all
+    output: *a_status
+  list_members:
+    label: "List a project's members"
+    description: "Who is in a project, with each one's role and user id."
+    method: POST
+    path: /api/v1/auth
+    inputs: [*project_filter]
+    send: *login
+    then:
+      - method: GET
+        path: /api/v1/memberships
+        query: *by_project
+        headers: *token_all
+    output: { id: number, user: number, full_name: text, email: text, role: number, role_name: text, is_admin: boolean, is_owner: boolean, is_user_active: boolean, project: number, project_name: text, project_slug: text, created_at: text }
+  get_me:
+    label: "Who am I"
+    description: "The user the credential signs in as, with its id."
+    method: POST
+    path: /api/v1/auth
+    send: *login
+    result: "{'id': value.id, 'username': value.username, 'full_name': value.full_name, 'email': value.email, 'is_active': value.is_active, 'lang': value.lang, 'timezone': value.timezone, 'date_joined': value.date_joined}"
+    output: { id: number, username: text, full_name: text, email: text, is_active: boolean, lang: text, timezone: text, date_joined: text }
+triggers:
+  project_change:
+    label: "Something added, changed or removed in a project"
+    description: "Each user story, task, issue, sprint or wiki page added, changed or removed in a project, sent by Taiga's webhook as it happens."
+    inputs:
+      - { name: project, label: "The project's id", required: true, kind: number }
+      - { name: types, label: "Only these kinds, separated by commas: userstory, task, issue, milestone, wikipage (all when empty)" }
+      - { name: actions, label: "Only these happenings, separated by commas: create, change, delete (all when empty)" }
+    webhook:
+      signature: { header: x-taiga-webhook-signature, algorithm: hmac_sha1, encoding: hex }
+      secret: webhook_secret
+      id: "value.type + ':' + value.action + ':' + (has(value.data.id) ? string(value.data.id) : '') + ':' + value.date"
+      only: >-
+        value.type != 'test'
+        && (input.types == null || input.types == '' || value.type in input.types.split(',').map(t, t.trim()))
+        && (input.actions == null || input.actions == '' || value.action in input.actions.split(',').map(a, a.trim()))
+      register:
+        - method: POST
+          path: /api/v1/auth
+          send: *login
+        - method: POST
+          path: /api/v1/webhooks
+          headers: *token
+          send: { project: '{{ input.project }}', name: 'OpenDuct {{ input.workflow }}', url: '{{ input.address }}', key: '{{ input.secret }}' }
+      keep: { webhook_secret: input.secret, webhook_id: "string(value.id)" }
+      unregister:
+        - method: POST
+          path: /api/v1/auth
+          send: *login
+        - method: DELETE
+          path: '/api/v1/webhooks/{{ input.registered.webhook_id }}'
+          headers: *token

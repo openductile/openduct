@@ -1,13 +1,13 @@
 // Copyright 2026 Ductile AI, Inc
 // SPDX-License-Identifier: Apache-2.0
 
-//! A small XML reader, enough for a spreadsheet's parts: elements (their names without a prefix), attributes and
-//! text, entities decoded; comments, declarations and processing instructions passed over. And text escaped for
-//! writing.
+//! A small XML reader, enough for a spreadsheet's parts and an app's XML answers: elements (their names without a
+//! prefix), attributes (namespace declarations left out) and text, entities decoded; comments, declarations and
+//! processing instructions passed over. And text escaped for writing.
 
 /// What the reader finds next.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum Event<'a> {
+pub(crate) enum Event<'a> {
     /// An element opened, with its attributes; `empty` when it closes at once (`<c/>`).
     Open {
         name: &'a str,
@@ -20,7 +20,7 @@ pub(super) enum Event<'a> {
 
 /// Reads XML text event by event.
 #[derive(Debug)]
-pub(super) struct Reader<'a> {
+pub(crate) struct Reader<'a> {
     text: &'a str,
     at: usize,
 }
@@ -103,14 +103,17 @@ fn attributes(text: &str) -> Vec<(&str, String)> {
         };
         let inner = after.get(1..).unwrap_or_default();
         let Some(end) = inner.find(quote) else { break };
-        out.push((local(name), decode(inner.get(..end).unwrap_or_default())));
+        // A namespace's declaration is not an attribute of the element's own.
+        if name != "xmlns" && !name.starts_with("xmlns:") {
+            out.push((local(name), decode(inner.get(..end).unwrap_or_default())));
+        }
         rest = inner.get(end + 1..).unwrap_or_default().trim_start();
     }
     out
 }
 
 impl<'a> Reader<'a> {
-    pub(super) fn new(text: &'a str) -> Self {
+    pub(crate) fn new(text: &'a str) -> Self {
         Self {
             text: text.strip_prefix('\u{feff}').unwrap_or(text),
             at: 0,
@@ -122,7 +125,7 @@ impl<'a> Reader<'a> {
     }
 
     /// The next event; `None` at the end. Markup that never ends is the end.
-    pub(super) fn next_event(&mut self) -> Option<Event<'a>> {
+    pub(crate) fn next_event(&mut self) -> Option<Event<'a>> {
         loop {
             let rest = self.rest();
             if rest.is_empty() {

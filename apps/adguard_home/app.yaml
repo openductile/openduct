@@ -1,0 +1,102 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# AdGuard Home: written by hand from its OpenAPI description, openapi/openapi.yaml in
+# github.com/AdguardTeam/AdGuardHome (read 2026-12-04; the API reference its README points to), with its CHANGELOG.md:
+# basic sign-in, every path under /control; GET /control/stats (recent, in milliseconds, a multiple of an hour and no
+# longer than the statistics' own interval; the top lists as [{"<domain or client>": <count>}]), GET /control/status,
+# POST /control/protection {enabled, duration in milliseconds}, GET /control/querylog (search, limit, older_than),
+# GET /control/filtering/check_host. Labels and descriptions are our own words.
+format: 2
+app: adguard_home
+name: AdGuard Home
+category: engineering
+description: "Your AdGuard Home's DNS blocking: queries and blocked queries over a day or a week, the domains, devices and blocked domains seen most, the query log, whether a domain is blocked and why, and protection paused or turned on."
+docs: https://github.com/AdguardTeam/AdGuardHome/tree/master/openapi
+base_url_field: address
+sign_in:
+  - id: adguard_home
+    label: "Your AdGuard Home's address, user name and password"
+    fields:
+      - { name: address, label: "Your AdGuard Home's address, such as http://192.168.1.2:3000 or https://adguard.home.example" }
+      - { name: username, label: "The user name you sign in to AdGuard Home with" }
+      - { name: password, label: The password, secret: true }
+    basic: { username: "{{ credential.username }}", password: "{{ credential.password }}" }
+# AdGuard Home answers a refusal with a line of text (some with {message}).
+error: >-
+  status < 400 ? null
+  : (type(value) == string && size(value) > 0 ? value
+  : (type(value) == map && has(value.message) ? string(value.message) : null))
+actions:
+  get_stats:
+    label: "Statistics"
+    description: "Over the period asked (the last day, a week...): DNS queries, those blocked by the filters, safe browsing, safe search and parental control, the average processing time, the domains, devices and blocked domains seen most (each a name and a count), and the queries for each hour or day."
+    method: GET
+    path: /control/stats
+    query: { recent: "{{ If(IsBlank(input.hours), Blank(), input.hours * 3600000) }}" }
+    inputs:
+      - { name: hours, label: "Over how many hours (the statistics' whole period when empty; 168 is a week, at most what AdGuard Home keeps)", kind: number }
+    # The top lists come as [{"name": count}]: each made a record {name, count}.
+    result: >-
+      {'time_units': value.time_units, 'num_dns_queries': value.num_dns_queries,
+      'num_blocked_filtering': value.num_blocked_filtering, 'num_replaced_safebrowsing': value.num_replaced_safebrowsing,
+      'num_replaced_safesearch': value.num_replaced_safesearch, 'num_replaced_parental': value.num_replaced_parental,
+      'avg_processing_time': value.avg_processing_time,
+      'top_queried_domains': has(value.top_queried_domains) && value.top_queried_domains != null ? value.top_queried_domains.map(e, e.map(k, {'name': k, 'count': e[k]})[0]) : [],
+      'top_blocked_domains': has(value.top_blocked_domains) && value.top_blocked_domains != null ? value.top_blocked_domains.map(e, e.map(k, {'name': k, 'count': e[k]})[0]) : [],
+      'top_clients': has(value.top_clients) && value.top_clients != null ? value.top_clients.map(e, e.map(k, {'name': k, 'count': e[k]})[0]) : [],
+      'dns_queries': value.dns_queries, 'blocked_filtering': value.blocked_filtering}
+    output:
+      time_units: text
+      num_dns_queries: number
+      num_blocked_filtering: number
+      num_replaced_safebrowsing: number
+      num_replaced_safesearch: number
+      num_replaced_parental: number
+      avg_processing_time: number
+      top_queried_domains: list
+      top_blocked_domains: list
+      top_clients: list
+      dns_queries: list
+      blocked_filtering: list
+  get_status:
+    label: "Status"
+    description: "Whether AdGuard Home is running and protecting, for how long protection is paused, its version and its DNS addresses and ports."
+    method: GET
+    path: /control/status
+    output: { running: boolean, protection_enabled: boolean, protection_disabled_duration: number, version: text, dns_addresses: list, dns_port: number, http_port: number, start_time: number }
+  set_protection:
+    label: "Pause or turn on protection"
+    description: "Turns protection off - for a number of minutes, after which it comes back on by itself, or until turned on - or on again."
+    write: true
+    method: POST
+    path: /control/protection
+    inputs:
+      - { name: enabled, label: "Protection on (true) or off (false)", kind: boolean, required: true }
+      - { name: minutes, label: "Off for how many minutes (until turned on when empty)", kind: number }
+    send:
+      enabled: "{{ input.enabled }}"
+      duration: "{{ If(IsBlank(input.minutes), Blank(), input.minutes * 60000) }}"
+    result: "{'done': status < 300}"
+    output: { done: boolean }
+  query_log:
+    label: "The query log"
+    description: "The latest DNS queries, newest first: each one's time, the domain and its type, the device that asked, whether and why it was filtered (the rule and list), the answer's status, and whether it came from the cache."
+    method: GET
+    path: /control/querylog
+    query: { search: "{{ input.search }}", limit: "{{ Coalesce(input.limit, 100) }}", older_than: "{{ input.older_than }}" }
+    inputs:
+      - { name: search, label: "Only queries for a domain or from a device's address containing this" }
+      - { name: limit, label: "How many (100 when empty)", kind: number }
+      - { name: older_than, label: "Only those older than this time (as the log gives it, such as 2026-12-04T08:00:00Z)" }
+    items: "has(value.data) && value.data != null ? value.data : []"
+    output: { time: text, question: record, client: text, client_info: record, reason: text, rules: list, service_name: text, status: text, cached: boolean, upstream: text, elapsedMs: text }
+  check_host:
+    label: "Is a domain blocked?"
+    description: "Whether a domain is filtered and why - the reason (FilteredBlackList, NotFilteredNotFound, Rewrite...), the rules and lists that matched, the blocked service - for every device or one."
+    method: GET
+    path: /control/filtering/check_host
+    query: { name: "{{ input.domain }}", client: "{{ input.client }}" }
+    inputs:
+      - { name: domain, label: "The domain, such as ads.example.com", required: true }
+      - { name: client, label: "For one device: its address or ClientID" }
+    output: { reason: text, rules: list, service_name: text, cname: text, ip_addrs: list }

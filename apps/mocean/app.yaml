@@ -1,0 +1,120 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Mocean: written by hand from Mocean's API documentation, https://moceanapi.com/docs/ (fetched 2026-11-28).
+# Labels and descriptions are our own words.
+format: 2
+app: mocean
+name: Mocean
+category: messaging
+description: Text messages (SMS) sent through Mocean, with their delivery status; one-time codes sent and checked; phone numbers looked up; and the account's balance and prices.
+docs: https://moceanapi.com/docs/
+hosts: [rest.moceanapi.com]
+base_url: https://rest.moceanapi.com/rest/2
+sign_in:
+  - id: mocean
+    label: An API token
+    fields:
+      - { name: api_token, label: "The API token (Mocean dashboard: API Account)", secret: true }
+    headers: { Authorization: 'Bearer {{ credential.api_token }}' }
+# Mocean answers a refusal with its own status and err_msg; for a text message, inside messages.
+error: "value == null ? null : has(value.err_msg) ? value.err_msg : has(value.messages) && size(value.messages) > 0 && has(value.messages[0].err_msg) ? value.messages[0].err_msg : null"
+default_action: send_sms
+actions:
+  send_sms:
+    label: Send a text message
+    description: An SMS to one phone number or up to 500, now or at a set time.
+    write: true
+    method: POST
+    path: /sms
+    body: form
+    inputs:
+      - { name: to, label: "The phone number with its country code, digits only (several with commas, 500 at most)", required: true }
+      - { name: text, label: The message, required: true }
+      - { name: from, label: "The sender's name or number shown on the phone", required: true }
+      - { name: schedule, label: "Send it at this time: YYYY-MM-DD hh:mm:ss" }
+      - { name: delivery_report_url, label: "An address Mocean reports the delivery to" }
+      - { name: validity, label: "Give up after so many seconds", kind: number }
+      - { name: flash, label: "Show it on the screen at once (a flash message)", kind: boolean }
+    send:
+      mocean-from: '{{ input.from }}'
+      mocean-to: '{{ input.to }}'
+      mocean-text: '{{ input.text }}'
+      mocean-schedule: '{{ input.schedule }}'
+      mocean-dlr-mask: '{{ If(And(Not(IsMissing(input.delivery_report_url)), (input.delivery_report_url <> Blank())), "1", Blank()) }}'
+      mocean-dlr-url: '{{ input.delivery_report_url }}'
+      mocean-validity: '{{ input.validity }}'
+      mocean-mclass: '{{ If(And(Not(IsMissing(input.flash)), (input.flash = true)), "1", Blank()) }}'
+      mocean-alt-dcs: '{{ If(And(Not(IsMissing(input.flash)), (input.flash = true)), "1", Blank()) }}'
+      mocean-resp-format: json
+    result: value.messages
+    output: { status: number, receiver: text, msgid: text }
+  get_message_status:
+    label: Look up a text message
+    description: Whether a message sent earlier arrived - delivered, failed, expired or still on its way - and what it cost.
+    method: GET
+    path: /report/message
+    inputs: [{ name: msgid, label: "The message's id, which Send a text message gave", required: true }]
+    query: { mocean-msgid: '{{ input.msgid }}', mocean-resp-format: json }
+    output: { status: number, message_status: number, msgid: text, credit_deducted: text }
+  send_verify_code:
+    label: Send a one-time code
+    description: Mocean makes a code and texts it to a phone number, to prove the person has that phone.
+    write: true
+    method: POST
+    path: /verify/req/sms
+    body: form
+    inputs:
+      - { name: to, label: "The phone number with its country code, digits only", required: true }
+      - { name: brand, label: "The company or product named in the message", required: true }
+      - { name: from, label: "The sender's name or number shown on the phone" }
+      - { name: code_length, label: "How long the code is: 4 or 6 digits", kind: number }
+      - { name: pin_validity, label: "How many seconds the code holds (60 to 3,600)", kind: number }
+    send:
+      mocean-to: '{{ input.to }}'
+      mocean-brand: '{{ input.brand }}'
+      mocean-from: '{{ input.from }}'
+      mocean-code-length: '{{ input.code_length }}'
+      mocean-pin-validity: '{{ input.pin_validity }}'
+      mocean-resp-format: json
+    output: { reqid: text, status: number, to: text, is_number_reachable: text }
+  check_verify_code:
+    label: Check a one-time code
+    description: Whether the code a person typed is the one Mocean sent them.
+    write: true
+    method: POST
+    path: /verify/check
+    body: form
+    inputs:
+      - { name: reqid, label: "The request's id, which Send a one-time code gave", required: true }
+      - { name: code, label: "The code the person typed", required: true }
+    send: { mocean-reqid: '{{ input.reqid }}', mocean-code: '{{ input.code }}', mocean-resp-format: json }
+    output: { reqid: text, status: number }
+  lookup_number:
+    label: Look up a phone number
+    description: Which network a mobile number is on now and was first on, and whether it was moved between them.
+    write: true
+    method: POST
+    path: /nl
+    body: form
+    inputs: [{ name: to, label: "The phone number with its country code, digits only", required: true }]
+    send: { mocean-to: '{{ input.to }}', mocean-resp-format: json }
+    output: { status: number, msgid: text, to: text, current_carrier: record, original_carrier: record, ported: text }
+  get_balance:
+    label: Look up the balance
+    description: The credit left in the account.
+    method: GET
+    path: /account/balance
+    query: { mocean-resp-format: json }
+    output: { status: number, value: number }
+  list_pricing:
+    label: List prices
+    description: What a message costs to each country and network - for text messages, number look-ups or one-time codes.
+    method: GET
+    path: /account/pricing
+    inputs:
+      - { name: type, label: "For which service: sms (the default), number-lookup or verify" }
+      - { name: mcc, label: "Only this country, by its mobile country code" }
+      - { name: mnc, label: "Only this network, by its mobile network code (with the country code)" }
+    query: { mocean-resp-format: json, mocean-type: '{{ input.type }}', mocean-mcc: '{{ input.mcc }}', mocean-mnc: '{{ input.mnc }}' }
+    items: value.destinations
+    output: { country: text, operator: text, mcc: text, mnc: text, price: text, currency: text }

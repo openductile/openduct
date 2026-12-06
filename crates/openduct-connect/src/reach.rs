@@ -15,12 +15,16 @@ use std::sync::Arc;
 /// The most redirects a web client follows.
 pub const MAX_REDIRECTS: usize = 5;
 
-/// Whether `ip` is on this machine's own network rather than the internet's.
+/// Whether `ip` is on this machine's own network rather than the internet's. Every range that is not the public
+/// internet counts: loopback, the private and shared ranges, link-local, the ranges kept for protocols, tests and
+/// documents, and multicast. An IPv6 address that carries an IPv4 one - mapped (`::ffff:a.b.c.d`), compatible
+/// (`::a.b.c.d`), NAT64 (`64:ff9b::/96`) or 6to4 (`2002::/16`) - is judged by the address it carries, since that is
+/// where a gateway would send it; NAT64's local-use range and Teredo are refused whole.
 #[must_use]
 pub fn private(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(a) => {
-            let [first, second, ..] = a.octets();
+            let [first, second, third, _] = a.octets();
             a.is_loopback()
                 || a.is_private()
                 || a.is_link_local()
@@ -30,15 +34,36 @@ pub fn private(ip: IpAddr) -> bool {
                 || a.is_documentation()
                 || first == 0
                 || (first == 100 && (second & 0xC0) == 64)
+                // 192.0.0.0/24 (protocol assignments), 198.18.0.0/15 (benchmarks), 240.0.0.0/4 (reserved).
+                || (first == 192 && second == 0 && third == 0)
+                || (first == 198 && (second & 0xFE) == 18)
+                || first >= 240
         }
         IpAddr::V6(a) => {
-            let first = a.segments().first().copied().unwrap_or_default();
+            let [first, second, third, s3, s4, s5, s6, s7] = a.segments();
+            let none = |parts: &[u16]| parts.iter().all(|x| *x == 0);
+            let carried = |high: u16, low: u16| {
+                let [a, b] = high.to_be_bytes();
+                let [c, d] = low.to_be_bytes();
+                private(IpAddr::V4(std::net::Ipv4Addr::new(a, b, c, d)))
+            };
             a.is_loopback()
                 || a.is_unspecified()
                 || a.is_multicast()
                 || (first & 0xfe00) == 0xfc00
                 || (first & 0xffc0) == 0xfe80
+                // Site-local (fec0::/10, retired) and documentation (2001:db8::/32).
+                || (first & 0xffc0) == 0xfec0
+                || (first == 0x2001 && second == 0x0db8)
                 || a.to_ipv4_mapped().is_some_and(|v4| private(IpAddr::V4(v4)))
+                // IPv4-compatible (::a.b.c.d, retired): by the address it carries.
+                || (none(&[first, second, third, s3, s4, s5]) && carried(s6, s7))
+                // NAT64: the well-known prefix by the address it carries; its local-use range (64:ff9b:1::/48) whole.
+                || (first == 0x0064 && second == 0xff9b && none(&[third, s3, s4, s5]) && carried(s6, s7))
+                || (first == 0x0064 && second == 0xff9b && third == 1)
+                // 6to4 (2002:a.b.c.d::/48): by the address it carries. Teredo (2001::/32): whole.
+                || (first == 0x2002 && carried(second, third))
+                || (first == 0x2001 && second == 0)
         }
     }
 }
@@ -138,10 +163,43 @@ mod tests {
             "fd00::1",
             "fe80::1",
             "::ffff:10.0.0.1",
+            // Ranges that are no one's on the internet.
+            "192.0.0.8",
+            "198.18.0.1",
+            "198.19.255.254",
+            "240.0.0.1",
+            "255.255.255.255",
+            "fec0::1",
+            "2001:db8::1",
+            // An IPv4 address of this machine's network, carried in an IPv6 one: compatible, NAT64, 6to4.
+            "::10.0.0.1",
+            "::127.0.0.1",
+            "64:ff9b::10.0.0.1",
+            "64:ff9b::169.254.169.254",
+            "64:ff9b::7f00:1",
+            "64:ff9b:1::1",
+            "2002:0a00:0001::1",
+            "2002:7f00:0001::",
+            "2002:a9fe:a9fe::1",
+            "2002:c0a8:0101:1::1",
+            "2001:0:4136:e378:8000:63bf:3fff:fdd2",
         ] {
             assert!(private(ip.parse().unwrap()), "{ip}");
         }
-        for ip in ["1.1.1.1", "8.8.8.8", "2606:4700::1111"] {
+        for ip in [
+            "1.1.1.1",
+            "8.8.8.8",
+            "2606:4700::1111",
+            // Beside the ranges above, and public addresses carried in IPv6 ones.
+            "192.0.1.1",
+            "198.17.255.255",
+            "198.20.0.1",
+            "223.255.255.254",
+            "64:ff9b::8.8.8.8",
+            "2002:0808:0808::1",
+            "2001:4860:4860::8888",
+            "2a00:1450:4001::1",
+        ] {
             assert!(!private(ip.parse().unwrap()), "{ip}");
         }
         assert!(

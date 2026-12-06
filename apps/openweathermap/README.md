@@ -53,5 +53,6 @@ OpenWeather publishes no OpenAPI description. Descriptions are our own words.
 
 ## Tested
 
-Recorded exchanges from OpenWeather's documented requests and answers (`tests/`), with made-up values. Not run against
-a live OpenWeather account.
+Not run against a live account; tested against recorded exchanges.
+
+Recorded exchanges from OpenWeather's documented requests and answers (`tests/`), with made-up values.

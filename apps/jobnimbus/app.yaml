@@ -1,0 +1,156 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# JobNimbus: written by hand from the JobNimbus Public API collection, https://documenter.getpostman.com/view/3919598/S11PpG4x
+# (read 2026-12-04): base https://app.jobnimbus.com/api1/, Authorization: Bearer <API key> (Settings → API → New API
+# key, with an access profile), the common query parameters size (1-1000), from, sort_field, sort_direction and filter
+# (URL-encoded JSON in ElasticSearch's words: {"must":[{"range":{"date_updated":{"gte":1747900000}}}]}), lists answered
+# {count, results}, GET /contacts and /contacts/{jnid}, POST /contacts (a name, record_type_name and status_name
+# needed), PUT /contacts/{jnid}, GET /v2/estimates (from, size; total, status_name, related contacts and jobs).
+format: 2
+app: jobnimbus
+name: JobNimbus
+category: crm
+description: "Contacts and estimates in JobNimbus, the roofing and contractor CRM: contacts listed, read, added and updated, estimates listed, and contacts as they are added or change status."
+docs: https://documenter.getpostman.com/view/3919598/S11PpG4x
+hosts: [app.jobnimbus.com]
+base_url: https://app.jobnimbus.com/api1
+sign_in:
+  - id: jobnimbus
+    label: An API key
+    fields:
+      - { name: api_key, label: "The API key (JobNimbus → Settings → API → New API key)", secret: true }
+    headers:
+      Authorization: "Bearer {{ credential.api_key }}"
+actions:
+  list_contacts:
+    label: List contacts
+    description: >-
+      Contacts, newest first (or by when they last changed): changed since a time, of a workflow (record type) or
+      status if asked.
+    method: GET
+    path: /contacts
+    inputs:
+      - { name: changed_since, label: "Changed since (such as 2026-12-01T00:00:00Z)" }
+      - { name: record_type, label: "Only this workflow (record type), such as Customer" }
+      - { name: status, label: "Only this status, such as Lead" }
+      - { name: by_last_change, label: "Newest change first, rather than newest added", kind: boolean }
+      - { name: size, label: "At most this many a page (up to 1000; 100 when empty)", kind: number }
+    query:
+      size: '{{ Coalesce(input.size, 100) }}'
+      sort_field: '{{ If(input.by_last_change = true, "date_updated", "date_created") }}'
+      sort_direction: desc
+      filter: >-
+        {{ If(And(IsBlank(input.changed_since), IsBlank(input.record_type), IsBlank(input.status)), Blank(),
+          "{""must"":[" & Concat(Filter([
+            If(IsBlank(input.changed_since), "", "{""range"":{""date_updated"":{""gte"":" & Text(to_unix(parse_time(input.changed_since))) & "}}}"),
+            If(IsBlank(input.record_type), "", "{""term"":{""record_type_name"":""" & input.record_type & """}}"),
+            If(IsBlank(input.status), "", "{""term"":{""status_name"":""" & input.status & """}}")] As c, c <> ""), Value, ",") & "]}") }}
+    items: value.results
+    next: "(page == null ? 0 : int(page.from)) + size(value.results) >= value.count || size(value.results) == 0 ? null : {'from': string((page == null ? 0 : int(page.from)) + size(value.results))}"
+    max_pages: 10
+    output: &contact { jnid: text, display_name: text, first_name: text, last_name: text, company: text, email: text, mobile_phone: text, home_phone: text, address_line1: text, city: text, state_text: text, zip: text, record_type_name: text, status_name: text, source_name: text, sales_rep_name: text, date_created: number, date_updated: number }
+  get_contact:
+    label: Get a contact
+    description: "One contact: names, company, emails and phones, address, workflow and status, source and sales rep."
+    method: GET
+    path: "/contacts/{{ input.jnid }}"
+    inputs:
+      - { name: jnid, label: "The contact's JobNimbus id (jnid)", required: true }
+    output: *contact
+  create_contact:
+    label: Add a contact
+    description: "A new contact in a workflow (record type) and status, with a name (or company), emails, phones, address and lead source."
+    write: true
+    method: POST
+    path: /contacts
+    inputs:
+      - { name: first_name, label: "First name" }
+      - { name: last_name, label: "Last name" }
+      - { name: company, label: "Company" }
+      - { name: email, label: Email }
+      - { name: mobile_phone, label: "Mobile phone" }
+      - { name: address_line1, label: "Street address" }
+      - { name: city, label: City }
+      - { name: state, label: "State (such as FL)" }
+      - { name: zip, label: "ZIP code" }
+      - { name: record_type, label: "The workflow (record type), such as Customer", required: true }
+      - { name: status, label: "A status of that workflow, such as Lead", required: true }
+      - { name: source, label: "A lead source from your settings" }
+    send:
+      first_name: "{{ input.first_name }}"
+      last_name: "{{ input.last_name }}"
+      company: "{{ input.company }}"
+      email: "{{ input.email }}"
+      mobile_phone: "{{ input.mobile_phone }}"
+      address_line1: "{{ input.address_line1 }}"
+      city: "{{ input.city }}"
+      state_text: "{{ input.state }}"
+      zip: "{{ input.zip }}"
+      record_type_name: "{{ input.record_type }}"
+      status_name: "{{ input.status }}"
+      source_name: "{{ input.source }}"
+    output: *contact
+  update_contact:
+    label: Update a contact
+    description: "A contact's names, emails, phones, address, workflow, status or source changed; what is not given stays as it is."
+    write: true
+    method: PUT
+    path: "/contacts/{{ input.jnid }}"
+    inputs:
+      - { name: jnid, label: "The contact's JobNimbus id (jnid)", required: true }
+      - { name: first_name, label: "First name" }
+      - { name: last_name, label: "Last name" }
+      - { name: company, label: "Company" }
+      - { name: email, label: Email }
+      - { name: mobile_phone, label: "Mobile phone" }
+      - { name: address_line1, label: "Street address" }
+      - { name: city, label: City }
+      - { name: state, label: "State (such as FL)" }
+      - { name: zip, label: "ZIP code" }
+      - { name: record_type, label: "The workflow (record type)" }
+      - { name: status, label: "A status of that workflow" }
+      - { name: source, label: "A lead source from your settings" }
+    send:
+      jnid: "{{ input.jnid }}"
+      first_name: "{{ input.first_name }}"
+      last_name: "{{ input.last_name }}"
+      company: "{{ input.company }}"
+      email: "{{ input.email }}"
+      mobile_phone: "{{ input.mobile_phone }}"
+      address_line1: "{{ input.address_line1 }}"
+      city: "{{ input.city }}"
+      state_text: "{{ input.state }}"
+      zip: "{{ input.zip }}"
+      record_type_name: "{{ input.record_type }}"
+      status_name: "{{ input.status }}"
+      source_name: "{{ input.source }}"
+    output: *contact
+  list_estimates:
+    label: List estimates
+    description: >-
+      Estimates, a page at a time: each with its number, status, total, subtotal, tax and cost, its items, and the
+      contacts and jobs it belongs to (related).
+    method: GET
+    path: /v2/estimates
+    inputs:
+      - { name: size, label: "At most this many a page (100 when empty)", kind: number }
+    query:
+      size: '{{ Coalesce(input.size, 100) }}'
+    items: value.results
+    next: "(page == null ? 0 : int(page.from)) + size(value.results) >= value.count || size(value.results) == 0 ? null : {'from': string((page == null ? 0 : int(page.from)) + size(value.results))}"
+    max_pages: 5
+    output: { jnid: text, number: text, status_name: text, total: number, subtotal: number, tax: number, cost: number, items: list, related: list, customer: text, sales_rep_name: text, date_created: number, date_updated: number }
+triggers:
+  contact_status:
+    label: A contact added or moved to another status
+    description: "Each contact added, and each contact whose status changes, found by asking JobNimbus every few minutes for the contacts changed last."
+    poll:
+      method: GET
+      path: /contacts
+      query: { size: "100", sort_field: date_updated, sort_direction: desc }
+      items: value.results
+      next: "(page == null ? 0 : int(page.from)) + size(value.results) >= value.count || size(value.results) == 0 ? null : {'from': string((page == null ? 0 : int(page.from)) + size(value.results))}"
+      max_pages: 3
+      id: item.jnid
+      version: item.status_name
+      every: 5m

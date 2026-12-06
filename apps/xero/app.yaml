@@ -1,5 +1,6 @@
 # Copyright 2026 Ductile AI, Inc
 # SPDX-License-Identifier: Apache-2.0
+format: 2
 app: xero
 name: Xero
 category: accounting
@@ -25,6 +26,7 @@ error: "value.Elements[0].ValidationErrors[0].Message == null ? (value.Detail ==
 actions:
   add_contact:
     label: Add a contact
+    description: A new contact - a customer or a supplier - with a name and, when given, an email.
     write: true
     method: POST
     path: /Contacts
@@ -34,8 +36,22 @@ actions:
     send:
       Contacts: [{ Name: "{{ input.name }}", EmailAddress: "{{ input.email }}" }]
     result: value.Contacts[0]
+    output: { ContactID: text, Name: text, EmailAddress: text, ContactStatus: text, IsCustomer: boolean, IsSupplier: boolean, UpdatedDateUTC: text }
+  find_contacts:
+    label: Find contacts
+    description: "Contacts whose name, first or last name, contact number or email holds some words - a supplier by name, say."
+    method: GET
+    path: /Contacts
+    inputs:
+      - { name: search, label: "The words to look for", required: true }
+    query: { searchTerm: "{{ input.search }}", page: "1" }
+    items: value.Contacts
+    next: "size(value.Contacts) < 100 ? null : {'page': (page == null ? 1 : int(page.page)) + 1}"
+    max_pages: 3
+    output: { ContactID: text, Name: text, EmailAddress: text, ContactStatus: text, IsSupplier: boolean, IsCustomer: boolean }
   create_invoice:
     label: Make an invoice
+    description: A sales invoice for a contact, with its lines - a draft unless AUTHORISED is asked for.
     write: true
     method: POST
     path: /Invoices
@@ -44,6 +60,9 @@ actions:
       - { name: lines, label: "Its lines, in Xero's form (as JSON)", required: true, kind: list }
       - { name: due_date, label: "When it is due (such as 2026-12-01)" }
       - { name: status, label: "DRAFT (the default) or AUTHORISED" }
+      - { name: date, label: "The invoice's date (such as 2026-12-01; today when not given)" }
+      - { name: reference, label: "A reference shown on the invoice (such as the month or an order number)" }
+      - { name: currency, label: "Its currency (EUR, GBP, USD ...; the organisation's own when not given)" }
     send:
       Invoices:
         - Type: ACCREC
@@ -51,14 +70,160 @@ actions:
           LineItems: "{{ input.lines }}"
           DueDate: "{{ input.due_date }}"
           Status: "{{ input.status }}"
+          Date: "{{ If(IsBlank(input.date), Blank(), input.date) }}"
+          Reference: "{{ If(IsBlank(input.reference), Blank(), input.reference) }}"
+          CurrencyCode: "{{ If(IsBlank(input.currency), Blank(), Upper(input.currency)) }}"
     result: value.Invoices[0]
+    output:
+      InvoiceID: text
+      InvoiceNumber: text
+      Type: text
+      Status: text
+      Reference: text
+      Contact: record
+      DateString: text
+      DueDateString: text
+      DueDate: text
+      SubTotal: number
+      TotalTax: number
+      Total: number
+      AmountDue: number
+      AmountPaid: number
+      CurrencyCode: text
+      LineItems: list
+  create_bill:
+    label: Make a bill
+    description: "A bill from a supplier to pay (Xero's purchase invoice): the supplier's invoice number, its dates, lines and a link to the scan; a draft unless you say otherwise."
+    write: true
+    method: PUT
+    path: /Invoices
+    inputs:
+      - { name: contact_id, label: "The supplier's contact id", required: true }
+      - { name: lines, label: "Its lines, in Xero's form (Description, Quantity, UnitAmount, AccountCode...)", required: true, kind: list }
+      - { name: invoice_number, label: "The supplier's invoice number (shown as the reference)" }
+      - { name: date, label: "The bill's date (such as 2026-11-28)" }
+      - { name: due_date, label: "When it is due (such as 2026-12-15)" }
+      - { name: amounts_are, label: "The lines' amounts: Inclusive of tax, Exclusive (Xero's default) or NoTax" }
+      - { name: currency, label: "Its currency (such as EUR; the organisation's own when not given)" }
+      - { name: url, label: "A link to the bill's scan, shown in Xero" }
+      - { name: status, label: "DRAFT (the default), SUBMITTED (for approval) or AUTHORISED" }
+    send:
+      Invoices:
+        - Type: ACCPAY
+          Contact: { ContactID: "{{ input.contact_id }}" }
+          LineItems: "{{ input.lines }}"
+          InvoiceNumber: "{{ If(IsBlank(input.invoice_number), Blank(), input.invoice_number) }}"
+          Date: "{{ If(IsBlank(input.date), Blank(), input.date) }}"
+          DueDate: "{{ If(IsBlank(input.due_date), Blank(), input.due_date) }}"
+          LineAmountTypes: "{{ If(IsBlank(input.amounts_are), Blank(), input.amounts_are) }}"
+          CurrencyCode: "{{ If(IsBlank(input.currency), Blank(), input.currency) }}"
+          Url: "{{ If(IsBlank(input.url), Blank(), input.url) }}"
+          Status: '{{ If(IsBlank(input.status), "DRAFT", input.status) }}'
+    result: value.Invoices[0]
+    output: { InvoiceID: text, InvoiceNumber: text, Type: text, Status: text, Total: number, AmountDue: number, CurrencyCode: text, Contact: record }
+  add_payment:
+    label: Record a payment against an invoice
+    description: >-
+      A payment received (or made, for a bill) into a bank account, against one invoice; the invoice is paid once its
+      payments reach its total.
+    write: true
+    method: PUT
+    path: /Payments
+    inputs:
+      - { name: invoice_id, label: "The invoice's id (InvoiceID)", required: true }
+      - { name: account_code, label: "The bank account's code in the chart of accounts", required: true }
+      - { name: amount, label: The amount, required: true, kind: number }
+      - { name: date, label: "The day it was paid (such as 2026-12-03)", required: true }
+      - { name: reference, label: "A reference, such as the bank line's" }
+    send:
+      Payments:
+        - Invoice: { InvoiceID: "{{ input.invoice_id }}" }
+          Account: { Code: "{{ input.account_code }}" }
+          Amount: "{{ input.amount }}"
+          Date: "{{ input.date }}"
+          Reference: "{{ input.reference }}"
+    result: value.Payments[0]
+    output: { PaymentID: text, Amount: number, Status: text, Reference: text, Invoice: record }
   list_invoices:
     label: List invoices
+    description: >-
+      Sales invoices (ACCREC) and bills (ACCPAY), only some statuses, one type and those dated between two days if
+      given - each with its number, contact, date, due date, status, totals, tax, amount due and currency; every page.
     method: GET
     path: /Invoices
     inputs:
       - { name: statuses, label: "Only these, such as AUTHORISED,PAID" }
-    query: { Statuses: "{{ input.statuses }}", page: "1" }
+      - { name: type, label: "Only sales invoices (ACCREC) or bills (ACCPAY)" }
+      - { name: since, label: "Dated from this day on (2026-10-01)" }
+      - { name: until, label: "Dated up to this day (2026-12-31)" }
+    query:
+      Statuses: "{{ input.statuses }}"
+      where: >-
+        {{ regex_replace(
+           If(IsBlank(input.type), "", " AND Type==" & Char(34) & input.type & Char(34)) &
+           If(IsBlank(input.since), "", " AND Date>=DateTime(" & format_time(input.since, "%Y,%m,%d") & ")") &
+           If(IsBlank(input.until), "", " AND Date<=DateTime(" & format_time(input.until, "%Y,%m,%d") & ")"),
+           "^ AND ", "") }}
+      page: "1"
     items: value.Invoices
     # 100 a page: a full one means there may be another.
     next: "size(value.Invoices) < 100 ? null : {'page': (page == null ? 1 : int(page.page)) + 1}"
+    output: { InvoiceID: text, InvoiceNumber: text, Type: text, Status: text, Contact: record, DateString: text, DueDateString: text, SubTotal: number, TotalTax: number, Total: number, AmountDue: number, CurrencyCode: text }
+  list_credit_notes:
+    label: List credit notes
+    description: >-
+      Credit notes given to customers (ACCRECCREDIT) and received from suppliers (ACCPAYCREDIT), dated between two days
+      if given - each with its type, status, date, totals, tax and currency; every page.
+    method: GET
+    path: /CreditNotes
+    inputs:
+      - { name: since, label: "Dated from this day on (2026-10-01)" }
+      - { name: until, label: "Dated up to this day (2026-12-31)" }
+    query:
+      where: >-
+        {{ regex_replace(
+           If(IsBlank(input.since), "", " AND Date>=DateTime(" & format_time(input.since, "%Y,%m,%d") & ")") &
+           If(IsBlank(input.until), "", " AND Date<=DateTime(" & format_time(input.until, "%Y,%m,%d") & ")"),
+           "^ AND ", "") }}
+      page: "1"
+    items: value.CreditNotes
+    next: "size(value.CreditNotes) < 100 ? null : {'page': (page == null ? 1 : int(page.page)) + 1}"
+    output: { CreditNoteID: text, CreditNoteNumber: text, Type: text, Status: text, Contact: record, DateString: text, SubTotal: number, TotalTax: number, Total: number, CurrencyCode: text }
+
+  list_contact_groups:
+    label: List contact groups
+    description: The organisation's contact groups - each its id, name and status (ACTIVE, or DELETED) - without their contacts.
+    method: GET
+    path: /ContactGroups
+    items: value.ContactGroups
+    output: { ContactGroupID: text, Name: text, Status: text }
+  get_contact_group:
+    label: Look up a contact group
+    description: One contact group, with the id and name of each contact in it.
+    method: GET
+    path: "/ContactGroups/{{ input.group_id }}"
+    inputs:
+      - { name: group_id, label: "The group's id", required: true }
+    result: "size(value.ContactGroups) > 0 ? value.ContactGroups[0] : null"
+    output: { ContactGroupID: text, Name: text, Status: text, Contacts: list }
+
+  list_bank_transactions:
+    label: List bank transactions
+    description: >-
+      Money received (or spent) in bank accounts from a day on - each with its date, total, currency, reference,
+      contact, account and whether it is reconciled; every page.
+    method: GET
+    path: /BankTransactions
+    inputs:
+      - { name: since, label: "From this day on (2026-11-01)", required: true }
+      - { name: type, label: "RECEIVE (the default) or SPEND" }
+      - { name: account_id, label: "Only this bank account (its AccountID)" }
+    query:
+      where: >-
+        {{ "Type==" & Char(34) & If(IsBlank(input.type), "RECEIVE", input.type) & Char(34) & " AND Date>=DateTime(" &
+           format_time(input.since, "%Y,%m,%d") & ")" &
+           If(IsBlank(input.account_id), "", " AND BankAccount.AccountID==guid(" & Char(34) & input.account_id & Char(34) & ")") }}
+      order: Date
+      page: "1"
+    items: value.BankTransactions
+    next: "size(value.BankTransactions) < 100 ? null : {'page': (page == null ? 1 : int(page.page)) + 1}"

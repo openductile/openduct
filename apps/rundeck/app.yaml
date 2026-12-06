@@ -1,0 +1,430 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Rundeck: made with `openduct app from-openapi` from Rundeck's API description (API version 60, Apache-2.0),
+# https://github.com/rundeck/docs/blob/19df73376e25cc32558ea210b6c080ec0126e8e4/docs/.vuepress/public/files/rundeck-api.yml,
+# then finished by hand from its API reference, https://docs.rundeck.com/docs/api/ (read 2026-11-28).
+# Every Rundeck is its owner's: the server's address is the credential's.
+format: 2
+app: rundeck
+name: Rundeck
+category: developer
+description: "Jobs on a Rundeck server - run, followed, stopped, switched on and off - with their executions, output, nodes and one-off commands."
+docs: "https://docs.rundeck.com/docs/api/"
+base_url_field: server_url
+sign_in:
+  - id: rundeck
+    label: An API token
+    fields:
+      - name: server_url
+        label: "Your Rundeck's API address with its API version, such as https://rundeck.example.com/api/56"
+      - { name: api_key, label: An API token (your profile > User API Tokens), secret: true }
+    headers: { X-Rundeck-Auth-Token: '{{ credential.api_key }}', Accept: application/json }
+actions:
+  run_job:
+    label: Run a job
+    description: "Starts a job now, or at a time given, with its options."
+    write: true
+    method: POST
+    path: '/job/{{ input.id }}/run'
+    inputs:
+      - { name: id, label: The job's id, required: true }
+      - { name: options, label: "The job's options, as a record of names and values", kind: record }
+      - { name: arg_string, label: "Or its options as text: -opt value -opt2 value" }
+      - { name: filter, label: "Run on the nodes this node filter matches, in place of the job's" }
+      - { name: run_at_time, label: "Run it at this time, not now (ISO 8601 with a time zone)" }
+      - { name: loglevel, label: "How much to log: DEBUG, VERBOSE, INFO, WARN or ERROR" }
+      - { name: as_user, label: Run it as this user (needs the runAs permission) }
+    send:
+      argString: '{{ input.arg_string }}'
+      loglevel: '{{ input.loglevel }}'
+      asUser: '{{ input.as_user }}'
+      filter: '{{ input.filter }}'
+      runAtTime: '{{ input.run_at_time }}'
+      options: '{{ input.options }}'
+    output:
+      id: number
+      href: text
+      permalink: text
+      status: text
+      project: text
+      user: text
+      date-started: record
+      job: record
+      description: text
+      argstring: text
+  list_jobs:
+    label: List a project's jobs
+    description: "The jobs of a project - by name, group or tags if given."
+    method: GET
+    path: '/project/{{ input.project }}/jobs'
+    inputs:
+      - { name: project, label: The project's name, required: true }
+      - { name: tags, label: "Only jobs with these tags, with commas", kind: number }
+      - { name: job_filter, label: Only jobs whose name holds this text }
+      - { name: group_path, label: Only jobs in this group or under it (* for all) }
+      - { name: scheduled_filter, label: Only jobs with a schedule (true) or without (false), kind: boolean }
+    query:
+      tags: '{{ input.tags }}'
+      jobFilter: '{{ input.job_filter }}'
+      groupPath: '{{ input.group_path }}'
+      scheduledFilter: '{{ input.scheduled_filter }}'
+    items: value
+    output:
+      id: text
+      name: text
+      group: text
+      project: text
+      description: text
+      href: text
+      permalink: text
+      scheduled: boolean
+      scheduleEnabled: boolean
+      enabled: boolean
+  get_job:
+    label: Get a job
+    description: "One job - its name, group, description, schedule and options."
+    method: GET
+    path: '/job/{{ input.id }}/info'
+    inputs:
+      - { name: id, label: The job's id, required: true }
+    output:
+      id: text
+      name: text
+      group: text
+      project: text
+      description: text
+      href: text
+      permalink: text
+      scheduled: boolean
+      scheduleEnabled: boolean
+      enabled: boolean
+      averageDuration: number
+      options: list
+  list_job_executions:
+    label: List a job's executions
+    description: "The executions of one job, in one state if given."
+    method: GET
+    path: '/job/{{ input.id }}/executions'
+    inputs:
+      - { name: id, label: The job's id, required: true }
+      - { name: status, label: "Only executions in this state: succeeded, failed, aborted or running" }
+    query: { status: '{{ input.status }}', max: "100" }
+    items: value.executions
+    next: "value.paging.offset + value.paging.count < value.paging.total ? {'offset': string(value.paging.offset + value.paging.count)} : null"
+    max_pages: 10
+    output:
+      id: number
+      href: text
+      permalink: text
+      status: text
+      project: text
+      user: text
+      date-started: record
+      date-ended: record
+      job: record
+      description: text
+      argstring: text
+      successfulNodes: list
+      failedNodes: list
+  get_execution:
+    label: Get an execution
+    description: "One execution - its state, who started it, when it started and ended, its job and the nodes it ran on."
+    method: GET
+    path: '/execution/{{ input.id }}'
+    inputs:
+      - { name: id, label: The execution's id, required: true }
+    output:
+      id: number
+      href: text
+      permalink: text
+      status: text
+      project: text
+      user: text
+      date-started: record
+      date-ended: record
+      job: record
+      description: text
+      argstring: text
+      successfulNodes: list
+      failedNodes: list
+  get_execution_output:
+    label: Get an execution's output
+    description: "What an execution printed, line by line, and whether it is complete."
+    method: GET
+    path: '/execution/{{ input.id }}/output'
+    inputs:
+      - { name: id, label: The execution's id, required: true }
+      - { name: lastlines, label: Only the last so many lines, kind: number }
+      - { name: maxlines, label: At most so many lines, kind: number }
+    query: { lastlines: '{{ input.lastlines }}', maxlines: '{{ input.maxlines }}' }
+    output:
+      id: text
+      offset: text
+      completed: boolean
+      execCompleted: boolean
+      hasFailedNodes: boolean
+      execState: text
+      lastModified: text
+      execDuration: number
+      percentLoaded: number
+      totalSize: number
+      entries: list
+  abort_execution:
+    label: Stop an execution
+    description: Stops an execution that is running.
+    write: true
+    method: POST
+    path: '/execution/{{ input.id }}/abort'
+    body: none
+    inputs:
+      - { name: id, label: The execution's id, required: true }
+      - { name: as_user, label: Do it as this user (needs the runAs permission) }
+    query: { asUser: '{{ input.as_user }}' }
+    output: { abort: record, execution: record }
+  list_executions:
+    label: List a project's executions
+    description: "The executions of a project - in one state, of one job or user, or within a time if given."
+    method: GET
+    path: '/project/{{ input.project }}/executions'
+    inputs:
+      - { name: project, label: The project's name, required: true }
+      - { name: status_filter, label: "Only executions in this state: running, succeeded, failed or aborted" }
+      - { name: job_id_list_filter, label: Only executions of this job (its id) }
+      - { name: begin, label: "Only those that ended at or after this time (ISO 8601, or milliseconds)" }
+      - { name: end, label: "Only those that ended at or before this time (ISO 8601, or milliseconds)" }
+      - { name: recent_filter, label: "Only those that ended within this long, such as 1h, 2d or 1w" }
+      - { name: user_filter, label: Only those this user started }
+    query:
+      statusFilter: '{{ input.status_filter }}'
+      jobIdListFilter: '{{ input.job_id_list_filter }}'
+      begin: '{{ input.begin }}'
+      end: '{{ input.end }}'
+      recentFilter: '{{ input.recent_filter }}'
+      userFilter: '{{ input.user_filter }}'
+    items: value.executions
+    next: "value.paging.offset + value.paging.count < value.paging.total ? {'offset': string(value.paging.offset + value.paging.count)} : null"
+    max_pages: 10
+    output:
+      id: number
+      href: text
+      permalink: text
+      status: text
+      project: text
+      user: text
+      date-started: record
+      date-ended: record
+      job: record
+      description: text
+      argstring: text
+      successfulNodes: list
+      failedNodes: list
+  list_running_executions:
+    label: List running executions
+    description: The executions now running in a project (* for every project).
+    method: GET
+    path: '/project/{{ input.project }}/executions/running'
+    inputs:
+      - { name: project, label: The project's name, required: true }
+      - { name: job_id_filter, label: Only those of this job (its id) }
+    query: { jobIdFilter: '{{ input.job_id_filter }}' }
+    items: value.executions
+    next: "value.paging.offset + value.paging.count < value.paging.total ? {'offset': string(value.paging.offset + value.paging.count)} : null"
+    max_pages: 10
+    output:
+      id: number
+      href: text
+      permalink: text
+      status: text
+      project: text
+      user: text
+      date-started: record
+      job: record
+      description: text
+      argstring: text
+  get_project:
+    label: Get a project
+    description: "One project - its name, description and settings."
+    method: GET
+    path: '/project/{{ input.project }}'
+    inputs:
+      - { name: project, label: The project's name, required: true }
+  list_projects:
+    label: List projects
+    description: The projects the token may see.
+    method: GET
+    path: /projects
+    items: value
+    output: { name: text, description: text, url: text }
+  get_node:
+    label: Get a node
+    description: "One node of a project, with its attributes."
+    method: GET
+    path: '/project/{{ input.project }}/resource/{{ input.name }}'
+    inputs:
+      - { name: project, label: The project's name, required: true }
+      - { name: name, label: The node's name, required: true }
+  list_history:
+    label: List a project's history
+    description: "What ran in a project - jobs and one-off commands - with how each ended."
+    method: GET
+    path: '/project/{{ input.project }}/history'
+    inputs:
+      - { name: project, label: The project's name, required: true }
+      - { name: job_id_filter, label: Only those of this job (its id) }
+      - { name: user_filter, label: Only those this user started }
+      - { name: stat_filter, label: "Only those that ended so: succeed, fail or cancel" }
+      - { name: recent_filter, label: "Only those that ended within this long, such as 1h, 2d or 1w" }
+      - { name: begin, label: "Only those that ended at or after this time (ISO 8601, or milliseconds)" }
+      - { name: end, label: "Only those that ended at or before this time (ISO 8601, or milliseconds)" }
+    query:
+      jobIdFilter: '{{ input.job_id_filter }}'
+      userFilter: '{{ input.user_filter }}'
+      statFilter: '{{ input.stat_filter }}'
+      recentFilter: '{{ input.recent_filter }}'
+      begin: '{{ input.begin }}'
+      end: '{{ input.end }}'
+    items: value.events
+    next: "value.paging.offset + value.paging.count < value.paging.total ? {'offset': string(value.paging.offset + value.paging.count)} : null"
+    max_pages: 10
+    output:
+      starttime: number
+      endtime: number
+      title: text
+      status: text
+      statusString: text
+      summary: text
+      node-summary: record
+      user: text
+      project: text
+      date-started: text
+      date-ended: text
+      job: record
+      execution: record
+  list_nodes:
+    label: List a project's nodes
+    description: "The nodes of a project, by name, each with its attributes - all, or those a node filter matches."
+    method: GET
+    path: '/project/{{ input.project }}/resources'
+    inputs:
+      - { name: project, label: The project's name, required: true }
+      - { name: filter, label: "A node filter, such as tags: web or name: db-1 (every node if not given)" }
+    query: { filter: '{{ input.filter }}' }
+  run_command:
+    label: Run a command on nodes
+    description: "Runs one shell command on the nodes a filter matches, as a one-off execution."
+    write: true
+    method: POST
+    path: '/project/{{ input.project }}/run/command'
+    inputs:
+      - { name: project, label: The project's name, required: true }
+      - { name: exec, label: The command to run, required: true }
+      - { name: filter, label: "A node filter: the nodes to run it on" }
+      - { name: node_threadcount, label: How many nodes at once, kind: number }
+      - { name: node_keepgoing, label: Go on to the other nodes when one fails, kind: boolean }
+      - { name: as_user, label: Run it as this user (needs the runAs permission) }
+    send:
+      project: '{{ input.project }}'
+      exec: '{{ input.exec }}'
+      filter: '{{ input.filter }}'
+      nodeThreadcount: '{{ input.node_threadcount }}'
+      nodeKeepgoing: '{{ input.node_keepgoing }}'
+      asUser: '{{ input.as_user }}'
+    output: { message: text, execution: record }
+  run_script:
+    label: Run a script on nodes
+    description: "Runs a script on the nodes a filter matches, as a one-off execution."
+    write: true
+    method: POST
+    path: '/project/{{ input.project }}/run/script'
+    inputs:
+      - { name: project, label: The project's name, required: true }
+      - { name: script, label: The script's text, required: true }
+      - { name: arg_string, label: Arguments to give the script }
+      - { name: filter, label: "A node filter: the nodes to run it on" }
+      - { name: script_interpreter, label: "What runs the script, such as bash or python3" }
+      - { name: file_extension, label: "The extension the script's file gets on the node, such as sh" }
+      - { name: node_threadcount, label: How many nodes at once, kind: number }
+      - { name: node_keepgoing, label: Go on to the other nodes when one fails, kind: boolean }
+      - { name: as_user, label: Run it as this user (needs the runAs permission) }
+    send:
+      project: '{{ input.project }}'
+      script: '{{ input.script }}'
+      argString: '{{ input.arg_string }}'
+      filter: '{{ input.filter }}'
+      scriptInterpreter: '{{ input.script_interpreter }}'
+      fileExtension: '{{ input.file_extension }}'
+      nodeThreadcount: '{{ input.node_threadcount }}'
+      nodeKeepgoing: '{{ input.node_keepgoing }}'
+      asUser: '{{ input.as_user }}'
+    output: { message: text, execution: record }
+  enable_job:
+    label: Let a job run again
+    description: Lets a job be run again after it was stopped from running.
+    write: true
+    method: POST
+    path: '/job/{{ input.id }}/execution/enable'
+    body: none
+    inputs:
+      - { name: id, label: The job's id, required: true }
+  disable_job:
+    label: Stop a job from running
+    description: "Stops a job from being run, by anyone or by its schedule, until it is let again."
+    write: true
+    method: POST
+    path: '/job/{{ input.id }}/execution/disable'
+    body: none
+    inputs:
+      - { name: id, label: The job's id, required: true }
+  enable_schedule:
+    label: Turn a job's schedule on
+    description: Turns a job's schedule on again.
+    write: true
+    method: POST
+    path: '/job/{{ input.id }}/schedule/enable'
+    body: none
+    inputs:
+      - { name: id, label: The job's id, required: true }
+  disable_schedule:
+    label: Turn a job's schedule off
+    description: "Turns a job's schedule off; the job can still be run by hand."
+    write: true
+    method: POST
+    path: '/job/{{ input.id }}/schedule/disable'
+    body: none
+    inputs:
+      - { name: id, label: The job's id, required: true }
+  get_system_info:
+    label: Get the server's information
+    description: "The server's version, its API version and how it is doing."
+    method: GET
+    path: /system/info
+    output: { system: record }
+  delete_execution:
+    label: Remove an execution
+    description: Removes one execution and its log.
+    write: true
+    method: DELETE
+    path: '/execution/{{ input.id }}'
+    inputs:
+      - { name: id, label: The execution's id, required: true }
+triggers:
+  execution_finished:
+    label: An execution ended
+    description: "Each execution in a project that ends in the state chosen - failed by default - asked for every few minutes."
+    inputs:
+      - name: project
+        label: The project's name
+        required: true
+      - name: status
+        label: "Executions that ended so: failed (the default), succeeded or aborted"
+      - name: job_id
+        label: Only executions of this job (its id)
+    poll:
+      action: list_executions
+      input:
+        project: '{{ input.project }}'
+        status_filter: '{{ If(And(Not(IsMissing(input.status)), (input.status <> Blank())), input.status, "failed") }}'
+        job_id_list_filter: '{{ input.job_id }}'
+        recent_filter: "1d"
+      id: string(item.id)
+      every: "5m"

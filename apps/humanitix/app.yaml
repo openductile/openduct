@@ -1,0 +1,141 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Humanitix: written by hand from Humanitix's Public API description, https://api.humanitix.com/v1/documentation
+# (OpenAPI 3.0, version 1.32.0, read 2026-12-04), and its help page
+# https://help.humanitix.com/en/articles/8888275-public-api-documentation: the x-api-key header; your events, an
+# event's orders and tickets (newest first, page from 1, pageSize up to 100, since), one order, ticket or event,
+# checking in a ticket, and tags; overrideLocation for the market (DE for the EU), on each request; refusals as {statusCode, error,
+# code, message}. Humanitix sends no webhooks (said on the help page), so new orders are polled for.
+format: 2
+app: humanitix
+name: Humanitix
+category: events
+description: "Events, orders and tickets in Humanitix: your events with their dates and ticket types, each order's buyer and totals, each ticket's holder and check-in, checking in at the door, and a run for each new order of an event."
+docs: https://api.humanitix.com/v1/documentation
+hosts: [api.humanitix.com]
+base_url: https://api.humanitix.com/v1
+sign_in:
+  - id: humanitix
+    label: An API key
+    fields:
+      - { name: api_key, label: "The API key (Humanitix console → Account → Advanced → API keys; hx_live_...)", secret: true }
+      - { name: market, label: "Your market, when it is not your account's own: a country code such as AU, NZ, US, GB, CA, or DE for the EU", optional: true }
+    headers: { x-api-key: "{{ credential.api_key }}" }
+# Humanitix refuses with {statusCode, error, code, message, requestId}.
+error: "status >= 400 && type(value) == map && has(value.message) ? (has(value.code) ? string(value.code) + ': ' : '') + string(value.message) : null"
+actions:
+  list_events:
+    label: List your events
+    description: "Your events in the market, newest first: name, dates, venue, ticket types, capacity, whether published, and address; only those not yet over, or changed since a time, when asked; up to 2,000."
+    method: GET
+    path: /events
+    inputs:
+      - { name: upcoming, label: "Only events not over yet", kind: boolean }
+      - &since { name: since, label: "Only those changed since (2026-12-01T00:00:00Z)" }
+    query: { overrideLocation: "{{ credential.market }}", page: "1", pageSize: "100", inFutureOnly: "{{ input.upcoming }}", since: "{{ input.since }}" }
+    items: value.events
+    next: &next "type(value) == map && has(value.total) && value.page * value.pageSize < value.total ? {'page': string(value.page + 1)} : null"
+    max_pages: 20
+    output: &event { _id: text, name: text, description: text, slug: text, url: text, startDate: text, endDate: text, timezone: text, currency: text, published: boolean, public: boolean, totalCapacity: number, ticketTypes: list, dates: list, eventLocation: record, tagIds: list, category: text, createdAt: text, updatedAt: text }
+  get_event:
+    label: Get an event
+    description: "One of your events by its id, with its ticket types, dates (deleted ones marked) and venue."
+    method: GET
+    path: "/events/{{ input.event_id }}"
+    query: { overrideLocation: "{{ credential.market }}" }
+    inputs:
+      - &event_id { name: event_id, label: "The event's id", required: true }
+    output: *event
+  list_orders:
+    label: List an event's orders
+    description: >-
+      The completed orders for an event, newest first - each with the buyer's name, email and mobile, whether they
+      agreed to hear from you, the totals, discounts and answers to your questions; for one date, or changed since
+      a time, when asked; up to 5,000.
+    method: GET
+    path: "/events/{{ input.event_id }}/orders"
+    inputs:
+      - *event_id
+      - &date_id { name: date_id, label: "Only this date's (the id of one of the event's dates)" }
+      - *since
+    query: { overrideLocation: "{{ credential.market }}", page: "1", pageSize: "100", eventDateId: "{{ input.date_id }}", since: "{{ input.since }}" }
+    items: value.orders
+    next: *next
+    max_pages: 50
+    output: &order { _id: text, orderName: text, eventId: text, eventDateId: text, status: text, financialStatus: text, firstName: text, lastName: text, email: text, mobile: text, organisation: text, organiserMailListOptIn: boolean, currency: text, totals: record, discounts: record, additionalFields: list, salesChannel: text, completedAt: text, createdAt: text, updatedAt: text }
+  get_order:
+    label: Get an order
+    description: "One order of an event by its id: the buyer, the totals, and their answers."
+    method: GET
+    path: "/events/{{ input.event_id }}/orders/{{ input.order_id }}"
+    query: { overrideLocation: "{{ credential.market }}" }
+    inputs:
+      - *event_id
+      - { name: order_id, label: "The order's id", required: true }
+    output: *order
+  list_tickets:
+    label: List an event's tickets
+    description: >-
+      The tickets of an event, newest first - each with its holder's name, ticket type, price, seat, answers and
+      check-in; only complete or cancelled ones, one date's, or those changed since a time, when asked; up to 5,000.
+    method: GET
+    path: "/events/{{ input.event_id }}/tickets"
+    inputs:
+      - *event_id
+      - *date_id
+      - { name: status, label: "Only complete or cancelled tickets" }
+      - *since
+    query: { overrideLocation: "{{ credential.market }}", page: "1", pageSize: "100", eventDateId: "{{ input.date_id }}", status: "{{ input.status }}", since: "{{ input.since }}" }
+    items: value.tickets
+    next: *next
+    max_pages: 50
+    output: &ticket { _id: text, eventId: text, orderId: text, orderName: text, number: number, firstName: text, lastName: text, ticketTypeName: text, ticketTypeId: text, eventDateId: text, status: text, price: number, total: number, currency: text, seatingLocation: record, additionalFields: list, checkIn: record, qrCodeData: text, createdAt: text, updatedAt: text }
+  get_ticket:
+    label: Get a ticket
+    description: "One ticket of an event by its id: holder, type, price, seat and check-in."
+    method: GET
+    path: "/events/{{ input.event_id }}/tickets/{{ input.ticket_id }}"
+    query: { overrideLocation: "{{ credential.market }}" }
+    inputs:
+      - *event_id
+      - &ticket_id { name: ticket_id, label: "The ticket's id", required: true }
+    output: *ticket
+  check_in:
+    label: Check in a ticket
+    description: "Checks a ticket in, as scanning it at the door does (doing it twice changes nothing), and gives any scanning messages set up for it."
+    write: true
+    method: POST
+    path: "/events/{{ input.event_id }}/tickets/{{ input.ticket_id }}/check-in"
+    query: { overrideLocation: "{{ credential.market }}" }
+    inputs:
+      - *event_id
+      - *ticket_id
+    output: { scanningMessages: list }
+  list_tags:
+    label: List your tags
+    description: "The tags you group your events by, each with its id and name."
+    method: GET
+    path: /tags
+    query: { overrideLocation: "{{ credential.market }}", page: "1", pageSize: "100" }
+    items: value.tags
+    next: *next
+    max_pages: 10
+    output: { _id: text, name: text, createdAt: text }
+triggers:
+  new_order:
+    label: A new order for an event
+    description: >-
+      Each new completed order for one event (Humanitix sends no webhooks, so the event's orders are asked for every
+      few minutes). A run gets the order: the buyer's name, email and mobile, whether they agreed to hear from you,
+      the totals and their answers.
+    inputs:
+      - { name: event_id, label: "The event's id (from List your events)", required: true }
+    poll:
+      method: GET
+      path: "/events/{{ input.event_id }}/orders"
+      query: { overrideLocation: "{{ credential.market }}", page: "1", pageSize: "100" }
+      items: value.orders
+      next: "type(value) == map && has(value.total) && value.page * value.pageSize < value.total ? {'page': string(value.page + 1)} : null"
+      newest_first: true
+      id: item._id
+      every: 5m
