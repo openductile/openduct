@@ -4,7 +4,8 @@
 //! What the tree says of itself in words is held to what it is: each app's README says in one of two fixed
 //! sentences whether it was run against a live account, and the release's notes give the same count; the notes of
 //! this version are a file the release is published with; every place that writes the version agrees; no page and no
-//! `--help` carries a label left from the code; and every template reads the same in a strict YAML parser.
+//! `--help` carries a label left from the code; every template reads the same in a strict YAML parser; and a page's
+//! diagrams are picture files that are there - none is drawn by the site a reader happens to read it on.
 
 // A test file: a failed step should stop the test where it failed.
 #![allow(
@@ -401,4 +402,120 @@ fn every_template_reads_the_same_in_a_strict_yaml_parser() {
     assert!(plain_values("  - { label: \"What for?\", url: 'https://a.example/?q=1' }").is_empty());
     assert!(plain_values("description: Is it late? See https://a.example").is_empty());
     assert!(plain_values("    when: '{{ a ? \"b\" : \"c\" }}'").is_empty());
+}
+
+/// The page without its fenced blocks and its code spans: what is left is what a reader's site lays out.
+fn laid_out(text: &str) -> String {
+    let mut out = String::new();
+    let mut fence: Option<&str> = None;
+    for line in text.lines() {
+        let start = line.trim_start();
+        let mark = ["```", "~~~"].into_iter().find(|m| start.starts_with(m));
+        match (fence, mark) {
+            (None, Some(mark)) => fence = Some(mark),
+            (Some(open), Some(mark)) if open == mark => fence = None,
+            (Some(_), _) => {}
+            (None, None) => {
+                // A code span's text is not laid out: what is between two backticks of a line is passed over.
+                for (n, part) in line.split('`').enumerate() {
+                    if n % 2 == 0 {
+                        out.push_str(part);
+                    }
+                }
+            }
+        }
+        out.push('\n');
+    }
+    out
+}
+
+/// The files a page shows as pictures: `![words](file)`, and the `src` and `srcset` of an `<img>` or a `<source>`.
+/// Pictures at an address of another site are not files of this tree and are left out.
+fn pictures(text: &str) -> Vec<String> {
+    let text = laid_out(text);
+    let mut found = Vec::new();
+    let mut rest = text.as_str();
+    while let Some(at) = rest.find("![") {
+        rest = &rest[at + 2..];
+        // The words may run over lines, never over an empty one.
+        let paragraph = rest.split("\n\n").next().unwrap_or(rest);
+        if let Some(open) = paragraph.find("](") {
+            let target = &paragraph[open + 2..];
+            if let Some(close) = target.find(')') {
+                found.push(target[..close].split_whitespace().next().unwrap_or("").to_owned());
+            }
+        }
+    }
+    for attribute in ["src=\"", "srcset=\""] {
+        let mut rest = text.as_str();
+        while let Some(at) = rest.find(attribute) {
+            rest = &rest[at + attribute.len()..];
+            let value = rest.split('"').next().unwrap_or("");
+            // A `srcset` may name several files, each with a width or a density after it.
+            for one in value.split(',') {
+                found.push(one.split_whitespace().next().unwrap_or("").to_owned());
+            }
+        }
+    }
+    found.retain(|file| !file.starts_with("http://") && !file.starts_with("https://"));
+    found
+}
+
+/// A diagram is a picture file, SVG or PNG. A block a site draws itself - Mermaid - shows as its source, under an
+/// error, wherever that site's renderer fails or is slow, and nothing here can test that it will not.
+#[test]
+fn no_page_leaves_a_diagram_for_the_site_to_draw() {
+    let mut drawn = Vec::new();
+    for page in pages() {
+        for (n, line) in read(&page).lines().enumerate() {
+            let line = line.trim_start().to_lowercase();
+            let fence = line.trim_start_matches(['`', '~']);
+            if fence.len() != line.len() && fence.trim_start().starts_with("mermaid") {
+                drawn.push(format!("{page}:{}", n + 1));
+            }
+        }
+    }
+    assert!(
+        drawn.is_empty(),
+        "a diagram is a picture file (SVG or PNG) under docs/images, never a Mermaid block:\n{}",
+        drawn.join("\n")
+    );
+}
+
+#[test]
+fn every_picture_a_page_shows_is_a_file_of_the_tree() {
+    let top = root().canonicalize().unwrap();
+    let mut shown = 0;
+    let mut missing = Vec::new();
+    for page in pages() {
+        let folder = top.join(&page).parent().unwrap().to_path_buf();
+        for picture in pictures(&read(&page)) {
+            shown += 1;
+            let file = picture.split(['#', '?']).next().unwrap_or("");
+            let there = folder
+                .join(file)
+                .canonicalize()
+                .is_ok_and(|path| path.is_file() && path.starts_with(&top));
+            if file.is_empty() || !there {
+                missing.push(format!("{page}: {picture}"));
+            }
+        }
+    }
+    assert!(
+        shown > 0,
+        "no page shows a picture: the search for them finds nothing"
+    );
+    assert!(
+        missing.is_empty(),
+        "these pictures are not files of the tree:\n{}",
+        missing.join("\n")
+    );
+}
+
+#[test]
+fn a_page_s_pictures_are_found_and_its_code_is_not_read_for_them() {
+    let page = "![one\nover two lines](a/b.png)\n\n<picture>\n  <source srcset=\"c.svg, d.svg 2x\">\n  \
+                <img src=\"e.svg\" alt=\"x\">\n</picture>\n\n`![in](code.png)` and ![far](https://example.com/f.png)\n\n\
+                ```md\n![fenced](g.png)\n```\n";
+    assert_eq!(pictures(page), ["a/b.png", "e.svg", "c.svg", "d.svg"]);
 }
