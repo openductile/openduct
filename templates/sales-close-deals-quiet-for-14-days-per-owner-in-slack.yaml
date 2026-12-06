@@ -1,0 +1,42 @@
+format: 2
+name: Deals with no activity for 14 days in Close, listed for each owner
+description: >-
+  Every weekday morning your open opportunities in Close are checked, and those that have not changed in 14 days
+  and whose lead has had no note in that time are listed in Slack under the name of the person who owns each - with
+  the company, the stage, the value and how many days it has been quiet, the longest first. Each owner sees which of
+  their deals need a nudge before they go cold. Calls and emails logged in Close without a note are not looked at.
+  Nothing is sent to a model. Needs: a Close credential called close, and a Slack credential called slack.
+category: Sales
+trigger:
+  schedule: { every: weekday, at: "08:30", timezone: Europe/London }
+sample:
+  scheduled_at: "2026-12-04T08:30:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own.
+      quiet_days: "{{ 14 }}"
+      channel: '{{ "#sales" }}'
+  - name: open
+    close: { action: list_opportunities, credential: close, status_type: active }
+    retry: { attempts: 3, wait: 1m }
+  - name: notes
+    close: { action: list_notes, credential: close, date_created_gte: '{{ format_time(add_time(Now(), -steps.settings.quiet_days, "days"), "%Y-%m-%dT00:00:00Z") }}' }
+    retry: { attempts: 3, wait: 1m }
+  - name: quiet
+    set:
+      list: >-
+        {{ Sort(Filter(ForAll(Coalesce(steps.open, []) As o, Patch(o, { days: Int(diff_time(Now(), Left(o.date_updated, 19) & "Z", "days")) })),
+        And(days >= steps.settings.quiet_days, Not(lead_id in ForAll(Coalesce(steps.notes, []) As n, n.lead_id)))), days, "desc") }}
+  - where: "{{ CountRows(steps.quiet.list) > 0 }}"
+  - name: message
+    set:
+      text: >-
+        {{ ":hourglass: *Deals quiet for " & Text(steps.settings.quiet_days) & " days or more*" & Char(10) &
+        Concat(ForAll(Distinct(ForAll(steps.quiet.list As q, Coalesce(q.user_name, "No owner"))) As owner,
+        "*" & owner & "*" & Char(10) & Concat(Filter(steps.quiet.list, Coalesce(user_name, "No owner") = owner),
+        "- " & lead_name & " - " & status_label & ", " & Coalesce(value_formatted, "") & " - quiet " & Text(days) & " days - https://app.close.com/lead/" & lead_id & "/",
+        Char(10))), Value, Char(10) & Char(10)) }}
+  - name: posted
+    slack: { action: send, credential: slack, channel: "{{ steps.settings.channel }}", text: "{{ steps.message.text }}" }
+    retry: { attempts: 3, wait: 15s }

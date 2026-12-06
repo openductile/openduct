@@ -17,6 +17,8 @@ const MODEL: &[&str] = &[
     "top_p",
     "max_tokens",
     "instructions",
+    "files",
+    "fallback",
 ];
 /// The longest name of a category, a label or a field, and the longest description of one.
 const MAX_NAME: usize = 100;
@@ -53,6 +55,11 @@ impl Reader {
         if kind == "ai" {
             return self.ai_with_schema(s, at);
         }
+        if kind == "summarise" && s.contains_key("files") {
+            return Err(format!(
+                "{at}.files: summarise works on text - read a file's text with an Extract from a file step first"
+            ));
+        }
         let own: &[&str] = match kind {
             "classify" => &["text", "categories", "several", "other", "default"],
             "sentiment" => &["text", "labels"],
@@ -74,15 +81,20 @@ impl Reader {
             .ok_or_else(|| format!("{at}.credential: the model's credential (an ai one)"))?
             .to_owned();
         let mut fields = Vec::new();
-        for name in ["model", "temperature", "top_p", "max_tokens"] {
+        if let Some(f) = s.get("fallback") {
+            crate::ai_fallback::read(f, &format!("{at}.fallback"))?;
+        }
+        for name in ["model", "temperature", "top_p", "max_tokens", "files", "fallback"] {
             if let Some(v) = s.get(name) {
                 fields.push((name.to_owned(), self.tree(v, &format!("{at}.{name}"))?));
             }
         }
-        let given = s
-            .get("text")
-            .ok_or_else(|| format!("{at}.text: what to work on, as {{{{ value.text }}}}"))?;
-        let text = Some(self.tree(given, &format!("{at}.text"))?);
+        // With files, the text is optional: the files are what is worked on.
+        let text = match s.get("text") {
+            Some(given) => Some(self.tree(given, &format!("{at}.text"))?),
+            None if s.contains_key("files") => None,
+            None => return Err(format!("{at}.text: what to work on, as =value.text")),
+        };
         let instructions = s
             .get("instructions")
             .map(|v| self.template(v, &format!("{at}.instructions")))

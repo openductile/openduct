@@ -1,5 +1,6 @@
 # Copyright 2026 Ductile AI, Inc
 # SPDX-License-Identifier: Apache-2.0
+format: 2
 app: whatsapp
 name: WhatsApp Business
 category: messaging
@@ -51,6 +52,10 @@ actions:
       - { name: template, label: "The template's name", required: true }
       - { name: language, label: "Its language, such as en_US", required: true }
       - { name: values, label: "The body's placeholders, in order (as a list)", kind: list }
+      - name: button_payloads
+        label: "What each quick-reply button sends back, in the buttons' order (as a list)"
+        description: "Such as [\"yes:42\", \"no:42\"]: a reply to the message carries its button's payload"
+        kind: list
     send:
       messaging_product: whatsapp
       recipient_type: individual
@@ -59,7 +64,12 @@ actions:
       template:
         name: "{{ input.template }}"
         language: { code: "{{ input.language }}" }
-        components: "{{ has(input.values) && input.values != null && size(input.values) > 0 ? [{'type': 'body', 'parameters': input.values.map(v, {'type': 'text', 'text': string(v)})}] : null }}"
+        components: >-
+          {{ If(CountRows(Coalesce(input.values, [])) + CountRows(Coalesce(input.button_payloads, [])) = 0, Blank(), Flatten([
+               If(CountRows(Coalesce(input.values, [])) = 0, [], [{ type: "body", parameters: ForAll(input.values As v, { type: "text", text: Text(v) }) }]),
+               If(CountRows(Coalesce(input.button_payloads, [])) = 0, [], ForAll(Sequence(CountRows(input.button_payloads)) As i,
+                 { type: "button", sub_type: "quick_reply", index: Text(i - 1), parameters: [{ type: "payload", payload: Text(Index(input.button_payloads, i)) }] }))
+             ])) }}
     output: { messaging_product: text, contacts: list, messages: list }
   send_media:
     label: Send a picture, document, video or sound
@@ -77,10 +87,12 @@ actions:
       - { name: caption, label: "A caption (not for audio)" }
       - { name: filename, label: "A document's file name" }
     send: >-
-      {{ {'messaging_product': 'whatsapp', 'recipient_type': 'individual', 'to': input.to, 'type': input.kind,
-          input.kind: {'link': has(input.link) ? input.link : null, 'id': has(input.media_id) ? input.media_id : null,
-                       'caption': has(input.caption) && input.kind != 'audio' ? input.caption : null,
-                       'filename': has(input.filename) && input.kind == 'document' ? input.filename : null} } }}
+      {{ If(Or(IsBlank(input.to), IsBlank(input.kind)), Blank(),
+      Patch({ messaging_product: "whatsapp", recipient_type: "individual", to: input.to, type: input.kind },
+      ParseJSON("{" & JSON(input.kind) & ": " & JSON({
+      link: input.link, id: input.media_id,
+      caption: If(input.kind <> "audio", input.caption, Blank()),
+      filename: If(input.kind = "document", input.filename, Blank()) }) & "}"))) }}
     output: { messaging_product: text, contacts: list, messages: list }
   send_buttons:
     label: Send a message with reply buttons
@@ -101,9 +113,9 @@ actions:
       interactive:
         type: button
         body: { text: "{{ input.text }}" }
-        footer: "{{ has(input.footer) && input.footer != null ? {'text': input.footer} : null }}"
+        footer: "{{ If(And(Not(IsMissing(input.footer)), (input.footer <> Blank())), If(IsBlank(input.footer), Blank(), { text: input.footer }), Blank()) }}"
         action:
-          buttons: "{{ input.buttons.map(b, type(b) == string ? {'type': 'reply', 'reply': {'id': b, 'title': b} } : {'type': 'reply', 'reply': {'id': string(b.id), 'title': b.title} }) }}"
+          buttons: '{{ If(IsBlank(input.buttons), Blank(), ForAll(input.buttons As b, If(IsText(b), If(IsBlank(b), Blank(), { type: "reply", reply: { id: b, title: b } }), If(Or(IsBlank(b.id), IsBlank(b.title)), Blank(), { type: "reply", reply: { id: Text(b.id), title: b.title } })))) }}'
     output: { messaging_product: text, contacts: list, messages: list }
   send_list:
     label: Send a message with a list to choose from
@@ -127,9 +139,9 @@ actions:
       type: interactive
       interactive:
         type: list
-        header: "{{ has(input.header) && input.header != null ? {'type': 'text', 'text': input.header} : null }}"
+        header: '{{ If(And(Not(IsMissing(input.header)), (input.header <> Blank())), If(IsBlank(input.header), Blank(), { type: "text", text: input.header }), Blank()) }}'
         body: { text: "{{ input.text }}" }
-        footer: "{{ has(input.footer) && input.footer != null ? {'text': input.footer} : null }}"
+        footer: "{{ If(And(Not(IsMissing(input.footer)), (input.footer <> Blank())), If(IsBlank(input.footer), Blank(), { text: input.footer }), Blank()) }}"
         action: { button: "{{ input.button }}", sections: "{{ input.sections }}" }
     output: { messaging_product: text, contacts: list, messages: list }
   mark_read:

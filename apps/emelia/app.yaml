@@ -1,0 +1,333 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Emelia: hosts, paths and fields from Emelia's own API description, https://docs.emelia.io/openapi/emelia.json
+# (Emelia API 2026-10-11, fetched 2026-11-28; it states no licence, so the labels and descriptions here are our own
+# words). Written by hand from it.
+format: 2
+app: emelia
+name: Emelia
+category: sales
+description: Outreach in Emelia - campaigns by email and LinkedIn, their contacts and replies, contact lists, and finding or checking an email or phone number.
+docs: https://docs.emelia.io/
+hosts: [api.emelia.io]
+base_url: https://api.emelia.io
+sign_in:
+  - id: emelia
+    label: An API key
+    fields:
+      - { name: api_key, label: "The API key, 48 letters and digits (Emelia: Settings, API)", secret: true }
+    headers: { Authorization: '{{ credential.api_key }}' }
+# Campaign routes refuse with {error}, list routes with {message}.
+error: "status < 400 ? null : (type(value) != map ? null : (has(value.error) ? string(value.error) : (has(value.message) ? string(value.message) : null)))"
+actions:
+  list_campaigns:
+    label: List campaigns
+    description: Every campaign of the account that is not archived, newest first, with whether it is a draft, running, paused or finished.
+    method: GET
+    path: /advanced/campaigns
+    items: value.campaigns
+    output: { _id: text, name: text, status: text, createdAt: text, startAt: text, plannedStart: text, identities: list, hasDisconnectedLinkedin: boolean, hasDisconnectedEmail: boolean }
+  get_campaign:
+    label: Look up a campaign
+    description: One campaign in full - its schedule, its steps, who sends it, and the lists it writes to.
+    method: GET
+    path: '/advanced/campaigns/{{ input.campaign_id }}'
+    inputs: [{ name: campaign_id, label: "The campaign's id", required: true }]
+    result: value.campaign
+    output: { _id: text, name: text, status: text, tagIds: list, identities: list, schedule: record, steps: record }
+  start_campaign:
+    label: Start a campaign
+    description: A campaign started, or resumed after a pause; Emelia refuses one that is not ready, saying what is missing.
+    write: true
+    method: POST
+    path: '/advanced/campaigns/{{ input.campaign_id }}/start'
+    body: none
+    inputs: [{ name: campaign_id, label: "The campaign's id", required: true }]
+    output: { success: boolean }
+  pause_campaign:
+    label: Pause a campaign
+    description: A running campaign stopped for now; nothing more goes out until it is started again.
+    write: true
+    method: POST
+    path: '/advanced/campaigns/{{ input.campaign_id }}/pause'
+    body: none
+    inputs: [{ name: campaign_id, label: "The campaign's id", required: true }]
+    output: { success: boolean }
+  get_campaign_stats:
+    label: Get a campaign's numbers
+    description: How a campaign is doing - contacted, opened, clicked, replied, bounced, LinkedIn invitations accepted - overall and for each step.
+    method: GET
+    path: /stats/advanced
+    inputs:
+      - { name: campaign_id, label: "The campaign's id", required: true }
+      - { name: start, label: "From this date" }
+      - { name: end, label: "To this date" }
+    query: { campaignId: '{{ input.campaign_id }}', start: '{{ input.start }}', end: '{{ input.end }}' }
+    output: { global: record, steps: list }
+  add_contact_to_campaign:
+    label: Add a contact to a campaign
+    description: One person added to a campaign, by email or LinkedIn address; in a running campaign their first step is scheduled at once, and a finished campaign starts again.
+    write: true
+    method: POST
+    path: /advanced/campaign/contacts
+    inputs:
+      - { name: campaign_id, label: "The campaign's id", required: true }
+      - { name: email, label: Email }
+      - { name: linkedin_url, label: "LinkedIn profile address" }
+      - { name: first_name, label: First name }
+      - { name: last_name, label: Last name }
+      - { name: phone, label: Phone }
+      - { name: company_name, label: Company }
+      - { name: job_title, label: Job title }
+    send:
+      id: '{{ input.campaign_id }}'
+      contact:
+        email: '{{ input.email }}'
+        linkedinUrlProfile: '{{ input.linkedin_url }}'
+        firstName: '{{ input.first_name }}'
+        lastName: '{{ input.last_name }}'
+        phone: '{{ input.phone }}'
+        companyName: '{{ input.company_name }}'
+        jobTitle: '{{ input.job_title }}'
+    output: { success: boolean, contactId: text }
+  list_campaign_contacts:
+    label: List a campaign's contacts
+    description: The people in a campaign with where each stands - sent, opened, replied - or those matching an email or words.
+    method: GET
+    path: /advanced/campaign/contacts
+    inputs:
+      - { name: campaign_id, label: "The campaign's id", required: true }
+      - { name: query, label: "An exact email, or words in the email, name, phone or LinkedIn address" }
+    query: { id: '{{ input.campaign_id }}', query: '{{ input.query }}', page: "0", perPage: "200" }
+    items: value.list
+    next: "size(value.list) < 200 ? null : {'page': (page == null ? 0 : int(page.page)) + 1}"
+    max_pages: 25
+    output: { _id: text, email: text, firstName: text, lastName: text, phone: text, linkedinUrlProfile: text, status: text, lastContacted: text, lastReplied: text, integrationContactId: text, sentiment: text, custom: record }
+  remove_contact_from_campaign:
+    label: Remove a contact from a campaign
+    description: A person taken out of a campaign, with what happened to them in it; they stay in their lists.
+    write: true
+    method: DELETE
+    path: /advanced/campaign/contacts
+    inputs:
+      - { name: campaign_id, label: "The campaign's id", required: true }
+      - { name: contact_id, label: "The contact's id", required: true }
+    send: { id: '{{ input.campaign_id }}', contactId: '{{ input.contact_id }}' }
+    output: { success: boolean }
+  list_campaign_activities:
+    label: List a campaign's activities
+    description: What happened in a campaign, newest first - emails sent, opened and replied to, LinkedIn invitations, messages and replies - or only some kinds, or one contact's.
+    method: GET
+    path: '/advanced/campaigns/{{ input.campaign_id }}/activities'
+    inputs:
+      - { name: campaign_id, label: "The campaign's id", required: true }
+      - { name: types, label: "Only these kinds, separated by commas, such as MAIL_REPLIED,LINKEDIN_REPLIED" }
+      - { name: contact_id, label: "Only this contact's" }
+      - { name: search, label: "Only contacts with these words in their name, email or LinkedIn address" }
+    query: { types: '{{ input.types }}', contactId: '{{ input.contact_id }}', search: '{{ input.search }}', page: "0" }
+    items: value.activities
+    next: "size(value.activities) < 30 ? null : {'page': string((page == null ? 0 : int(page.page)) + 1)}"
+    max_pages: 20
+    output: { _id: text, contact: record, event: text, date: text, customData: record, step: number, version: number, reply: record, sender: record }
+  list_mailboxes:
+    label: List sending mailboxes
+    description: The mailboxes the account sends from, with the campaigns that use each and whether any is disconnected.
+    method: GET
+    path: /email-providers
+    inputs: [{ name: filter, label: "disconnected, for only those that lost their connection" }]
+    query: { filter: '{{ input.filter }}' }
+    items: value.providers
+    output: { _id: text, senderName: text, senderEmail: text, emailType: text, signature: text, warmup: text, health: text, disabled: boolean, disconnected: boolean, campaigns: list }
+  find_email:
+    label: Find a person's email
+    description: Starts a search for a person's work email from their name and company (1 credit, given back when none is found); Get an email search's result reads it.
+    write: true
+    method: POST
+    path: /tools/find/email
+    inputs:
+      - { name: fullname, label: Full name, required: true }
+      - { name: company_name, label: Company, required: true }
+      - { name: company_website, label: "The company's website, such as shop.example" }
+      - { name: country, label: "Country, as two letters such as US", required: true }
+    send: { fullname: '{{ input.fullname }}', companyName: '{{ input.company_name }}', companyWebsite: '{{ input.company_website }}', country: '{{ input.country }}' }
+    output: { success: boolean, jobId: text }
+  get_email_search:
+    label: Get an email search's result
+    description: The email found, once the search's status is done; while it is running, ask again.
+    method: GET
+    path: '/tools/find/email/{{ input.job_id }}'
+    inputs: [{ name: job_id, label: "The id the search gave", required: true }]
+    result: value.data
+    output: { _id: text, fullname: text, companyName: text, companyWebsite: text, status: text, email: text, qualification: text, fallbackFound: boolean, date: text }
+  find_phone:
+    label: Find a person's mobile number
+    description: Starts a search for a mobile number from a LinkedIn profile address (50 credits, given back when none is found); Get a phone search's result reads it.
+    write: true
+    method: POST
+    path: /tools/find/phone
+    inputs: [{ name: linkedin_url, label: "LinkedIn profile address", required: true }]
+    send: { linkedinUrl: '{{ input.linkedin_url }}' }
+    output: { success: boolean, jobId: text }
+  get_phone_search:
+    label: Get a phone search's result
+    description: The number found, once the search's status is done.
+    method: GET
+    path: '/tools/find/phone/{{ input.job_id }}'
+    inputs: [{ name: job_id, label: "The id the search gave", required: true }]
+    result: value.data
+    output: { _id: text, linkedinUrl: text, status: text, qualification: text, phoneNumber: text, country: text, date: text }
+  verify_email:
+    label: Check an email address
+    description: Starts a check of whether an address can be delivered to (a quarter of a credit); Get an email check's result reads it.
+    write: true
+    method: POST
+    path: /tools/verify/email
+    inputs: [{ name: email, label: Email, required: true }]
+    send: { email: '{{ input.email }}' }
+    output: { success: boolean, jobId: text }
+  get_email_check:
+    label: Get an email check's result
+    description: The verdict on an address, once the check's status is done.
+    method: GET
+    path: '/tools/verify/email/{{ input.job_id }}'
+    inputs: [{ name: job_id, label: "The id the check gave", required: true }]
+    result: value.data
+    output: { _id: text, email: text, status: text, qualification: text, date: text }
+  list_lists:
+    label: List contact lists
+    description: The account's contact lists, newest first, with how many contacts, emails and phone numbers each holds - or those holding one person.
+    method: GET
+    path: /lists/list
+    inputs:
+      - { name: search, label: "Only lists with this in their name" }
+      - { name: lead_search, label: "Only lists holding this email or LinkedIn address" }
+    query: { search: '{{ input.search }}', leadSearch: '{{ input.lead_search }}', page: "1", limit: "100" }
+    items: value.items
+    next: "int(value.page) * int(value.pageSize) < int(value.total) ? {'page': int(value.page) + 1} : null"
+    output: { _id: text, name: text, source: text, status: text, companiesOnly: boolean, numberOfContacts: number, numberOfEmails: number, numberOfPhones: number, numberOfLinkedins: number, tagIds: list, createdAt: text, updatedAt: text }
+  create_list:
+    label: Create a contact list
+    description: A new, empty list ready for contacts; two lists may have the same name, so keep the id it gives.
+    write: true
+    method: POST
+    path: /lists/list
+    inputs: [{ name: name, label: "The list's name", required: true }]
+    send: { name: '{{ input.name }}' }
+    output: { success: boolean, listId: text, name: text }
+  list_list_contacts:
+    label: List or find a list's contacts
+    description: The contacts of a list - or the one with an exact email or LinkedIn address, or those matching words.
+    method: GET
+    path: '/lists/list/{{ input.list_id }}/rows'
+    inputs:
+      - { name: list_id, label: "The list's id", required: true }
+      - { name: email, label: "Exactly this email" }
+      - { name: linkedin_url, label: "Or exactly this LinkedIn address" }
+      - { name: search, label: "Or words they hold" }
+    query: { email: '{{ input.email }}', linkedinUrl: '{{ input.linkedin_url }}', search: '{{ input.search }}', page: "1", pageSize: "100" }
+    items: value.items
+    next: "int(value.page) * int(value.pageSize) < int(value.total) ? {'page': int(value.page) + 1} : null"
+    max_pages: 50
+    output: { id: text, rowKind: text, firstName: text, lastName: text, fullName: text, jobTitle: text, email: text, phone: text, mobilePhone: text, linkedinUrlProfile: text, country: text, city: text, emailVerified: text, status: text, company: record, customFields: list, createdAt: text, updatedAt: text }
+  add_contact_to_list:
+    label: Add a contact to a list
+    description: One person added to a list - and so to the running campaigns that write to it; one already there is left as they are, or changed when asked.
+    write: true
+    method: POST
+    path: '/lists/list/{{ input.list_id }}/contacts'
+    inputs:
+      - { name: list_id, label: "The list's id", required: true }
+      - { name: email, label: Email }
+      - { name: linkedin_url, label: "LinkedIn profile address" }
+      - { name: first_name, label: First name }
+      - { name: last_name, label: Last name }
+      - { name: job_title, label: Job title }
+      - { name: phone, label: Phone }
+      - { name: company_name, label: Company }
+      - { name: website_url, label: "The company's website" }
+      - { name: update_if_exists, label: "Change the contact when they are already in the list", kind: boolean }
+    query: { updateIfExists: '{{ If(And(Not(IsMissing(input.update_if_exists)), (input.update_if_exists = true)), "true", Blank()) }}' }
+    send:
+      email: '{{ input.email }}'
+      linkedinUrlProfile: '{{ input.linkedin_url }}'
+      firstName: '{{ input.first_name }}'
+      lastName: '{{ input.last_name }}'
+      jobTitle: '{{ input.job_title }}'
+      phone: '{{ input.phone }}'
+      companyName: '{{ input.company_name }}'
+      websiteUrl: '{{ input.website_url }}'
+    output: { success: boolean, leadId: text, companyId: text, duplicate: boolean, updated: boolean, createdCustomVariables: list }
+  update_list_contact:
+    label: Change a list's contact
+    description: A contact's details changed, by their id.
+    write: true
+    method: PATCH
+    path: '/lists/contacts/{{ input.contact_id }}'
+    inputs:
+      - { name: contact_id, label: "The contact's id", required: true }
+      - { name: email, label: Email }
+      - { name: linkedin_url, label: "LinkedIn profile address" }
+      - { name: first_name, label: First name }
+      - { name: last_name, label: Last name }
+      - { name: job_title, label: Job title }
+      - { name: phone, label: Phone }
+      - { name: company_name, label: Company }
+      - { name: website_url, label: "The company's website" }
+    send:
+      email: '{{ input.email }}'
+      linkedinUrlProfile: '{{ input.linkedin_url }}'
+      firstName: '{{ input.first_name }}'
+      lastName: '{{ input.last_name }}'
+      jobTitle: '{{ input.job_title }}'
+      phone: '{{ input.phone }}'
+      companyName: '{{ input.company_name }}'
+      websiteUrl: '{{ input.website_url }}'
+    output: { success: boolean, leadId: text, companyId: text, createdCustomVariables: list }
+  delete_list_contact:
+    label: Delete a list's contact
+    description: A contact deleted for good, and taken out of the campaigns that held them.
+    write: true
+    method: DELETE
+    path: '/lists/list/{{ input.list_id }}/rows/{{ input.contact_id }}'
+    inputs:
+      - { name: list_id, label: "The list's id", required: true }
+      - { name: contact_id, label: "The contact's id", required: true }
+    output: { success: boolean }
+  get_blacklist:
+    label: Get the blacklist
+    description: The emails, domains and LinkedIn profiles no campaign of the account may write to.
+    method: GET
+    path: /emails/blacklists
+    items: value
+    output: { _id: text, name: text, blacklistContent: text, linkedinBlacklistContent: text }
+  add_to_blacklist:
+    label: Add to the blacklist
+    description: An email, or a whole domain, that no campaign of the account may write to from now on.
+    write: true
+    method: POST
+    path: /emails/blacklists/contact
+    inputs: [{ name: email, label: "The email, or a domain such as shop.example", required: true }]
+    send: { email: '{{ input.email }}' }
+    output: { success: boolean }
+  remove_from_blacklist:
+    label: Remove from the blacklist
+    description: An email or domain that campaigns may write to again.
+    write: true
+    method: DELETE
+    path: /emails/blacklists/contact
+    inputs: [{ name: email, label: "The email, or a domain", required: true }]
+    send: { email: '{{ input.email }}' }
+    output: { success: boolean }
+triggers:
+  new_activity:
+    label: A new campaign activity
+    description: Each new thing that happens in one campaign - a reply, an open, a click, a LinkedIn invitation accepted - or only some kinds, asked for every ten minutes (Emelia keeps its answer for up to ten).
+    inputs:
+      - { name: campaign_id, label: "The campaign's id", required: true }
+      - { name: types, label: "Only these kinds, separated by commas, such as MAIL_REPLIED,LINKEDIN_REPLIED" }
+    poll:
+      action: list_campaign_activities
+      input: { campaign_id: '{{ input.campaign_id }}', types: '{{ input.types }}' }
+      newest_first: true
+      id: item._id
+      every: 10m

@@ -1,0 +1,253 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# FedEx: written by hand from FedEx's API documentation (developer.fedex.com/api/en-us/catalog, read 2026-12-04) and
+# the OpenAPI descriptions its pages are made from (/wirc/json/api_groups/...): API Authorization (POST /oauth/token,
+# a form with grant_type=client_credentials, client_id and client_secret), Rates and Transit Times (POST
+# /rate/v1/rates/quotes, rateRequestType, returnTransitTimes, output.rateReplyDetails), Ship (POST /ship/v1/shipments
+# with labelResponseOptions LABEL, PUT /ship/v1/shipments/cancel), Track (POST /track/v1/trackingnumbers,
+# includeDetailedScans) and Address Validation (POST /address/v1/addresses/resolve); refusals {transactionId, errors:
+# [{code, message}]}. Production is apis.fedex.com, the sandbox apis-sandbox.fedex.com. Labels and descriptions are
+# our own words.
+format: 2
+app: fedex
+name: FedEx
+category: commerce
+description: "FedEx shipping: rates and transit days for a parcel, a label bought on the account, a label cancelled, a parcel tracked, and an address checked."
+docs: https://developer.fedex.com/api/en-us/catalog.html
+hosts: [apis.fedex.com, apis-sandbox.fedex.com]
+base_url: https://apis.fedex.com
+sign_in:
+  - id: fedex
+    label: "A project's API key and secret key, and the FedEx account number"
+    fields:
+      - { name: client_id, label: "API key (FedEx Developer Portal → My Projects → your project → Production Key)" }
+      - { name: client_secret, label: "Secret key", secret: true }
+      - { name: account_number, label: "Your 9-digit FedEx account number" }
+    oauth2: { grant: client_credentials, token: "https://apis.fedex.com/oauth/token" }
+    headers:
+      Authorization: "Bearer {{ credential.access_token }}"
+      X-locale: en_US
+  - id: fedex_sandbox
+    label: "A project's test API key and secret key (FedEx's sandbox)"
+    base_url: https://apis-sandbox.fedex.com
+    fields:
+      - { name: client_id, label: "API key (your project → Test Key)" }
+      - { name: client_secret, label: "Secret key", secret: true }
+      - { name: account_number, label: "The test account number shown with the test key" }
+    oauth2: { grant: client_credentials, token: "https://apis-sandbox.fedex.com/oauth/token" }
+    headers:
+      Authorization: "Bearer {{ credential.access_token }}"
+      X-locale: en_US
+error: >-
+  status < 400 ? null
+  : (has(value.errors) && size(value.errors) > 0 ? value.errors.map(e, e.code + ': ' + e.message).join('; ') : null)
+actions:
+  get_rates:
+    label: Get rates for a parcel
+    description: >-
+      What FedEx charges to send one parcel from one address to another, for every service (or the one named): the
+      account's own price and the list price, the days in transit and the day it arrives. Nothing is bought.
+    method: POST
+    path: /rate/v1/rates/quotes
+    inputs:
+      - { name: ship_from, label: "From: city, state, postal_code, country (two letters)", kind: record, required: true }
+      - { name: ship_to, label: "To: city, state, postal_code, country, residential (true or false)", kind: record, required: true }
+      - { name: weight, label: "The parcel's weight", kind: number, required: true }
+      - { name: weight_unit, label: "LB or KG (LB when empty)" }
+      - { name: dimensions, label: "Its size in whole numbers: length, width, height, unit (IN or CM)", kind: record }
+      - { name: service, label: "Only this service (FEDEX_GROUND, GROUND_HOME_DELIVERY, FEDEX_2_DAY, PRIORITY_OVERNIGHT...); every service when empty" }
+      - { name: pickup, label: "DROPOFF_AT_FEDEX_LOCATION (when empty), USE_SCHEDULED_PICKUP or CONTACT_FEDEX_TO_SCHEDULE" }
+    send:
+      accountNumber: { value: "{{ credential.account_number }}" }
+      rateRequestControlParameters: { returnTransitTimes: true }
+      requestedShipment:
+        shipper:
+          address:
+            city: "{{ If(IsBlank(input.ship_from.city), Blank(), input.ship_from.city) }}"
+            stateOrProvinceCode: "{{ If(IsBlank(input.ship_from.state), Blank(), input.ship_from.state) }}"
+            postalCode: "{{ input.ship_from.postal_code }}"
+            countryCode: "{{ input.ship_from.country }}"
+        recipient:
+          address:
+            city: "{{ If(IsBlank(input.ship_to.city), Blank(), input.ship_to.city) }}"
+            stateOrProvinceCode: "{{ If(IsBlank(input.ship_to.state), Blank(), input.ship_to.state) }}"
+            postalCode: "{{ input.ship_to.postal_code }}"
+            countryCode: "{{ input.ship_to.country }}"
+            residential: "{{ If(IsBlank(input.ship_to.residential), Blank(), input.ship_to.residential) }}"
+        serviceType: "{{ If(IsBlank(input.service), Blank(), input.service) }}"
+        pickupType: '{{ Coalesce(input.pickup, "DROPOFF_AT_FEDEX_LOCATION") }}'
+        rateRequestType: [ACCOUNT, LIST]
+        requestedPackageLineItems:
+          - weight: { units: '{{ Upper(Coalesce(input.weight_unit, "LB")) }}', value: "{{ input.weight }}" }
+            dimensions:
+              length: "{{ If(IsBlank(input.dimensions), Blank(), input.dimensions.length) }}"
+              width: "{{ If(IsBlank(input.dimensions), Blank(), input.dimensions.width) }}"
+              height: "{{ If(IsBlank(input.dimensions), Blank(), input.dimensions.height) }}"
+              units: '{{ If(IsBlank(input.dimensions), Blank(), Upper(Coalesce(input.dimensions.unit, "IN"))) }}'
+    # One rate for each service: the account's price when FedEx gives one, else the list price.
+    result: >-
+      value.output.rateReplyDetails.map(r, cel.bind(transit, has(r.commit) && has(r.commit.daysInTransit) ? r.commit.daysInTransit
+        : (has(r.operationalDetail) && has(r.operationalDetail.transitTime) ? r.operationalDetail.transitTime : ''), {
+      'carrier': 'FedEx',
+      'service': r.serviceType,
+      'service_name': has(r.serviceName) ? r.serviceName : r.serviceType,
+      'amount': r.ratedShipmentDetails.exists(d, d.rateType == 'ACCOUNT')
+        ? r.ratedShipmentDetails.filter(d, d.rateType == 'ACCOUNT')[0].totalNetCharge : r.ratedShipmentDetails[0].totalNetCharge,
+      'list_amount': r.ratedShipmentDetails.exists(d, d.rateType == 'LIST')
+        ? r.ratedShipmentDetails.filter(d, d.rateType == 'LIST')[0].totalNetCharge : null,
+      'currency': has(r.ratedShipmentDetails[0].shipmentRateDetail) ? r.ratedShipmentDetails[0].shipmentRateDetail.currency : null,
+      'transit': transit == '' ? null : transit,
+      'days': transit in {'ONE_DAY': 1, 'TWO_DAYS': 2, 'THREE_DAYS': 3, 'FOUR_DAYS': 4, 'FIVE_DAYS': 5, 'SIX_DAYS': 6, 'SEVEN_DAYS': 7}
+        ? {'ONE_DAY': 1, 'TWO_DAYS': 2, 'THREE_DAYS': 3, 'FOUR_DAYS': 4, 'FIVE_DAYS': 5, 'SIX_DAYS': 6, 'SEVEN_DAYS': 7}[transit] : null,
+      'delivery_date': has(r.commit) && has(r.commit.dateDetail) && has(r.commit.dateDetail.dayFormat) ? r.commit.dateDetail.dayFormat.substring(0, 10)
+        : (has(r.operationalDetail) && has(r.operationalDetail.deliveryDate) ? r.operationalDetail.deliveryDate.substring(0, 10) : null)}))
+    output: { carrier: text, service: text, service_name: text, amount: number, list_amount: number, currency: text, transit: text, days: number, delivery_date: text }
+  create_shipment:
+    label: Buy a label
+    description: >-
+      A shipment on the FedEx account for one parcel and one service: its tracking number, the label (Base64: PDF, PNG,
+      or ZPLII/EPL2 for a label printer) and what it costs. It is charged to the account.
+    write: true
+    method: POST
+    path: /ship/v1/shipments
+    inputs:
+      - { name: ship_from, label: "From (you): name, company, phone, address1, address2, city, state, postal_code, country", kind: record, required: true }
+      - { name: ship_to, label: "To: name, company, phone, email, address1, address2, city, state, postal_code, country, residential (true or false)", kind: record, required: true }
+      - { name: weight, label: "The parcel's weight", kind: number, required: true }
+      - { name: weight_unit, label: "LB or KG (LB when empty)" }
+      - { name: dimensions, label: "Its size in whole numbers: length, width, height, unit (IN or CM)", kind: record }
+      - { name: service, label: "The service (FEDEX_GROUND when empty; GROUND_HOME_DELIVERY to a home, FEDEX_2_DAY, PRIORITY_OVERNIGHT...)" }
+      - { name: packaging, label: "YOUR_PACKAGING (when empty), FEDEX_ENVELOPE, FEDEX_PAK, FEDEX_BOX..." }
+      - { name: pickup, label: "DROPOFF_AT_FEDEX_LOCATION (when empty), USE_SCHEDULED_PICKUP or CONTACT_FEDEX_TO_SCHEDULE" }
+      - { name: reference, label: "A reference printed on the label, such as the order number" }
+      - { name: label_format, label: "PDF (when empty), PNG, ZPLII or EPL2" }
+    send:
+      labelResponseOptions: LABEL
+      accountNumber: { value: "{{ credential.account_number }}" }
+      requestedShipment:
+        shipper:
+          contact:
+            personName: "{{ If(IsBlank(input.ship_from.name), Blank(), input.ship_from.name) }}"
+            companyName: "{{ If(IsBlank(input.ship_from.company), Blank(), input.ship_from.company) }}"
+            phoneNumber: "{{ input.ship_from.phone }}"
+          address:
+            streetLines: '{{ If(IsBlank(input.ship_from.address2), [input.ship_from.address1], [input.ship_from.address1, input.ship_from.address2]) }}'
+            city: "{{ input.ship_from.city }}"
+            stateOrProvinceCode: "{{ If(IsBlank(input.ship_from.state), Blank(), input.ship_from.state) }}"
+            postalCode: "{{ If(IsBlank(input.ship_from.postal_code), Blank(), input.ship_from.postal_code) }}"
+            countryCode: "{{ input.ship_from.country }}"
+        recipients:
+          - contact:
+              personName: "{{ If(IsBlank(input.ship_to.name), Blank(), input.ship_to.name) }}"
+              companyName: "{{ If(IsBlank(input.ship_to.company), Blank(), input.ship_to.company) }}"
+              phoneNumber: "{{ input.ship_to.phone }}"
+              emailAddress: "{{ If(IsBlank(input.ship_to.email), Blank(), input.ship_to.email) }}"
+            address:
+              streetLines: '{{ If(IsBlank(input.ship_to.address2), [input.ship_to.address1], [input.ship_to.address1, input.ship_to.address2]) }}'
+              city: "{{ input.ship_to.city }}"
+              stateOrProvinceCode: "{{ If(IsBlank(input.ship_to.state), Blank(), input.ship_to.state) }}"
+              postalCode: "{{ If(IsBlank(input.ship_to.postal_code), Blank(), input.ship_to.postal_code) }}"
+              countryCode: "{{ input.ship_to.country }}"
+              residential: "{{ If(IsBlank(input.ship_to.residential), Blank(), input.ship_to.residential) }}"
+        pickupType: '{{ Coalesce(input.pickup, "DROPOFF_AT_FEDEX_LOCATION") }}'
+        serviceType: '{{ Coalesce(input.service, "FEDEX_GROUND") }}'
+        packagingType: '{{ Coalesce(input.packaging, "YOUR_PACKAGING") }}'
+        totalWeight: "{{ input.weight }}"
+        shippingChargesPayment: { paymentType: SENDER }
+        labelSpecification: { imageType: '{{ Upper(Coalesce(input.label_format, "PDF")) }}', labelStockType: '{{ If(Upper(Coalesce(input.label_format, "PDF")) in ["ZPLII", "EPL2"], "STOCK_4X6", "PAPER_4X6") }}' }
+        requestedPackageLineItems:
+          - weight: { units: '{{ Upper(Coalesce(input.weight_unit, "LB")) }}', value: "{{ input.weight }}" }
+            dimensions:
+              length: "{{ If(IsBlank(input.dimensions), Blank(), input.dimensions.length) }}"
+              width: "{{ If(IsBlank(input.dimensions), Blank(), input.dimensions.width) }}"
+              height: "{{ If(IsBlank(input.dimensions), Blank(), input.dimensions.height) }}"
+              units: '{{ If(IsBlank(input.dimensions), Blank(), Upper(Coalesce(input.dimensions.unit, "IN"))) }}'
+            customerReferences: '{{ If(IsBlank(input.reference), Blank(), [{customerReferenceType: "CUSTOMER_REFERENCE", value: input.reference}]) }}'
+    result: >-
+      cel.bind(s, value.output.transactionShipments[0], cel.bind(rates, has(s.completedShipmentDetail) && has(s.completedShipmentDetail.shipmentRating)
+        ? s.completedShipmentDetail.shipmentRating.shipmentRateDetails : [], {
+      'tracking_number': s.masterTrackingNumber,
+      'tracking_numbers': s.pieceResponses.map(p, p.trackingNumber),
+      'service': s.serviceType,
+      'service_name': has(s.serviceName) ? s.serviceName : s.serviceType,
+      'ship_date': has(s.shipDatestamp) ? s.shipDatestamp : null,
+      'label_format': s.pieceResponses[0].packageDocuments[0].docType,
+      'label_base64': has(s.pieceResponses[0].packageDocuments[0].encodedLabel) ? s.pieceResponses[0].packageDocuments[0].encodedLabel : null,
+      'amount': size(rates) > 0 ? rates[0].totalNetCharge : (has(s.pieceResponses[0].netChargeAmount) ? s.pieceResponses[0].netChargeAmount : null),
+      'currency': size(rates) > 0 ? rates[0].currency : null}))
+    output: { tracking_number: text, tracking_numbers: list, service: text, service_name: text, ship_date: text, label_format: text, label_base64: text, amount: number, currency: text }
+  cancel_shipment:
+    label: Cancel a label
+    description: "A label bought and not yet used, cancelled by its tracking number so it is not charged."
+    write: true
+    method: PUT
+    path: /ship/v1/shipments/cancel
+    inputs:
+      - { name: tracking_number, label: "The tracking number", required: true }
+    send:
+      accountNumber: { value: "{{ credential.account_number }}" }
+      trackingNumber: "{{ input.tracking_number }}"
+      deletionControl: DELETE_ALL_PACKAGES
+    result: "{'cancelled': value.output.cancelledShipment, 'message': has(value.output.message) ? value.output.message : null}"
+    output: { cancelled: boolean, message: text }
+  track_parcel:
+    label: Track a parcel
+    description: >-
+      Where a FedEx parcel is: its status now, whether it was delivered and when, the estimated delivery date, the
+      last scan (when and where) and every scan, newest first.
+    method: POST
+    path: /track/v1/trackingnumbers
+    inputs:
+      - { name: tracking_number, label: "The tracking number", required: true }
+    send:
+      includeDetailedScans: true
+      trackingInfo: [{ trackingNumberInfo: { trackingNumber: "{{ input.tracking_number }}" } }]
+    result: >-
+      cel.bind(r, value.output.completeTrackResults[0].trackResults[0], has(r.error)
+      ? {'tracking_number': value.output.completeTrackResults[0].trackingNumber, 'found': false, 'delivered': false,
+         'status': r.error.message, 'activity': []}
+      : cel.bind(days, has(r.dateAndTimes) ? r.dateAndTimes : [], {
+      'tracking_number': r.trackingNumberInfo.trackingNumber,
+      'found': true,
+      'status': has(r.latestStatusDetail) ? r.latestStatusDetail.description : null,
+      'status_code': has(r.latestStatusDetail) ? r.latestStatusDetail.code : null,
+      'delivered': days.exists(d, d.type == 'ACTUAL_DELIVERY'),
+      'delivery_date': days.exists(d, d.type == 'ACTUAL_DELIVERY' || d.type == 'ESTIMATED_DELIVERY')
+        ? days.filter(d, d.type == 'ACTUAL_DELIVERY' || d.type == 'ESTIMATED_DELIVERY')[0].dateTime.substring(0, 10) : null,
+      'last_scan_at': has(r.scanEvents) && size(r.scanEvents) > 0 ? r.scanEvents[0].date : null,
+      'last_scan_location': has(r.scanEvents) && size(r.scanEvents) > 0 && has(r.scanEvents[0].scanLocation) ? r.scanEvents[0].scanLocation : null,
+      'activity': has(r.scanEvents) ? r.scanEvents.map(e, {'at': e.date, 'status': e.eventDescription, 'type': e.eventType,
+        'location': has(e.scanLocation) ? e.scanLocation : null}) : []}))
+    output: { tracking_number: text, found: boolean, status: text, status_code: text, delivered: boolean, delivery_date: text, last_scan_at: text, last_scan_location: record, activity: list }
+  validate_address:
+    label: Check an address
+    description: >-
+      An address as FedEx would deliver to it - its street, city, state and full postal code corrected - whether it
+      is a business or a home, and FedEx's notes when something is missing (such as an apartment number).
+    method: POST
+    path: /address/v1/addresses/resolve
+    inputs:
+      - { name: address, label: "The address: address1, address2, city, state, postal_code, country (US when empty)", kind: record, required: true }
+    send:
+      addressesToValidate:
+        - address:
+            streetLines: '{{ If(IsBlank(input.address.address2), [input.address.address1], [input.address.address1, input.address.address2]) }}'
+            city: "{{ If(IsBlank(input.address.city), Blank(), input.address.city) }}"
+            stateOrProvinceCode: "{{ If(IsBlank(input.address.state), Blank(), input.address.state) }}"
+            postalCode: "{{ If(IsBlank(input.address.postal_code), Blank(), input.address.postal_code) }}"
+            countryCode: '{{ Coalesce(input.address.country, "US") }}'
+    result: >-
+      cel.bind(a, value.output.resolvedAddresses[0], {
+      'address1': has(a.streetLinesToken) && size(a.streetLinesToken) > 0 ? a.streetLinesToken[0] : null,
+      'address2': has(a.streetLinesToken) && size(a.streetLinesToken) > 1 ? a.streetLinesToken[1] : null,
+      'city': has(a.city) ? a.city : null,
+      'state': has(a.stateOrProvinceCode) ? a.stateOrProvinceCode : null,
+      'postal_code': has(a.parsedPostalCode) && has(a.parsedPostalCode.base)
+        ? a.parsedPostalCode.base + (has(a.parsedPostalCode.addOn) && a.parsedPostalCode.addOn != '' ? '-' + a.parsedPostalCode.addOn : '')
+        : (has(a.postalCodeToken) && has(a.postalCodeToken.value) ? a.postalCodeToken.value : null),
+      'country': has(a.countryCode) ? a.countryCode : null,
+      'classification': has(a.classification) ? a.classification : null,
+      'delivery_point': has(a.normalizedStatusNameDPV) ? a.normalizedStatusNameDPV : null,
+      'resolved': has(a.attributes) && has(a.attributes.Resolved) ? string(a.attributes.Resolved) == 'true' : null,
+      'messages': has(a.customerMessage) ? a.customerMessage : []})
+    output: { address1: text, address2: text, city: text, state: text, postal_code: text, country: text, classification: text, delivery_point: boolean, resolved: boolean, messages: list }

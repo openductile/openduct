@@ -21,8 +21,8 @@ Please give us a reasonable time to release a fix before you disclose the proble
 
 ## Supported versions
 
-OpenDuct is in early development and has no stable release yet. Security fixes go to the `main` branch. Once
-releases begin, this section will list the versions that receive fixes.
+OpenDuct is in early development: its releases are 0.x. Security fixes go to the `main` branch and into the next
+release; the latest release is the one that receives them.
 
 ## Scope
 

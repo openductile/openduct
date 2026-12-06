@@ -1,0 +1,254 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Lofty: written by hand from Lofty's developer documentation, https://developer.lofty.com (read 2026-12-04): API
+# keys (Authorization: token) and OAuth 2.0 (authorization code at crm.lofty.com), the X-Error-Status header and the
+# {code, message} refusals, GET/POST /v1.0/leads, GET/PUT /v1.0/leads/{leadId}, POST /v1.0/notes, GET/POST
+# /v1.0/leads/{leadId}/savedSearches, and webhooks (POST /v1.0/webhook with a custom authHeader, DELETE
+# /v1.0/webhook/{subscribeId}, the Lead Info payload). Labels and descriptions are our own words.
+format: 2
+app: lofty
+name: Lofty
+category: crm
+description: "Leads in Lofty, the real estate CRM: found, added, updated and noted, their property alerts and market snapshots set up, and an event as each lead is added or changed."
+docs: https://developer.lofty.com/introduction
+hosts: [api.lofty.com, crm.lofty.com]
+base_url: https://api.lofty.com
+sign_in:
+  - id: lofty
+    label: An API key
+    fields:
+      - { name: api_key, label: "The API key (Lofty: Settings → Integrations → API)", secret: true }
+    # X-Error-Status: a refusal comes with an error status rather than 200.
+    headers: { Authorization: "token {{ credential.api_key }}", X-Error-Status: "true" }
+  - id: lofty_oauth
+    label: Sign in with Lofty
+    oauth2:
+      authorize: https://crm.lofty.com/page/vendor-auth.html
+      token: https://crm.lofty.com/api/user-web/oauth/token
+      # Lofty's permissions are chosen on the app in its Developer Portal, not asked for here.
+      scopes: []
+      client_auth: basic
+    headers: { Authorization: "Bearer {{ credential.access_token }}", X-Error-Status: "true" }
+# Lofty answers {code, message}; a code of 0 (or none) is no refusal.
+error: >-
+  type(value) == map && has(value.code) && value.code != null && string(value.code) != '0'
+  ? (has(value.message) && value.message != null ? string(value.message) : 'Lofty refused it (code ' + string(value.code) + ')')
+  : (status >= 400 ? (type(value) == string && value != '' ? value : 'Lofty answered ' + string(status)) : null)
+actions:
+  list_leads:
+    label: Find leads
+    description: "Leads by words in their name, email or phone, an exact email address, tags, stage, source, segment, the agent they are assigned to or when they were added; up to 1,000."
+    method: GET
+    path: /v1.0/leads
+    inputs:
+      - { name: key, label: "Words in the name, phone or email" }
+      - { name: email, label: "Exactly this email address" }
+      - { name: any_tags, label: "Any of these tags (with commas)" }
+      - { name: all_tags, label: "All of these tags (with commas)" }
+      - { name: stage, label: "In this pipeline stage (its name)" }
+      - { name: source, label: "From this source (its name)" }
+      - { name: segments, label: "In these segments (their names, with commas)" }
+      - { name: assigned_user_id, label: "Assigned to this agent (the user's id)", kind: number }
+      - { name: added_since, label: "Added at or after this time (such as 2026-12-01T00:00:00Z)" }
+      - { name: sort, label: "Sorted by: CreateTime, LastActivity, LastContact, Score (Lofty's names)" }
+    query:
+      key: "{{ input.key }}"
+      email: "{{ input.email }}"
+      anyTags: "{{ input.any_tags }}"
+      allTags: "{{ input.all_tags }}"
+      stage: "{{ input.stage }}"
+      source: "{{ input.source }}"
+      segments: "{{ input.segments }}"
+      assignedUserId: "{{ input.assigned_user_id }}"
+      otherFilters: '{{ If(IsBlank(input.added_since), Blank(), "{""regStartTime"":" & to_unix(parse_time(input.added_since)) * 1000 & "}") }}'
+      sort: "{{ input.sort }}"
+      desc: "{{ If(IsBlank(input.sort), Blank(), \"true\") }}"
+      # Whether a lead may be emailed, called or texted is read only when these are asked for.
+      returnFields: "data.lead,data.emailList,data.phoneList,data.callOptIn,data.textOptIn,data.emailOptIn,data.leadInquiries"
+      limit: "100"
+    items: value.leads
+    # The next page while the answer's _metadata says there are more (or, without it, while a page is full).
+    next: >-
+      size(value.leads) == 0 ? null
+      : (has(value._metadata) && has(value._metadata.total) && has(value._metadata.offset)
+        ? (int(value._metadata.offset) + size(value.leads) < int(value._metadata.total) ? {'offset': string(int(value._metadata.offset) + size(value.leads))} : null)
+        : (size(value.leads) < 100 ? null : {'offset': string((page == null || !has(page.offset) ? 0 : int(page.offset)) + 100)}))
+    max_pages: 10
+    output: &lead { leadId: number, firstName: text, lastName: text, emails: list, phones: list, stage: text, source: text, tags: list, assignedUserId: number, assignedUser: text, leadTypes: list, leadInquiry: record, cannotEmail: boolean, cannotText: boolean, cannotCall: boolean, createTime: text }
+  get_lead:
+    label: Get a lead
+    description: "One lead: name, emails, phones, stage, source, tags, the agent, what they are looking for and whether they may be emailed, called or texted."
+    method: GET
+    path: "/v1.0/leads/{{ input.lead_id }}"
+    inputs:
+      - &lead_id { name: lead_id, label: "The lead's id", kind: number, required: true }
+    result: value.lead
+    output: *lead
+  create_lead:
+    label: Add a lead
+    description: "A new lead, routed by Lofty's rules unless an agent is named, with emails, phones, its type, source, stage, tags and the areas and price range they are looking in."
+    write: true
+    method: POST
+    path: /v1.0/leads
+    inputs:
+      - { name: first_name, label: First name, required: true }
+      - { name: last_name, label: Last name }
+      - { name: emails, label: Email addresses, kind: list }
+      - { name: phones, label: Phone numbers, kind: list }
+      - { name: lead_types, label: "Types, by Lofty's numbers: 1 seller, 2 buyer, 5 renter, 6 investor, 8 homeowner, 9 landlord, -1 other", kind: list }
+      - { name: source, label: Where the lead came from }
+      - { name: stage, label: "The pipeline stage (its name)" }
+      - { name: tags, label: Tags, kind: list }
+      - { name: assigned_user_id, label: "Assign to this agent (the user's id; Lofty's routing when empty)", kind: number }
+      - { name: cities, label: "Cities they are looking in (such as Cary, NC)", kind: list }
+      - { name: price_min, label: "Lowest price", kind: number }
+      - { name: price_max, label: "Highest price", kind: number }
+    send:
+      firstName: "{{ input.first_name }}"
+      lastName: "{{ input.last_name }}"
+      emails: "{{ input.emails }}"
+      phones: "{{ input.phones }}"
+      leadTypes: "{{ input.lead_types }}"
+      source: "{{ input.source }}"
+      stage: "{{ input.stage }}"
+      tags: "{{ input.tags }}"
+      assignedUserId: "{{ input.assigned_user_id }}"
+      inquiry:
+        priceMin: "{{ If(IsBlank(input.price_min), Blank(), input.price_min) }}"
+        priceMax: "{{ If(IsBlank(input.price_max), Blank(), input.price_max) }}"
+        locations: '{{ If(IsBlank(input.cities), Blank(), ForAll(input.cities As c, { city: Trim(regex_replace(c, ",.*$", "")), stateCode: If(regex_match(c, ","), Trim(regex_replace(c, "^[^,]*,", "")), Blank()) })) }}'
+    output: { leadId: number }
+  update_lead:
+    label: Update a lead
+    description: "A lead's stage, source, name, emails or phones changed, tags added (the others kept) and who it is assigned to."
+    write: true
+    method: PUT
+    path: "/v1.0/leads/{{ input.lead_id }}"
+    inputs:
+      - *lead_id
+      - { name: stage, label: "The pipeline stage (its name)" }
+      - { name: add_tags, label: "Tags to add (the lead's others are kept)", kind: list }
+      - { name: source, label: Where the lead came from }
+      - { name: first_name, label: First name }
+      - { name: last_name, label: Last name }
+      - { name: emails, label: "Email addresses (all of them)", kind: list }
+      - { name: phones, label: "Phone numbers (all of them)", kind: list }
+      - { name: assigned_user_id, label: "Assign to this agent (the user's id)", kind: number }
+    send:
+      stage: "{{ input.stage }}"
+      tagsAdd: "{{ input.add_tags }}"
+      source: "{{ input.source }}"
+      firstName: "{{ input.first_name }}"
+      lastName: "{{ input.last_name }}"
+      emails: "{{ input.emails }}"
+      phones: "{{ input.phones }}"
+      assignedUserId: "{{ input.assigned_user_id }}"
+    output: { leadId: number }
+  add_note:
+    label: Add a note to a lead
+    description: "A note on the lead's timeline (up to 2,000 characters), pinned to the top when asked."
+    write: true
+    method: POST
+    path: /v1.0/notes
+    inputs:
+      - *lead_id
+      - { name: content, label: The note, required: true }
+      - { name: pin, label: "Pin it to the top", kind: boolean }
+    send:
+      leadId: "{{ input.lead_id }}"
+      content: "{{ Left(input.content, 2000) }}"
+      isPin: "{{ Coalesce(input.pin, false) }}"
+    output: { noteId: number }
+  list_saved_searches:
+    label: List a lead's property alerts and market snapshots
+    description: "A lead's saved searches: each one's kind (PROPERTY_ALERT or MARKET_SNAPSHOT), name, places, how often it is emailed and when it last was."
+    method: GET
+    path: "/v1.0/leads/{{ input.lead_id }}/savedSearches"
+    inputs:
+      - *lead_id
+      - { name: include_paused, label: "Paused ones too", kind: boolean }
+    query: { includeInactive: "{{ If(Coalesce(input.include_paused, false), \"true\", Blank()) }}" }
+    result: "has(value.savedSearches) && value.savedSearches != null ? value.savedSearches : []"
+    output: &search { id: number, leadId: number, category: text, name: text, status: text, alertFrequency: text, schedule: record, criteria: record, lastSentAt: text, createdAt: text }
+  create_saved_search:
+    label: Set up a property alert or market snapshot
+    description: >-
+      Lofty emails the lead listings that match (a property alert) or homes sold around them (a market snapshot), in
+      the places given, as often as asked - the same as adding a saved search in Lofty. The lead needs an email
+      address; a search with the same filters as one of theirs is refused.
+    write: true
+    method: POST
+    path: "/v1.0/leads/{{ input.lead_id }}/savedSearches"
+    inputs:
+      - *lead_id
+      - { name: category, label: "MARKET_SNAPSHOT (homes sold) or PROPERTY_ALERT (listings)", required: true }
+      - { name: name, label: "Its name (such as Homes sold in Cary)", required: true }
+      - { name: frequency, label: "How often: INSTANTLY, DAILY, WEEKLY, BIWEEKLY or MONTHLY", required: true }
+      - { name: day, label: "The day it goes out: MON to SUN (for weekly, every two weeks and monthly)" }
+      - { name: time_of_day, label: "AM or PM (AM when empty)" }
+      - { name: cities, label: "Cities (such as Cary, NC)", kind: list }
+      - { name: zip_codes, label: "Zip codes", kind: list }
+      - { name: neighborhoods, label: Neighborhoods, kind: list }
+      - { name: days_sold, label: "Homes sold in the last so many days (a market snapshot)", kind: number }
+      - { name: price_min, label: "Lowest list price (a property alert)", kind: number }
+      - { name: price_max, label: "Highest list price (a property alert)", kind: number }
+      - { name: beds_min, label: "At least this many bedrooms", kind: number }
+      - { name: send_now, label: "Send the first email now", kind: boolean }
+    send:
+      category: "{{ input.category }}"
+      name: "{{ Left(input.name, 255) }}"
+      alertFrequency: "{{ input.frequency }}"
+      schedule:
+        MON: '{{ If(Upper(Coalesce(input.day, "")) = "MON", Upper(Coalesce(input.time_of_day, "AM")), Blank()) }}'
+        TUE: '{{ If(Upper(Coalesce(input.day, "")) = "TUE", Upper(Coalesce(input.time_of_day, "AM")), Blank()) }}'
+        WED: '{{ If(Upper(Coalesce(input.day, "")) = "WED", Upper(Coalesce(input.time_of_day, "AM")), Blank()) }}'
+        THU: '{{ If(Upper(Coalesce(input.day, "")) = "THU", Upper(Coalesce(input.time_of_day, "AM")), Blank()) }}'
+        FRI: '{{ If(Upper(Coalesce(input.day, "")) = "FRI", Upper(Coalesce(input.time_of_day, "AM")), Blank()) }}'
+        SAT: '{{ If(Upper(Coalesce(input.day, "")) = "SAT", Upper(Coalesce(input.time_of_day, "AM")), Blank()) }}'
+        SUN: '{{ If(Upper(Coalesce(input.day, "")) = "SUN", Upper(Coalesce(input.time_of_day, "AM")), Blank()) }}'
+      criteria:
+        locations:
+          cities: "{{ If(IsBlank(input.cities), Blank(), input.cities) }}"
+          zipCodes: "{{ If(IsBlank(input.zip_codes), Blank(), input.zip_codes) }}"
+          neighborhoods: "{{ If(IsBlank(input.neighborhoods), Blank(), input.neighborhoods) }}"
+        daysSold: "{{ If(IsBlank(input.days_sold), Blank(), input.days_sold) }}"
+        priceMin: "{{ If(IsBlank(input.price_min), Blank(), input.price_min) }}"
+        priceMax: "{{ If(IsBlank(input.price_max), Blank(), input.price_max) }}"
+        bedsMin: "{{ If(IsBlank(input.beds_min), Blank(), input.beds_min) }}"
+      sendFirstEmailNow: "{{ input.send_now }}"
+    result: value.savedSearch
+    output: *search
+triggers:
+  lead_event:
+    label: A lead added or changed
+    description: >-
+      Each lead Lofty says was added, changed or deleted - its id, what happened and when - within a minute or so.
+      Turning the workflow on subscribes it to Lofty's lead events with a secret header of its own; turning it off
+      removes the subscription.
+    inputs:
+      - { name: actions, label: "Which: created, updated, deleted (with commas; created when empty)" }
+      - { name: all_leads, label: "Every lead the key's user manages, not only those assigned to them", kind: boolean }
+    webhook:
+      # Lofty also signs deliveries (Standard Webhooks, a key of its own); the header made on subscribing is what is
+      # checked here.
+      signature: { header: x-openduct-token, algorithm: token }
+      secret: webhook_secret
+      id: "string(item.leadId) + '|' + item.action + '|' + string(item.updateTime)"
+      # Ping probes and other kinds of event start nothing.
+      only: "has(value.listId) && value.listId == 2"
+      events: >-
+        ((has(value.createdLead) && type(value.createdLead) == list ? value.createdLead.map(l, {'leadId': l.leadId, 'action': 'created', 'updateTime': l.updateTime, 'teamId': value.teamId}) : [])
+        + (has(value.updatedLead) && type(value.updatedLead) == list ? value.updatedLead.map(l, {'leadId': l.leadId, 'action': 'updated', 'updateTime': l.updateTime, 'teamId': value.teamId}) : [])
+        + (has(value.deletedLead) && type(value.deletedLead) == list ? value.deletedLead.map(l, {'leadId': l.leadId, 'action': 'deleted', 'updateTime': l.updateTime, 'teamId': value.teamId}) : []))
+        .filter(e, e.action in (input.actions == null || input.actions == '' ? ['created'] : input.actions.split(',').map(a, a.trim())))
+      register:
+        - method: POST
+          path: /v1.0/webhook
+          send:
+            listId: 2
+            callbackUrl: "{{ input.address }}"
+            permissionMode: "{{ If(input.all_leads = true, 1, 0) }}"
+            authHeader: { name: X-OpenDuct-Token, value: "{{ input.secret }}" }
+      keep: { webhook_secret: input.secret, webhook_id: string(value.subscribeId) }
+      unregister:
+        - { method: DELETE, path: "/v1.0/webhook/{{ input.registered.webhook_id }}", headers: { Content-Type: application/json } }

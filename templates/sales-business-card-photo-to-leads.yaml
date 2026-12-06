@@ -1,3 +1,4 @@
+format: 2
 name: A business card photo becomes a lead
 description: >-
   After a trade show or a meeting, photograph a business card and upload it on this form: OCR.space reads the card,
@@ -36,8 +37,10 @@ steps:
     retry: { attempts: 3, wait: 15s }
   - name: words
     set:
-      text: "steps.ocr.body.IsErroredOnProcessing == false && size(steps.ocr.body.ParsedResults) > 0 ? steps.ocr.body.ParsedResults[0].ParsedText : ''"
-  - where: steps.words.text.trim() != ''
+      text: >-
+        {{ If(And(steps.ocr.body.IsErroredOnProcessing = false, Len(steps.ocr.body.ParsedResults) > 0),
+        steps.ocr.body.ParsedResults[0].ParsedText, "") }}
+  - where: '{{ TrimEnds(steps.words.text) <> "" }}'
   - name: lead
     extract:
       credential: model
@@ -57,12 +60,12 @@ steps:
       spreadsheet_id: your-spreadsheet-id
       sheet: Leads
       values: >-
-        {{ [steps.lead.json.name, steps.lead.json.title, steps.lead.json.company, steps.lead.json.email,
-            steps.lead.json.phone, steps.lead.json.website, value.met_at, 'business card'] }}
+        {{ [steps.lead.json.name, steps.lead.json.title, steps.lead.json.company, steps.lead.json.email, steps.lead.json.phone, steps.lead.json.website, value.met_at, "business card"] }}
     retry: { attempts: 3, wait: 10s }
   - name: hello
     if:
-      when: value.follow_up == true && steps.lead.json.email != null && steps.lead.json.email.contains('@')
+      when: >-
+        {{ And(value.follow_up = true, steps.lead.json.email <> Blank(), contains(steps.lead.json.email, "@")) }}
       then:
         - name: note
           ai:
@@ -72,13 +75,13 @@ steps:
               placeholders, signed "Best regards". Answer with the e-mail's text only.
             prompt: >-
               We met {{ steps.lead.json.name }} ({{ steps.lead.json.title }} at {{ steps.lead.json.company }})
-              {{ value.met_at != null && value.met_at != '' ? 'at ' + value.met_at : '' }}.
+              {{ If(And((value.met_at <> Blank()), (value.met_at <> "")), ("at " & value.met_at), "") }}.
             max_tokens: 250
         - name: send
           gmail:
             action: send_email
             credential: gmail
             to: "{{ steps.lead.json.email }}"
-            subject: "Good to meet you{{ value.met_at != null && value.met_at != '' ? ' at ' + value.met_at : '' }}"
+            subject: 'Good to meet you{{ If(And((value.met_at <> Blank()), (value.met_at <> "")), (" at " & value.met_at), "") }}'
             text: "{{ steps.note.text }}"
           retry: { attempts: 3, wait: 10s }

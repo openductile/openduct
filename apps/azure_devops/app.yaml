@@ -1,0 +1,167 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Azure DevOps: written by hand from the Azure DevOps Services REST API 7.1 reference
+# (https://learn.microsoft.com/en-us/rest/api/azure/devops/wit/, read 2026-12-04): Work Items - Get, Create (POST
+# .../workitems/${type}), Update (PATCH, application/json-patch+json), Get Work Items Batch (at most 200 ids), Wiql -
+# Query By Wiql, and Comments - Add Comment (7.1-preview.4); the scopes vso.work and vso.work_write. Signing in:
+# personal access tokens (HTTP basic with an empty user name) and Microsoft Entra ID OAuth with the Azure DevOps
+# resource 499b84ac-1321-427f-aa17-267ca6975798 (".../authentication/oauth" and ".../entra-oauth", read 2026-12-04;
+# Azure DevOps' own OAuth takes no new apps since April 2025). The trigger is from "Service hooks events"
+# (workitem.created, workitem.updated, ...) and "Webhooks with Azure DevOps" (learn.microsoft.com/en-us/azure/devops/
+# service-hooks/, read 2026-12-04).
+format: 2
+app: azure_devops
+name: Azure DevOps
+category: developer
+description: "Work items in Azure Boards (Azure DevOps): found with a query, read, created, changed and commented on, and a run for each work item created, changed or commented on."
+docs: https://learn.microsoft.com/en-us/rest/api/azure/devops/wit/work-items?view=azure-devops-rest-7.1
+hosts: [dev.azure.com]
+base_url: https://dev.azure.com
+sign_in:
+  - id: azure_devops
+    label: A personal access token
+    fields:
+      - { name: organization, label: "The organization, as in dev.azure.com/<organization>" }
+      - { name: token, label: "A personal access token (User settings → Personal access tokens) with Work Items: Read & write", secret: true }
+      - { name: webhook_token, label: "A token of your choice for service hooks, put after the hook's address as ?token=...", secret: true, optional: true }
+    basic: { username: "", password: "{{ credential.token }}" }
+  - id: azure_devops_entra
+    label: Sign in with Microsoft (Entra ID)
+    # The organization is each step's input (organization), as this sign-in holds none.
+    oauth2:
+      authorize: https://login.microsoftonline.com/organizations/oauth2/v2.0/authorize
+      token: https://login.microsoftonline.com/organizations/oauth2/v2.0/token
+      scopes: [499b84ac-1321-427f-aa17-267ca6975798/vso.work_write, offline_access]
+    headers: { Authorization: "Bearer {{ credential.access_token }}" }
+# Azure DevOps refuses with {message, typeKey, errorCode}.
+error: "status >= 400 && type(value) == map && has(value.message) ? value.message : null"
+actions:
+  find_work_items:
+    label: Find work items
+    description: >-
+      The ids of the work items a WIQL query finds - such as SELECT [System.Id] FROM WorkItems WHERE [System.State] =
+      'Active' AND [System.ChangedDate] >= @Today - 7 - in the query's order, up to 200; read them with Get work items.
+    method: POST
+    path: "/{{ Coalesce(input.organization, credential.organization) }}/{{ input.project }}/_apis/wit/wiql"
+    inputs:
+      - &project { name: project, label: "The project's name or id", required: true }
+      - &organization { name: organization, label: "The organization (only with the Microsoft sign-in; a token's credential names its own)" }
+      - { name: query, label: "The WIQL query", required: true }
+    query: { api-version: "7.1", "$top": "200" }
+    send: { query: "{{ input.query }}" }
+    items: "has(value.workItems) ? value.workItems : []"
+    output: { id: number, url: text }
+  get_work_items:
+    label: Get work items
+    description: "Up to 200 work items by their ids, each with its fields (System.Title, System.State, System.AssignedTo...), revision and address; only the fields named when given."
+    method: POST
+    path: "/{{ Coalesce(input.organization, credential.organization) }}/{{ input.project }}/_apis/wit/workitemsbatch"
+    inputs:
+      - *project
+      - *organization
+      - { name: ids, label: "The work items' ids", kind: list, required: true }
+      - { name: fields, label: "Only these fields, such as System.Title, System.State", kind: list }
+    query: { api-version: "7.1" }
+    send: { ids: "{{ FirstN(input.ids, 200) }}", fields: "{{ input.fields }}", errorPolicy: omit }
+    items: "has(value.value) ? value.value.filter(w, w != null) : []"
+    output: &item { id: number, rev: number, fields: record, relations: list, _links: record, url: text }
+  get_work_item:
+    label: Get a work item
+    description: "One work item by its id: its fields - title, type, state, reason, who it is assigned to, area, iteration, dates - its links and its address on the web (_links.html.href)."
+    method: GET
+    path: "/{{ Coalesce(input.organization, credential.organization) }}/{{ input.project }}/_apis/wit/workitems/{{ input.id }}"
+    inputs:
+      - *project
+      - *organization
+      - &id { name: id, label: "The work item's id", kind: number, required: true }
+    query: { api-version: "7.1" }
+    output: *item
+  create_work_item:
+    label: Create a work item
+    description: "A Bug, Task, User Story, Issue or other type: its title, description, who it is assigned to, area, iteration, tags, and any other fields by their reference names."
+    write: true
+    method: POST
+    path: "/{{ Coalesce(input.organization, credential.organization) }}/{{ input.project }}/_apis/wit/workitems/%24{{ input.type }}"
+    inputs:
+      - *project
+      - *organization
+      - { name: type, label: "Its type, such as Bug, Task, User Story or Issue", required: true }
+      - { name: title, label: Title, required: true }
+      - &description { name: description, label: "Description (HTML)" }
+      - &assigned_to { name: assigned_to, label: "Who it is assigned to (an email address or display name)" }
+      - &area_path { name: area_path, label: "Area path, such as Shop\\Web" }
+      - &iteration_path { name: iteration_path, label: "Iteration path, such as Shop\\Sprint 42" }
+      - &tags { name: tags, label: "Tags, separated by semicolons" }
+      - &fields { name: fields, label: "Other fields by their reference names, such as {Microsoft.VSTS.Common.Priority: 1}", kind: record }
+    query: { api-version: "7.1" }
+    headers: { Content-Type: application/json-patch+json }
+    send: &patch >-
+      {{ Flatten([
+        If(IsBlank(input.title), [], [{ op: "add", path: "/fields/System.Title", value: input.title }]),
+        If(IsBlank(input.description), [], [{ op: "add", path: "/fields/System.Description", value: input.description }]),
+        If(IsBlank(input.assigned_to), [], [{ op: "add", path: "/fields/System.AssignedTo", value: input.assigned_to }]),
+        If(IsBlank(input.area_path), [], [{ op: "add", path: "/fields/System.AreaPath", value: input.area_path }]),
+        If(IsBlank(input.iteration_path), [], [{ op: "add", path: "/fields/System.IterationPath", value: input.iteration_path }]),
+        If(IsBlank(input.tags), [], [{ op: "add", path: "/fields/System.Tags", value: input.tags }]),
+        If(IsBlank(input.state), [], [{ op: "add", path: "/fields/System.State", value: input.state }]),
+        If(IsBlank(input.note), [], [{ op: "add", path: "/fields/System.History", value: input.note }]),
+        If(IsBlank(input.fields), [], ForAll(keys(input.fields) As k, { op: "add", path: "/fields/" & k, value: get(input.fields, k) }))
+      ]) }}
+    output: *item
+  update_work_item:
+    label: Change a work item
+    description: "Moves a work item to another state, or changes its title, description, assignee, area, iteration, tags or other fields, with a note in its history."
+    write: true
+    method: PATCH
+    path: "/{{ Coalesce(input.organization, credential.organization) }}/{{ input.project }}/_apis/wit/workitems/{{ input.id }}"
+    inputs:
+      - *project
+      - *organization
+      - *id
+      - { name: state, label: "Its new state, such as Active, Resolved or Closed" }
+      - { name: title, label: Title }
+      - *description
+      - *assigned_to
+      - *area_path
+      - *iteration_path
+      - *tags
+      - { name: note, label: "A note in its history (Discussion)" }
+      - *fields
+    query: { api-version: "7.1" }
+    headers: { Content-Type: application/json-patch+json }
+    send: *patch
+    output: *item
+  add_comment:
+    label: Comment on a work item
+    description: "A comment in a work item's discussion."
+    write: true
+    method: POST
+    path: "/{{ Coalesce(input.organization, credential.organization) }}/{{ input.project }}/_apis/wit/workItems/{{ input.id }}/comments"
+    inputs:
+      - *project
+      - *organization
+      - *id
+      - { name: text, label: "The comment (HTML or plain text)", required: true }
+    query: { api-version: "7.1-preview.4" }
+    send: { text: "{{ input.text }}" }
+    output: { workItemId: number, commentId: number, version: number, text: text, createdBy: record, createdDate: text, url: text }
+triggers:
+  work_item_event:
+    label: A work item created, changed or commented on
+    description: >-
+      Each event a project's Web Hooks service hook sends - by default a work item changed (workitem.updated); others
+      when named. A run gets eventType, message and detailedMessage (text, html, markdown), resource (for a change: the
+      work item's id as workItemId, the changed fields with oldValue and newValue, and revision with all its fields)
+      and createdDate.
+    inputs:
+      - { name: events, label: "Which, separated by commas: workitem.created, workitem.updated, workitem.commented, workitem.deleted, workitem.restored", description: "workitem.updated when empty" }
+    webhook:
+      # A service hook signs nothing: its address carries a token of the credential's (…?token=), which must match.
+      signature: { algorithm: body_token, token: "has(query.token) ? query.token : ''" }
+      secret: webhook_token
+      id: value.id
+      only: "has(value.eventType) && value.eventType in (input.events == null ? ['workitem.updated'] : input.events.split(',').map(e, e.trim()))"
+      setup: >-
+        In Azure DevOps, Project settings → Service hooks → Create subscription → Web Hooks: the event (Work item
+        updated, with the Field filter set to State to hear only state changes), then this address followed by
+        ?token= and the credential's webhook token as the URL, and Resource details to send: All.

@@ -1,0 +1,136 @@
+format: 2
+name: Read the fields of scanned forms with a vision model on your own GPU server
+description: >-
+  Paper forms - delivery notes, claim forms, signed order forms - are scanned into a folder. Each new scan is shown to
+  a vision model served by vLLM on your own GPU server, which reads the form's name, date, amount and reference
+  into fixed fields. They are checked before anything is saved: the three needed fields must be there, the date a
+  real date and the amount a number. A form that passes becomes a row in your PostgreSQL table and the scan moves to
+  the done folder; one that does not moves to a folder to check by hand, with a note beside it saying what was
+  missing. The scan's picture goes to your own vLLM server only - no outside AI service sees it. Needs: OpenDuct
+  started with --allow-private-network (the GPU server is on your own network); a storage credential called scans
+  (the SFTP server or folder the scanner writes to), a credential called vllm (bearer: the key your vLLM server was
+  started with, --api-key), and a PostgreSQL credential called forms_db (with the table scanned_forms, below).
+category: Data
+# The table, made once:
+#   CREATE TABLE scanned_forms (file text PRIMARY KEY, name text NOT NULL, form_date date NOT NULL,
+#     amount numeric(12,2) NOT NULL, reference text, read_at timestamptz NOT NULL DEFAULT now());
+# The server, started with a vision model, for example:
+#   vllm serve google/gemma-3-12b-it --api-key <a key of your own> --max-model-len 8192
+trigger:
+  storage: { credential: scans, folder: inbox, pattern: "*.jpg, *.jpeg, *.png", every: 2m }
+# What a test runs on: a new scan as the trigger gives it.
+sample:
+  name: scan-2026-12-04-0931.jpg
+  path: inbox/scan-2026-12-04-0931.jpg
+  size: 412880
+  modified: "2026-12-04T09:31:08Z"
+  change: new
+steps:
+  - name: settings
+    set:
+      # Change these to your own: your vLLM server's chat address and the model it serves, and the folders.
+      server: '{{ "http://gpu-01.office.example:8000/v1/chat/completions" }}'
+      model: '{{ "google/gemma-3-12b-it" }}'
+      done: '{{ "done" }}'
+      check: '{{ "to-check" }}'
+  - where: '{{ value.change <> "deleted" }}'
+  - name: scan
+    storage: { action: read, credential: scans, path: "{{ value.path }}" }
+    retry: { attempts: 3, wait: 30s }
+  - name: picture
+    extract_file: { file: "{{ steps.scan }}", format: base64 }
+  - name: read
+    http:
+      method: POST
+      url: "{{ steps.settings.server }}"
+      credential: vllm
+      json:
+        model: "{{ steps.settings.model }}"
+        temperature: 0
+        max_tokens: 400
+        messages:
+          - role: system
+            content: >-
+              You read scanned paper forms. Give only what is written on the form; a field you cannot read is null.
+              Dates as YYYY-MM-DD; the amount as a number with a dot for decimals, without its currency sign.
+          - role: user
+            content:
+              - type: text
+                text: "Read this form: the name of the person or company it is from, its date, its total amount, and its reference or form number."
+              - type: image_url
+                image_url: { url: '{{ "data:" & If(ends_with(Lower(value.name), ".png"), "image/png", "image/jpeg") & ";base64," & steps.picture.base64 }}' }
+        response_format:
+          type: json_schema
+          json_schema:
+            name: form_fields
+            schema:
+              type: object
+              properties:
+                name: { type: [string, "null"] }
+                date: { type: [string, "null"] }
+                amount: { type: [number, "null"] }
+                reference: { type: [string, "null"] }
+              required: [name, date, amount, reference]
+      timeout: 120s
+      fail_on_status: true
+      sample:
+        id: chatcmpl-4f1d0b2a
+        object: chat.completion
+        model: google/gemma-3-12b-it
+        choices:
+          - index: 0
+            message: { role: assistant, content: '{"name": "Harbour Bakery", "date": "2026-12-03", "amount": 1240.5, "reference": "DN-20817"}' }
+            finish_reason: stop
+    retry: { attempts: 3, wait: 30s }
+  # The answer checked: the needed fields there, a real date, a number.
+  - name: fields
+    javascript: |
+      let f = {};
+      try { f = JSON.parse(String(steps.read.body.choices[0].message.content || "{}")) || {}; } catch (e) { f = {}; }
+      const missing = [];
+      const name = typeof f.name === "string" ? f.name.trim() : "";
+      if (!name) missing.push("name");
+      const date = typeof f.date === "string" ? f.date.trim() : "";
+      const d = /^\d{4}-\d{2}-\d{2}$/.test(date) ? new Date(date + "T00:00:00Z") : null;
+      if (!d || isNaN(d.getTime()) || d.toISOString().slice(0, 10) !== date) missing.push("date (as a real date)");
+      const given = f.amount !== null && f.amount !== undefined && String(f.amount).trim() !== "";
+      const amount = given ? (typeof f.amount === "number" ? f.amount : Number(String(f.amount).replace(",", "."))) : NaN;
+      if (!isFinite(amount)) missing.push("amount (as a number)");
+      return { ok: missing.length === 0, missing, name, date, amount: isFinite(amount) ? Math.round(amount * 100) / 100 : null,
+               reference: typeof f.reference === "string" ? f.reference.trim() : "" };
+  - name: outcome
+    if:
+      when: "{{ steps.fields.ok }}"
+      then:
+        - name: saved
+          postgres:
+            credential: forms_db
+            sql: >-
+              INSERT INTO scanned_forms (file, name, form_date, amount, reference)
+              VALUES (:file, :name, :form_date::date, :amount::numeric, NULLIF(:reference, ''))
+              ON CONFLICT (file) DO NOTHING
+            params:
+              file: "{{ value.name }}"
+              name: "{{ steps.fields.name }}"
+              form_date: "{{ steps.fields.date }}"
+              amount: "{{ steps.fields.amount }}"
+              reference: "{{ steps.fields.reference }}"
+          retry: { attempts: 3, wait: 30s }
+        - name: to_done
+          storage: { action: move, credential: scans, path: "{{ value.path }}", to: "{{ steps.settings.done }}/{{ value.name }}", overwrite: true }
+          retry: { attempts: 3, wait: 30s }
+      else:
+        - name: note
+          convert:
+            format: text
+            text: >-
+              {{ value.name & " could not be saved: the model did not read " & Concat(steps.fields.missing, Value, ", ") & "." & Char(10) &
+              "What it read: name " & Coalesce(steps.fields.name, "-") & ", date " & Coalesce(steps.fields.date, "-") &
+              ", amount " & Coalesce(steps.fields.amount, "-") & ", reference " & Coalesce(steps.fields.reference, "-") & "." }}
+            name: "{{ value.name }}.txt"
+        - name: note_kept
+          storage: { action: write, credential: scans, path: "{{ steps.settings.check }}/{{ value.name }}.txt", file: "{{ steps.note }}" }
+          retry: { attempts: 3, wait: 30s }
+        - name: to_check
+          storage: { action: move, credential: scans, path: "{{ value.path }}", to: "{{ steps.settings.check }}/{{ value.name }}", overwrite: true }
+          retry: { attempts: 3, wait: 30s }

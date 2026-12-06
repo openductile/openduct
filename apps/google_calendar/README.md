@@ -22,6 +22,13 @@ Under Credentials, add a Google Calendar credential and **Connect**.
 
 - **List events** (`list_events`): of your own calendar (`primary`) or another's id, between two times; every page.
 - **Add an event** (`add_event`): title, start and end (with their time zone offset), and who is asked.
+- **Add an all-day event** (`add_all_day_event`): from its first day to its last, both included, shown as free unless
+  asked (written from Google's Events reference, read 2026-12-04; tested with recorded exchanges only).
+- **Look up an event** (`get_event`) and **Change an event** (`update_event`): only what is given changes - title,
+  times, description, colour (1 to 11) and private properties a workflow keeps on the event. Tested with recorded
+  exchanges only (added 2026-12-03).
+- **Delete an event** (`delete_event`): by its id; guests told only when asked (written from Google's "Events: delete",
+  read 2026-12-04; tested with recorded exchanges only).
 
 ## Triggers
 
@@ -30,8 +37,9 @@ Under Credentials, add a Google Calendar credential and **Connect**.
 
 ## Tested
 
+Run against a live test account on 2026-11-16 (a Google account): List events and Add an event (nobody asked) worked.
+Triggers are tested against recorded exchanges only.
+
 Recorded exchanges from Google's documented requests and answers (`tests/`).
 
-Run against a Google account on 2026-11-16: List events and Add an event (nobody asked) worked.
-
-Triggers are tested with recorded exchanges and signed deliveries (`tests/trigger_*.yaml`), signatures made as the app documents them; none was run against a live account.
+Triggers are tested with recorded exchanges and signed deliveries (`tests/trigger_*.yaml`), signatures made as the app documents them.

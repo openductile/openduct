@@ -1,0 +1,91 @@
+format: 2
+name: Test orders and test contacts cleared out of Shopify each night
+description: >-
+  Every night your Shopify store is cleared of what testing left behind, so your order list, reports and customer
+  counts show only real business. Orders Shopify marks as test orders (made with the test payment gateway or test
+  mode) from before today are archived and deleted. Contacts made for testing - tagged test, with +test in their
+  email address, or at one of your test email domains - are deleted when they have never placed an order (Shopify
+  keeps anyone with orders; once their test orders are gone, they go the next night). Real orders are never touched,
+  whatever their email. What was cleared, and what Shopify refused, is listed in the data table shopify_cleared.
+  Nothing is sent to a model. Needs: a Shopify credential called shopify with the read_orders, write_orders,
+  read_customers and write_customers scopes (and a staff account allowed to delete orders).
+category: E-commerce
+trigger:
+  schedule: { every: day, at: "01:00", timezone: Europe/London }
+sample:
+  scheduled_at: "2026-12-05T01:00:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: email domains only your tests use, and the tag that marks a test contact.
+      test_domains: '{{ ["test.harbourhome.example", "example.com"] }}'
+      test_tag: '{{ "test" }}'
+      today: '{{ format_time(Now(), "%Y-%m-%d") }}'
+  # Orders Shopify itself marks as test orders, made before today (one being checked right now is left alone).
+  - name: test_orders
+    shopify: { action: find_orders, credential: shopify, search: '{{ "test:true created_at:<" & steps.settings.today }}', limit: 50 }
+    retry: { attempts: 3, wait: 1m }
+  - name: orders_cleared
+    for_each:
+      items: "{{ Coalesce(steps.test_orders, []) }}"
+      steps:
+        # Shopify deletes only archived (or cancelled) orders; one archived already stays so.
+        - name: closed
+          shopify: { action: close_order, credential: shopify, order_id: "{{ item.id }}" }
+          retry: { attempts: 3, wait: 30s }
+          on_error: continue
+        - name: deleted
+          shopify: { action: delete_order, credential: shopify, order_id: "{{ item.id }}" }
+          retry: { attempts: 3, wait: 30s }
+          on_error: continue
+        - table:
+            name: shopify_cleared
+            action: insert
+            row:
+              kind: order
+              shopify_id: "{{ item.id }}"
+              what: '{{ item.name & " " & Coalesce(item.email, "") }}'
+              cleared: "{{ Not(IsBlank(steps.deleted.deletedId)) }}"
+              why_not: "{{ steps.deleted.error }}"
+              at: "{{ Now() }}"
+  # Contacts: those tagged test, and new ones without orders, picked by their email below.
+  - name: tagged
+    shopify: { action: find_customers, credential: shopify, search: '{{ "tag:" & steps.settings.test_tag }}', limit: 100 }
+    retry: { attempts: 3, wait: 1m }
+  - name: recent
+    shopify: { action: find_customers, credential: shopify, search: '{{ "orders_count:0 customer_date:>=" & format_time(add_time(Now(), -30, "days"), "%Y-%m-%d") }}', limit: 250 }
+    retry: { attempts: 3, wait: 1m }
+  - name: test_contacts
+    javascript: |
+      const domains = (steps.settings.test_domains || []).map((d) => String(d).toLowerCase());
+      const tag = String(steps.settings.test_tag || "test").toLowerCase();
+      const seen = new Set(), picked = [];
+      for (const c of [...(steps.tagged || []), ...(steps.recent || [])]) {
+        if (!c || !c.id || seen.has(c.id)) continue;
+        seen.add(c.id);
+        const email = String(c.email || "").toLowerCase();
+        const domain = email.split("@")[1] || "";
+        const tagged = (c.tags || []).some((t) => String(t).toLowerCase() === tag);
+        const looks = email.split("@")[0].includes("+test") || domains.some((d) => domain === d || domain.endsWith("." + d));
+        if (!tagged && !looks) continue;
+        picked.push({ id: c.id, email, orders: Number(c.numberOfOrders || 0) });
+      }
+      return picked;
+  - name: contacts_cleared
+    for_each:
+      items: "{{ Filter(steps.test_contacts, orders = 0) }}"
+      steps:
+        - name: removed
+          shopify: { action: delete_customer, credential: shopify, customer_id: "{{ item.id }}" }
+          retry: { attempts: 3, wait: 30s }
+          on_error: continue
+        - table:
+            name: shopify_cleared
+            action: insert
+            row:
+              kind: contact
+              shopify_id: "{{ item.id }}"
+              what: "{{ item.email }}"
+              cleared: "{{ Not(IsBlank(steps.removed.deletedCustomerId)) }}"
+              why_not: "{{ steps.removed.error }}"
+              at: "{{ Now() }}"

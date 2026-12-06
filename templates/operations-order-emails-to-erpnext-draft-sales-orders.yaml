@@ -1,0 +1,136 @@
+format: 2
+name: Turn customer emails into draft sales orders in ERPNext
+description: >-
+  Customers email their orders to your orders mailbox in their own words - "please send 12 sacks of the rye flour and
+  6 of the usual oats by Friday, our ref 4471". For each new email, the sender is looked up among your ERPNext
+  customers by their email address; an agent then reads the email's text, finds each product among your ERPNext items
+  (by code or by name) and gives back the items, quantities, the date asked for and the customer's reference. A draft
+  sales order is made for that customer, for a person to check and submit, with the email's subject and any line it
+  could not match noted on it. Emails from addresses that are no customer's, and those that are no order, are moved to
+  a folder for a person; the rest to a done folder. Only the email's text goes to the model, with email addresses and
+  phone numbers in it hidden - never who sent it. Needs: an IMAP credential called orders_mail (the orders mailbox),
+  an ERPNext credential called erpnext, and an AI credential called model.
+category: Operations
+trigger:
+  mailbox: { credential: orders_mail, folder: INBOX, every: 5m }
+# What a test runs on: a new email as the trigger gives it.
+sample:
+  uid: 4182
+  uidvalidity: 1
+  subject: "Order for next week - ref 4471"
+  from: { name: Ana Weber, address: ana@harbourbakery.example }
+  to: [{ name: Orders, address: orders@harbourfoods.example }]
+  date: "2026-12-04T07:41:00Z"
+  text: >-
+    Hello, please send us 12 sacks of the rye flour 25kg and 6 bags of rolled oats (the 10kg ones) by Friday the
+    11th. Our order reference is 4471. Call me on +4915100000000 if anything is missing. Thanks, Ana
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the mailbox folders for done and to check, and the days to deliver when the email
+      # asks for no date.
+      done_folder: '{{ "Orders/Done" }}'
+      check_folder: '{{ "Orders/To check" }}'
+      lead_days: "{{ 5 }}"
+  - name: customer
+    erpnext:
+      action: find_records
+      credential: erpnext
+      doctype: Customer
+      filters: '{{ [["email_id", "=", Lower(value.from.address)], ["disabled", "=", 0]] }}'
+      fields: name, customer_name
+    retry: { attempts: 3, wait: 30s }
+  - name: known
+    if:
+      when: "{{ CountRows(Coalesce(steps.customer, [])) = 0 }}"
+      then:
+        - name: unknown_sender
+          mailbox: { action: move, credential: orders_mail, uid: "{{ value.uid }}", to_folder: "{{ steps.settings.check_folder }}" }
+        - stop: {}
+  # The text the model reads: no addresses, no phone numbers.
+  - name: masked
+    set:
+      text: >-
+        {{ Left(regex_replace(regex_replace(Coalesce(value.subject, "") & Char(10) & Coalesce(value.text, ""),
+        "[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+[.][A-Za-z]{2,}", "[email]"), "[+]?[0-9][0-9 ()/-]{7,}[0-9]", "[phone]"), 6000) }}
+  - name: agent
+    agent:
+      credential: model
+      instructions: >-
+        {{ "You read an email a customer sent to a food wholesaler's orders mailbox and turn it into order lines. Today is " &
+        format_time(Now(), "%A %Y-%m-%d") & ". For each product asked for, find the item with find_items - by its code, or by words of its name -
+        and give its code as sku with the quantity in the item's own unit. If you cannot find a product, give it with an empty sku and
+        its words in description. delivery_date: the date asked for, as YYYY-MM-DD, or empty. reference: the customer's own order
+        number, if they give one. If the email is not an order (a question, a complaint, an invoice), set not_an_order to true." }}
+      input: "{{ steps.masked.text }}"
+      tools:
+        - name: find_items
+          description: >-
+            Items of the catalogue that filters hold for, each with its code (name), item_name and stock_uom. Filters are a list of
+            [field, operator, value], such as [["item_name", "like", "%rye%"]] or [["name", "=", "FLOUR-25"]]; at most 100 are given.
+          erpnext: { action: find_records, credential: erpnext, doctype: Item, fields: "name, item_name, stock_uom", order_by: item_name asc }
+      allow: [find_items]
+      output:
+        schema:
+          type: object
+          properties:
+            not_an_order: { type: boolean }
+            reference: { type: string, maxLength: 140 }
+            delivery_date: { type: string, maxLength: 10 }
+            lines:
+              type: array
+              maxItems: 50
+              items:
+                type: object
+                properties:
+                  sku: { type: string, maxLength: 140 }
+                  qty: { type: number, minimum: 0 }
+                  description: { type: string, maxLength: 200 }
+                required: [sku, qty]
+          required: [not_an_order, lines]
+      max_turns: 8
+    retry: { attempts: 2, wait: 30s }
+  # Codes tidied and quantities made numbers, as the model may give "12" or " flour-25 ".
+  - name: lines
+    set:
+      all: '{{ ForAll(Coalesce(steps.agent.json.lines, []) As l, { sku: Upper(Trim(Coalesce(l.sku, ""))), qty: Coalesce(Value(l.qty), 0), description: Coalesce(l.description, "") }) }}'
+  - name: catalogue
+    erpnext:
+      action: find_records
+      credential: erpnext
+      doctype: Item
+      filters: '{{ [["name", "in", ForAll(Filter(steps.lines.all, Not(IsBlank(sku))), sku)], ["disabled", "=", 0]] }}'
+      fields: name
+    retry: { attempts: 3, wait: 30s }
+  - name: matched
+    set:
+      items: >-
+        {{ ForAll(Filter(steps.lines.all As l, And(l.qty > 0, l.sku in ForAll(Coalesce(steps.catalogue, []) As c, Upper(c.name)))) As m,
+        { item_code: First(Filter(steps.catalogue As k, Upper(k.name) = m.sku)).name, qty: m.qty }) }}
+      not_matched: '{{ ForAll(Filter(steps.lines.all As l, Or(l.qty <= 0, Not(l.sku in ForAll(Coalesce(steps.catalogue, []) As c, Upper(c.name))))) As m, Coalesce(m.description, m.sku) & " x " & m.qty) }}'
+  - name: is_order
+    if:
+      when: "{{ Or(Coalesce(steps.agent.json.not_an_order, false), CountRows(steps.matched.items) = 0) }}"
+      then:
+        - name: not_order
+          mailbox: { action: move, credential: orders_mail, uid: "{{ value.uid }}", to_folder: "{{ steps.settings.check_folder }}" }
+        - stop: {}
+  - name: dated
+    set:
+      delivery: >-
+        {{ If(IsMatch(Coalesce(steps.agent.json.delivery_date, ""), "\d{4}-\d{2}-\d{2}"), steps.agent.json.delivery_date,
+        format_time(add_time(Now(), steps.settings.lead_days, "days"), "%Y-%m-%d")) }}
+  - name: order
+    erpnext:
+      action: create_record
+      credential: erpnext
+      doctype: Sales Order
+      fields: >-
+        {{ { customer: First(steps.customer).name, delivery_date: steps.dated.delivery, po_no: Coalesce(steps.agent.json.reference, Blank()),
+        items: steps.matched.items,
+        remarks: "From the email """ & Coalesce(value.subject, "") & """ of " & format_time(value.date, "%Y-%m-%d %H:%M") & " UTC" &
+        If(CountRows(steps.matched.not_matched) = 0, "", ". Not matched, to add by hand: " & Concat(steps.matched.not_matched, Value, "; ")) } }}
+    retry: { attempts: 2, wait: 30s }
+  - name: filed
+    mailbox: { action: move, credential: orders_mail, uid: "{{ value.uid }}", to_folder: "{{ steps.settings.done_folder }}" }
+    retry: { attempts: 3, wait: 30s }

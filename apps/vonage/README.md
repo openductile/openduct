@@ -54,5 +54,6 @@ address set on the Vonage application.
 
 ## Tested
 
-Recorded exchanges made from Vonage's API descriptions (`tests/`), with made-up data. Not run against a live Vonage
-account.
+Not run against a live account; tested against recorded exchanges.
+
+Recorded exchanges made from Vonage's API descriptions (`tests/`), with made-up data.

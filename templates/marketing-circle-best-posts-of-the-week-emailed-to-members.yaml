@@ -1,0 +1,98 @@
+format: 2
+name: The best posts in your Circle community this week, in one email
+description: >-
+  Every Monday morning the past week's posts in your Circle community are scored - two points for each like, one for
+  each comment - and the seven best make a digest: each post's title, a line on why it is worth reading written by an
+  AI agent, its likes and comments, and its link. The digest goes by Gmail to each member who finished signing up, so
+  people who missed the week catch up and come back. A week with no posts sends nothing. Gmail sends up to 500
+  emails a day (2,000 with Google Workspace): the number sent each Monday is capped in the settings. Only the posts'
+  titles and text go to the model, with email addresses and phone numbers masked; members' names and emails never
+  do. Needs: a Circle credential called circle (an Admin V2 token), a Gmail credential called gmail, and an AI
+  credential called model.
+category: Marketing
+trigger:
+  schedule: { every: week, on: [monday], at: "08:00", timezone: Europe/London }
+# What a test runs on: a scheduled run.
+sample:
+  scheduled_at: "2026-12-07T08:00:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the community's name, one space only (its id; blank for the whole community), how
+      # many posts the digest holds, and at most how many members are emailed each week.
+      community: '{{ "Makers Circle" }}'
+      space_id: "{{ Blank() }}"
+      how_many: "{{ 7 }}"
+      max_emails: "{{ 450 }}"
+  - name: recent
+    circle: { action: list_posts, credential: circle, space_id: "{{ steps.settings.space_id }}", sort: latest }
+    retry: { attempts: 3, wait: 30s }
+  - name: week
+    set:
+      since: '{{ add_time(Now(), -7, "days") }}'
+  - name: ranked
+    set:
+      best: >-
+        {{ FirstN(Sort(Filter(Coalesce(steps.recent, []) As p, parse_time(p.published_at) >= steps.week.since) As q,
+        Coalesce(q.likes_count, 0) * 2 + Coalesce(q.comments_count, 0), "desc"), steps.settings.how_many) }}
+  - where: "{{ CountRows(steps.ranked.best) > 0 }}"
+  # Only the posts' titles and text reach the model: tags stripped, addresses and numbers masked.
+  - name: texts
+    set:
+      posts: >-
+        {{ Concat(steps.ranked.best As p, "[" & p.id & "] " & p.name & Char(10) &
+        Left(regex_replace(regex_replace(regex_replace(Coalesce(p.body.body, ""), "<[^>]+>", " "),
+        "[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+[.][A-Za-z]{2,}", "[email]"), "[+]?[0-9][0-9 ()-]{7,}[0-9]", "[phone]"), 800),
+        Char(10) & Char(10)) }}
+  - name: writer
+    agent:
+      credential: model
+      instructions: >-
+        You write a weekly digest for an online community. For each post given - its id in brackets, its title and the
+        start of its text - write one friendly sentence of at most 25 words on why a member would want to read it. Do
+        not invent facts that are not in the text. Also write a two-sentence opening for the email.
+      input: "{{ steps.texts.posts }}"
+      max_turns: 2
+      max_tokens: 1500
+      output:
+        schema:
+          type: object
+          properties:
+            opening: { type: string, maxLength: 400 }
+            lines:
+              type: array
+              items:
+                type: object
+                properties:
+                  id: { type: integer }
+                  line: { type: string, maxLength: 220 }
+                required: [id, line]
+          required: [opening, lines]
+    retry: { attempts: 2, wait: 30s }
+  - name: digest
+    set:
+      subject: '{{ "This week in " & steps.settings.community & ": " & CountRows(steps.ranked.best) & " posts worth a read" }}'
+      text: >-
+        {{ Coalesce(steps.writer.json.opening, "Here is what the community talked about most this week.") & Char(10) & Char(10) &
+        Concat(steps.ranked.best As p,
+          p.name & Char(10) &
+          Coalesce(First(Filter(Coalesce(steps.writer.json.lines, []) As l, l.id = p.id)).line, "") & Char(10) &
+          Coalesce(p.likes_count, 0) & " likes, " & Coalesce(p.comments_count, 0) & " comments - " & p.url,
+          Char(10) & Char(10)) &
+        Char(10) & Char(10) & "You get this email as a member of " & steps.settings.community & "." }}
+  - name: members
+    circle: { action: list_members, credential: circle, status: active }
+    retry: { attempts: 3, wait: 30s }
+  - name: send
+    for_each:
+      items: '{{ FirstN(Filter(Coalesce(steps.members, []) As m, Not(IsBlank(m.email))), steps.settings.max_emails) }}'
+      steps:
+        - name: mail
+          gmail:
+            action: send_email
+            credential: gmail
+            to: "{{ item.email }}"
+            subject: "{{ steps.digest.subject }}"
+            text: '{{ "Hi " & Coalesce(item.first_name, "there") & "," & Char(10) & Char(10) & steps.digest.text }}'
+          retry: { attempts: 3, wait: 30s }
+          on_error: continue

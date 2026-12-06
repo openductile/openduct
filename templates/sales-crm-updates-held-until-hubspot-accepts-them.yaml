@@ -1,0 +1,61 @@
+format: 2
+name: Hold contact updates from your own system until HubSpot accepts them
+description: >-
+  Your own app or shop sends each new or changed customer to this address; each one is written to an outbox table in
+  PostgreSQL first and only then sent to HubSpot - added, or updated by email. One HubSpot refuses or cannot take (it
+  is down, a rate limit, a field it does not know) stays in the outbox and is tried again with the next update, the
+  oldest first, until HubSpot takes it; after ten tries it is marked for a person with HubSpot's words. Your app is
+  answered at once, HubSpot being slow never slows it, and no update is lost between the two. Nothing is sent to a
+  model. Needs: a PostgreSQL credential called crm_db with a crm_outbox table (id uuid, email, body jsonb, tries,
+  status, last_error, created_at, sent_at), and a HubSpot credential called hubspot.
+category: Sales
+trigger:
+  webhook: { token: "" }
+# What a test runs on: a customer as your app posts it.
+sample:
+  email: " Mei.Tanaka@Kumo-Design.example "
+  firstname: Mei
+  lastname: Tanaka
+  phone: "+81 3 5555 0142"
+  company: Kumo Design
+steps:
+  - name: kept
+    postgres:
+      credential: crm_db
+      sql: >-
+        INSERT INTO crm_outbox (id, email, body, tries, status, created_at)
+        VALUES (:id::uuid, :email, :body::jsonb, 0, 'waiting', now())
+      params: { id: "{{ uuid() }}", email: "{{ Lower(Trim(email)) }}", body: "{{ to_json(value) }}" }
+    retry: { attempts: 3, wait: 2s }
+  - respond: { status: 202, body: { kept: true } }
+  # Everything still waiting - this update and any HubSpot did not take before - the oldest first.
+  - name: waiting
+    postgres:
+      credential: crm_db
+      sql: >-
+        UPDATE crm_outbox SET tries = tries + 1 WHERE id IN (
+          SELECT id FROM crm_outbox WHERE status = 'waiting' ORDER BY created_at LIMIT 50 FOR UPDATE SKIP LOCKED)
+        RETURNING id, email, body, tries
+  - name: sent
+    for_each:
+      items: "{{ Coalesce(steps.waiting.rows, []) }}"
+      steps:
+        - name: to_hubspot
+          hubspot:
+            action: upsert_contact
+            credential: hubspot
+            email: "{{ item.email }}"
+            firstname: "{{ item.body.firstname }}"
+            lastname: "{{ item.body.lastname }}"
+            phone: "{{ item.body.phone }}"
+            company: "{{ item.body.company }}"
+          on_error: continue
+        - name: marked
+          postgres:
+            credential: crm_db
+            sql: >-
+              UPDATE crm_outbox SET
+                status = CASE WHEN :error = '' THEN 'sent' WHEN tries >= 10 THEN 'for a person' ELSE 'waiting' END,
+                sent_at = CASE WHEN :error = '' THEN now() END, last_error = NULLIF(:error, '')
+              WHERE id = :id::uuid
+            params: { id: "{{ item.id }}", error: '{{ If(IsBlank(steps.to_hubspot.error), "", steps.to_hubspot.error) }}' }

@@ -1,0 +1,208 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# SecurityScorecard: written by hand from SecurityScorecard's own API description, "SecurityScorecard API" 1.9.73
+# (OpenAPI 3.0), as its reference at https://securityscorecard.readme.io/reference serves it (branch 1.7.37,
+# fetched 2026-11-28; no licence named). Labels and descriptions are our own words.
+format: 2
+app: securityscorecard
+name: SecurityScorecard
+category: security
+description: Security ratings from SecurityScorecard - a company's score, grade and findings, the portfolios of companies being watched, alerts and reports.
+docs: https://securityscorecard.readme.io/reference
+hosts: [api.securityscorecard.io]
+base_url: https://api.securityscorecard.io
+sign_in:
+  - id: securityscorecard
+    label: An API token
+    fields:
+      - { name: api_token, label: "The API token (SecurityScorecard: Settings → API Access → Generate New Token)", secret: true }
+    headers: { Authorization: 'Token {{ credential.api_token }}' }
+error: "status >= 400 && value != null && has(value.error) && has(value.error.message) ? value.error.message : null"
+default_action: get_company
+actions:
+  get_company:
+    label: Look up a company's score
+    description: A company by its main domain - its score out of 100, its grade from A to F, its industry and how the score moved in 30 days.
+    method: GET
+    path: '/companies/{{ input.domain }}'
+    inputs: [{ name: domain, label: "The company's main domain, such as example.com", required: true }]
+    output: { name: text, domain: text, grade: text, grade_url: text, score: number, industry: text, size: text, last30day_score_change: number, created_at: text, is_custom: boolean, disputed: boolean }
+  list_company_factors:
+    label: List a company's factor scores
+    description: A company's score and grade in each factor - network security, patching, DNS health and the rest - with its findings counted by kind.
+    method: GET
+    path: '/companies/{{ input.domain }}/factors'
+    inputs:
+      - { name: domain, label: "The company's main domain", required: true }
+      - { name: severity, label: "Count only findings this severe: positive, info, low, medium or high (several with commas)" }
+    query: { severity_in: '{{ input.severity }}' }
+    items: value.entries
+    output: { name: text, score: number, grade: text, grade_url: text, issue_summary: list }
+  list_company_score_history:
+    label: List a company's past scores
+    description: A company's score day by day (or week by week) between two dates.
+    method: GET
+    path: '/companies/{{ input.domain }}/history/score'
+    inputs:
+      - { name: domain, label: "The company's main domain", required: true }
+      - { name: date_from, label: "From this date, such as 2026-10-01" }
+      - { name: date_to, label: "To this date" }
+      - { name: timing, label: "How often: daily (the default) or weekly" }
+    query: { date_from: '{{ input.date_from }}', date_to: '{{ input.date_to }}', timing: '{{ input.timing }}' }
+    items: value.entries
+    output: { domain: text, date: text, score: number }
+  list_company_issues:
+    label: List a company's findings of one kind
+    description: Every finding of one kind on a company's scorecard - open ports, expired certificates, leaked credentials - with when each was first and last seen.
+    method: GET
+    path: '/companies/{{ input.domain }}/issues/{{ input.issue_type }}'
+    inputs:
+      - { name: domain, label: "The company's main domain", required: true }
+      - { name: issue_type, label: "The kind of finding, by its key, such as open_port (List kinds of finding gives them)", required: true }
+      - { name: first_seen_from, label: "Only those first seen at or after this time (RFC 3339)" }
+      - { name: last_seen_from, label: "Only those last seen at or after this time (RFC 3339)" }
+    query: { first_seen_time_from: '{{ input.first_seen_from }}', last_seen_time_from: '{{ input.last_seen_from }}' }
+    items: value.entries
+    output: { issue_id: text, parent_domain: text, count: number, first_seen_time: text, last_seen_time: text }
+  get_active_issues:
+    label: Look up a company's active findings
+    description: The findings now open on a company's scorecard, for the kinds named, with how many of each.
+    method: GET
+    path: '/companies/{{ input.domain }}/active-issues'
+    inputs:
+      - { name: domain, label: "The company's main domain", required: true }
+      - { name: issue_types, label: "The kinds of finding, by key (with commas), such as tlscert_weak_signature,tlscert_self_signed", required: true }
+    query: { issue_types: '{{ input.issue_types }}' }
+    output: { issue_types: list, total_active_issues: number }
+  list_issue_types:
+    label: List kinds of finding
+    description: Every kind of finding SecurityScorecard looks for, with its key, its severity and the factor it counts in.
+    method: GET
+    path: /metadata/issue-types
+    items: value.entries
+    output: { key: text, severity: text, factor: text, title: text }
+  get_industry_score:
+    label: Look up an industry's score
+    description: The average score and grade of an industry, to compare a company with.
+    method: GET
+    path: '/industries/{{ input.industry }}/score'
+    inputs: [{ name: industry, label: "The industry, as a company's record names it, such as technology", required: true }]
+    output: { industry: text, avg_score: number, avg_grade: text }
+  list_portfolios:
+    label: List portfolios
+    description: The portfolios - lists of companies being watched, such as vendors - the token may see.
+    method: GET
+    path: /portfolios
+    items: value.entries
+    output: &portfolio { id: text, name: text, description: text, privacy: text, read_only: boolean, created_at: text }
+  create_portfolio:
+    label: Make a portfolio
+    description: A new portfolio to watch companies in.
+    write: true
+    method: POST
+    path: /portfolios
+    inputs:
+      - { name: name, label: Its name, required: true }
+      - { name: description, label: What it is for }
+      - { name: privacy, label: "Who sees it: private, shared or team" }
+    send: { name: '{{ input.name }}', description: '{{ input.description }}', privacy: '{{ input.privacy }}' }
+    output: *portfolio
+  update_portfolio:
+    label: Change a portfolio
+    description: A portfolio's name, description and who sees it.
+    write: true
+    method: PUT
+    path: '/portfolios/{{ input.portfolio_id }}'
+    inputs:
+      - { name: portfolio_id, label: "The portfolio's id", required: true }
+      - { name: name, label: Its name, required: true }
+      - { name: description, label: What it is for }
+      - { name: privacy, label: "Who sees it: private, shared or team" }
+    send: { name: '{{ input.name }}', description: '{{ input.description }}', privacy: '{{ input.privacy }}' }
+    output: *portfolio
+  delete_portfolio:
+    label: Delete a portfolio
+    description: One portfolio is removed, by its id.
+    write: true
+    method: DELETE
+    path: '/portfolios/{{ input.portfolio_id }}'
+    inputs: [{ name: portfolio_id, label: "The portfolio's id", required: true }]
+    result: "{'deleted': true}"
+    output: { deleted: boolean }
+  list_portfolio_companies:
+    label: List a portfolio's companies
+    description: The companies in a portfolio, each with its score and grade - all, or those of a grade or industry.
+    method: GET
+    path: '/portfolios/{{ input.portfolio_id }}/companies'
+    inputs:
+      - { name: portfolio_id, label: "The portfolio's id", required: true }
+      - { name: grade, label: "Only companies of this grade: A, B, C, D or F" }
+      - { name: industry, label: "Only companies of this industry" }
+      - { name: had_breach_within_last_days, label: "Only companies with a breach in the last so many days", kind: number }
+    query: { grade: '{{ input.grade }}', industry: '{{ input.industry }}', had_breach_within_last_days: '{{ input.had_breach_within_last_days }}' }
+    items: value.entries
+    output: { name: text, uuid: text, domain: text, grade: text, grade_url: text, score: number, industry: text, size: text, last30days_score_change: number, added_date: text }
+  add_company_to_portfolio:
+    label: Add a company to a portfolio
+    description: A company is put in a portfolio by its main domain, and its score is given.
+    write: true
+    method: PUT
+    path: '/portfolios/{{ input.portfolio_id }}/companies/{{ input.domain }}'
+    body: none
+    inputs:
+      - { name: portfolio_id, label: "The portfolio's id", required: true }
+      - { name: domain, label: "The company's main domain", required: true }
+    output: { name: text, domain: text, grade: text, grade_url: text, score: number, industry: text, size: text, last30days_score_change: number }
+  remove_company_from_portfolio:
+    label: Remove a company from a portfolio
+    description: A company is taken out of a portfolio.
+    write: true
+    method: DELETE
+    path: '/portfolios/{{ input.portfolio_id }}/companies/{{ input.domain }}'
+    inputs:
+      - { name: portfolio_id, label: "The portfolio's id", required: true }
+      - { name: domain, label: "The company's main domain", required: true }
+    result: "{'removed': true}"
+    output: { removed: boolean }
+  create_summary_report:
+    label: Ask for a company's summary report
+    description: SecurityScorecard starts making a summary report of a company; List recent reports gives its address once it is made.
+    write: true
+    method: POST
+    path: /reports/summary
+    inputs:
+      - { name: domain, label: "The company's main domain", required: true }
+      - { name: branding, label: "Whose name it carries: securityscorecard, company_and_securityscorecard or company" }
+    send: { scorecard_identifier: '{{ input.domain }}', branding: '{{ input.branding }}' }
+    output: { id: text, params: record, format: text, title: text, report_type: text, created_at: text, is_new: boolean }
+  list_recent_reports:
+    label: List recent reports
+    description: The reports asked for lately, each with the address to download it from once it is made.
+    method: GET
+    path: /reports/recent
+    items: value.entries
+    output: { id: text, report_type: text, title: text, format: text, params: record, created_at: text, created_by: text, completed_at: text, download_url: text, data_download_url: text }
+  list_notifications:
+    label: List alerts
+    description: A person's alerts of the last 7 days - a score that dropped, a grade that changed, a new breach - for the companies they watch.
+    method: GET
+    path: '/users/by-username/{{ input.username }}/notifications/recent'
+    inputs:
+      - { name: username, label: "Whose alerts: the person's SecurityScorecard user name (their e-mail address)", required: true }
+      - { name: portfolio, label: "Only for this portfolio, by its id" }
+      - { name: unread, label: "Only unread ones (or only read ones)", kind: boolean }
+    query: { portfolio: '{{ input.portfolio }}', unread: '{{ input.unread }}' }
+    items: value.entries
+    output: { id: text, username: text, change_type: text, alert_settings: list, domain: text, company_name: text, portfolios: list, platform_score_date: text, created_at: text, read: text }
+triggers:
+  new_alert:
+    label: A new alert
+    description: Each alert SecurityScorecard raises for a person - a score dropped, a grade changed - asked for every 15 minutes.
+    inputs:
+      - { name: username, label: "Whose alerts: the person's SecurityScorecard user name (their e-mail address)", required: true }
+      - { name: portfolio, label: "Only for this portfolio, by its id" }
+    poll:
+      action: list_notifications
+      input: { username: '{{ input.username }}', portfolio: '{{ input.portfolio }}' }
+      id: item.id
+      every: 15m

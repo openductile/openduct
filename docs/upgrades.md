@@ -15,6 +15,10 @@ While brokers of two releases run side by side, they speak the newest protocol b
 own protocol between brokers and the one of the release before it. Two releases apart do not talk - upgrade
 through each release in turn.
 
+A single node is upgraded the same way. To have nothing start during it, hold new runs first and wait until nothing
+is running; what comes in meanwhile is kept and runs once runs are released (see
+[holding runs](studio/installation.md#an-upgrade-without-losing-anything)).
+
 ## Feature levels
 
 Each release supports a **feature level**. Every broker registers its release and level with the cluster when it

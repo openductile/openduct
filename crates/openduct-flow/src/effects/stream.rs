@@ -40,7 +40,17 @@ impl Live {
             request = request.header(name, value);
         }
         if let Some((kind, bytes)) = r.body {
-            request = request.header(reqwest::header::CONTENT_TYPE, kind).body(bytes);
+            // A Content-Type the request gives itself (an app's `application/x-amz-json-1.0`) is the body's: one is
+            // sent, not two.
+            if !r
+                .headers
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+            {
+                request = request.header(reqwest::header::CONTENT_TYPE, kind);
+            }
+            crate::usage::sent(bytes.len());
+            request = request.body(bytes);
         }
         let mut answer = request.send().await.map_err(|e| describe(&e))?;
         let status = answer.status().as_u16();
@@ -66,6 +76,7 @@ impl Live {
             }
             body.extend_from_slice(&chunk);
         }
+        crate::usage::received(body.len());
         let text = String::from_utf8_lossy(&body).into_owned();
         let body = if is_json {
             serde_json::from_str::<Json>(&text).unwrap_or(Json::String(text))

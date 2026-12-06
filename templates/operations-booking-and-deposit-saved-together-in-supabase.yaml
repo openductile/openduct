@@ -1,0 +1,106 @@
+format: 2
+name: A booking and its deposit saved together in Supabase, or not at all
+description: >-
+  When a guest pays the deposit for a booking through your Stripe payment page, the booking and its deposit are
+  written to your Supabase database in one go, by one database function: both are kept, or neither is - there is
+  never a booking without its deposit, nor a deposit without its booking. The function also checks there is still
+  room at that time (two guests paying at the same moment cannot both take the last places). When the booking cannot
+  be saved - the time filled up, a detail is wrong - the deposit is refunded, after checking once more that it was
+  not saved after all, and your team's Slack channel is told why. The same payment sent twice is saved once. Nothing
+  is sent to a model. Needs: a Stripe credential called stripe, a Supabase credential called supabase (with the
+  tables and function below), and a Slack credential called slack. Your payment page puts the booking's time and
+  party size in the payment's metadata (slot, party_size).
+category: Operations
+trigger:
+  stripe: { when: event, credential: stripe, events: checkout.session.completed }
+# What a test runs on: a paid deposit as Stripe sends it. The tables and the function, once, in Supabase's SQL editor:
+#   CREATE TABLE bookings (id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, slot timestamptz NOT NULL,
+#     party_size int NOT NULL CHECK (party_size > 0), name text, email text, status text DEFAULT 'confirmed',
+#     created_at timestamptz DEFAULT now());
+#   CREATE TABLE deposits (id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, booking_id bigint NOT NULL
+#     REFERENCES bookings (id), amount numeric NOT NULL, currency text NOT NULL, payment_intent text UNIQUE NOT NULL,
+#     created_at timestamptz DEFAULT now());
+#   CREATE FUNCTION book_with_deposit(p_slot timestamptz, p_party_size int, p_capacity int, p_name text, p_email text,
+#     p_amount numeric, p_currency text, p_payment_intent text) RETURNS json LANGUAGE plpgsql AS $$
+#   DECLARE b bigint; taken int;
+#   BEGIN
+#     SELECT booking_id INTO b FROM deposits WHERE payment_intent = p_payment_intent;
+#     IF b IS NOT NULL THEN RETURN json_build_object('booking_id', b, 'again', true); END IF;
+#     PERFORM pg_advisory_xact_lock(hashtext(p_slot::text));
+#     SELECT coalesce(sum(party_size), 0) INTO taken FROM bookings WHERE slot = p_slot AND status = 'confirmed';
+#     IF taken + p_party_size > p_capacity THEN
+#       RAISE EXCEPTION 'That time is full: % of % places are taken', taken, p_capacity;
+#     END IF;
+#     INSERT INTO bookings (slot, party_size, name, email) VALUES (p_slot, p_party_size, p_name, p_email)
+#       RETURNING id INTO b;
+#     INSERT INTO deposits (booking_id, amount, currency, payment_intent)
+#       VALUES (b, p_amount, p_currency, p_payment_intent);
+#     RETURN json_build_object('booking_id', b, 'again', false);
+#   END $$;
+sample:
+  id: evt_1QyExampleB2c3D4e5
+  object: event
+  type: checkout.session.completed
+  created: 1796461200
+  livemode: false
+  data:
+    object:
+      id: cs_test_a1ExampleBookingDeposit
+      object: checkout.session
+      amount_total: 4500
+      currency: eur
+      payment_status: paid
+      payment_intent: pi_3QxExampleE5f6G7h8
+      customer_details: { name: Ana Moreau, email: ana@guest.example }
+      metadata: { slot: "2026-12-12T19:30:00+01:00", party_size: "4" }
+steps:
+  - name: settings
+    set:
+      # Change these to your own: how many guests fit at one time, and where the team is told.
+      capacity: "{{ 40 }}"
+      channel: '{{ "#bookings" }}'
+  - where: '{{ And(data.object.payment_status = "paid", Not(IsBlank(data.object.metadata.slot)), Not(IsBlank(data.object.payment_intent))) }}'
+  - name: deposit
+    set:
+      payment: "{{ data.object.payment_intent }}"
+      # Stripe gives amounts in cents; a currency without cents (yen, won...) as it is.
+      amount: >-
+        {{ If(Lower(data.object.currency) in ["bif", "clp", "djf", "gnf", "jpy", "kmf", "krw", "mga", "pyg", "rwf", "ugx", "vnd", "vuv", "xaf", "xof", "xpf"],
+        data.object.amount_total, data.object.amount_total / 100) }}
+      currency: "{{ Lower(data.object.currency) }}"
+      party: '{{ Coalesce(Value(Text(data.object.metadata.party_size)), 0) }}'
+  - name: saved
+    supabase:
+      action: call_function
+      credential: supabase
+      function: book_with_deposit
+      args: >-
+        {{ { p_slot: data.object.metadata.slot, p_party_size: steps.deposit.party, p_capacity: steps.settings.capacity,
+        p_name: data.object.customer_details.name, p_email: data.object.customer_details.email,
+        p_amount: steps.deposit.amount, p_currency: steps.deposit.currency, p_payment_intent: steps.deposit.payment } }}
+    retry: { attempts: 3, wait: 30s }
+    on_error: continue
+  - name: outcome
+    if:
+      when: "{{ Not(IsBlank(steps.saved.booking_id)) }}"
+      then:
+        - stop: {}
+  # Not saved. Before giving the money back, make sure the deposit is not there after all (an answer lost on the way).
+  - name: there
+    supabase: { action: list_rows, credential: supabase, table: deposits, match: { payment_intent: "{{ steps.deposit.payment }}" }, limit: 1 }
+    retry: { attempts: 3, wait: 30s }
+  - where: "{{ CountRows(Coalesce(steps.there, [])) = 0 }}"
+  - name: refunded
+    stripe: { action: refund_payment, credential: stripe, payment_intent: "{{ steps.deposit.payment }}" }
+    retry: { attempts: 3, wait: 30s }
+  - name: told
+    slack:
+      action: send
+      credential: slack
+      channel: "{{ steps.settings.channel }}"
+      text: >-
+        {{ ":warning: A booking for " & Coalesce(data.object.customer_details.name, "a guest") & " (" & Text(steps.deposit.party) &
+        If(steps.deposit.party = 1, " guest", " guests") & ", " & data.object.metadata.slot & ") could not be saved: " &
+        Coalesce(steps.saved.error, "Supabase did not answer") & ". Nothing was kept, and the deposit of " & Text(steps.deposit.amount, "0.00") & " " &
+        Upper(steps.deposit.currency) & " was refunded - the guest may need a call." }}
+    retry: { attempts: 3, wait: 15s }

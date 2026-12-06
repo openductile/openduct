@@ -1,0 +1,44 @@
+format: 2
+name: Record each file uploaded to Amazon S3 in a PostgreSQL table
+description: >-
+  Every minute your S3 bucket's folder is looked at (or one in a store that speaks S3: Cloudflare R2, MinIO, Wasabi,
+  Backblaze B2), and each new or changed file gets a row in a PostgreSQL table: the bucket, its path, name and
+  extension, its size, when it was written and whether it is new or changed - a register of what arrived that SQL can
+  count, join and report on. The same version of a file is recorded once. Make the table first: CREATE TABLE
+  s3_uploads (id bigserial PRIMARY KEY, bucket text NOT NULL, path text NOT NULL, name text, extension text, bytes
+  bigint, modified_at timestamptz, change text, recorded_at timestamptz DEFAULT now(), UNIQUE (bucket, path,
+  modified_at)). Nothing is sent to a model. Needs: an S3 credential called uploads_bucket (that may list the
+  bucket), and a PostgreSQL credential called db (that may insert into the table).
+category: Data
+trigger:
+  storage: { credential: uploads_bucket, folder: incoming, recursive: true, when: new_or_changed, every: 1m }
+# What a test runs on: a file as this trigger gives it.
+sample:
+  name: 2026-12-03-orders.csv
+  path: incoming/partners/nordfrakt/2026-12-03-orders.csv
+  kind: file
+  size: 48211
+  modified: "2026-12-03T09:12:00Z"
+  change: new
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the bucket's name, as it is written in the table.
+      bucket: '{{ "harbourworks-uploads" }}'
+  - name: recorded
+    postgres:
+      credential: db
+      sql: >-
+        INSERT INTO s3_uploads (bucket, path, name, extension, bytes, modified_at, change)
+        VALUES (:bucket, :path, :name, :extension, :bytes::bigint, :modified_at::timestamptz, :change)
+        ON CONFLICT (bucket, path, modified_at) DO NOTHING
+        RETURNING id
+      params:
+        bucket: "{{ steps.settings.bucket }}"
+        path: "{{ path }}"
+        name: "{{ name }}"
+        extension: '{{ If(Find(".", name) > 0, Lower(Last(Split(name, "."))), "") }}'
+        bytes: "{{ size }}"
+        modified_at: "{{ modified }}"
+        change: "{{ change }}"
+    retry: { attempts: 3, wait: 30s }

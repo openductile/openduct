@@ -1,0 +1,75 @@
+format: 2
+name: Domains and certificates close to expiry, from Cloudflare, in one email
+description: >-
+  Every Monday morning, your Cloudflare account is checked for what could take a site down: certificates that run out
+  in the next two weeks - Cloudflare renews its own about a month ahead, so one this close means its renewal is stuck,
+  and an uploaded one has to be replaced by you - certificates whose renewal or validation failed, and domains
+  registered with Cloudflare that expire in the next 45 days, those that will not renew themselves first. If anything
+  needs a look, one email lists it, soonest first, with what to do; a week with nothing to report sends nothing.
+  Nothing is sent to a model. Needs: a Cloudflare credential called cloudflare (a token with Zone Read, SSL and
+  Certificates Read and Registrar Domains Read, and the account's id), and a Gmail sign-in called gmail.
+category: Engineering
+trigger:
+  schedule: { every: week, on: [monday], at: "08:00", timezone: Europe/London }
+# What a test runs on: an event as this trigger gives it.
+sample:
+  scheduled_at: "2026-12-07T08:00:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: who gets the email, and how many days ahead to look.
+      to: '{{ "it@lumen.example" }}'
+      certificate_days: '{{ 14 }}'
+      domain_days: '{{ 45 }}'
+  - name: zones
+    cloudflare: { action: list_zones, credential: cloudflare, status: active }
+    retry: { attempts: 3, wait: 1m }
+  - name: per_zone
+    for_each:
+      items: "{{ Coalesce(steps.zones, []) }}"
+      steps:
+        - name: packs
+          cloudflare: { action: list_certificate_packs, credential: cloudflare, zone_id: "{{ item.id }}" }
+          retry: { attempts: 3, wait: 30s }
+        - name: found
+          set:
+            # Each certificate that runs out soon, and each pack whose renewal or validation failed.
+            list: >-
+              {{ Flatten(ForAll(Filter(Coalesce(steps.packs, []), Not(status in ["deleted", "pending_deletion", "deactivating", "inactive"])) As p,
+              If(p.status in ["expired", "validation_timed_out", "issuance_timed_out", "deployment_timed_out", "initializing_timed_out", "pending_expiration"],
+              [{ zone: item.name, hosts: Concat(Coalesce(p.hosts, []), Value, ", "), when: Coalesce(First(Coalesce(p.certificates, [])).expires_on, ""),
+              what: "certificate " & Substitute(p.status, "_", " ") & If(p.type in ["universal", "advanced", "total_tls"], " - check its validation (TXT or HTTP records) in SSL/TLS, Edge Certificates", " - upload a new one") }],
+              ForAll(Filter(Coalesce(p.certificates, []), And(Not(IsBlank(expires_on)),
+              diff_time(parse_time(expires_on), parse_time(value.scheduled_at), "days") <= steps.settings.certificate_days)) As c,
+              { zone: item.name, hosts: Concat(Coalesce(c.hosts, p.hosts, []), Value, ", "), when: c.expires_on,
+              what: "certificate runs out" & If(p.type in ["universal", "advanced", "total_tls"], " and has not been renewed by Cloudflare - check SSL/TLS, Edge Certificates", " - it was uploaded, so upload its renewal") })))) }}
+  - name: certificates
+    set:
+      list: '{{ Flatten(ForAll(Coalesce(steps.per_zone, []) As z, Coalesce(z.found.list, []))) }}'
+  - name: registered
+    cloudflare: { action: list_domains, credential: cloudflare }
+    retry: { attempts: 3, wait: 1m }
+  - name: domains
+    set:
+      list: >-
+        {{ ForAll(Filter(Coalesce(steps.registered, []), Or(status in ["expired", "redemption_period", "pending_delete", "suspended"],
+        And(Not(IsBlank(expires_at)), diff_time(parse_time(expires_at), parse_time(value.scheduled_at), "days") <= steps.settings.domain_days))) As d,
+        { zone: d.domain_name, hosts: d.domain_name, when: Coalesce(d.expires_at, ""),
+        what: If(d.status in ["expired", "redemption_period", "pending_delete", "suspended"], "domain " & Substitute(d.status, "_", " ") & " - renew or restore it in Domain Registration now",
+        If(d.auto_renew = true, "domain renews itself - check the payment method on the account", "domain expires and will NOT renew itself - renew it in Domain Registration")) }) }}
+  - name: report
+    set:
+      items: '{{ Sort(Flatten([steps.domains.list, steps.certificates.list]), when) }}'
+  - where: '{{ CountRows(steps.report.items) > 0 }}'
+  - name: sent
+    gmail:
+      action: send_email
+      credential: gmail
+      to: "{{ steps.settings.to }}"
+      subject: '{{ "Cloudflare: " & CountRows(steps.report.items) & If(CountRows(steps.report.items) = 1, " certificate or domain needs", " certificates and domains need") & " a look" }}'
+      text: >-
+        {{ "From the Cloudflare check of " & format_time(parse_time(value.scheduled_at), "%A %-d %B") & ", soonest first:" & Char(10) & Char(10) &
+        Concat(steps.report.items As r, "- " & r.hosts & If(r.zone = r.hosts, "", " (" & r.zone & ")") & ": " & r.what &
+        If(IsBlank(r.when), "", ", " & format_time(parse_time(r.when), "%-d %B %Y") & " (in " & Text(Round(diff_time(parse_time(r.when), parse_time(value.scheduled_at), "days"), 0), "0") & " days)"),
+        Char(10)) & Char(10) & Char(10) & "Certificates are checked " & steps.settings.certificate_days & " days ahead, domains " & steps.settings.domain_days & "." }}
+    retry: { attempts: 3, wait: 30s }

@@ -1,0 +1,145 @@
+format: 2
+name: Turn Webflow form leads into Salesforce leads without duplicates
+description: >-
+  Each answer to your Webflow site's form becomes a lead in Salesforce - unless Salesforce already knows the person.
+  People are matched by their email address, written the same way whatever its capitals or spaces: someone who is
+  already a contact or an open lead is not added again; instead their record gets a task with what they wrote this
+  time, and an open lead gets any phone, company or title it was missing. A new person becomes a lead from the web,
+  with their message, and the company from the form (or their email's domain). Answers without an email are left
+  out. Nothing is sent to a model. Needs: a Webflow credential called webflow (that may manage the site's webhooks),
+  and a Salesforce credential called salesforce (that may read and add leads, contacts and tasks).
+category: Sales
+trigger:
+  # Your site's id, and the form whose answers count (all forms when left out).
+  webflow: { when: new_form_submission, credential: webflow, site_id: 64f1c0ffee0000000000a1b2, form_name: Contact Us }
+# What a test runs on: an answer as Webflow sends it.
+sample:
+  name: Contact Us
+  siteId: 64f1c0ffee0000000000a1b2
+  formId: 64f1c0ffee0000000000c3d4
+  id: 6750a1b2c3d4e5f600000001
+  submittedAt: "2026-12-03T10:14:00.000Z"
+  data:
+    Name: Ana Berg
+    Email: " Ana.Berg@Nordfrakt.example "
+    Company: Nordfrakt
+    Phone: "+44 20 7946 0123"
+    Job title: Head of Operations
+    Message: We ship 400 parcels a day and want to know about your API.
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the form's field names, the lead source, and who new leads' follow-up tasks go to
+      # (a Salesforce user id; the lead's owner when empty).
+      fields: '{{ { name: "Name", email: "Email", company: "Company", phone: "Phone", title: "Job title", message: "Message" } }}'
+      source: '{{ "Web" }}'
+      owner: '{{ "" }}'
+  - name: person
+    javascript: |
+      const f = steps.settings.fields, d = value.data || {};
+      const get = (k) => String(d[f[k]] ?? "").replace(/\s+/g, " ").trim();
+      // The key that spots the same person twice: the email, trimmed and in small letters.
+      const email = get("email").replace(/\s/g, "").toLowerCase();
+      const ok = /^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email);
+      const name = get("name"), parts = name.split(" ");
+      const last = parts.length > 1 ? parts.pop() : name || email.split("@")[0];
+      const first = parts.length && name.includes(" ") ? parts.join(" ") : "";
+      const free = /^(gmail|googlemail|yahoo|hotmail|outlook|live|icloud|me|aol|proton|protonmail|gmx|mail|yandex)\./;
+      const domain = email.split("@")[1] || "";
+      const company = get("company") || (domain && !free.test(domain) ? domain : "(not given)");
+      // A text inside SOQL, with its quotes and backslashes written as SOQL reads them.
+      const soql = (t) => "'" + t.replace(/\\/g, "\\\\").replace(/'/g, "\\'") + "'";
+      return {
+        ok, email, first, last: last.slice(0, 80), company: company.slice(0, 255),
+        phone: get("phone").slice(0, 40), title: get("title").slice(0, 128), message: get("message").slice(0, 30000),
+        contacts: "SELECT Id FROM Contact WHERE Email = " + soql(email) + " LIMIT 1",
+        leads: "SELECT Id, Phone, Company, Title FROM Lead WHERE Email = " + soql(email) + " AND IsConverted = false ORDER BY CreatedDate LIMIT 1",
+      };
+  - where: "{{ steps.person.ok }}"
+  - name: contact
+    salesforce: { action: query, credential: salesforce, soql: "{{ steps.person.contacts }}" }
+    retry: { attempts: 3, wait: 1m }
+  - name: lead
+    salesforce: { action: query, credential: salesforce, soql: "{{ steps.person.leads }}" }
+    retry: { attempts: 3, wait: 1m }
+  - name: note
+    set:
+      subject: '{{ "Filled in the website form again (" & value.name & ")" }}'
+      text: '{{ If(IsBlank(steps.person.message), "No message.", steps.person.message) }}'
+  - name: handled
+    switch:
+      cases:
+        - label: Already a contact
+          when: "{{ CountRows(Coalesce(steps.contact, [])) > 0 }}"
+          steps:
+            - name: contact_task
+              salesforce:
+                action: create_task
+                credential: salesforce
+                subject: "{{ steps.note.subject }}"
+                who_id: "{{ First(steps.contact).Id }}"
+                description: "{{ steps.note.text }}"
+                status: Not Started
+                owner_id: '{{ If(IsBlank(steps.settings.owner), Blank(), steps.settings.owner) }}'
+              retry: { attempts: 3, wait: 1m }
+        - label: Already an open lead
+          when: "{{ CountRows(Coalesce(steps.lead, [])) > 0 }}"
+          steps:
+            - name: filled
+              set:
+                lead: "{{ First(steps.lead) }}"
+            # Only what the lead was missing is filled in; nothing it holds is written over.
+            - name: missing
+              javascript: |
+                const l = steps.filled.lead || {}, p = steps.person, fields = {};
+                if (!l.Phone && p.phone) fields.Phone = p.phone;
+                if ((!l.Company || l.Company === "(not given)") && p.company !== "(not given)") fields.Company = p.company;
+                if (!l.Title && p.title) fields.Title = p.title;
+                return { fields, any: Object.keys(fields).length > 0 };
+            - name: lead_updated
+              if:
+                when: "{{ steps.missing.any }}"
+                then:
+                  - name: lead_filled
+                    salesforce: { action: update_record, credential: salesforce, object: Lead, id: "{{ steps.filled.lead.Id }}", fields: "{{ steps.missing.fields }}" }
+                    retry: { attempts: 3, wait: 1m }
+            - name: lead_task
+              salesforce:
+                action: create_task
+                credential: salesforce
+                subject: "{{ steps.note.subject }}"
+                who_id: "{{ steps.filled.lead.Id }}"
+                description: "{{ steps.note.text }}"
+                status: Not Started
+                owner_id: '{{ If(IsBlank(steps.settings.owner), Blank(), steps.settings.owner) }}'
+              retry: { attempts: 3, wait: 1m }
+        - label: Someone new
+          when: "{{ true }}"
+          steps:
+            - name: lead_added
+              salesforce:
+                action: create_lead
+                credential: salesforce
+                first_name: "{{ steps.person.first }}"
+                last_name: "{{ steps.person.last }}"
+                company: "{{ steps.person.company }}"
+                email: "{{ steps.person.email }}"
+                phone: "{{ steps.person.phone }}"
+                title: "{{ steps.person.title }}"
+                status: Open - Not Contacted
+                source: "{{ steps.settings.source }}"
+              retry: { attempts: 3, wait: 1m }
+            - name: lead_message
+              if:
+                when: "{{ Not(IsBlank(steps.person.message)) }}"
+                then:
+                  - name: message_task
+                    salesforce:
+                      action: create_task
+                      credential: salesforce
+                      subject: '{{ "Website form: " & value.name }}'
+                      who_id: "{{ steps.lead_added.id }}"
+                      description: "{{ steps.person.message }}"
+                      status: Not Started
+                      owner_id: '{{ If(IsBlank(steps.settings.owner), Blank(), steps.settings.owner) }}'
+                    retry: { attempts: 3, wait: 1m }

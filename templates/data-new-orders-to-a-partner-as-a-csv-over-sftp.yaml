@@ -1,0 +1,69 @@
+format: 2
+name: New orders sent to a partner as a CSV file over SFTP, in their own column names
+description: >-
+  For when your system must hand orders to a partner who wants a file, not a call: your system posts each batch of
+  new orders to this workflow's address (JSON: a batch id and its orders), the rows are put in the partner's own
+  column names and formats - their date layout, amounts with two decimals, one line per order line - written as a CSV
+  file and placed in the incoming folder of the partner's SFTP server. An empty batch writes nothing. The answer says
+  how many lines went and the file's name, so your system can keep it. Needs: partner_sftp (an sftp credential - its
+  key is kept the first time it is reached).
+category: Data
+trigger:
+  # Left empty here: each workflow made from the template is given a token of its own, for the caller to send.
+  webhook: { token: "" }
+# What a test runs on: an event as this trigger gives it.
+sample:
+  batch: "2026-11-27-01"
+  orders:
+    - id: A-1042
+      placed: "2026-11-27T09:14:00Z"
+      customer: { name: Lee Bakery, account: "C-2201" }
+      lines:
+        - { sku: FL-25, name: Bread flour 25 kg, qty: 4, price: 18.5 }
+        - { sku: YE-01, name: Dry yeast 500 g, qty: 10, price: 3.2 }
+    - id: A-1043
+      placed: "2026-11-27T10:02:00Z"
+      customer: { name: Northwind Traders, account: "C-1150" }
+      lines:
+        - { sku: SU-10, name: Sugar 10 kg, qty: 2, price: 11 }
+steps:
+  - where: '{{ And(Not(IsMissing(value.orders)), Len(value.orders) > 0) }}'
+  # The partner's layout: one line per order line, their names, their formats.
+  - name: rows
+    javascript: |
+      const day = (iso) => { const d = new Date(iso); const p = (n) => String(n).padStart(2, "0"); return p(d.getUTCDate()) + "/" + p(d.getUTCMonth() + 1) + "/" + d.getUTCFullYear(); };
+      const out = [];
+      for (const o of value.orders) {
+        (o.lines || []).forEach((l, i) => out.push({
+          ORDER_NO: o.id,
+          LINE: i + 1,
+          ORDER_DATE: day(o.placed),
+          ACCOUNT: (o.customer && o.customer.account) || "",
+          ITEM_CODE: l.sku,
+          DESCRIPTION: String(l.name || "").slice(0, 40),
+          QUANTITY: l.qty,
+          UNIT_PRICE: Number(l.price).toFixed(2),
+          LINE_TOTAL: (Number(l.qty) * Number(l.price)).toFixed(2),
+        }));
+      }
+      return out;
+  - name: file
+    convert:
+      format: csv
+      rows: '{{ steps.rows }}'
+      name: "orders-{{ value.batch }}.csv"
+  - name: deliver
+    storage:
+      action: write
+      credential: partner_sftp
+      path: "incoming/orders-{{ value.batch }}.csv"
+      file: '{{ steps.file }}'
+      # The same batch sent twice replaces its file rather than leaving two.
+      overwrite: true
+    retry: { attempts: 4, wait: 30s }
+  - name: answer
+    respond:
+      status: 200
+      body:
+        file: "orders-{{ value.batch }}.csv"
+        lines: "{{ Len(steps.rows) }}"

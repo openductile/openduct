@@ -1,0 +1,63 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Tomorrow.io: written by hand from Tomorrow.io's Weather API v4 reference, read 2026-12-04:
+# https://docs.tomorrow.io/reference/weather-forecast (GET https://api.tomorrow.io/v4/weather/forecast with location,
+# timesteps 1h or 1d and units metric or imperial, answered with timelines.hourly and timelines.daily lists of
+# {time, values} - daily values such as temperatureMin, temperatureMax, precipitationProbabilityMax,
+# rainAccumulationSum, snowAccumulationSum, windGustMax and weatherCodeMax - and the place found as location),
+# https://docs.tomorrow.io/reference/realtime-weather (GET /v4/weather/realtime, answered with data.time and
+# data.values), the apikey query parameter both name, and https://llm-docs.tomorrow.io/error-handling (refusals as
+# {code, type, message}); https://docs.tomorrow.io/reference/api-authentication (the key on the dashboard).
+format: 2
+app: tomorrow_io
+name: Tomorrow.io
+category: data
+description: "The weather now and the forecast by hour (5 days) or by day (6 days) for a place, a postcode or a latitude and longitude, from Tomorrow.io."
+docs: https://docs.tomorrow.io/reference/weather-forecast
+hosts: [api.tomorrow.io]
+base_url: https://api.tomorrow.io/v4
+sign_in:
+  - id: tomorrow_io
+    label: An API key
+    fields:
+      - { name: api_key, label: "The API key (on your Tomorrow.io dashboard)", secret: true }
+    query: { apikey: "{{ credential.api_key }}" }
+actions:
+  forecast:
+    label: Get the forecast
+    description: >-
+      The forecast for a place, by day (about 6 days, each with its lowest and highest temperature, the most likely
+      chance of rain, the rain and snow to fall, and the strongest gust) or by hour (about 5 days). Each comes with
+      its start time and all its values as Tomorrow.io names them.
+    method: GET
+    path: /weather/forecast
+    inputs:
+      - { name: location, label: "Where: a latitude and longitude (42.36,-71.05), a town, a US ZIP with US (10001 US) or a UK postcode", required: true }
+      - { name: every, label: "1d for each day (when empty) or 1h for each hour" }
+      - { name: units, label: "metric (when empty: °C, mm, m/s) or imperial (°F, in, mph)" }
+    query:
+      location: "{{ input.location }}"
+      timesteps: '{{ Coalesce(input.every, "1d") }}'
+      units: "{{ input.units }}"
+    items: >-
+      has(value.timelines) ? (has(value.timelines.daily) ? value.timelines.daily
+        : (has(value.timelines.hourly) ? value.timelines.hourly : [])) : []
+    output: { time: text, values: record }
+  weather_now:
+    label: Get the weather now
+    description: >-
+      The weather at a place now: temperature and how it feels, humidity, wind and gusts, the chance of rain, how hard
+      it rains or snows, cloud cover, visibility and the weather code, with the place Tomorrow.io found.
+    method: GET
+    path: /weather/realtime
+    inputs:
+      - { name: location, label: "Where: a latitude and longitude (42.36,-71.05), a town, a US ZIP with US (10001 US) or a UK postcode", required: true }
+      - { name: units, label: "metric (when empty) or imperial" }
+    query:
+      location: "{{ input.location }}"
+      units: "{{ input.units }}"
+    result: >-
+      {'time': value.data.time, 'values': value.data.values,
+       'place': has(value.location) && has(value.location.name) ? value.location.name : '',
+       'lat': has(value.location) ? value.location.lat : 0.0, 'lon': has(value.location) ? value.location.lon : 0.0}
+    output: { time: text, values: record, place: text, lat: number, lon: number }

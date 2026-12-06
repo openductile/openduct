@@ -1,0 +1,61 @@
+format: 2
+name: Sticky notes on a Miro board turned into tasks in Asana
+description: >-
+  Each new sticky note on your Miro board - from a retro, a planning session or a brainstorm - becomes Asana tasks
+  in your project: one task for each line written on the note, so a note listing three things to do gives three
+  tasks. The task's name is the line (formatting taken off, at most 200 characters) and its description links back
+  to the board and names the note. You can keep it to notes of one colour (yellow for actions, say), and the note can be
+  tagged in Miro (with a tag such as "In Asana") so the board shows what has been taken over. Nothing is sent to a
+  model. Needs: a Miro credential called miro (may read and write boards) and an Asana credential called asana.
+category: Productivity
+trigger:
+  miro: { when: new_sticky_note, credential: miro, board_id: uXjVK3a1b2c=, every: 5m }
+# What a test runs on: a new sticky note as the trigger gives it.
+sample:
+  id: "3458764517517819002"
+  type: sticky_note
+  data: { content: "<p>Book the photographer for the launch</p><p>Send the price list to Bo &amp; Ana</p><p></p>", shape: square }
+  style: { fillColor: yellow }
+  position: { x: 340.0, y: -40.0, origin: center }
+  createdAt: "2026-12-04T08:15:00Z"
+  modifiedAt: "2026-12-04T08:15:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own.
+      # The board (as in the trigger), the Asana project's id, only notes of this colour (empty for all), and the
+      # Miro tag to put on a note once its tasks are made (its id; empty for none).
+      board_id: '{{ "uXjVK3a1b2c=" }}'
+      project: '{{ "1209876543210001" }}'
+      colour: '{{ "yellow" }}'
+      tag_id: '{{ "3458764517517852417" }}'
+  - where: "{{ Or(IsBlank(steps.settings.colour), style.fillColor = steps.settings.colour) }}"
+  # One line of the note, one task.
+  - name: note
+    set:
+      lines: >-
+        {{ ForAll(Filter(ForAll(Split(regex_replace(Coalesce(data.content, ""), "(?i)</p>|<br ?/?>|</li>", Char(10)), Char(10)) As l,
+             Trim(Substitute(Substitute(Substitute(Substitute(regex_replace(l, "<[^>]+>", ""), "&nbsp;", " "), "&lt;", "<"), "&gt;", ">"), "&amp;", "&"))) As l,
+           Not(IsBlank(l))) As l, Left(l, 200)) }}
+      link: '{{ "https://miro.com/app/board/" & steps.settings.board_id & "/ (sticky note " & id & ")" }}'
+  - where: "{{ CountRows(steps.note.lines) > 0 }}"
+  - name: tasks
+    for_each:
+      items: "{{ steps.note.lines }}"
+      steps:
+        - name: task
+          asana:
+            action: create_task
+            credential: asana
+            name: "{{ item }}"
+            project: "{{ steps.settings.project }}"
+            notes: '{{ "From a sticky note on the Miro board: " & steps.note.link }}'
+          retry: { attempts: 3, wait: 30s }
+  - name: mark
+    if:
+      when: "{{ Not(IsBlank(steps.settings.tag_id)) }}"
+      then:
+        - name: tagged
+          miro: { action: attach_tag, credential: miro, board_id: "{{ steps.settings.board_id }}", item_id: "{{ id }}", tag_id: "{{ steps.settings.tag_id }}" }
+          retry: { attempts: 3, wait: 30s }
+          on_error: continue

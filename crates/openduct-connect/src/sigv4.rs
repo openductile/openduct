@@ -1,9 +1,9 @@
 // Copyright 2026 Ductile AI, Inc
 // SPDX-License-Identifier: Apache-2.0
 
-//! AWS Signature Version 4, as Amazon S3 and the stores that speak its API check it: a request's headers signed, or
-//! an address signed for later use (a presigned URL). The `to: s3:` sink and the workflows' storage steps sign with
-//! it.
+//! AWS Signature Version 4, as Amazon S3 and the stores that speak its API check it, and AWS's other services: a
+//! request's headers signed, or an address signed for later use (a presigned URL). The `to: s3:` sink, the
+//! workflows' storage steps and the apps that sign in to AWS sign with it.
 
 use std::fmt::Write as _;
 
@@ -28,7 +28,8 @@ pub struct Request<'a> {
     pub method: &'a str,
     /// The host as the request names it: with `:port` when it is not the scheme's own.
     pub host: &'a str,
-    /// The path as it is sent: each part percent-encoded ([`encode_path`]).
+    /// The path as it is signed: for S3 as it is sent, each part percent-encoded ([`encode_path`]); for another
+    /// service, [`canonical_path`] of the one sent.
     pub path: &'a str,
     /// The query, not encoded yet.
     pub query: &'a [(String, String)],
@@ -81,6 +82,35 @@ pub fn encode_path(key: &str) -> String {
     encoded(key, true)
 }
 
+/// The path a service other than S3 signs for the `sent` one (percent-encoded already, as it goes on the wire): empty
+/// and `.` parts dropped, a `..` dropping the part before it, and each part encoded again - AWS's "URI-encoded twice".
+/// S3 signs the path as it is sent (`s3`).
+pub fn canonical_path(sent: &str, s3: bool) -> String {
+    if s3 {
+        return if sent.is_empty() {
+            "/".to_owned()
+        } else {
+            sent.to_owned()
+        };
+    }
+    let mut parts: Vec<&str> = Vec::new();
+    for part in sent.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            part => parts.push(part),
+        }
+    }
+    let last = if sent.ends_with('/') && !parts.is_empty() {
+        "/"
+    } else {
+        ""
+    };
+    format!("/{}{last}", encode_path(&parts.join("/")))
+}
+
 /// The query as signed and sent: encoded, ordered by name and then value.
 pub fn canonical_query(query: &[(String, String)]) -> String {
     let mut pairs: Vec<(String, String)> = query.iter().map(|(k, v)| (encode(k), encode(v))).collect();
@@ -122,12 +152,25 @@ pub fn headers(
     keys: &Keys<'_>,
     now: DateTime<Utc>,
 ) -> Vec<(String, String)> {
+    sign(r, extra, payload_sha256, keys, now, true)
+}
+
+/// [`headers`], with `x-amz-content-sha256` among them only when `content_sha256` says so: S3 asks for it, AWS's other
+/// services sign the body's hash without it.
+pub fn sign(
+    r: &Request<'_>,
+    extra: &[(String, String)],
+    payload_sha256: &str,
+    keys: &Keys<'_>,
+    now: DateTime<Utc>,
+    content_sha256: bool,
+) -> Vec<(String, String)> {
     let stamp = now.format("%Y%m%dT%H%M%SZ").to_string();
     let date = now.format("%Y%m%d").to_string();
-    let mut own = vec![
-        ("x-amz-content-sha256".to_owned(), payload_sha256.to_owned()),
-        ("x-amz-date".to_owned(), stamp.clone()),
-    ];
+    let mut own = vec![("x-amz-date".to_owned(), stamp.clone())];
+    if content_sha256 {
+        own.push(("x-amz-content-sha256".to_owned(), payload_sha256.to_owned()));
+    }
     if let Some(token) = keys.token {
         own.push(("x-amz-security-token".to_owned(), token.to_owned()));
     }
@@ -280,6 +323,104 @@ mod tests {
             "{query}"
         );
         assert!(query.contains("X-Amz-Credential=AKIDEXAMPLE%2F20130524%2Fus-east-1%2Fs3%2Faws4_request"));
+    }
+
+    /// A request of AWS's own signature test suite (aws-c-auth, `tests/aws-signing-test-suite/v4`): its keys, time,
+    /// region and service.
+    fn suite(
+        method: &str,
+        extra: &[(&str, &str)],
+        body: &str,
+        token: Option<&str>,
+        content_sha256: bool,
+    ) -> String {
+        let keys = Keys {
+            access: "AKIDEXAMPLE",
+            secret: "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY",
+            token,
+        };
+        let r = Request {
+            method,
+            host: "example.amazonaws.com",
+            path: "/",
+            query: &[],
+            region: "us-east-1",
+            service: "service",
+        };
+        let at = DateTime::parse_from_rfc3339("2015-08-30T12:36:00Z")
+            .map(|t| t.with_timezone(&Utc))
+            .unwrap_or_default();
+        let extra: Vec<(String, String)> = extra
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect();
+        let signed = sign(
+            &r,
+            &extra,
+            &sha256_hex(body.as_bytes()),
+            &keys,
+            at,
+            content_sha256,
+        );
+        signed
+            .iter()
+            .find(|(k, _)| k == "Authorization")
+            .map(|(_, v)| v.clone())
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn requests_to_another_service_are_signed_as_aws_s_test_suite_signs_them() {
+        // get-vanilla
+        assert_eq!(
+            suite("GET", &[], "", None, false),
+            "AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/20150830/us-east-1/service/aws4_request, \
+             SignedHeaders=host;x-amz-date, \
+             Signature=5fa00fa31553b73ebf1942676e86291e8372ff2a2260956d9b8aae1d763fbf31"
+        );
+        // get-vanilla-with-session-token
+        let token = "6e86291e8372ff2a2260956d9b8aae1d763fbf315fa00fa31553b73ebf194267";
+        assert!(suite("GET", &[], "", Some(token), false).ends_with(
+            "SignedHeaders=host;x-amz-date;x-amz-security-token, \
+                 Signature=07ec1639c89043aa0e3e2de82b96708f198cceab042d4a97044c66dd9f74e7f8"
+        ));
+        // post-x-www-form-urlencoded: the body's type and length signed, and its hash
+        let form = suite(
+            "POST",
+            &[
+                ("Content-Type", "application/x-www-form-urlencoded"),
+                ("Content-Length", "13"),
+            ],
+            "Param1=value1",
+            None,
+            true,
+        );
+        assert!(
+            form.ends_with(
+                "SignedHeaders=content-length;content-type;host;x-amz-content-sha256;x-amz-date, \
+                 Signature=d3875051da38690788ef43de4db0d8f280229d82040bfac253562e56c3f20e0b"
+            ),
+            "{form}"
+        );
+    }
+
+    #[test]
+    fn a_path_is_signed_as_aws_s_test_suite_normalizes_it() {
+        // get-space-normalized, get-utf8, get-slashes-normalized, get-relative-relative-normalized,
+        // get-slash-dot-slash-normalized, get-vanilla
+        for (sent, signed) in [
+            ("/example space/", "/example%20space/"),
+            ("/\u{1234}", "/%E1%88%B4"),
+            ("//example//", "/example/"),
+            ("/example1/example2/../..", "/"),
+            ("/./", "/"),
+            ("/", "/"),
+        ] {
+            assert_eq!(canonical_path(sent, false), signed, "{sent}");
+        }
+        // A path sent percent-encoded is encoded again; S3's is signed as it is sent.
+        assert_eq!(canonical_path("/a%20b/c", false), "/a%2520b/c");
+        assert_eq!(canonical_path("/a%20b//c", true), "/a%20b//c");
     }
 
     #[test]

@@ -1,0 +1,74 @@
+format: 2
+name: Demo requests routed to the rep for their state
+description: >-
+  A demo request page served by the studio: name, work e-mail, company and US state. The rep for the state is found
+  in the sales_reps data table, the person is added to HubSpot as a contact owned by that rep, and the rep gets a
+  Slack message with who asked and for what. A state with no rep in the table still makes the contact, without an
+  owner, and tells #sales so someone picks it up. Make the table once, under Tables: sales_reps, with the columns
+  state (text, as TX), rep_name, hubspot_owner_id and slack_id (text; the rep's Slack member id, as U012AB3CD).
+  Needs: hubspot_token (a bearer credential holding a HubSpot private app token that may write contacts), slack.
+category: Sales
+trigger:
+  form:
+    title: Book a demo
+    description: Tell us who you are and a rep from your region will be in touch within a day.
+    fields:
+      - { name: first_name, label: First name, type: text, required: true, max_length: 60 }
+      - { name: last_name, label: Last name, type: text, required: true, max_length: 60 }
+      - { name: email, label: Work e-mail, type: email, required: true }
+      - { name: company, label: Company, type: text, required: true, max_length: 100 }
+      - { name: state, label: State, type: dropdown, required: true, options: [AZ, CA, CO, FL, GA, IL, NY, OR, TX, WA] }
+      - { name: notes, label: "What would you like to see?", type: long_text, max_length: 1000 }
+    thanks: Thank you - your rep will write to you within a day.
+# What a test runs on: an answer as the form gives it.
+sample:
+  first_name: Renee
+  last_name: Castillo
+  email: Renee.Castillo@Juniper-Logistics.example
+  company: Juniper Logistics
+  state: TX
+  notes: Route planning for 40 trucks.
+steps:
+  - name: reps
+    table: { name: sales_reps, action: get, where: { state: '{{ value.state }}' }, limit: 1 }
+  - name: rep
+    set:
+      found: '{{ Len(steps.reps) > 0 }}'
+      owner: '{{ If(Len(steps.reps) > 0, steps.reps[0].hubspot_owner_id, "") }}'
+      slack_id: '{{ If(Len(steps.reps) > 0, steps.reps[0].slack_id, "") }}'
+      name: '{{ If(Len(steps.reps) > 0, steps.reps[0].rep_name, "") }}'
+  # HubSpot's contact, with the rep as its owner.
+  - name: contact
+    http:
+      method: POST
+      url: https://api.hubapi.com/crm/v3/objects/contacts
+      credential: hubspot_token
+      json:
+        properties:
+          email: '{{ Lower(TrimEnds(value.email)) }}'
+          firstname: '{{ TrimEnds(value.first_name) }}'
+          lastname: '{{ TrimEnds(value.last_name) }}'
+          company: '{{ TrimEnds(value.company) }}'
+          state: '{{ value.state }}'
+          hubspot_owner_id: '{{ steps.rep.owner }}'
+      sample: { id: "512", properties: { email: renee.castillo@juniper-logistics.example, firstname: Renee, lastname: Castillo } }
+    retry: { attempts: 3, wait: 15s }
+  - name: tell
+    if:
+      when: '{{ steps.rep.found }}'
+      then:
+        - name: to_rep
+          slack:
+            action: send
+            credential: slack
+            channel: '{{ steps.rep.slack_id }}'
+            text: 'New demo request for you ({{ value.state }}): {{ value.first_name }} {{ value.last_name }} of {{ value.company }}, {{ Lower(TrimEnds(value.email)) }}. {{ If(And(Not(IsMissing(value.notes)), (value.notes <> Blank())), value.notes, "") }} The contact is yours in HubSpot.'
+          retry: { attempts: 3, wait: 10s }
+      else:
+        - name: to_team
+          slack:
+            action: send
+            credential: slack
+            channel: "#sales"
+            text: 'Demo request from {{ value.state }}, which has no rep in the sales_reps table: {{ value.first_name }} {{ value.last_name }} of {{ value.company }}, {{ Lower(TrimEnds(value.email)) }}. The contact is in HubSpot without an owner.'
+          retry: { attempts: 3, wait: 10s }

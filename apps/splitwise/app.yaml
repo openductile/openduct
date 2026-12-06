@@ -1,0 +1,167 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Splitwise: written by hand from Splitwise's API v3.0 reference (dev.splitwise.com, its OpenAPI description, read
+# 2026-12-04): https://secure.splitwise.com/api/v3.0, OAuth 2.0 (authorize /oauth/authorize, token /oauth/token) or an
+# app's own API key as a bearer token; GET /get_current_user, /get_groups, /get_group/{id}, /get_friends,
+# /get_expenses (limit and offset) and /get_categories, POST /create_expense (split equally in a group), /delete_expense
+# and /create_comment. A 200 is a failure when its `errors` is not empty; refusals {error} or {errors: {base: [...]}}.
+# Labels and descriptions are our own words.
+format: 2
+app: splitwise
+name: Splitwise
+category: finance
+description: "Shared bills in Splitwise: an expense added to a group and split equally, the group's balances and debts, expenses listed, deleted and commented on."
+docs: https://dev.splitwise.com/
+hosts: [secure.splitwise.com]
+base_url: https://secure.splitwise.com/api/v3.0
+sign_in:
+  - id: splitwise
+    label: Sign in with Splitwise
+    oauth2:
+      authorize: https://secure.splitwise.com/oauth/authorize
+      token: https://secure.splitwise.com/oauth/token
+    headers: { Authorization: "Bearer {{ credential.access_token }}" }
+  - id: splitwise_key
+    label: "Your app's API key (for your own account)"
+    fields:
+      - { name: api_key, label: "API key (secure.splitwise.com/apps → your app → Generate API key)", secret: true }
+    headers: { Authorization: "Bearer {{ credential.api_key }}" }
+# Splitwise answers some failures with 200 and a non-empty `errors` (a map of field to messages, `base` for the whole).
+error: >-
+  type(value) != map ? null
+  : (has(value.errors) && type(value.errors) == map && size(value.errors) > 0
+    ? value.errors.map(k, (k == 'base' ? '' : k + ' ') + (type(value.errors[k]) == list ? value.errors[k].map(m, string(m)).join(', ') : string(value.errors[k]))).join('; ')
+    : (has(value.errors) && type(value.errors) == list && size(value.errors) > 0 ? value.errors.map(m, string(m)).join('; ')
+      : (has(value.error) && value.error != null ? string(value.error) : null)))
+actions:
+  me:
+    label: Who I am
+    description: "The Splitwise user signed in: id, name and default currency."
+    method: GET
+    path: /get_current_user
+    result: "{'id': value.user.id, 'first_name': value.user.first_name, 'last_name': value.user.last_name, 'default_currency': has(value.user.default_currency) ? value.user.default_currency : null}"
+    output: { id: number, first_name: text, last_name: text, default_currency: text }
+  list_groups:
+    label: List groups
+    description: "The groups you are in (a home, a trip, a couple), each with its members and who owes whom (simplified debts)."
+    method: GET
+    path: /get_groups
+    result: >-
+      value.groups.map(g, {
+      'id': g.id,
+      'name': g.name,
+      'group_type': has(g.group_type) ? g.group_type : null,
+      'members': has(g.members) ? g.members.map(m, {'id': m.id, 'name': m.first_name + (has(m.last_name) && m.last_name != null ? ' ' + m.last_name : ''),
+        'balance': has(m.balance) ? m.balance : []}) : [],
+      'debts': has(g.simplified_debts) ? g.simplified_debts : []})
+    output: &group { id: number, name: text, group_type: text, members: list, debts: list }
+  get_group:
+    label: Get a group
+    description: "One group, with each member's balance and who owes whom (simplified debts: from, to, amount, currency_code)."
+    method: GET
+    path: "/get_group/{{ input.id }}"
+    inputs:
+      - { name: id, label: "The group's id (from List groups)", kind: number, required: true }
+    result: >-
+      cel.bind(g, value.group, {
+      'id': g.id,
+      'name': g.name,
+      'group_type': has(g.group_type) ? g.group_type : null,
+      'members': has(g.members) ? g.members.map(m, {'id': m.id, 'name': m.first_name + (has(m.last_name) && m.last_name != null ? ' ' + m.last_name : ''),
+        'balance': has(m.balance) ? m.balance : []}) : [],
+      'debts': has(g.simplified_debts) ? g.simplified_debts : []})
+    output: *group
+  list_friends:
+    label: List friends
+    description: "Your Splitwise friends, each with their id and what they owe you or you owe them, by currency."
+    method: GET
+    path: /get_friends
+    result: >-
+      value.friends.map(f, {'id': f.id, 'name': f.first_name + (has(f.last_name) && f.last_name != null ? ' ' + f.last_name : ''),
+      'balance': has(f.balance) ? f.balance : []})
+    output: { id: number, name: text, balance: list }
+  list_expenses:
+    label: List expenses
+    description: "Expenses, the newest first - in one group or with one friend, and between two days if given; every page."
+    method: GET
+    path: /get_expenses
+    inputs:
+      - { name: group_id, label: "Only this group's", kind: number }
+      - { name: friend_id, label: "Only those with this friend", kind: number }
+      - { name: dated_after, label: "Dated after (such as 2026-12-01T00:00:00Z)" }
+      - { name: dated_before, label: "Dated before" }
+    query:
+      group_id: "{{ input.group_id }}"
+      friend_id: "{{ input.friend_id }}"
+      dated_after: "{{ input.dated_after }}"
+      dated_before: "{{ input.dated_before }}"
+      limit: "100"
+    items: >-
+      value.expenses.filter(e, !has(e.deleted_at) || e.deleted_at == null).map(e, {
+      'id': e.id, 'description': e.description, 'cost': e.cost, 'currency_code': e.currency_code, 'date': e.date,
+      'group_id': has(e.group_id) ? e.group_id : null, 'payment': has(e.payment) ? e.payment : false,
+      'category': has(e.category) && e.category != null && has(e.category.name) ? e.category.name : null,
+      'shares': has(e.users) ? e.users.map(u, {'user_id': u.user_id, 'paid_share': u.paid_share, 'owed_share': u.owed_share}) : []})
+    next: "size(value.expenses) < 100 ? null : {'offset': string((page == null ? 0 : int(page.offset)) + 100)}"
+    max_pages: 20
+    output: &expense { id: number, description: text, cost: text, currency_code: text, date: text, group_id: number, payment: boolean, category: text, shares: list }
+  create_expense:
+    label: Add an expense split equally
+    description: >-
+      An expense you paid, added to a group and split equally between its members - a bill, a receipt - with its
+      currency, date, category and notes. Gives the expense with each member's share.
+    method: POST
+    path: /create_expense
+    inputs:
+      - { name: group_id, label: "The group's id (from List groups)", kind: number, required: true }
+      - { name: description, label: "What it was (such as Electricity, November)", required: true }
+      - { name: cost, label: "The total, such as 84.20", required: true }
+      - { name: currency_code, label: "Its currency (such as USD, EUR; the group's default when empty)" }
+      - { name: date, label: "When (such as 2026-12-03T00:00:00Z; now when empty)" }
+      - { name: category_id, label: "A category's id (from List categories)", kind: number }
+      - { name: details, label: "Notes" }
+    send:
+      group_id: "{{ input.group_id }}"
+      split_equally: true
+      description: "{{ input.description }}"
+      cost: "{{ Text(Round(Value(input.cost), 2), \"0.00\") }}"
+      currency_code: "{{ If(IsBlank(input.currency_code), Blank(), Upper(input.currency_code)) }}"
+      date: "{{ If(IsBlank(input.date), Blank(), input.date) }}"
+      category_id: "{{ If(IsBlank(input.category_id), Blank(), input.category_id) }}"
+      details: "{{ If(IsBlank(input.details), Blank(), input.details) }}"
+    result: >-
+      cel.bind(e, value.expenses[0], {
+      'id': e.id, 'description': e.description, 'cost': e.cost, 'currency_code': e.currency_code, 'date': e.date,
+      'group_id': has(e.group_id) ? e.group_id : null, 'payment': has(e.payment) ? e.payment : false,
+      'category': has(e.category) && e.category != null && has(e.category.name) ? e.category.name : null,
+      'shares': has(e.users) ? e.users.map(u, {'user_id': u.user_id, 'paid_share': u.paid_share, 'owed_share': u.owed_share}) : []})
+    output: *expense
+  delete_expense:
+    label: Delete an expense
+    description: "An expense deleted (Splitwise can restore it)."
+    method: POST
+    path: "/delete_expense/{{ input.id }}"
+    inputs:
+      - { name: id, label: "The expense's id", kind: number, required: true }
+    result: "{'deleted': has(value.success) && value.success}"
+    output: { deleted: boolean }
+  add_comment:
+    label: Comment on an expense
+    description: "A comment added to an expense, seen by everyone in it."
+    method: POST
+    path: /create_comment
+    inputs:
+      - { name: expense_id, label: "The expense's id", kind: number, required: true }
+      - { name: content, label: "The comment", required: true }
+    send: { expense_id: "{{ input.expense_id }}", content: "{{ input.content }}" }
+    result: "{'id': value.comment.id, 'content': value.comment.content, 'created_at': value.comment.created_at}"
+    output: { id: number, content: text, created_at: text }
+  list_categories:
+    label: List categories
+    description: "Splitwise's expense categories, each with its subcategories (Utilities: Electricity, Water...); an expense takes a subcategory's id."
+    method: GET
+    path: /get_categories
+    items: >-
+      value.categories.map(c, {'id': c.id, 'name': c.name,
+      'subcategories': has(c.subcategories) ? c.subcategories.map(s, {'id': s.id, 'name': s.name}) : []})
+    output: { id: number, name: text, subcategories: list }

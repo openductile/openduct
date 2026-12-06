@@ -1,0 +1,90 @@
+format: 2
+name: Buy a Shippo label for each paid WooCommerce order
+description: >-
+  Every 15 minutes the WooCommerce orders that are paid and waiting to ship (status Processing) are looked at, and
+  each one without a label yet gets one bought in Shippo, for the carrier service you choose: the parcel's weight is
+  worked out from the number of items (a weight per item plus the box), and the label goes to the warehouse by email
+  with the order number, what is in it and the tracking number - ready to print. The order can be marked Completed
+  once its label is bought, if you want. An order is never labelled twice, and orders with no shipping address are
+  left for you. Nothing is sent to a model. Needs: a WooCommerce credential called woocommerce, a Shippo credential
+  called shippo, a Gmail credential called gmail, and a data table called woocommerce_shippo_labels (order, tracking,
+  label_url, at).
+category: E-commerce
+trigger:
+  schedule: { every: 15m }
+# What a test runs on: the time the schedule was due.
+sample:
+  scheduled_at: "2026-12-04T10:15:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: where parcels leave from, the Shippo carrier account and service, the box, the
+      # weight of one item and of the empty box (kg), where labels go, and whether a labelled order is marked Completed.
+      ship_from: >-
+        {{ { name: "Harbour Supply", street1: "12 Mill Lane", city: "Portland", state: "OR", zip: "97205", country: "US",
+        phone: "+4915100000000", email: "shipping@shop.example" } }}
+      carrier_account: '{{ "078870331023437cb917f5187429b093" }}'
+      service: '{{ "usps_ground_advantage" }}'
+      box: '{{ { length: "30", width: "20", height: "10", distance_unit: "cm" } }}'
+      item_kg: "{{ 0.4 }}"
+      box_kg: "{{ 0.2 }}"
+      warehouse_email: '{{ "warehouse@shop.example" }}'
+      mark_completed: "{{ false }}"
+  - name: orders
+    woocommerce:
+      action: list_orders
+      credential: woocommerce
+      status: processing
+      after: '{{ format_time(add_time(Now(), -2, "days"), "%Y-%m-%dT%H:%M:%S") }}'
+    retry: { attempts: 3, wait: 30s }
+  - name: each_order
+    for_each:
+      items: "{{ Filter(Coalesce(steps.orders, []) As o, Not(IsBlank(o.shipping.address_1))) }}"
+      steps:
+        - name: labelled
+          table: { name: woocommerce_shippo_labels, action: get, where: { order: "{{ Text(item.id) }}" }, limit: 1 }
+        - name: needs_label
+          if:
+            when: "{{ CountRows(Coalesce(steps.labelled, [])) = 0 }}"
+            then:
+              - name: label
+                shippo:
+                  action: buy_label_for_service
+                  credential: shippo
+                  address_from: "{{ steps.settings.ship_from }}"
+                  address_to: >-
+                    {{ { name: Trim(Coalesce(item.shipping.first_name, "") & " " & Coalesce(item.shipping.last_name, "")),
+                    company: Coalesce(item.shipping.company, ""), street1: item.shipping.address_1, street2: Coalesce(item.shipping.address_2, ""),
+                    city: item.shipping.city, state: Coalesce(item.shipping.state, ""), zip: item.shipping.postcode, country: item.shipping.country,
+                    phone: Coalesce(item.shipping.phone, item.billing.phone, ""), email: Coalesce(item.billing.email, "") } }}
+                  parcels: >-
+                    {{ [Patch(steps.settings.box, { mass_unit: "kg",
+                    weight: Text(round(Sum(Coalesce(item.line_items, []) As l, Coalesce(l.quantity, 1)) * steps.settings.item_kg + steps.settings.box_kg, 2)) })] }}
+                  carrier_account: "{{ steps.settings.carrier_account }}"
+                  servicelevel_token: "{{ steps.settings.service }}"
+                  metadata: '{{ "Order " & item.number }}'
+                retry: { attempts: 3, wait: 30s }
+              - name: kept
+                table:
+                  name: woocommerce_shippo_labels
+                  action: insert
+                  row: { order: "{{ Text(item.id) }}", tracking: "{{ steps.label.tracking_number }}", label_url: "{{ steps.label.label_url }}", at: "{{ Now() }}" }
+              - name: to_warehouse
+                gmail:
+                  action: send_email
+                  credential: gmail
+                  to: "{{ steps.settings.warehouse_email }}"
+                  subject: '{{ "Label for order " & item.number & " - " & steps.label.tracking_number }}'
+                  text: >-
+                    {{ "Order " & item.number & " for " & Trim(Coalesce(item.shipping.first_name, "") & " " & Coalesce(item.shipping.last_name, "")) & ", " &
+                    item.shipping.city & ":" & Char(10) &
+                    Concat(Coalesce(item.line_items, []) As l, "- " & l.quantity & " x " & l.name & If(IsBlank(l.sku), "", " (" & l.sku & ")"), Char(10)) & Char(10) & Char(10) &
+                    "Label to print: " & steps.label.label_url & Char(10) & "Tracking: " & steps.label.tracking_number & " " & Coalesce(steps.label.tracking_url_provider, "") }}
+                retry: { attempts: 3, wait: 30s }
+              - name: completed
+                if:
+                  when: "{{ steps.settings.mark_completed }}"
+                  then:
+                    - name: marked
+                      woocommerce: { action: set_order_status, credential: woocommerce, order_id: "{{ item.id }}", status: completed }
+                      retry: { attempts: 3, wait: 30s }

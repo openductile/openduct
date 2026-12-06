@@ -1,0 +1,89 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Wistia: written by hand from Wistia's API reference, read 2026-12-04 - https://docs.wistia.com/reference/get_stats-events
+# (GET /modern/stats/events: media_id, visitor_key, start_date, end_date, per_page up to 100, page; the
+# X-Wistia-API-Version header, 2026-11; {error} refusals) and https://docs.wistia.com/reference/get_medias
+# (GET /modern/medias, a bare list) - and its webhooks page, https://docs.wistia.com/docs/webhooks (set up in Account
+# Settings with a secret key; X-Wistia-Signature, a SHA-256 HMAC hex digest of the body; {hook, events: [...]}).
+format: 2
+app: wistia
+name: Wistia
+category: marketing
+description: Who watched a Wistia video and how much - viewing events read and received as they happen - and the account's videos listed.
+docs: https://docs.wistia.com/reference
+hosts: [api.wistia.com]
+base_url: https://api.wistia.com/modern
+sign_in:
+  - id: wistia
+    label: An API token
+    fields:
+      - { name: api_token, label: "An API token (Account Settings → API Access) that may read detailed stats and media", secret: true }
+      - { name: webhook_secret, label: "The webhook's secret key (for the trigger; the one entered in Account Settings → Webhooks)", secret: true }
+    headers:
+      Authorization: "Bearer {{ credential.api_token }}"
+      X-Wistia-API-Version: "2026-11"
+error: "status >= 400 && type(value) == map && has(value.error) ? string(value.error) : null"
+default_action: list_events
+actions:
+  list_events:
+    label: List viewing events
+    description: >-
+      Each time someone watched a video - who (their email when a Wistia form gave it), how much of it, from where and on
+      what - for one video, one viewer, or between two days; newest first, up to 2,000.
+    method: GET
+    path: /stats/events
+    inputs:
+      - { name: media_id, label: "Only this video (its hashed id, in its address)" }
+      - { name: visitor_key, label: "Only this viewer (their visitor key)" }
+      - { name: start_date, label: "From this day, as 2026-12-01" }
+      - { name: end_date, label: "To this day, as 2026-12-04" }
+    query:
+      media_id: "{{ input.media_id }}"
+      visitor_key: "{{ input.visitor_key }}"
+      start_date: "{{ input.start_date }}"
+      end_date: "{{ input.end_date }}"
+      per_page: "100"
+    items: value
+    next: "size(value) < 100 ? null : {'page': string((page == null ? 1 : int(page.page)) + 1)}"
+    max_pages: 20
+    output: { event_key: text, received_at: text, percent_viewed: number, email: text, media_id: text, media_name: text, media_url: text, visitor_key: text, country: text, region: text, city: text, conversion_type: text, conversion_data: record }
+  list_medias:
+    label: List videos
+    description: The account's videos (and other media), newest first - or one folder's, by name or kind - each with its hashed id, name, length and status; up to 1,000.
+    method: GET
+    path: /medias
+    inputs:
+      - { name: folder_id, label: "Only in this folder (its hashed id)" }
+      - { name: name, label: Only with exactly this name }
+      - { name: type, label: "Only of this kind: Video, Audio, Image, PdfDocument ..." }
+    query:
+      folder_id: "{{ input.folder_id }}"
+      name: "{{ input.name }}"
+      type: "{{ input.type }}"
+      sort_by: created
+      sort_direction: "0"
+      per_page: "100"
+    items: value
+    next: "size(value) < 100 ? null : {'page': string((page == null ? 1 : int(page.page)) + 1)}"
+    max_pages: 10
+    output: { id: number, hashed_id: text, name: text, type: text, created: text, updated: text, duration: number, status: text, description: text, folder: record, thumbnail: record, tags: list }
+triggers:
+  viewer_event:
+    label: A viewer watched, filled in a form or clicked
+    description: >-
+      Each viewing event as Wistia sends it - a play, a share of a video watched (25, 50, 75 or 100 percent), an email
+      given in a video's form, a call to action clicked - each a run of its own.
+    inputs:
+      - { name: types, label: "Which, separated by commas: viewing_session.play, viewing_session.percent_watched, viewing_session.turnstile.converted, viewing_session.call_to_action.converted (all when empty)" }
+    webhook:
+      signature: { header: x-wistia-signature, algorithm: hmac_sha256, encoding: hex }
+      secret: webhook_secret
+      id: "value.events.map(e, e.uuid).join(',')"
+      events: >-
+        has(input.types) && input.types != null && input.types != ''
+        ? value.events.filter(e, e.type in input.types.split(',').map(t, t.trim()))
+        : value.events
+      setup: >-
+        In Wistia, Account Settings → Webhooks → add a webhook: the workflow's address as the POST URL, a secret key of
+        your own (put the same one in this credential's webhook secret), and the events wanted - such as Viewing
+        session percent watched.

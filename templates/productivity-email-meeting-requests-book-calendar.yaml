@@ -1,0 +1,186 @@
+format: 2
+name: Answer meeting requests by email with three free times and book the one chosen in Google Calendar
+description: >-
+  For an address people write to when they want to meet (such as meet@example.com): each email gets a reply with
+  three free times from your Google Calendar - in your working hours, on different days, from tomorrow - and a link
+  to choose one. The chosen time is checked again, then booked in your calendar with the person as a guest, and both
+  of you are told. When none suits, you are told so you can answer yourself. Free time is worked out from your
+  calendar by plain rules; no model reads the emails. Needs: a Gmail sign-in called gmail for that address and a
+  Google Calendar sign-in called calendar.
+category: Productivity
+trigger:
+  gmail: { when: new_email, credential: gmail, q: "to:meet@harbourworks.example in:inbox" }
+# What a test runs on: an email as the trigger gives it.
+sample:
+  id: 18c2f0a9d4b7e611
+  thread_id: 18c2f0a9d4b7e611
+  from: Ana Ruiz <ana.ruiz@cornerbakery.example>
+  to: meet@harbourworks.example
+  subject: Catch-up about the spring order?
+  date: Thu, 3 Dec 2026 10:12:00 +0000
+  snippet: Could we have a short call next week about the spring order?
+  labels: [INBOX, UNREAD]
+steps:
+  - name: settings
+    set:
+      # Change these to your own.
+      zone: '{{ "Europe/London" }}'
+      minutes: "{{ 30 }}"
+      work_start: '{{ "09:30" }}'
+      work_end: '{{ "17:00" }}'
+      me: '{{ "sam@harbourworks.example" }}'
+      sign_off: '{{ "Sam Patel, Harbour Works" }}'
+  # Automatic replies are not meeting requests.
+  - where: '{{ Not(IsMatch(Lower(subject), "(automatic reply|auto:|out of office|undeliverable|delivery status).*")) }}'
+  - name: sender
+    set:
+      address: '{{ Lower(If(contains(from, "<"), regex_extract(from, "[^<>\\s]+@[^<>\\s]+"), Trim(from))) }}'
+      name: '{{ If(contains(from, "<"), Coalesce(First(Split(Trim(Substitute(regex_replace(from, "<[^>]*>", ""), Char(34), "")), " ")), "there"), "there") }}'
+  # Working hours for the next ten weekdays, as times in UTC.
+  - name: days
+    set:
+      dates: '{{ ForAll(Sequence(16), format_time(add_time(Now(), Value, "days"), "%Y-%m-%d", steps.settings.zone)) }}'
+  - name: windows
+    set:
+      list: >-
+        {{ FirstN(Filter(ForAll(steps.days.dates As d,
+             { start: parse_time(d & " " & steps.settings.work_start, "%Y-%m-%d %H:%M", steps.settings.zone),
+               end: parse_time(d & " " & steps.settings.work_end, "%Y-%m-%d %H:%M", steps.settings.zone),
+               weekday: Weekday(parse_time(d & " 12:00", "%Y-%m-%d %H:%M", steps.settings.zone), steps.settings.zone) }),
+           And(weekday >= 2, weekday <= 6)), 10) }}
+  - name: busy
+    google_calendar:
+      action: list_events
+      credential: calendar
+      calendar_id: primary
+      from: "{{ First(steps.windows.list).start }}"
+      to: "{{ Last(steps.windows.list).end }}"
+    retry: { attempts: 3, wait: 30s }
+  - name: free
+    javascript: |
+      const ms = (t) => new Date(t).getTime();
+      const busy = (steps.busy || []).filter((e) => e.start && e.end && e.status !== "cancelled" && e.transparency !== "transparent" &&
+        !((e.attendees || []).find((a) => a.self && a.responseStatus === "declined")))
+        .map((e) => e.start && e.start.dateTime ? [ms(e.start.dateTime), ms(e.end.dateTime)] : [ms(e.start.date + "T00:00:00Z"), ms(e.end.date + "T00:00:00Z")]);
+      const len = steps.settings.minutes * 60000;
+      const soonest = Date.now() + 12 * 3600000;
+      const free = (a) => a >= soonest && !busy.some(([s, e]) => a < e && a + len > s);
+      const picked = [];
+      for (const [i, w] of steps.windows.list.entries()) {
+        const s = ms(w.start), e = ms(w.end);
+        const starts = [];
+        for (let a = s; a + len <= e; a += 30 * 60000) if (free(a)) starts.push(a);
+        if (!starts.length) continue;
+        // Mornings and afternoons by turns, on different days.
+        const half = s + (e - s) / 2;
+        const want = picked.length % 2 === 1 ? starts.find((a) => a >= half) : starts.find((a) => a < half);
+        const a = want ?? starts[0];
+        picked.push({ start: new Date(a).toISOString().replace(".000", ""), end: new Date(a + len).toISOString().replace(".000", "") });
+        if (picked.length === 3) break;
+      }
+      return picked;
+  - name: offered
+    set:
+      times: '{{ ForAll(steps.free, { start: start, end: end, label: format_time(start, "%A %d %B at %H:%M", steps.settings.zone) }) }}'
+  - name: menu
+    set:
+      choices: >-
+        {{ ForAll(Sequence(CountRows(steps.offered.times) + 1),
+             If(Value <= CountRows(steps.offered.times), Index(steps.offered.times, Value).label, "None of these suits me")) }}
+  - name: answer
+    if:
+      when: "{{ CountRows(steps.offered.times) = 0 }}"
+      then:
+        - name: nothing_free
+          gmail:
+            action: send_email
+            credential: gmail
+            to: "{{ steps.settings.me }}"
+            subject: '{{ "No free time to offer " & steps.sender.address }}'
+            text: '{{ steps.sender.address & " asked to meet (" & subject & "), and your calendar has no free time in the next two weeks. Please answer yourself." }}'
+        - stop: {}
+  - name: offer
+    gmail:
+      action: send_email
+      credential: gmail
+      to: "{{ steps.sender.address }}"
+      subject: '{{ If(starts_with(Lower(subject), "re:"), subject, "Re: " & subject) }}'
+      text: >-
+        {{ "Hello " & steps.sender.name & "," & Char(10) & Char(10) & "Thank you - happy to meet. These times are free (" &
+           steps.settings.minutes & " minutes, " & steps.settings.zone & " time):" & Char(10) &
+           Concat(steps.offered.times, "- " & label, Char(10)) & Char(10) & Char(10) &
+           "Choose one here and it is booked: " & links.choose & Char(10) & Char(10) & steps.settings.sign_off }}
+    retry: { attempts: 3, wait: 30s }
+  - name: choose
+    form:
+      title: '{{ "Choose a time to meet " & steps.settings.sign_off }}'
+      description: '{{ steps.settings.minutes & " minutes, times in " & steps.settings.zone & "." }}'
+      fields:
+        - { name: time, label: Time, type: dropdown, required: true, options: "{{ steps.menu.choices }}" }
+        - { name: topic, label: "What would you like to talk about?", type: long_text, max_length: 1000 }
+      timeout: 4d
+      on_timeout: continue
+  - name: slot
+    set:
+      chosen: "{{ LookUp(steps.offered.times, label = steps.choose.time) }}"
+  - name: book
+    if:
+      when: "{{ Or(steps.choose.timed_out, IsBlank(steps.slot.chosen)) }}"
+      then:
+        - name: tell_me
+          gmail:
+            action: send_email
+            credential: gmail
+            to: "{{ steps.settings.me }}"
+            subject: '{{ "No time chosen by " & steps.sender.address }}'
+            text: >-
+              {{ steps.sender.address & If(steps.choose.timed_out, " did not choose a time in four days", " said none of the times suits") &
+                 " (" & subject & "). " & If(IsBlank(steps.choose.topic), "", "They wrote: " & steps.choose.topic) }}
+      else:
+        # Checked again: the time may have been taken while they chose.
+        - name: again
+          google_calendar:
+            action: list_events
+            credential: calendar
+            calendar_id: primary
+            from: "{{ steps.slot.chosen.start }}"
+            to: "{{ steps.slot.chosen.end }}"
+        - name: taken
+          javascript: |
+            return {
+              yes: (steps.again || []).some((e) => e.start && e.end && e.status !== "cancelled" && e.transparency !== "transparent" &&
+                !(e.attendees || []).find((a) => a.self && a.responseStatus === "declined")),
+            };
+        - name: result
+          if:
+            when: "{{ steps.taken.yes }}"
+            then:
+              - name: sorry
+                gmail:
+                  action: send_email
+                  credential: gmail
+                  to: "{{ steps.sender.address }}"
+                  subject: '{{ "Re: " & subject }}'
+                  text: '{{ "Hello " & steps.sender.name & "," & Char(10) & Char(10) & steps.slot.chosen.label & " was taken a moment ago - I am sorry. I will write with other times today." & Char(10) & Char(10) & steps.settings.sign_off }}'
+              - name: tell_me_taken
+                gmail: { action: send_email, credential: gmail, to: "{{ steps.settings.me }}", subject: '{{ "Find another time for " & steps.sender.address }}', text: '{{ "The time they chose (" & steps.slot.chosen.label & ") was taken before it could be booked." }}' }
+            else:
+              - name: event
+                google_calendar:
+                  action: add_event
+                  credential: calendar
+                  calendar_id: primary
+                  title: '{{ "Meeting with " & steps.sender.name }}'
+                  start: "{{ steps.slot.chosen.start }}"
+                  end: "{{ steps.slot.chosen.end }}"
+                  attendees: "{{ [steps.sender.address] }}"
+                  description: '{{ "Asked for by email: " & subject & If(IsBlank(steps.choose.topic), "", Char(10) & steps.choose.topic) }}'
+                retry: { attempts: 3, wait: 30s }
+              - name: confirm
+                gmail:
+                  action: send_email
+                  credential: gmail
+                  to: "{{ steps.sender.address }}"
+                  subject: '{{ "Booked: " & steps.slot.chosen.label }}'
+                  text: '{{ "Hello " & steps.sender.name & "," & Char(10) & Char(10) & "We are booked for " & steps.slot.chosen.label & " (" & steps.settings.zone & " time), " & steps.settings.minutes & " minutes. If anything changes, reply to this email." & Char(10) & Char(10) & steps.settings.sign_off }}'
+                retry: { attempts: 3, wait: 30s }

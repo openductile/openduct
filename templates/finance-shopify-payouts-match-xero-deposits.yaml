@@ -1,0 +1,91 @@
+format: 2
+name: Match Shopify payouts to the deposits in Xero and explain what does not match
+description: >-
+  Every Monday the last five weeks of Shopify Payments payouts are matched to the money received in your bank account
+  in Xero: same currency, the same amount (to the cent), within five days of the payout. Each payout shows what it
+  nets - sales, minus fees and refunds, plus adjustments - so a difference has its reason beside it. A message in
+  Slack lists the week's payouts, those still without a deposit after five days, and deposits that are close but
+  not equal. Every match and sum is worked out here, by rules; no model is used. Deposits are the bank transactions
+  Xero has (received money, and reconciled statement lines). Needs: a Shopify credential called shopify (payouts
+  read), a Xero credential called xero, and a Slack credential called slack.
+category: Finance
+trigger:
+  schedule: { every: week, on: [monday], at: "08:00", timezone: Europe/Amsterdam }
+# What a test runs on: an event as this trigger gives it.
+sample:
+  scheduled_at: "2026-11-30T07:00:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the Xero bank account payouts reach (its AccountID), how many days a payout may
+      # take, and where the report goes.
+      bank_account: '{{ "13918178-849a-4823-9a31-57b7eac713d7" }}'
+      days: "{{ 5 }}"
+      channel: '{{ "#finance" }}'
+  - name: payouts
+    shopify:
+      action: list_payouts
+      credential: shopify
+      since: '{{ format_time(add_time(scheduled_at, -35, "days"), "%Y-%m-%d") }}'
+      status: paid
+    retry: { attempts: 3, wait: 1m }
+  - name: deposits
+    xero:
+      action: list_bank_transactions
+      credential: xero
+      since: '{{ format_time(add_time(scheduled_at, -35, "days"), "%Y-%m-%d") }}'
+      account_id: "{{ steps.settings.bank_account }}"
+    retry: { attempts: 3, wait: 1m }
+  - name: matched
+    javascript: |
+      const day = (t) => Date.parse(String(t).slice(0, 10) + "T00:00:00Z") / 86400000;
+      const cents = (x) => Math.round(Number(x || 0) * 100);
+      const money = (c, cur) => (c / 100).toFixed(2) + " " + cur;
+      const today = day(value.scheduled_at);
+      const wait = Number(steps.settings.days);
+      const deposits = (steps.deposits || []).filter((d) => d.Status !== "DELETED" && d.Status !== "VOIDED").map((d) => ({
+        id: d.BankTransactionID, day: day(d.DateString), cents: cents(d.Total), currency: d.CurrencyCode, reference: d.Reference || "", used: false,
+      }));
+      const nets = (p) => {
+        if (!p.summary) return "";
+        const s = p.summary;
+        const part = (k) => cents(s[k]);
+        const sales = part("charges_gross_amount"), fees = part("charges_fee_amount") + part("refunds_fee_amount") + part("adjustments_fee_amount") + part("reserved_funds_fee_amount") + part("retried_payouts_fee_amount");
+        const refunds = part("refunds_gross_amount"), other = part("adjustments_gross_amount") + part("reserved_funds_gross_amount") + part("retried_payouts_gross_amount");
+        return "sales " + money(sales, p.currency) + ", fees " + money(-Math.abs(fees), p.currency) + ", refunds " + money(refunds, p.currency) + (other ? ", adjustments " + money(other, p.currency) : "");
+      };
+      const rows = (steps.payouts || []).map((p) => ({ id: p.id, day: day(p.date), date: p.date, cents: cents(p.amount), currency: p.currency, why: nets(p) }))
+        .sort((a, b) => a.day - b.day);
+      const out = [];
+      for (const p of rows) {
+        const near = deposits.filter((d) => !d.used && d.currency === p.currency && d.day >= p.day && d.day <= p.day + wait);
+        const exact = near.find((d) => d.cents === p.cents);
+        if (exact) { exact.used = true; out.push({ ...p, state: "matched", deposit: exact }); continue; }
+        const close = near.filter((d) => Math.abs(d.cents - p.cents) <= Math.max(500, Math.abs(p.cents) * 0.02))
+          .sort((a, b) => Math.abs(a.cents - p.cents) - Math.abs(b.cents - p.cents))[0];
+        if (close) { close.used = true; out.push({ ...p, state: "differs", deposit: close, diff: close.cents - p.cents }); continue; }
+        out.push({ ...p, state: today - p.day > wait ? "missing" : "waiting" });
+      }
+      const line = (p) => {
+        const head = p.date + ": payout " + money(p.cents, p.currency) + (p.why ? " (" + p.why + ")" : "");
+        if (p.state === "matched") return head + " - matched a deposit" + (p.deposit.reference ? " (" + p.deposit.reference + ")" : "");
+        if (p.state === "differs") return head + " - a deposit of " + money(p.deposit.cents, p.currency) + ", " + money(p.diff, p.currency) + " off";
+        if (p.state === "missing") return head + " - no deposit after " + wait + " days";
+        return head + " - not due yet";
+      };
+      const week = out.filter((p) => today - p.day <= 7);
+      const problems = out.filter((p) => p.state === "missing" || p.state === "differs");
+      return {
+        week: week.length, matched: week.filter((p) => p.state === "matched").length, problems: problems.length,
+        text: [
+          "*This week's payouts* (" + week.length + ")", ...(week.length ? week.map(line) : ["none"]), "",
+          "*Need a look* (" + problems.length + ", the last five weeks)", ...(problems.length ? problems.map(line) : ["nothing - every paid payout has its deposit"]),
+        ].join("\n"),
+      };
+  - name: report
+    slack:
+      action: send
+      credential: slack
+      channel: "{{ steps.settings.channel }}"
+      text: '{{ "Shopify payouts and Xero deposits, week of " & format_time(add_time(scheduled_at, -7, "days"), "%d %B") & ": " & steps.matched.matched & " of " & steps.matched.week & " matched." & Char(10) & Char(10) & steps.matched.text }}'
+    retry: { attempts: 3, wait: 30s }

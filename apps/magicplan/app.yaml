@@ -1,0 +1,119 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# magicplan: written by hand from magicplan's REST API v2 reference and its OpenAPI description
+# (https://apidocs.magicplan.app/reference, https://apidocs.magicplan.app/reference/openapi.json, read 2026-12-04) and
+# its guides "Authentication and Headers" (the customer and key headers) and "Webhook Documentation: Project Updated"
+# (the custom export button's POST - key, email, title, planid, project_id, listing and the files' addresses - and the
+# <MagicPlanService><status>0</status> answer it expects). GET /projects, /projects/{id}, /projects/{id}/files,
+# /plans/statistics/{id} and PUT /workspace; refusals are {message, data}.
+format: 2
+app: magicplan
+name: magicplan
+category: operations
+description: "Floor plans measured with magicplan: projects, each room's area and walls, the files exported, and a run for each plan a user exports."
+docs: https://apidocs.magicplan.app/reference
+hosts: [cloud.magicplan.app]
+base_url: https://cloud.magicplan.app/api/v2
+sign_in:
+  - id: magicplan
+    label: An API key and customer id
+    fields:
+      - { name: customer_id, label: "The Customer ID (magicplan Cloud → API & Integrations)" }
+      - { name: api_key, label: "The API Key (made there by a workspace admin)", secret: true }
+    headers:
+      customer: "{{ credential.customer_id }}"
+      key: "{{ credential.api_key }}"
+# magicplan says what is wrong in message, and the details in data.errors.
+error: >-
+  status < 400 ? null
+  : (has(value.data) && type(value.data) == map && has(value.data.errors) ? value.message + ': ' + string(value.data.errors)
+    : (has(value.message) ? value.message : null))
+actions:
+  list_projects:
+    label: List projects
+    description: "The workspace's projects, newest change first unless said - by name or the user they are assigned to - every page, up to 500."
+    method: GET
+    path: /projects
+    inputs:
+      - { name: name, label: "Only projects whose name holds this" }
+      - { name: email, label: "Only projects assigned to this user (their email)" }
+      - { name: sort, label: "Sorted by Projects.name, Projects.user_created or Projects.user_modified" }
+      - { name: direction, label: "asc or desc" }
+    query:
+      name: "{{ input.name }}"
+      email: "{{ input.email }}"
+      sort: "{{ Coalesce(input.sort, \"Projects.user_modified\") }}"
+      direction: "{{ Coalesce(input.direction, \"desc\") }}"
+      page_size: "50"
+    items: value.data
+    next: "has(value.page_info) && value.page_info.next_page != null ? {'page': string(value.page_info.next_page)} : null"
+    max_pages: 10
+    output: { id: text, external_reference_id: text, name: text, thumbnail_url: text, assignee: record, user_created: text, user_modified: text, archived_at: text }
+  get_project:
+    label: Get a project
+    description: "One project: its name, description, address, the plan's id, the team and user, a link to it in magicplan Cloud and an id from your own system."
+    method: GET
+    path: "/projects/{{ input.project_id }}"
+    inputs:
+      - { name: project_id, label: "The project's id", required: true }
+    result: value.data
+    output: { id: text, plan_id: text, external_reference_id: text, name: text, description: text, cloud_url: text, address: record, team: record, user: record, user_created: text, user_modified: text }
+  get_plan_statistics:
+    label: Get a plan's measurements
+    description: "A plan's measurements, floor by floor and room by room: areas (with and without walls), perimeters, wall surfaces, heights, volumes, doors, windows and furniture, in the plan's units."
+    method: GET
+    path: "/plans/statistics/{{ input.plan_id }}"
+    inputs:
+      - { name: plan_id, label: "The plan's id (a project's plan_id, or planid in an export)", required: true }
+    output: { id: text, project_id: text, units: text, statistics: record }
+  list_project_files:
+    label: List a project's files
+    description: "The files of a project - the PDF, images, DXF, XML and reports exported, and those uploaded - each with its address."
+    method: GET
+    path: "/projects/{{ input.project_id }}/files"
+    inputs:
+      - { name: project_id, label: "The project's id", required: true }
+    items: value.data
+    next: "has(value.page_info) && value.page_info.next_page != null ? {'page': string(value.page_info.next_page)} : null"
+    max_pages: 5
+    output: { id: text, project_id: text, filename: text, filetype: text, file: text, generated_by: text, user_created: text }
+  set_export_address:
+    label: Point the export button at an address
+    description: "The address magicplan sends each plan to when a user presses the workspace's custom export button - this workflow's, for the trigger below - with the button's name, description and logo."
+    write: true
+    method: PUT
+    path: /workspace
+    inputs:
+      - { name: webhook_url, label: "The address exports are sent to", required: true }
+      - { name: name, label: "The button's name" }
+      - { name: description, label: "The button's description, as users see it" }
+      - { name: logo, label: "The address of the button's logo" }
+      - { name: formats, label: "The files made for each export (pdf, jpg, dxf, xml, csv, ...)", kind: list }
+    send:
+      webhook_url: "{{ input.webhook_url }}"
+      name: "{{ input.name }}"
+      description: "{{ input.description }}"
+      logo: "{{ input.logo }}"
+      formats: "{{ input.formats }}"
+    result: "{'set': true}"
+    output: { set: boolean }
+triggers:
+  plan_exported:
+    label: "A plan exported"
+    description: "Each time a user presses the workspace's custom export button in the magicplan app: the project, the plan, who sent it and the addresses of the files made (valid for an hour). Checked by the API key magicplan puts in each one."
+    webhook:
+      # magicplan sends the workspace's API key with each export (a form, its values percent-encoded): it must be the
+      # credential's.
+      signature: { algorithm: body_token, token: "has(value.key) ? value.key : ''" }
+      secret: api_key
+      event: >-
+        {'title': has(value.title) ? value.title : '', 'plan_id': has(value.planid) ? value.planid : '',
+        'project_id': has(value.project_id) ? value.project_id : '', 'email': has(value.email) ? value.email : '',
+        'listing': has(value.listing) ? value.listing : '', 'pdf': has(value.pdf) ? value.pdf : '',
+        'xml': has(value.xml) ? value.xml : '', 'jpg0': has(value.jpg0) ? value.jpg0 : ''}
+      # The magicplan app shows the user success only when the answer says status 0.
+      answer: "'<?xml version=\"1.0\" encoding=\"UTF-8\"?><MagicPlanService><status>0</status></MagicPlanService>'"
+      setup: >-
+        Give magicplan this address as the workspace's webhook_url: run this app's "Point the export button at an
+        address" once with it (magicplan's Workspace API, PUT /workspace), with the button's name, description and
+        logo. Users then see the button in the magicplan app; each plan they send with it starts a run.

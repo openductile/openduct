@@ -1,3 +1,4 @@
+format: 2
 name: Open a PagerDuty incident when a workflow fails
 description: >-
   Watches one of your workflows - choose it under "When one fails" - and when a run of it fails at its last try, opens
@@ -17,9 +18,9 @@ sample:
 steps:
   - name: what
     set:
-      workflow: "trigger.workflow != null ? trigger.workflow : 'orders-sync'"
-      error: "trigger.error != null ? trigger.error : 'no reason given'"
-      run: "trigger.run != null ? trigger.run : ''"
+      workflow: '{{ If(trigger.workflow <> Blank(), trigger.workflow, "orders-sync") }}'
+      error: '{{ If(trigger.error <> Blank(), trigger.error, "no reason given") }}'
+      run: '{{ If(trigger.run <> Blank(), trigger.run, "") }}'
   - name: incident
     http:
       method: POST
@@ -32,7 +33,7 @@ steps:
       json:
         incident:
           type: incident
-          title: "Workflow {{ steps.what.workflow }} failed: {{ steps.what.error.substring(0, math.least(size(steps.what.error), 200)) }}"
+          title: "Workflow {{ steps.what.workflow }} failed: {{ Mid(steps.what.error, 1, Min(Len(steps.what.error), 200) - 0) }}"
           # Your PagerDuty service's id.
           service: { id: PABC123, type: service_reference }
           urgency: high
@@ -49,11 +50,12 @@ steps:
   - name: link
     set:
       url: >-
-        steps.incident.status < 300 && has(steps.incident.body.incident) ? steps.incident.body.incident.html_url
-        : 'not opened - PagerDuty answered ' + string(steps.incident.status) + ' (one may be open already)'
+        {{ If(And(steps.incident.status < 300, Not(IsMissing(steps.incident.body.incident))),
+        steps.incident.body.incident.html_url, ("not opened - PagerDuty answered " & Text(steps.incident.status)) &
+        " (one may be open already)") }}
   - name: tell
     slack:
       credential: team_slack
       channel: "#ops"
-      text: ":rotating_light: {{ steps.what.workflow }} failed{{ steps.what.run != '' ? ' (run ' + steps.what.run + ')' : '' }}: {{ steps.what.error }}\nIncident: {{ steps.link.url }}"
+      text: ":rotating_light: {{ steps.what.workflow }} failed{{ If((steps.what.run <> \"\"), ((\" (run \" & steps.what.run) & \")\"), \"\") }}: {{ steps.what.error }}\nIncident: {{ steps.link.url }}"
     retry: { attempts: 3, wait: 20s }

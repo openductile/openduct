@@ -1,0 +1,82 @@
+format: 2
+name: Send a Mercado Pago payment link on WhatsApp for each new order
+description: >-
+  Each order taken by your shop, form or sales team is turned into a Mercado Pago payment link - item by item, in your
+  currency, valid for three days and carrying the order's number - and the customer gets it on WhatsApp at once, with
+  their name, the order number and the total, to pay by card or Pix from their phone. No more typing amounts into a
+  payment app and copying links into chats; the link is also given back to whatever sent the order, to keep with it.
+  An order with no mobile number gets its link without the message. Nothing is sent to a model. Needs: a Mercado Pago
+  credential called mercado_pago, a WhatsApp credential called whatsapp with an approved message template (four body
+  placeholders: name, order, total, link), and a webhook to this workflow's address with the header "Authorization:
+  Bearer <this workflow's token>" posting the order as id, customer (name, phone), currency and items (name, quantity,
+  price) - from your shop's order webhook or any form.
+category: Finance
+trigger:
+  webhook: { token: "" }
+# What a test runs on: an order as the webhook posts it.
+sample:
+  id: 1042
+  customer: { name: Ana Beispiel, phone: "+49 151 00000000" }
+  currency: BRL
+  items:
+    - { name: Camiseta Azul M, quantity: 2, price: "79.90" }
+    - { name: Boné Preto, quantity: 1, price: "49.00" }
+steps:
+  - name: settings
+    set:
+      # Change these to your own: your currency when the order has none, how long a link stays valid, your time
+      # zone, and the approved WhatsApp template and its language.
+      currency: '{{ "BRL" }}'
+      days_valid: "{{ 3 }}"
+      zone: '{{ "America/Sao_Paulo" }}'
+      template: '{{ "payment_link" }}'
+      language: '{{ "pt_BR" }}'
+  - name: order
+    set:
+      # The order's lines in Mercado Pago's shape, and a reference it keeps.
+      link: >-
+        {{ { items: ForAll(Coalesce(items, []) As i, { title: Left(Coalesce(i.name, "Item"), 250), quantity: Value(Coalesce(i.quantity, 1)),
+        unit_price: round(Value(Substitute(Text(i.price), ",", ".")), 2), currency_id: Coalesce(currency, steps.settings.currency) }),
+        external_reference: Left("order-" & regex_replace(Text(id), "[^A-Za-z0-9_-]", ""), 64), expires: true,
+        expiration_date_to: format_time(add_time(Now(), steps.settings.days_valid, "days"), "%Y-%m-%dT%H:%M:%S.000%:z", steps.settings.zone) } }}
+      phone: '{{ regex_replace(Coalesce(customer.phone, ""), "[^0-9]", "") }}'
+      first_name: '{{ First(Split(Trim(Coalesce(customer.name, "")), " ")) }}'
+  - name: totals
+    set:
+      total: "{{ round(Sum(steps.order.link.items, quantity * unit_price), 2) }}"
+  - name: payment_link
+    mercado_pago:
+      action: create_payment_link
+      credential: mercado_pago
+      items: "{{ steps.order.link.items }}"
+      external_reference: "{{ steps.order.link.external_reference }}"
+      expires: "{{ steps.order.link.expires }}"
+      expiration_date_to: "{{ steps.order.link.expiration_date_to }}"
+    retry: { attempts: 3, wait: 30s }
+  - name: message
+    if:
+      when: "{{ Len(steps.order.phone) >= 10 }}"
+      then:
+        - name: whatsapp_sent
+          whatsapp:
+            action: send_template
+            credential: whatsapp
+            to: "{{ steps.order.phone }}"
+            template: "{{ steps.settings.template }}"
+            language: "{{ steps.settings.language }}"
+            values: >-
+              {{ [Coalesce(steps.order.first_name, "cliente"), Text(id),
+              Coalesce(First(steps.order.link.items).currency_id, steps.settings.currency) & " " & Text(steps.totals.total, "0.00"),
+              steps.payment_link.init_point] }}
+          retry: { attempts: 3, wait: 30s }
+          # The link is given back below even if the message could not go.
+          on_error: continue
+  - name: answered
+    respond:
+      status: 200
+      body:
+        order: "{{ id }}"
+        payment_link: "{{ steps.payment_link.init_point }}"
+        total: "{{ steps.totals.total }}"
+        expires: "{{ steps.order.link.expiration_date_to }}"
+        whatsapp: '{{ If(Len(steps.order.phone) < 10, "no mobile number", If(IsBlank(steps.whatsapp_sent.error), "sent", steps.whatsapp_sent.error)) }}'

@@ -1,0 +1,262 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Follow Up Boss: written by hand from Follow Up Boss's API reference, https://docs.followupboss.com (read
+# 2026-12-04): Registration and Identification (X-System and X-System-Key), Authentication (an API key as the HTTP
+# basic user name, no password), Error Responses ({errorMessage}), Pagination (limit up to 100, _metadata.nextLink,
+# offsets under 2,000), Common Filters (createdAfter, updatedAfter), Rate Limiting, and the references for GET
+# /people, GET and PUT /people/{id}, POST and GET /events (the way to send in a lead), POST /notes, POST /tasks, GET /users
+# and GET /appointments. Labels and descriptions are our own words. Follow Up Boss signs its webhooks over the
+# Base64 of the body, which a trigger here cannot check, so new people are asked for every few minutes instead.
+format: 2
+app: follow_up_boss
+name: Follow Up Boss
+category: crm
+description: "People (leads and clients), notes, tasks, users and appointments in Follow Up Boss, the real estate CRM; new leads sent in as events."
+docs: https://docs.followupboss.com/reference/getting-started
+hosts: [api.followupboss.com]
+base_url: https://api.followupboss.com/v1
+sign_in:
+  - id: follow_up_boss
+    label: An API key
+    fields:
+      - { name: api_key, label: "The API key (Admin - API in Follow Up Boss; it reaches what its user may)", secret: true }
+      - { name: system, label: "Your registered system's name (X-System), from Follow Up Boss's system registration", optional: true }
+      - { name: system_key, label: "Your registered system's key (X-System-Key)", secret: true, optional: true }
+    basic: { username: "{{ credential.api_key }}" }
+    headers:
+      X-System: "{{ credential.system }}"
+      X-System-Key: "{{ credential.system_key }}"
+error: "status < 400 ? null : (has(value.errorMessage) ? value.errorMessage : null)"
+actions:
+  find_people:
+    label: Find people
+    description: >-
+      People - leads, clients, past clients - newest first: by name, email address, phone, stage, lead source, tags,
+      assigned agent, or those added or changed since a time; with all their fields, custom fields included; up to
+      1,000.
+    method: GET
+    path: /people
+    inputs:
+      - { name: name, label: "A name, or part of one" }
+      - { name: email, label: Email address }
+      - { name: phone, label: Phone number }
+      - { name: stage, label: "Stage (such as Lead, Active Client, Past Client)" }
+      - { name: source, label: "Lead source (such as Zillow, Open House)" }
+      - { name: tags, label: "Tags, with commas (any of them)" }
+      - { name: assigned_user_id, label: "Assigned to this agent (a user's id)", kind: number }
+      - { name: created_after, label: "Added after (such as 2026-12-01T00:00:00Z)" }
+      - { name: updated_after, label: "Changed after (such as 2026-12-01T00:00:00Z)" }
+      - { name: fields, label: "Which fields (allFields when empty)" }
+    query:
+      limit: "100"
+      fields: '{{ Coalesce(input.fields, "allFields") }}'
+      name: "{{ input.name }}"
+      email: "{{ input.email }}"
+      phone: "{{ input.phone }}"
+      stage: "{{ input.stage }}"
+      source: "{{ input.source }}"
+      tags: "{{ input.tags }}"
+      assignedUserId: "{{ input.assigned_user_id }}"
+      createdAfter: "{{ input.created_after }}"
+      updatedAfter: "{{ input.updated_after }}"
+    items: value.people
+    next: "has(value._metadata) && has(value._metadata.nextLink) && value._metadata.nextLink != null ? value._metadata.nextLink : null"
+    max_pages: 10
+    output: &person
+      id: number
+      created: text
+      updated: text
+      createdVia: text
+      lastActivity: text
+      name: text
+      firstName: text
+      lastName: text
+      stage: text
+      source: text
+      sourceUrl: text
+      contacted: number
+      price: number
+      assignedUserId: number
+      assignedTo: text
+      assignedLenderId: number
+      assignedLenderName: text
+      collaborators: list
+      tags: list
+      emails: list
+      phones: list
+      addresses: list
+      background: text
+  get_person:
+    label: Look up a person
+    description: "One person with all their fields, custom fields included: stage, source, price, agent, tags, email addresses, phones and addresses."
+    method: GET
+    path: "/people/{{ input.person_id }}"
+    inputs:
+      - { name: person_id, label: "The person's id", required: true, kind: number }
+    query: { fields: allFields }
+    output: *person
+  add_lead:
+    label: Send in a lead
+    description: >-
+      A new lead, or an event for one already there (matched by id, email address or phone), as Follow Up Boss asks
+      lead sources to send them, so lead routing, action plans and automations run: a registration, an inquiry, a
+      seller inquiry, an open house visit and the like, with the property and the search.
+    write: true
+    method: POST
+    path: /events
+    inputs:
+      - { name: type, label: "What happened: Registration, Inquiry, Seller Inquiry, Property Inquiry, General Inquiry, Visited Open House, Viewed Property, Saved Property, Property Search ...", required: true }
+      - { name: source, label: "The lead source (such as Open House, My website)", required: true }
+      - { name: message, label: "What the person wrote" }
+      - { name: description, label: "Anything else about it" }
+      - { name: person_id, label: "An existing person (their id), when known", kind: number }
+      - { name: first_name, label: First name }
+      - { name: last_name, label: Last name }
+      - { name: email, label: Email address }
+      - { name: phone, label: Phone number }
+      - { name: tags, label: Tags, kind: list }
+      - { name: assigned_user_id, label: "Assign to this agent (a user's id)", kind: number }
+      - { name: property, label: "The property: {street, city, state, code, mlsNumber, price, url, bedrooms, bathrooms}", kind: record }
+      - { name: property_search, label: "What they look for: {city, code, minPrice, maxPrice, minBedrooms, ...}", kind: record }
+      - { name: occurred_at, label: "When it happened (more than a day ago starts no action plans)" }
+    send:
+      type: "{{ input.type }}"
+      source: "{{ input.source }}"
+      system: "{{ credential.system }}"
+      message: "{{ input.message }}"
+      description: "{{ input.description }}"
+      person:
+        id: "{{ If(IsBlank(input.person_id), Blank(), input.person_id) }}"
+        firstName: "{{ If(IsBlank(input.first_name), Blank(), input.first_name) }}"
+        lastName: "{{ If(IsBlank(input.last_name), Blank(), input.last_name) }}"
+        emails: '{{ If(IsBlank(input.email), Blank(), [{ value: input.email }]) }}'
+        phones: '{{ If(IsBlank(input.phone), Blank(), [{ value: input.phone }]) }}'
+        tags: "{{ If(IsBlank(input.tags), Blank(), input.tags) }}"
+        assignedUserId: "{{ If(IsBlank(input.assigned_user_id), Blank(), input.assigned_user_id) }}"
+      property: "{{ input.property }}"
+      propertySearch: "{{ input.property_search }}"
+      occurredAt: "{{ input.occurred_at }}"
+    output: *person
+  find_events:
+    label: Find a person's events
+    description: >-
+      What a person did, as their lead sources sent it - inquiries, seller inquiries, registrations, saved searches,
+      open house visits - with the property they asked about (address, zip code, price, MLS number) and the search
+      they saved (city, zip code, price, bedrooms); of one or more kinds; up to 300.
+    method: GET
+    path: /events
+    inputs:
+      - { name: person_id, label: "The person's id", kind: number }
+      - { name: type, label: "Only these kinds, with commas (such as Seller Inquiry, or Property Search,Saved Property Search)" }
+      - { name: has_property, label: "true for only those with a property", kind: boolean }
+      - { name: property_address, label: "Only those whose property's address holds this" }
+    query:
+      limit: "100"
+      personId: "{{ input.person_id }}"
+      type: "{{ input.type }}"
+      hasProperty: "{{ input.has_property }}"
+      propertyAddress: "{{ input.property_address }}"
+    items: value.events
+    next: "has(value._metadata) && has(value._metadata.nextLink) && value._metadata.nextLink != null ? value._metadata.nextLink : null"
+    max_pages: 3
+    output: { id: number, created: text, updated: text, personId: number, type: text, source: text, message: text, description: text, noteId: number, property: record, propertySearch: record }
+  update_person:
+    label: Update a person
+    description: "A person's stage, assigned agent, price, background or tags (added to theirs, or put in their place)."
+    write: true
+    method: PUT
+    path: "/people/{{ input.person_id }}"
+    inputs:
+      - { name: person_id, label: "The person's id", required: true, kind: number }
+      - { name: stage, label: "Stage (such as Active Client)" }
+      - { name: assigned_user_id, label: "Assign to this agent (a user's id)", kind: number }
+      - { name: price, label: "The price they buy or sell at", kind: number }
+      - { name: background, label: "Background (it replaces what is there)" }
+      - { name: tags, label: Tags, kind: list }
+      - { name: replace_tags, label: "true to put the tags in place of theirs (they are added by default)", kind: boolean }
+    query: { mergeTags: '{{ If(input.replace_tags = true, Blank(), "true") }}' }
+    send:
+      stage: "{{ input.stage }}"
+      assignedUserId: "{{ input.assigned_user_id }}"
+      price: "{{ input.price }}"
+      background: "{{ input.background }}"
+      tags: "{{ input.tags }}"
+    output: *person
+  add_note:
+    label: Add a note
+    description: A note on a person's timeline, with a subject.
+    write: true
+    method: POST
+    path: /notes
+    inputs:
+      - { name: person_id, label: "The person's id", required: true, kind: number }
+      - { name: subject, label: Subject }
+      - { name: body, label: The note, required: true }
+    send:
+      personId: "{{ input.person_id }}"
+      subject: "{{ input.subject }}"
+      body: "{{ input.body }}"
+    output: { id: number, created: text, personId: number, subject: text, body: text, createdBy: text }
+  create_task:
+    label: Add a task
+    description: "A task on a person for an agent: a call, text, email, showing or follow-up, due on a day or at a time."
+    write: true
+    method: POST
+    path: /tasks
+    inputs:
+      - { name: person_id, label: "The person's id", required: true, kind: number }
+      - { name: assigned_user_id, label: "For this agent (a user's id)", required: true, kind: number }
+      - { name: name, label: "What to do", required: true }
+      - { name: type, label: "Follow Up, Call, Text, Email, Appointment, Showing, Closing, Open House or Thank You" }
+      - { name: due_date, label: "Due on (such as 2026-12-05)" }
+      - { name: due_date_time, label: "Due at (such as 2026-12-05T15:00:00-05:00)" }
+    send:
+      personId: "{{ input.person_id }}"
+      assignedUserId: "{{ input.assigned_user_id }}"
+      name: "{{ input.name }}"
+      type: "{{ input.type }}"
+      dueDate: "{{ input.due_date }}"
+      dueDateTime: "{{ input.due_date_time }}"
+    output: { id: number, created: text, personId: number, assignedUserId: number, name: text, type: text, isCompleted: number, dueDate: text, dueDateTime: text }
+  list_users:
+    label: List users
+    description: "The account's users - agents, lenders, admins - with their email address, phone, role and status."
+    method: GET
+    path: /users
+    inputs:
+      - { name: role, label: "Only this role (such as Agent, Broker, Lender)" }
+    query: { limit: "100", role: "{{ input.role }}" }
+    items: value.users
+    next: "has(value._metadata) && has(value._metadata.nextLink) && value._metadata.nextLink != null ? value._metadata.nextLink : null"
+    max_pages: 5
+    output: { id: number, name: text, firstName: text, lastName: text, email: text, phone: text, role: text, status: text, timezone: text, pauseLeadDistribution: boolean, groups: list, teamIds: list }
+  find_appointments:
+    label: Find appointments
+    description: "Appointments - showings, listing appointments, meetings - between two times, of a person or of an agent; with who is invited."
+    method: GET
+    path: /appointments
+    inputs:
+      - { name: start, label: "From (such as 2026-12-04T00:00:00Z)", required: true }
+      - { name: end, label: "To (such as 2026-12-05T00:00:00Z)", required: true }
+      - { name: person_id, label: "Only this person's (their id)" }
+      - { name: user_id, label: "Only this agent's (a user's id)" }
+    query: { limit: "100", start: "{{ input.start }}", end: "{{ input.end }}", personId: "{{ input.person_id }}", userId: "{{ input.user_id }}" }
+    items: value.appointments
+    next: "has(value._metadata) && has(value._metadata.nextLink) && value._metadata.nextLink != null ? value._metadata.nextLink : null"
+    max_pages: 5
+    output: { id: number, created: text, title: text, description: text, start: text, end: text, allDay: boolean, location: text, invitees: list, typeId: number, type: text, outcomeId: number, outcome: text }
+triggers:
+  new_person:
+    label: A new person
+    description: "Each person added - a new lead from any source, or someone added by hand - asked for every few minutes, newest first; of one lead source when named."
+    inputs:
+      - { name: source, label: "Only this lead source (such as Zillow); every source when empty" }
+    poll:
+      method: GET
+      path: /people
+      query: { limit: "100", fields: allFields, source: "{{ input.source }}" }
+      items: value.people
+      next: "has(value._metadata) && has(value._metadata.nextLink) && value._metadata.nextLink != null ? value._metadata.nextLink : null"
+      newest_first: true
+      id: string(item.id)
+      every: 5m

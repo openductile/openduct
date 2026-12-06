@@ -1,3 +1,4 @@
+format: 2
 name: Log your spending by texting a Telegram bot
 description: >-
   Text your own Telegram bot what you spent - "12.50 lunch", "taxi 23", "/total" - and each one becomes a row in the
@@ -16,7 +17,7 @@ sample:
   text: 12.50 lunch with the team
 steps:
   # Your own chat's id: messages from anyone else are left alone.
-  - where: value.chat.id == 123456789 && value.text != null
+  - where: '{{ And(value.chat.id = 123456789, value.text <> Blank()) }}'
   - name: said
     javascript: |
       // Reads "12.50 lunch", "lunch 12,50" or "$12.50 lunch"; /total and /help are commands.
@@ -40,7 +41,7 @@ steps:
     switch:
       cases:
         - label: an expense
-          when: steps.said.kind == 'expense'
+          when: '{{ steps.said.kind = "expense" }}'
           steps:
             - name: row
               google_sheets:
@@ -54,9 +55,9 @@ steps:
               telegram:
                 credential: telegram
                 chat_id: "{{ value.chat.id }}"
-                text: "Logged {{ '%.2f'.format([steps.said.amount]) }} for {{ steps.said.note }} ({{ steps.said.kind_of_cost }})."
+                text: 'Logged {{ Text(steps.said.amount, "0.00") }} for {{ steps.said.note }} ({{ steps.said.kind_of_cost }}).'
         - label: this month's total
-          when: steps.said.kind == 'total'
+          when: '{{ steps.said.kind = "total" }}'
           steps:
             - name: rows
               google_sheets:
@@ -76,8 +77,8 @@ steps:
                   by[r[2] || "other"] = (by[r[2] || "other"] || 0) + amount;
                   all += amount;
                 }
-                const lines = Object.entries(by).sort((a, b) => b[1] - a[1]).map(([k, v]) => `${k}: ${v.toFixed(2)}`);
-                return { text: `${month}: ${all.toFixed(2)} in all` + (lines.length ? "\n" + lines.join("\n") : "") };
+                const lines = Object.entries(by).sort((a, b) => b[1] - a[1]).map(([k, v]) => k + ": " + v.toFixed(2));
+                return { text: month + ": " + all.toFixed(2) + " in all" + (lines.length ? "\n" + lines.join("\n") : "") };
             - name: total
               telegram:
                 credential: telegram

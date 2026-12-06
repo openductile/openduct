@@ -1,0 +1,93 @@
+format: 2
+name: Work out shift OEE from InfluxDB and post it to Microsoft Teams
+description: >-
+  At the end of each shift, the shift's figures for each line are read from InfluxDB - how long it ran, how many
+  parts it made and how many were good - and its OEE is worked out the usual way: availability (run time against
+  planned time), performance (parts made against what the ideal rate would make in the run time) and quality (good
+  parts against all). The production channel in Teams gets one message: each line's OEE with its three figures and
+  which of them lost the most, so the handover starts from the numbers. A line with no planned time or no parts is
+  shown as not running. Nothing is sent to a model. Needs: your lines' data in InfluxDB 3 - a production table with
+  the counters total_count and good_count, and a line_state table with running_seconds for each minute, both tagged
+  with line - an InfluxDB credential called influxdb (a token that may query), and a Microsoft Teams credential
+  called teams (a channel's webhook is enough).
+category: Operations
+trigger:
+  # Change these to your shifts' ends and your plant's time zone.
+  schedule: { every: day, at: ["06:00", "14:00", "22:00"], timezone: Europe/London }
+sample:
+  scheduled_at: "2026-12-04T14:00:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the database, the shift's length and its planned breaks (minutes), and each
+      # line's ideal rate (parts a minute).
+      database: '{{ "plant" }}'
+      shift_minutes: "{{ 480 }}"
+      break_minutes: "{{ 40 }}"
+      ideal_rate: '{{ { "L1": 12, "L2": 8.5, "L3": 20 } }}'
+      # The schedule's time zone, for the times in the message.
+      timezone: '{{ "Europe/London" }}'
+  - name: window
+    set:
+      from: '{{ format_time(add_time(parse_time(scheduled_at), -1 * steps.settings.shift_minutes, "minutes")) }}'
+      to: '{{ format_time(parse_time(scheduled_at)) }}'
+      planned_seconds: "{{ (steps.settings.shift_minutes - steps.settings.break_minutes) * 60 }}"
+  - name: counts
+    influxdb:
+      action: query_sql
+      credential: influxdb
+      database: "{{ steps.settings.database }}"
+      sql: >-
+        SELECT line, max(total_count) - min(total_count) AS total, max(good_count) - min(good_count) AS good
+        FROM production WHERE time >= $from AND time < $to GROUP BY line ORDER BY line
+      params: '{{ { from: steps.window.from, to: steps.window.to } }}'
+    retry: { attempts: 3, wait: 30s }
+  - name: running
+    influxdb:
+      action: query_sql
+      credential: influxdb
+      database: "{{ steps.settings.database }}"
+      sql: >-
+        SELECT line, sum(running_seconds) AS run_time FROM line_state
+        WHERE time >= $from AND time < $to GROUP BY line ORDER BY line
+      params: '{{ { from: steps.window.from, to: steps.window.to } }}'
+    retry: { attempts: 3, wait: 30s }
+  # Availability x performance x quality for each line in the ideal-rate list.
+  - name: per_line
+    for_each:
+      items: "{{ keys(steps.settings.ideal_rate) }}"
+      steps:
+        - name: figures
+          set:
+            line: "{{ item }}"
+            rate: "{{ get(steps.settings.ideal_rate, item) }}"
+            run_time: '{{ Coalesce(First(Filter(Coalesce(steps.running, []) As r, r.line = item)).run_time, 0) }}'
+            total: '{{ Coalesce(First(Filter(Coalesce(steps.counts, []) As c, c.line = item)).total, 0) }}'
+            good: '{{ Coalesce(First(Filter(Coalesce(steps.counts, []) As c, c.line = item)).good, 0) }}'
+        - name: shares
+          set:
+            running: "{{ And(steps.figures.run_time > 0, steps.figures.total > 0) }}"
+            a: "{{ If(steps.figures.run_time > 0, steps.figures.run_time / steps.window.planned_seconds, 0) }}"
+            p: "{{ If(steps.figures.run_time > 0, steps.figures.total / (steps.figures.run_time / 60 * steps.figures.rate), 0) }}"
+            q: "{{ If(steps.figures.total > 0, steps.figures.good / steps.figures.total, 0) }}"
+        - name: line_oee
+          set:
+            text: >-
+              {{ If(steps.shares.running,
+                "- " & steps.figures.line & ": **" &
+                round((steps.figures.run_time / steps.window.planned_seconds) *
+                  (steps.figures.total / (steps.figures.run_time / 60 * steps.figures.rate)) *
+                  (steps.figures.good / steps.figures.total) * 100, 1) &
+                "%** (availability " & round(steps.shares.a * 100, 1) & "%, performance " & round(steps.shares.p * 100, 1) &
+                "%, quality " & round(steps.shares.q * 100, 1) & "%) - most lost to " &
+                If(And(steps.shares.a <= steps.shares.p, steps.shares.a <= steps.shares.q), "availability (stops)",
+                  If(steps.shares.p <= steps.shares.q, "performance (slow running)", "quality (scrap)")),
+                "- " & steps.figures.line & ": not running this shift") }}
+  - name: posted
+    teams:
+      credential: teams
+      text: >-
+        {{ "**Shift OEE, " & format_time(parse_time(steps.window.from), "%H:%M", steps.settings.timezone) & " to " &
+        format_time(parse_time(steps.window.to), "%H:%M %d %b", steps.settings.timezone) & "**" & Char(10) & Char(10) &
+        Concat(steps.per_line, line_oee.text, Char(10)) }}
+    retry: { attempts: 3, wait: 30s }

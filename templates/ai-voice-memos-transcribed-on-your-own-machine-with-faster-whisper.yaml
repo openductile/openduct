@@ -1,0 +1,86 @@
+format: 2
+name: Voice memos transcribed on your own machine with faster-whisper, the text saved in Nextcloud
+description: >-
+  Record a voice memo on your phone - after a site visit, a client call, an idea on the road - and let the Nextcloud
+  app's auto upload put it in your Voice memos folder. Each new recording is transcribed on the machine OpenDuct runs
+  on by faster-whisper (the Whisper speech model, run locally), and a text file of the same name - each line with the
+  minute and second it was said - is saved in Nextcloud beside your memos, ready to read, search or copy into notes.
+  The recording never leaves your own machines: no outside service hears it and nothing is sent to a model online.
+  The folder is one both see: a folder of this machine shown in Nextcloud as Local external storage (Administration
+  settings, External storage), so what the phone uploads lands in it. Needs: OpenDuct started with --allow-commands,
+  --script-shell sh=/bin/sh and --files-root memos=<that folder>; faster-whisper installed for python3 (pip install
+  faster-whisper); and a Nextcloud credential called nextcloud.
+category: AI
+trigger:
+  storage:
+    root: memos
+    folder: Recordings
+    pattern: "*.m4a, *.mp3, *.wav, *.ogg, *.opus, *.webm"
+    every: 2m
+# What a test runs on: a new recording as the trigger gives it.
+sample:
+  name: site-visit-harbour-road.m4a
+  path: Recordings/site-visit-harbour-road.m4a
+  kind: file
+  size: 912384
+  modified: "2026-12-04T10:05:00Z"
+  change: new
+steps:
+  - name: settings
+    set:
+      # Change these to your own: where the text files go in Nextcloud (a folder that is there already), the model
+      # (tiny, base, small, medium, large-v3: larger is slower and more exact), the folder it is kept in once
+      # downloaded, and the language spoken - empty to have it found.
+      nextcloud_folder: '{{ "Voice memos/Transcripts" }}'
+      model: '{{ "small" }}'
+      models_folder: '{{ "/srv/whisper-models" }}'
+      language: '{{ "" }}'
+  # The text file's name: the recording's, ending in .txt.
+  - name: names
+    set:
+      text_file: '{{ regex_replace(value.name, "[.][A-Za-z0-9]+$", "") & ".txt" }}'
+  - name: heard
+    command:
+      script: |
+        set -eu
+        python3 - "$1" "$2" "$3" "$4" <<'PY'
+        import json, sys
+        from faster_whisper import WhisperModel
+        path, size, models, language = sys.argv[1:5]
+        model = WhisperModel(size, device="cpu", compute_type="int8", download_root=models or None)
+        segments, info = model.transcribe(path, language=language or None, vad_filter=True)
+        said = [{"start": round(s.start, 1), "text": s.text.strip()} for s in segments]
+        print(json.dumps({"language": info.language, "duration": round(info.duration, 1), "segments": said}))
+        PY
+      shell: sh
+      args: ["{{ value.path }}", "{{ steps.settings.model }}", "{{ steps.settings.models_folder }}", "{{ steps.settings.language }}"]
+      root: memos
+      timeout: 10m
+      memory: 8GB
+      sample:
+        exit_code: 0
+        stdout: >-
+          {"language": "en", "duration": 74.2, "segments": [{"start": 0.0, "text": "Harbour Road, unit 4, quick notes."},
+          {"start": 3.6, "text": "The back door frame is rotten at the bottom, needs replacing, not just filling."},
+          {"start": 61.8, "text": "Send them the quote by Friday."}]}
+        stderr: ""
+        ms: 41250
+  - name: transcript
+    set:
+      heard: "{{ ParseJSON(steps.heard.stdout) }}"
+  - where: "{{ CountRows(Coalesce(steps.transcript.heard.segments, [])) > 0 }}"
+  - name: text
+    set:
+      lines: >-
+        {{ ForAll(steps.transcript.heard.segments As s, "[" & Text(RoundDown(s.start / 60, 0)) & ":" &
+        Text(Mod(RoundDown(s.start, 0), 60), "00") & "] " & s.text) }}
+      heading: >-
+        {{ "Voice memo " & value.name & " - " & Text(RoundDown(steps.transcript.heard.duration / 60, 0)) & " min " &
+        Text(Mod(RoundDown(steps.transcript.heard.duration, 0), 60)) & " s, language: " & steps.transcript.heard.language }}
+  - name: saved
+    nextcloud:
+      action: upload_file
+      credential: nextcloud
+      path: "{{ steps.settings.nextcloud_folder & \"/\" & steps.names.text_file }}"
+      content: "{{ steps.text.heading & Char(10) & Char(10) & Concat(steps.text.lines, Value, Char(10)) & Char(10) }}"
+    retry: { attempts: 3, wait: 30s }

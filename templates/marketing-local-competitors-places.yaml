@@ -1,3 +1,4 @@
+format: 2
 name: Look up the competitors near you on Google Maps
 description: >-
   Run it by hand with a search such as "bakery in Portland, OR": it asks the Google Places API for the businesses that
@@ -24,7 +25,7 @@ steps:
         X-Goog-FieldMask: places.id,places.displayName,places.formattedAddress,places.rating,places.userRatingCount,places.websiteUri
       json:
         textQuery: "{{ value.search }}"
-        pageSize: "{{ has(value.most) ? value.most : 10 }}"
+        pageSize: "{{ If(Not(IsMissing(value.most)), value.most, 10) }}"
       timeout: 20s
       sample:
         places:
@@ -42,7 +43,7 @@ steps:
     retry: { attempts: 3, wait: 10s }
   - name: each
     for_each:
-      items: "steps.found.body.places == null ? [] : steps.found.body.places"
+      items: '{{ If(steps.found.body.places = Blank(), [], steps.found.body.places) }}'
       steps:
         - name: kept
           table:
@@ -53,15 +54,15 @@ steps:
               place_id: "{{ item.id }}"
               name: "{{ item.displayName.text }}"
               address: "{{ item.formattedAddress }}"
-              rating: "{{ has(item.rating) ? item.rating : null }}"
-              reviews: "{{ has(item.userRatingCount) ? item.userRatingCount : 0 }}"
-              website: "{{ has(item.websiteUri) ? item.websiteUri : '' }}"
+              rating: "{{ If(Not(IsMissing(item.rating)), item.rating, Blank()) }}"
+              reviews: "{{ If(Not(IsMissing(item.userRatingCount)), item.userRatingCount, 0) }}"
+              website: '{{ If(Not(IsMissing(item.websiteUri)), item.websiteUri, "") }}'
               search: "{{ value.search }}"
               seen_at: "{{ steps.now.utc }}"
   - name: done
     set:
-      search: value.search
-      found: size(steps.each)
+      search: '{{ value.search }}'
+      found: '{{ Len(steps.each) }}'
       top_rated: >-
-        size(steps.each) == 0 ? '' : steps.found.body.places.filter(p, has(p.rating)).map(p, p.displayName.text + ' ('
-        + string(p.rating) + ')').join(', ')
+        {{ If(Len(steps.each) = 0, "", Concat(ForAll(Filter(steps.found.body.places As p, Not(IsMissing(p.rating)))
+        As p, ((p.displayName.text & " (") & Text(p.rating)) & ")"), Value, ", ")) }}

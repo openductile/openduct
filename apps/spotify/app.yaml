@@ -3,6 +3,7 @@
 # Spotify: started with `openduct app from-openapi` from Spotify's Web API description
 # (https://developer.spotify.com/reference/web-api/open-api-schema.yaml, fetched 2026-11-27), then written over by hand:
 # names, labels and descriptions are our own words.
+format: 2
 app: spotify
 name: Spotify
 category: media
@@ -26,6 +27,7 @@ sign_in:
         - user-library-read
         - user-library-modify
         - user-follow-modify
+        - user-follow-read
         - user-top-read
         - user-read-recently-played
         - user-read-playback-state
@@ -50,7 +52,7 @@ actions:
       - { name: limit, label: "At most this many of each kind (1 to 10; 5 when empty)", kind: number }
     query:
       q: "{{ input.q }}"
-      type: "{{ has(input.type) && input.type != null ? input.type.replace(' ', '') : 'track' }}"
+      type: '{{ If(And(Not(IsMissing(input.type)), (input.type <> Blank())), If(IsBlank(input.type), Blank(), Substitute(input.type, " ", "")), "track") }}'
       market: "{{ input.market }}"
       limit: "{{ input.limit }}"
     output: { tracks: record, artists: record, albums: record, playlists: record, shows: record, episodes: record }
@@ -58,7 +60,7 @@ actions:
     label: Get a track
     description: A track's name, artists, album, length, popularity and links.
     method: GET
-    path: "/tracks/{{ regex.extract(input.track, '([A-Za-z0-9]+)(?:[?].*)?$') }}"
+    path: '/tracks/{{ If(IsBlank(input.track), Blank(), Index(Match(input.track, "([A-Za-z0-9]+)(?:[?].*)?$").SubMatches, 1)) }}'
     inputs:
       - { name: track, label: "The track: its link, Spotify URI or ID", required: true }
       - { name: market, label: "As offered in this country (two letters)" }
@@ -68,7 +70,7 @@ actions:
     label: Get an album
     description: An album's name, artists, release date, label, cover pictures and its first tracks.
     method: GET
-    path: "/albums/{{ regex.extract(input.album, '([A-Za-z0-9]+)(?:[?].*)?$') }}"
+    path: '/albums/{{ If(IsBlank(input.album), Blank(), Index(Match(input.album, "([A-Za-z0-9]+)(?:[?].*)?$").SubMatches, 1)) }}'
     inputs:
       - { name: album, label: "The album: its link, Spotify URI or ID", required: true }
       - { name: market, label: "As offered in this country (two letters)" }
@@ -78,7 +80,7 @@ actions:
     label: Get an artist
     description: An artist's name, genres, followers, popularity and pictures.
     method: GET
-    path: "/artists/{{ regex.extract(input.artist, '([A-Za-z0-9]+)(?:[?].*)?$') }}"
+    path: '/artists/{{ If(IsBlank(input.artist), Blank(), Index(Match(input.artist, "([A-Za-z0-9]+)(?:[?].*)?$").SubMatches, 1)) }}'
     inputs:
       - { name: artist, label: "The artist: their link, Spotify URI or ID", required: true }
     output: { id: text, name: text, uri: text, genres: list, followers: record, popularity: number, images: list, external_urls: record }
@@ -86,7 +88,7 @@ actions:
     label: List an artist's albums
     description: The albums, singles and compilations of an artist, and those they appear on; every page.
     method: GET
-    path: "/artists/{{ regex.extract(input.artist, '([A-Za-z0-9]+)(?:[?].*)?$') }}/albums"
+    path: '/artists/{{ If(IsBlank(input.artist), Blank(), Index(Match(input.artist, "([A-Za-z0-9]+)(?:[?].*)?$").SubMatches, 1)) }}/albums'
     inputs:
       - { name: artist, label: "The artist: their link, Spotify URI or ID", required: true }
       - { name: include_groups, label: "Only these, separated by commas: album, single, appears_on, compilation" }
@@ -95,6 +97,29 @@ actions:
     items: value.items
     next: value.next
     output: { id: text, name: text, uri: text, album_type: text, album_group: text, release_date: text, total_tracks: number, artists: list, images: list }
+  list_artist_latest:
+    label: List an artist's latest releases
+    description: >-
+      An artist's ten latest albums - or singles and EPs - one kind at a time, in a single request rather than every
+      page: Spotify lists an artist's releases newest first (its reference does not promise an order).
+    method: GET
+    path: '/artists/{{ If(IsBlank(input.artist), Blank(), Index(Match(input.artist, "([A-Za-z0-9]+)(?:[?].*)?$").SubMatches, 1)) }}/albums'
+    inputs:
+      - { name: artist, label: "The artist: their link, Spotify URI or ID", required: true }
+      - { name: kind, label: "album (the default), single, appears_on or compilation" }
+      - { name: market, label: "Only what is offered in this country (two letters)" }
+    query: { include_groups: '{{ If(IsBlank(input.kind), "album", input.kind) }}', market: "{{ input.market }}", limit: "10" }
+    items: value.items
+    output: { id: text, name: text, uri: text, album_type: text, album_group: text, release_date: text, release_date_precision: text, total_tracks: number, artists: list, images: list, external_urls: record }
+  list_followed_artists:
+    label: List the artists I follow
+    description: Every artist the signed-in account follows, with their name, genres, followers and pictures; every page.
+    method: GET
+    path: /me/following
+    query: { type: artist, limit: "50" }
+    items: value.artists.items
+    next: "has(value.artists.cursors) && value.artists.cursors != null && has(value.artists.cursors.after) && value.artists.cursors.after != null ? {'after': value.artists.cursors.after} : null"
+    output: { id: text, name: text, uri: text, genres: list, followers: record, images: list, external_urls: record }
   list_my_playlists:
     label: List my playlists
     description: The playlists the signed-in account made or follows; every page.
@@ -108,7 +133,7 @@ actions:
     label: Get a playlist
     description: A playlist's name, description, owner, followers and its first items.
     method: GET
-    path: "/playlists/{{ regex.extract(input.playlist, '([A-Za-z0-9]+)(?:[?].*)?$') }}"
+    path: '/playlists/{{ If(IsBlank(input.playlist), Blank(), Index(Match(input.playlist, "([A-Za-z0-9]+)(?:[?].*)?$").SubMatches, 1)) }}'
     inputs:
       - { name: playlist, label: "The playlist: its link, Spotify URI or ID", required: true }
       - { name: market, label: "As offered in this country (two letters)" }
@@ -118,7 +143,7 @@ actions:
     label: List a playlist's tracks
     description: Each track (or episode) of a playlist, when it was added and by whom; every page.
     method: GET
-    path: "/playlists/{{ regex.extract(input.playlist, '([A-Za-z0-9]+)(?:[?].*)?$') }}/items"
+    path: '/playlists/{{ If(IsBlank(input.playlist), Blank(), Index(Match(input.playlist, "([A-Za-z0-9]+)(?:[?].*)?$").SubMatches, 1)) }}/items'
     inputs:
       - { name: playlist, label: "The playlist: its link, Spotify URI or ID", required: true }
       - { name: market, label: "As offered in this country (two letters)" }
@@ -148,7 +173,7 @@ actions:
     description: A playlist's name, description, or whether it is public or collaborative; what is left empty stays.
     write: true
     method: PUT
-    path: "/playlists/{{ regex.extract(input.playlist, '([A-Za-z0-9]+)(?:[?].*)?$') }}"
+    path: '/playlists/{{ If(IsBlank(input.playlist), Blank(), Index(Match(input.playlist, "([A-Za-z0-9]+)(?:[?].*)?$").SubMatches, 1)) }}'
     inputs:
       - { name: playlist, label: "The playlist: its link, Spotify URI or ID", required: true }
       - { name: name, label: Its new name }
@@ -167,13 +192,13 @@ actions:
     description: Tracks or episodes added at the end of a playlist, or at a place in it; up to 100 at once.
     write: true
     method: POST
-    path: "/playlists/{{ regex.extract(input.playlist, '([A-Za-z0-9]+)(?:[?].*)?$') }}/items"
+    path: '/playlists/{{ If(IsBlank(input.playlist), Blank(), Index(Match(input.playlist, "([A-Za-z0-9]+)(?:[?].*)?$").SubMatches, 1)) }}/items'
     inputs:
       - { name: playlist, label: "The playlist: its link, Spotify URI or ID", required: true }
       - { name: uris, label: "The tracks' (or episodes') Spotify URIs, separated by commas: spotify:track:...", required: true }
       - { name: position, label: "At this place, counting from 0 (at the end when empty)", kind: number }
     send:
-      uris: "{{ input.uris.split(',').map(u, u.trim()) }}"
+      uris: '{{ If(IsBlank(input.uris), Blank(), ForAll(Split(input.uris, ",") As u, TrimEnds(u))) }}'
       position: "{{ input.position }}"
     output: { snapshot_id: text }
   remove_from_playlist:
@@ -181,12 +206,12 @@ actions:
     description: Every place a playlist has these tracks or episodes, taken out.
     write: true
     method: DELETE
-    path: "/playlists/{{ regex.extract(input.playlist, '([A-Za-z0-9]+)(?:[?].*)?$') }}/items"
+    path: '/playlists/{{ If(IsBlank(input.playlist), Blank(), Index(Match(input.playlist, "([A-Za-z0-9]+)(?:[?].*)?$").SubMatches, 1)) }}/items'
     inputs:
       - { name: playlist, label: "The playlist: its link, Spotify URI or ID", required: true }
       - { name: uris, label: "The tracks' (or episodes') Spotify URIs, separated by commas", required: true }
     send:
-      items: "{{ input.uris.split(',').map(u, {'uri': u.trim()}) }}"
+      items: '{{ If(IsBlank(input.uris), Blank(), ForAll(Split(input.uris, ",") As u, { uri: TrimEnds(u) })) }}'
     output: { snapshot_id: text }
   me:
     label: Who I am
@@ -216,7 +241,7 @@ actions:
     body: none
     inputs:
       - { name: uris, label: "Their Spotify URIs, separated by commas: spotify:track:..., spotify:album:...", required: true }
-    query: { uris: "{{ input.uris.replace(' ', '') }}" }
+    query: { uris: '{{ If(IsBlank(input.uris), Blank(), Substitute(input.uris, " ", "")) }}' }
     result: "{'saved': true}"
     output: { saved: boolean }
   remove_from_library:
@@ -227,7 +252,7 @@ actions:
     path: /me/library
     inputs:
       - { name: uris, label: "Their Spotify URIs, separated by commas", required: true }
-    query: { uris: "{{ input.uris.replace(' ', '') }}" }
+    query: { uris: '{{ If(IsBlank(input.uris), Blank(), Substitute(input.uris, " ", "")) }}' }
     result: "{'removed': true}"
     output: { removed: boolean }
   list_top:
@@ -274,7 +299,7 @@ actions:
     query: { device_id: "{{ input.device_id }}" }
     send:
       context_uri: "{{ input.context_uri }}"
-      uris: "{{ input.uris.split(',').map(u, u.trim()) }}"
+      uris: '{{ If(IsBlank(input.uris), Blank(), ForAll(Split(input.uris, ",") As u, TrimEnds(u))) }}'
     result: "{'playing': true}"
     output: { playing: boolean }
   pause:
@@ -325,7 +350,7 @@ actions:
     label: List a podcast's episodes
     description: Each episode of a show, with its name, description, length and release date; every page.
     method: GET
-    path: "/shows/{{ regex.extract(input.show, '([A-Za-z0-9]+)(?:[?].*)?$') }}/episodes"
+    path: '/shows/{{ If(IsBlank(input.show), Blank(), Index(Match(input.show, "([A-Za-z0-9]+)(?:[?].*)?$").SubMatches, 1)) }}/episodes'
     inputs:
       - { name: show, label: "The show: its link, Spotify URI or ID", required: true }
       - { name: market, label: "As offered in this country (two letters)" }

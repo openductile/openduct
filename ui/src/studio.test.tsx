@@ -4,9 +4,11 @@
 // The page against a stand-in API: what each view shows, and what a person's clicks send.
 // @vitest-environment jsdom
 
+import { withPath } from "./flow/Input";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { App } from "./App";
+import { fresh } from "./Steps";
 
 // The canvas measures what it draws; jsdom has nothing to measure with.
 class Unmeasured {
@@ -108,6 +110,30 @@ describe("the studio", () => {
       name: "Ada",
       email: "ada@example.com",
       password: "correct horse battery",
+    });
+  });
+
+  it("asks for the setup token too when the studio can be reached from other machines", async () => {
+    const sent = stand_in({
+      "GET /api/status": { body: { setup: true, setup_token: true, version: "0.2.0" } },
+      "POST /api/setup": { status: 201, body: session },
+      "GET /api/workflows": { body: { workflows: [] } },
+      "GET /api/templates": { body: { templates: [] } },
+      "GET /api/dashboard": { body: emptyBoard },
+      "GET /api/overview": { body: { workspaces: [] } },
+    });
+    render(<App />);
+    fireEvent.change(await screen.findByLabelText("Your name"), { target: { value: "Ada" } });
+    fireEvent.change(screen.getByLabelText("E-mail address"), { target: { value: "ada@example.com" } });
+    fireEvent.change(screen.getByLabelText(/Password/), { target: { value: "correct horse battery" } });
+    fireEvent.change(screen.getByLabelText(/Setup token/), { target: { value: "abcd-efgh" } });
+    fireEvent.click(screen.getByText("Make the account"));
+    expect(await screen.findByText("Getting started")).toBeTruthy();
+    expect(sent.find((s) => s.route === "POST /api/setup")?.body).toEqual({
+      name: "Ada",
+      email: "ada@example.com",
+      password: "correct horse battery",
+      setup_token: "abcd-efgh",
     });
   });
 
@@ -307,7 +333,7 @@ describe("credentials, workspaces and AI", () => {
   });
 });
 
-// G2 AI agents
+// AI agents
 describe("AI agents", () => {
   it("builds an agent with its tools, limits which may run, and shows each turn and tool call of a test", async () => {
     history.replaceState(null, "", "/workflows/big-orders");
@@ -322,7 +348,7 @@ describe("AI agents", () => {
             name: "order_status",
             description: "An order's status",
             parameters: { type: "object", properties: { id: { type: "string" } }, required: ["id"] },
-            http: { url: "https://shop.example.com/orders/{{ args.id }}" },
+            http: { url: 'https://shop.example.com/orders/{{ args.id }}' },
           },
         ],
       },
@@ -477,7 +503,8 @@ describe("dashboard and alerts", () => {
     expect(screen.getByRole("dialog", { name: "Alerts" }).textContent).toContain("Acme Bakery");
     fireEvent.click(screen.getByLabelText("Dismiss: 2 records waiting in CatchErr"));
     expect(screen.getByLabelText("No alerts")).toBeTruthy();
-    fireEvent.click(screen.getAllByText("Open")[0]!);
+    // By its role: the side's name is drawn as "Open", the mark, "uct", and those letters are not a button.
+    fireEvent.click(screen.getAllByRole("button", { name: "Open" })[0]!);
     expect(localStorage.getItem("openduct.workspace")).toBe("w2");
   });
 
@@ -898,11 +925,22 @@ describe("the canvas", () => {
     expect(within(atOnce).getByRole("radio", { name: "10" }).getAttribute("aria-checked")).toBe("true");
     fireEvent.click(within(atOnce).getByRole("radio", { name: "1" }));
     expect(within(window).getByText(/One at a time/)).toBeTruthy();
+    // And a silence of more than a day is to be told: off unless it says.
+    const quiet = within(window).getByRole("radiogroup", { name: "Tell me if it has not run for" });
+    expect(within(quiet).getByRole("radio", { name: "Off" }).getAttribute("aria-checked")).toBe("true");
+    fireEvent.click(within(quiet).getByRole("radio", { name: "1 day" }));
+    expect(within(window).getByText(/A silence longer than this is an alert/)).toBeTruthy();
+    // A run is stopped after 10 minutes, rather than the 3 hours any run may take.
+    const stop = within(window).getByRole("radiogroup", { name: "Stop a run after" });
+    expect(within(stop).getByRole("radio", { name: "3 hours" }).getAttribute("aria-checked")).toBe("true");
+    fireEvent.click(within(stop).getByRole("radio", { name: "10 minutes" }));
     fireEvent.click(within(window).getByText("Save"));
     await waitFor(() => expect(sent.some((x) => x.route === "PUT /api/workflows/big-orders")).toBe(true));
-    const saved = sent.find((x) => x.route === "PUT /api/workflows/big-orders")?.body as { definition: { trigger: Record<string, unknown>; runs_at_once?: number } };
+    const saved = sent.find((x) => x.route === "PUT /api/workflows/big-orders")?.body as { definition: { trigger: Record<string, unknown>; runs_at_once?: number; expect_run_every?: string } };
     expect(Object.keys(saved.definition.trigger)).toEqual(["topic"]);
     expect(saved.definition.runs_at_once).toBe(1);
+    expect(saved.definition.expect_run_every).toBe("1d");
+    expect((saved.definition as { timeout?: string }).timeout).toBe("10m");
     expect(await within(window).findByText("Saved")).toBeTruthy();
   });
 
@@ -966,13 +1004,26 @@ describe("the canvas", () => {
     // The key names a field the sample input does not have: said before a test runs it empty.
     expect(within(input).getByRole("list", { name: "Not in the input" }).textContent).toContain("value.service is not in the sample input");
 
-    // A field clicked goes into the box being written in, as a template.
+    // A field clicked goes into the box being written in, as a formula.
     const key = within(dialog).getByLabelText("Key") as HTMLInputElement;
     key.focus();
     key.setSelectionRange(0, key.value.length);
     fireEvent.click(within(input).getByText("email"));
     expect(key.value).toBe("{{ value.email }}");
     expect(within(input).queryByRole("list", { name: "Not in the input" })).toBeNull();
+    // Into plain text it is joined: the text before, the field, the text after. Into a formula it goes bare.
+    expect(withPath("Order  is in", 6, 6, "value.id", false).next).toBe('Order {{ value.id }} is in');
+    expect(withPath("", 0, 0, "value.id", false).next).toBe("{{ value.id }}");
+    // Between braces already there, only the path: they are never doubled. After them, braces of its own.
+    expect(withPath("Order {{ Upper() }}!", 15, 15, "value.id", false).next).toBe("Order {{ Upper(value.id) }}!");
+    expect(withPath("Order {{ ", 9, 9, "value.id", false).next).toBe("Order {{ value.id");
+    expect(withPath("{{ value.a }} ", 14, 14, "value.b", false)).toEqual({ next: "{{ value.a }} {{ value.b }}", at: 27 });
+    // = is a letter like any other, and what is selected is replaced.
+    expect(withPath("= x", 2, 3, "value.id", false).next).toBe("= {{ value.id }}");
+    expect(withPath('say "hi" ', 9, 9, "value.name", false).next).toBe('say "hi" {{ value.name }}');
+    expect(withPath("value.total > ", 14, 14, "value.limit", true).next).toBe("value.total > value.limit");
+    expect(withPath("", 0, 0, "value.ok", true).next).toBe("{{ value.ok }}");
+    expect(withPath("{{ value.total >  }}", 17, 17, "value.limit", true).next).toBe("{{ value.total > value.limit }}");
 
     // After a test, what the earlier step gave is there too; in a box that takes an expression it goes in bare.
     fireEvent.click(within(dialog).getByText("Test"));
@@ -1059,5 +1110,20 @@ describe("the side", () => {
     fireEvent.keyDown(find, { key: "Enter" });
     expect(location.pathname).toBe("/credentials");
     expect(await screen.findByText("Add a credential")).toBeTruthy();
+  });
+
+  it("gives a new step that reaches outside a few tries, and leaves the others as they are", () => {
+    // The commonest failure is a moment's: nobody should have to know to add tries.
+    for (const kind of ["http", "email", "ai", "extract", "slack", "postgres", "storage", "web", "run_workflow"]) {
+      expect(fresh(kind, new Set()).retry, kind).toEqual({ attempts: 3, wait: "5s" });
+    }
+    // Shaping, deciding and waiting cannot fail for a moment; an agent tried again would act twice.
+    for (const kind of ["set", "where", "if", "for_each", "javascript", "approval", "wait", "convert", "agent"]) {
+      expect(fresh(kind, new Set()).retry, kind).toBeUndefined();
+    }
+    // Each new step has tries of its own: changing one's does not change another's.
+    const first = fresh("http", new Set());
+    (first.retry as { attempts: number }).attempts = 9;
+    expect(fresh("http", new Set()).retry).toEqual({ attempts: 3, wait: "5s" });
   });
 });

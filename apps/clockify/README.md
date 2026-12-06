@@ -57,9 +57,11 @@ Lists read every page, 50 records at a time.
 
 ## Tested
 
+Not run against a live account; tested against recorded exchanges.
+
 Recorded exchanges (`tests/`): the requests each action sends, and answers shaped as Clockify's API description says
 (made-up values); the detailed report over two pages; the webhook registered, removed, a delivery run and a forged one
-refused. Not run against a live Clockify account.
+refused.
 
 ```sh
 openduct app check apps/clockify --bar 80

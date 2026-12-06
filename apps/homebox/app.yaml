@@ -1,0 +1,85 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Homebox: written by hand from its API description at release v0.27.1 (github.com/sysadminsmedia/homebox,
+# backend/app/api/static/docs/swagger.json, read 2026-12-04): basePath /api, a bearer token (an API key made with
+# POST /v1/users/self/api-keys, or in the profile page), GET /v1/entities (q, page, pageSize, tags, orderBy,
+# orderDirection -> {items, page, pageSize, total}), GET /v1/entities/{id} (warranty, purchase and sale details) and
+# POST /v1/entities; refusals are {error, fields}. From v0.27 items and locations are both "entities".
+format: 2
+app: homebox
+name: Homebox
+category: productivity
+description: "Your own Homebox home inventory: items found and read with their purchase and warranty details, items added, and a run for each new item."
+docs: https://github.com/sysadminsmedia/homebox
+base_url_field: address
+sign_in:
+  - id: homebox
+    label: "Your Homebox's address and an API key"
+    fields:
+      - { name: address, label: "Your Homebox's address, such as https://inventory.example.com" }
+      - { name: api_key, label: "An API key (your profile → API keys)", secret: true }
+    headers: { Authorization: "Bearer {{ credential.api_key }}", Accept: application/json }
+error: "status >= 400 && type(value) == map && has(value.error) ? value.error + (has(value.fields) && value.fields != '' ? ' (' + value.fields + ')' : '') : null"
+actions:
+  list_items:
+    label: Find items
+    description: "Items (and locations) by a search over names, descriptions, serial and model numbers, makers, notes and tags - or all - newest first unless said, each with its name, quantity, price, tags and place, every page up to 2,500."
+    method: GET
+    path: /api/v1/entities
+    inputs:
+      - { name: q, label: "Search for (#<asset id> for one asset id; double quotes for an exact phrase)" }
+      - { name: order_by, label: "Ordered by name, createdAt, updatedAt or assetId (createdAt when empty)" }
+      - { name: order_direction, label: "asc or desc" }
+    query:
+      q: "{{ input.q }}"
+      orderBy: "{{ Coalesce(input.order_by, \"createdAt\") }}"
+      orderDirection: "{{ input.order_direction }}"
+      pageSize: "100"
+    items: value.items
+    next: "value.page * value.pageSize < value.total ? {'page': string(value.page + 1)} : null"
+    max_pages: 25
+    output: { id: text, name: text, description: text, quantity: number, purchasePrice: number, assetId: text, tags: list, entityType: record, parent: record, archived: boolean, insured: boolean, createdAt: text, updatedAt: text }
+  get_item:
+    label: Get an item
+    description: "One item by its id, in full: maker, model and serial numbers, where it is, when and where it was bought and for how much, its warranty (when it ends, lifetime, details), notes and custom fields."
+    method: GET
+    path: "/api/v1/entities/{{ input.item_id }}"
+    inputs:
+      - { name: item_id, label: "The item's id", required: true }
+    output: { id: text, name: text, description: text, manufacturer: text, modelNumber: text, serialNumber: text, quantity: number, location: record, purchaseDate: text, purchaseFrom: text, purchasePrice: number, warrantyExpires: text, lifetimeWarranty: boolean, warrantyDetails: text, notes: text, fields: list, tags: list, assetId: text }
+  create_item:
+    label: Add an item
+    description: "A new item, with a description, quantity, maker, model number, where it is (a location's id) and tags."
+    write: true
+    method: POST
+    path: /api/v1/entities
+    inputs:
+      - { name: name, label: Name, required: true }
+      - { name: description, label: Description }
+      - { name: quantity, label: Quantity, kind: number }
+      - { name: manufacturer, label: Maker }
+      - { name: model_number, label: Model number }
+      - { name: location_id, label: "Where it is (a location's id)" }
+      - { name: tag_ids, label: "Tags (their ids)", kind: list }
+    send:
+      name: "{{ input.name }}"
+      description: "{{ input.description }}"
+      quantity: "{{ input.quantity }}"
+      manufacturer: "{{ input.manufacturer }}"
+      modelNumber: "{{ input.model_number }}"
+      locationId: "{{ input.location_id }}"
+      tagIds: "{{ input.tag_ids }}"
+    output: { id: text, name: text, description: text, quantity: number, manufacturer: text, modelNumber: text, location: record, createdAt: text }
+triggers:
+  new_item:
+    label: "A new item"
+    description: "Each item added to Homebox since the poll before, with its name, quantity, price and tags. Homebox sends no webhooks: it is asked every 15 minutes unless the workflow says."
+    poll:
+      method: GET
+      path: /api/v1/entities
+      query: { orderBy: createdAt, orderDirection: desc, pageSize: "100" }
+      items: value.items
+      next: "value.page * value.pageSize < value.total ? {'page': string(value.page + 1)} : null"
+      id: item.id
+      newest_first: true
+      every: 15m

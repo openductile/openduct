@@ -1,0 +1,109 @@
+format: 2
+name: Answer from Confluence and Jira together
+description: >-
+  A chat for your support and engineering teams that searches two places at once: your documentation pages in
+  Confluence and the issues already resolved in Jira. The question's main words are looked for in both; the best
+  pages are read, the resolved issues that share most words with the question are kept, and a model answers from
+  them alone, naming each source it used - [Doc] for a page, [Issue] for a resolved issue - with links, so a known
+  problem's fix is found whether it was written up or only solved in a ticket. When neither has the answer, it says
+  so. Only the question (email addresses and phone numbers hidden) and the pages' and issues' text go to the model.
+  Put the chat's page behind its password, or on your intranet. Needs: a Confluence credential called confluence, a
+  Jira credential called jira (the same Atlassian site), and an AI credential called model.
+category: Support
+trigger:
+  chat:
+    texts: { title: Ask the docs and the tickets, welcome: "Ask about a product, an error or a setting.", placeholder: "e.g. export fails with error 413" }
+    history: 4
+# What a test runs on: a message as the chat gives it.
+sample:
+  message: Customers get error 413 when they export a large report to CSV - is there a fix?
+  session: 2d9e4c1a-7b3f-4a5e-9c8d-0e1f2a3b4c5d
+  history: []
+  person: {}
+steps:
+  - name: settings
+    set:
+      # Change these to your own: your Atlassian site's name (of mycompany.atlassian.net), the documentation spaces'
+      # keys, the Jira projects, and how many of each an answer reads.
+      site: '{{ "harbourworks" }}'
+      spaces: '{{ ["DOCS", "KB"] }}'
+      projects: '{{ ["SUP", "ENG"] }}'
+      pages: "{{ 3 }}"
+      issues: "{{ 4 }}"
+  - name: question
+    set:
+      text: >-
+        {{ Left(regex_replace(regex_replace(value.message, "[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+[.][A-Za-z]{2,}", "[email]"),
+        "[+]?[0-9][0-9 ()/-]{7,}[0-9]", "[phone]"), 1500) }}
+  - name: words
+    set:
+      list: >-
+        {{ FirstN(Distinct(Filter(Split(Trim(regex_replace(Lower(steps.question.text), "[^\p{L}\p{N}]+", " ")), " "),
+        And(Len(Value) > 2, Not(Value in ["the", "and", "what", "how", "for", "with", "this", "that", "does", "from", "have", "our", "there", "not", "can", "when", "why", "who", "are", "was", "get", "they", "any", "fix", "customers"])))), 6) }}
+  - where: "{{ CountRows(steps.words.list) > 0 }}"
+  - name: match
+    set:
+      words: '{{ "(" & Concat(steps.words.list, "text ~ """ & Value & """", " OR ") & ")" }}'
+  - name: docs
+    confluence:
+      action: search
+      credential: confluence
+      cql: '{{ "space in (" & Concat(steps.settings.spaces, """" & Value & """", ", ") & ") AND type = page AND " & steps.match.words }}'
+      limit: "{{ steps.settings.pages }}"
+    retry: { attempts: 3, wait: 10s }
+  - name: tickets
+    jira:
+      action: find_issues
+      credential: jira
+      jql: >-
+        {{ "project in (" & Concat(steps.settings.projects, Value, ", ") & ") AND statusCategory = Done AND resolved >= -730d AND " &
+        steps.match.words & " ORDER BY resolved DESC" }}
+      fields: summary,description,resolution,resolutiondate,status
+    retry: { attempts: 3, wait: 10s }
+  - name: read
+    for_each:
+      items: "{{ FirstN(Coalesce(steps.docs, []), steps.settings.pages) }}"
+      steps:
+        - name: page
+          confluence: { action: get_page, credential: confluence, page_id: "{{ item.id }}" }
+          retry: { attempts: 3, wait: 10s }
+  # Both kinds as numbered sources: the pages as text, the resolved issues sharing most words with the question.
+  - name: sources
+    javascript: |
+      const plain = (html) => String(html || "").replace(/<h([1-6])[^>]*>/g, "\n").replace(/<li[^>]*>/g, "\n- ")
+        .replace(/<(br|\/p|\/div|\/tr)[^>]*>/g, "\n").replace(/<[^>]+>/g, "").replace(/&nbsp;/g, " ").replace(/&lt;/g, "<")
+        .replace(/&gt;/g, ">").replace(/&quot;/g, '"').replace(/&amp;/g, "&").replace(/\n{3,}/g, "\n\n").trim();
+      const adf = (n) => !n ? "" : n.type === "text" ? n.text : (n.content || []).map(adf).join(n.type === "paragraph" || n.type === "listItem" ? "\n" : "");
+      const words = steps.words.list;
+      const docs = (steps.read || []).map((r) => r.page || {}).filter((p) => p.id).map((p) => ({ kind: "Doc", title: p.title,
+        url: ((p._links || {}).base || "") + ((p._links || {}).webui || ""), text: plain(((p.body || {}).storage || {}).value).slice(0, 5000) }));
+      const site = "https://" + steps.settings.site + ".atlassian.net";
+      const issues = (steps.tickets || []).map((i) => {
+        const f = i.fields || {};
+        const text = (f.summary || "") + "\n" + adf(f.description).slice(0, 3000) + (f.resolution ? "\nResolution: " + f.resolution.name : "");
+        const low = text.toLowerCase();
+        return { kind: "Issue", title: i.key + " " + (f.summary || ""), url: site + "/browse/" + i.key, text,
+          score: words.filter((w) => low.includes(w)).length };
+      }).sort((a, b) => b.score - a.score).slice(0, steps.settings.issues);
+      return [...docs, ...issues].map((s, i) => ({ n: i + 1, kind: s.kind, title: s.title, url: s.url, text: s.text }));
+  - name: answer
+    ai:
+      credential: model
+      system: >-
+        You answer a support or engineering colleague from the sources given, numbered: documentation pages ([Doc])
+        and issues already resolved ([Issue]). Answer only from them, briefly, and put the source numbers you used in
+        brackets, like [2]. When a resolved issue gives the fix, say what it was. When the sources do not answer the
+        question, say so plainly and do not guess.
+      messages: "{{ value.history }}"
+      prompt: >-
+        {{ "Question: " & steps.question.text & Char(10) & Char(10) &
+        If(CountRows(steps.sources) = 0, "Nothing was found in the documentation or the resolved issues.",
+        Concat(steps.sources, "Source " & n & " [" & kind & "] " & title & ":" & Char(10) & text, Char(10) & Char(10))) }}
+      temperature: 0
+      max_tokens: 700
+    retry: { attempts: 2, wait: 10s }
+  - name: reply
+    set:
+      text: >-
+        {{ steps.answer.text & If(CountRows(steps.sources) = 0, "", Char(10) & Char(10) & "Sources:" & Char(10) &
+        Concat(steps.sources As s, s.n & ". [" & s.kind & "] " & s.title & " - " & s.url, Char(10))) }}

@@ -1,0 +1,98 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Demio: hosts, paths and fields from Demio's own API reference, "Public Demio API",
+# https://publicdemioapi.docs.apiary.io/ (its API Blueprint read 2026-11-28; it states no licence, so the labels and
+# descriptions here are our own words). Written by hand.
+format: 2
+app: demio
+name: Demio
+category: marketing
+description: Webinars in Demio - the events and their sessions, registering a person, and who attended.
+docs: https://publicdemioapi.docs.apiary.io/
+hosts: [my.demio.com]
+base_url: https://my.demio.com/api/v1
+sign_in:
+  - id: demio
+    label: An API key and secret
+    fields:
+      - { name: api_key, label: "The API key (Demio: Settings, API)", secret: true }
+      - { name: api_secret, label: The API secret, secret: true }
+    headers: { Api-Key: '{{ credential.api_key }}', Api-Secret: '{{ credential.api_secret }}' }
+# Demio answers a refusal with a list of messages.
+error: "status < 400 ? null : (type(value) == map && has(value.messages) ? value.messages.join('; ') : null)"
+actions:
+  ping:
+    label: Check the key
+    description: Asks Demio whether the key and secret are taken, and whether they are a sandbox pair.
+    method: GET
+    path: /ping
+    output: { pong: boolean, sandbox: boolean }
+  list_events:
+    label: List events
+    description: The events that are not canceled, each with its next session, soonest first - or only the upcoming, past or automated ones.
+    method: GET
+    path: /events
+    inputs:
+      - { name: type, label: "Only: upcoming, past or automated" }
+    query: { type: '{{ input.type }}' }
+    items: value
+    output: { id: number, name: text, description: text, date_id: number, status: text, timestamp: number, zone: text, registration_url: text, automated: record }
+  get_event:
+    label: Look up an event
+    description: One event with every session it has, in the order they are scheduled.
+    method: GET
+    path: '/event/{{ input.event_id }}'
+    inputs:
+      - { name: event_id, label: "The event's id", required: true }
+      - { name: active, label: "Only the sessions still to come or running", kind: boolean }
+    query: { active: '{{ input.active }}' }
+    output: { id: number, name: text, description: text, registrants_stay_registered: boolean, registration_url: text, next_date_id: number, automated: record, dates: list }
+  get_session:
+    label: Look up a session
+    description: One session of an event - when it is, in which time zone, and whether it is scheduled, running or finished.
+    method: GET
+    path: '/event/{{ input.event_id }}/date/{{ input.date_id }}'
+    inputs:
+      - { name: event_id, label: "The event's id", required: true }
+      - { name: date_id, label: "The session's id (date_id)", required: true }
+    output: { date_id: number, status: text, timestamp: number, datetime: text, zone: text }
+  register:
+    label: Register a person
+    description: A person registered for an event, by the event's id or its registration page; the answer holds their own link to join.
+    write: true
+    method: PUT
+    path: /event/register
+    inputs:
+      - { name: event_id, label: "The event's id", kind: number }
+      - { name: ref_url, label: "Or the address of the event's registration page" }
+      - { name: date_id, label: "The session's id (the next one when left out)", kind: number }
+      - { name: name, label: First name, required: true }
+      - { name: email, label: Email, required: true }
+      - { name: last_name, label: Last name }
+      - { name: company, label: Company }
+      - { name: website, label: Website }
+      - { name: phone_number, label: Phone number }
+      - { name: gdpr, label: "The answer to the event's GDPR field" }
+    send:
+      id: '{{ input.event_id }}'
+      ref_url: '{{ input.ref_url }}'
+      date_id: '{{ input.date_id }}'
+      name: '{{ input.name }}'
+      email: '{{ input.email }}'
+      last_name: '{{ input.last_name }}'
+      company: '{{ input.company }}'
+      website: '{{ input.website }}'
+      phone_number: '{{ input.phone_number }}'
+      gdpr: '{{ input.gdpr }}'
+    output: { hash: text, join_link: text }
+  list_participants:
+    label: List a session's participants
+    description: The people of one session with what they answered on registering and whether they attended - or only those of one status.
+    method: GET
+    path: '/report/{{ input.date_id }}/participants'
+    inputs:
+      - { name: date_id, label: "The session's id (date_id)", required: true }
+      - { name: status, label: "Only: attended, did not attend, completed, left early or banned" }
+    query: { status: '{{ input.status }}' }
+    items: value.participants
+    output: { email: text, name: text, custom_fields: list, attended: boolean, status: text }

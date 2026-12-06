@@ -1,0 +1,55 @@
+format: 2
+name: Record each finished batch's lot, materials and machines on its Odoo manufacturing order
+description: >-
+  For plants whose MES (or line controller) posts a message when a batch completes. The batch's manufacturing order
+  is found in Odoo by its reference, and a note is posted on it with a trace key (order and lot together), the lot,
+  the quantity, every material lot used and every machine it ran on - so a recall can be traced from the order, and
+  from the key, in both directions. The MES is answered with the trace key, or told plainly that the order was not
+  found. Needs: an Odoo credential called odoo (your Odoo's address, its database and an API key).
+category: Operations
+trigger:
+  webhook: {}
+# What a test runs on: a finished batch as the MES posts it.
+sample:
+  order: WH/MO/00042
+  lot: lt-2291-b
+  product: Oat drink 1 L
+  qty: 4800
+  materials:
+    - { product: Oats, lot: OAT-55102 }
+    - { product: Rapeseed oil, lot: RO-0931 }
+  machines: [Mixer 2, UHT line 1, Filler 4]
+  completed_at: "2026-12-03T11:05:00Z"
+steps:
+  - name: key
+    set:
+      # One key that names this batch everywhere: the order and the lot, the lot in capitals.
+      trace: '{{ order & "-" & Upper(lot) }}'
+  - name: production
+    odoo:
+      action: search_records
+      credential: odoo
+      model: mrp.production
+      domain: '{{ [["name", "=", order]] }}'
+      fields: name,product_id,state
+    retry: { attempts: 3, wait: 20s }
+  - name: found
+    if:
+      when: "{{ CountRows(steps.production) > 0 }}"
+      then:
+        - name: note
+          odoo:
+            action: post_message
+            credential: odoo
+            model: mrp.production
+            id: "{{ First(steps.production).id }}"
+            text: >-
+              {{ "Batch finished " & format_time(completed_at, "%Y-%m-%d %H:%M") & " UTC. Trace key " & steps.key.trace &
+              ": lot " & Upper(lot) & ", " & qty & " x " & product & ". Materials: " &
+              Concat(materials, product & " (lot " & lot & ")", "; ") & ". Machines: " & join(machines, ", ") & "." }}
+          retry: { attempts: 3, wait: 20s }
+        - name: answer
+          respond: { status: 200, body: { trace: "{{ steps.key.trace }}", order: "{{ order }}", recorded: true } }
+      else:
+        - name: unknown
+          respond: { status: 404, body: { error: '{{ "No manufacturing order " & order & " in Odoo" }}', recorded: false } }

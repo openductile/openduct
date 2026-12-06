@@ -1,0 +1,76 @@
+format: 2
+name: Clean, check and enrich every sign-up in turn before it reaches PostgreSQL
+description: >-
+  Each sign-up read from Kafka passes through three small steps, each with one job: clean (spaces, capitals, the
+  phone in one form), check (an email that is one, a name, a country you serve - the reasons said in words), and
+  enrich (the company's domain, whether the address is a free mailbox, the country's region). One that passes is
+  added to PostgreSQL, or updated by email; one that does not goes to signups.rejected with its reasons, so nothing
+  is lost and nothing half-right reaches the table. Nothing is sent to a model. Needs: a pipeline from your Kafka
+  cluster into the signups topic (see the Kafka connector), and a PostgreSQL credential called crm_db with a signups
+  table (email unique).
+category: Data
+trigger:
+  topic: { name: signups }
+# What a test runs on: a sign-up as the pipeline writes it.
+sample:
+  email: "  Ana.Berg@Harbour-Home.example "
+  name: "ana   berg"
+  phone: "+49 (40) 555-0182"
+  country: de
+  plan: team
+  signed_up_at: "2026-12-03T09:12:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the countries you serve, by region.
+      regions: '{{ { DE: "EU", FR: "EU", NL: "EU", GB: "UK", US: "North America", CA: "North America", AU: "APAC" } }}'
+      free_mail: '{{ ["gmail.com", "googlemail.com", "outlook.com", "hotmail.com", "yahoo.com", "icloud.com", "gmx.de", "web.de"] }}'
+  # 1. Clean.
+  - name: clean
+    set:
+      email: '{{ Lower(Trim(Coalesce(email, ""))) }}'
+      name: '{{ Proper(regex_replace(Trim(Coalesce(name, "")), "\s+", " ")) }}'
+      phone: '{{ regex_replace(Coalesce(phone, ""), "[^0-9+]", "") }}'
+      country: '{{ Upper(Trim(Coalesce(country, ""))) }}'
+  # 2. Check.
+  - name: check
+    javascript: |
+      const c = steps.clean, problems = [];
+      if (!/^[^@\s]+@[^@\s]+\.[a-z]{2,}$/.test(c.email)) problems.push("the email is not an address: " + JSON.stringify(c.email));
+      if (c.name.length < 2) problems.push("there is no name");
+      if (!(c.country in steps.settings.regions)) problems.push("a country not served: " + JSON.stringify(c.country));
+      if (c.phone && !/^\+?\d{7,15}$/.test(c.phone)) problems.push("the phone is not a number: " + JSON.stringify(c.phone));
+      return { ok: problems.length === 0, problems };
+  - name: passed
+    if:
+      when: "{{ steps.check.ok }}"
+      then:
+        # 3. Enrich.
+        - name: enrich
+          set:
+            domain: '{{ regex_extract(steps.clean.email, "@(.+)$", 1) }}'
+            region: "{{ get(steps.settings.regions, steps.clean.country) }}"
+        - name: free
+          set:
+            mailbox: '{{ CountRows(Filter(steps.settings.free_mail, Value = steps.enrich.domain)) > 0 }}'
+        - name: kept
+          postgres:
+            credential: crm_db
+            sql: >-
+              INSERT INTO signups (email, name, phone, country, region, domain, free_mailbox, plan, signed_up_at)
+              VALUES (:email, :name, :phone, :country, :region, :domain, :free::boolean, :plan, :at::timestamptz)
+              ON CONFLICT (email) DO UPDATE SET name = EXCLUDED.name, phone = EXCLUDED.phone, plan = EXCLUDED.plan
+            params:
+              email: "{{ steps.clean.email }}"
+              name: "{{ steps.clean.name }}"
+              phone: "{{ steps.clean.phone }}"
+              country: "{{ steps.clean.country }}"
+              region: "{{ steps.enrich.region }}"
+              domain: "{{ steps.enrich.domain }}"
+              free: "{{ steps.free.mailbox }}"
+              plan: '{{ Coalesce(plan, "free") }}'
+              at: "{{ Coalesce(signed_up_at, Now()) }}"
+          retry: { attempts: 3, wait: 30s }
+      else:
+        - name: rejected
+          topic: { name: signups.rejected, value: "{{ { problems: steps.check.problems, signup: value } }}" }

@@ -1,0 +1,70 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Appwrite: written by hand from Appwrite's server API description
+# (github.com/appwrite/specs, specs/latest/open-api3-latest.json, version 2.7.2, read 2026-12-04) and its webhooks
+# page (https://appwrite.io/docs/advanced/platform/webhooks).
+format: 2
+app: appwrite
+name: Appwrite
+category: developer
+description: The users of an Appwrite project - look them up, find them, label them, and hear when one signs up.
+docs: https://appwrite.io/docs/references/cloud/server-rest/users
+base_url_field: url
+sign_in:
+  - id: appwrite
+    label: An API key
+    fields:
+      - { name: url, label: "The API endpoint, with /v1: https://fra.cloud.appwrite.io/v1, or your own server's" }
+      - { name: project, label: "The project's ID" }
+      - { name: api_key, label: "An API key with the users.read and users.write scopes", secret: true }
+      - { name: webhook_secret, label: "The webhook's signature key (for the New user trigger)", secret: true }
+    headers:
+      X-Appwrite-Project: "{{ credential.project }}"
+      X-Appwrite-Key: "{{ credential.api_key }}"
+# Appwrite's refusals: {"message": "...", "code": 404, "type": "user_not_found", "version": "..."}
+error: "status < 400 ? null : (has(value.message) ? string(value.message) : null)"
+actions:
+  get_user:
+    label: Look up a user
+    description: One user by their ID - name, email, phone, labels, preferences, status and when they signed up.
+    method: GET
+    path: "/users/{{ input.user_id }}"
+    inputs:
+      - { name: user_id, label: "The user's ID", required: true }
+    output: { $id: text, name: text, email: text, phone: text, labels: list, prefs: record, status: boolean, emailVerification: boolean, registration: text }
+  find_users:
+    label: Find users
+    description: The users whose name, email, phone or ID holds the words given (all of them when none), with how many there are.
+    method: GET
+    path: /users
+    inputs:
+      - { name: search, label: "Words to look for (at most 256 characters)" }
+    query: { search: "{{ input.search }}" }
+    items: value.users
+    output: { $id: text, name: text, email: text, phone: text, labels: list, status: boolean, registration: text }
+  set_labels:
+    label: Set a user's labels
+    description: >-
+      Gives a user these labels in place of the ones they have (up to 1,000, each at most 36 letters and digits) - send
+      the old ones too to keep them. Labels can grant access to rows and files.
+    write: true
+    method: PUT
+    path: "/users/{{ input.user_id }}/labels"
+    inputs:
+      - { name: user_id, label: "The user's ID", required: true }
+      - { name: labels, label: "Their labels, all of them", kind: list, required: true }
+    send: { labels: "{{ input.labels }}" }
+    output: { $id: text, labels: list }
+triggers:
+  new_user:
+    label: A new user
+    description: >-
+      Each user created in the project - signing up, or added by the server - as Appwrite's webhook sends them, signed
+      with the webhook's signature key over the workflow's address and the delivery.
+    webhook:
+      signature: { header: x-appwrite-webhook-signature, algorithm: hmac_sha1, encoding: base64, signed: "{address}{body}" }
+      secret: webhook_secret
+      id: "value['$id'] + '/' + value['$createdAt']"
+      setup: >-
+        In the Appwrite Console, the project's Settings, Webhooks, Create webhook: the workflow's address as the
+        POST URL, and only the event users.*.create. Copy the webhook's signature key into this credential.

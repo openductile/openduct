@@ -1,0 +1,815 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# PostHog: made with `openduct app from-openapi` from PostHog's API description, https://us.posthog.com/api/schema/
+# (fetched 2026-11-28), then finished by hand; capturing events from https://posthog.com/docs/api/capture.
+app: posthog
+name: PostHog
+category: analytics
+description: "Product analytics on PostHog - events captured, people, feature flags, insights, dashboards, cohorts and queries."
+docs: "https://posthog.com/docs/api"
+hosts: [us.posthog.com, eu.posthog.com, us.i.posthog.com, eu.i.posthog.com]
+base_url: "https://us.posthog.com"
+base_url_field: base_url
+sign_in:
+  - id: posthog
+    label: A personal API key (to read and change a project)
+    fields:
+      - { name: token, label: A personal API key (Settings > Personal API keys), secret: true }
+      - { name: project_id, label: The project's id (Settings > Project > Project ID) }
+      - name: base_url
+        label: "Another address: https://eu.posthog.com for EU Cloud, or your own PostHog's"
+        optional: true
+    headers: { Authorization: "Bearer {{ credential.token }}" }
+  - id: posthog_project
+    label: A project token (to capture events only)
+    base_url: "https://us.i.posthog.com"
+    fields:
+      - { name: project_api_key, label: The project token (Settings > Project > Project token), secret: true }
+      - name: base_url
+        label: "Another address: https://eu.i.posthog.com for EU Cloud, or your own PostHog's"
+        optional: true
+actions:
+  capture_event:
+    label: Capture an event
+    description: "Sends one event of a person (their distinct id) to the project, with properties if given. Sign in with the project token."
+    write: true
+    method: POST
+    path: /i/v0/e/
+    inputs:
+      - { name: event, label: "The event's name, such as order placed", required: true }
+      - { name: distinct_id, label: "Who did it: the person's distinct id", required: true }
+      - { name: properties, label: "What else to keep with it, as a record", kind: record }
+      - { name: timestamp, label: "When it happened (ISO 8601; now if not given)" }
+    send:
+      api_key: "{{ credential.project_api_key }}"
+      event: "{{ input.event }}"
+      distinct_id: "{{ input.distinct_id }}"
+      properties: "{{ input.properties }}"
+      timestamp: "{{ input.timestamp }}"
+  capture_batch:
+    label: Capture several events
+    description: Sends a list of events to the project in one request. Sign in with the project token.
+    write: true
+    method: POST
+    path: /batch/
+    inputs:
+      - { name: batch, label: "The events: a list of {event, properties: {distinct_id, ...}, timestamp}", required: true, kind: list }
+      - { name: historical_migration, label: These are old events being moved in, kind: boolean }
+    send:
+      api_key: "{{ credential.project_api_key }}"
+      historical_migration: "{{ input.historical_migration }}"
+      batch: "{{ input.batch }}"
+  run_query:
+    label: Run a query
+    description: "Runs a query over the project's data - HogQL (SQL) or any other PostHog query - and gives its results."
+    write: true
+    method: POST
+    path: "/api/projects/{{ credential.project_id }}/query/"
+    timeout: 120
+    inputs:
+      - { name: query, label: "The query, as PostHog's query record - such as {\"kind\": \"HogQLQuery\", \"query\": \"select event, count() from events group by event\"}", required: true, kind: record }
+    send: { query: "{{ input.query }}" }
+    output:
+      results: list
+      columns: list
+      types: list
+      hogql: text
+      hasMore: boolean
+      is_cached: boolean
+      error: text
+  list_persons:
+    label: List people
+    description: "The people of the project - by email, distinct id or a search if given."
+    method: GET
+    path: "/api/projects/{{ credential.project_id }}/persons/"
+    inputs:
+      - { name: distinct_id, label: Only the person with this distinct id }
+      - { name: email, label: Only the person with this email }
+      - { name: search, label: "Only people whose email, name or distinct id holds this text" }
+    query:
+      distinct_id: "{{ input.distinct_id }}"
+      email: "{{ input.email }}"
+      search: "{{ input.search }}"
+      limit: "100"
+    items: value.results
+    next: "value.next == null || value.next == '' ? null : (value.next.startsWith('http') ? value.next : 'https://us.posthog.com' + value.next)"
+    output:
+      id: number
+      name: text
+      distinct_ids: list
+      properties: text
+      created_at: text
+      uuid: text
+      last_seen_at: text
+      matched_fields: list
+  list_feature_flags:
+    label: List feature flags
+    description: "The project's feature flags - only those on, of one kind or matching a search if given."
+    method: GET
+    path: "/api/projects/{{ credential.project_id }}/feature_flags/"
+    inputs:
+      - { name: active, label: "Which: true, false or STALE" }
+      - { name: archived, label: Archived ones (true) or not (false) }
+      - { name: search, label: Only those that hold this text }
+      - { name: tags, label: "Only flags with these tags (a JSON list, as text)" }
+      - { name: type, label: "Which kind: boolean, multivariant, experiment or remote_config" }
+    query:
+      active: "{{ input.active }}"
+      archived: "{{ input.archived }}"
+      search: "{{ input.search }}"
+      tags: "{{ input.tags }}"
+      type: "{{ input.type }}"
+    items: value.results
+    next: "value.next == null || value.next == '' ? null : (value.next.startsWith('http') ? value.next : 'https://us.posthog.com' + value.next)"
+    output:
+      id: number
+      name: text
+      key: text
+      filters: record
+      deleted: boolean
+      active: boolean
+      archived: boolean
+      created_by: record
+      created_at: text
+      updated_at: text
+      version: number
+      last_modified_by: record
+      ensure_experience_continuity: boolean
+      experiment_set: list
+      experiment_set_metadata: list
+      surveys: record
+      features: record
+      can_edit: boolean
+      tags: list
+      usage_dashboard: number
+      analytics_dashboards: list
+      has_enriched_analytics: boolean
+      user_access_level: text
+      is_remote_configuration: boolean
+      has_encrypted_payloads: boolean
+      status: text
+      evaluation_runtime: text
+      bucketing_identifier: text
+      last_called_at: text
+      is_used_in_replay_settings: boolean
+      is_eligible_for_experiment: boolean
+  list_annotations:
+    label: List annotations
+    description: The notes marked on the project's charts.
+    method: GET
+    path: "/api/projects/{{ credential.project_id }}/annotations/"
+    inputs:
+      - { name: search, label: Only those that hold this text }
+    query: { search: "{{ input.search }}", limit: "100" }
+    items: value.results
+    next: "value.next == null || value.next == '' ? null : (value.next.startsWith('http') ? value.next : 'https://us.posthog.com' + value.next)"
+    output:
+      id: number
+      content: text
+      date_marker: text
+      creation_type: text
+      dashboard_item: number
+      dashboard_id: number
+      dashboard_name: text
+      insight_short_id: text
+      insight_name: text
+      insight_derived_name: text
+      created_by: record
+      created_at: text
+      updated_at: text
+      deleted: boolean
+      scope: text
+      emoji: text
+      hidden_in_user_interface: boolean
+  list_events:
+    label: List events
+    description: "The project's events, the newest first - of one name, person or distinct id if given. PostHog recommends Run a query for anything but small exports."
+    method: GET
+    path: "/api/projects/{{ credential.project_id }}/events/"
+    inputs:
+      - { name: before, label: Only events before this time (ISO 8601) }
+      - { name: distinct_id, label: Only events of this distinct id, kind: number }
+      - { name: event, label: Only events of this name }
+      - { name: person_id, label: Only events of this person (their id), kind: number }
+    query:
+      before: "{{ input.before }}"
+      distinct_id: "{{ input.distinct_id }}"
+      event: "{{ input.event }}"
+      person_id: "{{ input.person_id }}"
+    items: value.results
+    next: "value.next == null || value.next == '' ? null : (value.next.startsWith('http') ? value.next : 'https://us.posthog.com' + value.next)"
+    output:
+      id: text
+      distinct_id: text
+      properties: record
+      event: text
+      timestamp: text
+      person: record
+      elements: list
+      elements_chain: text
+  list_experiments:
+    label: List experiments
+    description: The project's experiments.
+    method: GET
+    path: "/api/projects/{{ credential.project_id }}/experiments/"
+    inputs:
+      - { name: archived, label: Archived ones (true) or not (false), kind: boolean }
+      - { name: feature_flag_id, label: Only the experiment of this feature flag (its id), kind: number }
+      - { name: search, label: Only those that hold this text }
+      - { name: status, label: "Only experiments in this state: draft, running, stopped, complete or all" }
+    query:
+      archived: "{{ input.archived }}"
+      feature_flag_id: "{{ input.feature_flag_id }}"
+      search: "{{ input.search }}"
+      status: "{{ input.status }}"
+    items: value.results
+    next: "value.next == null || value.next == '' ? null : (value.next.startsWith('http') ? value.next : 'https://us.posthog.com' + value.next)"
+    output:
+      id: number
+      name: text
+      description: text
+      start_date: text
+      end_date: text
+      feature_flag_key: text
+      feature_flag: record
+      holdout: record
+      exposure_cohort: number
+      parameters: record
+      running_time_calculation: record
+      excluded_variants: list
+      archived: boolean
+      deleted: boolean
+      created_by: record
+      created_at: text
+      updated_at: text
+      type: text
+      conclusion: text
+      conclusion_comment: text
+      status: text
+      is_legacy: boolean
+      user_access_level: text
+      tags: list
+  list_surveys:
+    label: List surveys
+    description: The project's surveys.
+    method: GET
+    path: "/api/projects/{{ credential.project_id }}/surveys/"
+    inputs:
+      - { name: archived, label: Archived ones (true) or not (false), kind: boolean }
+      - { name: search, label: Only those that hold this text }
+      - { name: status, label: Only surveys in this state }
+      - { name: type, label: "Only surveys of this kind: popover, widget, external_survey or api" }
+    query:
+      archived: "{{ input.archived }}"
+      search: "{{ input.search }}"
+      status: "{{ input.status }}"
+      type: "{{ input.type }}"
+    items: value.results
+    next: "value.next == null || value.next == '' ? null : (value.next.startsWith('http') ? value.next : 'https://us.posthog.com' + value.next)"
+    output:
+      id: text
+      name: text
+      description: text
+      type: text
+      schedule: text
+      linked_flag: record
+      linked_flag_id: number
+      linked_insight_id: number
+      targeting_flag: record
+      internal_targeting_flag: record
+      questions: text
+      conditions: record
+      appearance: text
+      created_at: text
+      created_by: record
+      start_date: text
+      end_date: text
+      archived: boolean
+      responses_limit: number
+      feature_flag_keys: list
+      iteration_count: number
+      iteration_frequency_days: number
+      repeat_until_stopped: boolean
+      iteration_start_dates: list
+      current_iteration: number
+      current_iteration_start_date: text
+      response_sampling_start_date: text
+      response_sampling_interval_type: text
+      response_sampling_interval: number
+      response_sampling_limit: number
+      response_sampling_daily_limits: text
+      enable_partial_responses: boolean
+      enable_iframe_embedding: boolean
+      base_language: text
+      translations: text
+      user_access_level: text
+      form_content: text
+      search_match_type: text
+  list_insights:
+    label: List insights
+    description: "The project's insights - saved ones, of one kind or matching a search if given."
+    method: GET
+    path: "/api/projects/{{ credential.project_id }}/insights/"
+    inputs:
+      - { name: insight, label: "Only insights of this kind: TRENDS, FUNNELS, RETENTION, PATHS, STICKINESS or LIFECYCLE" }
+      - { name: saved, label: Only saved insights, kind: boolean }
+      - { name: search, label: Only those that hold this text }
+      - { name: short_id, label: Only the insight with this short id }
+    query:
+      insight: "{{ input.insight }}"
+      saved: "{{ input.saved }}"
+      search: "{{ input.search }}"
+      short_id: "{{ input.short_id }}"
+    items: value.results
+    next: "value.next == null || value.next == '' ? null : (value.next.startsWith('http') ? value.next : 'https://us.posthog.com' + value.next)"
+    output:
+      id: number
+      short_id: text
+      name: text
+      derived_name: text
+      query: record
+      order: number
+      deleted: boolean
+      dashboards: list
+      dashboard_tiles: list
+      last_refresh: text
+      cache_target_age: text
+      next_allowed_client_refresh: text
+      result: text
+      hasMore: boolean
+      columns: list
+      created_at: text
+      created_by: record
+      description: text
+      updated_at: text
+      tags: list
+      favorited: boolean
+      last_modified_at: text
+      last_modified_by: record
+      is_sample: boolean
+      user_access_level: text
+      timezone: text
+      is_cached: boolean
+      query_status: text
+      hogql: text
+      types: list
+      resolved_date_range: record
+      resolved_compare_date_range: record
+      action_names: record
+      query_scan: text
+      warnings: list
+      alerts: list
+      filter_override_context: record
+      last_viewed_at: text
+      search_match_type: text
+  list_cohorts:
+    label: List cohorts
+    description: The project's cohorts of people.
+    method: GET
+    path: "/api/projects/{{ credential.project_id }}/cohorts/"
+    inputs:
+      - { name: search, label: Only those that hold this text }
+      - { name: type, label: "Only cohorts of this kind: static or dynamic" }
+    query: { search: "{{ input.search }}", type: "{{ input.type }}" }
+    items: value.results
+    next: "value.next == null || value.next == '' ? null : (value.next.startsWith('http') ? value.next : 'https://us.posthog.com' + value.next)"
+    output:
+      id: number
+      name: text
+      description: text
+      groups: text
+      deleted: boolean
+      filters: record
+      query: text
+      version: number
+      pending_version: number
+      is_calculating: boolean
+      created_by: record
+      created_at: text
+      last_calculation: text
+      last_backfill_person_properties_at: text
+      errors_calculating: number
+      last_error_message: text
+      count: number
+      last_import_total_count: number
+      last_import_unmatched_count: number
+      is_static: boolean
+      cohort_type: text
+      condition_type: record
+      realtime: record
+      realtime_enabled: boolean
+      experiment_set: list
+      search_match_type: text
+  list_dashboards:
+    label: List dashboards
+    description: The project's dashboards.
+    method: GET
+    path: "/api/projects/{{ credential.project_id }}/dashboards/"
+    inputs:
+      - { name: pinned, label: Only pinned dashboards, kind: boolean }
+      - { name: search, label: Only those that hold this text }
+    query: { pinned: "{{ input.pinned }}", search: "{{ input.search }}" }
+    items: value.results
+    next: "value.next == null || value.next == '' ? null : (value.next.startsWith('http') ? value.next : 'https://us.posthog.com' + value.next)"
+    output:
+      id: number
+      name: text
+      description: text
+      pinned: boolean
+      created_at: text
+      created_by: record
+      last_accessed_at: text
+      last_viewed_at: text
+      folder: text
+      file_system_id: text
+      file_system_path: text
+      is_shared: boolean
+      deleted: boolean
+      creation_mode: text
+      tags: list
+      user_access_level: text
+      last_refresh: text
+      team_id: number
+      search_match_type: text
+  list_actions:
+    label: List actions
+    description: "The project's actions: named sets of events."
+    method: GET
+    path: "/api/projects/{{ credential.project_id }}/actions/"
+    inputs:
+      - { name: search, label: Only those that hold this text }
+    query: { search: "{{ input.search }}" }
+    items: value.results
+    next: "size(value.results) == 0 ? null : {'offset': (page == null ? 0 : int(page['offset'])) + size(value.results)}"
+    output:
+      id: number
+      name: text
+      description: text
+      tags: list
+      post_to_slack: boolean
+      slack_message_format: text
+      steps: list
+      created_at: text
+      created_by: record
+      deleted: boolean
+      is_calculating: boolean
+      last_calculated_at: text
+      team_id: number
+      is_action: boolean
+      bytecode_error: text
+      pinned_at: text
+      creation_context: text
+      user_access_level: text
+  list_session_recordings:
+    label: List session recordings
+    description: "The project's session recordings, the newest first."
+    method: GET
+    path: "/api/projects/{{ credential.project_id }}/session_recordings/"
+    items: value.results
+    next: "size(value.results) == 0 ? null : {'offset': (page == null ? 0 : int(page['offset'])) + size(value.results)}"
+    output:
+      id: text
+      distinct_id: text
+      viewed: boolean
+      viewers: list
+      recording_duration: number
+      active_seconds: number
+      inactive_seconds: number
+      start_time: text
+      end_time: text
+      click_count: number
+      keypress_count: number
+      mouse_activity_count: number
+      console_log_count: number
+      console_warn_count: number
+      console_error_count: number
+      start_url: text
+      person: record
+      retention_period_days: number
+      expiry_time: text
+      recording_ttl: number
+      snapshot_source: text
+      snapshot_library: text
+      ongoing: boolean
+      activity_score: number
+      external_references: list
+      matches_filters: boolean
+      total_size: number
+      event_count: number
+  create_feature_flag:
+    label: Create a feature flag
+    description: "Makes a feature flag with a key, and the release conditions if given."
+    write: true
+    method: POST
+    path: "/api/projects/{{ credential.project_id }}/feature_flags/"
+    inputs:
+      - { name: key, label: "The flag's key, as code asks for it" }
+      - { name: name, label: What it is for }
+      - { name: filters, label: "Who gets it: the release conditions, as PostHog's filters record", kind: record }
+      - { name: active, label: On (true) or off (false), kind: boolean }
+      - { name: tags, label: "The tags, as a list", kind: list }
+    send:
+      key: "{{ input.key }}"
+      name: "{{ input.name }}"
+      filters: "{{ input.filters }}"
+      active: "{{ input.active }}"
+      tags: "{{ input.tags }}"
+    output:
+      id: number
+      name: text
+      key: text
+      filters: record
+      deleted: boolean
+      active: boolean
+      archived: boolean
+      created_by: record
+      created_at: text
+      updated_at: text
+      version: number
+      last_modified_by: record
+      ensure_experience_continuity: boolean
+      experiment_set: list
+      experiment_set_metadata: list
+      surveys: record
+      features: record
+      can_edit: boolean
+      tags: list
+      usage_dashboard: number
+      analytics_dashboards: list
+      has_enriched_analytics: boolean
+      user_access_level: text
+      is_remote_configuration: boolean
+      has_encrypted_payloads: boolean
+      status: text
+      evaluation_runtime: text
+      bucketing_identifier: text
+      last_called_at: text
+      is_used_in_replay_settings: boolean
+      is_eligible_for_experiment: boolean
+  create_annotation:
+    label: Add an annotation
+    description: "Marks a time on the project's charts with a note - a release, a campaign."
+    write: true
+    method: POST
+    path: "/api/projects/{{ credential.project_id }}/annotations/"
+    inputs:
+      - { name: content, label: What it says }
+      - { name: date_marker, label: The time it marks (ISO 8601) }
+      - { name: dashboard_id, label: "The dashboard it is on (its id), for one of that scope", kind: number }
+      - { name: scope, label: "Where it shows: project (the default), organization, dashboard or dashboard_item" }
+    send:
+      content: "{{ input.content }}"
+      date_marker: "{{ input.date_marker }}"
+      dashboard_id: "{{ input.dashboard_id }}"
+      scope: "{{ input.scope }}"
+    output:
+      id: number
+      content: text
+      date_marker: text
+      creation_type: text
+      dashboard_item: number
+      dashboard_id: number
+      dashboard_name: text
+      insight_short_id: text
+      insight_name: text
+      insight_derived_name: text
+      created_by: record
+      created_at: text
+      updated_at: text
+      deleted: boolean
+      scope: text
+      emoji: text
+      hidden_in_user_interface: boolean
+  get_person:
+    label: Get a person
+    description: "One person - their properties and distinct ids."
+    method: GET
+    path: "/api/projects/{{ credential.project_id }}/persons/{{ input.id }}/"
+    inputs:
+      - { name: id, label: The person's id, required: true }
+    output:
+      id: number
+      name: text
+      distinct_ids: list
+      properties: text
+      created_at: text
+      uuid: text
+      last_seen_at: text
+  get_feature_flag:
+    label: Get a feature flag
+    description: "One feature flag - its key, whether it is on, and who gets it."
+    method: GET
+    path: "/api/projects/{{ credential.project_id }}/feature_flags/{{ input.id }}/"
+    inputs:
+      - { name: id, label: The flag's id (a number), required: true, kind: number }
+    output:
+      id: number
+      name: text
+      key: text
+      filters: record
+      deleted: boolean
+      active: boolean
+      archived: boolean
+      created_by: record
+      created_at: text
+      updated_at: text
+      version: number
+      last_modified_by: record
+      ensure_experience_continuity: boolean
+      experiment_set: list
+      experiment_set_metadata: list
+      surveys: record
+      features: record
+      can_edit: boolean
+      tags: list
+      usage_dashboard: number
+      analytics_dashboards: list
+      has_enriched_analytics: boolean
+      user_access_level: text
+      is_remote_configuration: boolean
+      has_encrypted_payloads: boolean
+      status: text
+      evaluation_runtime: text
+      bucketing_identifier: text
+      last_called_at: text
+      is_used_in_replay_settings: boolean
+      is_eligible_for_experiment: boolean
+  get_insight:
+    label: Get an insight
+    description: "One insight, with its query and last results."
+    method: GET
+    path: "/api/projects/{{ credential.project_id }}/insights/{{ input.id }}/"
+    inputs:
+      - { name: id, label: The insight's id (a number), required: true, kind: number }
+    output:
+      id: number
+      short_id: text
+      name: text
+      derived_name: text
+      query: record
+      order: number
+      deleted: boolean
+      dashboards: list
+      dashboard_tiles: list
+      last_refresh: text
+      cache_target_age: text
+      next_allowed_client_refresh: text
+      result: text
+      hasMore: boolean
+      columns: list
+      created_at: text
+      created_by: record
+      description: text
+      updated_at: text
+      tags: list
+      favorited: boolean
+      last_modified_at: text
+      last_modified_by: record
+      is_sample: boolean
+      user_access_level: text
+      timezone: text
+      is_cached: boolean
+      query_status: text
+      hogql: text
+      types: list
+      resolved_date_range: record
+      resolved_compare_date_range: record
+      action_names: record
+      query_scan: text
+      warnings: list
+      alerts: list
+      filter_override_context: record
+      last_viewed_at: text
+      search_match_type: text
+  get_cohort:
+    label: Get a cohort
+    description: "One cohort - its name, its conditions and how many people are in it."
+    method: GET
+    path: "/api/projects/{{ credential.project_id }}/cohorts/{{ input.id }}/"
+    inputs:
+      - { name: id, label: The cohort's id (a number), required: true, kind: number }
+    output:
+      id: number
+      name: text
+      description: text
+      groups: text
+      deleted: boolean
+      filters: record
+      query: text
+      version: number
+      pending_version: number
+      is_calculating: boolean
+      created_by: record
+      created_at: text
+      last_calculation: text
+      last_backfill_person_properties_at: text
+      errors_calculating: number
+      last_error_message: text
+      count: number
+      last_import_total_count: number
+      last_import_unmatched_count: number
+      is_static: boolean
+      cohort_type: text
+      condition_type: record
+      realtime: record
+      realtime_enabled: boolean
+      experiment_set: list
+      search_match_type: text
+  get_dashboard:
+    label: Get a dashboard
+    description: "One dashboard, with its tiles."
+    method: GET
+    path: "/api/projects/{{ credential.project_id }}/dashboards/{{ input.id }}/"
+    inputs:
+      - { name: id, label: The dashboard's id (a number), required: true, kind: number }
+    output:
+      id: number
+      name: text
+      description: text
+      pinned: boolean
+      created_at: text
+      created_by: record
+      last_accessed_at: text
+      last_viewed_at: text
+      folder: text
+      file_system_id: text
+      file_system_path: text
+      is_shared: boolean
+      deleted: boolean
+      creation_mode: text
+      filters: record
+      variables: record
+      breakdown_colors: list
+      data_color_theme_id: number
+      tags: list
+      user_access_level: text
+      last_refresh: text
+      persisted_filters: record
+      persisted_variables: record
+      team_id: number
+      quick_filter_ids: list
+      customization: record
+      tiles: list
+  update_feature_flag:
+    label: Change a feature flag
+    description: "Changes a feature flag - turns it on or off, renames it, or changes who gets it."
+    write: true
+    method: PATCH
+    path: "/api/projects/{{ credential.project_id }}/feature_flags/{{ input.id }}/"
+    inputs:
+      - { name: id, label: The flag's id (a number), required: true, kind: number }
+      - { name: key, label: A new key }
+      - { name: name, label: What it is for }
+      - { name: filters, label: "Who gets it: the release conditions, as PostHog's filters record", kind: record }
+      - { name: active, label: On (true) or off (false), kind: boolean }
+      - { name: archived, label: Archived ones (true) or not (false), kind: boolean }
+      - { name: tags, label: "The tags, as a list", kind: list }
+    send:
+      key: "{{ input.key }}"
+      name: "{{ input.name }}"
+      filters: "{{ input.filters }}"
+      active: "{{ input.active }}"
+      archived: "{{ input.archived }}"
+      tags: "{{ input.tags }}"
+    output:
+      id: number
+      name: text
+      key: text
+      filters: record
+      deleted: boolean
+      active: boolean
+      archived: boolean
+      created_by: record
+      created_at: text
+      updated_at: text
+      version: number
+      last_modified_by: record
+      ensure_experience_continuity: boolean
+      experiment_set: list
+      experiment_set_metadata: list
+      surveys: record
+      features: record
+      can_edit: boolean
+      tags: list
+      usage_dashboard: number
+      analytics_dashboards: list
+      has_enriched_analytics: boolean
+      user_access_level: text
+      is_remote_configuration: boolean
+      has_encrypted_payloads: boolean
+      status: text
+      evaluation_runtime: text
+      bucketing_identifier: text
+      last_called_at: text
+      is_used_in_replay_settings: boolean
+      is_eligible_for_experiment: boolean
+  delete_feature_flag:
+    label: Remove a feature flag
+    description: "Removes a feature flag (PostHog marks it deleted; it keeps no hard delete)."
+    write: true
+    method: PATCH
+    path: "/api/projects/{{ credential.project_id }}/feature_flags/{{ input.id }}/"
+    inputs:
+      - { name: id, label: The flag's id (a number), required: true, kind: number }
+    send: { deleted: "{{ true }}" }
+    output: { id: number, key: text, name: text, active: boolean, deleted: boolean }

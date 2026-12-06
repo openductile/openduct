@@ -1,0 +1,174 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# EasyPost: written by hand from EasyPost's API reference (https://docs.easypost.com, read as markdown 2026-12-04):
+# Authentication (the API key as HTTP basic's user name, no password), Shipment (create with rates, one-call buy,
+# retrieve), Tracker (create, retrieve, list), Pagination (has_more, before_id), Errors ({error: {code, message,
+# errors}}), Event and Webhook (POST/DELETE /v2/webhooks, custom_headers). Labels and descriptions are our own words.
+format: 2
+app: easypost
+name: EasyPost
+category: commerce
+description: "Shipping with EasyPost: rates for a parcel, a label for a chosen service, parcels tracked, and its tracking events."
+docs: https://docs.easypost.com/docs/shipments
+hosts: [api.easypost.com]
+base_url: https://api.easypost.com/v2
+sign_in:
+  - id: easypost
+    label: An API key
+    fields:
+      - { name: api_key, label: "The API key (Account settings → API Keys: a test or a production key)", secret: true }
+    basic: { username: "{{ credential.api_key }}" }
+# EasyPost's refusals say what is wrong in message, and field by field in errors (records or plain text).
+error: >-
+  status < 400 ? null
+  : (has(value.error) && has(value.error.message) ? value.error.message
+    + (has(value.error.errors) && size(value.error.errors) > 0
+      ? ': ' + value.error.errors.map(e, type(e) == string ? e : (has(e.field) ? e.field + ' - ' : '') + (has(e.message) ? e.message : '')).join('; ')
+      : '')
+    : (has(value.message) ? value.message : null))
+actions:
+  get_rates:
+    label: Get rates for a parcel
+    description: "A shipment from one address to another, with the rates of the account's carriers: carrier, service, price and days. Nothing is bought."
+    write: true
+    method: POST
+    path: /shipments
+    inputs: &shipment_inputs
+      - { name: from_address, label: "From: name, company, street1, street2, city, state, zip, country, phone, email", kind: record, required: true }
+      - { name: to_address, label: "To: name, company, street1, street2, city, state, zip, country, phone, email", kind: record, required: true }
+      - { name: parcel, label: "The parcel: length, width, height (inches), weight (ounces)", kind: record, required: true }
+      - { name: reference, label: "A reference of your own (such as the order number)" }
+    send:
+      shipment:
+        from_address: "{{ input.from_address }}"
+        to_address: "{{ input.to_address }}"
+        parcel: "{{ input.parcel }}"
+        reference: "{{ input.reference }}"
+    output: &shipment
+      id: text
+      mode: text
+      status: text
+      reference: text
+      tracking_code: text
+      to_address: record
+      from_address: record
+      parcel: record
+      rates: list
+      selected_rate: record
+      postage_label: record
+      tracker: record
+      messages: list
+      created_at: text
+  buy_label_for_service:
+    label: Buy a label for a chosen service
+    description: "A shipment bought in one call, when the carrier account and service are known (Priority, GroundAdvantage, NextDayAir, ...): its label and tracking code."
+    write: true
+    method: POST
+    path: /shipments
+    inputs:
+      - { name: from_address, label: "From: name, company, street1, street2, city, state, zip, country, phone, email", kind: record, required: true }
+      - { name: to_address, label: "To: name, company, street1, street2, city, state, zip, country, phone, email", kind: record, required: true }
+      - { name: parcel, label: "The parcel: length, width, height (inches), weight (ounces)", kind: record, required: true }
+      - { name: carrier_account, label: "The carrier account's id (ca_...)", required: true }
+      - { name: service, label: "The service, as the carrier names it (Priority, GroundAdvantage, NextDayAir, ...)", required: true }
+      - { name: reference, label: "A reference of your own (such as the order number)" }
+      - { name: insurance, label: "Insurance, in US dollars (such as 100.00)" }
+    send:
+      shipment:
+        from_address: "{{ input.from_address }}"
+        to_address: "{{ input.to_address }}"
+        parcel: "{{ input.parcel }}"
+        service: "{{ input.service }}"
+        carrier_accounts: ["{{ input.carrier_account }}"]
+        reference: "{{ input.reference }}"
+        insurance: "{{ input.insurance }}"
+    output: *shipment
+  get_shipment:
+    label: Get a shipment
+    description: "A shipment: its addresses (the customer's name and email among them), parcel, rates, the label bought, its tracking code and status."
+    method: GET
+    path: "/shipments/{{ input.shipment_id }}"
+    inputs:
+      - { name: shipment_id, label: "The shipment's id (shp_...)", required: true }
+    output: *shipment
+  track_parcel:
+    label: Track a parcel
+    description: "A tracker for a parcel shipped elsewhere, by its tracking code (and carrier): its status now, and tracking events from then on. The same parcel twice gives the same tracker."
+    write: true
+    method: POST
+    path: /trackers
+    inputs:
+      - { name: tracking_code, label: The tracking code, required: true }
+      - { name: carrier, label: "The carrier (USPS, UPS, FedEx, DHLExpress, ...; worked out from the code when empty)" }
+    send:
+      tracker:
+        tracking_code: "{{ input.tracking_code }}"
+        carrier: "{{ input.carrier }}"
+    output: &tracker
+      id: text
+      mode: text
+      tracking_code: text
+      status: text
+      status_detail: text
+      carrier: text
+      est_delivery_date: text
+      signed_by: text
+      shipment_id: text
+      public_url: text
+      tracking_details: list
+      carrier_detail: record
+      created_at: text
+      updated_at: text
+  get_tracker:
+    label: Get a tracker
+    description: "Where a parcel is: its status (pre_transit, in_transit, out_for_delivery, delivered, ...), the estimated delivery date, each scan and the public tracking page."
+    method: GET
+    path: "/trackers/{{ input.tracker_id }}"
+    inputs:
+      - { name: tracker_id, label: "The tracker's id (trk_...)", required: true }
+    output: *tracker
+  list_trackers:
+    label: List trackers
+    description: "Trackers, newest first: by tracking code and carrier, or since a time; up to 1,000."
+    method: GET
+    path: /trackers
+    inputs:
+      - { name: tracking_code, label: "Only this tracking code" }
+      - { name: carrier, label: "Only this carrier" }
+      - { name: start_datetime, label: "Only those made after (such as 2026-12-01T00:00:00Z)" }
+    query:
+      tracking_code: "{{ input.tracking_code }}"
+      carrier: "{{ input.carrier }}"
+      start_datetime: "{{ input.start_datetime }}"
+      page_size: "100"
+    items: value.trackers
+    next: "has(value.has_more) && value.has_more && size(value.trackers) > 0 ? {'before_id': value.trackers[size(value.trackers) - 1].id} : null"
+    max_pages: 10
+    output: *tracker
+triggers:
+  event:
+    label: An event (a parcel's tracking changed, ...)
+    description: >-
+      Each event EasyPost sends - a parcel's tracking updated, a tracker made, a refund done - with the object it is
+      about (a tracker's status, scans and estimated delivery). Turning the workflow on adds a webhook for its address,
+      with a token of its own in a header; turning it off takes it away.
+    inputs:
+      - { name: events, label: "Which, separated by commas: tracker.updated, tracker.created, refund.successful, batch.updated, ...", description: "tracker.updated when empty" }
+    webhook:
+      signature: { header: x-webhook-token, algorithm: token }
+      secret: webhook_token
+      id: value.id
+      only: "(input.events == null ? ['tracker.updated'] : input.events.split(',').map(e, e.trim())).exists(e, e == value.description)"
+      event: value
+      register:
+        - method: POST
+          path: /webhooks
+          send:
+            webhook:
+              url: "{{ input.address }}"
+              custom_headers: [{ name: X-Webhook-Token, value: "{{ input.secret }}" }]
+      keep:
+        webhook_token: input.secret
+        webhook_id: value.id
+      unregister:
+        - { method: DELETE, path: "/webhooks/{{ input.registered.webhook_id }}" }

@@ -14,9 +14,9 @@ variable "region" {
 }
 
 variable "openduct_version" {
-  description = "The OpenDuct release to run, as v0.1.2."
+  description = "The OpenDuct release to run, as v0.2.0."
   type        = string
-  default     = "v0.1.2"
+  default     = "v0.2.0"
 }
 
 variable "arch" {

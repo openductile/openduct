@@ -1,0 +1,61 @@
+format: 2
+name: Offer one webhook address that any form tool can post to
+description: >-
+  Your Webflow site's forms, a Jotform, a Typeform, a landing page builder and your own HTML forms all post to this
+  one address; each answer is read whatever shape it comes in - fields at the top, under data, or as a list of
+  answers - into one record: who (name, email, phone), which form, which page, and every other field kept as it
+  was. The record is added to your form answers table and written to the forms.answers topic, so one workflow
+  follows up on all of them and nothing depends on which tool made the form. Nothing is sent to a model. Needs:
+  nothing more; give each form tool this workflow's address and its token.
+category: Data
+trigger:
+  webhook: { token: "" }
+# What a test runs on: a Webflow form as Webflow posts it.
+sample:
+  name: Contact Us
+  siteId: 64f1c0ffee0000000000a1b2
+  formId: 64f1c0ffee0000000000c3d4
+  submittedAt: "2026-12-03T10:14:00.000Z"
+  data:
+    Name: Ana Berg
+    Email: " Ana.Berg@Nordfrakt.example "
+    Phone: "+44 20 7946 0123"
+    Message: We ship 400 parcels a day and want to know about your API.
+steps:
+  - name: answer
+    javascript: |
+      // Every field, whatever the tool: top level, under data / fields / form_response, or a list of answers.
+      const v = value || {};
+      let fields = Object.assign({}, v.data || v.fields || {});
+      const list = (v.form_response && v.form_response.answers) || v.answers;
+      if (Array.isArray(list)) for (const a of list) {
+        const k = (a.field && (a.field.ref || a.field.id)) || a.name || a.label;
+        fields[k] = a.text ?? a.email ?? a.phone_number ?? a.number ?? (a.choice && a.choice.label) ?? a.value ?? "";
+      }
+      if (!Object.keys(fields).length) fields = Object.fromEntries(Object.entries(v).filter(([k, x]) => typeof x !== "object"));
+      const pick = (re) => { const k = Object.keys(fields).find((n) => re.test(n)); return k ? String(fields[k]).trim() : ""; };
+      return {
+        email: pick(/^(e-?mail|email address|your email|work email)$/i).toLowerCase(),
+        name: pick(/^(name|full name|your name)$/i) || [pick(/^first.?name$/i), pick(/^last.?name$/i)].join(" ").trim(),
+        phone: pick(/^(phone|telephone|mobile|phone number)$/i).replace(/[^0-9+]/g, ""),
+        form: String(v.name || v.formName || v.form_id || v.formID || (v.form_response && v.form_response.form_id) || "form"),
+        page: String(v.pageUrl || v.page_url || v.referrer || ""),
+        fields,
+      };
+  - name: kept
+    table:
+      name: form_answers
+      action: insert
+      row:
+        at: "{{ Now() }}"
+        form: "{{ steps.answer.form }}"
+        email: "{{ steps.answer.email }}"
+        name: "{{ steps.answer.name }}"
+        phone: "{{ steps.answer.phone }}"
+        fields: "{{ to_json(steps.answer.fields) }}"
+  - name: passed_on
+    topic:
+      name: forms.answers
+      key: "{{ steps.answer.email }}"
+      value: "{{ steps.answer }}"
+  - respond: { status: 200, body: { ok: true } }

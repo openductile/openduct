@@ -1,0 +1,129 @@
+format: 2
+name: Overdue Xero invoices, chased politely and only once
+description: >-
+  Every Monday at 9:00 the invoices awaiting payment in Xero are read, and the sales invoices 14 or more days past
+  their due date that were not reminded before are gathered into one polite e-mail per customer, sent from your
+  Outlook mailbox. The first time, the reminders wait for your approval: Slack gets the list with a link, and nothing
+  is sent until you approve; once approved, later Mondays send on their own. Every invoice reminded is kept in the
+  invoice_reminders data table, so no payer is chased twice for the same invoice, and Slack is told who was reminded.
+  Make the table once, under Tables: invoice_reminders, with the columns invoice_id, invoice_number, customer (text)
+  and reminded_on (text). A customer Xero holds no e-mail address for is named in Slack instead. Needs: xero, work
+  (microsoft_365), slack.
+category: Finance
+trigger:
+  schedule: { every: week, on: [monday], at: "09:00", timezone: Australia/Sydney }
+# What a test runs on: an event as this trigger gives it.
+sample:
+  scheduled_at: '2026-11-29T22:00:00Z'
+steps:
+  - name: today
+    datetime: { value: '{{ value.scheduled_at }}', timezone: Australia/Sydney, format: "%Y-%m-%d" }
+  - name: open
+    xero:
+      action: list_invoices
+      credential: xero
+      statuses: AUTHORISED
+    retry: { attempts: 3, wait: 30s }
+  # Overdue: a sales invoice awaiting payment, due 14 or more days ago. Xero writes the due date as
+  # 2026-09-20T00:00:00.
+  - name: overdue
+    list:
+      items: '{{ steps.open }}'
+      filter: >-
+        {{ And(Not(IsMissing(item.Status)), item.Status = "AUTHORISED", Not(IsMissing(item.Type)), item.Type =
+        "ACCREC", Not(IsMissing(item.DueDateString)), Not(IsMissing(item.AmountDue)), item.AmountDue > 0,
+        ((Value(DateTimeValue(steps.today.date & "T00:00:00Z")) - Value(DateTimeValue(Mid(item.DueDateString, 1, 10)
+        & "T00:00:00Z"))) / 86400) >= 14) }}
+  - name: reminded
+    table: { name: invoice_reminders, action: get, limit: 10000 }
+  - name: fresh
+    list:
+      items: '{{ steps.overdue }}'
+      filter: '{{ Not(item.InvoiceID exactin ForAll(steps.reminded As r, r.invoice_id)) }}'
+  - where: '{{ Len(steps.fresh) > 0 }}'
+  # One e-mail per customer: their invoices, each with its number, due date and what is owed.
+  - name: letters
+    javascript: |
+      const byCustomer = new Map();
+      for (const inv of steps.fresh) {
+        const c = inv.Contact || {};
+        const key = c.ContactID || c.Name || inv.InvoiceID;
+        if (!byCustomer.has(key)) {
+          byCustomer.set(key, { customer: c.Name || "Customer", email: String(c.EmailAddress || "").trim(), invoices: [], total: 0 });
+        }
+        const letter = byCustomer.get(key);
+        letter.invoices.push({
+          id: inv.InvoiceID,
+          number: inv.InvoiceNumber || inv.InvoiceID,
+          due: String(inv.DueDateString).slice(0, 10),
+          owed: Number(inv.AmountDue),
+          currency: inv.CurrencyCode || "",
+        });
+        letter.total = Math.round((letter.total + Number(inv.AmountDue)) * 100) / 100;
+      }
+      const all = [...byCustomer.values()].map((l) => ({
+        ...l,
+        lines: l.invoices.map((i) => ("- Invoice " + i.number + ", due " + i.due + ": " + i.owed.toFixed(2) + " " + i.currency).trim()).join("\n"),
+      }));
+      return { send: all.filter((l) => l.email.includes("@")), no_address: all.filter((l) => !l.email.includes("@")).map((l) => l.customer) };
+  - name: said
+    set:
+      list: >-
+        {{ Concat(ForAll(steps.letters.send As l, ((l.customer & " (") & Concat(ForAll(l.invoices As i, i.number),
+        Value, ", ")) & ")"), Value, "; ") }}
+  # The first time, a person approves: the workflow's state remembers that they did.
+  - name: trust
+    state: { get: [approved_once] }
+  - name: first_time
+    if:
+      when: '{{ And(steps.trust.approved_once <> true, Len(steps.letters.send) > 0) }}'
+      then:
+        - name: ask
+          slack:
+            action: send
+            credential: slack
+            channel: "#finance"
+            text: 'Overdue reminders are ready for {{ steps.said.list }}. Nothing is sent until you approve, here (the link works once): {{ links.decide }}'
+          retry: { attempts: 3, wait: 10s }
+        - name: decide
+          approval:
+            title: 'Send {{ Len(steps.letters.send) }} overdue reminders?'
+            description: '{{ steps.said.list }}'
+            approve: Send them, and send on your own from now on
+            reject: Do not send
+            timeout: 3d
+            on_timeout: continue
+        - name: declined
+          if:
+            when: '{{ Not(steps.decide.approved) }}'
+            then:
+              - stop: {}
+        - name: trusted
+          state: { set: { approved_once: true } }
+  - name: send
+    for_each:
+      items: '{{ steps.letters.send }}'
+      steps:
+        - name: mail
+          microsoft_365:
+            action: send_email
+            credential: work
+            to: '{{ item.email }}'
+            subject: 'A reminder: {{ If((Len(item.invoices) = 1), ("invoice " & item.invoices[0].number), (Text(Len(item.invoices)) & " invoices")) }} now overdue'
+            text: "Hello,\n\nA friendly reminder that the following {{ If((Len(item.invoices) = 1), \"invoice is\", \"invoices are\") }} past due:\n\n{{ item.lines }}\n\nIf you have paid in the last few days, thank you - please ignore this note. If something is holding payment up, reply to this e-mail and we will sort it out.\n\nKind regards,\nAccounts"
+          retry: { attempts: 3, wait: 30s }
+        - name: keep
+          table:
+            name: invoice_reminders
+            action: insert
+            rows: >-
+              {{ ForAll(item.invoices As i, { invoice_id: i.id, invoice_number: i.number, customer: item.customer,
+              reminded_on: steps.today.date }) }}
+  - name: tell
+    slack:
+      action: send
+      credential: slack
+      channel: "#finance"
+      text: >-
+        {{ If((Len(steps.letters.send) > 0), (("Overdue reminders sent to " & steps.said.list) & "."), "No overdue reminders sent.") }}{{ If((Len(steps.letters.no_address) > 0), ((" No e-mail address in Xero for: " & Concat(steps.letters.no_address, Value, ", ")) & "."), "") }}
+    retry: { attempts: 3, wait: 10s }

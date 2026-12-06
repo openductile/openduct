@@ -53,6 +53,8 @@ API, newest first, up to a number (100 by default).
 
 ## Tested
 
-Recorded exchanges made from TheHive's API description (`tests/`), with made-up data. Not run against a live TheHive.
+Not run against a live account; tested against recorded exchanges.
 
-Triggers are tested with recorded exchanges (`tests/trigger_*.yaml`); none was run against a live account.
+Recorded exchanges made from TheHive's API description (`tests/`), with made-up data.
+
+Triggers are tested with recorded exchanges (`tests/trigger_*.yaml`).

@@ -1,0 +1,64 @@
+format: 2
+name: Same-day deliveries from your shop dispatched with Onfleet
+description: >-
+  Each paid Shopify order with your same-day delivery method becomes an Onfleet task within a minute: the shipping
+  address in one line, the customer's name and phone, the items as the task's notes, a delivery window from the
+  time it can leave your shop to the end of your delivery day, and given to the nearest driver on duty. The driver's
+  app guides them there and Onfleet texts the customer as they approach; the order is tagged with the task's short
+  id. Orders with other shipping methods are left to your usual carriers. Nothing is sent to a model. Needs: a
+  Shopify credential called shopify, and an Onfleet credential called onfleet.
+category: Operations
+trigger:
+  shopify: { when: order_paid, credential: shopify }
+# What a test runs on: an order as Shopify sends it.
+sample:
+  id: 5891204571234
+  admin_graphql_api_id: gid://shopify/Order/5891204571234
+  name: "#1442"
+  created_at: "2026-12-04T10:12:44+01:00"
+  shipping_lines: [{ title: Same-day delivery, code: SAME-DAY, price: "6.90" }]
+  shipping_address:
+    name: Ana Berg
+    address1: Neuer Wall 18
+    address2: 3. OG
+    city: Hamburg
+    zip: "20354"
+    country: Germany
+    phone: "+49 40 555 0198"
+  note: Please ring twice.
+  line_items:
+    - { title: Oak table lamp, quantity: 1, sku: LAMP-OAK-01 }
+    - { title: Linen shade 30 cm, quantity: 2, sku: SHADE-LIN-30 }
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the delivery method's name in Shopify, when orders can leave, and when deliveries end.
+      method: '{{ "same-day" }}'
+      ready_minutes: "{{ 45 }}"
+      day_ends: '{{ "19:00" }}'
+      timezone: '{{ "Europe/Berlin" }}'
+  - where: '{{ CountRows(Filter(Coalesce(shipping_lines, []), contains(Lower(title & " " & Coalesce(code, "")), steps.settings.method))) > 0 }}'
+  - name: window
+    set:
+      after: '{{ add_time(Now(), steps.settings.ready_minutes, "minutes") }}'
+      before: '{{ parse_time(format_time(Now(), "%Y-%m-%d") & " " & steps.settings.day_ends, "%Y-%m-%d %H:%M", steps.settings.timezone) }}'
+  - name: task
+    onfleet:
+      action: create_task
+      credential: onfleet
+      address: >-
+        {{ shipping_address.address1 & If(IsBlank(shipping_address.address2), "", ", " & shipping_address.address2) & ", " &
+        shipping_address.zip & " " & shipping_address.city & ", " & shipping_address.country }}
+      recipient_name: "{{ shipping_address.name }}"
+      recipient_phone: "{{ shipping_address.phone }}"
+      recipient_notes: '{{ Coalesce(note, "") }}'
+      notes: '{{ "Order " & name & ": " & Concat(ForAll(line_items As l, Text(l.quantity) & " x " & l.title), Value, ", ") }}'
+      complete_after: '{{ format_time(steps.window.after, "%Y-%m-%dT%H:%M:%SZ") }}'
+      complete_before: '{{ format_time(If(steps.window.before > steps.window.after, steps.window.before, add_time(steps.window.after, 3, "hours")), "%Y-%m-%dT%H:%M:%SZ") }}'
+      quantity: "{{ Sum(line_items, quantity) }}"
+      auto_assign: true
+    retry: { attempts: 3, wait: 30s }
+  - name: tagged
+    shopify: { action: add_tags, credential: shopify, id: '{{ Coalesce(admin_graphql_api_id, "gid://shopify/Order/" & Text(id)) }}', tags: '{{ ["onfleet-" & steps.task.shortId] }}' }
+    retry: { attempts: 3, wait: 30s }
+    on_error: continue

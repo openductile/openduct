@@ -1,0 +1,93 @@
+format: 2
+name: Open house sign-ins into Follow Up Boss, with a thank-you the same evening
+description: >-
+  Visitors sign in at your open house on a form (on a tablet at the door, or a QR code on the sign-in table): name,
+  email address, phone, whether they already work with an agent, and what they are looking for. Each sign-in goes
+  straight into Follow Up Boss as an open house visit - the name written properly, the email address in small
+  letters, the phone as digits, the house they visited, tagged Open House (and Has an agent when they said so) - so
+  your lead routing and action plans start at once. At six in the evening each visitor with an email address gets a
+  short thank-you from your Gmail with a link to the listing; those who work with an agent get a thank-you without an
+  offer of help. Nothing is sent to a model. Needs: a Follow Up Boss credential called follow_up_boss and a Gmail
+  credential called gmail.
+category: Sales
+trigger:
+  form:
+    title: Welcome to the open house
+    description: Sign in, please - the details of the house come to your inbox this evening.
+    fields:
+      - { name: name, label: Your name, type: text, required: true, max_length: 100 }
+      - { name: email, label: Your email address, type: email, max_length: 200 }
+      - { name: phone, label: Your phone number, type: text, max_length: 30 }
+      - { name: agent_answer, label: "Are you working with an agent?", type: dropdown, required: true, options: ["Yes", "No"] }
+      - { name: looking, label: "What are you looking for?", type: dropdown, options: [To buy, To sell, Both, Just looking] }
+      - { name: comments, label: "Anything you'd like us to know (optional)", type: long_text, max_length: 1000 }
+    thanks: Thank you for coming - enjoy the house.
+# What a test runs on: an answer as the form gives it.
+sample:
+  name: "  dee PARK "
+  email: " Dee.Park@Mailbox.example"
+  phone: "(555) 010-9900"
+  agent_answer: "No"
+  looking: To buy
+  comments: "Would love a bigger garden."
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the house shown today, your listing's page, and how the thank-you is signed.
+      house: '{{ { street: "8 Elm St", city: "Springfield", state: "IL", code: "62704", price: 489000, mls_number: "5519355" } }}'
+      listing_url: '{{ "https://harborhomes.example/listings/8-elm-st" }}'
+      signed: '{{ "Sam Lee, Harbor Homes" }}'
+      # When the thank-you goes, in your time zone.
+      send_at: '{{ "18:00" }}'
+      time_zone: '{{ "America/Chicago" }}'
+  - name: visitor
+    set:
+      name: "{{ Proper(Trim(name)) }}"
+      email: '{{ Lower(Trim(Coalesce(email, ""))) }}'
+      phone: '{{ regex_replace(Coalesce(phone, ""), "[^0-9+]", "") }}'
+      has_agent: '{{ Lower(agent_answer) = "yes" }}'
+  - name: names
+    set:
+      first: '{{ regex_replace(steps.visitor.name, " .*", "") }}'
+      last: '{{ If(regex_match(steps.visitor.name, " "), regex_replace(steps.visitor.name, "^[^ ]* ", ""), Blank()) }}'
+  - name: lead
+    follow_up_boss:
+      action: add_lead
+      credential: follow_up_boss
+      type: Visited Open House
+      source: '{{ "Open house " & steps.settings.house.street }}'
+      message: '{{ Trim(Coalesce(comments, "")) }}'
+      description: '{{ "Looking: " & Coalesce(looking, "not said") & ". Working with an agent: " & If(steps.visitor.has_agent, "yes", "no") & "." }}'
+      first_name: "{{ steps.names.first }}"
+      last_name: "{{ steps.names.last }}"
+      email: "{{ steps.visitor.email }}"
+      phone: "{{ steps.visitor.phone }}"
+      tags: '{{ If(steps.visitor.has_agent, ["Open House", "Has an agent"], ["Open House"]) }}'
+      property: >-
+        {{ { street: steps.settings.house.street, city: steps.settings.house.city, state: steps.settings.house.state,
+             code: steps.settings.house.code, price: steps.settings.house.price, mlsNumber: steps.settings.house.mls_number,
+             url: steps.settings.listing_url } }}
+    retry: { attempts: 3, wait: 30s }
+  - where: '{{ Not(IsBlank(steps.visitor.email)) }}'
+  - name: evening
+    set:
+      at: >-
+        {{ parse_time(format_time(Now(), "%Y-%m-%d", steps.settings.time_zone) & " " & steps.settings.send_at, "%Y-%m-%d %H:%M",
+        steps.settings.time_zone) }}
+  - name: until_evening
+    wait: { until: '{{ format_time(If(steps.evening.at > Now(), steps.evening.at, add_time(Now(), 5, "minutes")), "%Y-%m-%dT%H:%M:%SZ") }}' }
+  - name: thanked
+    gmail:
+      action: send_email
+      credential: gmail
+      to: "{{ steps.visitor.email }}"
+      subject: '{{ "Thank you for visiting " & steps.settings.house.street }}'
+      text: >-
+        {{ "Hi " & steps.names.first & "," & Char(10) & Char(10) &
+        "Thank you for coming to the open house at " & steps.settings.house.street & " today. The photos, floor plan and details are here: " &
+        steps.settings.listing_url & Char(10) & Char(10) &
+        If(steps.visitor.has_agent,
+          "If you'd like a second look, your agent can book a showing any time.",
+          "If you have questions about the house, or would like to see others like it, just reply to this email - I'm glad to help.") &
+        Char(10) & Char(10) & steps.settings.signed }}
+    retry: { attempts: 3, wait: 30s }

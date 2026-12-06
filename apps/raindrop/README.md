@@ -11,6 +11,11 @@ words here are our own.
 - **An app's test token** (`raindrop`): in Raindrop.io, **Settings → Integrations** (the App Management Console,
   <https://app.raindrop.io/settings/integrations>), create an app, open its settings and copy its **Test token**. It reaches
   only your own account, which is what a workspace's credential is for. Sent as `Authorization: Bearer`.
+- **Sign in with Raindrop.io** (`raindrop_oauth`, OAuth): the installation's admin creates an app in the same
+  console, gives it the studio's callback address (Settings → App sign-ins: `https://<your studio>/oauth/callback`)
+  and enters its client id and secret there; each workspace then connects its own account. The code is traded, and
+  the token renewed, at `https://raindrop.io/oauth/access_token` with a JSON body, as Raindrop.io documents it.
+  Written from that documentation.
 
 ## Actions
 
@@ -37,15 +42,14 @@ words here are our own.
 
 ## Not done
 
-- **Sign in with Raindrop.io** (OAuth): Raindrop.io documents its token request as a JSON body, and the app kit
-  sends the standard form body; until a sign-in can send JSON (or Raindrop.io is seen to take the form), the app
-  takes an app's test token.
 - Uploading files and covers (multipart), highlights, filters, import and backups; changing many bookmarks at once.
 
 ## Tested
 
-Recorded exchanges from the requests and answers the reference documents (`tests/`), with made-up values; the
-trigger's poll is recorded too. Not run against a live account.
+Not run against a live account; tested against recorded exchanges.
+
+Recorded exchanges from the requests and answers the reference documents (`tests/`), with made-up values; the trigger's
+poll is recorded too.
 
 ```sh
 openduct app check apps/raindrop --bar 80

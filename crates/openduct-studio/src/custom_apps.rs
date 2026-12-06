@@ -405,10 +405,15 @@ async fn make(state: &State, call: &Call) -> Answer {
         schema: SCHEMA,
         workspace: workspace.clone(),
         id: made.id.clone(),
-        definition: made.app_yaml,
+        definition: made.app_yaml.clone(),
         readme: made.readme,
         tests: made.tests,
-        source: text(&call.body, "url").to_owned(),
+        // Where it was made from: the address, or - for a description handed over as text - that it was one. An
+        // app.yaml pasted in was written by hand, and has none.
+        source: match (text(&call.body, "url"), text(&call.body, "from")) {
+            ("", "openapi") => "an API description uploaded".to_owned(),
+            (url, _) => url.to_owned(),
+        },
         by: access.user.id.clone(),
         created: now(),
         updated: now(),

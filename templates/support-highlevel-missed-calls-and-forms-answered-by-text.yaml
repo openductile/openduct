@@ -1,0 +1,67 @@
+format: 2
+name: Missed calls and form fills in HighLevel answered by text within a minute
+description: >-
+  When a call to your business is missed, or someone fills in a form, HighLevel tells this workflow and the person
+  gets a text from your Twilio number within a minute - "sorry we missed you" with your booking link, or "thanks,
+  we got your request" - so they do not call the next business on the list. Outside your opening hours the text says
+  when you will call back. The contact gets a note and a tag in HighLevel so the team calls back. A number texted in
+  the last hour is not texted again. Nothing is sent to a model. In HighLevel: a workflow triggered by a missed call
+  (Call Status) or a form submitted, with a Webhook action posting to this workflow's address and a custom field
+  `event` set to missed_call or form. Needs: a Twilio credential called twilio, and a HighLevel credential called
+  highlevel.
+category: Support
+trigger:
+  webhook: { token: "" }
+# What a test runs on: a contact as HighLevel's Webhook action sends it, with the custom field.
+sample:
+  contact_id: 9NkT2ExampleContact
+  first_name: Ann
+  phone: "+4915100000000"
+  customData: { event: missed_call }
+  location: { id: 6tYExampleLocation, name: Harbour Plumbing }
+steps:
+  - name: settings
+    set:
+      # Change these to your own: your Twilio number, your business, your booking link and opening hours.
+      from: '{{ "+4930000000000" }}'
+      business: '{{ "Harbour Plumbing" }}'
+      booking: '{{ "https://book.harbourplumbing.example" }}'
+      opens: "{{ 8 }}"
+      closes: "{{ 18 }}"
+      timezone: '{{ "Europe/Berlin" }}'
+  - name: facts
+    set:
+      event: '{{ Lower(Coalesce(customData.event, "missed_call")) }}'
+      phone: '{{ regex_replace(Coalesce(phone, ""), "[^0-9+]", "") }}'
+      hour: '{{ Value(format_time(Now(), "%H", steps.settings.timezone)) }}'
+      weekday: '{{ format_time(Now(), "%a", steps.settings.timezone) }}'
+  - where: "{{ Len(steps.facts.phone) >= 8 }}"
+  - name: lately
+    table: { name: texted_back, action: get, where: { phone_key: "{{ sha256(steps.facts.phone) }}" }, limit: 1 }
+  - where: '{{ Or(CountRows(steps.lately) = 0, diff_time(Now(), First(steps.lately).at, "minutes") >= 60) }}'
+  - name: open_now
+    set:
+      yes: '{{ And(Not(steps.facts.weekday in ["Sat", "Sun"]), steps.facts.hour >= steps.settings.opens, steps.facts.hour < steps.settings.closes) }}'
+  - name: text
+    twilio:
+      action: send_sms
+      credential: twilio
+      from: "{{ steps.settings.from }}"
+      to: "{{ steps.facts.phone }}"
+      text: >-
+        {{ "Hi" & If(IsBlank(first_name), "", " " & first_name) & ", " &
+        If(steps.facts.event = "form", "thanks - " & steps.settings.business & " got your request.", "sorry we missed your call at " & steps.settings.business & ".") & " " &
+        If(steps.open_now.yes, "We will call you back shortly", "We are closed now and will call you back after " & Text(steps.settings.opens) & ":00 on our next working day") &
+        " - or book a time that suits you: " & steps.settings.booking }}
+    retry: { attempts: 3, wait: 15s }
+  - table: { name: texted_back, action: upsert, key: phone_key, row: { phone_key: "{{ sha256(steps.facts.phone) }}", at: "{{ Now() }}" } }
+  - name: noted
+    highlevel:
+      action: add_note
+      credential: highlevel
+      contact_id: "{{ contact_id }}"
+      body: '{{ If(steps.facts.event = "form", "Form filled in", "Missed call") & " - texted back at " & format_time(Now(), "%H:%M", steps.settings.timezone) & ". Call them back." }}'
+    retry: { attempts: 3, wait: 30s }
+  - name: tagged
+    highlevel: { action: add_tags, credential: highlevel, contact_id: "{{ contact_id }}", tags: '{{ ["call back"] }}' }
+    retry: { attempts: 3, wait: 30s }

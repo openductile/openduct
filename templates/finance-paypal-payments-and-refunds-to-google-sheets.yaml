@@ -1,0 +1,62 @@
+format: 2
+name: Record each day's PayPal payments and refunds in Google Sheets
+description: >-
+  Every morning, yesterday's PayPal payments are added to a Google Sheet, a row each: when (UTC), the transaction id, a
+  payment or a refund, who paid (name and email address), what they bought, the amount, PayPal's fee, what you kept,
+  the currency, its status and your invoice number. Refunds and reversals are rows of their own, with minus amounts,
+  so the sheet adds up to what PayPal paid you. Transfers to your bank, currency conversions and holds are left out.
+  PayPal lists a transaction up to three hours after it happens, so the day is read at 4:00. Needs: a PayPal
+  credential called paypal (an app with Transaction Search turned on), and a Google Sheets credential called sheets.
+category: Finance
+trigger:
+  # Set the time zone to yours: "yesterday" is midnight to midnight there.
+  schedule: { every: day, at: "04:00", timezone: Europe/Berlin }
+# What a test runs on: the time the schedule fired.
+sample:
+  scheduled_at: "2026-12-03T03:00:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: your time zone (as in the trigger), and the spreadsheet (its id is in its address)
+      # and sheet.
+      timezone: '{{ "Europe/Berlin" }}'
+      spreadsheet: '{{ "1BxiMVs0XRA5nFMdKvBdBZjgmUUqptlbs74OgvE2upms" }}'
+      sheet: '{{ "PayPal" }}'
+  # Yesterday where you are, from its midnight to today's (on the two days a year the clocks change, an hour off).
+  - name: day
+    set:
+      minutes_since_midnight: '{{ Hour(scheduled_at, steps.settings.timezone) * 60 + Minute(scheduled_at, steps.settings.timezone) }}'
+  - name: window
+    set:
+      to: '{{ Text(DateAdd(DateTimeValue(scheduled_at), -steps.day.minutes_since_midnight, "minutes")) }}'
+      from: '{{ Text(DateAdd(DateTimeValue(scheduled_at), -(steps.day.minutes_since_midnight + 1440), "minutes")) }}'
+  - name: transactions
+    paypal: { action: list_transactions, credential: paypal, start_date: "{{ steps.window.from }}", end_date: "{{ steps.window.to }}", fields: "transaction_info,payer_info,cart_info" }
+    retry: { attempts: 3, wait: 5m }
+  # Payments received (T00.. with money coming in) and refunds or reversals (T11..), oldest first.
+  - name: rows
+    javascript: |
+      const status = { S: "Completed", P: "Pending", D: "Denied", V: "Reversed" };
+      const refund = { T1106: "Reversal", T1107: "Refund", T1115: "Refund", T1120: "Refund", T1100: "Reversal", T1201: "Chargeback" };
+      const num = (m) => (m && m.value !== undefined ? Number(m.value) : 0);
+      const rows = [];
+      for (const t of Array.isArray(steps.transactions) ? steps.transactions : []) {
+        const i = t.transaction_info || {}, p = t.payer_info || {}, code = String(i.transaction_event_code || "");
+        const gross = num(i.transaction_amount), fee = num(i.fee_amount);
+        const kind = code.startsWith("T00") && gross > 0 ? "Payment" : refund[code];
+        if (!kind) continue;
+        const n = p.payer_name || {};
+        const who = n.full_name || n.alternate_full_name || [n.given_name, n.surname].filter(Boolean).join(" ");
+        const items = ((t.cart_info || {}).item_details || []).map((x) => "" + (x.item_quantity && x.item_quantity !== "1" ? x.item_quantity + " x " : "") + (x.item_name || x.item_description || "")).filter((x) => x.trim()).join("; ");
+        const at = String(i.transaction_initiation_date || "");
+        rows.push({ at, row: [at.slice(0, 16).replace("T", " "), String(i.transaction_id || ""), kind, who, String(p.email_address || ""),
+          (items || String(i.transaction_subject || i.transaction_note || "")).slice(0, 500), gross, fee, Math.round((gross + fee) * 100) / 100,
+          String((i.transaction_amount || {}).currency_code || ""), status[i.transaction_status] || String(i.transaction_status || ""),
+          String(i.invoice_id || i.paypal_reference_id || "")] });
+      }
+      rows.sort((a, b) => (a.at < b.at ? -1 : a.at > b.at ? 1 : 0));
+      return { rows: rows.map((r) => r.row), count: rows.length };
+  - where: "{{ steps.rows.count > 0 }}"
+  - name: logged
+    google_sheets: { action: add_rows, credential: sheets, spreadsheet_id: "{{ steps.settings.spreadsheet }}", sheet: "{{ steps.settings.sheet }}", rows: "{{ steps.rows.rows }}" }
+    retry: { attempts: 3, wait: 1m }

@@ -208,8 +208,49 @@ export function ChatTrigger(props: { definition: Definition; record: WorkflowRec
         </label>
       </div>
 
+      <Uploads value={settings.uploads} onChange={(v) => onChange(changed(settings, null, "uploads", v))} />
+
       <TryChat id={props.record.id} definition={props.definition} welcome={texts.welcome || "Hi! How can I help?"} />
     </>
+  );
+}
+
+/** Files people may send with a message: off, on with the usual limits (`true`), or with limits of its own. */
+function Uploads(props: { value: unknown; onChange: (v: unknown) => void }) {
+  const on = props.value === true || (typeof props.value === "object" && props.value !== null);
+  const limits = record(props.value);
+  const set = (key: string, v: unknown) => {
+    const next = { ...limits };
+    if (v === "" || v === undefined) delete next[key];
+    else next[key] = v;
+    props.onChange(Object.keys(next).length === 0 ? true : next);
+  };
+  return (
+    <div className="tg-section chat-numbers">
+      <label className="tg-field">
+        <span className="tg-name">Files with a message</span>
+        <span>
+          <input type="checkbox" checked={on} aria-label="People may send files" onChange={(e) => props.onChange(e.target.checked ? true : undefined)} />{" "}
+          People may send files; a run has them as <code>value.files</code>
+        </span>
+      </label>
+      {on && (
+        <>
+          <label className="tg-field">
+            <span className="tg-name">Largest file</span>
+            <input value={String(limits.max_size ?? "")} placeholder="5MB" onChange={(e) => set("max_size", e.target.value.trim())} />
+          </label>
+          <label className="tg-field">
+            <span className="tg-name">Files a message</span>
+            <input type="number" min={1} max={10} value={String(limits.max_files ?? "")} placeholder="3" onChange={(e) => set("max_files", e.target.value === "" ? undefined : Number(e.target.value))} />
+          </label>
+          <label className="tg-field">
+            <span className="tg-name">Kinds of file</span>
+            <input value={String(limits.accept ?? "")} placeholder="any, or .pdf,image/*" onChange={(e) => set("accept", e.target.value.trim())} />
+          </label>
+        </>
+      )}
+    </div>
   );
 }
 

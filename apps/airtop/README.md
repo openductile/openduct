@@ -50,8 +50,10 @@ ready; a workflow may wait for that before opening a window.
 
 ## Tested
 
-Recorded exchanges (`tests/`): those made from the API description's schemas, a question answered as JSON by hand,
-and a refusal in Airtop's problem form (a detail and its errors). Not run against a live Airtop account.
+Not run against a live account; tested against recorded exchanges.
+
+Recorded exchanges (`tests/`): those made from the API description's schemas, a question answered as JSON by hand, and a
+refusal in Airtop's problem form (a detail and its errors).
 
 ```sh
 openduct app check apps/airtop --bar 80

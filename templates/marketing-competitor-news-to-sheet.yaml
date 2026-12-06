@@ -1,3 +1,4 @@
+format: 2
 name: Competitor news each morning, one row a story
 description: >-
   For marketing and founders keeping an eye on rivals: every morning at 7:00, look up yesterday's news about each
@@ -15,10 +16,10 @@ steps:
   - name: settings
     set:
       # Change this to your own spreadsheet.
-      spreadsheet: "'your-spreadsheet-id'"
+      spreadsheet: '{{ "your-spreadsheet-id" }}'
       # Stories whose titles are at least this close in meaning (0 to 1) are one story.
       same_story: "0.9"
-      since: string(timestamp(value.scheduled_at) - duration('24h')).substring(0, 10)
+      since: '{{ Mid(Text(DateAdd(DateTimeValue(value.scheduled_at), -24, "hours")), 1, 10) }}'
   - name: competitors
     google_sheets:
       credential: sheets
@@ -28,17 +29,19 @@ steps:
     retry: { attempts: 3, wait: 10s }
   - name: each_competitor
     for_each:
-      items: steps.competitors.filter(r, size(r) > 0 && string(r[0]).trim() != '').map(r, string(r[0]).trim())
+      items: >-
+        {{ ForAll(Filter(steps.competitors As r, And(Len(r) > 0, TrimEnds(Text(r[0])) <> "")) As r,
+        TrimEnds(Text(r[0]))) }}
       steps:
         - name: competitor
-          set: { name: item }
+          set: { name: '{{ item }}' }
         - name: news
           http:
             method: GET
             url: https://newsapi.org/v2/everything
             credential: newsapi
             query:
-              q: "\"{{ steps.competitor.name }}\""
+              q: '"{{ steps.competitor.name }}"'
               from: "{{ steps.settings.since }}"
               sortBy: publishedAt
               language: en
@@ -76,7 +79,7 @@ steps:
         }
       });
       return { articles: out, count: out.length };
-  - where: steps.stories.count > 0
+  - where: '{{ steps.stories.count > 0 }}'
   - name: meaning
     embed:
       credential: model
@@ -100,7 +103,7 @@ steps:
       return { stories: kept.map(k => k.a), set_aside: steps.stories.count - kept.length };
   - name: each_story
     for_each:
-      items: steps.one_each.stories
+      items: '{{ steps.one_each.stories }}'
       steps:
         - name: add
           google_sheets:

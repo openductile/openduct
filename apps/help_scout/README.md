@@ -67,9 +67,11 @@ header. A run gets the event's name (`X-HelpScout-Event`) and the conversation o
 
 ## Tested
 
-Recorded exchanges (`tests/`): what each request must send, and an answer that fits it, made from the vendor's API description and reference. Not run against a live Help Scout account.
+Not run against a live account; tested against recorded exchanges.
 
-Triggers are tested with recorded exchanges and deliveries (`tests/trigger_*.yaml`), any signature made as Help Scout documents it; none was run against a live account.
+Recorded exchanges (`tests/`): what each request must send, and an answer that fits it, made from the vendor's API description and reference.
+
+Triggers are tested with recorded exchanges and deliveries (`tests/trigger_*.yaml`), any signature made as Help Scout documents it.
 
 ```sh
 openduct app check apps/help_scout --bar 80

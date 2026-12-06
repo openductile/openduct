@@ -1,0 +1,84 @@
+format: 2
+name: A morning note from your Oura sleep and readiness, on Telegram
+description: >-
+  Every morning, after your ring has synced, your Oura sleep score, readiness score, lowest heart rate, heart rate
+  variability and hours slept for last night are read, and an AI model writes two short lines on Telegram: how you
+  slept, and how hard to train or work today - with the numbers beside it, so you can judge for yourself. On a
+  morning the ring has not synced yet, you get a short reminder to open the Oura app instead. Only those scores and
+  the hours go to the model - no name, age, weight or dates. Needs: an Oura credential called oura, an AI credential
+  called model, and a Telegram credential called telegram (your bot, and your chat with it).
+category: AI
+trigger:
+  schedule: { every: day, at: "07:30", timezone: Europe/Berlin }
+# What a test runs on: the time the run was due.
+sample:
+  scheduled_at: "2026-12-04T06:30:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: your chat with the bot (its id), and your time zone for "today".
+      chat_id: '{{ "100000001" }}'
+      timezone: '{{ "Europe/Berlin" }}'
+  - name: today
+    set:
+      day: '{{ format_time(Now(), "%Y-%m-%d", steps.settings.timezone) }}'
+  - name: sleep_score
+    oura: { action: list_data, credential: oura, kind: daily_sleep, start_date: "{{ steps.today.day }}", end_date: "{{ steps.today.day }}" }
+    retry: { attempts: 3, wait: 30s }
+  - name: readiness
+    oura: { action: list_data, credential: oura, kind: daily_readiness, start_date: "{{ steps.today.day }}", end_date: "{{ steps.today.day }}" }
+    retry: { attempts: 3, wait: 30s }
+  - name: nights
+    oura: { action: list_data, credential: oura, kind: sleep, start_date: "{{ steps.today.day }}", end_date: "{{ steps.today.day }}" }
+    retry: { attempts: 3, wait: 30s }
+  # Only the scores go on: the night's main sleep (the longest), not naps, and none of the raw samples.
+  - name: day
+    set:
+      date: "{{ steps.today.day }}"
+      sleep_score: "{{ First(Coalesce(steps.sleep_score, [])).score }}"
+      readiness_score: "{{ First(Coalesce(steps.readiness, [])).score }}"
+      temperature_deviation: "{{ First(Coalesce(steps.readiness, [])).temperature_deviation }}"
+      resting_heart_rate: "{{ First(Sort(Coalesce(steps.nights, []), total_sleep_duration, \"desc\")).lowest_heart_rate }}"
+      hrv: "{{ First(Sort(Coalesce(steps.nights, []), total_sleep_duration, \"desc\")).average_hrv }}"
+      hours_slept: "{{ If(CountRows(Coalesce(steps.nights, [])) = 0, Blank(), Round(First(Sort(steps.nights, total_sleep_duration, \"desc\")).total_sleep_duration / 3600, 1)) }}"
+  - name: synced
+    if:
+      when: "{{ And(IsBlank(steps.day.sleep_score), IsBlank(steps.day.readiness_score)) }}"
+      then:
+        - name: reminder
+          telegram:
+            action: send
+            credential: telegram
+            chat_id: "{{ steps.settings.chat_id }}"
+            text: No Oura scores for last night yet - open the Oura app to sync your ring, and the note comes tomorrow.
+          retry: { attempts: 3, wait: 30s }
+        - stop: {}
+  - name: note
+    ai:
+      credential: model
+      system: >-
+        You write a morning note from someone's sleep tracker scores, in exactly two short lines, plain and kind, no
+        medical advice and no emojis. Line 1: how they slept, from the sleep score (85 or more very good, 70 to 84
+        good, under 70 poor), the hours and the heart rate figures. Line 2: how hard to train or work today, from the
+        readiness score (85 or more: a hard session is fine; 70 to 84: normal; under 70: keep it easy and rest). A
+        blank figure is unknown: do not guess it.
+      prompt: >-
+        {{ "Sleep score: " & Coalesce(Text(steps.day.sleep_score), "unknown") & Char(10) &
+        "Readiness score: " & Coalesce(Text(steps.day.readiness_score), "unknown") & Char(10) &
+        "Hours slept: " & Coalesce(Text(steps.day.hours_slept), "unknown") & Char(10) &
+        "Lowest heart rate: " & Coalesce(Text(steps.day.resting_heart_rate), "unknown") & Char(10) &
+        "Average HRV: " & Coalesce(Text(steps.day.hrv), "unknown") & Char(10) &
+        "Body temperature vs usual (degrees C): " & Coalesce(Text(steps.day.temperature_deviation), "unknown") }}
+      max_tokens: 200
+      temperature: 0.3
+  - name: sent
+    telegram:
+      action: send
+      credential: telegram
+      chat_id: "{{ steps.settings.chat_id }}"
+      text: >-
+        {{ steps.note.text & Char(10) & Char(10) &
+        "Sleep " & Coalesce(Text(steps.day.sleep_score), "-") & " · Readiness " & Coalesce(Text(steps.day.readiness_score), "-") &
+        " · " & Coalesce(Text(steps.day.hours_slept), "-") & " h · lowest HR " & Coalesce(Text(steps.day.resting_heart_rate), "-") &
+        " · HRV " & Coalesce(Text(steps.day.hrv), "-") }}
+    retry: { attempts: 3, wait: 30s }

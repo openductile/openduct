@@ -75,8 +75,9 @@ fn lists_gone_through_inside_each_other_stop_at_the_step_budget() {
     let started = std::time::Instant::now();
     let stopped = big_stack(move || e.evaluate(&Env::of(&message))).unwrap_err();
     // The step budget, or the time limit if a slow (debug) build gets there first.
+    let time_limit = format!("{} ms", openduct_expr::cel::TIME_LIMIT.as_millis());
     assert!(
-        stopped.contains("100000") || stopped.contains("100 ms"),
+        stopped.contains("100000") || stopped.contains(&time_limit),
         "{stopped}"
     );
     assert!(

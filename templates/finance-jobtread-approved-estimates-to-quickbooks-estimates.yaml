@@ -1,0 +1,116 @@
+format: 2
+name: Copy each estimate approved in JobTread into QuickBooks as an accepted estimate
+description: >-
+  For builders and remodelers who price jobs in JobTread and keep the books in QuickBooks: within minutes of a customer
+  approving an estimate or change order in JobTread, the same estimate is made in QuickBooks, marked Accepted - one
+  line for each cost item (its name, description, quantity and unit price), the date, and JobTread's number (JT-1018,
+  so either side can be traced to the other) - ready to turn into invoices in QuickBooks as the work is billed. The
+  customer is found in QuickBooks by their email address, and added when they are new. Nothing is emailed, an estimate
+  already in QuickBooks is never made twice, and tax is left to QuickBooks' own settings unless you name the product
+  it is booked to below. Nothing is sent to a model. Needs: a JobTread credential called jobtread (a grant key) and a
+  QuickBooks credential called quickbooks with Custom transaction numbers turned on (Account and settings, Sales).
+category: Finance
+trigger:
+  jobtread: { when: document_approved, credential: jobtread, type: customerOrder }
+# What a test runs on: an approved estimate as the trigger gives it, read in full.
+sample:
+  id: 22PzkX9fB4aQ
+  name: Kitchen remodel estimate
+  number: 1018
+  type: customerOrder
+  status: approved
+  description: null
+  issueDate: "2026-12-01"
+  price: 31700
+  tax: 0
+  taxName: null
+  priceWithTax: 31700
+  toName: Ana Weber
+  toEmailAddress: ana.weber@mail.example
+  jobLocationFormattedAddress: "12 Mill Lane, Portland, OR 97205"
+  job: { id: 22PzkW1aaJob, name: Weber kitchen, number: "1042" }
+  account: { id: 22PzkV7acct1, name: Ana Weber }
+  costItems:
+    nodes:
+      - { id: 22PzkCI00001, name: Cabinets, description: Shaker cabinets supplied and fitted, quantity: 1, unitPrice: 21500, price: 21500, isTaxable: false }
+      - { id: 22PzkCI00002, name: Labor, description: Demolition and fitting, quantity: 120, unitPrice: 85, price: 10200, isTaxable: false }
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the QuickBooks product or service each line is booked to, the one for the tax
+      # JobTread worked out (empty: tax left to QuickBooks), and what comes before JobTread's number in QuickBooks.
+      # The ids are in each one's address in QuickBooks.
+      sales_item: '{{ "1" }}'
+      tax_item: '{{ "" }}'
+      prefix: '{{ "JT-" }}'
+  - name: who
+    set:
+      email: '{{ Lower(Trim(Coalesce(value.toEmailAddress, ""))) }}'
+      name: '{{ Left(Trim(Coalesce(value.account.name, value.toName, "")), 100) }}'
+      number: '{{ Left(steps.settings.prefix & value.number, 21) }}'
+  - where: "{{ And(value.status = \"approved\", CountRows(Coalesce(value.costItems.nodes, [])) > 0, Not(IsBlank(steps.who.name))) }}"
+  - name: copied
+    quickbooks: { action: find, credential: quickbooks, query: '{{ "select * from Estimate where DocNumber = ''" & Substitute(steps.who.number, "''", "\''") & "''" }}' }
+    retry: { attempts: 3, wait: 30s }
+  - where: "{{ CountRows(Coalesce(steps.copied.Estimate, [])) = 0 }}"
+  - name: known
+    quickbooks:
+      action: find
+      credential: quickbooks
+      query: >-
+        {{ If(IsBlank(steps.who.email),
+          "select * from Customer where DisplayName = '" & Substitute(steps.who.name, "'", "\'") & "'",
+          "select * from Customer where PrimaryEmailAddr = '" & Substitute(steps.who.email, "'", "\'") & "'") }}
+    retry: { attempts: 3, wait: 30s }
+  - name: is_new
+    if:
+      when: "{{ CountRows(Coalesce(steps.known.Customer, [])) = 0 }}"
+      then:
+        - name: added
+          quickbooks: { action: add_customer, credential: quickbooks, name: "{{ steps.who.name }}", email: "{{ steps.who.email }}" }
+          on_error: continue
+        # A name QuickBooks has already, for another customer: theirs with the email address beside it.
+        - name: added_again
+          if:
+            when: "{{ And(IsBlank(steps.added.Id), Not(IsBlank(steps.who.email))) }}"
+            then:
+              - name: added_with_email
+                quickbooks: { action: add_customer, credential: quickbooks, name: '{{ Left(steps.who.name & " (" & steps.who.email & ")", 100) }}', email: "{{ steps.who.email }}" }
+                retry: { attempts: 3, wait: 30s }
+  - name: customer
+    set:
+      id: "{{ Coalesce(First(Coalesce(steps.known.Customer, [])).Id, steps.added.Id, steps.added_with_email.Id) }}"
+  # Each cost item as a QuickBooks line: its quantity and unit price when they make its price, else the price as one.
+  - name: lines
+    set:
+      items: >-
+        {{ ForAll(Filter(value.costItems.nodes As c, Coalesce(c.price, 0) <> 0) As c,
+        { DetailType: "SalesItemLineDetail", Amount: round(c.price, 2),
+          Description: Left(Coalesce(c.name, "Work") & If(IsBlank(c.description), "", " - " & c.description), 4000),
+          SalesItemLineDetail: If(And(Coalesce(c.quantity, 0) > 0, Abs(round(c.quantity * Coalesce(c.unitPrice, 0), 2) - round(c.price, 2)) < 0.01),
+            { ItemRef: { value: Text(steps.settings.sales_item) }, Qty: c.quantity, UnitPrice: c.unitPrice },
+            { ItemRef: { value: Text(steps.settings.sales_item) }, Qty: 1, UnitPrice: round(c.price, 2) }) }) }}
+      tax: "{{ round(Coalesce(value.tax, 0), 2) }}"
+  - name: all_lines
+    set:
+      lines: >-
+        {{ Flatten([steps.lines.items,
+        If(And(steps.lines.tax > 0, Not(IsBlank(steps.settings.tax_item))),
+          [{ DetailType: "SalesItemLineDetail", Amount: steps.lines.tax, Description: Coalesce(value.taxName, "Tax") & " worked out in JobTread",
+             SalesItemLineDetail: { ItemRef: { value: Text(steps.settings.tax_item) }, Qty: 1, UnitPrice: steps.lines.tax } }], [])]) }}
+  - name: estimate
+    quickbooks:
+      action: create_estimate
+      credential: quickbooks
+      customer_id: "{{ steps.customer.id }}"
+      number: "{{ steps.who.number }}"
+      lines: "{{ steps.all_lines.lines }}"
+      date: "{{ value.issueDate }}"
+      status: Accepted
+      email: "{{ steps.who.email }}"
+      note: >-
+        {{ "From JobTread: " & Coalesce(value.name, "estimate") & " " & value.number & " (" & value.id & "), job " &
+        Coalesce(value.job.number, "") & " " & Coalesce(value.job.name, "") &
+        If(IsBlank(value.jobLocationFormattedAddress), "", " at " & value.jobLocationFormattedAddress) &
+        ". JobTread's total with tax: " & fixed(Coalesce(value.priceWithTax, 0), 2) & "." }}
+    retry: { attempts: 3, wait: 30s }

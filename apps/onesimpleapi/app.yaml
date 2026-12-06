@@ -1,0 +1,148 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# One Simple API: written by hand from OneSimpleApi's documentation, https://onesimpleapi.com/docs and the pages
+# under it (fetched 2026-11-28; no open licence). Labels and descriptions are our own words.
+format: 2
+app: onesimpleapi
+name: One Simple API
+category: utilities
+description: Small jobs done by One Simple API - an e-mail address checked, a web page turned into a PDF or a picture, a link shortened or followed, a QR code made, money converted.
+docs: https://onesimpleapi.com/docs
+hosts: [onesimpleapi.com]
+base_url: https://onesimpleapi.com/api
+sign_in:
+  - id: onesimpleapi
+    label: An access token
+    fields:
+      - { name: token, label: "The access token (One Simple API: Tokens), with the features you use turned on", secret: true }
+    query: { token: '{{ credential.token }}' }
+default_action: validate_email
+actions:
+  validate_email:
+    label: Check an e-mail address
+    description: Whether an e-mail address is well formed, on a domain that takes mail, free, throwaway or a shared one such as info@ - and how deliverable it is.
+    method: GET
+    path: /email
+    inputs: [{ name: email, label: The e-mail address, required: true }]
+    query: { output: json, email: '{{ input.email }}' }
+    output: { is_format_valid: boolean, is_domain_valid: boolean, domain_has_valid_mx_records: boolean, is_email_free: boolean, is_email_disposable: boolean, is_email_role: boolean, canonical: text, deliverability: text, safe_to_register_as_user: boolean, elapsed: number }
+  expand_url:
+    label: Follow a short link
+    description: Where a shortened link ends up, with every hop on the way and whether the end is known to be dangerous.
+    method: GET
+    path: /unshorten
+    inputs: [{ name: url, label: The short link, required: true }]
+    query: { output: json, url: '{{ input.url }}' }
+    output: { data: text, hops: number, trace: list, risk_check: record, elapsed: number }
+  shorten_url:
+    label: Shorten a link
+    description: A short link for a long address - lasting, for one use only, or starting at a later date.
+    write: true
+    method: GET
+    path: /shortener/new
+    inputs:
+      - { name: url, label: The long address, required: true }
+      - { name: single_use, label: It works once only, kind: boolean }
+      - { name: temporary_redirect, label: "It redirects as temporary (302) rather than permanent", kind: boolean }
+      - { name: forward_params, label: "What comes after ? on the short link is passed on to the long address", kind: boolean }
+    query:
+      output: json
+      url: '{{ input.url }}'
+      single_use: '{{ input.single_use }}'
+      temporary_redirect: '{{ input.temporary_redirect }}'
+      forward_params: '{{ input.forward_params }}'
+    output: { url: text, single_use: boolean, temporary_redirect: boolean, forward_params: boolean, short_url: text }
+  get_page_info:
+    label: Look up a web page's title and preview
+    description: A web page's title, description and the picture and words it shows when shared (its Open Graph and Twitter tags).
+    method: GET
+    path: /page_info
+    inputs:
+      - { name: url, label: The page's address, required: true }
+      - { name: headers, label: Give the page's headers too, kind: boolean }
+    query: { output: json, url: '{{ input.url }}', headers: '{{ If(And(Not(IsMissing(input.headers)), (input.headers = true)), "yes", Blank()) }}' }
+    output: { general: record, twitter: record, og: record, elapsed: number }
+  get_page_status:
+    label: Check a web page and its certificate
+    description: Whether a web page answers, with which status, and whether its TLS certificate is valid - who issued it and when it runs out.
+    method: GET
+    path: /page_status
+    inputs: [{ name: url, label: The page's address, required: true }]
+    query: { output: json, url: '{{ input.url }}' }
+    output: { server_status: number, status_string: text, headers: record, certificate: boolean, issuer: text, domain: text, additional_domains: list, signature_algo: text, organization: text, is_self_signed: boolean, valid_from: text, valid_until: text, expired: boolean, valid: boolean, elapsed: number }
+  take_screenshot:
+    label: Take a picture of a web page
+    description: A screenshot of a web page - what shows first, the whole page, or one part of it - kept as a file whose address is given.
+    method: GET
+    path: /screenshot
+    timeout: 120
+    inputs:
+      - { name: url, label: The page's address, required: true }
+      - { name: full, label: "The whole page, top to bottom", kind: boolean }
+      - { name: selector, label: "Only one part of the page, by its CSS selector, such as .product-card" }
+      - { name: format, label: "The picture's kind, such as webp" }
+    query: { output: json, url: '{{ input.url }}', full: '{{ input.full }}', selector: '{{ input.selector }}', format: '{{ input.format }}' }
+    output: { url: text, width: number, height: number, fullpage: boolean, elapsed: number }
+  page_to_pdf:
+    label: Turn a web page into a PDF
+    description: A web page saved as a PDF file, whose address is given.
+    method: GET
+    path: /pdf
+    timeout: 120
+    inputs:
+      - { name: url, label: The page's address, required: true }
+      - { name: page, label: "The paper size, such as A4 or Letter" }
+      - { name: background, label: "Print the page's background colours and pictures (yes or no)" }
+    query: { output: text, url: '{{ input.url }}', page: '{{ input.page }}', background: '{{ input.background }}' }
+    # Asked for as text, which the documentation says is the link to the PDF.
+    result: "{'url': value}"
+    output: { url: text }
+  create_qr_code:
+    label: Make a QR code
+    description: A QR code picture for a link or any text, whose address is given.
+    method: GET
+    path: /qr_code
+    inputs:
+      - { name: message, label: "What the code holds: a link or text", required: true }
+      - { name: size, label: "Its size, as the documentation's sizes name it" }
+      - { name: format, label: "The picture's kind, such as png or svg" }
+      - { name: color, label: "Its colour, as hex, such as 16324f" }
+    query: { output: json, message: '{{ input.message }}', size: '{{ input.size }}', format: '{{ input.format }}', color: '{{ input.color }}' }
+    output: { url: text, short_url: text, short_url_created: boolean, elapsed: number }
+  convert_currency:
+    label: Convert money
+    description: An amount in one currency worked out in another at the current rate.
+    method: GET
+    path: /exchange_rate
+    inputs:
+      - { name: to_currency, label: "Into this currency, by its code, such as GBP", required: true }
+      - { name: from_currency, label: "From this currency, by its code, such as EUR" }
+      - { name: from_value, label: "The amount (1 when left out)", kind: number }
+    query: { output: text, to_currency: '{{ input.to_currency }}', from_currency: '{{ input.from_currency }}', from_value: '{{ input.from_value }}' }
+    # Asked for as text, which the documentation says is the converted value.
+    result: "{'to_value': value}"
+    output: { to_value: text }
+  get_readability:
+    label: Measure how a text reads
+    description: How easy a text is to read, what school grade it suits, how long it takes to read, and whether its tone is positive or negative.
+    method: GET
+    path: /readability
+    inputs: [{ name: text, label: The text, required: true }]
+    query: { output: json, text: '{{ input.text }}' }
+    output: { reading_ease: number, grade_level: number, automated_readability_index: number, difficult_words: number, letters: number, sentences: number, words: number, average_words_per_sentence: number, reading_minutes: number, reading_time: text, reading_seconds: number, sentiment_scores: record }
+  get_image_info:
+    label: Look up a photo's details
+    description: What a photo's file says about itself - the camera, when and where it was taken, and its settings.
+    method: GET
+    path: /image_info
+    inputs: [{ name: url, label: The picture's address, required: true }]
+    query: { output: json, url: '{{ input.url }}' }
+    output: { make: text, model: text, exposure: text, aperture: text, date: text, date_original: text, iso: number, orientation: number, latitude: number, longitude: number, focal_length: text, elapsed: number }
+  get_color:
+    label: Pick a colour for a text
+    description: A colour that is always the same for the same text - for a person's or a tag's badge - with a palette that goes with it.
+    method: GET
+    path: /color
+    inputs: [{ name: text, label: "The text, such as a person's name", required: true }]
+    query: { output: json, text: '{{ input.text }}' }
+    output: { hex: text, rgb: list, hsl: list, hex_palette: list, elapsed: number }

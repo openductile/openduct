@@ -1,0 +1,79 @@
+format: 2
+name: Pause the print and alert on Telegram when OctoPrint reports an error
+description: >-
+  When OctoPrint reports an error on the printer - a heater that cannot hold its temperature, a lost connection, the
+  firmware stopping - the workflow checks whether a print is still running and, if it is, pauses it at once so the
+  part and the printer are not ruined while nobody is watching. Then a Telegram message says what happened: the file,
+  how far it was, the error, and whether the print was paused or had already been stopped (an emergency stop, the
+  connection closed, the job cancelled), with OctoPrint's own help page for that error when it has one. Every other
+  event OctoPrint sends here - a print started, done, failed - is only written to a table, printer_events, as a log of
+  the printer's day. Nothing is sent to a model. Needs: an OctoPrint credential called octoprint (its address and an
+  application key), a Telegram credential called telegram (a bot from @BotFather), and two event subscriptions in
+  OctoPrint's config.yaml that call this workflow's address with curl, with its token in the x-openduct-token header:
+  one for Error sending event={__eventname}, error={error}, file={__filename}, progress={__progress} and at={__now},
+  one for PrintStarted, PrintDone and PrintFailed sending the same without error (see the OctoPrint app's README).
+category: Operations
+trigger:
+  webhook: { token: "" }
+# What a test runs on: an Error event as OctoPrint's event subscription sends it, as form fields.
+sample:
+  event: Error
+  error: "Heating failed, system stopped! Heater_ID: 0"
+  file: bracket_v2.gcode
+  progress: "37"
+  at: "2026-12-04T10:14:22.481305"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the Telegram chat that gets the alerts, and the printer's name in them.
+      chat_id: '{{ "-1001234567890" }}'
+      printer: '{{ "Prusa in the workshop" }}'
+  - name: route
+    set:
+      to: '{{ If(value.event = "Error", "pause and alert", "log") }}'
+  - name: by_kind
+    if:
+      when: '{{ steps.route.to = "pause and alert" }}'
+      then:
+        - name: job
+          octoprint: { action: get_job, credential: octoprint }
+          retry: { attempts: 2, wait: 5s }
+          on_error: continue
+        - name: details
+          octoprint: { action: last_error, credential: octoprint }
+          on_error: continue
+        - name: still_printing
+          set:
+            yes: '{{ Coalesce(steps.job.state, "") = "Printing" }}'
+        - name: pause_it
+          if:
+            when: '{{ steps.still_printing.yes }}'
+            then:
+              - name: paused
+                octoprint: { action: control_job, credential: octoprint, what: pause }
+                retry: { attempts: 3, wait: 5s }
+        - name: alert
+          telegram:
+            action: send
+            credential: telegram
+            chat_id: "{{ steps.settings.chat_id }}"
+            text: >-
+              {{ "Printer error on " & steps.settings.printer & ": " & Coalesce(value.error, steps.details.error, "no text given") &
+              Char(10) & "File: " & If(Or(IsBlank(value.file), value.file = "NO FILE"), "none selected", value.file) &
+              If(IsBlank(value.progress), "", " at " & value.progress & "%") &
+              Char(10) & If(steps.still_printing.yes, "The print is paused. Check the printer, then resume or cancel it in OctoPrint.",
+              Switch(Coalesce(steps.details.consequence, ""), "emergency", "OctoPrint sent an emergency stop and disconnected the printer.",
+              "disconnect", "OctoPrint closed the connection to the printer.", "cancel", "OctoPrint cancelled the print.",
+              "No print was running.")) &
+              If(IsBlank(steps.details.faq), "", Char(10) & "Help: https://faq.octoprint.org/" & steps.details.faq) }}
+          retry: { attempts: 3, wait: 30s }
+      else:
+        - name: log
+          table:
+            name: printer_events
+            action: insert
+            row:
+              event: "{{ value.event }}"
+              file: "{{ value.file }}"
+              progress: '{{ If(IsNumeric(value.progress), Value(value.progress), Blank()) }}'
+              at: "{{ value.at }}"

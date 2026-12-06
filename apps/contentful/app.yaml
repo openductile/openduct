@@ -1,0 +1,293 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Contentful: written by hand from its Content Management API reference,
+# https://www.contentful.com/developers/docs/references/content-management-api/ (overview, entries, assets, content types,
+# spaces, environments, locales, webhooks) and its webhook headers page, read 2026-11-28.
+format: 2
+app: contentful
+name: Contentful
+category: content
+description: Content in a Contentful space - entries and assets read, written, published and archived - with its content types and locales.
+docs: https://www.contentful.com/developers/docs/references/content-management-api/
+hosts: [api.contentful.com, api.eu.contentful.com]
+base_url: https://api.contentful.com
+base_url_field: base_url
+sign_in:
+  - id: contentful
+    label: A personal access token
+    fields:
+      - { name: token, label: "A personal access token (Settings > CMA tokens)", secret: true }
+      - { name: space_id, label: "The space's id (Settings > General settings)" }
+      - { name: environment_id, label: "The environment's id: master, unless the space has others" }
+      - { name: base_url, label: "Another address: https://api.eu.contentful.com for a space kept in the EU", optional: true }
+    headers: { Authorization: 'Bearer {{ credential.token }}' }
+actions:
+  list_entries:
+    label: List entries
+    description: "The entries of the environment - of one content type, matching a search, in an order, if given; up to 1,000."
+    method: GET
+    path: '/spaces/{{ credential.space_id }}/environments/{{ credential.environment_id }}/entries'
+    inputs:
+      - { name: content_type, label: "Only entries of this content type (its id)" }
+      - { name: query, label: "Only entries that hold this text" }
+      - { name: order, label: "The order, such as -sys.updatedAt (the newest change first)" }
+    query: { content_type: '{{ input.content_type }}', query: '{{ input.query }}', order: '{{ input.order }}', limit: "100" }
+    items: value.items
+    next: "value.skip + size(value.items) < value.total ? {'skip': string(value.skip + size(value.items))} : null"
+    max_pages: 10
+    output: { sys: record, fields: record, metadata: record }
+  get_entry:
+    label: Get an entry
+    description: "One entry, with every field in every language; empty fields are left out."
+    method: GET
+    path: '/spaces/{{ credential.space_id }}/environments/{{ credential.environment_id }}/entries/{{ input.entry_id }}'
+    inputs:
+      - { name: entry_id, label: "The entry's id", required: true }
+    output: { sys: record, fields: record, metadata: record }
+  create_entry:
+    label: Create an entry
+    description: "Makes a new entry of a content type, as a draft: publish it to show it."
+    write: true
+    method: POST
+    path: '/spaces/{{ credential.space_id }}/environments/{{ credential.environment_id }}/entries'
+    inputs:
+      - { name: content_type, label: "The content type's id", required: true }
+      - { name: fields, label: "Its fields, each by language: {title: {en-US: Hello}}", required: true, kind: record }
+      - { name: metadata, label: "Its tags, as Contentful's metadata record", kind: record }
+    headers: { Content-Type: application/vnd.contentful.management.v1+json, X-Contentful-Content-Type: '{{ input.content_type }}' }
+    send: { fields: '{{ input.fields }}', metadata: '{{ input.metadata }}' }
+    output: { sys: record, fields: record, metadata: record }
+  update_entry:
+    label: Replace an entry
+    description: "Writes an entry anew with the fields given - all of them: a field left out is emptied. Change an entry's fields changes only some."
+    write: true
+    method: PUT
+    path: '/spaces/{{ credential.space_id }}/environments/{{ credential.environment_id }}/entries/{{ input.entry_id }}'
+    inputs:
+      - { name: entry_id, label: "The entry's id", required: true }
+      - { name: version, label: "The version it has now (its sys.version)", required: true, kind: number }
+      - { name: fields, label: "All its fields, each by language: {title: {en-US: Hello}}", required: true, kind: record }
+      - { name: metadata, label: "Its tags, as Contentful's metadata record", kind: record }
+    headers: { Content-Type: application/vnd.contentful.management.v1+json, X-Contentful-Version: '{{ input.version }}' }
+    send: { fields: '{{ input.fields }}', metadata: '{{ input.metadata }}' }
+    output: { sys: record, fields: record, metadata: record }
+  patch_entry:
+    label: Change an entry's fields
+    description: "Changes some fields of an entry and leaves the rest, as a list of JSON Patch steps."
+    write: true
+    method: PATCH
+    path: '/spaces/{{ credential.space_id }}/environments/{{ credential.environment_id }}/entries/{{ input.entry_id }}'
+    inputs:
+      - { name: entry_id, label: "The entry's id", required: true }
+      - { name: version, label: "The version it has now (its sys.version)", required: true, kind: number }
+      - { name: operations, label: "The changes: a list such as [{op: add, path: /fields/title/en-US, value: Hello}]", required: true, kind: list }
+    headers: { Content-Type: application/json-patch+json, X-Contentful-Version: '{{ input.version }}' }
+    send: '{{ input.operations }}'
+    output: { sys: record, fields: record, metadata: record }
+  delete_entry:
+    label: Delete an entry
+    description: "Removes an entry; it must not be published."
+    write: true
+    method: DELETE
+    path: '/spaces/{{ credential.space_id }}/environments/{{ credential.environment_id }}/entries/{{ input.entry_id }}'
+    inputs:
+      - { name: entry_id, label: "The entry's id", required: true }
+      - { name: version, label: "The version it has now (its sys.version), so a change made meanwhile is not lost", kind: number }
+    headers: { X-Contentful-Version: '{{ input.version }}' }
+  publish_entry:
+    label: Publish an entry
+    description: "Shows an entry to the world: the Content Delivery API serves it from then on."
+    write: true
+    method: PUT
+    path: '/spaces/{{ credential.space_id }}/environments/{{ credential.environment_id }}/entries/{{ input.entry_id }}/published'
+    inputs:
+      - { name: entry_id, label: "The entry's id", required: true }
+      - { name: version, label: "The version it has now (its sys.version), so a change made meanwhile is not lost", kind: number }
+    body: none
+    headers: { X-Contentful-Version: '{{ input.version }}' }
+    output: { sys: record, fields: record, metadata: record }
+  unpublish_entry:
+    label: Unpublish an entry
+    description: "Takes an entry back to a draft."
+    write: true
+    method: DELETE
+    path: '/spaces/{{ credential.space_id }}/environments/{{ credential.environment_id }}/entries/{{ input.entry_id }}/published'
+    inputs:
+      - { name: entry_id, label: "The entry's id", required: true }
+      - { name: version, label: "The version it has now (its sys.version), so a change made meanwhile is not lost", kind: number }
+    headers: { X-Contentful-Version: '{{ input.version }}' }
+    output: { sys: record, fields: record, metadata: record }
+  archive_entry:
+    label: Archive an entry
+    description: "Puts an entry away; it must not be published."
+    write: true
+    method: PUT
+    path: '/spaces/{{ credential.space_id }}/environments/{{ credential.environment_id }}/entries/{{ input.entry_id }}/archived'
+    inputs:
+      - { name: entry_id, label: "The entry's id", required: true }
+      - { name: version, label: "The version it has now (its sys.version), so a change made meanwhile is not lost", kind: number }
+    body: none
+    headers: { X-Contentful-Version: '{{ input.version }}' }
+    output: { sys: record, fields: record, metadata: record }
+  unarchive_entry:
+    label: Unarchive an entry
+    description: "Brings an archived entry back as a draft."
+    write: true
+    method: DELETE
+    path: '/spaces/{{ credential.space_id }}/environments/{{ credential.environment_id }}/entries/{{ input.entry_id }}/archived'
+    inputs:
+      - { name: entry_id, label: "The entry's id", required: true }
+      - { name: version, label: "The version it has now (its sys.version), so a change made meanwhile is not lost", kind: number }
+    headers: { X-Contentful-Version: '{{ input.version }}' }
+    output: { sys: record, fields: record, metadata: record }
+  list_assets:
+    label: List assets
+    description: "The files and images of the environment - matching a search, in an order, if given; up to 1,000."
+    method: GET
+    path: '/spaces/{{ credential.space_id }}/environments/{{ credential.environment_id }}/assets'
+    inputs:
+      - { name: query, label: "Only assets that hold this text" }
+      - { name: order, label: "The order, such as -sys.updatedAt (the newest change first)" }
+    query: { query: '{{ input.query }}', order: '{{ input.order }}', limit: "100" }
+    items: value.items
+    next: "value.skip + size(value.items) < value.total ? {'skip': string(value.skip + size(value.items))} : null"
+    max_pages: 10
+    output: { sys: record, fields: record, metadata: record }
+  get_asset:
+    label: Get an asset
+    description: "One asset - its title and its file in each language."
+    method: GET
+    path: '/spaces/{{ credential.space_id }}/environments/{{ credential.environment_id }}/assets/{{ input.asset_id }}'
+    inputs:
+      - { name: asset_id, label: "The asset's id", required: true }
+    output: { sys: record, fields: record, metadata: record }
+  create_asset:
+    label: Create an asset
+    description: "Makes a new asset from a file at an address, as a draft: have it processed, then publish it."
+    write: true
+    method: POST
+    path: '/spaces/{{ credential.space_id }}/environments/{{ credential.environment_id }}/assets'
+    inputs:
+      - { name: fields, label: "Its fields by language: {title: {en-US: Logo}, file: {en-US: {contentType: image/png, fileName: logo.png, upload: https://...}}}", required: true, kind: record }
+      - { name: metadata, label: "Its tags, as Contentful's metadata record", kind: record }
+    headers: { Content-Type: application/vnd.contentful.management.v1+json }
+    send: { fields: '{{ input.fields }}', metadata: '{{ input.metadata }}' }
+    output: { sys: record, fields: record, metadata: record }
+  process_asset:
+    label: Process an asset's file
+    description: "Has Contentful fetch and store the file of one language of an asset; it answers at once and works on."
+    write: true
+    method: PUT
+    path: '/spaces/{{ credential.space_id }}/environments/{{ credential.environment_id }}/assets/{{ input.asset_id }}/files/{{ input.locale }}/process'
+    inputs:
+      - { name: asset_id, label: "The asset's id", required: true }
+      - { name: locale, label: "The language whose file to process, such as en-US", required: true }
+      - { name: version, label: "The version it has now (its sys.version), so a change made meanwhile is not lost", kind: number }
+    body: none
+    headers: { X-Contentful-Version: '{{ input.version }}' }
+  publish_asset:
+    label: Publish an asset
+    description: "Shows an asset to the world, once its file is processed."
+    write: true
+    method: PUT
+    path: '/spaces/{{ credential.space_id }}/environments/{{ credential.environment_id }}/assets/{{ input.asset_id }}/published'
+    inputs:
+      - { name: asset_id, label: "The asset's id", required: true }
+      - { name: version, label: "The version it has now (its sys.version), so a change made meanwhile is not lost", kind: number }
+    body: none
+    headers: { X-Contentful-Version: '{{ input.version }}' }
+    output: { sys: record, fields: record, metadata: record }
+  unpublish_asset:
+    label: Unpublish an asset
+    description: "Takes an asset back to a draft."
+    write: true
+    method: DELETE
+    path: '/spaces/{{ credential.space_id }}/environments/{{ credential.environment_id }}/assets/{{ input.asset_id }}/published'
+    inputs:
+      - { name: asset_id, label: "The asset's id", required: true }
+      - { name: version, label: "The version it has now (its sys.version), so a change made meanwhile is not lost", kind: number }
+    headers: { X-Contentful-Version: '{{ input.version }}' }
+    output: { sys: record, fields: record, metadata: record }
+  delete_asset:
+    label: Delete an asset
+    description: "Removes an asset; it must not be published."
+    write: true
+    method: DELETE
+    path: '/spaces/{{ credential.space_id }}/environments/{{ credential.environment_id }}/assets/{{ input.asset_id }}'
+    inputs:
+      - { name: asset_id, label: "The asset's id", required: true }
+      - { name: version, label: "The version it has now (its sys.version), so a change made meanwhile is not lost", kind: number }
+    headers: { X-Contentful-Version: '{{ input.version }}' }
+  list_content_types:
+    label: List content types
+    description: "The content types of the environment, each with its fields."
+    method: GET
+    path: '/spaces/{{ credential.space_id }}/environments/{{ credential.environment_id }}/content_types'
+    query: { limit: "100" }
+    items: value.items
+    next: "value.skip + size(value.items) < value.total ? {'skip': string(value.skip + size(value.items))} : null"
+    max_pages: 10
+    output: { sys: record, name: text, description: text, displayField: text, fields: list }
+  get_content_type:
+    label: Get a content type
+    description: "One content type - its name and what each of its fields holds."
+    method: GET
+    path: '/spaces/{{ credential.space_id }}/environments/{{ credential.environment_id }}/content_types/{{ input.content_type_id }}'
+    inputs:
+      - { name: content_type_id, label: "The content type's id", required: true }
+    output: { sys: record, name: text, description: text, displayField: text, fields: list }
+  list_locales:
+    label: List languages
+    description: "The languages (locales) of the environment, and which is the default."
+    method: GET
+    path: '/spaces/{{ credential.space_id }}/environments/{{ credential.environment_id }}/locales'
+    query: { limit: "100" }
+    items: value.items
+    next: "value.skip + size(value.items) < value.total ? {'skip': string(value.skip + size(value.items))} : null"
+    max_pages: 10
+  list_environments:
+    label: List environments
+    description: "The space's environments."
+    method: GET
+    path: '/spaces/{{ credential.space_id }}/environments'
+    query: { limit: "100" }
+    items: value.items
+    next: "value.skip + size(value.items) < value.total ? {'skip': string(value.skip + size(value.items))} : null"
+    max_pages: 10
+  list_spaces:
+    label: List spaces
+    description: "The spaces the token may see - by name or id if given."
+    method: GET
+    path: "/spaces"
+    inputs:
+      - { name: query, label: "Only spaces with this id, or whose name holds this text" }
+    query: { query: '{{ input.query }}', limit: "100" }
+    items: value.items
+    next: "value.skip + size(value.items) < value.total ? {'skip': string(value.skip + size(value.items))} : null"
+    max_pages: 10
+    output: { sys: record, name: text }
+triggers:
+  content_changed:
+    label: Content published or changed
+    description: "Each entry or asset published - or made, saved, unpublished, archived or deleted, as chosen - as Contentful sends it. Turning the workflow on makes a webhook in the space with a secret header of its own, and turning it off removes it."
+    inputs:
+      - { name: topics, label: "Which, with commas: Entry.publish (the default), Entry.create, Entry.save, Entry.unpublish, Entry.archive, Entry.delete, Asset.publish ..." }
+      - { name: environment_id, label: "Only what happens in this environment (its id)" }
+    webhook:
+      signature: { header: x-openduct-secret, algorithm: token }
+      secret: webhook_secret
+      id: "value.sys.id + '#' + value.sys.type + '#' + (has(value.sys.updatedAt) ? value.sys.updatedAt : (has(value.sys.deletedAt) ? value.sys.deletedAt : ''))"
+      only: "input.environment_id == null || !has(value.sys.environment) || value.sys.environment.sys.id == input.environment_id"
+      register:
+        - method: POST
+          path: '/spaces/{{ credential.space_id }}/webhook_definitions'
+          headers: { Content-Type: application/vnd.contentful.management.v1+json }
+          send:
+            name: 'OpenDuct {{ input.workflow }}'
+            url: '{{ input.address }}'
+            topics: '{{ If((input.topics = Blank()), ["Entry.publish"], If(IsBlank(input.topics), Blank(), ForAll(Split(input.topics, ",") As t, TrimEnds(t)))) }}'
+            headers:
+              - { key: X-OpenDuct-Secret, value: '{{ input.secret }}', secret: true }
+      keep: { webhook_secret: input.secret, webhook_id: value.sys.id }
+      unregister:
+        - { method: DELETE, path: '/spaces/{{ credential.space_id }}/webhook_definitions/{{ input.registered.webhook_id }}' }

@@ -12,7 +12,8 @@ use std::time::Instant;
 use openduct_expr::{Env, Record, Value};
 use serde_json::{Value as Json, json};
 
-use super::{Flow, Run, StepRecord, kind_name, millis};
+use super::kind_name::kind_name;
+use super::{Flow, Run, StepRecord, millis};
 use crate::forms::MAX_TIMEOUT;
 use crate::model::{Kind, Step, Workflow};
 use crate::waits::{Pause, PauseOn, Waiting, pauses};
@@ -159,6 +160,8 @@ fn time_of(value: &Value) -> Result<i64, String> {
     match value {
         Value::Number(n) => rust_decimal::prelude::ToPrimitive::to_i64(n)
             .ok_or_else(|| "until: milliseconds since 1970".to_owned()),
+        // A time worked out by the expression itself: `timestamp(value.due)`, `now + duration('2h')`.
+        Value::Time(t) => Ok(t.timestamp_millis()),
         Value::Text(t) => {
             let t = t.trim();
             if let Ok(at) = chrono::DateTime::parse_from_rfc3339(t) {
@@ -246,6 +249,9 @@ impl Run<'_> {
             error: kept.error,
             logs: kept.logs,
             test: None, // test runs: a run that waits is no test run
+            ended: 0,   // traces: its time was in the part of the run before the wait
+            parent: None,
+            masked: std::collections::BTreeMap::new(), // counted in the part of the run before the wait
         });
         match taken {
             Some(steps) => self.steps_of(steps, scope).await.map(Some),
@@ -297,11 +303,16 @@ impl Run<'_> {
             PauseOn::Form(spec) => Some(spec.render(&env).map_err(fail)?),
             _ => None,
         };
+        // chat during a run: the question, as the person reads it.
+        let question = match &pause.on {
+            PauseOn::Chat(q) => Some(crate::chat::during::question_text(q, &env).map_err(fail)?),
+            _ => None,
+        };
         let now = crate::runner::now_ms();
         let until = match &pause.on {
             PauseOn::Until(at) => time_of(&at.evaluate(&env).map_err(fail)?).map_err(fail)?,
             PauseOn::For(d) => now.saturating_add(ms(*d)),
-            PauseOn::Form(_) | PauseOn::Webhook => now.saturating_add(ms(pause.timeout)),
+            PauseOn::Form(_) | PauseOn::Webhook | PauseOn::Chat(_) => now.saturating_add(ms(pause.timeout)),
         };
         if until > now.saturating_add(ms(MAX_TIMEOUT)) {
             return Err(fail("a run waits at most 90 days".to_owned()));
@@ -319,13 +330,33 @@ impl Run<'_> {
             );
             return Ok(Flow::Next);
         }
-        match self.segment.mode {
-            Mode::Refuse => Err(fail(
+        if self.segment.mode == Mode::Refuse {
+            return Err(fail(
                 "this run cannot wait for an answer: a workflow run by another one does not wait".to_owned(),
-            )),
+            ));
+        }
+        // send and wait in a messenger: the question sent, with its page's address, before the run waits.
+        let sent = match (&pause.via, &form) {
+            (Some(via), Some(shown)) => {
+                let link = self
+                    .segment
+                    .links
+                    .get(&step.name)
+                    .map(crate::template::as_text)
+                    .unwrap_or_default();
+                let answer = crate::messenger_wait::send(self.effects, &self.files, via, shown, &link, &env)
+                    .await
+                    .map_err(fail)?;
+                Some(serde_json::from_str::<Json>(&answer.to_json()).unwrap_or(Json::Null))
+            }
+            _ => None,
+        };
+        match self.segment.mode {
+            Mode::Refuse => Err(fail("this run cannot wait for an answer".to_owned())),
             Mode::StandIn => {
                 let mut result = match (&pause.on, &form) {
                     (PauseOn::Form(_), Some(form)) => crate::forms::sample(form),
+                    (PauseOn::Chat(_), _) => crate::chat::during::sample(),
                     (PauseOn::Webhook, _) => {
                         json!({ "method": "POST", "body": {}, "query": {}, "headers": {} })
                     }
@@ -334,6 +365,9 @@ impl Run<'_> {
                 if let Some(fields) = result.as_object_mut() {
                     fields.insert("timed_out".to_owned(), json!(false));
                     fields.insert("preview".to_owned(), json!(true));
+                    if let Some(sent) = sent {
+                        fields.insert("sent".to_owned(), sent);
+                    }
                 }
                 self.record(
                     step,
@@ -351,14 +385,19 @@ impl Run<'_> {
                     .get(&step.name)
                     .cloned()
                     .ok_or_else(|| fail("this step has no address to wait at".to_owned()))?;
+                let form = match &question {
+                    Some(q) => Some(crate::chat::during::waiting_form(q, &self.event.details).map_err(fail)?),
+                    None => form.map(|f| f.to_json()),
+                };
                 Ok(Flow::Pause(Box::new(Waiting {
                     step: step.name.clone(),
                     kind: pause.waits_for().to_owned(),
                     token,
-                    form: form.map(|f| f.to_json()),
+                    form,
                     until,
                     on_timeout: pause.on_timeout,
                     since: now,
+                    sent,
                 })))
             }
         }
@@ -370,6 +409,18 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)]
 
     use super::*;
+
+    #[test]
+    fn a_wait_takes_a_time_an_expression_worked_out() {
+        let at = chrono::DateTime::parse_from_rfc3339("2026-12-01T09:00:00Z").map(|t| t.to_utc());
+        assert_eq!(
+            time_of(&Value::text("2026-12-01T09:00:00Z")),
+            Ok(1_796_115_600_000)
+        );
+        assert_eq!(at.map(|t| time_of(&Value::Time(t))), Ok(Ok(1_796_115_600_000)));
+        assert!(time_of(&Value::Bool(true)).is_err());
+    }
+
     use crate::run::{DryRun, Event, Outcome, run_with};
 
     const ASK: &str = "name: w\ntrigger: manual\nsteps:\n  - name: big\n    if:\n      when: \"value.total > 100\"\n      then: [{ name: hi, set: { x: \"1\" } }]\n      else: [{ name: lo, set: { x: \"2\" } }]\n  - name: ok\n    approval: { title: Fine? }\n  - name: after\n    set: { got: \"steps.ok.approved\", way: \"steps.big.branch\" }\n";
@@ -450,6 +501,9 @@ mod tests {
             error: None,
             logs: vec!["hi".to_owned()],
             test: None, // test runs
+            ended: 0,
+            parent: None,
+            masked: std::collections::BTreeMap::new(),
         };
         let kept = Kept::from_json(&kept_json(&record)).unwrap();
         assert_eq!(

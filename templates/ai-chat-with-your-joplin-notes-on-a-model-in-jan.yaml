@@ -1,0 +1,84 @@
+format: 2
+name: Chat with your Joplin notes, answered by a model running in Jan on your own computer
+description: >-
+  A private chat page for asking about your own notes - "what did the engineer say about the boiler pressure?",
+  "when is the car insurance due?" - answered from what you wrote in Joplin, by a model running in Jan on the same
+  computer. Each question is turned into search words, the best matching notes (up to five, from one notebook or
+  all) are read through Joplin's own Web Clipper service, and the model answers only from them, naming the notes it
+  used; when no note says, it says so instead of guessing. It remembers the last turns of the conversation. Nothing
+  leaves your computer: the notes' text goes only to the model in Jan, with email addresses and phone numbers taken
+  out first. Needs: a Joplin credential called joplin (its Web Clipper address, http://localhost:41184, and token), an
+  AI credential called jan with Jan's Local API Server address (http://127.0.0.1:1337/v1) and the API key you set
+  there, the server started with a model loaded, and OpenDuct started with --allow-private-network on the same
+  computer.
+category: AI
+trigger:
+  chat:
+    texts:
+      title: Ask my notes
+      welcome: Ask anything you wrote down in Joplin - the answer says which notes it comes from.
+      placeholder: What did the engineer say about the boiler pressure?
+    origins: []
+    # Set a password of your own: the chat reads your notes.
+    password: change-this-password
+    history: 6
+    limits: { message: 1000, per_session: 30, per_address: 60 }
+    stream: answer
+# What a test runs on: a message as this trigger gives it.
+sample:
+  message: What did the engineer say about the boiler pressure last time?
+  session: s-7f3a9c2e1b4d
+  history: []
+  person: {}
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the model as Jan's Local API Server lists it, how many notes an answer reads, and
+      # a notebook to keep to (its name, as Joplin's search takes it; empty for all).
+      model: '{{ "Jan-v1-4B" }}'
+      notes_read: '{{ 5 }}'
+      notebook: '{{ "" }}'
+  # Search words from the question: its words of four letters or more, without the common ones; any of them may match.
+  - name: words
+    set:
+      list: >-
+        {{ FirstN(Filter(Split(Trim(regex_replace(Lower(value.message), "[^a-z0-9äöüßéèàçñ ]+", " ")), " ") As w,
+        And(Len(w) >= 4, Not(w in ["what", "when", "where", "which", "about", "does", "that", "this", "with", "have",
+        "from", "they", "there", "their", "were", "would", "could", "should", "time", "last", "tell", "know", "your",
+        "into", "than", "then", "them", "will", "said", "says"]))), 6) }}
+  - name: query
+    set:
+      text: >-
+        {{ "any:1 " & Concat(steps.words.list, Value, " ") &
+        If(IsBlank(steps.settings.notebook), "", " notebook:""" & steps.settings.notebook & """") }}
+  - name: found
+    if:
+      when: '{{ CountRows(steps.words.list) > 0 }}'
+      then:
+        - name: search
+          joplin: { action: search_notes, credential: joplin, query: "{{ steps.query.text }}", limit: "{{ steps.settings.notes_read }}" }
+          retry: { attempts: 3, wait: 30s }
+  - name: notes
+    set:
+      list: '{{ FirstN(Coalesce(steps.search, []), steps.settings.notes_read) }}'
+  # The notes' text, one after another, with addresses and phone numbers taken out.
+  - name: context
+    set:
+      text: >-
+        {{ regex_replace(regex_replace(Concat(steps.notes.list, "# " & title & Char(10) & Left(body, 4000),
+        Char(10) & "---" & Char(10)), "[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+[.][A-Za-z]{2,}", "[email]"),
+        "[+]?[0-9][0-9 ()-]{7,}[0-9]", "[phone]") }}
+  - name: answer
+    ai:
+      credential: jan
+      model: "{{ steps.settings.model }}"
+      system: >-
+        You answer questions about the person's own notes, in their language, in a few short sentences. Use only the
+        notes given: when they do not say, answer that the notes do not say, and suggest other words to try. End with
+        the titles of the notes you used, as "From: <title>, <title>".
+      messages: '{{ value.history }}'
+      prompt: >-
+        {{ If(CountRows(steps.notes.list) = 0, "No note matched this question.", "The notes:" & Char(10) &
+        steps.context.text) & Char(10) & Char(10) & "The question: " & value.message }}
+      max_tokens: 500
+    retry: { attempts: 2, wait: 10s }

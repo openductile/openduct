@@ -1,0 +1,113 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Google Groups: written from Google's own description of the Admin SDK Directory API (its discovery document,
+# https://admin.googleapis.com/$discovery/rest?version=directory_v1, revision 20261202, fetched 2026-12-04):
+# groups.list and groups.get (admin.directory.group.readonly), members.list, members.insert, members.patch,
+# members.delete and members.hasMember (admin.directory.group.member), and the {error: {code, message}} refusals.
+# Only those two scopes are asked for: this app cannot touch users, organisational units or groups' settings.
+format: 2
+app: google_groups
+name: Google Groups
+category: it_admin
+description: Who is in a Google Workspace account's groups - members added, changed in role, taken out and checked - with access to group membership only.
+docs: https://developers.google.com/workspace/admin/directory/reference/rest/v1/members
+hosts: [admin.googleapis.com]
+base_url: https://admin.googleapis.com/admin/directory/v1
+sign_in:
+  - id: google_groups
+    label: Sign in with Google (an admin who manages groups)
+    oauth2:
+      authorize: https://accounts.google.com/o/oauth2/v2/auth
+      token: https://oauth2.googleapis.com/token
+      scopes:
+        - https://www.googleapis.com/auth/admin.directory.group.member
+        - https://www.googleapis.com/auth/admin.directory.group.readonly
+      extra: { access_type: offline, prompt: consent }
+    headers:
+      Authorization: "Bearer {{ credential.access_token }}"
+error: value.error.message
+default_action: add_member
+actions:
+  list_groups:
+    label: List groups
+    description: "The account's groups - or one domain's, or those a person is in - each with its email, name and how many members; every page."
+    method: GET
+    path: /groups
+    inputs:
+      - { name: domain, label: "Only this domain's groups (every domain of the account when empty)" }
+      - { name: member, label: "Only the groups this person (email) is in" }
+      - { name: query, label: "Only those matching, such as email:sales*" }
+    query:
+      customer: '{{ If(Or(Not(IsBlank(input.domain)), Not(IsBlank(input.member))), Blank(), "my_customer") }}'
+      domain: "{{ input.domain }}"
+      userKey: "{{ input.member }}"
+      query: "{{ input.query }}"
+      maxResults: "200"
+    items: "has(value.groups) ? value.groups : []"
+    next: "has(value.nextPageToken) ? {'pageToken': value.nextPageToken} : null"
+    output: &group { id: text, email: text, name: text, description: text, directMembersCount: text, adminCreated: boolean, aliases: list }
+  get_group:
+    label: Get a group
+    description: One group by its email address (or id), with its name, description and how many members.
+    method: GET
+    path: "/groups/{{ input.group }}"
+    inputs:
+      - { name: group, label: "The group's email address (or id)", required: true }
+    output: *group
+  list_members:
+    label: A group's members
+    description: "The people and groups in a group, with their roles; every page."
+    method: GET
+    path: "/groups/{{ input.group }}/members"
+    inputs:
+      - { name: group, label: "The group's email address (or id)", required: true }
+      - { name: roles, label: "Only of these roles (separated by commas: OWNER, MANAGER, MEMBER)" }
+      - { name: include_derived_membership, label: "With the members of groups inside it", kind: boolean }
+    query: { roles: "{{ input.roles }}", includeDerivedMembership: "{{ input.include_derived_membership }}", maxResults: "200" }
+    items: "has(value.members) ? value.members : []"
+    next: "has(value.nextPageToken) ? {'pageToken': value.nextPageToken} : null"
+    output: &member { id: text, email: text, role: text, type: text, status: text, delivery_settings: text }
+  add_member:
+    label: Add someone to a group
+    description: "Adds a person, a group, or an outside address to a group, as member, manager or owner."
+    write: true
+    method: POST
+    path: "/groups/{{ input.group }}/members"
+    inputs:
+      - { name: group, label: "The group's email address (or id)", required: true }
+      - { name: email, label: "Their email address (a person, a group, or someone outside)", required: true }
+      - { name: role, label: "MEMBER (the default), MANAGER or OWNER" }
+    send: { email: "{{ input.email }}", role: '{{ If(IsBlank(input.role), "MEMBER", input.role) }}' }
+    output: *member
+  update_member:
+    label: Change a member's role
+    description: "Makes a member a manager or an owner of the group, or a plain member again."
+    write: true
+    method: PATCH
+    path: "/groups/{{ input.group }}/members/{{ input.member }}"
+    inputs:
+      - { name: group, label: "The group's email address (or id)", required: true }
+      - { name: member, label: "The member's email address (or id)", required: true }
+      - { name: role, label: "MEMBER, MANAGER or OWNER", required: true }
+    send: { role: "{{ input.role }}" }
+    output: *member
+  remove_member:
+    label: Take someone out of a group
+    description: "Takes a person or group out of a group."
+    write: true
+    method: DELETE
+    path: "/groups/{{ input.group }}/members/{{ input.member }}"
+    inputs:
+      - { name: group, label: "The group's email address (or id)", required: true }
+      - { name: member, label: "The member's email address (or id)", required: true }
+    result: "{'removed': status < 300}"
+    output: { removed: boolean }
+  is_member:
+    label: Is someone in a group
+    description: Whether a person (or group) is in a group, directly or through a group inside it.
+    method: GET
+    path: "/groups/{{ input.group }}/hasMember/{{ input.member }}"
+    inputs:
+      - { name: group, label: "The group's email address (or id)", required: true }
+      - { name: member, label: "Their email address (or id)", required: true }
+    output: { isMember: boolean }

@@ -1,3 +1,4 @@
+format: 2
 name: Job applications with a CV, screened by the hiring manager
 description: >-
   Candidates apply on a form the studio serves, with their CV as a PDF. The CV is read, kept in your S3 bucket, and
@@ -33,17 +34,17 @@ steps:
   - name: cv_file
     convert:
       format: base64
-      base64: value.cv.base64
+      base64: '{{ value.cv.base64 }}'
       name: "{{ value.cv.name }}"
       type: application/pdf
   - name: cv
-    extract_file: { file: steps.cv_file, format: pdf }
+    extract_file: { file: '{{ steps.cv_file }}', format: pdf }
   - name: kept
     storage:
       action: write
       credential: hr_files
-      path: "applications/{{ value.role.lowerAscii().replace(' ', '-') }}/{{ value.email.lowerAscii().replace('@', '-at-') }}.pdf"
-      file: steps.cv_file
+      path: 'applications/{{ Substitute(Lower(value.role), " ", "-") }}/{{ Substitute(Lower(value.email), "@", "-at-") }}.pdf'
+      file: '{{ steps.cv_file }}'
       overwrite: true
     retry: { attempts: 3, wait: 10s }
   - name: to_manager
@@ -53,13 +54,13 @@ steps:
       reply_to: "{{ value.email }}"
       subject: "New application: {{ value.name }} for {{ value.role }}"
       text: >-
-        {{ value.name }} ({{ value.email }}) applies for {{ value.role }}.{{ value.note == null ? '' : ' They add: ' + value.note }}
+        {{ value.name }} ({{ value.email }}) applies for {{ value.role }}.{{ If((value.note = Blank()), "", (" They add: " & value.note)) }}
 
         The CV is attached; it starts:
-        {{ size(steps.cv.text) > 1500 ? steps.cv.text.substring(0, 1500) + '...' : steps.cv.text }}
+        {{ If((Len(steps.cv.text) > 1500), (Mid(steps.cv.text, 1, 1500) & "..."), steps.cv.text) }}
 
         Screen the application here - the link works once: {{ links.screen }}
-      attachments: steps.cv_file
+      attachments: '{{ steps.cv_file }}'
   - name: screen
     form:
       title: "Screen {{ value.name }} for {{ value.role }}"
@@ -73,7 +74,7 @@ steps:
     switch:
       cases:
         - label: invite
-          when: steps.screen.decision == 'Invite to interview'
+          when: '{{ steps.screen.decision = "Invite to interview" }}'
           steps:
             - name: in_lever
               http:
@@ -104,5 +105,4 @@ steps:
             subject: "Your application for {{ value.role }}"
             text: >-
               Hello {{ value.name }}, thank you for applying for {{ value.role }}. We will not take your application
-              further this time{{ steps.screen.decision == 'Keep on file' ? ', but we keep your CV and write if a job that
-              suits you opens' : '' }}. We wish you the best.
+              further this time{{ If((steps.screen.decision = "Keep on file"), ", but we keep your CV and write if a job that suits you opens", "") }}. We wish you the best.

@@ -1,0 +1,84 @@
+format: 2
+name: Save links sent to Telegram into Karakeep with tags
+description: >-
+  Send or forward a message with a link to your Telegram bot - an article to read later, a supplier's product page, a
+  recipe - and it is saved in Karakeep, your own bookmark keeper, tagged with the site it comes from (cooking.example)
+  and with any #words in the message (#later, #suppliers), plus the rest of the message as its note. Several links in
+  one message are each saved; one saved before is not saved twice, only tagged. The bot answers with what it saved,
+  and can put every link in one Karakeep list too. Only the people you list may use the bot. Nothing is sent to a
+  model. Needs: a Telegram credential called telegram (a bot from @BotFather) and a Karakeep credential called
+  karakeep (its address ending in /api/v1 and an API key from its settings).
+category: Productivity
+trigger:
+  telegram: { when: new_message, credential: telegram }
+# What a test runs on: a message as Telegram gives it.
+sample:
+  message_id: 1042
+  date: 1796461200
+  chat: { id: 50123456, type: private }
+  from: { id: 50123456, is_bot: false, first_name: Ana }
+  text: "for the weekend https://www.cooking.example/recipes/lentil-soup #recipes #later"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the Telegram user ids allowed (send /start to @userinfobot to see yours), a tag
+      # every saved link gets, and a Karakeep list's id for them all (blank for none).
+      allowed: '{{ [50123456] }}'
+      always_tag: '{{ "telegram" }}'
+      list_id: '{{ "" }}'
+  - where: '{{ value.from.id in steps.settings.allowed }}'
+  - name: words
+    set:
+      list: '{{ Split(Trim(regex_replace(Coalesce(value.text, ""), "\s+", " ")), " ") }}'
+  - name: found
+    set:
+      links: '{{ Distinct(ForAll(Filter(steps.words.list As w, IsMatch(w, "^https?://[^ ]+$")) As l, regex_replace(l, "[),.;:!?]+$", ""))) }}'
+      hashtags: '{{ ForAll(Filter(steps.words.list As h, IsMatch(h, "^#[A-Za-z0-9_-]+$")) As t, Lower(regex_replace(t, "^#", ""))) }}'
+      note: '{{ Trim(regex_replace(regex_replace(Coalesce(value.text, ""), "https?://[^\s]+", ""), "#[A-Za-z0-9_-]+", "")) }}'
+  - name: no_link
+    if:
+      when: '{{ CountRows(steps.found.links) = 0 }}'
+      then:
+        - telegram: { action: send, credential: telegram, chat_id: "{{ value.chat.id }}", text: "Send me a link and I will save it in Karakeep." }
+        - stop: {}
+  - name: each
+    for_each:
+      items: '{{ steps.found.links }}'
+      steps:
+        - name: saved
+          karakeep:
+            action: save_link
+            credential: karakeep
+            url: "{{ item }}"
+            note: '{{ If(steps.found.note = "", Blank(), steps.found.note) }}'
+          retry: { attempts: 3, wait: 30s }
+        - name: site
+          set:
+            tag: '{{ Lower(regex_extract(item, "https?://(?:www[.])?([^/:?#]+)", 1)) }}'
+        - name: tagged
+          karakeep:
+            action: add_tags
+            credential: karakeep
+            bookmark_id: "{{ steps.saved.id }}"
+            tags: '{{ Filter(Flatten([[steps.site.tag], steps.found.hashtags, [steps.settings.always_tag]]) As g, Not(IsBlank(g))) }}'
+          retry: { attempts: 3, wait: 30s }
+        - name: listed
+          if:
+            when: '{{ Not(IsBlank(steps.settings.list_id)) }}'
+            then:
+              - name: into_list
+                karakeep: { action: add_to_list, credential: karakeep, list_id: "{{ steps.settings.list_id }}", bookmark_id: "{{ steps.saved.id }}" }
+                retry: { attempts: 3, wait: 30s }
+        - name: line
+          set:
+            text: >-
+              {{ steps.site.tag & If(Coalesce(steps.saved.saved_before, false), " (saved before, tagged again)", "") }}
+  - name: answer
+    telegram:
+      action: send
+      credential: telegram
+      chat_id: "{{ value.chat.id }}"
+      text: >-
+        {{ "Saved in Karakeep: " & Concat(steps.each, line.text, ", ") &
+        If(CountRows(steps.found.hashtags) = 0, "", " - tagged " & Concat(steps.found.hashtags, Value, ", ")) }}
+    retry: { attempts: 3, wait: 10s }

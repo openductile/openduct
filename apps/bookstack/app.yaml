@@ -1,0 +1,152 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# BookStack: written by hand from its API documentation, the page each BookStack serves at /api/docs (read on
+# https://demo.bookstackapp.com/api/docs, 2026-12-04): Authorization: Token <id>:<secret>; listing endpoints {data,
+# total} with count (up to 500), offset, sort and filter[field:op]; GET/POST /api/pages, GET/PUT /api/pages/{id},
+# GET /api/pages/{id}/export/{markdown|plaintext|html}, GET /api/books, GET /api/search; errors {error: {code,
+# message}}. Its webhooks (Settings → Webhooks, not signed) are from its own code (codeberg.org/bookstack/bookstack:
+# resources/views/settings/webhooks/parts/format-example.blade.php and app/Activity/ActivityType.php).
+format: 2
+app: bookstack
+name: BookStack
+category: documents
+description: "Your own BookStack wiki: pages found, read as Markdown or text, added and changed, books listed, a search across everything, and a run each time a page is added or changed."
+docs: https://demo.bookstackapp.com/api/docs
+base_url_field: address
+sign_in:
+  - id: bookstack
+    label: "Your BookStack's address and an API token"
+    fields:
+      - { name: address, label: "Your BookStack's address, such as https://wiki.example.com" }
+      - { name: token_id, label: "The API token's ID (your profile → API Tokens)" }
+      - { name: token_secret, label: "The API token's secret", secret: true }
+      - { name: webhook_token, label: "A token of your choice for the webhook, put after its address as ?token=...", secret: true, optional: true }
+    headers: { Authorization: "Token {{ credential.token_id }}:{{ credential.token_secret }}" }
+# BookStack refuses with {error: {code, message}}.
+error: "status >= 400 && type(value) == map && has(value.error) && type(value.error) == map && has(value.error.message) ? value.error.message : null"
+actions:
+  list_pages:
+    label: List pages
+    description: "Pages you can see - of one book or chapter, changed since a date, or with a name like the words given - newest change first; each with its name, book, chapter, slug and dates. Up to 1,000."
+    method: GET
+    path: /api/pages
+    inputs:
+      - { name: book_id, label: "Only this book's (its id)", kind: number }
+      - { name: chapter_id, label: "Only this chapter's (its id)", kind: number }
+      - { name: changed_after, label: "Only those changed after (such as 2026-12-01)" }
+      - { name: name_like, label: "Only those whose name holds these words" }
+    query:
+      "filter[book_id]": "{{ input.book_id }}"
+      "filter[chapter_id]": "{{ input.chapter_id }}"
+      "filter[updated_at:gt]": "{{ input.changed_after }}"
+      "filter[name:like]": '{{ If(IsBlank(input.name_like), Blank(), "%" & input.name_like & "%") }}'
+      sort: "-updated_at"
+      count: "500"
+    items: value.data
+    next: "(page == null ? 0 : int(page.offset)) + size(value.data) < value.total && size(value.data) > 0 ? {'offset': string((page == null ? 0 : int(page.offset)) + size(value.data))} : null"
+    max_pages: 2
+    output: { id: number, book_id: number, chapter_id: number, name: text, slug: text, book_slug: text, draft: boolean, template: boolean, revision_count: number, created_at: text, updated_at: text, created_by: number, updated_by: number, editor: text }
+  get_page:
+    label: Get a page
+    description: "One page with its content (HTML, and Markdown when it was written in Markdown), tags, who made and last changed it, and its comments."
+    method: GET
+    path: "/api/pages/{{ input.page_id }}"
+    inputs:
+      - &page_id { name: page_id, label: "The page's id", kind: number, required: true }
+    output: &page { id: number, book_id: number, chapter_id: number, name: text, slug: text, html: text, markdown: text, priority: number, draft: boolean, revision_count: number, tags: list, created_at: text, updated_at: text, created_by: record, updated_by: record, owned_by: record, editor: text }
+  export_page:
+    label: Read a page as Markdown or text
+    description: "A page's whole content as Markdown (by default), plain text or a contained HTML file's text."
+    method: GET
+    path: "/api/pages/{{ input.page_id }}/export/{{ Coalesce(input.format, \"markdown\") }}"
+    inputs:
+      - *page_id
+      - { name: format, label: "markdown (by default), plaintext or html" }
+    result: "{'content': string(value)}"
+    output: { content: text }
+  create_page:
+    label: Add a page
+    description: "A new page in a book or chapter, written in Markdown or HTML, with tags."
+    write: true
+    method: POST
+    path: /api/pages
+    inputs:
+      - { name: book_id, label: "In this book (its id; or give a chapter)", kind: number }
+      - { name: chapter_id, label: "In this chapter (its id)", kind: number }
+      - { name: name, label: "Its name", required: true }
+      - { name: markdown, label: "Its content, in Markdown" }
+      - { name: html, label: "Or its content, in HTML" }
+      - { name: tags, label: "Tags: a list of {name, value}", kind: list }
+    send:
+      book_id: "{{ input.book_id }}"
+      chapter_id: "{{ input.chapter_id }}"
+      name: "{{ input.name }}"
+      markdown: "{{ input.markdown }}"
+      html: "{{ input.html }}"
+      tags: "{{ input.tags }}"
+    output: *page
+  update_page:
+    label: Change a page
+    description: "A page's name, content (Markdown or HTML) or tags, with a note for the revision; given a book or chapter, it moves there."
+    write: true
+    method: PUT
+    path: "/api/pages/{{ input.page_id }}"
+    inputs:
+      - *page_id
+      - { name: name, label: "Its new name" }
+      - { name: markdown, label: "Its new content, in Markdown" }
+      - { name: html, label: "Or its new content, in HTML" }
+      - { name: tags, label: "Its tags: a list of {name, value} (they replace the old ones)", kind: list }
+      - { name: changelog, label: "A note for this revision" }
+      - { name: book_id, label: "Move it to this book (its id)", kind: number }
+      - { name: chapter_id, label: "Move it to this chapter (its id)", kind: number }
+    send:
+      name: "{{ input.name }}"
+      markdown: "{{ input.markdown }}"
+      html: "{{ input.html }}"
+      tags: "{{ input.tags }}"
+      changelog: "{{ input.changelog }}"
+      book_id: "{{ input.book_id }}"
+      chapter_id: "{{ input.chapter_id }}"
+    output: *page
+  list_books:
+    label: List books
+    description: "The books you can see, each with its id, name, slug and description - for the book a page goes in."
+    method: GET
+    path: /api/books
+    inputs:
+      - { name: name_like, label: "Only those whose name holds these words" }
+    query: { "filter[name:like]": '{{ If(IsBlank(input.name_like), Blank(), "%" & input.name_like & "%") }}', count: "500" }
+    items: value.data
+    next: "(page == null ? 0 : int(page.offset)) + size(value.data) < value.total && size(value.data) > 0 ? {'offset': string((page == null ? 0 : int(page.offset)) + size(value.data))} : null"
+    max_pages: 2
+    output: { id: number, name: text, slug: text, description: text, created_at: text, updated_at: text }
+  search:
+    label: Search
+    description: "Books, chapters, pages and shelves matching a search, as BookStack's search box finds them ({type:page}, [tag=value] and the like included), each with its address and a preview."
+    method: GET
+    path: /api/search
+    inputs:
+      - { name: query, label: "What to look for, such as boiler {type:page}", required: true }
+    query: { query: "{{ input.query }}", count: "100" }
+    result: value.data
+    output: { id: number, name: text, slug: text, type: text, url: text, book_id: number, chapter_id: number, book: record, preview_html: record, tags: list }
+triggers:
+  page_changed:
+    label: A page added or changed
+    description: >-
+      Each event BookStack's webhook sends - a page added, changed, moved or deleted, by default only added or changed:
+      event, text (such as "Ana updated page ..."), triggered_by (who), url, and related_item (the page: id, name,
+      book_id, current_revision with its changelog).
+    inputs:
+      - { name: events, label: "Which, separated by commas: page_create, page_update, page_move, page_delete, chapter_create...", description: "page_create,page_update when empty" }
+    webhook:
+      # BookStack signs nothing: the webhook's address carries a token of the credential's (…?token=), which must match.
+      signature: { algorithm: body_token, token: "has(query.token) ? query.token : ''" }
+      secret: webhook_token
+      id: "value.event + ':' + (has(value.related_item) && value.related_item != null && has(value.related_item.id) ? string(value.related_item.id) : '') + ':' + value.triggered_at"
+      only: "has(value.event) && value.event in (input.events == null ? ['page_create', 'page_update'] : input.events.split(',').map(e, e.trim()))"
+      setup: >-
+        In BookStack, Settings → Webhooks → Create Webhook: a name, this address followed by ?token= and the
+        credential's webhook token as the Webhook Endpoint, and the events (Page Create and Page Update, or all).
+        Keep it active.

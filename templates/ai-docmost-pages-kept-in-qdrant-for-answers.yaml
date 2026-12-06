@@ -1,0 +1,80 @@
+format: 2
+name: Keep Docmost pages ready for answers in Qdrant
+description: >-
+  Each time a page is added or changed in your Docmost wiki, it is read as Markdown, cut at its second-level
+  headings (each "## " section its own passage, a long section cut again at its paragraphs) and kept in a Qdrant
+  collection, every passage with the page's title, the section's heading, the space and when it changed. A page
+  changed again replaces its old passages, so answers never come from an outdated version. Docmost is asked every
+  15 minutes; the first look only notes the pages already there. A page deleted in Docmost keeps its passages until
+  it is removed from the collection. Ask the collection with "Answer from documents kept in Qdrant" (collection
+  docmost_pages). Only the pages' text goes to the embedding model, to make the vectors. Needs: a Docmost
+  credential called docmost (its address and an API key), a Qdrant credential called vectors, and an AI credential
+  called model with an embedding model.
+category: AI
+trigger:
+  docmost: { when: page_changed, credential: docmost }
+# What a test runs on: a page as Docmost lists it.
+sample:
+  id: 0198f2a1-1111-7aaa-8bbb-000000000001
+  slugId: k3Rt9xQp2m
+  title: Returns policy
+  spaceId: 0198ec06-e00b-7c3a-9d1e-2a4b6c8d0e1f
+  updatedAt: "2026-12-03T15:22:10.000Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the spaces whose pages are kept (their ids; every space when empty). The passages
+      # are kept in the collection docmost_pages - change it in the step that names it.
+      spaces: "{{ [] }}"
+  - where: '{{ Or(CountRows(steps.settings.spaces) = 0, value.spaceId in steps.settings.spaces) }}'
+  - name: page
+    docmost: { action: get_page, credential: docmost, page_id: "{{ value.id }}" }
+    retry: { attempts: 3, wait: 30s }
+  # The page cut at its "## " headings: the first part is what comes before the first heading.
+  - name: sections
+    set:
+      list: '{{ split(Coalesce(steps.page.content, ""), Char(10) & "## ") }}'
+  # Each section a passage with its heading; one longer than 2,000 characters cut again at its paragraphs.
+  - name: pieces
+    javascript: |
+      const page = steps.page || {};
+      const meta = (heading) => ({ title: page.title || "", heading, space: (page.space && page.space.name) || "", slug_id: page.slugId || "", updated: page.updatedAt || "" });
+      const out = [];
+      (steps.sections.list || []).forEach((part, i) => {
+        const text = i === 0 ? String(part) : "## " + part;
+        const heading = i === 0 ? (page.title || "") : String(part).split("\n")[0].trim();
+        // Each passage starts with the page's title, unless the page itself does.
+        const lead = i === 0 && text.startsWith("# ") ? "" : (page.title || "") + "\n\n";
+        let cur = "";
+        const flush = () => { if (cur.trim().length > 20) out.push({ source: page.id, position: out.length, text: lead + cur.trim(), metadata: meta(heading) }); cur = ""; };
+        for (const para of text.split(/\n\s*\n/)) {
+          if (cur && (cur + "\n\n" + para).length > 2000) flush();
+          cur = cur ? cur + "\n\n" + para : para;
+          while (cur.length > 4000) { out.push({ source: page.id, position: out.length, text: lead + cur.slice(0, 2000), metadata: meta(heading) }); cur = cur.slice(2000); }
+        }
+        flush();
+      });
+      return { list: out.slice(0, 1000) };
+  - name: kept
+    if:
+      when: "{{ CountRows(steps.pieces.list) > 0 }}"
+      then:
+        - name: added
+          vector_store:
+            action: add
+            store: qdrant
+            credential: vectors
+            collection: docmost_pages
+            create: true
+            embed_with: model
+            pieces: "{{ steps.pieces.list }}"
+          retry: { attempts: 3, wait: 1m }
+      else:
+        # A page emptied keeps no old passages.
+        - name: emptied
+          vector_store: { action: delete, store: qdrant, credential: vectors, collection: docmost_pages, source: "{{ value.id }}" }
+          retry: { attempts: 3, wait: 1m }
+  - name: result
+    set:
+      page: "{{ steps.page.title }}"
+      passages: "{{ CountRows(steps.pieces.list) }}"

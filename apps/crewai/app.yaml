@@ -1,0 +1,66 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# CrewAI: written by hand from the CrewAI AMP API reference (https://docs.crewai.com/en/api-reference, read
+# 2026-12-04): a deployed crew's own address, GET /inputs, POST /kickoff and GET /status/{kickoff_id}.
+format: 2
+app: crewai
+name: CrewAI
+category: ai
+description: Crews deployed on CrewAI AMP started with their inputs, and their results read when they finish.
+docs: https://docs.crewai.com/en/api-reference/introduction
+base_url_field: url
+sign_in:
+  - id: crewai
+    label: A deployed crew's token
+    fields:
+      - { name: url, label: "The crew's address (on its page in CrewAI, such as https://market-research-4f2a.crewai.com)" }
+      - { name: token, label: "Its Bearer Token (the Status tab of the crew's page)", secret: true }
+    headers:
+      Authorization: "Bearer {{ credential.token }}"
+# CrewAI says what went wrong in error and message; a missing input names it in details.missing_inputs.
+error: >-
+  status < 400 ? null
+  : (type(value) == map && 'message' in value && 'details' in value && type(value.details) == map && 'missing_inputs' in value.details
+    ? string(value.message) + ': ' + value.details.missing_inputs.join(', ')
+  : (type(value) == map && 'message' in value ? string(value.message)
+  : (type(value) == map && 'detail' in value && type(value.detail) == map && 'message' in value.detail ? string(value.detail.message)
+  : (type(value) == map && 'error' in value ? string(value.error) : null))))
+default_action: kickoff
+actions:
+  get_inputs:
+    label: The crew's inputs
+    description: The names of the inputs the crew takes, and of those it cannot start without.
+    method: GET
+    path: /inputs
+    output: { inputs: list, required_inputs: list }
+  kickoff:
+    label: Start the crew
+    description: >-
+      The crew started with its inputs (texts, by name) - it runs on CrewAI, for minutes or longer - giving the run's
+      kickoff_id; with an address to call when it has finished, and others for each task and each step if wanted.
+    write: true
+    method: POST
+    path: /kickoff
+    inputs:
+      - { name: inputs, label: "The crew's inputs, by name, such as { topic: ... }", required: true, kind: record }
+      - { name: meta, label: "Anything else to pass with the run", kind: record }
+      - { name: crew_webhook_url, label: "An address called when the crew has finished" }
+      - { name: task_webhook_url, label: "An address called as each task finishes" }
+      - { name: step_webhook_url, label: "An address called at each step an agent takes" }
+    send:
+      inputs: "{{ input.inputs }}"
+      meta: "{{ input.meta }}"
+      crewWebhookUrl: "{{ input.crew_webhook_url }}"
+      taskWebhookUrl: "{{ input.task_webhook_url }}"
+      stepWebhookUrl: "{{ input.step_webhook_url }}"
+    output: { kickoff_id: text }
+  get_status:
+    label: A run's status and result
+    description: >-
+      Where a run is: running (with the task it is on and how many are done), completed (with the crew's final output,
+      each task's output and the time it took), or failed (state FAILED, with the reason in status).
+    method: GET
+    path: "/status/{{ input.kickoff_id }}"
+    inputs:
+      - { name: kickoff_id, label: "The run's kickoff_id", required: true }
+    output: { status: text, state: text, current_task: text, progress: record, result: record, execution_time: number, error: record }

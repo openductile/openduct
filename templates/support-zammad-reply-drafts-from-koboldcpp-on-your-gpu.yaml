@@ -1,0 +1,87 @@
+format: 2
+name: Draft support replies on your own GPU with KoboldCpp
+description: >-
+  Each new ticket a customer opens in Zammad gets a suggested reply within a minute, written by a model running in
+  KoboldCpp on your own graphics card - so customer messages never go to an outside AI service. Before writing, the
+  workflow looks up the customer's earlier tickets in Zammad and adds their subjects and states, so the draft can say
+  "as with your last order" when it fits. The draft is added to the ticket as an internal note, never sent: an agent
+  reads it, changes what is needed and answers. Only the message's text and the earlier tickets' subjects go to the
+  model, with email addresses and phone numbers in them masked; not the customer's name or address. Needs: a Zammad
+  credential called zammad (an admin's token: turning the workflow on adds the webhook and trigger in Zammad), an AI
+  credential called local_model with KoboldCpp's address (http://<server>:5001/v1), and OpenDuct started with
+  --allow-private-network.
+category: Support
+trigger:
+  zammad: { when: ticket_event, credential: zammad }
+# What a test runs on: a new ticket as the trigger gives it.
+sample:
+  ticket:
+    id: 42
+    number: "31042"
+    title: Order 1001 arrived damaged
+    state: new
+    priority: 2 normal
+    group: Users
+    customer: { email: ann@example.com, firstname: Ann, lastname: Lee }
+    created_at: "2026-11-27T10:00:00.000Z"
+  article:
+    id: 104
+    subject: Order 1001 arrived damaged
+    body: "<p>The lid was broken when it arrived. Can you send a new one? Call me on +49 151 00000000.</p>"
+    type: email
+    sender: Customer
+    internal: false
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the business, how replies are signed, and the model loaded in KoboldCpp.
+      company: '{{ "Harbour Ceramics" }}'
+      signature: '{{ "The Harbour Ceramics team" }}'
+      model: '{{ "koboldcpp" }}'
+  - name: from_customer
+    where: '{{ And(value.article.sender = "Customer", Not(Coalesce(value.article.internal, false))) }}'
+  # Missing details are looked up: the customer's earlier tickets.
+  - name: earlier
+    zammad:
+      action: search_tickets
+      credential: zammad
+      query: '{{ "customer.email:" & Char(34) & value.ticket.customer.email & Char(34) }}'
+      sort_by: created_at
+      order_by: desc
+      expand: true
+    retry: { attempts: 3, wait: 30s }
+    on_error: continue
+  - name: context
+    set:
+      question: >-
+        {{ left(regex_replace(regex_replace(regex_replace(Coalesce(value.article.body, ""), "<[^>]+>", " "),
+        "[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+[.][A-Za-z]{2,}", "[email]"), "[+]?[0-9][0-9 ()/-]{6,}[0-9]", "[phone]"), 4000) }}
+      history: >-
+        {{ Concat(FirstN(Filter(Coalesce(steps.earlier, []), id <> value.ticket.id), 5),
+        "- " & regex_replace(title, "[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+[.][A-Za-z]{2,}", "[email]") & " (" & Coalesce(state, "open") & ")", Char(10)) }}
+  - name: draft
+    ai:
+      credential: local_model
+      model: "{{ steps.settings.model }}"
+      system: >-
+        {{ "You write replies for " & steps.settings.company & "'s customer support. Write a short, warm, practical reply
+        in the customer's language: thank them, answer what they asked, say the next step. Never promise a refund, a
+        replacement or a date unless the message shows it is already agreed: say a colleague will confirm. End with: "
+        & steps.settings.signature }}
+      # The formula combines the message with what was looked up.
+      prompt: >-
+        {{ If(IsBlank(steps.context.history), "", "Earlier tickets of this customer:" & Char(10) & steps.context.history &
+        Char(10) & Char(10)) & "Subject: " & value.ticket.title & Char(10) & "Customer: " & steps.context.question &
+        Char(10) & "Reply:" }}
+      temperature: 0.3
+      max_tokens: 500
+    retry: { attempts: 2, wait: 20s }
+  - name: note
+    zammad:
+      action: add_article
+      credential: zammad
+      ticket_id: "{{ value.ticket.id }}"
+      type: note
+      internal: true
+      body: '{{ "Suggested reply (a draft from the model on your own GPU - check it before answering):" & Char(10) & Char(10) & steps.draft.text }}'
+    retry: { attempts: 3, wait: 30s }

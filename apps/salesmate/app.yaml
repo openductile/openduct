@@ -1,0 +1,470 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Salesmate: written by hand from Salesmate's API reference (its v4 calls), https://apidocs.salesmate.io/ (read
+# 2026-11-28; Salesmate publishes no API description file).
+format: 2
+app: salesmate
+name: Salesmate
+category: crm
+description: 'Contacts, companies, deals, activities and notes in Salesmate: records found, added and changed, deals moved along, calls, tasks and notes added.'
+docs: https://apidocs.salesmate.io/
+hosts: ['*.salesmate.io']
+base_url: 'https://{{ credential.domain }}.salesmate.io/apis'
+sign_in:
+- id: salesmate
+  label: Your account's name and an access key
+  fields:
+  - {name: domain, label: 'The account''s name, as in mycompany.salesmate.io'}
+  - {name: access_token, label: 'An access key of your Salesmate account', secret: true}
+  headers: {accessToken: '{{ credential.access_token }}', x-linkname: '{{ credential.domain }}.salesmate.io'}
+error: 'has(value.Status) && value.Status == ''failure'' ? value.Error.Message : null'
+actions:
+  list_contacts:
+    label: List contacts
+    description: 'Contacts: all of them, or those that fit the rules given, sorted if asked; every page.'
+    method: POST
+    path: /contact/v4/search
+    query: {rows: '250', from: '0'}
+    inputs:
+    - {name: rules, label: 'Rules, as Salesmate''s reference writes them: each a condition (EQUALS, CONTAINS, IS_AFTER...), a moduleName, a field (fieldName, displayName, type) and data', kind: list}
+    - {name: match, label: 'AND (every rule, the default) or OR (any rule)'}
+    - {name: sort_by, label: 'Sort by: id, createdAt, lastModifiedAt, name, firstName or lastName'}
+    - {name: sort_order, label: asc or desc}
+    - {name: fields, label: 'The fields to read, such as contact.id (a usual set when empty)', kind: list}
+    send:
+      displayingFields: '{{ If(And(Not(IsMissing(input.fields)), (input.fields <> Blank())), input.fields, ["contact.id", "contact.name", "contact.firstName", "contact.lastName", "contact.email", "contact.mobile", "contact.designation", "contact.company.id", "contact.company.name", "contact.billingCity", "contact.billingCountry", "contact.tags", "contact.description", "contact.lastModifiedAt"]) }}'
+      filterQuery:
+        group: {operator: '{{ If(And(Not(IsMissing(input.match)), (input.match <> Blank())), input.match, "AND") }}', rules: '{{ If(And(Not(IsMissing(input.rules)), (input.rules <> Blank())), input.rules, [{ condition: "IS_AFTER", moduleName: "Contact", field: { fieldName: "contact.createdAt", displayName: "Created At", type: "DateTime" }, data: "Jan 01, 1970 05:30 AM", eventType: "DateTime" }]) }}'}
+      sort: {fieldName: '{{ If(And(Not(IsMissing(input.sort_by)), (input.sort_by <> Blank())), If(IsBlank(input.sort_by), Blank(), "contact." & input.sort_by), "") }}', order: '{{ If(And(Not(IsMissing(input.sort_order)), (input.sort_order <> Blank())), input.sort_order, "") }}'}
+      moduleId: 1
+      reportType: get_data
+      getRecordsCount: true
+    items: value.Data.data
+    next: 'size(value.Data.data) < 250 ? null : {''from'': string((page == null ? 0 : int(page.from)) + 250)}'
+    output: {id: number, name: text, email: text, mobile: text, designation: text, billingCity: text, tags: text, Owner: record, Company: record}
+  get_contact:
+    label: Look up a contact
+    description: One contact, by id.
+    method: GET
+    path: '/contact/v4/{{ input.contact_id }}'
+    inputs:
+    - {name: contact_id, label: The contact's id, required: true}
+    result: value.Data
+    output: {id: number, name: text, email: text, mobile: text, phone: text, designation: text, website: text, company: record, owner: record, currency: record}
+  create_contact:
+    label: Add a contact
+    description: 'A new contact. Salesmate asks for an owner (a user''s id: see List users).'
+    write: true
+    method: POST
+    path: /contact/v4
+    inputs:
+    - {name: first_name, label: First name}
+    - {name: last_name, label: Last name, required: true}
+    - {name: email, label: Email}
+    - {name: mobile, label: Mobile number}
+    - {name: phone, label: Phone}
+    - {name: designation, label: Job title}
+    - {name: company, label: The company's id, kind: number}
+    - {name: owner, label: The owner's id (a user), kind: number, required: true}
+    - {name: website, label: Website}
+    - {name: billing_address_line_1, label: 'Address, line 1'}
+    - {name: billing_address_line_2, label: 'Address, line 2'}
+    - {name: billing_city, label: City}
+    - {name: billing_state, label: State}
+    - {name: billing_zip_code, label: Zip code}
+    - {name: billing_country, label: Country}
+    - {name: description, label: About the contact}
+    - {name: tags, label: 'Tags, with commas'}
+    send: {firstName: '{{ input.first_name }}', lastName: '{{ input.last_name }}', email: '{{ input.email }}', mobile: '{{ input.mobile }}', phone: '{{ input.phone }}', designation: '{{ input.designation }}', company: '{{ input.company }}', owner: '{{ input.owner }}', website: '{{ input.website }}', billingAddressLine1: '{{ input.billing_address_line_1 }}', billingAddressLine2: '{{ input.billing_address_line_2 }}', billingCity: '{{ input.billing_city }}', billingState: '{{ input.billing_state }}', billingZipCode: '{{ input.billing_zip_code }}', billingCountry: '{{ input.billing_country }}', description: '{{ input.description }}', tags: '{{ input.tags }}'}
+    result: value.Data
+  update_contact:
+    label: Change a contact
+    description: Changes the fields given of a contact.
+    write: true
+    method: PUT
+    path: '/contact/v4/{{ input.contact_id }}'
+    inputs:
+    - {name: contact_id, label: The contact's id, required: true}
+    - {name: first_name, label: First name}
+    - {name: last_name, label: Last name}
+    - {name: email, label: Email}
+    - {name: mobile, label: Mobile number}
+    - {name: phone, label: Phone}
+    - {name: designation, label: Job title}
+    - {name: company, label: The company's id, kind: number}
+    - {name: owner, label: The owner's id (a user), kind: number}
+    - {name: website, label: Website}
+    - {name: billing_address_line_1, label: 'Address, line 1'}
+    - {name: billing_address_line_2, label: 'Address, line 2'}
+    - {name: billing_city, label: City}
+    - {name: billing_state, label: State}
+    - {name: billing_zip_code, label: Zip code}
+    - {name: billing_country, label: Country}
+    - {name: description, label: About the contact}
+    - {name: tags, label: 'Tags, with commas'}
+    send: {firstName: '{{ input.first_name }}', lastName: '{{ input.last_name }}', email: '{{ input.email }}', mobile: '{{ input.mobile }}', phone: '{{ input.phone }}', designation: '{{ input.designation }}', company: '{{ input.company }}', owner: '{{ input.owner }}', website: '{{ input.website }}', billingAddressLine1: '{{ input.billing_address_line_1 }}', billingAddressLine2: '{{ input.billing_address_line_2 }}', billingCity: '{{ input.billing_city }}', billingState: '{{ input.billing_state }}', billingZipCode: '{{ input.billing_zip_code }}', billingCountry: '{{ input.billing_country }}', description: '{{ input.description }}', tags: '{{ input.tags }}'}
+    result: value.Data
+  delete_contact:
+    label: Delete a contact
+    description: Removes a contact.
+    write: true
+    method: DELETE
+    path: '/contact/v4/{{ input.contact_id }}'
+    inputs:
+    - {name: contact_id, label: The contact's id, required: true}
+    result: '{''deleted'': true}'
+    output: {deleted: boolean}
+  list_companies:
+    label: List companies
+    description: 'Companies: all of them, or those that fit the rules given, sorted if asked; every page.'
+    method: POST
+    path: /company/v4/search
+    query: {rows: '250', from: '0'}
+    inputs:
+    - {name: rules, label: 'Rules, as Salesmate''s reference writes them: each a condition (EQUALS, CONTAINS, IS_AFTER...), a moduleName, a field (fieldName, displayName, type) and data', kind: list}
+    - {name: match, label: 'AND (every rule, the default) or OR (any rule)'}
+    - {name: sort_by, label: 'Sort by: id, createdAt, lastModifiedAt or name'}
+    - {name: sort_order, label: asc or desc}
+    - {name: fields, label: 'The fields to read, such as company.id (a usual set when empty)', kind: list}
+    send:
+      displayingFields: '{{ If(And(Not(IsMissing(input.fields)), (input.fields <> Blank())), input.fields, ["company.id", "company.name", "company.lastModifiedAt"]) }}'
+      filterQuery:
+        group: {operator: '{{ If(And(Not(IsMissing(input.match)), (input.match <> Blank())), input.match, "AND") }}', rules: '{{ If(And(Not(IsMissing(input.rules)), (input.rules <> Blank())), input.rules, [{ condition: "IS_AFTER", moduleName: "Company", field: { fieldName: "company.createdAt", displayName: "Created At", type: "DateTime" }, data: "Jan 01, 1970 05:30 AM", eventType: "DateTime" }]) }}'}
+      sort: {fieldName: '{{ If(And(Not(IsMissing(input.sort_by)), (input.sort_by <> Blank())), If(IsBlank(input.sort_by), Blank(), "company." & input.sort_by), "") }}', order: '{{ If(And(Not(IsMissing(input.sort_order)), (input.sort_order <> Blank())), input.sort_order, "") }}'}
+      moduleId: 5
+      reportType: get_data
+      getRecordsCount: true
+    items: value.Data.data
+    next: 'size(value.Data.data) < 250 ? null : {''from'': string((page == null ? 0 : int(page.from)) + 250)}'
+    output: {id: number, name: text}
+  get_company:
+    label: Look up a company
+    description: One company, by id.
+    method: GET
+    path: '/company/v4/{{ input.company_id }}'
+    inputs:
+    - {name: company_id, label: The company's id, required: true}
+    result: value.Data
+    output: {id: number, name: text, owner: record}
+  create_company:
+    label: Add a company
+    description: 'A new company. Salesmate asks for an owner (a user''s id: see List users).'
+    write: true
+    method: POST
+    path: /company/v4
+    inputs:
+    - {name: name, label: Name, required: true}
+    - {name: owner, label: The owner's id (a user), kind: number, required: true}
+    - {name: website, label: Website}
+    - {name: phone, label: Phone}
+    - {name: currency, label: 'Currency, such as USD'}
+    - {name: billing_address_line_1, label: 'Address, line 1'}
+    - {name: billing_address_line_2, label: 'Address, line 2'}
+    - {name: billing_city, label: City}
+    - {name: billing_state, label: State}
+    - {name: billing_zip_code, label: Zip code}
+    - {name: billing_country, label: Country}
+    - {name: description, label: About the company}
+    - {name: tags, label: 'Tags, with commas'}
+    send: {name: '{{ input.name }}', owner: '{{ input.owner }}', website: '{{ input.website }}', phone: '{{ input.phone }}', currency: '{{ input.currency }}', billingAddressLine1: '{{ input.billing_address_line_1 }}', billingAddressLine2: '{{ input.billing_address_line_2 }}', billingCity: '{{ input.billing_city }}', billingState: '{{ input.billing_state }}', billingZipCode: '{{ input.billing_zip_code }}', billingCountry: '{{ input.billing_country }}', description: '{{ input.description }}', tags: '{{ input.tags }}'}
+    result: value.Data
+  update_company:
+    label: Change a company
+    description: Changes the fields given of a company.
+    write: true
+    method: PUT
+    path: '/company/v4/{{ input.company_id }}'
+    inputs:
+    - {name: company_id, label: The company's id, required: true}
+    - {name: name, label: Name}
+    - {name: owner, label: The owner's id (a user), kind: number}
+    - {name: website, label: Website}
+    - {name: phone, label: Phone}
+    - {name: currency, label: 'Currency, such as USD'}
+    - {name: billing_address_line_1, label: 'Address, line 1'}
+    - {name: billing_address_line_2, label: 'Address, line 2'}
+    - {name: billing_city, label: City}
+    - {name: billing_state, label: State}
+    - {name: billing_zip_code, label: Zip code}
+    - {name: billing_country, label: Country}
+    - {name: description, label: About the company}
+    - {name: tags, label: 'Tags, with commas'}
+    send: {name: '{{ input.name }}', owner: '{{ input.owner }}', website: '{{ input.website }}', phone: '{{ input.phone }}', currency: '{{ input.currency }}', billingAddressLine1: '{{ input.billing_address_line_1 }}', billingAddressLine2: '{{ input.billing_address_line_2 }}', billingCity: '{{ input.billing_city }}', billingState: '{{ input.billing_state }}', billingZipCode: '{{ input.billing_zip_code }}', billingCountry: '{{ input.billing_country }}', description: '{{ input.description }}', tags: '{{ input.tags }}'}
+    result: value.Data
+  delete_company:
+    label: Delete a company
+    description: Removes a company.
+    write: true
+    method: DELETE
+    path: '/company/v4/{{ input.company_id }}'
+    inputs:
+    - {name: company_id, label: The company's id, required: true}
+    result: '{''deleted'': true}'
+    output: {deleted: boolean}
+  list_deals:
+    label: List deals
+    description: 'Deals: all of them, or those that fit the rules given, sorted if asked; every page.'
+    method: POST
+    path: /deal/v4/search
+    query: {rows: '250', from: '0'}
+    inputs:
+    - {name: rules, label: 'Rules, as Salesmate''s reference writes them: each a condition (EQUALS, CONTAINS, IS_AFTER...), a moduleName, a field (fieldName, displayName, type) and data', kind: list}
+    - {name: match, label: 'AND (every rule, the default) or OR (any rule)'}
+    - {name: sort_by, label: 'Sort by: id, createdAt, lastModifiedAt or title'}
+    - {name: sort_order, label: asc or desc}
+    - {name: fields, label: 'The fields to read, such as deal.id (a usual set when empty)', kind: list}
+    send:
+      displayingFields: '{{ If(And(Not(IsMissing(input.fields)), (input.fields <> Blank())), input.fields, ["deal.id", "deal.title", "deal.pipeline", "deal.stage", "deal.status", "deal.dealValue", "deal.currency", "deal.source", "deal.priority", "deal.estimatedCloseDate", "deal.closedDate", "deal.tags", "deal.description", "deal.owner.id", "deal.owner.name", "deal.primaryContact.id", "deal.primaryContact.name", "deal.primaryCompany.id", "deal.primaryCompany.name", "deal.lastModifiedAt"]) }}'
+      filterQuery:
+        group: {operator: '{{ If(And(Not(IsMissing(input.match)), (input.match <> Blank())), input.match, "AND") }}', rules: '{{ If(And(Not(IsMissing(input.rules)), (input.rules <> Blank())), input.rules, [{ condition: "IS_AFTER", moduleName: "Deal", field: { fieldName: "deal.createdAt", displayName: "Created At", type: "DateTime" }, data: "Jan 01, 1970 05:30 AM", eventType: "DateTime" }]) }}'}
+      sort: {fieldName: '{{ If(And(Not(IsMissing(input.sort_by)), (input.sort_by <> Blank())), If(IsBlank(input.sort_by), Blank(), "deal." & input.sort_by), "") }}', order: '{{ If(And(Not(IsMissing(input.sort_order)), (input.sort_order <> Blank())), input.sort_order, "") }}'}
+      moduleId: 4
+      reportType: get_data
+      getRecordsCount: true
+      pipeline: ''
+    items: value.Data.data
+    next: 'size(value.Data.data) < 250 ? null : {''from'': string((page == null ? 0 : int(page.from)) + 250)}'
+    output: {id: number, title: text}
+  get_deal:
+    label: Look up a deal
+    description: One deal, by id.
+    method: GET
+    path: '/deal/v4/{{ input.deal_id }}'
+    inputs:
+    - {name: deal_id, label: The deal's id, required: true}
+    result: value.Data
+    output: {id: number, title: text, owner: record}
+  create_deal:
+    label: Add a deal
+    description: 'A new deal. Salesmate asks for an owner (a user''s id: see List users).'
+    write: true
+    method: POST
+    path: /deal/v4
+    inputs:
+    - {name: title, label: Title, required: true}
+    - {name: primary_contact, label: The main contact's id, kind: number, required: true}
+    - {name: owner, label: The owner's id (a user), kind: number, required: true}
+    - {name: pipeline, label: The pipeline's name, required: true}
+    - {name: stage, label: The stage's name, required: true}
+    - {name: status, label: 'Open, Won or Lost', required: true}
+    - {name: primary_company, label: The company's id, kind: number}
+    - {name: deal_value, label: Value, kind: number}
+    - {name: currency, label: 'Currency, such as USD'}
+    - {name: estimated_close_date, label: 'Expected close (such as 2026-12-31T09:00:00Z)'}
+    - {name: source, label: 'Where it came from, such as Ads'}
+    - {name: priority, label: 'Priority, such as High'}
+    - {name: description, label: About the deal}
+    - {name: tags, label: 'Tags, with commas'}
+    send: {title: '{{ input.title }}', primaryContact: '{{ input.primary_contact }}', owner: '{{ input.owner }}', pipeline: '{{ input.pipeline }}', stage: '{{ input.stage }}', status: '{{ input.status }}', primaryCompany: '{{ input.primary_company }}', dealValue: '{{ input.deal_value }}', currency: '{{ input.currency }}', estimatedCloseDate: '{{ input.estimated_close_date }}', source: '{{ input.source }}', priority: '{{ input.priority }}', description: '{{ input.description }}', tags: '{{ input.tags }}'}
+    result: value.Data
+  update_deal:
+    label: Change a deal
+    description: Changes the fields given of a deal.
+    write: true
+    method: PUT
+    path: '/deal/v4/{{ input.deal_id }}'
+    inputs:
+    - {name: deal_id, label: The deal's id, required: true}
+    - {name: title, label: Title}
+    - {name: primary_contact, label: The main contact's id, kind: number}
+    - {name: owner, label: The owner's id (a user), kind: number}
+    - {name: pipeline, label: The pipeline's name}
+    - {name: stage, label: The stage's name}
+    - {name: status, label: 'Open, Won or Lost'}
+    - {name: primary_company, label: The company's id, kind: number}
+    - {name: deal_value, label: Value, kind: number}
+    - {name: currency, label: 'Currency, such as USD'}
+    - {name: estimated_close_date, label: 'Expected close (such as 2026-12-31T09:00:00Z)'}
+    - {name: source, label: 'Where it came from, such as Ads'}
+    - {name: priority, label: 'Priority, such as High'}
+    - {name: description, label: About the deal}
+    - {name: tags, label: 'Tags, with commas'}
+    send: {title: '{{ input.title }}', primaryContact: '{{ input.primary_contact }}', owner: '{{ input.owner }}', pipeline: '{{ input.pipeline }}', stage: '{{ input.stage }}', status: '{{ input.status }}', primaryCompany: '{{ input.primary_company }}', dealValue: '{{ input.deal_value }}', currency: '{{ input.currency }}', estimatedCloseDate: '{{ input.estimated_close_date }}', source: '{{ input.source }}', priority: '{{ input.priority }}', description: '{{ input.description }}', tags: '{{ input.tags }}'}
+    result: value.Data
+  delete_deal:
+    label: Delete a deal
+    description: Removes a deal.
+    write: true
+    method: DELETE
+    path: '/deal/v4/{{ input.deal_id }}'
+    inputs:
+    - {name: deal_id, label: The deal's id, required: true}
+    result: '{''deleted'': true}'
+    output: {deleted: boolean}
+  list_activities:
+    label: List activities
+    description: 'Activities: all of them, or those that fit the rules given, sorted if asked; every page.'
+    method: POST
+    path: /activity/v4/search
+    query: {rows: '250', from: '0', viewType: list}
+    inputs:
+    - {name: rules, label: 'Rules, as Salesmate''s reference writes them: each a condition (EQUALS, CONTAINS, IS_AFTER...), a moduleName, a field (fieldName, displayName, type) and data', kind: list}
+    - {name: match, label: 'AND (every rule, the default) or OR (any rule)'}
+    - {name: sort_by, label: 'Sort by: id, createdAt, lastModifiedAt or title'}
+    - {name: sort_order, label: asc or desc}
+    - {name: fields, label: 'The fields to read, such as activity.id (a usual set when empty)', kind: list}
+    send:
+      displayingFields: '{{ If(And(Not(IsMissing(input.fields)), (input.fields <> Blank())), input.fields, ["activity.id", "activity.title", "activity.type", "activity.isCompleted", "activity.dueDate", "activity.duration", "activity.tags", "activity.owner.id", "activity.owner.name", "activity.primaryContact.id", "activity.primaryContact.name", "activity.primaryCompany.id", "activity.primaryCompany.name", "activity.relatedTo.id", "activity.relatedTo.title", "activity.createdAt", "activity.lastModifiedAt"]) }}'
+      filterQuery:
+        group: {operator: '{{ If(And(Not(IsMissing(input.match)), (input.match <> Blank())), input.match, "AND") }}', rules: '{{ If(And(Not(IsMissing(input.rules)), (input.rules <> Blank())), input.rules, [{ condition: "IS_AFTER", moduleName: "Activity", field: { fieldName: "activity.createdAt", displayName: "Created At", type: "DateTime" }, data: "Jan 01, 1970 05:30 AM", eventType: "DateTime" }]) }}'}
+      sort: {fieldName: '{{ If(And(Not(IsMissing(input.sort_by)), (input.sort_by <> Blank())), If(IsBlank(input.sort_by), Blank(), "activity." & input.sort_by), "") }}', order: '{{ If(And(Not(IsMissing(input.sort_order)), (input.sort_order <> Blank())), input.sort_order, "") }}'}
+      moduleId: 2
+      reportType: get_data
+      getRecordsCount: true
+    items: value.Data.data
+    next: 'size(value.Data.data) < 250 ? null : {''from'': string((page == null ? 0 : int(page.from)) + 250)}'
+    output: {id: number, title: text}
+  get_activity:
+    label: Look up an activity
+    description: One activity, by id.
+    method: GET
+    path: '/activity/v4/{{ input.activity_id }}'
+    inputs:
+    - {name: activity_id, label: The activity's id, required: true}
+    result: value.Data
+    output: {id: number, title: text, owner: record}
+  create_activity:
+    label: Add an activity
+    description: 'A new activity. Salesmate asks for an owner (a user''s id: see List users).'
+    write: true
+    method: POST
+    path: /activity/v4
+    inputs:
+    - {name: title, label: Title, required: true}
+    - {name: owner, label: The owner's id (a user), kind: number, required: true}
+    - {name: type, label: 'Its type, such as Call or Meeting'}
+    - {name: due_date, label: 'Due time (a number, as Salesmate''s reference asks)', kind: number}
+    - {name: duration, label: How long it takes (a number), kind: number}
+    - {name: primary_contact, label: The contact's id, kind: number}
+    - {name: primary_company, label: The company's id, kind: number}
+    - {name: related_to, label: The deal's id, kind: number}
+    - {name: description, label: Details}
+    - {name: tags, label: 'Tags, with commas'}
+    - {name: is_completed, label: Done, kind: boolean}
+    send: {title: '{{ input.title }}', owner: '{{ input.owner }}', type: '{{ input.type }}', dueDate: '{{ input.due_date }}', duration: '{{ input.duration }}', primaryContact: '{{ input.primary_contact }}', primaryCompany: '{{ input.primary_company }}', relatedTo: '{{ input.related_to }}', description: '{{ input.description }}', tags: '{{ input.tags }}', isCompleted: '{{ input.is_completed }}'}
+    result: value.Data
+  update_activity:
+    label: Change an activity
+    description: Changes the fields given of an activity.
+    write: true
+    method: PUT
+    path: '/activity/v4/{{ input.activity_id }}'
+    inputs:
+    - {name: activity_id, label: The activity's id, required: true}
+    - {name: title, label: Title}
+    - {name: owner, label: The owner's id (a user), kind: number}
+    - {name: type, label: 'Its type, such as Call or Meeting'}
+    - {name: due_date, label: 'Due time (a number, as Salesmate''s reference asks)', kind: number}
+    - {name: duration, label: How long it takes (a number), kind: number}
+    - {name: primary_contact, label: The contact's id, kind: number}
+    - {name: primary_company, label: The company's id, kind: number}
+    - {name: related_to, label: The deal's id, kind: number}
+    - {name: description, label: Details}
+    - {name: tags, label: 'Tags, with commas'}
+    - {name: is_completed, label: Done, kind: boolean}
+    send: {title: '{{ input.title }}', owner: '{{ input.owner }}', type: '{{ input.type }}', dueDate: '{{ input.due_date }}', duration: '{{ input.duration }}', primaryContact: '{{ input.primary_contact }}', primaryCompany: '{{ input.primary_company }}', relatedTo: '{{ input.related_to }}', description: '{{ input.description }}', tags: '{{ input.tags }}', isCompleted: '{{ input.is_completed }}'}
+    result: value.Data
+  add_note:
+    label: Add a note
+    description: A note on a contact, a company, a deal or an activity; its text may be HTML.
+    write: true
+    method: POST
+    path: '/{{ input.record_type }}/v4/modules/{{ If(IsBlank(input.record_type), Blank(), { contact: 1, company: 5, deal: 4, activity: 2 }[input.record_type]) }}/object/{{ input.record_id }}/notes'
+    inputs:
+    - {name: record_type, label: 'What it is on: contact, company, deal or activity', required: true}
+    - {name: record_id, label: Its id, required: true}
+    - {name: note, label: The note, required: true}
+    send:
+      note: '{{ input.note }}'
+      attachments: []
+      type: Note
+    result: value.Data
+    output: {noteId: number}
+  list_users:
+    label: List users
+    description: The account's active users, with their ids (an owner is one of them).
+    method: GET
+    path: /core/v4/users
+    query: {status: active}
+    result: value.Data
+    output: {id: number, firstName: text, lastName: text, email: text, timezone: text, isActive: boolean, nickname: text, Role: record, Profile: record}
+triggers:
+  new_contact:
+    label: A new contact
+    description: Each contact added, the newest asked for every few minutes.
+    poll:
+      method: POST
+      path: /contact/v4/search
+      query: {rows: '250', from: '0'}
+      send:
+        displayingFields: [contact.id, contact.name, contact.firstName, contact.lastName, contact.email, contact.mobile, contact.designation, contact.company.id, contact.company.name, contact.billingCity, contact.billingCountry, contact.tags, contact.description, contact.lastModifiedAt]
+        filterQuery:
+          group:
+            operator: AND
+            rules:
+            - condition: IS_AFTER
+              moduleName: Contact
+              field: {fieldName: contact.createdAt, displayName: Created At, type: DateTime}
+              data: Jan 01, 1970 05:30 AM
+              eventType: DateTime
+        sort: {fieldName: contact.createdAt, order: desc}
+        moduleId: 1
+        reportType: get_data
+        getRecordsCount: true
+      items: value.Data.data
+      newest_first: true
+      id: string(item.id)
+      every: 5m
+  new_company:
+    label: A new company
+    description: Each company added, the newest asked for every few minutes.
+    poll:
+      method: POST
+      path: /company/v4/search
+      query: {rows: '250', from: '0'}
+      send:
+        displayingFields: [company.id, company.name, company.lastModifiedAt]
+        filterQuery:
+          group:
+            operator: AND
+            rules:
+            - condition: IS_AFTER
+              moduleName: Company
+              field: {fieldName: company.createdAt, displayName: Created At, type: DateTime}
+              data: Jan 01, 1970 05:30 AM
+              eventType: DateTime
+        sort: {fieldName: company.createdAt, order: desc}
+        moduleId: 5
+        reportType: get_data
+        getRecordsCount: true
+      items: value.Data.data
+      newest_first: true
+      id: string(item.id)
+      every: 5m
+  new_deal:
+    label: A new deal
+    description: Each deal added, the newest asked for every few minutes.
+    poll:
+      method: POST
+      path: /deal/v4/search
+      query: {rows: '250', from: '0'}
+      send:
+        displayingFields: [deal.id, deal.title, deal.pipeline, deal.stage, deal.status, deal.dealValue, deal.currency, deal.source, deal.priority, deal.estimatedCloseDate, deal.closedDate, deal.tags, deal.description, deal.owner.id, deal.owner.name, deal.primaryContact.id, deal.primaryContact.name, deal.primaryCompany.id, deal.primaryCompany.name, deal.lastModifiedAt]
+        filterQuery:
+          group:
+            operator: AND
+            rules:
+            - condition: IS_AFTER
+              moduleName: Deal
+              field: {fieldName: deal.createdAt, displayName: Created At, type: DateTime}
+              data: Jan 01, 1970 05:30 AM
+              eventType: DateTime
+        sort: {fieldName: deal.createdAt, order: desc}
+        moduleId: 4
+        reportType: get_data
+        getRecordsCount: true
+        pipeline: ''
+      items: value.Data.data
+      newest_first: true
+      id: string(item.id)
+      every: 5m

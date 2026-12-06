@@ -80,7 +80,6 @@ impl Keys {
     }
 
     /// A signature of `text`: a form's page token, which any node can check.
-    // forms-and-resume
     pub(crate) fn sign(&self, text: &str) -> String {
         B64.encode(hmac::sign(&self.session, format!("sign|{text}").as_bytes()).as_ref())
     }

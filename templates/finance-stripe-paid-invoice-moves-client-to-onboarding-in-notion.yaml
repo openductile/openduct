@@ -1,0 +1,89 @@
+format: 2
+name: Paid invoices from Stripe move the client to onboarding
+description: >-
+  For photographers, designers and studios who book clients with a Stripe invoice: the moment an invoice is paid,
+  the client moves to Onboarding on your Notion client board - a new card if they are not on it yet, or their
+  existing card moved on - with the package they paid for, the amount, a start date two days out, the folder name to
+  keep their files in (Clients/Ana Lima), and a link to the paid invoice. So nobody has to watch the inbox for
+  payments, and the welcome pack, the questionnaire and the shoot planning start from the board the same day.
+  Nothing is sent to a model. Needs: a Stripe credential called stripe (the trigger adds its own webhook endpoint for
+  invoice.paid), and a Notion credential called notion that may edit your client database, which has the properties
+  Name (title), Email (email), Status (status, with an Onboarding option), Package (text), Amount (number), Start
+  (date), Folder (text) and Invoice (URL).
+category: Finance
+trigger:
+  stripe: { when: event, credential: stripe, events: invoice.paid }
+# What a test runs on: an invoice.paid event as Stripe sends it (amounts in cents).
+sample:
+  id: evt_1QpL4e2eZvKYlo2C8xYbN3aZ
+  object: event
+  type: invoice.paid
+  created: 1796371200
+  data:
+    object:
+      id: in_1QpL4c2eZvKYlo2CqWmT7aBc
+      object: invoice
+      number: STUDIO-0142
+      customer: cus_RmT7aBcDeFgH12
+      customer_name: ana lima
+      customer_email: ana@lima-weddings.example
+      amount_paid: 240000
+      currency: eur
+      status: paid
+      hosted_invoice_url: https://invoice.stripe.com/i/acct_1Example/test_YWNjdF8xRXhhbXBsZQ
+      lines:
+        data:
+          - { id: il_1QpL4c2eZvKYlo2C, description: "Wedding day - full coverage (10 hours)", amount: 240000, quantity: 1 }
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the client database's id (in its address) and how many days until the start.
+      database_id: '{{ "8a1f0c2b3d4e4f5a9b6c7d8e9f0a1b2c" }}'
+      start_in_days: "{{ 2 }}"
+  - where: '{{ And(type = "invoice.paid", data.object.amount_paid > 0, Not(IsBlank(data.object.customer_email))) }}'
+  - name: client
+    set:
+      record: >-
+        {{ { client: title(Coalesce(data.object.customer_name, data.object.customer_email)),
+        package: Coalesce(First(Coalesce(data.object.lines.data, [])).description, "Your package"),
+        start: format_time(add_time(Now(), steps.settings.start_in_days, "days"), "%Y-%m-%d"),
+        folder: "Clients/" & title(Coalesce(data.object.customer_name, data.object.customer_email)),
+        amount: If(Lower(data.object.currency) in ["jpy", "krw", "vnd", "clp", "isk", "pyg", "ugx", "xaf", "xof"],
+          data.object.amount_paid, data.object.amount_paid / 100) } }}
+  - name: properties
+    set:
+      onboarding: >-
+        {{ { Status: { status: { name: "Onboarding" } },
+        Package: { rich_text: [{ text: { content: steps.client.record.package } }] },
+        Amount: { number: steps.client.record.amount },
+        Start: { date: { start: steps.client.record.start } },
+        Folder: { rich_text: [{ text: { content: steps.client.record.folder } }] },
+        Invoice: { url: data.object.hosted_invoice_url } } }}
+  - name: on_board
+    notion:
+      action: query_database
+      credential: notion
+      database_id: "{{ steps.settings.database_id }}"
+      filter: '{{ { property: "Email", email: { equals: Lower(data.object.customer_email) } } }}'
+    retry: { attempts: 3, wait: 30s }
+  - name: moved
+    if:
+      when: "{{ CountRows(Coalesce(steps.on_board, [])) > 0 }}"
+      then:
+        - name: moved_on
+          notion:
+            action: update_page
+            credential: notion
+            page_id: "{{ First(steps.on_board).id }}"
+            properties: "{{ steps.properties.onboarding }}"
+          retry: { attempts: 3, wait: 30s }
+      else:
+        - name: new_card
+          notion:
+            action: add_page
+            credential: notion
+            database_id: "{{ steps.settings.database_id }}"
+            properties: >-
+              {{ Patch(steps.properties.onboarding, { Name: { title: [{ text: { content: steps.client.record.client } }] },
+              Email: { email: Lower(data.object.customer_email) } }) }}
+          retry: { attempts: 3, wait: 30s }

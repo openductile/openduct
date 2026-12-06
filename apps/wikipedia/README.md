@@ -46,8 +46,10 @@ its licence (CC BY-SA): a workflow that republishes it says where it came from.
 
 ## Tested
 
+Not run against a live account; tested against recorded exchanges.
+
 Recorded exchanges built from the descriptions (`tests/`): each action, another language with a token, the history's
-pages by the older address Wikipedia gives, and refusals in each API's words. Not run against Wikipedia.
+pages by the older address Wikipedia gives, and refusals in each API's words.
 
 ```sh
 openduct app check apps/wikipedia --bar 80

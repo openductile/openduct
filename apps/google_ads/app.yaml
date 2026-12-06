@@ -3,6 +3,7 @@
 # Google Ads: written by hand from the Google Ads API's discovery document,
 # https://googleads.googleapis.com/$discovery/rest?version=v26 (revision 20261118, fetched 2026-11-27), and its
 # reference, https://developers.google.com/google-ads/api/rest/reference/rest (Google's text CC BY 4.0; ours here).
+format: 2
 app: google_ads
 name: Google Ads
 category: advertising
@@ -18,7 +19,10 @@ sign_in:
       token: https://oauth2.googleapis.com/token
       scopes: [https://www.googleapis.com/auth/adwords]
       extra: { access_type: offline, prompt: consent }
-    headers: { Authorization: "Bearer {{ credential.access_token }}" }
+      # The developer token is the install's, kept with its registration with Google: sent on every call.
+      registration:
+        - { name: developer_token, label: The Google Ads developer token, secret: true }
+    headers: { Authorization: "Bearer {{ credential.access_token }}", developer-token: "{{ credential.developer_token }}" }
 error: "type(value) == map && has(value.error) ? value.error.message : null"
 actions:
   list_accessible_customers:
@@ -27,7 +31,7 @@ actions:
     method: GET
     path: "/customers:listAccessibleCustomers"
     inputs:
-      - { name: developer_token, label: "The install's Google Ads developer token", required: true }
+      - { name: developer_token, label: "Another Google Ads developer token than the install's" }
     headers: { developer-token: "{{ input.developer_token }}" }
     output: { resourceNames: list }
   search:
@@ -36,15 +40,15 @@ actions:
       Any report or list the Google Ads Query Language can ask for - SELECT fields FROM a resource WHERE ... - every
       row of every page.
     method: POST
-    path: "/customers/{{ input.customer_id.replace('-', '') }}/googleAds:search"
+    path: '/customers/{{ If(IsBlank(input.customer_id), Blank(), Substitute(input.customer_id, "-", "")) }}/googleAds:search'
     inputs:
       - { name: customer_id, label: "The account's customer id, such as 123-456-7890", required: true }
       - { name: query, label: "The query, such as SELECT campaign.name, metrics.clicks FROM campaign", required: true }
-      - { name: developer_token, label: "The install's Google Ads developer token", required: true }
+      - { name: developer_token, label: "Another Google Ads developer token than the install's" }
       - { name: login_customer_id, label: "The manager account's id, when signing in through one" }
     headers:
       developer-token: "{{ input.developer_token }}"
-      login-customer-id: "{{ has(input.login_customer_id) && input.login_customer_id != null ? input.login_customer_id.replace('-', '') : '' }}"
+      login-customer-id: '{{ If(And(Not(IsMissing(input.login_customer_id)), (input.login_customer_id <> Blank())), If(IsBlank(input.login_customer_id), Blank(), Substitute(input.login_customer_id, "-", "")), "") }}'
     send: { query: "{{ input.query }}" }
     page_in: body
     items: "has(value.results) ? value.results : []"
@@ -54,14 +58,14 @@ actions:
     label: "List campaigns"
     description: "Every campaign of the account that is not removed: id, name, status, type, serving status and budget."
     method: POST
-    path: "/customers/{{ input.customer_id.replace('-', '') }}/googleAds:search"
+    path: '/customers/{{ If(IsBlank(input.customer_id), Blank(), Substitute(input.customer_id, "-", "")) }}/googleAds:search'
     inputs:
       - { name: customer_id, label: "The account's customer id, such as 123-456-7890", required: true }
-      - { name: developer_token, label: "The install's Google Ads developer token", required: true }
+      - { name: developer_token, label: "Another Google Ads developer token than the install's" }
       - { name: login_customer_id, label: "The manager account's id, when signing in through one" }
     headers:
       developer-token: "{{ input.developer_token }}"
-      login-customer-id: "{{ has(input.login_customer_id) && input.login_customer_id != null ? input.login_customer_id.replace('-', '') : '' }}"
+      login-customer-id: '{{ If(And(Not(IsMissing(input.login_customer_id)), (input.login_customer_id <> Blank())), If(IsBlank(input.login_customer_id), Blank(), Substitute(input.login_customer_id, "-", "")), "") }}'
     send:
       query: >-
         SELECT campaign.id, campaign.name, campaign.status, campaign.serving_status,
@@ -77,21 +81,21 @@ actions:
       Each campaign's impressions, clicks, cost, conversions and conversion value, day by day, over a period - the last
       7 days unless another is named. Cost is in millionths of the account's currency.
     method: POST
-    path: "/customers/{{ input.customer_id.replace('-', '') }}/googleAds:search"
+    path: '/customers/{{ If(IsBlank(input.customer_id), Blank(), Substitute(input.customer_id, "-", "")) }}/googleAds:search'
     inputs:
       - { name: customer_id, label: "The account's customer id, such as 123-456-7890", required: true }
       - name: period
         label: "TODAY, YESTERDAY, LAST_7_DAYS (the default), LAST_14_DAYS, LAST_30_DAYS, THIS_MONTH or LAST_MONTH"
-      - { name: developer_token, label: "The install's Google Ads developer token", required: true }
+      - { name: developer_token, label: "Another Google Ads developer token than the install's" }
       - { name: login_customer_id, label: "The manager account's id, when signing in through one" }
     headers:
       developer-token: "{{ input.developer_token }}"
-      login-customer-id: "{{ has(input.login_customer_id) && input.login_customer_id != null ? input.login_customer_id.replace('-', '') : '' }}"
+      login-customer-id: '{{ If(And(Not(IsMissing(input.login_customer_id)), (input.login_customer_id <> Blank())), If(IsBlank(input.login_customer_id), Blank(), Substitute(input.login_customer_id, "-", "")), "") }}'
     send:
       query: >-
         SELECT campaign.id, campaign.name, segments.date, metrics.impressions, metrics.clicks, metrics.cost_micros,
         metrics.conversions, metrics.conversions_value FROM campaign
-        WHERE segments.date DURING {{ has(input.period) && input.period != null ? input.period : 'LAST_7_DAYS' }}
+        WHERE segments.date DURING {{ If(And(Not(IsMissing(input.period)), (input.period <> Blank())), input.period, "LAST_7_DAYS") }}
         ORDER BY segments.date
     page_in: body
     items: "has(value.results) ? value.results : []"
@@ -102,20 +106,20 @@ actions:
     description: "Sets one campaign to PAUSED or ENABLED."
     write: true
     method: POST
-    path: "/customers/{{ input.customer_id.replace('-', '') }}/campaigns:mutate"
+    path: '/customers/{{ If(IsBlank(input.customer_id), Blank(), Substitute(input.customer_id, "-", "")) }}/campaigns:mutate'
     inputs:
       - { name: customer_id, label: "The account's customer id, such as 123-456-7890", required: true }
       - { name: campaign_id, label: "The campaign's id", required: true }
       - { name: status, label: "PAUSED or ENABLED", required: true }
-      - { name: developer_token, label: "The install's Google Ads developer token", required: true }
+      - { name: developer_token, label: "Another Google Ads developer token than the install's" }
       - { name: login_customer_id, label: "The manager account's id, when signing in through one" }
     headers:
       developer-token: "{{ input.developer_token }}"
-      login-customer-id: "{{ has(input.login_customer_id) && input.login_customer_id != null ? input.login_customer_id.replace('-', '') : '' }}"
+      login-customer-id: '{{ If(And(Not(IsMissing(input.login_customer_id)), (input.login_customer_id <> Blank())), If(IsBlank(input.login_customer_id), Blank(), Substitute(input.login_customer_id, "-", "")), "") }}'
     send:
       operations:
         - update:
-            resourceName: "customers/{{ input.customer_id.replace('-', '') }}/campaigns/{{ input.campaign_id }}"
+            resourceName: 'customers/{{ If(IsBlank(input.customer_id), Blank(), Substitute(input.customer_id, "-", "")) }}/campaigns/{{ input.campaign_id }}'
             status: "{{ input.status }}"
           updateMask: status
     output:
@@ -128,17 +132,17 @@ actions:
       {remove: customers/<id>/campaigns/<id>}, as the Google Ads reference gives them.
     write: true
     method: POST
-    path: "/customers/{{ input.customer_id.replace('-', '') }}/campaigns:mutate"
+    path: '/customers/{{ If(IsBlank(input.customer_id), Blank(), Substitute(input.customer_id, "-", "")) }}/campaigns:mutate'
     inputs:
       - { name: customer_id, label: "The account's customer id, such as 123-456-7890", required: true }
       - { name: operations, label: "The operations, as a list", required: true, kind: list }
       - { name: partial_failure, label: "Carry out the valid operations even if some fail", kind: boolean }
       - { name: validate_only, label: "Only check them, change nothing", kind: boolean }
-      - { name: developer_token, label: "The install's Google Ads developer token", required: true }
+      - { name: developer_token, label: "Another Google Ads developer token than the install's" }
       - { name: login_customer_id, label: "The manager account's id, when signing in through one" }
     headers:
       developer-token: "{{ input.developer_token }}"
-      login-customer-id: "{{ has(input.login_customer_id) && input.login_customer_id != null ? input.login_customer_id.replace('-', '') : '' }}"
+      login-customer-id: '{{ If(And(Not(IsMissing(input.login_customer_id)), (input.login_customer_id <> Blank())), If(IsBlank(input.login_customer_id), Blank(), Substitute(input.login_customer_id, "-", "")), "") }}'
     send:
       operations: "{{ input.operations }}"
       partialFailure: "{{ input.partial_failure }}"
@@ -151,17 +155,17 @@ actions:
     description: "Creates, changes or removes campaign budgets (amountMicros: the daily amount in millionths)."
     write: true
     method: POST
-    path: "/customers/{{ input.customer_id.replace('-', '') }}/campaignBudgets:mutate"
+    path: '/customers/{{ If(IsBlank(input.customer_id), Blank(), Substitute(input.customer_id, "-", "")) }}/campaignBudgets:mutate'
     inputs:
       - { name: customer_id, label: "The account's customer id, such as 123-456-7890", required: true }
       - { name: operations, label: "The operations, as a list", required: true, kind: list }
       - { name: partial_failure, label: "Carry out the valid operations even if some fail", kind: boolean }
       - { name: validate_only, label: "Only check them, change nothing", kind: boolean }
-      - { name: developer_token, label: "The install's Google Ads developer token", required: true }
+      - { name: developer_token, label: "Another Google Ads developer token than the install's" }
       - { name: login_customer_id, label: "The manager account's id, when signing in through one" }
     headers:
       developer-token: "{{ input.developer_token }}"
-      login-customer-id: "{{ has(input.login_customer_id) && input.login_customer_id != null ? input.login_customer_id.replace('-', '') : '' }}"
+      login-customer-id: '{{ If(And(Not(IsMissing(input.login_customer_id)), (input.login_customer_id <> Blank())), If(IsBlank(input.login_customer_id), Blank(), Substitute(input.login_customer_id, "-", "")), "") }}'
     send:
       operations: "{{ input.operations }}"
       partialFailure: "{{ input.partial_failure }}"
@@ -174,17 +178,17 @@ actions:
     description: "Creates, changes or removes ad groups of a campaign."
     write: true
     method: POST
-    path: "/customers/{{ input.customer_id.replace('-', '') }}/adGroups:mutate"
+    path: '/customers/{{ If(IsBlank(input.customer_id), Blank(), Substitute(input.customer_id, "-", "")) }}/adGroups:mutate'
     inputs:
       - { name: customer_id, label: "The account's customer id, such as 123-456-7890", required: true }
       - { name: operations, label: "The operations, as a list", required: true, kind: list }
       - { name: partial_failure, label: "Carry out the valid operations even if some fail", kind: boolean }
       - { name: validate_only, label: "Only check them, change nothing", kind: boolean }
-      - { name: developer_token, label: "The install's Google Ads developer token", required: true }
+      - { name: developer_token, label: "Another Google Ads developer token than the install's" }
       - { name: login_customer_id, label: "The manager account's id, when signing in through one" }
     headers:
       developer-token: "{{ input.developer_token }}"
-      login-customer-id: "{{ has(input.login_customer_id) && input.login_customer_id != null ? input.login_customer_id.replace('-', '') : '' }}"
+      login-customer-id: '{{ If(And(Not(IsMissing(input.login_customer_id)), (input.login_customer_id <> Blank())), If(IsBlank(input.login_customer_id), Blank(), Substitute(input.login_customer_id, "-", "")), "") }}'
     send:
       operations: "{{ input.operations }}"
       partialFailure: "{{ input.partial_failure }}"
@@ -197,17 +201,17 @@ actions:
     description: "Creates, changes (pauses, enables) or removes the ads of ad groups."
     write: true
     method: POST
-    path: "/customers/{{ input.customer_id.replace('-', '') }}/adGroupAds:mutate"
+    path: '/customers/{{ If(IsBlank(input.customer_id), Blank(), Substitute(input.customer_id, "-", "")) }}/adGroupAds:mutate'
     inputs:
       - { name: customer_id, label: "The account's customer id, such as 123-456-7890", required: true }
       - { name: operations, label: "The operations, as a list", required: true, kind: list }
       - { name: partial_failure, label: "Carry out the valid operations even if some fail", kind: boolean }
       - { name: validate_only, label: "Only check them, change nothing", kind: boolean }
-      - { name: developer_token, label: "The install's Google Ads developer token", required: true }
+      - { name: developer_token, label: "Another Google Ads developer token than the install's" }
       - { name: login_customer_id, label: "The manager account's id, when signing in through one" }
     headers:
       developer-token: "{{ input.developer_token }}"
-      login-customer-id: "{{ has(input.login_customer_id) && input.login_customer_id != null ? input.login_customer_id.replace('-', '') : '' }}"
+      login-customer-id: '{{ If(And(Not(IsMissing(input.login_customer_id)), (input.login_customer_id <> Blank())), If(IsBlank(input.login_customer_id), Blank(), Substitute(input.login_customer_id, "-", "")), "") }}'
     send:
       operations: "{{ input.operations }}"
       partialFailure: "{{ input.partial_failure }}"
@@ -220,17 +224,17 @@ actions:
     description: "Adds, changes or removes ad groups' keywords and other criteria (bids, match types, negatives)."
     write: true
     method: POST
-    path: "/customers/{{ input.customer_id.replace('-', '') }}/adGroupCriteria:mutate"
+    path: '/customers/{{ If(IsBlank(input.customer_id), Blank(), Substitute(input.customer_id, "-", "")) }}/adGroupCriteria:mutate'
     inputs:
       - { name: customer_id, label: "The account's customer id, such as 123-456-7890", required: true }
       - { name: operations, label: "The operations, as a list", required: true, kind: list }
       - { name: partial_failure, label: "Carry out the valid operations even if some fail", kind: boolean }
       - { name: validate_only, label: "Only check them, change nothing", kind: boolean }
-      - { name: developer_token, label: "The install's Google Ads developer token", required: true }
+      - { name: developer_token, label: "Another Google Ads developer token than the install's" }
       - { name: login_customer_id, label: "The manager account's id, when signing in through one" }
     headers:
       developer-token: "{{ input.developer_token }}"
-      login-customer-id: "{{ has(input.login_customer_id) && input.login_customer_id != null ? input.login_customer_id.replace('-', '') : '' }}"
+      login-customer-id: '{{ If(And(Not(IsMissing(input.login_customer_id)), (input.login_customer_id <> Blank())), If(IsBlank(input.login_customer_id), Blank(), Substitute(input.login_customer_id, "-", "")), "") }}'
     send:
       operations: "{{ input.operations }}"
       partialFailure: "{{ input.partial_failure }}"
@@ -245,7 +249,7 @@ actions:
       gclid (or a hashed email), the conversion action, when, and its value. Valid ones are kept even if some fail.
     write: true
     method: POST
-    path: "/customers/{{ input.customer_id.replace('-', '') }}:uploadClickConversions"
+    path: '/customers/{{ If(IsBlank(input.customer_id), Blank(), Substitute(input.customer_id, "-", "")) }}:uploadClickConversions'
     inputs:
       - { name: customer_id, label: "The account's customer id, such as 123-456-7890", required: true }
       - name: conversions
@@ -253,11 +257,11 @@ actions:
         required: true
         kind: list
       - { name: validate_only, label: "Only check them, send nothing", kind: boolean }
-      - { name: developer_token, label: "The install's Google Ads developer token", required: true }
+      - { name: developer_token, label: "Another Google Ads developer token than the install's" }
       - { name: login_customer_id, label: "The manager account's id, when signing in through one" }
     headers:
       developer-token: "{{ input.developer_token }}"
-      login-customer-id: "{{ has(input.login_customer_id) && input.login_customer_id != null ? input.login_customer_id.replace('-', '') : '' }}"
+      login-customer-id: '{{ If(And(Not(IsMissing(input.login_customer_id)), (input.login_customer_id <> Blank())), If(IsBlank(input.login_customer_id), Blank(), Substitute(input.login_customer_id, "-", "")), "") }}'
     send: { conversions: "{{ input.conversions }}", partialFailure: true, validateOnly: "{{ input.validate_only }}" }
     output: { results: list, partialFailureError: record, jobId: text }
   upload_conversion_adjustments:
@@ -267,18 +271,18 @@ actions:
       time. Valid ones are kept even if some fail.
     write: true
     method: POST
-    path: "/customers/{{ input.customer_id.replace('-', '') }}:uploadConversionAdjustments"
+    path: '/customers/{{ If(IsBlank(input.customer_id), Blank(), Substitute(input.customer_id, "-", "")) }}:uploadConversionAdjustments'
     inputs:
       - { name: customer_id, label: "The account's customer id, such as 123-456-7890", required: true }
       - name: adjustments
         label: "The adjustments, as [{conversionAction, adjustmentType, adjustmentDateTime, orderId, restatementValue}]"
         required: true
         kind: list
-      - { name: developer_token, label: "The install's Google Ads developer token", required: true }
+      - { name: developer_token, label: "Another Google Ads developer token than the install's" }
       - { name: login_customer_id, label: "The manager account's id, when signing in through one" }
     headers:
       developer-token: "{{ input.developer_token }}"
-      login-customer-id: "{{ has(input.login_customer_id) && input.login_customer_id != null ? input.login_customer_id.replace('-', '') : '' }}"
+      login-customer-id: '{{ If(And(Not(IsMissing(input.login_customer_id)), (input.login_customer_id <> Blank())), If(IsBlank(input.login_customer_id), Blank(), Substitute(input.login_customer_id, "-", "")), "") }}'
     send: { conversionAdjustments: "{{ input.adjustments }}", partialFailure: true }
     output: { results: list, partialFailureError: record, jobId: text }
   keyword_ideas:
@@ -287,27 +291,25 @@ actions:
       Keyword ideas from a few words or a web page, with their average monthly searches and competition - Google's
       Keyword Planner.
     method: POST
-    path: "/customers/{{ input.customer_id.replace('-', '') }}:generateKeywordIdeas"
+    path: '/customers/{{ If(IsBlank(input.customer_id), Blank(), Substitute(input.customer_id, "-", "")) }}:generateKeywordIdeas'
     inputs:
       - { name: customer_id, label: "The account's customer id, such as 123-456-7890", required: true }
       - { name: keywords, label: "Up to 20 words or phrases, such as [garden furniture]", kind: list }
       - { name: url, label: "Or a page to take ideas from" }
       - { name: language, label: "The language, such as languageConstants/1000 (English)" }
       - { name: locations, label: "Places, such as [geoTargetConstants/2840] (United States)", kind: list }
-      - { name: developer_token, label: "The install's Google Ads developer token", required: true }
+      - { name: developer_token, label: "Another Google Ads developer token than the install's" }
       - { name: login_customer_id, label: "The manager account's id, when signing in through one" }
     headers:
       developer-token: "{{ input.developer_token }}"
-      login-customer-id: "{{ has(input.login_customer_id) && input.login_customer_id != null ? input.login_customer_id.replace('-', '') : '' }}"
+      login-customer-id: '{{ If(And(Not(IsMissing(input.login_customer_id)), (input.login_customer_id <> Blank())), If(IsBlank(input.login_customer_id), Blank(), Substitute(input.login_customer_id, "-", "")), "") }}'
     send:
       # Words alone, a page alone, or both: the seed the reference gives for each.
-      keywordSeed: "{{ has(input.url) && input.url != null ? null : {'keywords': input.keywords} }}"
+      keywordSeed: "{{ If(And(Not(IsMissing(input.url)), (input.url <> Blank())), Blank(), If(IsBlank(input.keywords), Blank(), { keywords: input.keywords })) }}"
       urlSeed: >-
-        {{ has(input.url) && input.url != null && !(has(input.keywords) && input.keywords != null)
-           ? {'url': input.url} : null }}
+        {{ If(And(And(Not(IsMissing(input.url)), (input.url <> Blank())), Not(And(Not(IsMissing(input.keywords)), (input.keywords <> Blank())))), If(IsBlank(input.url), Blank(), { url: input.url }), Blank()) }}
       keywordAndUrlSeed: >-
-        {{ has(input.url) && input.url != null && has(input.keywords) && input.keywords != null
-           ? {'url': input.url, 'keywords': input.keywords} : null }}
+        {{ If(And(And(Not(IsMissing(input.url)), (input.url <> Blank())), And(Not(IsMissing(input.keywords)), (input.keywords <> Blank()))), If(Or(IsBlank(input.url), IsBlank(input.keywords)), Blank(), { url: input.url, keywords: input.keywords }), Blank()) }}
       language: "{{ input.language }}"
       geoTargetConstants: "{{ input.locations }}"
       keywordPlanNetwork: GOOGLE_SEARCH

@@ -36,8 +36,10 @@ licence, so every label and description here is in our own words. Written by han
 
 ## Tested
 
+Not run against a live account; tested against recorded exchanges.
+
 Recorded exchanges (`tests/`) for every action, with and without a key, and a chart refused in QuickChart's words -
-made-up values, shaped as QuickChart's API description says. Not run against QuickChart.
+made-up values, shaped as QuickChart's API description says.
 
 ```sh
 openduct app check apps/quickchart --bar 80

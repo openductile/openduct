@@ -36,8 +36,9 @@ Pushover lets an account send 10,000 notifications a month free.
 
 ## Tested
 
-Recorded exchanges built from Pushover's documented requests and answers (`tests/`), with made-up keys. Not run
-against a live Pushover account.
+Not run against a live account; tested against recorded exchanges.
+
+Recorded exchanges built from Pushover's documented requests and answers (`tests/`), with made-up keys.
 
 ```sh
 openduct app check apps/pushover

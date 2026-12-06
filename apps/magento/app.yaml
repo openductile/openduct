@@ -1,0 +1,686 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+#
+# Started with `openduct app from-openapi` from Adobe's own description of the Commerce REST API, version 2.4.8
+# (https://github.com/AdobeDocs/commerce-webapi/blob/5c09cc37102447906ff1510fa1231be54ef1dbef/src/openapi/admin-schema-2.4.8.yaml,
+# Apache-2.0); labels and descriptions are our own words; the searches and the sign-in written by hand.
+format: 2
+app: magento
+name: "Magento 2"
+category: commerce
+description: Orders, products, stock and customers of a Magento 2 (Adobe Commerce) store.
+docs: https://developer.adobe.com/commerce/webapi/rest/
+# A store is on its own site: the credential holds its REST address.
+base_url_field: rest_url
+sign_in:
+  - id: magento
+    label: An integration's access token
+    fields:
+      - { name: rest_url, label: "The store's REST address: its address and /rest/default (or /rest/ and another store code), such as https://shop.example.com/rest/default" }
+      - { name: access_token, label: "The integration's access token (Admin: System, Integrations)", secret: true }
+    headers: { Authorization: 'Bearer {{ credential.access_token }}' }
+error: value.message
+actions:
+  list_orders:
+    label: "Find orders"
+    description: "Orders, the newest first - all of them, or those where a field (status, customer_email, created_at ...) has a value."
+    method: GET
+    path: "/V1/orders"
+    inputs:
+      - { name: field, label: "Only those where this field (status, customer_email, increment_id, created_at ...)" }
+      - { name: value, label: "... has this value" }
+      - { name: condition, label: "How they compare: eq (equal, the default), neq, like (with % for any text), gt, lt, gteq, lteq, in (values with commas)" }
+      - { name: sort_by, label: "The field to order them by (created_at when empty), the newest or largest first" }
+    query:
+      "searchCriteria[filterGroups][0][filters][0][field]": '{{ input.field }}'
+      "searchCriteria[filterGroups][0][filters][0][value]": '{{ input.value }}'
+      "searchCriteria[filterGroups][0][filters][0][conditionType]": '{{ input.condition }}'
+      "searchCriteria[sortOrders][0][field]": '{{ If(And(Not(IsMissing(input.sort_by)), (input.sort_by <> Blank())), input.sort_by, "created_at") }}'
+      "searchCriteria[sortOrders][0][direction]": DESC
+      "searchCriteria[pageSize]": "100"
+    items: value.items
+    next: "size(value.items) < 100 ? null : {'searchCriteria[currentPage]': (page == null ? 1 : int(page['searchCriteria[currentPage]'])) + 1}"
+    output: &order
+      adjustment_negative: number
+      adjustment_positive: number
+      applied_rule_ids: text
+      base_adjustment_negative: number
+      base_adjustment_positive: number
+      base_currency_code: text
+      base_discount_amount: number
+      base_discount_canceled: number
+      base_discount_invoiced: number
+      base_discount_refunded: number
+      base_grand_total: number
+      base_discount_tax_compensation_amount: number
+      base_discount_tax_compensation_invoiced: number
+      base_discount_tax_compensation_refunded: number
+      base_shipping_amount: number
+      base_shipping_canceled: number
+      base_shipping_discount_amount: number
+      base_shipping_discount_tax_compensation_amnt: number
+      base_shipping_incl_tax: number
+      base_shipping_invoiced: number
+      base_shipping_refunded: number
+      base_shipping_tax_amount: number
+      base_shipping_tax_refunded: number
+      base_subtotal: number
+      base_subtotal_canceled: number
+      base_subtotal_incl_tax: number
+      base_subtotal_invoiced: number
+      base_subtotal_refunded: number
+      base_tax_amount: number
+      base_tax_canceled: number
+      base_tax_invoiced: number
+      base_tax_refunded: number
+      base_total_canceled: number
+      base_total_due: number
+      base_total_invoiced: number
+      base_total_invoiced_cost: number
+      base_total_offline_refunded: number
+      base_total_online_refunded: number
+      base_total_paid: number
+      base_total_qty_ordered: number
+      base_total_refunded: number
+      base_to_global_rate: number
+      base_to_order_rate: number
+      billing_address_id: number
+      can_ship_partially: number
+      can_ship_partially_item: number
+      coupon_code: text
+      created_at: text
+      customer_dob: text
+      customer_email: text
+      customer_firstname: text
+      customer_gender: number
+      customer_group_id: number
+      customer_id: number
+      customer_is_guest: number
+      customer_lastname: text
+      customer_middlename: text
+      customer_note: text
+      customer_note_notify: number
+      customer_prefix: text
+  get_order:
+    label: "Look up an order"
+    description: "One order with its items, addresses and payment, by its id."
+    method: GET
+    path: '/V1/orders/{{ input.id }}'
+    inputs: [{ name: id, label: "The order's id (its entity id, not the number customers see)", required: true, kind: number }]
+    output: *order
+  add_order_comment:
+    label: "Add a comment to an order"
+    description: "Adds a comment to an order's history, optionally changing its status and telling the customer."
+    write: true
+    method: POST
+    path: '/V1/orders/{{ input.id }}/comments'
+    inputs:
+      - { name: id, label: "The order's id", required: true, kind: number }
+      - { name: comment, label: "The comment", required: true }
+      - { name: is_customer_notified, label: "1 to email the comment to the customer", required: true, kind: number }
+      - name: is_visible_on_front
+        label: "1 to show the comment in the customer's account"
+        required: true
+        kind: number
+      - { name: status, label: "A status to move the order to, such as processing or complete" }
+    send:
+      statusHistory:
+        comment: '{{ input.comment }}'
+        is_customer_notified: '{{ input.is_customer_notified }}'
+        is_visible_on_front: '{{ input.is_visible_on_front }}'
+        status: '{{ input.status }}'
+    # The answer is true alone.
+    result: "{'done': value}"
+    output: { done: boolean }
+  cancel_order:
+    label: "Cancel an order"
+    description: "Cancels an order that has not been invoiced or shipped."
+    write: true
+    method: POST
+    path: '/V1/orders/{{ input.id }}/cancel'
+    body: none
+    inputs: [{ name: id, label: "The order's id", required: true, kind: number }]
+    # The answer is true alone.
+    result: "{'done': value}"
+    output: { done: boolean }
+  hold_order:
+    label: "Put an order on hold"
+    description: "Holds an order so nothing more is done with it for now."
+    write: true
+    method: POST
+    path: '/V1/orders/{{ input.id }}/hold'
+    body: none
+    inputs: [{ name: id, label: "The order's id", required: true, kind: number }]
+    # The answer is true alone.
+    result: "{'done': value}"
+    output: { done: boolean }
+  unhold_order:
+    label: "Take an order off hold"
+    description: "Releases an order that was on hold."
+    write: true
+    method: POST
+    path: '/V1/orders/{{ input.id }}/unhold'
+    body: none
+    inputs: [{ name: id, label: "The order's id", required: true, kind: number }]
+    # The answer is true alone.
+    result: "{'done': value}"
+    output: { done: boolean }
+  invoice_order:
+    label: "Invoice an order"
+    description: "Makes an invoice for an order - all of it, or the items given - and takes the payment when asked."
+    write: true
+    method: POST
+    path: '/V1/order/{{ input.order_id }}/invoice'
+    inputs:
+      - { name: order_id, label: "The order's id", required: true, kind: number }
+      - { name: capture, label: "true to take the payment that was authorized", kind: boolean }
+      - { name: items, label: "Only these items: a list of records with order_item_id and qty (all of them when empty)", kind: list }
+      - { name: notify, label: "true to email the invoice to the customer", kind: boolean }
+    send: { capture: '{{ input.capture }}', items: '{{ input.items }}', notify: '{{ input.notify }}' }
+    # The answer is the new record's id alone.
+    result: "{'id': value}"
+    output: { id: number }
+  ship_order:
+    label: "Ship an order"
+    description: "Makes a shipment for an order - all of it, or the items given - with a tracking number when given."
+    write: true
+    method: POST
+    path: '/V1/order/{{ input.order_id }}/ship'
+    inputs:
+      - { name: order_id, label: "The order's id", required: true, kind: number }
+      - { name: items, label: "Only these items: a list of records with order_item_id and qty (all of them when empty)", kind: list }
+      - { name: notify, label: "true to email the shipment to the customer", kind: boolean }
+      - { name: track_number, label: "A tracking number (with the carrier and its name)" }
+      - { name: carrier_code, label: "The carrier's code, such as ups" }
+      - { name: carrier_title, label: "The carrier's name, as the customer sees it" }
+    send:
+      items: '{{ input.items }}'
+      notify: '{{ input.notify }}'
+      tracks: '{{ If(Or(IsBlank(input.track_number), IsBlank(input.carrier_code), IsBlank(input.carrier_title)), Blank(), [{ track_number: input.track_number, carrier_code: input.carrier_code, title: input.carrier_title }]) }}'
+    # The answer is the new record's id alone.
+    result: "{'id': value}"
+    output: { id: number }
+  refund_order:
+    label: "Refund an order"
+    description: "Makes a credit memo for an order - all of it, or the items given."
+    write: true
+    method: POST
+    path: '/V1/order/{{ input.order_id }}/refund'
+    inputs:
+      - { name: order_id, label: "The order's id", required: true, kind: number }
+      - { name: items, label: "Only these items: a list of records with order_item_id and qty (all of them when empty)", kind: list }
+      - { name: notify, label: "true to email the credit memo to the customer", kind: boolean }
+    send: { items: '{{ input.items }}', notify: '{{ input.notify }}' }
+    # The answer is the new record's id alone.
+    result: "{'id': value}"
+    output: { id: number }
+  list_invoices:
+    label: "Find invoices"
+    description: "Invoices, the newest first - all of them, or those where a field (order_id, state, created_at ...) has a value."
+    method: GET
+    path: "/V1/invoices"
+    inputs:
+      - { name: field, label: "Only those where this field (order_id, state, created_at ...)" }
+      - { name: value, label: "... has this value" }
+      - { name: condition, label: "How they compare: eq (equal, the default), neq, like (with % for any text), gt, lt, gteq, lteq, in (values with commas)" }
+      - { name: sort_by, label: "The field to order them by (created_at when empty), the newest or largest first" }
+    query:
+      "searchCriteria[filterGroups][0][filters][0][field]": '{{ input.field }}'
+      "searchCriteria[filterGroups][0][filters][0][value]": '{{ input.value }}'
+      "searchCriteria[filterGroups][0][filters][0][conditionType]": '{{ input.condition }}'
+      "searchCriteria[sortOrders][0][field]": '{{ If(And(Not(IsMissing(input.sort_by)), (input.sort_by <> Blank())), input.sort_by, "created_at") }}'
+      "searchCriteria[sortOrders][0][direction]": DESC
+      "searchCriteria[pageSize]": "100"
+    items: value.items
+    next: "size(value.items) < 100 ? null : {'searchCriteria[currentPage]': (page == null ? 1 : int(page['searchCriteria[currentPage]'])) + 1}"
+    output:
+      base_currency_code: text
+      base_discount_amount: number
+      base_grand_total: number
+      base_discount_tax_compensation_amount: number
+      base_shipping_amount: number
+      base_shipping_discount_tax_compensation_amnt: number
+      base_shipping_incl_tax: number
+      base_shipping_tax_amount: number
+      base_subtotal: number
+      base_subtotal_incl_tax: number
+      base_tax_amount: number
+      base_total_refunded: number
+      base_to_global_rate: number
+      base_to_order_rate: number
+      billing_address_id: number
+      can_void_flag: number
+      created_at: text
+      discount_amount: number
+      discount_description: text
+      email_sent: number
+      entity_id: number
+      global_currency_code: text
+      grand_total: number
+      discount_tax_compensation_amount: number
+      increment_id: text
+      is_used_for_refund: number
+      order_currency_code: text
+      order_id: number
+      shipping_address_id: number
+      shipping_amount: number
+      shipping_discount_tax_compensation_amount: number
+      shipping_incl_tax: number
+      shipping_tax_amount: number
+      state: number
+      store_currency_code: text
+      store_id: number
+      store_to_base_rate: number
+      store_to_order_rate: number
+      subtotal: number
+      subtotal_incl_tax: number
+      tax_amount: number
+      total_qty: number
+      transaction_id: text
+      updated_at: text
+      items: list
+      comments: list
+      extension_attributes: record
+  list_shipments:
+    label: "Find shipments"
+    description: "Shipments, the newest first - all of them, or those where a field (order_id, created_at ...) has a value."
+    method: GET
+    path: "/V1/shipments"
+    inputs:
+      - { name: field, label: "Only those where this field (order_id, created_at ...)" }
+      - { name: value, label: "... has this value" }
+      - { name: condition, label: "How they compare: eq (equal, the default), neq, like (with % for any text), gt, lt, gteq, lteq, in (values with commas)" }
+      - { name: sort_by, label: "The field to order them by (created_at when empty), the newest or largest first" }
+    query:
+      "searchCriteria[filterGroups][0][filters][0][field]": '{{ input.field }}'
+      "searchCriteria[filterGroups][0][filters][0][value]": '{{ input.value }}'
+      "searchCriteria[filterGroups][0][filters][0][conditionType]": '{{ input.condition }}'
+      "searchCriteria[sortOrders][0][field]": '{{ If(And(Not(IsMissing(input.sort_by)), (input.sort_by <> Blank())), input.sort_by, "created_at") }}'
+      "searchCriteria[sortOrders][0][direction]": DESC
+      "searchCriteria[pageSize]": "100"
+    items: value.items
+    next: "size(value.items) < 100 ? null : {'searchCriteria[currentPage]': (page == null ? 1 : int(page['searchCriteria[currentPage]'])) + 1}"
+    output:
+      billing_address_id: number
+      created_at: text
+      customer_id: number
+      email_sent: number
+      entity_id: number
+      increment_id: text
+      order_id: number
+      packages: list
+      shipment_status: number
+      shipping_address_id: number
+      shipping_label: text
+      store_id: number
+      total_qty: number
+      total_weight: number
+      updated_at: text
+      items: list
+      tracks: list
+      comments: list
+      extension_attributes: record
+  list_credit_memos:
+    label: "Find credit memos"
+    description: "Credit memos (refunds), the newest first - all of them, or those where a field (order_id, created_at ...) has a value."
+    method: GET
+    path: "/V1/creditmemos"
+    inputs:
+      - { name: field, label: "Only those where this field (order_id, created_at ...)" }
+      - { name: value, label: "... has this value" }
+      - { name: condition, label: "How they compare: eq (equal, the default), neq, like (with % for any text), gt, lt, gteq, lteq, in (values with commas)" }
+      - { name: sort_by, label: "The field to order them by (created_at when empty), the newest or largest first" }
+    query:
+      "searchCriteria[filterGroups][0][filters][0][field]": '{{ input.field }}'
+      "searchCriteria[filterGroups][0][filters][0][value]": '{{ input.value }}'
+      "searchCriteria[filterGroups][0][filters][0][conditionType]": '{{ input.condition }}'
+      "searchCriteria[sortOrders][0][field]": '{{ If(And(Not(IsMissing(input.sort_by)), (input.sort_by <> Blank())), input.sort_by, "created_at") }}'
+      "searchCriteria[sortOrders][0][direction]": DESC
+      "searchCriteria[pageSize]": "100"
+    items: value.items
+    next: "size(value.items) < 100 ? null : {'searchCriteria[currentPage]': (page == null ? 1 : int(page['searchCriteria[currentPage]'])) + 1}"
+    output:
+      adjustment: number
+      adjustment_negative: number
+      adjustment_positive: number
+      base_adjustment: number
+      base_adjustment_negative: number
+      base_adjustment_positive: number
+      base_currency_code: text
+      base_discount_amount: number
+      base_grand_total: number
+      base_discount_tax_compensation_amount: number
+      base_shipping_amount: number
+      base_shipping_discount_tax_compensation_amnt: number
+      base_shipping_incl_tax: number
+      base_shipping_tax_amount: number
+      base_subtotal: number
+      base_subtotal_incl_tax: number
+      base_tax_amount: number
+      base_to_global_rate: number
+      base_to_order_rate: number
+      billing_address_id: number
+      created_at: text
+      creditmemo_status: number
+      discount_amount: number
+      discount_description: text
+      email_sent: number
+      entity_id: number
+      global_currency_code: text
+      grand_total: number
+      discount_tax_compensation_amount: number
+      increment_id: text
+      invoice_id: number
+      order_currency_code: text
+      order_id: number
+      shipping_address_id: number
+      shipping_amount: number
+      shipping_discount_tax_compensation_amount: number
+      shipping_incl_tax: number
+      shipping_tax_amount: number
+      state: number
+      store_currency_code: text
+      store_id: number
+      store_to_base_rate: number
+      store_to_order_rate: number
+      subtotal: number
+      subtotal_incl_tax: number
+      tax_amount: number
+      transaction_id: text
+      updated_at: text
+      items: list
+      comments: list
+      extension_attributes: record
+  list_products:
+    label: "Find products"
+    description: "Products - all of them, or those where a field (name, sku, status, updated_at ...) has a value."
+    method: GET
+    path: "/V1/products"
+    inputs:
+      - { name: field, label: "Only those where this field (name, sku, status, type_id, updated_at ...)" }
+      - { name: value, label: "... has this value" }
+      - { name: condition, label: "How they compare: eq (equal, the default), neq, like (with % for any text), gt, lt, gteq, lteq, in (values with commas)" }
+      - { name: sort_by, label: "The field to order them by (created_at when empty), the newest or largest first" }
+    query:
+      "searchCriteria[filterGroups][0][filters][0][field]": '{{ input.field }}'
+      "searchCriteria[filterGroups][0][filters][0][value]": '{{ input.value }}'
+      "searchCriteria[filterGroups][0][filters][0][conditionType]": '{{ input.condition }}'
+      "searchCriteria[sortOrders][0][field]": '{{ If(And(Not(IsMissing(input.sort_by)), (input.sort_by <> Blank())), input.sort_by, "created_at") }}'
+      "searchCriteria[sortOrders][0][direction]": DESC
+      "searchCriteria[pageSize]": "100"
+    items: value.items
+    next: "size(value.items) < 100 ? null : {'searchCriteria[currentPage]': (page == null ? 1 : int(page['searchCriteria[currentPage]'])) + 1}"
+    output: &product
+      id: number
+      sku: text
+      name: text
+      attribute_set_id: number
+      price: number
+      status: number
+      visibility: number
+      type_id: text
+      created_at: text
+      updated_at: text
+      weight: number
+      extension_attributes: record
+      product_links: list
+      options: list
+      media_gallery_entries: list
+      tier_prices: list
+      custom_attributes: list
+  get_product:
+    label: "Look up a product"
+    description: "One product, by its SKU."
+    method: GET
+    path: '/V1/products/{{ input.sku }}'
+    inputs: [{ name: sku, label: "The product's SKU", required: true }]
+    output: *product
+  create_product:
+    label: "Create a product"
+    description: "Adds a product to the catalog."
+    write: true
+    method: POST
+    path: "/V1/products"
+    inputs:
+      - { name: sku, label: "Its SKU", required: true }
+      - { name: name, label: "Its name" }
+      - { name: attribute_set_id, label: "Its attribute set's id", kind: number }
+      - { name: price, label: "Its price", kind: number }
+      - { name: status, label: "1 for enabled, 2 for disabled", kind: number }
+      - { name: visibility, label: "Where it shows: 1 nowhere, 2 the catalog, 3 search, 4 both", kind: number }
+      - { name: type_id, label: "Its kind, such as simple, configurable or virtual" }
+      - { name: weight, label: "Its weight", kind: number }
+    send:
+      product:
+        sku: '{{ input.sku }}'
+        name: '{{ input.name }}'
+        attribute_set_id: '{{ input.attribute_set_id }}'
+        price: '{{ input.price }}'
+        status: '{{ input.status }}'
+        visibility: '{{ input.visibility }}'
+        type_id: '{{ input.type_id }}'
+        weight: '{{ input.weight }}'
+    output: *product
+  update_product:
+    label: "Update a product"
+    description: "Changes a product's name, price, status or weight; what is left empty stays as it is."
+    write: true
+    method: PUT
+    path: '/V1/products/{{ input.sku }}'
+    inputs:
+      - { name: sku, label: "The product's SKU", required: true }
+      - { name: name, label: "Its name" }
+      - { name: price, label: "Its price", kind: number }
+      - { name: status, label: "1 for enabled, 2 for disabled", kind: number }
+      - { name: visibility, label: "Where it shows: 1 nowhere, 2 the catalog, 3 search, 4 both", kind: number }
+      - { name: weight, label: "Its weight", kind: number }
+    send:
+      product:
+        name: '{{ input.name }}'
+        price: '{{ input.price }}'
+        status: '{{ input.status }}'
+        visibility: '{{ input.visibility }}'
+        weight: '{{ input.weight }}'
+    output: *product
+  get_stock:
+    label: "Look up a product's stock"
+    description: "How many of a product are in stock, by its SKU."
+    method: GET
+    path: '/V1/stockItems/{{ input.product_sku }}'
+    inputs: [{ name: product_sku, label: "The product's SKU", required: true }]
+    output:
+      item_id: number
+      product_id: number
+      stock_id: number
+      qty: number
+      is_in_stock: boolean
+      is_qty_decimal: boolean
+      show_default_notification_message: boolean
+      use_config_min_qty: boolean
+      min_qty: number
+      use_config_min_sale_qty: number
+      min_sale_qty: number
+      use_config_max_sale_qty: boolean
+      max_sale_qty: number
+      use_config_backorders: boolean
+      backorders: number
+      use_config_notify_stock_qty: boolean
+      notify_stock_qty: number
+      use_config_qty_increments: boolean
+      qty_increments: number
+      use_config_enable_qty_inc: boolean
+      enable_qty_increments: boolean
+      use_config_manage_stock: boolean
+      manage_stock: boolean
+      low_stock_date: text
+      is_decimal_divided: boolean
+      stock_status_changed_auto: number
+      extension_attributes: record
+  set_stock:
+    label: "Set a product's stock"
+    description: "Sets how many of a product are in stock, and whether it can be bought."
+    write: true
+    method: PUT
+    path: '/V1/products/{{ input.product_sku }}/stockItems/{{ input.item_id }}'
+    inputs:
+      - { name: product_sku, label: "The product's SKU", required: true }
+      - { name: item_id, label: "The stock item's id (item_id, from Look up a product's stock)", required: true }
+      - { name: qty, label: "How many are in stock", required: true, kind: number }
+      - { name: is_in_stock, label: "true when it can be bought", required: true, kind: boolean }
+    send: { stockItem: { qty: '{{ input.qty }}', is_in_stock: '{{ input.is_in_stock }}' } }
+  list_customers:
+    label: "Find customers"
+    description: "Customers - all of them, or those where a field (email, lastname, created_at ...) has a value."
+    method: GET
+    path: "/V1/customers/search"
+    inputs:
+      - { name: field, label: "Only those where this field (email, lastname, group_id, created_at ...)" }
+      - { name: value, label: "... has this value" }
+      - { name: condition, label: "How they compare: eq (equal, the default), neq, like (with % for any text), gt, lt, gteq, lteq, in (values with commas)" }
+      - { name: sort_by, label: "The field to order them by (created_at when empty), the newest or largest first" }
+    query:
+      "searchCriteria[filterGroups][0][filters][0][field]": '{{ input.field }}'
+      "searchCriteria[filterGroups][0][filters][0][value]": '{{ input.value }}'
+      "searchCriteria[filterGroups][0][filters][0][conditionType]": '{{ input.condition }}'
+      "searchCriteria[sortOrders][0][field]": '{{ If(And(Not(IsMissing(input.sort_by)), (input.sort_by <> Blank())), input.sort_by, "created_at") }}'
+      "searchCriteria[sortOrders][0][direction]": DESC
+      "searchCriteria[pageSize]": "100"
+    items: value.items
+    next: "size(value.items) < 100 ? null : {'searchCriteria[currentPage]': (page == null ? 1 : int(page['searchCriteria[currentPage]'])) + 1}"
+    output: &customer
+      id: number
+      group_id: number
+      default_billing: text
+      default_shipping: text
+      confirmation: text
+      created_at: text
+      updated_at: text
+      created_in: text
+      dob: text
+      email: text
+      firstname: text
+      lastname: text
+      middlename: text
+      prefix: text
+      suffix: text
+      gender: number
+      store_id: number
+      taxvat: text
+      website_id: number
+      addresses: list
+      disable_auto_group_change: number
+      extension_attributes: record
+      custom_attributes: list
+  get_customer:
+    label: "Look up a customer"
+    description: "One customer with their addresses, by their id."
+    method: GET
+    path: '/V1/customers/{{ input.customer_id }}'
+    inputs: [{ name: customer_id, label: "The customer's id", required: true, kind: number }]
+    output: *customer
+  create_customer:
+    label: "Create a customer"
+    description: "Adds a customer account."
+    write: true
+    method: POST
+    path: "/V1/customers"
+    inputs:
+      - { name: group_id, label: "Their customer group's id", kind: number }
+      - name: dob
+        label: "Their date of birth (YYYY-MM-DD)"
+      - { name: email, label: "Email", required: true }
+      - { name: firstname, label: "First name", required: true }
+      - { name: lastname, label: "Last name", required: true }
+      - { name: store_id, label: "The store view's id they signed up in", kind: number }
+      - { name: taxvat, label: "Their tax or VAT number" }
+      - { name: website_id, label: "The website's id they belong to", kind: number }
+    send:
+      customer:
+        group_id: '{{ input.group_id }}'
+        dob: '{{ input.dob }}'
+        email: '{{ input.email }}'
+        firstname: '{{ input.firstname }}'
+        lastname: '{{ input.lastname }}'
+        store_id: '{{ input.store_id }}'
+        taxvat: '{{ input.taxvat }}'
+        website_id: '{{ input.website_id }}'
+    output: *customer
+  update_customer:
+    label: "Update a customer"
+    description: "Changes a customer's name, email or group; Magento wants email, first and last name sent each time."
+    write: true
+    method: PUT
+    path: '/V1/customers/{{ input.customer_id }}'
+    inputs:
+      - { name: customer_id, label: "The customer's id", required: true }
+      - { name: group_id, label: "Their customer group's id", kind: number }
+      - { name: email, label: "Email", required: true }
+      - { name: firstname, label: "First name", required: true }
+      - { name: lastname, label: "Last name", required: true }
+      - { name: taxvat, label: "Their tax or VAT number" }
+      - { name: website_id, label: "The website's id they belong to", kind: number }
+    send:
+      customer:
+        group_id: '{{ input.group_id }}'
+        email: '{{ input.email }}'
+        firstname: '{{ input.firstname }}'
+        lastname: '{{ input.lastname }}'
+        taxvat: '{{ input.taxvat }}'
+        website_id: '{{ input.website_id }}'
+    output: *customer
+  get_categories:
+    label: "Get the category tree"
+    description: "The store's categories, as a tree from the root."
+    method: GET
+    path: "/V1/categories"
+    output:
+      id: number
+      parent_id: number
+      name: text
+      is_active: boolean
+      position: number
+      level: number
+      product_count: number
+      children_data: list
+triggers:
+  new_order:
+    label: A new order
+    description: Each order placed in the store, the newest asked for every few minutes.
+    inputs:
+      - { name: status, label: "Only orders of this status, such as pending or processing" }
+    poll:
+      method: GET
+      path: /V1/orders
+      query:
+        "searchCriteria[filterGroups][0][filters][0][field]": '{{ If(And(Not(IsMissing(input.status)), (input.status <> Blank())), "status", Blank()) }}'
+        "searchCriteria[filterGroups][0][filters][0][value]": '{{ input.status }}'
+        "searchCriteria[sortOrders][0][field]": created_at
+        "searchCriteria[sortOrders][0][direction]": DESC
+        "searchCriteria[pageSize]": "100"
+      items: value.items
+      newest_first: true
+      id: string(item.entity_id)
+      every: 5m
+  order_changed:
+    label: An order changed
+    description: Each order when it is placed and each time it changes - paid, shipped, cancelled, commented on - the latest changes asked for every few minutes.
+    poll:
+      method: GET
+      path: /V1/orders
+      query:
+        "searchCriteria[sortOrders][0][field]": updated_at
+        "searchCriteria[sortOrders][0][direction]": DESC
+        "searchCriteria[pageSize]": "100"
+      items: value.items
+      newest_first: true
+      id: string(item.entity_id)
+      version: item.updated_at
+      every: 5m
+  new_customer:
+    label: A new customer
+    description: Each customer account made, the newest asked for every few minutes.
+    poll:
+      action: list_customers
+      newest_first: true
+      id: string(item.id)
+      every: 5m

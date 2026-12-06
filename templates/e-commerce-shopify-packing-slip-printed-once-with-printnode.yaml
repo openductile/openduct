@@ -1,0 +1,90 @@
+format: 2
+name: Print each paid Shopify order's packing slip once, on the right printer, with PrintNode
+description: >-
+  As soon as a Shopify order is paid, its packing slip comes out of the printer where it will be packed: an order
+  taken at a shop's till prints at that shop, every other order on the warehouse printer. The slip shows the order
+  number and date, the delivery address, the shipping method, the customer's note and each item with its variant,
+  SKU and quantity. Each order prints once: a second payment notice for the same order, or a retry, prints nothing
+  more, and orders with nothing to ship (gift cards, downloads) are passed over. The slip is made into a PDF by
+  PDF.co, which keeps it for an hour, and PrintNode sends it to the printer. Nothing is sent to a model. Needs: a
+  Shopify credential called shopify (its webhook secret), a PDF.co credential called pdf_co, a PrintNode credential
+  called printnode (with the PrintNode client running on the computer the printers are on), and a data table called
+  packing_slips_printed (order_id, order, print_job, printer, printed_at).
+category: E-commerce
+trigger:
+  shopify: { when: order_paid, credential: shopify }
+# What a test runs on: a paid order as Shopify sends it.
+sample:
+  id: 450789469
+  name: "#1042"
+  created_at: "2026-12-04T09:12:40+01:00"
+  financial_status: paid
+  fulfillment_status: null
+  location_id: null
+  note: "Please leave at the back door."
+  shipping_address: { name: Ana Lind, address1: 12 Quay Street, address2: Flat 3, city: Bristol, zip: BS1 4DJ, province: null, country: United Kingdom }
+  shipping_lines: [{ title: Standard delivery }]
+  line_items:
+    - { title: Oak desk lamp, variant_title: Natural, sku: LAMP-OAK-N, quantity: 1, requires_shipping: true }
+    - { title: Linen shade, variant_title: Sand, sku: SHADE-LIN-S, quantity: 2, requires_shipping: true }
+    - { title: Gift card, variant_title: "25", sku: null, quantity: 1, requires_shipping: false }
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the shop's name on the slip, the printer at each shop (Shopify location id: PrintNode
+      # printer id), the printer for every other order, and the paper size.
+      shop: '{{ "Harbour Home" }}'
+      printers: '{{ { "61234567": 7312 } }}'
+      default_printer: "{{ 7311 }}"
+      paper: '{{ "A4" }}'
+  - name: shipped
+    set:
+      items: "{{ Filter(Coalesce(value.line_items, []) As l, Coalesce(l.requires_shipping, true)) }}"
+  - where: "{{ CountRows(steps.shipped.items) > 0 }}"
+  - name: printed
+    table: { name: packing_slips_printed, action: get, where: { order_id: "{{ Text(value.id) }}" }, limit: 1 }
+  - where: "{{ CountRows(steps.printed) = 0 }}"
+  - name: slip
+    javascript: |
+      const esc = (t) => String(t == null ? "" : t).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+      const a = value.shipping_address || {};
+      const lines = [a.name, a.company, a.address1, a.address2, [a.zip, a.city].filter(Boolean).join(" "), a.province, a.country]
+        .filter(Boolean).map(esc).join("<br>");
+      const rows = steps.shipped.items.map((l) =>
+        "<tr><td>" + esc(l.quantity) + "</td><td>" + esc(l.title) + (l.variant_title ? " - " + esc(l.variant_title) : "") +
+        "</td><td>" + esc(l.sku || "") + "</td></tr>").join("");
+      const ship = (value.shipping_lines || []).map((s) => esc(s.title)).join(", ");
+      const html = "<html><body style='font-family:sans-serif;font-size:12pt'>" +
+        "<h2>" + esc(steps.settings.shop) + " - packing slip " + esc(value.name) + "</h2>" +
+        "<p>Ordered " + esc(String(value.created_at || "").slice(0, 10)) + (ship ? " - " + ship : "") + "</p>" +
+        "<h3>Deliver to</h3><p>" + lines + "</p>" +
+        "<table style='width:100%;border-collapse:collapse' border='1' cellpadding='6'><tr><th>Qty</th><th>Item</th><th>SKU</th></tr>" + rows + "</table>" +
+        (value.note ? "<h3>Note</h3><p>" + esc(value.note) + "</p>" : "") + "</body></html>";
+      const printer = steps.settings.printers[String(value.location_id || "")] || steps.settings.default_printer;
+      return { html: html, printer: printer };
+  - name: pdf
+    pdf_co:
+      action: pdf_from_html
+      credential: pdf_co
+      html: "{{ steps.slip.html }}"
+      paper_size: "{{ steps.settings.paper }}"
+      name: '{{ "packing-slip-" & regex_replace(value.name, "[^A-Za-z0-9]", "") & ".pdf" }}'
+      expiration: 60
+    retry: { attempts: 3, wait: 30s }
+  - name: print
+    printnode:
+      action: print
+      credential: printnode
+      printer_id: "{{ steps.slip.printer }}"
+      content_type: pdf_uri
+      content: "{{ steps.pdf.url }}"
+      title: '{{ "Order " & value.name & " packing slip" }}'
+      source: Shopify orders
+      # The same order within 24 hours is refused by PrintNode instead of printed twice.
+      key: '{{ "shopify-order-" & value.id }}'
+    retry: { attempts: 3, wait: 30s }
+  - name: remembered
+    table:
+      name: packing_slips_printed
+      action: insert
+      row: { order_id: "{{ Text(value.id) }}", order: "{{ value.name }}", print_job: "{{ steps.print.id }}", printer: "{{ steps.slip.printer }}", printed_at: "{{ Now() }}" }

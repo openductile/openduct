@@ -137,7 +137,7 @@ fn parse(app: &'static AppDef, s: &Map<String, Json>) -> Result<AppTrigger, Stri
         if v.to_string().len() > LARGEST_INPUT {
             return Err(format!("{kind}.{k}: at most {LARGEST_INPUT} bytes"));
         }
-        if matches!(v, Json::String(t) if t.contains("{{")) {
+        if matches!(v, Json::String(t) if crate::template::is_worked_out(t)) {
             return Err(format!(
                 "{kind}.{k}: a trigger's settings are values: there is no event yet to work them out of"
             ));

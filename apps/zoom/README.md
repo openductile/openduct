@@ -4,6 +4,16 @@
 over - who attended, their cloud recordings and their AI Companion summaries: such as each booking turned into a
 meeting with its join link sent on, or each recording copied to a shared drive.
 
+## Signing in
+
+- **Sign in with Zoom** (`zoom`): a person signs in at Zoom, through this installation's own app there (below). The
+  steps act as that person.
+- **A Server-to-Server OAuth app** (`zoom_server`): for the whole account, with no person signing in. In the
+  [Zoom App Marketplace](https://marketplace.zoom.us), **Develop → Build App → Server-to-Server OAuth**, add the
+  scopes listed below and activate it; give the credential its **Account ID**, **Client ID** and **Client
+  secret**. They are traded at `https://zoom.us/oauth/token` (`grant_type=account_credentials`) for a token of an
+  hour, asked for again as it runs out. Meetings are then named by a user's id or email where an action says `me`.
+
 ## Registering this installation with Zoom (once, by its admin)
 
 1. In the [Zoom App Marketplace](https://marketplace.zoom.us), **Develop → Build App → General App**, managed by
@@ -37,9 +47,10 @@ summary also by one occurrence's UUID.
   (`list_recordings`: at most a month at once), **Get a meeting's recordings** (`get_meeting_recordings`), **Get a
   meeting's summary** (`get_meeting_summary`: when AI Companion summaries were on).
 - **Who I am** (`me`).
-
-A recording's download link takes the person's Zoom token as a bearer token, as Zoom documents; this app gives the
-links, and does not download the files.
+- **Download a recording file** (`download_recording`): one file of a cloud recording by its `download_url`, as a file
+  of the run, sent with the person's Zoom token as a bearer token, as Zoom documents (only to zoom.us and its
+  subdomains). A run's file is at most 10 MB: transcripts, chats and short audio fit; a meeting's video usually does
+  not, and is better linked (`share_url`). Tested with a recorded exchange only (added 2026-12-03).
 
 ## Triggers
 
@@ -54,8 +65,6 @@ links, and does not download the files.
   webhook's secret token, before it sends anything, and again every 72 hours. OpenDuct checks Zoom's deliveries'
   signatures (`x-zm-signature: v0=` over `v0:{timestamp}:{body}`) but cannot yet answer that check, so the triggers
   ask instead.
-- **Server-to-Server OAuth** (an account-wide app, its token got with `grant_type=account_credentials` and the
-  account's id): OpenDuct's client-credentials sign-in sends `client_credentials`.
 - Webinars, recurring meetings' occurrences, polls, surveys, live streaming, reports, in-meeting controls, users and
   account settings, and Zoom Phone, Team Chat and Rooms.
 
@@ -69,5 +78,6 @@ descriptions (`developers.zoom.us/api-hub/.../endpoints.json`) answered 504 that
 
 ## Tested
 
-Recorded exchanges from Zoom's documented requests and answers (`tests/`), with made-up meetings and people. Not run
-against a live Zoom account.
+Not run against a live account; tested against recorded exchanges.
+
+Recorded exchanges from Zoom's documented requests and answers (`tests/`), with made-up meetings and people.

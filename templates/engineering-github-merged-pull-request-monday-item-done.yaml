@@ -1,0 +1,66 @@
+format: 2
+name: Move a monday.com item to Done when its GitHub pull request is merged
+description: >-
+  When a pull request is merged in your GitHub repository, the monday.com item it is for is set to Done - and moved to
+  your Done group, if you have one - with an update on the item saying which pull request, who merged it and a link to
+  it. The item is the one whose id is in the pull request's title in square brackets ("[4401552210] Stock counts per
+  shop"), at the start of its branch's name (4401552210-stock-counts), or its monday.com link in the description.
+  Items on other boards than yours, and pull requests closed without merging, change nothing. Needs: a GitHub
+  credential called github (a token that may manage the repository's webhooks; the webhook is added for you), and a
+  monday.com credential called monday.
+category: Engineering
+trigger:
+  github: { when: pull_request_merged, credential: github, owner: harbourworks, repo: shop }
+# What a test runs on: a merged pull request as this trigger gives it.
+sample:
+  number: 118
+  title: "[4401552210] Stock counts per shop"
+  body: "Adds a stock count for each shop.\n\nItem: https://harbourworks.monday.com/boards/1234567890/pulses/4401552210"
+  branch: 4401552210-stock-per-shop
+  into: main
+  labels: [stock]
+  author: mira-dev
+  merged_by: lee-ops
+  merged_at: "2026-12-03T11:20:00Z"
+  url: https://github.com/harbourworks/shop/pull/118
+  owner: harbourworks
+  repo: shop
+steps:
+  - name: settings
+    set:
+      # Change these to your own: your board's id (in its address), its status column's id and the label that
+      # means done, the group done items go to (none when empty), and the branch merges count into (all when empty).
+      board: '{{ "1234567890" }}'
+      status_column: '{{ "status" }}'
+      done: '{{ "Done" }}'
+      done_group: '{{ "" }}'
+      branch: '{{ "main" }}'
+  # The item's id: in [brackets] in the title, at the start of the branch, or a monday.com link in the text.
+  - name: which
+    javascript: |
+      const t = String(value.title || ""), b = String(value.branch || ""), d = String(value.body || "");
+      const m = t.match(/\[(\d{6,15})\]/) || b.match(/^(?:[a-z]+\/)?(\d{6,15})(?:[-_/]|$)/i) || d.match(/monday\.com\/boards\/\d+\/pulses\/(\d{6,15})/);
+      return { item: m ? m[1] : "" };
+  - where: '{{ And(Not(IsBlank(steps.which.item)), Or(IsBlank(steps.settings.branch), into = steps.settings.branch)) }}'
+  - name: item
+    monday: { action: get_item, credential: monday, item_id: "{{ steps.which.item }}" }
+    retry: { attempts: 3, wait: 30s }
+  # Only an item of your board, not done already.
+  - where: '{{ And(Not(IsBlank(steps.item.id)), Text(steps.item.board.id) = Text(steps.settings.board), Coalesce(First(Filter(Coalesce(steps.item.column_values, []), id = steps.settings.status_column)).text, "") <> steps.settings.done) }}'
+  - name: done
+    monday: { action: set_column_value, credential: monday, board_id: "{{ steps.settings.board }}", item_id: "{{ steps.item.id }}", column_id: "{{ steps.settings.status_column }}", value: "{{ steps.settings.done }}" }
+    retry: { attempts: 3, wait: 30s }
+  - name: moved
+    if:
+      when: "{{ Not(IsBlank(steps.settings.done_group)) }}"
+      then:
+        - name: to_group
+          monday: { action: move_to_group, credential: monday, item_id: "{{ steps.item.id }}", group_id: "{{ steps.settings.done_group }}" }
+          retry: { attempts: 3, wait: 30s }
+  - name: told
+    monday:
+      action: add_update
+      credential: monday
+      item_id: "{{ steps.item.id }}"
+      text: '{{ "Done: pull request #" & Text(number) & " (" & title & ") was merged into " & into & " by " & Coalesce(merged_by, author) & " - " & url }}'
+    retry: { attempts: 3, wait: 30s }

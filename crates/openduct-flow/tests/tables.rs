@@ -311,13 +311,14 @@ async fn a_workflow_keeps_its_state_between_runs() {
         ..Kept::default()
     };
     let yaml = r#"
+format: 2
 name: Seen
 steps:
   - name: before
     state: { get: last_id }
   - where: "steps.before != value.id"
   - name: mark
-    state: { set: { last_id: "{{ value.id }}", runs: "{{ has(state.runs) ? state.runs + 1 : 1 }}" } }
+    state: { set: { last_id: "{{ value.id }}", runs: "{{ If(Not(IsMissing(state.runs)), (state.runs + 1), 1) }}" } }
   - name: all
     state: {}
 "#;

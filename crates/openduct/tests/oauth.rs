@@ -115,8 +115,17 @@ fn vendor(state: Arc<Mutex<Vendor>>) -> String {
                             .map(str::to_owned)
                     })
                     .unwrap_or_default();
+                // What the install's registration holds beside its client comes on every call.
+                let partner = head
+                    .lines()
+                    .find_map(|l| {
+                        l.to_ascii_lowercase()
+                            .strip_prefix("x-partner: ")
+                            .map(str::to_owned)
+                    })
+                    .unwrap_or_default();
                 if v.valid.contains(&token) {
-                    (200, json!({ "name": "Ann", "token": token }))
+                    (200, json!({ "name": "Ann", "token": token, "partner": partner }))
                 } else {
                     (401, json!({ "message": "token not valid" }))
                 }
@@ -171,8 +180,16 @@ fn an_app_signed_in_at_its_vendor_is_connected_used_and_refreshed() {
     std::fs::write(
         apps.path().join("fakevendor/app.yaml"),
         format!(
-            "app: fakevendor\nname: Fake Vendor\nhosts: [127.0.0.1]\nbase_url: http://{at}/v1\nsign_in:\n  - id: fakevendor\n    label: Sign in at Fake Vendor\n    oauth2:\n      authorize: http://{at}/authorize\n      token: http://{at}/token\n      scopes: [profile, orders]\n    headers: {{ Authorization: \"Bearer {{{{ credential.access_token }}}}\" }}\nactions:\n  me:\n    label: Who I am\n    method: GET\n    path: /me\n    result: value\n"
+            "app: fakevendor\nname: Fake Vendor\nhosts: [127.0.0.1]\nbase_url: http://{at}/v1\nsign_in:\n  - id: fakevendor\n    label: Sign in at Fake Vendor\n    oauth2:\n      authorize: http://{at}/authorize\n      token: http://{at}/token\n      scopes: [profile, orders]\n      registration:\n        - {{ name: partner_token, label: The partner token, secret: true }}\n    headers: {{ Authorization: \"Bearer {{{{ credential.access_token }}}}\", X-Partner: \"{{{{ credential.partner_token }}}}\" }}\nactions:\n  me:\n    label: Who I am\n    method: GET\n    path: /me\n    result: value\n"
         ),
+    )
+    .unwrap();
+    // A service each customer runs at an address of their own: the credential names the address and holds the
+    // client registered there.
+    std::fs::create_dir_all(apps.path().join("owndesk")).unwrap();
+    std::fs::write(
+        apps.path().join("owndesk/app.yaml"),
+        "app: owndesk\nname: Own Desk\nbase_url_field: url\nsign_in:\n  - id: owndesk\n    label: Sign in at your Desk\n    fields:\n      - { name: url, label: Its address }\n      - { name: client_id, label: The client's id }\n      - { name: client_secret, label: The client's secret, secret: true }\n    oauth2:\n      authorize: \"{{ credential.url }}/authorize\"\n      token: \"{{ credential.url }}/token\"\n    headers: { Authorization: \"Bearer {{ credential.access_token }}\" }\nactions:\n  me:\n    label: Who I am\n    method: GET\n    path: /v1/me\n    result: value\n",
     )
     .unwrap();
     let data = tempfile::tempdir().unwrap();
@@ -217,7 +234,7 @@ fn an_app_signed_in_at_its_vendor_is_connected_used_and_refreshed() {
         &signed,
         "PUT",
         "/api/oauth/apps/fakevendor",
-        Some(r#"{"client_id": "cid", "client_secret": "csecret"}"#),
+        Some(r#"{"client_id": "cid", "client_secret": "csecret", "fields": {"partner_token": "ptok-9"}}"#),
     );
     assert_eq!(reg.status, 200, "{}", reg.body);
     let listed = call(&studio, &signed, "GET", "/api/oauth/apps", None);
@@ -242,9 +259,14 @@ fn an_app_signed_in_at_its_vendor_is_connected_used_and_refreshed() {
         (json!(true), json!("cid"))
     );
     assert!(
-        !listed.body.to_string().contains("csecret"),
-        "the secret was shown: {}",
+        !listed.body.to_string().contains("csecret") && !listed.body.to_string().contains("ptok-9"),
+        "a secret was shown: {}",
         listed.body
+    );
+    // What else the registration holds is named, and said to be there.
+    assert_eq!(
+        shown["fields"],
+        json!([{ "name": "partner_token", "label": "The partner token", "secret": true, "set": true }])
     );
     let kinds = call(&studio, &signed, "GET", "/api/credential-kinds", None);
     let kind = kinds.body["kinds"]
@@ -361,6 +383,15 @@ fn an_app_signed_in_at_its_vendor_is_connected_used_and_refreshed() {
     let first = &runs(&studio, &signed, &id)[0];
     assert_eq!(first["status"], "done", "{first}");
     assert_eq!(first["steps"][0]["result"]["token"], "at-1");
+    // The install's partner token went with it, though no credential of the workspace holds it.
+    assert_eq!(first["steps"][0]["result"]["partner"], "ptok-9");
+    assert!(
+        !kept["fields"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("partner_token")),
+        "{kept}"
+    );
 
     // The vendor stops taking the token: it is refreshed, kept, and the call made again.
     shared.lock().unwrap().valid.clear();
@@ -395,6 +426,277 @@ fn an_app_signed_in_at_its_vendor_is_connected_used_and_refreshed() {
         202
     );
     until(30, "the third run", || runs(&studio, &signed, &id).len() == 3);
+    assert_eq!(shared.lock().unwrap().refreshed, 1);
+    a_service_of_one_s_own(&studio, &signed, &at, &shared);
+    stop(running);
+}
+
+/// A sign-in at a service of one's own: its address and its client typed in first and kept as the credential, the
+/// person sent to that address, the code traded there with the credential's own client, and the token renewed so.
+fn a_service_of_one_s_own(studio: &str, signed: &[String], at: &str, shared: &Arc<Mutex<Vendor>>) {
+    let kinds = call(studio, signed, "GET", "/api/credential-kinds", None);
+    let kind = kinds.body["kinds"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|k| k["kind"] == "owndesk")
+        .cloned()
+        .unwrap();
+    // It needs no registration of the install's, and asks for its three fields - not for the token's.
+    assert_eq!(
+        (kind["connect"].clone(), kind["registered"].clone()),
+        (json!(true), json!(true))
+    );
+    let asked: Vec<&str> = kind["fields"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(asked, ["url", "client_id", "client_secret"]);
+    let start = |fields: Value| {
+        call(
+            studio,
+            signed,
+            "POST",
+            "/api/oauth/start",
+            Some(&json!({ "sign_in": "owndesk", "name": "desk", "fields": fields }).to_string()),
+        )
+    };
+    let without = start(json!({ "client_id": "cid", "client_secret": "csecret" }));
+    assert_eq!(without.status, 422, "{}", without.body);
+    assert!(
+        without.body["error"].as_str().unwrap().contains("url"),
+        "{}",
+        without.body
+    );
+    // An address that is no address, or not https, sends nobody anywhere.
+    let wrong =
+        start(json!({ "url": "http://desk.example.com", "client_id": "cid", "client_secret": "csecret" }));
+    assert_eq!(wrong.status, 422, "{}", wrong.body);
+    assert!(
+        wrong.body["error"].as_str().unwrap().contains("https"),
+        "{}",
+        wrong.body
+    );
+    let started =
+        start(json!({ "url": format!("http://{at}"), "client_id": "cid", "client_secret": "csecret" }));
+    assert_eq!(started.status, 200, "{}", started.body);
+    let url = started.body["url"].as_str().unwrap().to_owned();
+    assert!(url.starts_with(&format!("http://{at}/authorize?")), "{url}");
+    let q = query_of(&url);
+    assert_eq!(q["client_id"], "cid");
+    assert!(
+        !url.contains("csecret"),
+        "the secret went to the vendor's page: {url}"
+    );
+    shared.lock().unwrap().challenge = q["code_challenge"].clone();
+    let state = q["state"]
+        .replace('+', "%2B")
+        .replace('/', "%2F")
+        .replace('=', "%3D")
+        .replace(':', "%3A");
+    let back = call(
+        studio,
+        signed,
+        "GET",
+        &format!("/oauth/callback?code=code-1&state={state}"),
+        None,
+    );
+    assert_eq!(
+        back.body["location"], "/credentials?connected=desk",
+        "{}",
+        back.body
+    );
+    let creds = call(studio, signed, "GET", "/api/credentials", None);
+    let kept = creds.body["credentials"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == "desk")
+        .cloned()
+        .unwrap();
+    // The address and the client beside the token, and no value of any shown.
+    for field in [
+        "url",
+        "client_id",
+        "client_secret",
+        "access_token",
+        "refresh_token",
+    ] {
+        assert!(
+            kept["fields"].as_array().unwrap().contains(&json!(field)),
+            "{field}: {kept}"
+        );
+    }
+    assert!(!creds.body.to_string().contains("csecret"), "{}", creds.body);
+
+    let made = call(
+        studio,
+        signed,
+        "POST",
+        "/api/workflows",
+        Some(&json!({ "definition": { "name": "Desk", "steps": [{ "name": "me", "owndesk": { "credential": "desk", "action": "me" } }] } }).to_string()),
+    );
+    assert_eq!(made.status, 201, "{}", made.body);
+    let id = made.body["id"].as_str().unwrap().to_owned();
+    let active = format!("/api/workflows/{id}/active");
+    assert_eq!(
+        call(studio, signed, "POST", &active, Some(r#"{"active": true}"#)).status,
+        200
+    );
+    // The vendor takes no token it gave before: the first call renews it with the credential's own client.
+    shared.lock().unwrap().valid.clear();
+    let run = format!("/api/workflows/{id}/run");
+    assert_eq!(call(studio, signed, "POST", &run, Some("{}")).status, 202);
+    until(30, "the desk's run", || runs(studio, signed, &id).len() == 1);
+    let first = &runs(studio, signed, &id)[0];
+    assert_eq!(first["status"], "done", "{first}");
+    assert_eq!(first["steps"][0]["result"]["token"], "at-r2");
+}
+
+/// An `oauth2` credential of the workspace's own, for the HTTP step: kept with the service's addresses and its own
+/// client id and secret; Sign in sends the person to the service; the code traded, the tokens kept beside them; an
+/// HTTP step calls the service with them, and a token the service no longer takes is refreshed.
+#[test]
+fn an_oauth2_credential_of_one_s_own_is_signed_in_used_and_refreshed() {
+    let shared = Arc::new(Mutex::new(Vendor::default()));
+    let at = vendor(Arc::clone(&shared));
+    let data = tempfile::tempdir().unwrap();
+    let running = start_with(
+        data.path(),
+        &[
+            "--listen",
+            "127.0.0.1:0",
+            "--studio-listen",
+            "127.0.0.1:0",
+            "--allow-private-network",
+        ],
+        &[],
+    );
+    let studio = running.studio.clone();
+    let signed = owner(&studio);
+
+    // Not kept yet: nothing to sign in with.
+    let early = call(
+        &studio,
+        &signed,
+        "POST",
+        "/api/oauth/start",
+        Some(r#"{"sign_in": "oauth2", "name": "crm"}"#),
+    );
+    assert_eq!(early.status, 404, "{}", early.body);
+    let fields = json!({
+        "grant": "authorization_code",
+        "authorize_url": format!("http://{at}/authorize"),
+        "token_url": format!("http://{at}/token"),
+        "client_id": "cid",
+        "client_secret": "csecret",
+        "scope": "profile",
+    });
+    let kept = call(
+        &studio,
+        &signed,
+        "POST",
+        "/api/credentials",
+        Some(&json!({ "name": "crm", "kind": "oauth2", "fields": fields }).to_string()),
+    );
+    assert_eq!(kept.status, 201, "{}", kept.body);
+
+    let started = call(
+        &studio,
+        &signed,
+        "POST",
+        "/api/oauth/start",
+        Some(r#"{"sign_in": "oauth2", "name": "crm"}"#),
+    );
+    assert_eq!(started.status, 200, "{}", started.body);
+    let url = started.body["url"].as_str().unwrap().to_owned();
+    assert!(url.starts_with(&format!("http://{at}/authorize?")), "{url}");
+    let q = query_of(&url);
+    assert_eq!((q["client_id"].as_str(), q["scope"].as_str()), ("cid", "profile"));
+    shared.lock().unwrap().challenge = q["code_challenge"].clone();
+    let state = q["state"]
+        .replace('+', "%2B")
+        .replace('/', "%2F")
+        .replace('=', "%3D")
+        .replace(':', "%3A");
+    let back = call(
+        &studio,
+        &signed,
+        "GET",
+        &format!("/oauth/callback?code=code-1&state={state}"),
+        None,
+    );
+    assert_eq!(
+        back.body["location"], "/credentials?connected=crm",
+        "{}",
+        back.body
+    );
+    let creds = call(&studio, &signed, "GET", "/api/credentials", None);
+    let listed = creds.body.to_string();
+    assert!(
+        !listed.contains("at-1") && !listed.contains("csecret"),
+        "{listed}"
+    );
+
+    // An HTTP step calls the service with it.
+    let made = call(
+        &studio,
+        &signed,
+        "POST",
+        "/api/workflows",
+        Some(
+            &json!({ "definition": { "name": "Who", "steps": [{ "name": "me", "http": { "credential": "crm", "url": format!("http://{at}/v1/me") } }] } })
+                .to_string(),
+        ),
+    );
+    assert_eq!(made.status, 201, "{}", made.body);
+    let id = made.body["id"].as_str().unwrap().to_owned();
+    let active = call(
+        &studio,
+        &signed,
+        "POST",
+        &format!("/api/workflows/{id}/active"),
+        Some(r#"{"active": true}"#),
+    );
+    assert_eq!(active.status, 200);
+    assert_eq!(
+        call(
+            &studio,
+            &signed,
+            "POST",
+            &format!("/api/workflows/{id}/run"),
+            Some("{}")
+        )
+        .status,
+        202
+    );
+    until(30, "the first run", || runs(&studio, &signed, &id).len() == 1);
+    let first = &runs(&studio, &signed, &id)[0];
+    assert_eq!(first["status"], "done", "{first}");
+    assert_eq!(first["steps"][0]["result"]["body"]["token"], "at-1");
+
+    // The service stops taking the token: refreshed with the credential's own client, kept, the call made again.
+    shared.lock().unwrap().valid.clear();
+    assert_eq!(
+        call(
+            &studio,
+            &signed,
+            "POST",
+            &format!("/api/workflows/{id}/run"),
+            Some("{}")
+        )
+        .status,
+        202
+    );
+    until(30, "the second run", || runs(&studio, &signed, &id).len() == 2);
+    let second = runs(&studio, &signed, &id)
+        .into_iter()
+        .find(|r| r["steps"][0]["result"]["body"]["token"] != "at-1")
+        .unwrap();
+    assert_eq!(second["status"], "done", "{second}");
+    assert_eq!(second["steps"][0]["result"]["body"]["token"], "at-r1");
     assert_eq!(shared.lock().unwrap().refreshed, 1);
     stop(running);
 }

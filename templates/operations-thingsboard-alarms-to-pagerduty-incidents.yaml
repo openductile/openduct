@@ -1,0 +1,80 @@
+format: 2
+name: Turn ThingsBoard alarms into PagerDuty incidents
+description: >-
+  When ThingsBoard raises a critical alarm on a device - a freezer too warm, a pump stopped - PagerDuty opens an
+  incident on your service with the device, the alarm and its details, so whoever is on call is paged. When the alarm
+  clears in ThingsBoard, the incident is resolved, and a new alarm on the same device opens a new one. The alarm's id
+  is the incident's key, so ThingsBoard sending the same alarm again (an update, a second rule) never opens a second
+  incident. Major alarms can page too, as PagerDuty's error severity, if you add them; the others are left to the
+  ThingsBoard dashboard. Nothing is sent to a model. Needs: in ThingsBoard's rule chain, after the Create alarm and Clear alarm
+  nodes, a Script transformation node that sends {alarm: msg, device: metadata.deviceName, deviceType:
+  metadata.deviceType}, then a REST API call node posting it to the workflow's address with ?token=<the workflow's
+  token>; and a PagerDuty credential called pagerduty, with your service's Events API v2 integration key below.
+category: Operations
+trigger:
+  # Left empty here: each workflow made from the template is given a token of its own.
+  webhook: { token: "" }
+# What a test runs on: an alarm as the rule chain's script sends it on.
+sample:
+  device: freezer-07
+  deviceType: cold-room-sensor
+  alarm:
+    id: { entityType: ALARM, id: 8f4e2b10-d1a2-11ef-9c3a-6b1f2e3d4c5a }
+    createdTime: 1796371200000
+    type: High Temperature
+    name: High Temperature
+    originator: { entityType: DEVICE, id: 5a1c9e20-c0b1-11ef-8a2b-3f4e5d6c7b8a }
+    severity: CRITICAL
+    status: ACTIVE_UNACK
+    acknowledged: false
+    cleared: false
+    startTs: 1796371200000
+    endTs: 1796371260000
+    details: { data: "temperature -11.2 C, limit -15 C" }
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the service's Events API v2 integration key, and which severities page (add
+      # "MAJOR" to page for those too, as PagerDuty's error severity).
+      routing_key: '{{ "R0ut1ngKeyOfYourServiceGoesHere0" }}'
+      paging: '{{ ["CRITICAL"] }}'
+  - where: '{{ Not(IsBlank(alarm.id.id)) }}'
+  - name: alarm
+    set:
+      key: '{{ "thingsboard-" & alarm.id.id }}'
+      cleared: '{{ Or(alarm.cleared = true, starts_with(Coalesce(alarm.status, ""), "CLEARED")) }}'
+      # ThingsBoard's severities on PagerDuty's.
+      severity: >-
+        {{ case(alarm.severity = "CRITICAL", "critical", alarm.severity = "MAJOR", "error",
+          Or(alarm.severity = "MINOR", alarm.severity = "WARNING"), "warning", "info") }}
+      title: '{{ Coalesce(alarm.name, alarm.type) & " on " & Coalesce(device, alarm.originator.id) }}'
+  - name: action
+    if:
+      when: "{{ steps.alarm.cleared }}"
+      then:
+        - name: resolved
+          pagerduty:
+            action: send_alert
+            credential: pagerduty
+            routing_key: "{{ steps.settings.routing_key }}"
+            event_action: resolve
+            dedup_key: "{{ steps.alarm.key }}"
+          retry: { attempts: 3, wait: 30s }
+      else:
+        - where: "{{ alarm.severity in steps.settings.paging }}"
+        - name: opened
+          pagerduty:
+            action: send_alert
+            credential: pagerduty
+            routing_key: "{{ steps.settings.routing_key }}"
+            event_action: trigger
+            dedup_key: "{{ steps.alarm.key }}"
+            summary: '{{ Left(steps.alarm.title & " (" & alarm.severity & ")", 1000) }}'
+            severity: "{{ steps.alarm.severity }}"
+            source: '{{ Coalesce(device, alarm.originator.id) }}'
+            component: '{{ Coalesce(deviceType, "") }}'
+            class: "{{ alarm.type }}"
+            details: >-
+              {{ { alarm: Coalesce(alarm.name, alarm.type), severity: alarm.severity, status: alarm.status,
+              since: format_time(from_unix(alarm.startTs / 1000), "%Y-%m-%d %H:%M:%S UTC"), details: alarm.details } }}
+          retry: { attempts: 3, wait: 30s }

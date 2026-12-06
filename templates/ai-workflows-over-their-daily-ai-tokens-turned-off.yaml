@@ -1,0 +1,82 @@
+format: 2
+name: Turn off an AI workflow that runs away - its AI tokens today and failures, every 15 minutes
+description: >-
+  For teams whose own AI workflows run in OpenDuct - an agent answering customers, a writer, a researcher - and must
+  never run up a bill or fail over and over with nobody noticing. Every 15 minutes it reads, through OpenDuct's own
+  API, each workflow that is on: the AI tokens its runs used since midnight (UTC) and how often it failed in the last
+  hour. A workflow over the day's token budget, or failing again and again, is turned off at once, and the team hears
+  in Slack which one and why; one you list is only reported, never turned off. Only numbers are read: no run's data
+  is copied. Turn a workflow back on in the studio once you know why. Needs: an API token of this workspace with an
+  editor's role (Settings, API tokens), kept as an openduct credential called studio, and a Slack credential called
+  slack.
+category: AI
+trigger:
+  schedule: { every: 15m }
+# What a test runs on: the quarter past nine run (a test run reads no workflows, so nothing is turned off).
+sample:
+  scheduled_at: "2026-12-05T09:15:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the AI tokens one workflow may use in a day, the failures in an hour that are too
+      # many, workflows only reported and never turned off (their names, apart by commas), and where the team hears.
+      daily_tokens: "{{ 2000000 }}"
+      failures_an_hour: "{{ 20 }}"
+      never_off: '{{ "Customer chat" }}'
+      channel: '{{ "#ai-operations" }}'
+  - name: workflows
+    openduct: { credential: studio, action: list_workflows }
+    retry: { attempts: 3, wait: 10s }
+  - name: today
+    for_each:
+      items: "{{ Filter(Coalesce(steps.workflows.workflows, []), active) }}"
+      steps:
+        - name: runs
+          # Each run's status, start and AI tokens - never its data. The newest 500 cover a busy day.
+          openduct: { credential: studio, action: list_runs, workflow: "{{ item.id }}", since: "{{ Today() }}", limit: 500 }
+          retry: { attempts: 3, wait: 10s }
+  - name: check
+    javascript: |
+      const s = steps.settings;
+      const hourAgo = new Date().getTime() - 3600 * 1000;
+      const spared = String(s.never_off || "").split(",").map(n => n.trim().toLowerCase()).filter(n => n !== "");
+      const live = (steps.workflows.workflows || []).filter(w => w.active);
+      const off = [];
+      const reported = [];
+      (steps.today || []).forEach((round, i) => {
+        const w = live[i];
+        const today = (round && round.runs) || {};
+        if (!w) return;
+        const runs = Array.isArray(today.runs) ? today.runs : [];
+        const tokens = Number(today.tokens || 0);
+        const failed = runs.filter(r => r.status === "failed" && Number(r.at) >= hourAgo).length;
+        const why = [];
+        if (tokens > s.daily_tokens) why.push("used " + tokens + " AI tokens today, over " + s.daily_tokens);
+        if (failed >= s.failures_an_hour) why.push("failed " + failed + " times in the last hour");
+        if (why.length === 0) return;
+        const one = { id: w.id, name: w.name, why: why.join(" and ") };
+        if (spared.includes(String(w.name).toLowerCase())) reported.push(one);
+        else off.push(one);
+      });
+      return { switch_off: off, reported, watched: live.length };
+  - where: "{{ Or(CountRows(steps.check.switch_off) > 0, CountRows(steps.check.reported) > 0) }}"
+  - name: off
+    for_each:
+      items: "{{ steps.check.switch_off }}"
+      steps:
+        - name: turned_off
+          openduct: { credential: studio, action: turn_off, workflow: "{{ item.id }}" }
+          retry: { attempts: 3, wait: 10s }
+  - name: told
+    slack:
+      action: send
+      credential: slack
+      channel: "{{ steps.settings.channel }}"
+      text: >-
+        {{ If(CountRows(steps.check.switch_off) = 0, "",
+              ":octagonal_sign: Turned off: " & Concat(steps.check.switch_off, name & " (" & why & ")", "; ") &
+              ". Turn one back on in the studio once you know why.") &
+           If(And(CountRows(steps.check.switch_off) > 0, CountRows(steps.check.reported) > 0), Char(10), "") &
+           If(CountRows(steps.check.reported) = 0, "",
+              ":warning: Over, left on as you asked: " & Concat(steps.check.reported, name & " (" & why & ")", "; ")) }}
+    retry: { attempts: 3, wait: 15s }

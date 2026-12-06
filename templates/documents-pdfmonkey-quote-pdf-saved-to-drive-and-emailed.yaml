@@ -1,0 +1,81 @@
+format: 2
+name: A PDF quote from a template with PDFMonkey, saved and emailed
+description: >-
+  When a quote is asked for - your website's quote form, your shop or your CRM posts the customer and the lines to
+  this workflow's address - the quote is made as a PDF from your PDFMonkey template: each line with its quantity,
+  price and line total, the subtotal, the VAT at your rate, the total, the quote's number and how long it is valid.
+  The PDF is saved in your quotes folder in Google Drive and emailed to the customer with a short note, you in copy.
+  A quote whose PDF could not be made is not emailed; the run says why. Nothing is sent to a model. Needs: a
+  PDFMonkey credential called pdfmonkey (its API key), a Google Drive credential called google_drive, and an email
+  credential called mail (Gmail's own SMTP with an app password works). The template's fields are the payload's
+  names: number, date, valid_until, customer, lines (item, qty, price, total), subtotal, vat, total, currency.
+category: Documents
+trigger:
+  webhook: { token: "" }
+# What a test runs on: what the quote form posts.
+sample:
+  quote_number: Q-1043
+  customer: { name: Ana Weber, email: ana@weberdesign.example, company: Weber Design }
+  lines:
+    - { name: Office chair, qty: 40, price: 129.5 }
+    - { name: Delivery and assembly, qty: 1, price: 380 }
+steps:
+  - name: settings
+    set:
+      # Change these to your own.
+      # The PDFMonkey template, the Drive folder for quotes, your VAT rate and currency, and who is copied.
+      template_id: '{{ "2903f5b4-623b-4e10-b2e3-dc7e2e67ea39" }}'
+      folder_id: '{{ "1Qx7quotesFolder0001" }}'
+      vat_rate: "{{ 0.19 }}"
+      currency: '{{ "EUR" }}'
+      valid_days: "{{ 30 }}"
+      copy_to: '{{ "sales@harbourhome.example" }}'
+      business: '{{ "Harbour Home" }}'
+  - where: '{{ And(Not(IsBlank(customer.email)), CountRows(Coalesce(lines, [])) > 0) }}'
+  - name: quote
+    set:
+      lines: '{{ ForAll(lines As l, { item: l.name, qty: l.qty, price: Text(l.price, "#,##0.00"), total: Text(l.qty * l.price, "#,##0.00"), amount: l.qty * l.price }) }}'
+  - name: totals
+    set:
+      subtotal: '{{ Round(Sum(steps.quote.lines, amount), 2) }}'
+      vat: '{{ Round(Sum(steps.quote.lines, amount) * steps.settings.vat_rate, 2) }}'
+  - name: pdf
+    pdfmonkey:
+      action: generate_document
+      credential: pdfmonkey
+      template_id: "{{ steps.settings.template_id }}"
+      file_name: '{{ "Quote " & quote_number & ".pdf" }}'
+      meta: "{{ { quote: quote_number } }}"
+      data: >-
+        {{ { number: quote_number, date: format_time(Now(), "%d %B %Y"),
+             valid_until: format_time(add_time(Now(), steps.settings.valid_days, "days"), "%d %B %Y"),
+             customer: customer, lines: ForAll(steps.quote.lines As l, { item: l.item, qty: l.qty, price: l.price, total: l.total }),
+             subtotal: Text(steps.totals.subtotal, "#,##0.00"), vat: Text(steps.totals.vat, "#,##0.00"),
+             total: Text(steps.totals.subtotal + steps.totals.vat, "#,##0.00"), currency: steps.settings.currency } }}
+    retry: { attempts: 3, wait: 30s }
+  - where: '{{ And(steps.pdf.status = "success", Not(IsBlank(steps.pdf.download_url))) }}'
+  # PDFMonkey's link to the file lasts an hour: the file is fetched now, then kept and sent.
+  - name: file
+    http: { url: "{{ steps.pdf.download_url }}" }
+    retry: { attempts: 3, wait: 30s }
+  - name: saved
+    google_drive:
+      action: upload_file
+      credential: google_drive
+      file: "{{ steps.file.body }}"
+      name: '{{ Coalesce(steps.pdf.filename, "Quote " & quote_number & ".pdf") }}'
+      folder_id: "{{ steps.settings.folder_id }}"
+    retry: { attempts: 3, wait: 30s }
+  - name: sent
+    email:
+      credential: mail
+      to: "{{ customer.email }}"
+      cc: "{{ steps.settings.copy_to }}"
+      subject: '{{ "Your quote " & quote_number & " from " & steps.settings.business }}'
+      text: >-
+        {{ "Hello " & regex_replace(Coalesce(customer.name, ""), " .*$", "") & "," & Char(10) & Char(10) &
+           "Thank you for asking. Your quote " & quote_number & " is attached: " & Text(steps.totals.subtotal + steps.totals.vat, "#,##0.00") & " " &
+           steps.settings.currency & " in all, VAT included, valid for " & steps.settings.valid_days & " days." & Char(10) & Char(10) &
+           "Reply to this email with any questions, or to go ahead." & Char(10) & Char(10) & steps.settings.business }}
+      attachments: "{{ steps.file.body }}"
+    retry: { attempts: 3, wait: 30s }

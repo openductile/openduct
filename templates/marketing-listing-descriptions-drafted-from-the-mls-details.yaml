@@ -1,0 +1,108 @@
+format: 2
+name: Listing descriptions drafted from the property's details
+description: >-
+  For a new listing, fill in a short form with its MLS number, the length the portal or the MLS allows, and anything
+  to bring out. The listing's details are read from your MLS through SimplyRETS - rooms, size, year built, lot,
+  features, area, the remarks so far - and a model drafts the description in your house style, within the length:
+  only what the details say, nothing invented. The draft, its length and the facts it rests on go into a new Google
+  Doc in your Drive, named after the house, for you to edit and approve before it goes on the MLS or a portal. The
+  photos are not looked at: what they show is for you to add. A number the MLS does not find writes a doc saying so.
+  Only the listing's facts, features and remarks (with any email address or phone number taken out), the city and
+  your notes go to the model; never the street address or the agents' names. Needs: a SimplyRETS credential called
+  simplyrets, a Google Docs sign-in called google_docs, and an AI credential called model.
+category: Marketing
+trigger:
+  form:
+    title: Draft a listing description
+    fields:
+      - { name: mls_number, label: The listing's MLS number, type: text, required: true, max_length: 30 }
+      - { name: status, label: Its status on the MLS, type: dropdown, required: true, options: [Coming soon, Active] }
+      - { name: max_length, label: "At most how many characters (the portal's or the MLS's limit)", type: number, required: true, min: 200, max: 5000 }
+      - { name: notes, label: "Anything to bring out (the garden, the new roof, a quiet street)", type: long_text, max_length: 1000 }
+    thanks: Thank you - the draft will be in your Google Docs in a minute or two.
+# What a test runs on: an answer as the form gives it.
+sample:
+  mls_number: "5519301"
+  status: Active
+  max_length: 1000
+  notes: "Stress the new kitchen and the fenced garden; walking distance to Lincoln Elementary."
+steps:
+  - name: settings
+    set:
+      # Change these to your own: how your descriptions are written.
+      house_style: >-
+        {{ "Warm and plain. Open with the one thing a buyer will remember, then the rooms from the front door back,
+        then outside, then the area. Short sentences, no exclamation marks, no 'stunning', 'must see' or 'nestled'.
+        Square feet as 'sq ft'. End with one line on the location." }}
+  - name: found
+    simplyrets:
+      action: find_listings
+      credential: simplyrets
+      q: "{{ Trim(mls_number) }}"
+      status: '{{ If(status = "Coming soon", "ComingSoon", "Active") }}'
+    retry: { attempts: 3, wait: 30s }
+  - name: listing
+    set:
+      is: '{{ First(Filter(Coalesce(steps.found, []) As l, Text(l.listingId) = Trim(mls_number))) }}'
+  - name: none
+    if:
+      when: "{{ IsBlank(steps.listing.is) }}"
+      then:
+        - name: note_doc
+          google_docs: { action: make_document, credential: google_docs, title: '{{ "Listing description - MLS " & mls_number & " not found" }}' }
+          retry: { attempts: 3, wait: 30s }
+        - google_docs:
+            action: add_text
+            credential: google_docs
+            document: "{{ steps.note_doc.id }}"
+            text: '{{ "The MLS number " & mls_number & " was not found as " & Lower(status) & " in your MLS through SimplyRETS. Check the number and the status and send the form again." }}'
+          retry: { attempts: 3, wait: 30s }
+        - stop: {}
+  - name: facts
+    set:
+      text: >-
+        {{ "City: " & Coalesce(steps.listing.is.address.city, "") & If(IsBlank(steps.listing.is.property.subdivision), "", ", " & steps.listing.is.property.subdivision) & Char(10) &
+        "Type: " & Coalesce(steps.listing.is.property.subType, steps.listing.is.property.type, "") & Char(10) &
+        "Bedrooms: " & Coalesce(steps.listing.is.property.bedrooms, "?") & ", full baths: " & Coalesce(steps.listing.is.property.bathsFull, "?") &
+        ", half baths: " & Coalesce(steps.listing.is.property.bathsHalf, 0) & Char(10) &
+        "Size: " & Coalesce(steps.listing.is.property.area, "?") & " sq ft, lot: " & Coalesce(steps.listing.is.property.lotSizeArea, steps.listing.is.property.lotSize, "?") &
+        ", built " & Coalesce(steps.listing.is.property.yearBuilt, "?") & ", stories: " & Coalesce(steps.listing.is.property.stories, "?") &
+        ", garage spaces: " & Coalesce(steps.listing.is.property.garageSpaces, "?") & Char(10) &
+        "Inside: " & Coalesce(steps.listing.is.property.interiorFeatures, "") & Char(10) &
+        "Outside: " & Coalesce(steps.listing.is.property.exteriorFeatures, "") & Char(10) &
+        "Heating and cooling: " & Coalesce(steps.listing.is.property.heating, "") & " " & Coalesce(steps.listing.is.property.cooling, "") & Char(10) &
+        "School district: " & Coalesce(steps.listing.is.school.district, "") & Char(10) &
+        "Remarks so far: " & Left(Coalesce(steps.listing.is.remarks, ""), 1500) }}
+  - name: draft
+    ai:
+      credential: model
+      system: >-
+        You write real estate listing descriptions. Write one description of the home from the facts given, in this
+        house style: {{ steps.settings.house_style }} At most {{ max_length }} characters, spaces included - stay well
+        inside it. Use only what the facts, remarks and the agent's notes say; never invent a room, a feature, a view or a
+        distance. No street address, no prices, no agent or office names, nothing about who should buy it. Answer with
+        the description only.
+      # Email addresses and phone numbers in the remarks or notes are taken out.
+      prompt: >-
+        {{ regex_replace(regex_replace(steps.facts.text & Char(10) & "The agent's notes: " & Coalesce(notes, ""),
+        "[^@ ]+@[^@ ]+", "[email]"), "[+]?[0-9][0-9 ().-]{7,}[0-9]", "[phone]") }}
+      max_tokens: 900
+    retry: { attempts: 2, wait: 30s }
+  - name: doc
+    google_docs:
+      action: make_document
+      credential: google_docs
+      title: '{{ "Listing description - " & Coalesce(steps.listing.is.address.full, "") & " (MLS " & mls_number & ")" }}'
+    retry: { attempts: 3, wait: 30s }
+  - name: written
+    google_docs:
+      action: add_text
+      credential: google_docs
+      document: "{{ steps.doc.id }}"
+      text: >-
+        {{ "DRAFT - edit, then approve by pasting it into the MLS or the portal." & Char(10) & Char(10) & Trim(steps.draft.text) & Char(10) & Char(10) &
+        "Length: " & Len(Trim(steps.draft.text)) & " characters of the " & max_length & " allowed" &
+        If(Len(Trim(steps.draft.text)) > max_length, " - TOO LONG, shorten it", "") & "." & Char(10) & Char(10) &
+        "The facts it was written from (" & Coalesce(steps.listing.is.address.full, "") & "):" & Char(10) & steps.facts.text & Char(10) &
+        "Your notes: " & Coalesce(notes, "") }}
+    retry: { attempts: 3, wait: 30s }

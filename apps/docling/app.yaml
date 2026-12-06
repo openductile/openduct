@@ -1,0 +1,125 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Docling: written by hand from docling-serve's own documentation (github.com/docling-project/docling-serve, docs/usage.md
+# and docs/configuration.md, read 2026-12-04): POST /v1/convert/source with JSON - `http_sources` [{url, headers}] or
+# `file_sources` [{base64_string, filename}] and `options` (to_formats, do_ocr, force_ocr, ocr_lang, table_mode,
+# page_range...) - answered {document: {filename, md_content, text_content, html_content, json_content}, status,
+# errors, processing_time}; POST /v1/convert/source/async, GET /v1/status/poll/{task_id} and /v1/result/{task_id};
+# the X-Api-Key header when DOCLING_SERVE_API_KEY is set. Labels and descriptions are our own words.
+format: 2
+app: docling
+name: Docling
+category: ai
+description: "Your own Docling server turns PDFs, Word, PowerPoint, Excel, web pages and scans (with OCR) into clean Markdown or text, tables and headings kept - ready to split and index."
+docs: https://github.com/docling-project/docling-serve/blob/main/docs/usage.md
+base_url_field: url
+sign_in:
+  - id: docling
+    label: "Docling's address (no API key)"
+    fields:
+      - { name: url, label: "The docling-serve address, such as https://docling.example.com (port 5001 by default)" }
+  - id: docling_key
+    label: "Docling's address and its API key"
+    fields:
+      - { name: url, label: "The docling-serve address" }
+      - { name: api_key, label: "The API key (DOCLING_SERVE_API_KEY on the server)", secret: true }
+    headers: { X-Api-Key: "{{ credential.api_key }}" }
+# FastAPI's {detail} for a refusal; a conversion that failed is a 200 with status failure and its errors.
+error: >-
+  type(value) != map ? null
+  : (has(value.detail) ? (type(value.detail) == list ? value.detail.map(d, has(d.msg) ? (has(d.loc) ? string(d.loc[size(d.loc) - 1]) + ': ' : '') + d.msg : string(d)).join('; ') : string(value.detail))
+    : (has(value.status) && value.status == 'failure'
+      ? 'Docling could not convert it' + (has(value.errors) && size(value.errors) > 0 ? ': ' + value.errors.map(e, has(e.error_message) ? e.error_message : string(e)).join('; ') : '')
+      : null))
+actions:
+  convert_url:
+    label: Convert a document at a web address
+    description: >-
+      Docling reads a document at a web address (a PDF, Word, PowerPoint, Excel, HTML, an image) and gives it back as
+      Markdown and plain text, with its tables and headings kept; scanned pages are read with OCR. It waits up to
+      five minutes; a longer document goes through Start converting a long document.
+    method: POST
+    path: /v1/convert/source
+    timeout: 300
+    inputs:
+      - { name: url, label: "The document's web address", required: true }
+      - { name: ocr_languages, label: "Languages for scanned pages, such as en, de (Docling's own when empty)", kind: list }
+      - { name: force_ocr, label: "Read every page with OCR, even pages with text (yes or no)", kind: boolean }
+      - { name: tables, label: "Tables: accurate (by default) or fast" }
+    send:
+      options:
+        to_formats: [md, text]
+        image_export_mode: placeholder
+        ocr_lang: "{{ If(IsBlank(input.ocr_languages), Blank(), input.ocr_languages) }}"
+        force_ocr: "{{ If(IsBlank(input.force_ocr), Blank(), input.force_ocr) }}"
+        table_mode: "{{ If(IsBlank(input.tables), Blank(), Lower(input.tables)) }}"
+      http_sources: [{ url: "{{ input.url }}" }]
+    result: &converted >-
+      {'filename': has(value.document.filename) ? value.document.filename : null,
+      'markdown': has(value.document.md_content) && value.document.md_content != null ? value.document.md_content : '',
+      'text': has(value.document.text_content) && value.document.text_content != null ? value.document.text_content : '',
+      'status': value.status,
+      'errors': has(value.errors) ? value.errors.map(e, has(e.error_message) ? e.error_message : string(e)) : [],
+      'seconds': has(value.processing_time) ? value.processing_time : null}
+    output: &document { filename: text, markdown: text, text: text, status: text, errors: list, seconds: number }
+  convert_file:
+    label: Convert a file
+    description: >-
+      Docling reads a file sent to it - its Base64 text, from an Extract from a file step with format base64 - and
+      gives it back as Markdown and plain text, tables and headings kept; scanned pages are read with OCR.
+    method: POST
+    path: /v1/convert/source
+    timeout: 300
+    inputs:
+      - { name: base64, label: "The file as Base64 text (an Extract from a file step's base64; Docling refuses an empty one)" }
+      - { name: filename, label: "Its name with its extension, such as contract.pdf (Docling reads its kind from it)", required: true }
+      - { name: ocr_languages, label: "Languages for scanned pages, such as en, de", kind: list }
+      - { name: force_ocr, label: "Read every page with OCR (yes or no)", kind: boolean }
+      - { name: tables, label: "Tables: accurate (by default) or fast" }
+    send:
+      options:
+        to_formats: [md, text]
+        image_export_mode: placeholder
+        ocr_lang: "{{ If(IsBlank(input.ocr_languages), Blank(), input.ocr_languages) }}"
+        force_ocr: "{{ If(IsBlank(input.force_ocr), Blank(), input.force_ocr) }}"
+        table_mode: "{{ If(IsBlank(input.tables), Blank(), Lower(input.tables)) }}"
+      file_sources: [{ base64_string: "{{ input.base64 }}", filename: "{{ input.filename }}" }]
+    result: *converted
+    output: *document
+  start_conversion:
+    label: Start converting a long document
+    description: >-
+      For a document that takes long: Docling starts converting the one at a web address and gives a task id at once;
+      Check a conversion says when it is done and Get a conversion's result gives the Markdown.
+    method: POST
+    path: /v1/convert/source/async
+    inputs:
+      - { name: url, label: "The document's web address", required: true }
+      - { name: force_ocr, label: "Read every page with OCR (yes or no)", kind: boolean }
+    send:
+      options:
+        to_formats: [md, text]
+        image_export_mode: placeholder
+        force_ocr: "{{ If(IsBlank(input.force_ocr), Blank(), input.force_ocr) }}"
+      http_sources: [{ url: "{{ input.url }}" }]
+    result: &task "{'task_id': value.task_id, 'status': value.task_status, 'position': has(value.task_position) ? value.task_position : null}"
+    output: &task_out { task_id: text, status: text, position: number }
+  check_conversion:
+    label: Check a conversion
+    description: "Whether a conversion started with Start converting a long document is pending, started, a success or a failure."
+    method: GET
+    path: "/v1/status/poll/{{ input.task_id }}"
+    inputs:
+      - { name: task_id, label: "The task id", required: true }
+    result: *task
+    output: *task_out
+  get_result:
+    label: Get a conversion's result
+    description: "The Markdown and text of a conversion that has succeeded."
+    method: GET
+    path: "/v1/result/{{ input.task_id }}"
+    timeout: 120
+    inputs:
+      - { name: task_id, label: "The task id", required: true }
+    result: *converted
+    output: *document

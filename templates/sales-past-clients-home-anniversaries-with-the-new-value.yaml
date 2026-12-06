@@ -1,0 +1,100 @@
+format: 2
+name: Past clients' home anniversaries, with a note and the home's new value
+description: >-
+  Every morning the past clients in Follow Up Boss who bought or sold on this day in an earlier year are found by
+  their closing date, and for each one their home is valued with RentCast. A short anniversary note - "it's three
+  years today since you got the keys", with what homes like theirs are estimated at now, as a range - is put in your Gmail as a draft
+  to them, to read, make personal and send, and a note goes on the client in Follow Up Boss with the estimate. A
+  client with no email address gets only the note in Follow Up Boss; a home RentCast cannot value gets the note
+  without a figure. Nothing is sent to a model. Needs: a Follow Up Boss credential called follow_up_boss (with a
+  custom date field for the closing date), a RentCast credential called rentcast, and a Gmail credential called gmail.
+category: Sales
+trigger:
+  schedule: { every: day, at: "08:00", timezone: America/Chicago }
+# What a test runs on: the time the schedule was due.
+sample:
+  scheduled_at: "2026-12-04T14:00:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own.
+      # The custom field that holds the closing date in Follow Up Boss (as its API names it), and the stage of past clients.
+      close_date_field: '{{ "customCloseDate" }}'
+      stage: '{{ "Past Client" }}'
+      # At most this many anniversaries a day.
+      most: "{{ 20 }}"
+      signed: '{{ "Sam Lee, Harbor Homes" }}'
+      time_zone: '{{ "America/Chicago" }}'
+  - name: clients
+    follow_up_boss: { action: find_people, credential: follow_up_boss, stage: "{{ steps.settings.stage }}" }
+    retry: { attempts: 3, wait: 30s }
+  - name: today
+    set:
+      day: '{{ format_time(Now(), "%m-%d", steps.settings.time_zone) }}'
+      year: '{{ Value(format_time(Now(), "%Y", steps.settings.time_zone)) }}'
+  - name: due
+    set:
+      clients: >-
+        {{ FirstN(Filter(Coalesce(steps.clients, []) As c, And(
+          regex_match(Coalesce(get(c, steps.settings.close_date_field, ""), ""), "^[0-9]{4}-[0-9]{2}-[0-9]{2}"),
+          Mid(get(c, steps.settings.close_date_field, ""), 6, 5) = steps.today.day,
+          Value(Left(get(c, steps.settings.close_date_field, ""), 4)) < steps.today.year)), steps.settings.most) }}
+  - where: "{{ CountRows(steps.due.clients) > 0 }}"
+  - name: each_client
+    for_each:
+      items: "{{ steps.due.clients }}"
+      steps:
+        - name: home
+          set:
+            address: >-
+              {{ First(Sort(Filter(Coalesce(item.addresses, []) As a, Not(IsBlank(a.street))), If(Lower(Coalesce(type, "")) = "home", 0, 1))) }}
+            years: '{{ steps.today.year - Value(Left(get(item, steps.settings.close_date_field, ""), 4)) }}'
+        - name: valued
+          if:
+            when: "{{ Not(IsBlank(steps.home.address)) }}"
+            then:
+              - name: value
+                rentcast:
+                  action: value_estimate
+                  credential: rentcast
+                  address: '{{ steps.home.address.street & ", " & steps.home.address.city & ", " & steps.home.address.state & " " & steps.home.address.code }}'
+                retry: { attempts: 3, wait: 30s }
+                on_error: continue
+        - name: words
+          set:
+            years: >-
+              {{ Switch(steps.home.years, 1, "one year", 2, "two years", 3, "three years", 4, "four years", 5, "five years",
+              6, "six years", 7, "seven years", 8, "eight years", 9, "nine years", 10, "ten years", steps.home.years & " years") }}
+            value: >-
+              {{ If(Coalesce(steps.value.priceRangeLow, 0) > 0,
+              "Homes like yours nearby are estimated at about " & Text(Round(steps.value.priceRangeLow / 1000, 0) * 1000, "#,##0") & " to " &
+              Text(Round(steps.value.priceRangeHigh / 1000, 0) * 1000, "#,##0") & " today - if you'd ever like a closer look at what yours is worth, I'm glad to come by.",
+              "If you'd ever like to know what your home is worth today, I'm glad to come by and look.") }}
+            email: '{{ Coalesce(First(Filter(Coalesce(item.emails, []) As e, Coalesce(e.isPrimary, 0) = 1)).value, First(Coalesce(item.emails, [])).value) }}'
+        - name: draft
+          if:
+            when: "{{ Not(IsBlank(steps.words.email)) }}"
+            then:
+              - name: drafted
+                gmail:
+                  action: create_draft
+                  credential: gmail
+                  to: "{{ steps.words.email }}"
+                  subject: '{{ "Happy home anniversary, " & Coalesce(item.firstName, "") }}'
+                  text: >-
+                    {{ "Hi " & Coalesce(item.firstName, "there") & "," & Char(10) & Char(10) &
+                    "It's " & steps.words.years & " today since you got the keys" & If(IsBlank(steps.home.address), "", " to " & steps.home.address.street) &
+                    " - happy home anniversary! I hope the house has been good to you." & Char(10) & Char(10) &
+                    steps.words.value & Char(10) & Char(10) & steps.settings.signed }}
+                retry: { attempts: 3, wait: 30s }
+        - name: noted
+          follow_up_boss:
+            action: add_note
+            credential: follow_up_boss
+            person_id: "{{ item.id }}"
+            subject: '{{ "Home anniversary: " & steps.words.years }}'
+            body: >-
+              {{ If(Coalesce(steps.value.price, 0) > 0, "RentCast estimate today: " & Text(steps.value.price, "#,##0") & " (" &
+              Text(steps.value.priceRangeLow, "#,##0") & " to " & Text(steps.value.priceRangeHigh, "#,##0") & ").", "No estimate today.") &
+              If(IsBlank(steps.words.email), " No email address: call or write by hand.", " An anniversary email is in Gmail's drafts.") }}
+          retry: { attempts: 3, wait: 30s }

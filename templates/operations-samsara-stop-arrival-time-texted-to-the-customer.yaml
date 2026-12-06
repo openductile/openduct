@@ -1,0 +1,90 @@
+format: 2
+name: Text the customer the driver's arrival time when Samsara updates a stop's ETA
+description: >-
+  When Samsara works out a new arrival time for a stop on a driver's route, the customer at that stop gets a text from
+  your Twilio number: "Your Harbour Supply delivery should arrive around 10:40", with Samsara's live tracking link
+  when the stop has one. The phone number is the one on the contact linked to the stop's address in Samsara. Each
+  stop is texted once, and again only when the arrival time moves by 20 minutes or more, so customers are not texted
+  at every small change; stops whose address has no contact with a phone number are left alone. Nothing is sent to a
+  model. Needs: a Samsara credential called samsara (a token with read access to routes, addresses and contacts and
+  write access to webhooks; the trigger adds its webhook when the workflow is turned on), a Twilio credential called
+  twilio, and a data table called samsara_eta_texts (stop_id, eta, phone, sent_at).
+category: Operations
+trigger:
+  samsara: { when: event, credential: samsara, event_types: RouteStopEtaUpdated }
+# What a test runs on: an event as Samsara sends it.
+sample:
+  eventId: 017db07f-6e95-470e-8cc0-a371f9deed2b
+  eventTime: "2026-12-04T16:40:05.683Z"
+  eventType: RouteStopEtaUpdated
+  orgId: 20936
+  webhookId: "1411751028848270"
+  data:
+    operation: stop ETA updated
+    driver: { id: "45646", name: Ana Weber }
+    route:
+      id: "342341"
+      name: Portland north - Thursday
+      stops:
+        - id: "324231"
+          name: Order 1042
+          state: en route
+          address: { id: "494123", name: Bo Lind }
+          scheduledArrivalTime: "2026-12-04T17:00:00Z"
+          eta: "2026-12-04T17:12:00Z"
+          liveSharingUrl: https://cloud.samsara.com/fleet/viewer/job/a1b2c3
+    routeStopDetails:
+      id: "324231"
+      eta: "2026-12-04T17:12:00Z"
+      state: en route
+      liveSharingUrl: https://cloud.samsara.com/fleet/viewer/job/a1b2c3
+steps:
+  - name: settings
+    set:
+      # Change these to your own.
+      company: '{{ "Harbour Supply" }}'
+      twilio_number: '{{ "+4915100000000" }}'
+      time_zone: '{{ "America/Los_Angeles" }}'
+      # A customer is texted again only when the arrival time moves by at least this many minutes.
+      moved_minutes: "{{ 20 }}"
+  - name: stop
+    set:
+      id: "{{ value.data.routeStopDetails.id }}"
+      eta: "{{ value.data.routeStopDetails.eta }}"
+      link: "{{ value.data.routeStopDetails.liveSharingUrl }}"
+      address_id: '{{ First(Filter(Coalesce(value.data.route.stops, []) As s, s.id = value.data.routeStopDetails.id)).address.id }}'
+  # A stop already arrived at, or with no arrival time or saved address, is not texted.
+  - where: >-
+      {{ And(Not(IsBlank(steps.stop.eta)), Not(IsBlank(steps.stop.address_id)),
+      Not(Lower(Coalesce(value.data.routeStopDetails.state, "")) in ["arrived", "departed", "skipped"])) }}
+  - name: texted
+    table: { name: samsara_eta_texts, action: get, where: { stop_id: "{{ steps.stop.id }}" }, limit: 1 }
+  - where: >-
+      {{ Or(CountRows(Coalesce(steps.texted, [])) = 0,
+      Abs(diff_time(parse_time(steps.stop.eta), parse_time(First(steps.texted).eta), "minutes")) >= steps.settings.moved_minutes) }}
+  - name: address
+    samsara: { action: get_address, credential: samsara, address_id: "{{ steps.stop.address_id }}" }
+    retry: { attempts: 3, wait: 30s }
+  - where: "{{ CountRows(Coalesce(steps.address.contacts, [])) > 0 }}"
+  - name: contact
+    samsara: { action: get_contact, credential: samsara, contact_id: "{{ First(steps.address.contacts).id }}" }
+    retry: { attempts: 3, wait: 30s }
+  - where: '{{ regex_match(Coalesce(steps.contact.phone, ""), "^[+][0-9]{8,15}") }}'
+  - name: text
+    twilio:
+      action: send_sms
+      credential: twilio
+      to: "{{ steps.contact.phone }}"
+      from: "{{ steps.settings.twilio_number }}"
+      text: >-
+        {{ "Hi " & Coalesce(steps.contact.firstName, "there") & ", your " & steps.settings.company &
+        " delivery should arrive around " & format_time(parse_time(steps.stop.eta), "%H:%M", steps.settings.time_zone) &
+        If(CountRows(Coalesce(steps.texted, [])) = 0, ".", " (new time).") &
+        If(IsBlank(steps.stop.link), "", " Follow it: " & steps.stop.link) }}
+    retry: { attempts: 3, wait: 30s }
+  - name: remembered
+    table:
+      name: samsara_eta_texts
+      action: upsert
+      key: stop_id
+      row: { stop_id: "{{ steps.stop.id }}", eta: "{{ steps.stop.eta }}", phone: "{{ steps.contact.phone }}", sent_at: "{{ Now() }}" }

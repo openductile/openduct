@@ -1,0 +1,97 @@
+format: 2
+name: A polite reminder for each overdue Stripe invoice, firmer as it gets later
+description: >-
+  Every weekday at 10:00, read the open invoices in Stripe that are past their due day and send each customer one
+  reminder by email with the amount and the link to pay - a gentle one in the first week, a plain one in the second,
+  and after two weeks one that asks them to get in touch. Nobody is written to twice in a week: the reminders sent are
+  kept in a data table. Your finance channel in Slack gets the day's list. Make the table once, under Tables:
+  invoice_reminders, with the columns invoice, sent and tone. Needs: stripe (a bearer credential with a restricted
+  key that may read invoices), mail, slack.
+category: Finance
+trigger:
+  schedule: { every: weekday, at: "10:00", timezone: America/New_York }
+# What a test runs on: an event as this trigger gives it.
+sample:
+  scheduled_at: "2026-11-27T15:00:00Z"
+steps:
+  - name: invoices
+    http:
+      url: https://api.stripe.com/v1/invoices
+      credential: stripe
+      query:
+        status: open
+        limit: "100"
+      sample:
+        data:
+          - { id: in_1001, number: A-1001, customer_name: Northwind Traders, customer_email: accounts@northwind.example, amount_remaining: 48000, currency: usd, due_date: 1795521600, hosted_invoice_url: "https://invoice.stripe.com/i/acct_test/in_1001" }
+          - { id: in_1002, number: A-1002, customer_name: Lee Bakery, customer_email: owner@leebakery.example, amount_remaining: 12550, currency: usd, due_date: 1794916800, hosted_invoice_url: "https://invoice.stripe.com/i/acct_test/in_1002" }
+          - { id: in_1004, number: A-1004, customer_name: Navy Marine Supply, customer_email: ap@navy.example, amount_remaining: 230000, currency: usd, due_date: 1793880000, hosted_invoice_url: "https://invoice.stripe.com/i/acct_test/in_1004" }
+          - { id: in_1003, number: A-1003, customer_name: Contoso, customer_email: pay@contoso.example, amount_remaining: 9900, currency: usd, due_date: 1797768000, hosted_invoice_url: "https://invoice.stripe.com/i/acct_test/in_1003" }
+    retry: { attempts: 3, wait: 15s }
+  # Overdue: due before this run. The tone follows how late it is.
+  - name: overdue
+    javascript: |
+      const now = Date.parse(value.scheduled_at);
+      const money = (cents, cur) => (cents / 100).toFixed(2) + " " + String(cur || "").toUpperCase();
+      return ((steps.invoices.body && steps.invoices.body.data) || [])
+        .filter((i) => i.due_date && i.due_date * 1000 < now && i.customer_email && i.amount_remaining > 0)
+        .map((i) => {
+          const late = Math.floor((now - i.due_date * 1000) / 86400000);
+          const tone = late <= 7 ? "gentle" : late <= 14 ? "plain" : "firm";
+          const opening = tone === "gentle"
+            ? "A quick reminder, in case it slipped through:"
+            : tone === "plain"
+              ? "This invoice is now more than a week past its due day:"
+              : "This invoice is more than two weeks overdue. If something is in the way, please reply and tell us:";
+          return {
+            invoice: i.id, number: i.number, to: i.customer_email, name: i.customer_name, late, tone,
+            amount: money(i.amount_remaining, i.currency),
+            subject: "Invoice " + i.number + " is " + late + " day" + (late === 1 ? "" : "s") + " overdue",
+            text: "Hello " + i.customer_name + ",\n\n" + opening + "\n\nInvoice " + i.number + ", " + money(i.amount_remaining, i.currency) + ".\n" +
+              ("Pay it here: " + i.hosted_invoice_url + "\n\nIf you have paid in the last day or two, thank you - please ignore this."),
+          };
+        })
+        .sort((a, b) => b.late - a.late);
+  - name: each_invoice
+    for_each:
+      items: '{{ steps.overdue }}'
+      steps:
+        # Written to in the last seven days already? Then not again.
+        - name: earlier
+          table: { name: invoice_reminders, action: get, where: { invoice: "{{ item.invoice }}" }, limit: 1 }
+        - name: send
+          if:
+            when: >-
+              {{ Or(Len(steps.earlier) = 0, DateTimeValue(steps.earlier[0].sent) <
+              DateAdd(DateTimeValue(value.scheduled_at), -168, "hours")) }}
+            then:
+              - name: remind
+                email:
+                  credential: mail
+                  to: "{{ item.to }}"
+                  subject: "{{ item.subject }}"
+                  text: "{{ item.text }}"
+                retry: { attempts: 3, wait: 15s }
+              - name: remember
+                table:
+                  name: invoice_reminders
+                  action: upsert
+                  key: invoice
+                  row:
+                    invoice: "{{ item.invoice }}"
+                    sent: "{{ value.scheduled_at }}"
+                    tone: "{{ item.tone }}"
+          # One address that bounces should not stop the others being reminded.
+          on_error: continue
+  - name: summary
+    javascript: |
+      const list = steps.overdue || [];
+      return list.length === 0
+        ? "No invoice is overdue today."
+        : list.length + " overdue invoices:\n" + list.map((i) => "- " + i.number + " " + i.name + ": " + i.amount + ", " + i.late + " days late (" + i.tone + ")").join("\n");
+  - name: tell_finance
+    slack:
+      credential: slack
+      channel: "#finance"
+      text: "{{ steps.summary }}"
+    retry: { attempts: 3, wait: 10s }

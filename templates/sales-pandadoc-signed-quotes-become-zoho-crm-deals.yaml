@@ -1,0 +1,105 @@
+format: 2
+name: Signed PandaDoc quotes become won deals in Zoho CRM
+description: >-
+  When a customer signs a quote in PandaDoc, a deal is added in Zoho CRM - named "Beispiel Bau GmbH - Website care
+  plan 2027", with the quote's grand total as its amount, the won stage and the signing date as its closing date - on
+  the customer's account (added when there is none) and with the signer as its contact when they are in Zoho already.
+  Sales reports stop missing what was signed outside the CRM, and nobody types the same deal in twice: each quote
+  gives one deal, however often PandaDoc sends the event. The company comes from the quote's Client.Company variable.
+  Nothing is sent to a model. Needs: a PandaDoc credential called pandadoc, a Zoho CRM credential called zoho_crm, and
+  a PandaDoc webhook (Dev Center, Webhooks; the event document_state_changed) to this workflow's address with
+  ?token=<this workflow's token> at its end.
+category: Sales
+trigger:
+  webhook: { token: "" }
+# What a test runs on: what PandaDoc's webhook posts - a list of events.
+sample:
+  - event: document_state_changed
+    data:
+      id: cKbJ7uay3cEGtsKuGPwYGX
+      name: Website care plan 2027
+      status: document.completed
+      date_created: "2026-12-04T10:02:11.337395Z"
+      date_modified: "2026-12-06T08:40:02.112Z"
+      metadata: {}
+      recipients:
+        - { id: 8KAZvGRL3W4u44a4fyDoeH, first_name: Bo, last_name: Beispiel, email: bo@beispielbau.example, recipient_type: signer, has_completed: true, role: Client }
+      grand_total: { amount: "3306.00", currency: EUR }
+      template: { id: A9VkDBdjqn3HvRx7zyME3n, name: Quote template }
+      version: "2"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the variable that holds the customer's company, and your won stage.
+      company_token: '{{ "Client.Company" }}'
+      won_stage: '{{ "Closed Won" }}'
+  - name: signed
+    for_each:
+      items: '{{ Filter(Coalesce(value, []) As e, And(e.event = "document_state_changed", e.data.status = "document.completed")) }}'
+      steps:
+        - name: known
+          table: { name: pandadoc_zoho_deals, action: get, where: { document: "{{ item.data.id }}" }, limit: 1 }
+        - name: new_deal
+          if:
+            when: "{{ CountRows(Coalesce(steps.known, [])) = 0 }}"
+            then:
+              # The whole quote, with its variables, whatever the webhook was set to carry.
+              - name: quote
+                pandadoc: { action: get_document, credential: pandadoc, document_id: "{{ item.data.id }}" }
+                retry: { attempts: 3, wait: 30s }
+              - name: facts
+                set:
+                  company: >-
+                    {{ Trim(Coalesce(First(Filter(Coalesce(steps.quote.tokens, []) As t, t.name = steps.settings.company_token)).value,
+                    First(Coalesce(steps.quote.recipients, [])).company, steps.quote.name)) }}
+                  total: "{{ round(Value(Coalesce(steps.quote.grand_total.amount, item.data.grand_total.amount, \"0\")), 2) }}"
+                  currency: '{{ Coalesce(steps.quote.grand_total.currency, item.data.grand_total.currency, "") }}'
+                  signer: "{{ First(Filter(Coalesce(steps.quote.recipients, []) As r, Coalesce(r.has_completed, false))) }}"
+                  signed_on: '{{ Left(Coalesce(steps.quote.date_completed, item.data.date_modified, Text(Now())), 10) }}'
+              - name: account_found
+                zoho_crm:
+                  action: search_records
+                  credential: zoho_crm
+                  module: Accounts
+                  # Brackets and commas in a name are written \( \) \, in Zoho's criteria.
+                  criteria: '{{ "(Account_Name:equals:" & regex_replace(steps.facts.company, "([(),])", "\$1") & ")" }}'
+                  fields: Account_Name
+                retry: { attempts: 3, wait: 30s }
+              - name: account_added
+                if:
+                  when: "{{ CountRows(Coalesce(steps.account_found, [])) = 0 }}"
+                  then:
+                    - name: new_account
+                      zoho_crm: { action: create_record, credential: zoho_crm, module: Accounts, record: { Account_Name: "{{ steps.facts.company }}" } }
+                      retry: { attempts: 3, wait: 30s }
+              - name: contact_found
+                zoho_crm:
+                  action: search_records
+                  credential: zoho_crm
+                  module: Contacts
+                  email: "{{ steps.facts.signer.email }}"
+                  fields: Full_Name
+                retry: { attempts: 3, wait: 30s }
+                # A signer who is not in Zoho, or with no email, leaves the deal without a contact.
+                on_error: continue
+              - name: deal
+                zoho_crm:
+                  action: create_record
+                  credential: zoho_crm
+                  module: Deals
+                  record: >-
+                    {{ { Deal_Name: Left(steps.facts.company & " - " & Left(steps.quote.name, 40), 120),
+                    Amount: steps.facts.total,
+                    Stage: steps.settings.won_stage,
+                    Closing_Date: steps.facts.signed_on,
+                    Account_Name: { id: Coalesce(First(Coalesce(steps.account_found, [])).id, steps.new_account.id) },
+                    Contact_Name: If(IsBlank(First(Coalesce(steps.contact_found, [])).id), Blank(), { id: First(steps.contact_found).id }),
+                    Description: "Signed in PandaDoc on " & steps.facts.signed_on & ": " & steps.quote.name & " (" & Text(steps.facts.total, "0.00") & " " &
+                    steps.facts.currency & ") - https://app.pandadoc.com/a/#/documents/" & item.data.id } }}
+                retry: { attempts: 3, wait: 30s }
+              - name: remembered
+                table:
+                  name: pandadoc_zoho_deals
+                  action: upsert
+                  key: document
+                  row: { document: "{{ item.data.id }}", deal: "{{ steps.deal.id }}", company: "{{ steps.facts.company }}", at: "{{ Now() }}" }

@@ -15,13 +15,18 @@ pub(crate) const MAX_IMAGES: usize = 500;
 /// The longest address kept.
 const MAX_ADDRESS: usize = 4_096;
 
-/// The address relative ones are read against.
+/// The address relative ones are read against: none for HTML that came from no page (a relative one is kept as it is).
 #[derive(Debug, Clone)]
-pub(crate) struct Base(Url);
+pub(crate) struct Base(Option<Url>);
 
 impl Base {
     pub(crate) fn new(url: Url) -> Self {
-        Self(url)
+        Self(Some(url))
+    }
+
+    /// For HTML that came from no address: links are kept as they are written.
+    pub(crate) fn none() -> Self {
+        Self(None)
     }
 
     /// The page's own address and its `<base href>`, when it has one.
@@ -31,7 +36,7 @@ impl Base {
             .and_then(|b| page.attr(b, "href"))
             .and_then(|h| url.join(h.trim()).ok())
             .filter(|u| matches!(u.scheme(), "http" | "https"));
-        Self(given.unwrap_or_else(|| url.clone()))
+        Self(Some(given.unwrap_or_else(|| url.clone())))
     }
 
     /// A link's full address: `None` for a script's (`javascript:`), a data address, or what is not an address.
@@ -47,7 +52,10 @@ impl Base {
         if lower.starts_with("javascript:") || lower.starts_with("data:") || lower.starts_with("vbscript:") {
             return None;
         }
-        self.0.join(href).ok().map(String::from)
+        match &self.0 {
+            Some(base) => base.join(href).ok().map(String::from),
+            None => Some(href.to_owned()),
+        }
     }
 
     /// A page's full address to fetch: http or https, its `#fragment` left off.

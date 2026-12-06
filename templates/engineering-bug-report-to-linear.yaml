@@ -1,3 +1,4 @@
+format: 2
 name: A bug report becomes a Linear issue, with Slack and a reply
 description: >-
   When your site's "report a problem" form or your support tool posts a bug report to this workflow (with its
@@ -18,7 +19,7 @@ sample:
   page: https://shop.example.com/cart
   browser: Safari 19 on macOS
 steps:
-  - where: has(value.subject) && value.subject.trim() != ''
+  - where: '{{ And(Not(IsMissing(value.subject)), TrimEnds(value.subject) <> "") }}'
   - name: issue
     http:
       method: POST
@@ -32,10 +33,10 @@ steps:
           input:
             # Your team's id: Linear's team settings, or the API's teams query.
             teamId: your-team-id
-            title: "{{ value.subject.trim() }}"
+            title: "{{ TrimEnds(value.subject) }}"
             description: "{{ value.text }}\n\nPage: {{ value.page }}\nBrowser: {{ value.browser }}\nReported by: {{ value.email }}"
             # Linear's priorities: 1 urgent, 2 high, 3 medium, 4 low.
-            priority: "{{ value.severity == 'urgent' ? 1 : value.severity == 'high' ? 2 : value.severity == 'low' ? 4 : 3 }}"
+            priority: '{{ If((value.severity = "urgent"), 1, If((value.severity = "high"), 2, If((value.severity = "low"), 4, 3))) }}'
       sample:
         data:
           issueCreate:
@@ -44,22 +45,21 @@ steps:
     retry: { attempts: 3, wait: 15s }
   - name: made
     set:
-      id: steps.issue.body.data.issueCreate.issue.identifier
-      url: steps.issue.body.data.issueCreate.issue.url
+      id: '{{ steps.issue.body.data.issueCreate.issue.identifier }}'
+      url: '{{ steps.issue.body.data.issueCreate.issue.url }}'
   # Linear answers a refused request with 200 and its errors: the run fails, saying why, and is kept in CatchErr.
   - name: refused
     if:
-      when: steps.made.id == null
+      when: '{{ steps.made.id = Blank() }}'
       then:
         - stop:
             error: >-
-              Linear did not open the issue: {{ has(steps.issue.body.errors) ? steps.issue.body.errors[0].message :
-              'no issue in its answer' }}
+              Linear did not open the issue: {{ If(Not(IsMissing(steps.issue.body.errors)), steps.issue.body.errors[0].message, "no issue in its answer") }}
   - name: tell
     switch:
       cases:
         - label: urgent
-          when: value.severity == 'urgent'
+          when: '{{ value.severity = "urgent" }}'
           steps:
             - slack:
                 action: send
@@ -76,7 +76,7 @@ steps:
           retry: { attempts: 3, wait: 10s }
   - name: thanks
     if:
-      when: has(value.email) && value.email.contains('@')
+      when: '{{ And(Not(IsMissing(value.email)), contains(value.email, "@")) }}'
       then:
         - gmail:
             action: send_email

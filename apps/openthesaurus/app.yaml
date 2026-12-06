@@ -1,0 +1,115 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# OpenThesaurus, written by hand from its API page (https://www.openthesaurus.de/about/api, read 2026-11-28); the
+# answer's field names are those its own source gives (danielnaber/openthesaurus at daa70ad73007,
+# grails-app/controllers/openthesaurus/SynsetController.groovy).
+format: 2
+app: openthesaurus
+name: OpenThesaurus
+category: data
+description: German synonyms from OpenThesaurus - the groups of words that mean the same, words spelled alike, words that hold or start with some letters, and a word's base form.
+docs: "https://www.openthesaurus.de/about/api"
+hosts: [www.openthesaurus.de]
+base_url: "https://www.openthesaurus.de"
+sign_in:
+  - id: openthesaurus
+    label: "A contact for OpenThesaurus (no account needed)"
+    fields:
+      - { name: contact, label: "A web or email address OpenThesaurus can reach you at, sent with each request as its rules ask" }
+    headers:
+      User-Agent: 'OpenDuct-workflow/1.0 ({{ credential.contact }})'
+default_action: find_synonyms
+actions:
+  find_synonyms:
+    label: "Find synonyms"
+    description: "The groups of words that mean the same as a German word, one group for each of its meanings, each word with its register (colloquial, crude ...) when it has one."
+    method: GET
+    path: /synonyme/search
+    inputs:
+      - { name: q, label: "The German word or phrase", required: true }
+      - { name: broader, label: "Also each group's broader terms (supersynsets)", kind: boolean }
+      - { name: narrower, label: "Also each group's narrower terms (subsynsets)", kind: boolean }
+    query:
+      q: '{{ input.q }}'
+      format: application/json
+      supersynsets: '{{ If(And(Not(IsMissing(input.broader)), (input.broader = true)), "true", "") }}'
+      subsynsets: '{{ If(And(Not(IsMissing(input.narrower)), (input.narrower = true)), "true", "") }}'
+    items: "has(value.synsets) ? value.synsets : []"
+    output: { id: number, categories: list, terms: list, supersynsets: list, subsynsets: list }
+  look_up_word:
+    label: "Look up a word in full"
+    description: "Everything OpenThesaurus has on a word in one answer: its synonym groups and, as asked, words spelled alike, words that hold it or start with it, and its base form."
+    method: GET
+    path: /synonyme/search
+    inputs:
+      - { name: q, label: "The German word or phrase", required: true }
+      - { name: similar, label: "Also up to five words spelled alike", kind: boolean }
+      - { name: substring, label: "Also words that hold it", kind: boolean }
+      - { name: startswith, label: "Also words that start with it", kind: boolean }
+      - { name: baseform, label: "Also its base form (Fahrräder gives Fahrrad)", kind: boolean }
+      - { name: broader, label: "Also each group's broader terms", kind: boolean }
+      - { name: narrower, label: "Also each group's narrower terms", kind: boolean }
+    query:
+      q: '{{ input.q }}'
+      format: application/json
+      similar: '{{ If(And(Not(IsMissing(input.similar)), (input.similar = true)), "true", "") }}'
+      substring: '{{ If(And(Not(IsMissing(input.substring)), (input.substring = true)), "true", "") }}'
+      startswith: '{{ If(And(Not(IsMissing(input.startswith)), (input.startswith = true)), "true", "") }}'
+      baseform: '{{ If(And(Not(IsMissing(input.baseform)), (input.baseform = true)), "true", "") }}'
+      supersynsets: '{{ If(And(Not(IsMissing(input.broader)), (input.broader = true)), "true", "") }}'
+      subsynsets: '{{ If(And(Not(IsMissing(input.narrower)), (input.narrower = true)), "true", "") }}'
+    output: { metaData: record, synsets: list, similarterms: list, substringterms: list, startswithterms: list, baseforms: list }
+  suggest_spelling:
+    label: "Suggest words spelled alike"
+    description: "Up to five words OpenThesaurus knows that are spelled like the one given, the closest first, each with how many letters differ: for a word that may be mistyped."
+    method: GET
+    path: /synonyme/search
+    inputs:
+      - { name: q, label: "The word as it was typed", required: true }
+    query: { q: '{{ input.q }}', format: application/json, similar: "true" }
+    items: "has(value.similarterms) ? value.similarterms : []"
+    output: { term: text, distance: number }
+  find_words_containing:
+    label: "Find words that hold some letters"
+    description: "Words of OpenThesaurus that hold the letters given anywhere in them: 10 unless asked, up to 250."
+    method: GET
+    path: /synonyme/search
+    inputs:
+      - { name: q, label: "The letters to look for, such as Hand", required: true }
+      - { name: max_results, label: "At most this many (10 when empty, up to 250)", kind: number }
+      - { name: from_result, label: "Skip this many of them (0 when empty)", kind: number }
+    query:
+      q: '{{ input.q }}'
+      format: application/json
+      substring: "true"
+      substringMaxResults: '{{ input.max_results }}'
+      substringFromResults: '{{ input.from_result }}'
+    items: "has(value.substringterms) ? value.substringterms : []"
+    output: { term: text }
+  find_words_starting_with:
+    label: "Find words that start with some letters"
+    description: "Words of OpenThesaurus that start with the letters given: 10 unless asked, up to 250."
+    method: GET
+    path: /synonyme/search
+    inputs:
+      - { name: q, label: "The letters the words start with", required: true }
+      - { name: max_results, label: "At most this many (10 when empty, up to 250)", kind: number }
+      - { name: from_result, label: "Skip this many of them (0 when empty)", kind: number }
+    query:
+      q: '{{ input.q }}'
+      format: application/json
+      startswith: "true"
+      startsWithMaxResults: '{{ input.max_results }}'
+      startsWithFromResults: '{{ input.from_result }}'
+    items: "has(value.startswithterms) ? value.startswithterms : []"
+    output: { term: text }
+  get_base_form:
+    label: "Get a word's base form"
+    description: "The base form of a German word that is not one already - Fahrräder gives Fahrrad; none when the word is a base form or is not known."
+    method: GET
+    path: /synonyme/search
+    inputs:
+      - { name: q, label: "The word, in any of its forms", required: true }
+    query: { q: '{{ input.q }}', format: application/json, baseform: "true" }
+    result: "{'baseforms': has(value.baseforms) ? value.baseforms : []}"
+    output: { baseforms: list }

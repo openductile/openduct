@@ -1,0 +1,135 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Vercel: written by hand from the Vercel REST API's description, https://openapi.vercel.sh/ (read 2026-12-04), with
+# https://vercel.com/docs/rest-api/errors, https://vercel.com/docs/webhooks and
+# https://vercel.com/docs/webhooks/webhooks-api: a bearer access token, teamId on each call for a team's resources;
+# GET /v7/deployments (projectId, target, state, branch, since, limit; pagination.next as until); GET
+# /v13/deployments/{idOrUrl}; PATCH /v12/deployments/{id}/cancel; GET /v10/projects (search; pagination.next as from);
+# GET /v2/user; POST /v1/webhooks {url, events, projectIds} answered {id, secret, ...} and DELETE /v1/webhooks/{id};
+# deliveries {type, id, createdAt, payload} signed in x-vercel-signature, the HMAC-SHA1 of the body in hex.
+format: 2
+app: vercel
+name: Vercel
+category: developer
+description: "Vercel's deployments and projects: each deployment with who made it, its commit, its state and its address, a build cancelled, and a run for each deployment that is ready, failed or was made."
+docs: https://vercel.com/docs/rest-api
+hosts: [api.vercel.com]
+base_url: https://api.vercel.com
+sign_in:
+  - id: vercel
+    label: An access token
+    fields:
+      - { name: token, label: "The access token (Account Settings → Tokens → Create Token)", secret: true }
+      - { name: team_id, label: "The team's id, for a team's projects (Team Settings → General → Team ID; empty for your own)" }
+    headers: { Authorization: "Bearer {{ credential.token }}" }
+    query: { teamId: "{{ credential.team_id }}" }
+# Vercel refuses with {error: {code, message}}.
+error: >-
+  status < 400 ? null
+  : (type(value) == map && has(value.error) && type(value.error) == map && has(value.error.message) ? value.error.message
+    : (type(value) == string && size(value) > 0 && size(value) < 300 ? value : null))
+actions:
+  list_deployments:
+    label: Find deployments
+    description: "Deployments, newest first - of one project, to production or preview, in a state (READY, ERROR, BUILDING...), from a branch or since a time - each with its address, state, who made it and its commit; every page, up to 500."
+    method: GET
+    path: /v7/deployments
+    inputs:
+      - { name: project, label: "Of this project (its id or name)" }
+      - { name: target, label: "production, or preview" }
+      - { name: state, label: "In these states, separated by commas: READY, ERROR, BUILDING, QUEUED, CANCELED..." }
+      - { name: branch, label: "From this branch" }
+      - { name: since, label: "Made after (2026-12-01T00:00:00Z)" }
+    query:
+      projectId: "{{ input.project }}"
+      target: "{{ input.target }}"
+      state: "{{ input.state }}"
+      branch: "{{ input.branch }}"
+      since: '{{ If(IsBlank(input.since), Blank(), Text(to_unix(input.since) * 1000)) }}'
+      limit: "100"
+    items: value.deployments
+    next: "has(value.pagination) && value.pagination != null && has(value.pagination.next) && value.pagination.next != null ? {'until': string(value.pagination.next)} : null"
+    max_pages: 5
+    output: &deployment
+      uid: text
+      name: text
+      projectId: text
+      url: text
+      inspectorUrl: text
+      state: text
+      readyState: text
+      target: text
+      source: text
+      created: number
+      createdAt: number
+      buildingAt: number
+      ready: number
+      creator: record
+      meta: record
+      errorMessage: text
+  get_deployment:
+    label: Get a deployment
+    description: "One deployment, by its id or its address: its state, target, addresses (alias), who made it, its commit (meta), and why it failed when it did."
+    method: GET
+    path: "/v13/deployments/{{ input.id_or_url }}"
+    inputs:
+      - { name: id_or_url, label: "The deployment's id (dpl_...) or its address (my-app-abc123.vercel.app)", required: true }
+    output: { id: text, name: text, projectId: text, url: text, inspectorUrl: text, readyState: text, readySubstate: text, target: text, source: text, alias: list, createdAt: number, ready: number, creator: record, meta: record, gitSource: record, errorCode: text, errorMessage: text }
+  cancel_deployment:
+    label: Cancel a deployment
+    description: "Stops a deployment that is still building or queued."
+    write: true
+    method: PATCH
+    path: "/v12/deployments/{{ input.deployment_id }}/cancel"
+    inputs:
+      - { name: deployment_id, label: "The deployment's id (dpl_...)", required: true }
+    output: { id: text, name: text, url: text, readyState: text }
+  list_projects:
+    label: Find projects
+    description: "The projects, most recently changed first, or those whose name holds a word: each with its id, name, framework and the repository it deploys from; every page, up to 500."
+    method: GET
+    path: /v10/projects
+    inputs:
+      - { name: search, label: "Whose name holds" }
+    query: { search: "{{ input.search }}", limit: "100" }
+    items: value.projects
+    next: "has(value.pagination) && value.pagination != null && has(value.pagination.next) && value.pagination.next != null ? {'from': string(value.pagination.next)} : null"
+    max_pages: 5
+    output: { id: text, name: text, framework: text, accountId: text, createdAt: number, updatedAt: number, link: record, latestDeployments: list, targets: record }
+  get_user:
+    label: Who the token belongs to
+    description: "The user the token signs in as: their id, email, username and name."
+    method: GET
+    path: /v2/user
+    result: value.user
+    output: { id: text, email: text, username: text, name: text, defaultTeamId: text }
+triggers:
+  deployment:
+    label: A deployment
+    description: >-
+      Each deployment event Vercel sends - by default a deployment that is ready (deployment.succeeded) or that failed
+      (deployment.error); also deployment.created, deployment.canceled, deployment.promoted... - for every project or
+      those named. Each comes as {type, id, createdAt, payload}; payload has deployment {id, name, url, meta - the
+      commit's message, author and branch for a Git deployment}, links {deployment, project}, target, project {id} and
+      user {id}. Turning the workflow on adds a webhook to the account (on Vercel's Pro and Enterprise plans), and
+      turning it off removes it.
+    inputs:
+      - { name: events, label: "Which, separated by commas: deployment.succeeded, deployment.error, deployment.created, deployment.canceled, deployment.promoted...", description: "deployment.succeeded, deployment.error when empty" }
+      - { name: projects, label: "Only these projects (their ids, separated by commas; all when empty)" }
+    webhook:
+      signature: { header: x-vercel-signature, algorithm: hmac_sha1, encoding: hex }
+      secret: webhook_secret
+      id: value.id
+      only: "value.type in (input.events == null ? ['deployment.succeeded', 'deployment.error'] : input.events.split(',').map(e, e.trim()))"
+      register:
+        - method: POST
+          path: /v1/webhooks
+          send:
+            url: "{{ input.address }}"
+            events: '{{ If(IsBlank(input.events), ["deployment.succeeded", "deployment.error"], ForAll(Split(input.events, ",") As e, TrimEnds(e))) }}'
+            projectIds: '{{ If(IsBlank(input.projects), Blank(), ForAll(Split(input.projects, ",") As p, TrimEnds(p))) }}'
+      keep:
+        webhook_secret: value.secret
+        webhook_id: value.id
+      unregister:
+        - { method: DELETE, path: "/v1/webhooks/{{ input.registered.webhook_id }}" }

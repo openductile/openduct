@@ -1,0 +1,92 @@
+format: 2
+name: Email each customer a plain-words summary of the job from the tech's notes in Housecall Pro
+description: >-
+  When a job is marked complete in Housecall Pro, the technician's short notes ("repl cart valve, sup line corroded -
+  monitor, recommend repl 6mo") are turned by a model into a clear summary for the homeowner: what was wrong, what was
+  done, and what to keep an eye on. The email that goes to the customer adds the work and parts on the job with their
+  prices, the total and anything still to pay, and your phone number - all filled in from Housecall Pro, not written
+  by the model - and a note on the job says the summary was sent. Jobs without notes, or customers without an email
+  address, get nothing. Only the notes' text goes to the model, with email addresses and phone numbers hidden; no
+  names, addresses or prices. Needs: a Housecall Pro credential called housecall_pro, an AI credential called model, a
+  Gmail credential called gmail, and this workflow's webhook address with its token given to Housecall Pro's Webhooks
+  app (My Apps, Webhooks), with its job events.
+category: Support
+trigger:
+  webhook: { token: "" }
+# What a test runs on: a job event as Housecall Pro sends it (amounts in cents).
+sample:
+  company_id: co_harbour_1
+  event: job.completed
+  event_occurred_at: "2026-12-04T16:20:00Z"
+  job:
+    id: job_b1
+    invoice_number: "1042"
+    description: Kitchen tap leaking
+    customer: { id: cus_b1, first_name: Bo, last_name: Jensen, email: bo@jensen-home.example }
+    address: { street: 40 Harbor Road, city: Seattle, state: WA, zip: "98101" }
+    notes:
+      - { id: note_1, content: "Tap leak at base. Repl cartridge valve x2. Supply line under sink corroded - holding for now, monitor, recommend repl within 6 mo. Cust asked to call 555-0100 before next visit." }
+    work_status: completed
+    work_timestamps: { started_at: "2026-12-04T14:05:00Z", completed_at: "2026-12-04T16:18:00Z" }
+    total_amount: 18500
+    outstanding_balance: 18500
+steps:
+  - name: settings
+    set:
+      # Change these to your own.
+      company: '{{ "Harbour Plumbing" }}'
+      phone: '{{ "+4915100000000" }}'
+      currency: '{{ "USD " }}'
+      time_zone: '{{ "America/Los_Angeles" }}'
+  - name: job
+    set:
+      email: '{{ Lower(Trim(Coalesce(value.job.customer.email, ""))) }}'
+      # The notes' text only, with email addresses and phone numbers hidden.
+      notes: >-
+        {{ regex_replace(regex_replace(Concat(Coalesce(value.job.notes, []) As n, Coalesce(n.content, ""), Char(10)),
+        "[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+[.][A-Za-z]+", "[email]"), "[+]?[0-9][0-9 ().-]{5,}[0-9]", "[phone]") }}
+  - where: '{{ And(value.event = "job.completed", Not(IsBlank(steps.job.email)), Len(Trim(steps.job.notes)) >= 10) }}'
+  - name: lines
+    housecall_pro: { action: list_job_line_items, credential: housecall_pro, job_id: "{{ value.job.id }}" }
+    retry: { attempts: 3, wait: 30s }
+  - name: summary
+    ai:
+      credential: model
+      system: >-
+        You turn a home service technician's short notes into a summary for the homeowner. Write plain, friendly
+        words a non-expert understands; spell out abbreviations; do not add anything the notes do not say. No prices,
+        no names, no contact details. Give three parts: what was wrong, what was done, and what to keep an eye on
+        (empty when the notes name nothing).
+      prompt: "{{ steps.job.notes }}"
+      schema:
+        type: object
+        properties:
+          wrong: { type: string }
+          done: { type: string }
+          watch: { type: string }
+        required: [wrong, done, watch]
+      max_tokens: 400
+  # Nothing is sent when the model gives no summary.
+  - where: '{{ Not(IsBlank(Trim(Coalesce(steps.summary.json.done, "")))) }}'
+  - name: sent
+    gmail:
+      action: send_email
+      credential: gmail
+      to: "{{ steps.job.email }}"
+      subject: '{{ "Your visit from " & steps.settings.company & " - what was done" }}'
+      text: >-
+        {{ "Hi " & Coalesce(value.job.customer.first_name, "there") & "," & Char(10) & Char(10) &
+        "Thank you for having us today" & If(IsBlank(value.job.work_timestamps.completed_at), "", " (" &
+        format_time(parse_time(value.job.work_timestamps.completed_at), "%A %d %B", steps.settings.time_zone) & ")") & ". Here is what was found and done." & Char(10) & Char(10) &
+        "What was wrong" & Char(10) & steps.summary.json.wrong & Char(10) & Char(10) &
+        "What was done" & Char(10) & steps.summary.json.done & Char(10) & Char(10) &
+        If(IsBlank(Trim(Coalesce(steps.summary.json.watch, ""))), "", "What to keep an eye on" & Char(10) & steps.summary.json.watch & Char(10) & Char(10)) &
+        If(CountRows(Coalesce(steps.lines, [])) = 0, "", "Work and parts" & Char(10) &
+          Concat(steps.lines As l, "- " & l.name & If(Coalesce(l.quantity, 1) <> 1, " x " & l.quantity, "") & ": " & steps.settings.currency & fixed(Coalesce(l.amount, 0) / 100, 2), Char(10)) & Char(10)) &
+        "Total: " & steps.settings.currency & fixed(Coalesce(value.job.total_amount, 0) / 100, 2) &
+        If(Coalesce(value.job.outstanding_balance, 0) > 0, " (still to pay: " & steps.settings.currency & fixed(value.job.outstanding_balance / 100, 2) & ")", " (paid, thank you)") &
+        Char(10) & Char(10) & "Questions? Call us on " & steps.settings.phone & "." & Char(10) & Char(10) & steps.settings.company }}
+    retry: { attempts: 3, wait: 30s }
+  - name: noted
+    housecall_pro: { action: add_job_note, credential: housecall_pro, job_id: "{{ value.job.id }}", text: '{{ "Job summary emailed to " & steps.job.email & "." }}' }
+    retry: { attempts: 3, wait: 30s }

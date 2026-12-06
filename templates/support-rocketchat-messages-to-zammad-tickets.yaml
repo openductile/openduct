@@ -1,0 +1,72 @@
+format: 2
+name: Turn messages in a Rocket.Chat support channel into Zammad tickets
+description: >-
+  For help desks running Rocket.Chat and Zammad. Each new message in the support channel opens a Zammad ticket for
+  the person who wrote it (by their email; a customer not known yet is made), and the bot answers in the message's
+  thread with the ticket's number. Replies in that thread are added to the same ticket, so the conversation stays in
+  one place. The bot's own messages are passed over. Needs: a Rocket.Chat credential called chat (a bot user's id and
+  token), a Zammad credential called zammad, and a data table called chat_tickets (columns thread, ticket, number).
+category: Support
+trigger:
+  rocketchat: { when: new_channel_message, credential: chat, room_name: support }
+# What a test runs on: a message as Rocket.Chat gives it.
+sample:
+  _id: mSg8812
+  rid: GENERAL
+  msg: Our label printer stopped printing after the update this morning, the queue shows paused.
+  ts: "2026-12-03T08:12:40.511Z"
+  u: { _id: uR7k2, username: tomas.novak, name: Tomas Novak }
+steps:
+  - name: settings
+    set:
+      # Change these to your own.
+      bot: '{{ "support-bot" }}'
+      group: '{{ "Users" }}'
+  # Not the bot's own messages: its answers would open tickets of their own.
+  - where: "{{ u.username <> steps.settings.bot }}"
+  - name: in_thread
+    if:
+      when: "{{ Not(IsBlank(tmid)) }}"
+      then:
+        # A reply in a ticket's thread: added to that ticket.
+        - name: ticket
+          table: { name: chat_tickets, action: get, where: { thread: "{{ tmid }}" }, limit: 1 }
+        - name: follow_up
+          if:
+            when: "{{ CountRows(steps.ticket) > 0 }}"
+            then:
+              - name: article
+                zammad:
+                  action: add_article
+                  credential: zammad
+                  ticket_id: "{{ First(steps.ticket).ticket }}"
+                  body: '{{ u.name & " (" & u.username & "): " & msg }}'
+                  sender: Customer
+                  internal: false
+                retry: { attempts: 3, wait: 15s }
+      else:
+        - name: person
+          rocketchat: { action: get_user, credential: chat, user_id: "{{ u._id }}" }
+          retry: { attempts: 3, wait: 15s }
+        - name: open
+          zammad:
+            action: create_ticket
+            credential: zammad
+            group: "{{ steps.settings.group }}"
+            title: '{{ "[Chat] " & u.name & ": " & If(Len(msg) > 60, Left(msg, 57) & "...", msg) }}'
+            customer: '{{ Coalesce(First(steps.person.emails).address, u.username & "@chat.invalid") }}'
+            body: "{{ msg }}"
+          retry: { attempts: 3, wait: 15s }
+        - name: remember
+          table:
+            name: chat_tickets
+            action: insert
+            row: { thread: "{{ _id }}", ticket: "{{ steps.open.id }}", number: "{{ steps.open.number }}" }
+        - name: answer
+          rocketchat:
+            action: reply_in_thread
+            credential: chat
+            room_id: "{{ rid }}"
+            thread_id: "{{ _id }}"
+            text: '{{ "Thanks " & u.name & " - this is ticket #" & steps.open.number & ". Replies here are added to it." }}'
+          retry: { attempts: 3, wait: 15s }

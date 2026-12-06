@@ -1,0 +1,118 @@
+format: 2
+name: Answer sales questions in a chat from your decks and one-pagers in Google Drive, with the slide
+description: >-
+  A chat for your sales team, on a page of its own with a password. Each question is looked up in your sales
+  folder in Google Drive - decks in Google Slides, documents, and PDF one-pagers - and the files found are read
+  page by page (a deck's page is its slide). The passages closest to the question are picked here, and a model
+  answers from those only, with each source: the file, its slide or page, and a link. When nothing in the files
+  answers it, it says so rather than guessing. The model gets the question with email addresses and phone numbers
+  taken out. Needs: a Google Drive credential called drive, and an AI credential called model.
+category: Sales
+trigger:
+  chat:
+    texts:
+      title: Sales answers
+      welcome: Ask me about pricing, features, case studies or competitors - I answer from the sales folder.
+      placeholder: Your question
+    origins: []
+    # Set a password of your own: the chat answers from your internal files.
+    password: change-this-password
+    history: 6
+    stream: answer
+    limits: { message: 1500, per_session: 30, per_address: 60 }
+# What a test runs on: a message as this trigger gives it.
+sample:
+  message: What discount can we give on a three-year contract?
+  session: c81e728d9d4c2f636f067f89cc14862c
+  history: []
+  person: {}
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the sales folder's id (the end of its address in Drive), and how many files a
+      # question reads at most.
+      folder: '{{ "1SaLeSfOlDeR0123456789" }}'
+      files: "{{ 4 }}"
+  - name: question
+    javascript: |
+      const text = String(value.message || "").replace(/[\w.+-]+@[\w-]+(\.[\w-]+)+/g, "[email]")
+        .replace(/\+\d[\d\s().\/-]{7,}\d|\(\d{3}\)\s?\d{3}[\s.-]\d{4}|\b\d{3}[\s.-]\d{3}[\s.-]\d{4}\b/g, "[phone]").slice(0, 1500);
+      const stop = new Set("a an and are as at be by can do does for from has have how i if in is it its my of on or the to we what when where which who will with you your me am our any there this that many much could would should get give us".split(" "));
+      const words = [...new Set(text.toLowerCase().replace(/\[(email|phone)\]/g, " ").split(/[^\p{L}\p{N}]+/u).filter((w) => w.length > 2 && !stop.has(w)))];
+      // Drive's full-text search, any of the words, in the folder.
+      const esc = (w) => w.replace(/\\/g, "\\\\").replace(/'/g, "\\'");
+      const q = words.length ? "'" + steps.settings.folder + "' in parents and trashed = false and (" + words.slice(0, 6).map((w) => "fullText contains '" + esc(w) + "'").join(" or ") + ")" : "";
+      const history = (value.history || []).slice(-6).map((m) => ({ role: m.role, content: String(m.content || "").replace(/[\w.+-]+@[\w-]+(\.[\w-]+)+/g, "[email]").slice(0, 1500) }));
+      return { text, words, q, history };
+  - name: looked
+    if:
+      when: "{{ Not(IsBlank(steps.question.q)) }}"
+      then:
+        - name: found
+          google_drive: { action: find_files, credential: drive, q: "{{ steps.question.q }}" }
+          retry: { attempts: 2, wait: 10s }
+  - name: files
+    javascript: |
+      const google = { "application/vnd.google-apps.presentation": "Slide", "application/vnd.google-apps.document": "Page" };
+      return (steps.found || []).filter((f) => google[f.mimeType] || f.mimeType === "application/pdf").slice(0, steps.settings.files)
+        .map((f) => ({ id: f.id, name: f.name, url: f.webViewLink || "", export: !!google[f.mimeType], unit: google[f.mimeType] || "Page" }));
+  - name: read
+    for_each:
+      items: "{{ steps.files }}"
+      steps:
+        - name: file
+          if:
+            when: "{{ item.export }}"
+            then:
+              - name: exported
+                google_drive: { action: export_file, credential: drive, file_id: "{{ item.id }}" }
+                retry: { attempts: 2, wait: 10s }
+            else:
+              - name: downloaded
+                google_drive: { action: download_file, credential: drive, file_id: "{{ item.id }}" }
+                retry: { attempts: 2, wait: 10s }
+        - name: content
+          extract_file: { file: '{{ Coalesce(steps.exported, steps.downloaded) }}', format: pdf, by_page: true }
+          on_error: continue
+  - name: passages
+    javascript: |
+      const stem = (w) => w.slice(0, 5);
+      const q = new Set(steps.question.words.map(stem));
+      const words = (t) => new Set(t.toLowerCase().split(/[^\p{L}\p{N}]+/u).filter((w) => w.length > 2).map(stem));
+      const pieces = [];
+      (steps.read || []).forEach((r, i) => {
+        const f = steps.files[i];
+        ((r.content || {}).page_texts || []).forEach((page, p) => {
+          // A slide is one passage; a long page is cut at its blank lines.
+          const parts = f.unit === "Slide" ? [page] : page.split(/\n\s*\n/).reduce((acc, para) => {
+            if (acc.length && (acc[acc.length - 1] + "\n" + para).length < 1200) acc[acc.length - 1] += "\n" + para; else acc.push(para);
+            return acc;
+          }, []);
+          for (const text of parts.map((t) => t.trim()).filter((t) => t.length > 20)) pieces.push({ file: f.name, url: f.url, where: f.unit + " " + (p + 1), text: text.slice(0, 1500) });
+        });
+      });
+      return pieces.map((p) => ({ ...p, score: [...words(p.text)].filter((w) => q.has(w)).length }))
+        .filter((p) => p.score > 0).sort((a, b) => b.score - a.score).slice(0, 6).map((p, i) => ({ n: i + 1, ...p }));
+  - name: answer
+    ai:
+      credential: model
+      system: >-
+        You answer a salesperson's question using only the passages given from the sales team's decks and
+        documents, numbered. Answer in a few short sentences or points, and put the numbers of the passages you used
+        in brackets, like [2]. Never make up prices, discounts or claims. If the passages do not answer it, say
+        only: The sales files do not say. [none]
+      messages: "{{ steps.question.history }}"
+      prompt: '{{ If(CountRows(steps.passages) = 0, "(Nothing was found in the sales files.)", Concat(steps.passages, "Passage " & n & " (" & file & ", " & where & "):" & Char(10) & text, Char(10) & Char(10))) & Char(10) & Char(10) & "Question: " & steps.question.text }}'
+      temperature: 0
+      max_tokens: 600
+    retry: { attempts: 2, wait: 10s }
+  - name: reply
+    javascript: |
+      const said = String((steps.answer || {}).text || "").trim();
+      if (/\[none\]/i.test(said) || !(steps.passages || []).length) return { text: "The sales files do not say - ask your sales lead, and add the answer to the sales folder so it is found next time." };
+      const used = [...new Set([...said.matchAll(/\[(\d+)\]/g)].map((m) => Number(m[1])))];
+      const links = steps.passages.filter((p) => used.includes(p.n)).map((p) => "[" + p.n + "] " + p.file + ", " + p.where + (p.url ? ": " + p.url : ""));
+      return { text: said + (links.length ? "\n\n" + links.join("\n") : "") };
+  - name: respond
+    respond:
+      body: { text: "{{ steps.reply.text }}" }

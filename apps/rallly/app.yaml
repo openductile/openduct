@@ -1,0 +1,123 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Rallly: written by hand from its API reference (https://support.rallly.co/api-reference/introduction and the
+# OpenAPI description at https://api.rallly.co/v1/openapi, read 2026-12-04): a space API key as Authorization:
+# Bearer (Pro plan); GET and POST /v1/polls (status, cursor, limit; {data, nextCursor}), GET /v1/polls/{pollId},
+# /results ({data: {options: [{date or startTime, duration, votes: [{type, count}], score, isTopChoice}]}}),
+# /participants, POST /v1/polls/{pollId}/invites; errors {error: {code, message}}; webhooks (api-reference/webhooks,
+# /events and /security): made in Settings → Webhooks, signed in X-Rallly-Signature: t=<seconds>,v1=<hex
+# HMAC-SHA256 of "<t>.<body>">.
+format: 2
+app: rallly
+name: Rallly
+category: scheduling
+description: "Rallly scheduling polls: polls made, listed and read, their results (yes, if need be and no for each date or time) and participants, people invited by email, and a run for each response, close or chosen time."
+docs: https://support.rallly.co/api-reference/introduction
+hosts: [api.rallly.co]
+base_url: https://api.rallly.co/v1
+sign_in:
+  - id: rallly
+    label: A space's API key
+    fields:
+      - { name: api_key, label: "The space's API key (Settings → API keys, starting sk_)", secret: true }
+      - { name: webhook_secret, label: "The webhook's signing secret (for the trigger)", secret: true, optional: true }
+    headers: { Authorization: "Bearer {{ credential.api_key }}" }
+# Rallly refuses with {error: {code, message}}.
+error: "status >= 400 && type(value) == map && has(value.error) && type(value.error) == map && has(value.error.message) ? value.error.message : null"
+actions:
+  list_polls:
+    label: List polls
+    description: "The space's polls, newest first - all, or those open, closed, scheduled or canceled - each with its title, kind (date or time), options, participant count and links; up to 500."
+    method: GET
+    path: /polls
+    inputs:
+      - { name: status, label: "open, closed, scheduled or canceled (all when empty)" }
+    query: { status: "{{ input.status }}", limit: "100" }
+    items: value.data
+    next: "value.nextCursor == null ? null : {'cursor': value.nextCursor}"
+    max_pages: 5
+    output: &poll { id: text, title: text, description: text, location: text, kind: text, status: text, timeZone: text, participantCount: number, options: list, organizer: record, inviteUrl: text, adminUrl: text, createdAt: text, updatedAt: text }
+  get_poll:
+    label: Get a poll
+    description: "One poll by its id: title, kind, status, time zone, its options (dates, or start times with their length), organizer and links."
+    method: GET
+    path: "/polls/{{ input.poll_id }}"
+    inputs:
+      - &poll_id { name: poll_id, label: "The poll's id (as in its address)", required: true }
+    result: value.data
+    output: *poll
+  get_results:
+    label: Get a poll's results
+    description: "How each date or time of a poll did: the count of each answer (yes, ifNeedBe, no), a score to rank them by, and whether it is a top choice - without who answered what."
+    method: GET
+    path: "/polls/{{ input.poll_id }}/results"
+    inputs:
+      - *poll_id
+    result: value.data
+    output: { pollId: text, kind: text, status: text, participantCount: number, options: list, highScore: number }
+  list_participants:
+    label: List a poll's participants
+    description: "Everyone who answered a poll, oldest first: name, email address (when asked for) and the spans of time they can make."
+    method: GET
+    path: "/polls/{{ input.poll_id }}/participants"
+    inputs:
+      - *poll_id
+    items: value.data
+    output: { id: text, name: text, email: text, availability: list, createdAt: text }
+  create_poll:
+    label: Make a poll
+    description: "A new poll over whole days (date) or time slots (time), with a title, description, location and the organizer; gives its invite link."
+    write: true
+    method: POST
+    path: /polls
+    inputs:
+      - { name: title, label: Title, required: true }
+      - { name: kind, label: "date (whole days, by default) or time (time slots)" }
+      - { name: options, label: "The days (2027-03-01) or start times (2027-03-01T09:00:00), a list", kind: list, required: true }
+      - { name: duration, label: "For time slots: their length in minutes (15 to 1440)", kind: number }
+      - { name: time_zone, label: "For time slots: the time zone they are in, such as Europe/Berlin" }
+      - { name: description, label: Description }
+      - { name: location, label: Location }
+      - { name: organizer_email, label: "The organizer's email address (a member of the space; the owner when empty)" }
+    send: >-
+      {{ If(input.kind = "time",
+      { title: input.title, kind: "time", description: input.description, location: input.location,
+        timeZone: input.time_zone, duration: input.duration,
+        organizer: If(IsBlank(input.organizer_email), Blank(), { email: input.organizer_email }),
+        options: ForAll(input.options As o, { startTime: o }) },
+      { title: input.title, kind: "date", description: input.description, location: input.location,
+        organizer: If(IsBlank(input.organizer_email), Blank(), { email: input.organizer_email }),
+        options: ForAll(input.options As o, { date: o }) }) }}
+    result: value.data
+    output: *poll
+  invite:
+    label: Invite someone to a poll
+    description: "Invites one person to an open poll by email, with their name filled in; Rallly emails them a personal link (unless the space sends its own emails) and gives it back."
+    write: true
+    method: POST
+    path: "/polls/{{ input.poll_id }}/invites"
+    inputs:
+      - *poll_id
+      - { name: email, label: "Their email address", required: true }
+      - { name: name, label: "Their name" }
+    send: { email: "{{ input.email }}", name: "{{ input.name }}" }
+    result: value.data
+    output: { id: text, pollId: text, email: text, name: text, inviteUrl: text, createdAt: text }
+triggers:
+  poll_event:
+    label: A poll answered, closed or scheduled
+    description: >-
+      Each event a Rallly webhook sends - by default someone answering (poll.participant.created), a poll closing
+      (poll.closed) and the organizer picking a time (poll.scheduled); others when named. A run gets id, type,
+      createdAt and data: the poll's id (data.poll.id), the participant's (data.participant.id), and for
+      poll.scheduled the time chosen (data.event: start, end, allDay).
+    inputs:
+      - { name: events, label: "Which, separated by commas: poll.participant.created, poll.participant.updated, poll.closed, poll.scheduled, poll.created...", description: "poll.participant.created,poll.closed,poll.scheduled when empty" }
+    webhook:
+      signature: { header: x-rallly-signature, pairs: { signature: v1, time: t }, signed: "{time}.{body}", encoding: hex, tolerance: 5m }
+      secret: webhook_secret
+      id: value.id
+      only: "value.type in (input.events == null ? ['poll.participant.created', 'poll.closed', 'poll.scheduled'] : input.events.split(',').map(e, e.trim()))"
+      setup: >-
+        In Rallly, as the space owner: Settings → Webhooks → Add webhook, this address, the events the workflow
+        needs, then copy the signing secret (it is shown once) into the credential's webhook secret.

@@ -4,6 +4,7 @@
 # Written by hand from Ghost's Content API and webhook documentation (github.com/TryGhost/docs at 6eb8d8ca8fb4:
 # content-api*, webhooks.mdx) and, for the webhook signature, Ghost's own MIT-licensed source
 # (github.com/TryGhost/Ghost at 4131364b9648, ghost/core/server/services/webhooks/webhook-trigger.js).
+format: 2
 app: ghost
 name: Ghost
 category: publishing
@@ -29,8 +30,47 @@ sign_in:
       - { name: webhook_secret, label: "The webhooks' secret, for the trigger", secret: true, optional: true }
     query: { key: "{{ credential.content_key }}" }
     headers: { Accept-Version: v6.0 }
+  # The Admin API, to write: each request carries a token signed with the Admin API key (id:secret, the secret in
+  # hexadecimal), five minutes long, for /admin/.
+  - id: ghost_admin
+    label: An Admin API key (Ghost(Pro)), to write as well
+    base_url: 'https://{{ credential.site }}.ghost.io/ghost/api/admin'
+    fields:
+      - { name: site, label: "Your site's Ghost(Pro) name: the acme of acme.ghost.io" }
+      - { name: admin_key, label: "The Admin API key (a custom integration, in Settings, Integrations)", secret: true }
+    jwt: &admin_token
+      algorithm: HS256
+      key: '{{ If(IsBlank(credential.admin_key), Blank(), Split(credential.admin_key, ":")[1]) }}'
+      key_encoding: hex
+      header: { kid: '{{ If(IsBlank(credential.admin_key), Blank(), Split(credential.admin_key, ":")[0]) }}' }
+      claims: { aud: /admin/ }
+      lasts: 5m
+    headers: { Authorization: 'Ghost {{ credential.jwt }}', Accept-Version: v6.0 }
+  - id: ghost_admin_self_hosted
+    label: An Admin API key (your own Ghost), to write as well
+    fields:
+      - { name: url, label: "Your Ghost's Admin API address: your admin address and /ghost/api/admin (such as https://blog.example.com/ghost/api/admin)" }
+      - { name: admin_key, label: "The Admin API key (a custom integration, in Settings, Integrations)", secret: true }
+    jwt: *admin_token
+    headers: { Authorization: 'Ghost {{ credential.jwt }}', Accept-Version: v6.0 }
 error: value.errors[0].message
 actions:
+  create_post:
+    label: Create a post
+    description: >-
+      A new post from its title and its HTML, as a draft (the default) or published at once. Needs an Admin API key.
+    write: true
+    method: POST
+    path: /posts/
+    query: { source: html }
+    inputs:
+      - { name: title, label: The post's title, required: true }
+      - { name: html, label: "Its content, as HTML" }
+      - { name: status, label: "draft (the default) or published" }
+      - { name: tags, label: "Its tags: a list of their names", kind: list }
+    send: { posts: [{ title: '{{ input.title }}', html: '{{ input.html }}', status: '{{ input.status }}', tags: '{{ input.tags }}' }] }
+    result: value.posts[0]
+    output: { id: text, uuid: text, title: text, slug: text, status: text, url: text, created_at: text, updated_at: text, published_at: text }
   list_posts:
     label: List posts
     description: >-
@@ -52,7 +92,7 @@ actions:
     label: Get a post
     description: One published post, by its id or its slug.
     method: GET
-    path: "{{ has(input.slug) && input.slug != null ? '/posts/slug/' + input.slug + '/' : '/posts/' + input.id + '/' }}"
+    path: '{{ If(And(Not(IsMissing(input.slug)), (input.slug <> Blank())), If(IsBlank(input.slug), Blank(), ("/posts/slug/" & input.slug) & "/"), If(IsBlank(input.id), Blank(), ("/posts/" & input.id) & "/")) }}'
     inputs:
       - { name: id, label: "The post's id" }
       - { name: slug, label: "Or its slug (the end of its address)" }
@@ -77,7 +117,7 @@ actions:
     label: Get a page
     description: One published page, by its id or its slug.
     method: GET
-    path: "{{ has(input.slug) && input.slug != null ? '/pages/slug/' + input.slug + '/' : '/pages/' + input.id + '/' }}"
+    path: '{{ If(And(Not(IsMissing(input.slug)), (input.slug <> Blank())), If(IsBlank(input.slug), Blank(), ("/pages/slug/" & input.slug) & "/"), If(IsBlank(input.id), Blank(), ("/pages/" & input.id) & "/")) }}'
     inputs:
       - { name: id, label: "The page's id" }
       - { name: slug, label: "Or its slug" }
@@ -92,7 +132,7 @@ actions:
     path: /tags/
     inputs:
       - { name: with_counts, label: "With each tag's number of posts", kind: boolean }
-    query: { include: "{{ input.with_counts == true ? 'count.posts' : '' }}", limit: "100" }
+    query: { include: '{{ If(IsMissing(input.with_counts), Blank(), If((input.with_counts = true), "count.posts", "")) }}', limit: "100" }
     items: value.tags
     next: "value.meta.pagination.next == null ? null : {'page': value.meta.pagination.next}"
     output: &tag { id: text, name: text, slug: text, description: text, feature_image: text, visibility: text, url: text, count: record }
@@ -100,7 +140,7 @@ actions:
     label: Get a tag
     description: One tag, by its id or its slug.
     method: GET
-    path: "{{ has(input.slug) && input.slug != null ? '/tags/slug/' + input.slug + '/' : '/tags/' + input.id + '/' }}"
+    path: '{{ If(And(Not(IsMissing(input.slug)), (input.slug <> Blank())), If(IsBlank(input.slug), Blank(), ("/tags/slug/" & input.slug) & "/"), If(IsBlank(input.id), Blank(), ("/tags/" & input.id) & "/")) }}'
     inputs:
       - { name: id, label: "The tag's id" }
       - { name: slug, label: "Or its slug" }
@@ -113,7 +153,7 @@ actions:
     path: /authors/
     inputs:
       - { name: with_counts, label: "With each author's number of posts", kind: boolean }
-    query: { include: "{{ input.with_counts == true ? 'count.posts' : '' }}", limit: "100" }
+    query: { include: '{{ If(IsMissing(input.with_counts), Blank(), If((input.with_counts = true), "count.posts", "")) }}', limit: "100" }
     items: value.authors
     next: "value.meta.pagination.next == null ? null : {'page': value.meta.pagination.next}"
     output: &author { id: text, name: text, slug: text, profile_image: text, bio: text, website: text, location: text, url: text, count: record }
@@ -121,7 +161,7 @@ actions:
     label: Get an author
     description: One author, by their id or slug.
     method: GET
-    path: "{{ has(input.slug) && input.slug != null ? '/authors/slug/' + input.slug + '/' : '/authors/' + input.id + '/' }}"
+    path: '{{ If(And(Not(IsMissing(input.slug)), (input.slug <> Blank())), If(IsBlank(input.slug), Blank(), ("/authors/slug/" & input.slug) & "/"), If(IsBlank(input.id), Blank(), ("/authors/" & input.id) & "/")) }}'
     inputs:
       - { name: id, label: "The author's id" }
       - { name: slug, label: "Or their slug" }

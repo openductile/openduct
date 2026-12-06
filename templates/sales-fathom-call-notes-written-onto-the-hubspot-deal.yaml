@@ -1,0 +1,87 @@
+format: 2
+name: Sales call notes from Fathom written onto the HubSpot deal
+description: >-
+  After a sales call that Fathom recorded with someone from outside your company, a model reads what was said and
+  writes the customer's need, their budget, their timing and the agreed next step - each "not said" when it did not
+  come up - as a note on the deal Fathom matched the call to in HubSpot, with the call's date, its length and a link
+  to the recording. The salesperson's notes are done before the next meeting starts. Calls Fathom matched to no deal
+  are left alone. Only what was said goes to the model, each line marked as said by your side or theirs - no names,
+  and any email address or phone number in it masked. Needs: a Fathom credential called fathom (with Fathom's HubSpot
+  link turned on, so calls are matched to deals), an AI credential called model, and a HubSpot credential called
+  hubspot.
+category: Sales
+trigger:
+  fathom: { when: new_meeting, credential: fathom, with: "transcript, crm_matches", invitees: one_or_more_external }
+# What a test runs on: a call as the trigger gives it.
+sample:
+  recording_id: 123456789
+  title: Lighting for the spring shop refit
+  url: https://fathom.video/calls/123456789
+  created_at: "2026-12-03T15:01:30Z"
+  recording_start_time: "2026-12-03T14:01:12Z"
+  recording_end_time: "2026-12-03T14:38:40Z"
+  recorded_by: { name: Ana Example, email: ana@lumen.example, team: Sales, email_domain: lumen.example }
+  transcript:
+    - { speaker: { display_name: Ana Example, matched_calendar_invitee_email: ana@lumen.example }, text: "Thanks for making time. What made you look at new lighting now?", timestamp: "00:00:12" }
+    - { speaker: { display_name: Bo Example, matched_calendar_invitee_email: bo@harbourhome.example }, text: "We refit four shops in spring and the old spots are too warm and too dim.", timestamp: "00:00:20" }
+    - { speaker: { display_name: Bo Example, matched_calendar_invitee_email: bo@harbourhome.example }, text: "We have about 20,000 for it, and it has to be in before the end of February. Call me on +4915100000000.", timestamp: "00:03:05" }
+    - { speaker: { display_name: Ana Example, matched_calendar_invitee_email: ana@lumen.example }, text: "Then I will send a quote for the first shop by Friday and we walk through it next Tuesday.", timestamp: "00:31:40" }
+  crm_matches:
+    contacts: [{ name: Bo Example, email: bo@harbourhome.example, record_url: "https://app.hubspot.com/contacts/1234567/record/0-1/501" }]
+    companies: [{ name: Harbour Home, record_url: "https://app.hubspot.com/contacts/1234567/record/0-2/601" }]
+    deals: [{ name: Harbour Home spring refit, amount: 20000, record_url: "https://app.hubspot.com/contacts/1234567/record/0-3/9876543210" }]
+steps:
+  - name: settings
+    set:
+      # Change this to your own: the most characters of the call the model reads (about an hour's talk).
+      most: '{{ 40000 }}'
+  - name: call
+    set:
+      deal_id: '{{ regex_extract(Coalesce(First(Coalesce(value.crm_matches.deals, [])).record_url, ""), "([0-9]+)/?$", 1) }}'
+      own_domain: '{{ Lower(Coalesce(value.recorded_by.email_domain, regex_extract(Coalesce(value.recorded_by.email, ""), "@(.+)$", 1), "")) }}'
+      minutes: '{{ If(Or(IsBlank(value.recording_start_time), IsBlank(value.recording_end_time)), Blank(), diff_time(parse_time(value.recording_end_time), parse_time(value.recording_start_time), "minutes")) }}'
+  - where: '{{ And(Not(IsBlank(steps.call.deal_id)), CountRows(Coalesce(value.transcript, [])) > 0) }}'
+  - name: talk
+    set:
+      # Each line marked as said by your side or theirs; email addresses and phone numbers masked.
+      text: >-
+        {{ Left(Concat(value.transcript As l,
+        If(EndsWith(Lower(Coalesce(l.speaker.matched_calendar_invitee_email, "")), "@" & steps.call.own_domain), "Us: ", "Them: ") &
+        regex_replace(regex_replace(l.text, "[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+[.][A-Za-z]{2,}", "[email]"), "[+]?[0-9][0-9 ()./-]{7,}[0-9]", "[phone]"),
+        Char(10)), steps.settings.most) }}
+  - name: notes
+    ai:
+      credential: model
+      system: >-
+        You read a sales call between a seller ("Us") and a prospective customer ("Them") and write the deal notes a
+        salesperson keeps. Use only what was said in the call. need: what the customer wants solved, in one or two
+        sentences. budget: the amount or range they named, with its currency when said. timing: when they need it or
+        will decide. next_step: what was agreed to happen next, with its day when said. Write "not said" for anything
+        the call does not say. Plain sentences, no names.
+      prompt: '{{ "The call:" & Char(10) & steps.talk.text }}'
+      schema:
+        type: object
+        properties:
+          need: { type: string, maxLength: 400 }
+          budget: { type: string, maxLength: 200 }
+          timing: { type: string, maxLength: 200 }
+          next_step: { type: string, maxLength: 300 }
+        required: [need, budget, timing, next_step]
+      max_tokens: 600
+    retry: { attempts: 2, wait: 30s }
+  - name: on_deal
+    hubspot:
+      action: add_note
+      credential: hubspot
+      deal_id: "{{ steps.call.deal_id }}"
+      at: "{{ Coalesce(value.recording_start_time, value.created_at) }}"
+      body: >-
+        {{ "<p><strong>Call notes: " & htmlencode(Coalesce(value.title, "sales call")) & "</strong> - " &
+        format_time(parse_time(Coalesce(value.recording_start_time, value.created_at)), "%Y-%m-%d") &
+        If(IsBlank(steps.call.minutes), "", ", " & Text(Round(steps.call.minutes, 0), "0") & " minutes") & "</p>" &
+        "<p><strong>Need:</strong> " & htmlencode(steps.notes.json.need) & "</p>" &
+        "<p><strong>Budget:</strong> " & htmlencode(steps.notes.json.budget) & "</p>" &
+        "<p><strong>Timing:</strong> " & htmlencode(steps.notes.json.timing) & "</p>" &
+        "<p><strong>Next step:</strong> " & htmlencode(steps.notes.json.next_step) & "</p>" &
+        "<p><a href=""" & value.url & """>The recording in Fathom</a></p>" }}
+    retry: { attempts: 3, wait: 30s }

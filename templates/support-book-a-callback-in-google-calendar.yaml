@@ -1,3 +1,4 @@
+format: 2
 name: Book a customer callback in your support calendar
 description: >-
   Your chatbot or site calls this workflow (with its token) - or an AI assistant calls it as a tool through the
@@ -27,7 +28,9 @@ sample:
   topic: Moving my subscription to the annual plan
   preferred: afternoon
 steps:
-  - where: has(value.email) && value.email.contains('@') && has(value.phone) && value.phone != ''
+  - where: >-
+      {{ And(Not(IsMissing(value.email)), contains(value.email, "@"), Not(IsMissing(value.phone)), value.phone <>
+      "") }}
   - name: now
     datetime: { timezone: America/New_York }
   - name: busy
@@ -37,7 +40,7 @@ steps:
       # The support team's calendar: its id, from the calendar's settings.
       calendar_id: support-callbacks@example.com
       from: "{{ steps.now.utc }}"
-      to: "{{ string(timestamp(steps.now.utc) + duration('168h')) }}"
+      to: '{{ Text(DateAdd(DateTimeValue(steps.now.utc), 168, "hours")) }}'
     retry: { attempts: 3, wait: 15s }
   # The first free half hour: weekdays, 9:00 to 17:00 on the calendar's clock, two hours ahead at least.
   - name: slot
@@ -64,18 +67,18 @@ steps:
         if (prefer === "afternoon" && h < LUNCH) continue;
         const end = t + MINUTES * 60e3;
         if (busy.some(([s, e]) => s < end && e > t)) continue;
-        const stamp = d => `${d.getUTCFullYear()}-${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())}T${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())}:00${offset}`;
+        const stamp = d => d.getUTCFullYear() + "-" + pad(d.getUTCMonth() + 1) + "-" + pad(d.getUTCDate()) + "T" + pad(d.getUTCHours()) + ":" + pad(d.getUTCMinutes()) + ":00" + offset;
         const localEnd = new Date(end + offsetMin * 60e3);
         found = {
           start: stamp(local),
           end: stamp(localEnd),
-          text: `${DAYS[day]} ${local.getUTCDate()}/${local.getUTCMonth() + 1} at ${pad(h)}:${pad(local.getUTCMinutes())} (UTC${offset})`,
+          text: DAYS[day] + " " + local.getUTCDate() + "/" + (local.getUTCMonth() + 1) + " at " + pad(h) + ":" + pad(local.getUTCMinutes()) + " (UTC" + offset + ")",
         };
       }
       return found ? { ok: true, ...found } : { ok: false };
   - name: none_free
     if:
-      when: "!steps.slot.ok"
+      when: '{{ Not(steps.slot.ok) }}'
       then:
         - respond:
             status: 200

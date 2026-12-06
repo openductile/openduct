@@ -1,0 +1,69 @@
+format: 2
+name: Your best Pinterest pins each month, with saves and clicks
+description: >-
+  On the 3rd of each month, your ten best pins of the month before - the ones people saved most - go into a Google
+  Sheet, one row each: the month, the pin's title, its saves, views, pin clicks and clicks through to your site, the
+  pin's address and the page it leads to, with a row of totals under them. Month after month the sheet shows which
+  products and ideas keep pulling people in, so you know what to pin more of. Pinterest gives these numbers for
+  business accounts. Nothing is sent to a model. Needs: a Pinterest sign-in called pinterest (a business account) and
+  a Google Sheets sign-in called sheets. Make the sheet first, with the header Month, Pin, Saves, Views, Pin clicks,
+  Clicks to site, Pin address, Leads to.
+category: Marketing
+trigger:
+  schedule: { every: month, on: [3], at: "08:00", timezone: Europe/London }
+sample:
+  scheduled_at: "2026-12-03T08:00:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the spreadsheet (its id is in its address), its sheet, how many pins, and what
+      # "best" means: SAVE, ENGAGEMENT, IMPRESSION, PIN_CLICK or OUTBOUND_CLICK.
+      spreadsheet: '{{ "your-spreadsheet-id" }}'
+      sheet: '{{ "Top pins" }}'
+      how_many: "{{ 10 }}"
+      best_by: '{{ "SAVE" }}'
+  - name: last_month
+    set:
+      # The month before this one: its first and its last day.
+      last_day: '{{ format_time(add_time(parse_time(format_time(Now(), "%Y-%m-01")), -1, "days"), "%Y-%m-%d") }}'
+  - name: period
+    set:
+      first_day: '{{ Left(steps.last_month.last_day, 8) & "01" }}'
+      month: "{{ Left(steps.last_month.last_day, 7) }}"
+  - name: top
+    pinterest:
+      action: top_pins
+      credential: pinterest
+      start_date: "{{ steps.period.first_day }}"
+      end_date: "{{ steps.last_month.last_day }}"
+      sort_by: "{{ steps.settings.best_by }}"
+      how_many: "{{ steps.settings.how_many }}"
+    retry: { attempts: 3, wait: 30s }
+  - where: "{{ CountRows(Coalesce(steps.top, [])) > 0 }}"
+  - name: each_pin
+    for_each:
+      items: "{{ steps.top }}"
+      steps:
+        - name: pin
+          pinterest: { action: get_pin, credential: pinterest, pin_id: "{{ item.pin_id }}" }
+          retry: { attempts: 3, wait: 30s }
+          on_error: continue
+        - name: line
+          set:
+            row: >-
+              {{ [steps.period.month, Coalesce(steps.pin.title, "(no title)"), item.saves, item.impressions, item.pin_clicks,
+                  item.outbound_clicks, item.link, Coalesce(steps.pin.link, "")] }}
+  - name: totals
+    set:
+      row: >-
+        {{ [steps.period.month, "Total of these " & CountRows(steps.top),
+            Sum(ForAll(steps.top As p, p.saves)), Sum(ForAll(steps.top As p, p.impressions)),
+            Sum(ForAll(steps.top As p, p.pin_clicks)), Sum(ForAll(steps.top As p, p.outbound_clicks)), "", ""] }}
+  - name: rows
+    google_sheets:
+      action: add_rows
+      credential: sheets
+      spreadsheet_id: "{{ steps.settings.spreadsheet }}"
+      sheet: "{{ steps.settings.sheet }}"
+      rows: "{{ Flatten([ForAll(steps.each_pin As e, e.line.row), [steps.totals.row]]) }}"
+    retry: { attempts: 3, wait: 30s }

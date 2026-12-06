@@ -1,0 +1,97 @@
+format: 2
+name: The nearest free technician for each new emergency job
+description: >-
+  When an Urgent job is booked in ServiceTitan - no heat, a burst pipe - the technicians you list are checked: those
+  already on a dispatched or working appointment, or with one starting within the next hour and a half, are busy. For
+  the others, Google Maps works out the drive from each one's base to the job's address in today's traffic, and a
+  note pinned to the top of the job names the nearest free technician and the drive time, then the next ones, and who
+  is busy. The dispatcher assigns the right person at a glance instead of phoning round. When nobody is free, the note
+  says so. Nothing is sent to a model. Needs: a ServiceTitan credential called servicetitan, and a Google Maps
+  credential called google_maps.
+category: Operations
+trigger:
+  servicetitan: { when: new_job, credential: servicetitan, priority: Urgent }
+# What a test runs on: a job as the trigger gives it.
+sample:
+  id: 61200009
+  jobNumber: "61200009"
+  customerId: 3300001
+  locationId: 3300002
+  jobStatus: Scheduled
+  priority: Urgent
+  jobTypeId: 410
+  createdOn: "2026-12-04T14:02:00Z"
+  summary: No heat, the furnace does not start.
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the technicians who take emergencies, each with their ServiceTitan id and the
+      # address they start from, and how many minutes ahead a scheduled appointment makes someone busy.
+      technicians: >-
+        {{ [ { id: 4400001, name: "Bo Jensen", base: "4 Quay Street, Harbourton, CA" },
+             { id: 4400002, name: "Cy Moreno", base: "18 Mill Road, Harbourton, CA" },
+             { id: 4400003, name: "Dee Park", base: "2 Station Lane, Bayside, CA" } ] }}
+      busy_within_minutes: "{{ 90 }}"
+  - name: location
+    servicetitan: { action: get_location, credential: servicetitan, location_id: "{{ locationId }}" }
+    retry: { attempts: 3, wait: 30s }
+  - name: job_address
+    set:
+      text: >-
+        {{ Concat(Filter([steps.location.address.street, steps.location.address.unit, steps.location.address.city,
+          Trim(Coalesce(steps.location.address.state, "") & " " & Coalesce(steps.location.address.zip, ""))] As p, Not(IsBlank(p))), Value, ", ") }}
+  - where: '{{ Not(IsBlank(steps.job_address.text)) }}'
+  - name: appointments
+    servicetitan:
+      action: list_appointments
+      credential: servicetitan
+      starts_since: '{{ format_time(add_time(Now(), -12, "hours"), "%Y-%m-%dT%H:%M:%SZ") }}'
+      starts_before: '{{ format_time(add_time(Now(), steps.settings.busy_within_minutes, "minutes"), "%Y-%m-%dT%H:%M:%SZ") }}'
+    retry: { attempts: 3, wait: 30s }
+  - name: busy_appointments
+    set:
+      ids: >-
+        {{ ForAll(Filter(Coalesce(steps.appointments, []) As a,
+          Or(a.status in ["Dispatched", "Working"], And(a.status = "Scheduled", parse_time(a.end) > Now()))) As a, Text(a.id)) }}
+  - name: on_them
+    if:
+      when: "{{ CountRows(steps.busy_appointments.ids) > 0 }}"
+      then:
+        - name: assignments
+          servicetitan: { action: list_assignments, credential: servicetitan, appointment_ids: '{{ Concat(steps.busy_appointments.ids, Value, ",") }}' }
+          retry: { attempts: 3, wait: 30s }
+  - name: who
+    set:
+      busy: "{{ ForAll(Filter(Coalesce(steps.assignments, []) As b, b.active <> false) As b, b.technicianId) }}"
+  - name: team
+    set:
+      free: "{{ Filter(steps.settings.technicians As t, Not(t.id in steps.who.busy)) }}"
+      busy_names: "{{ Concat(Filter(steps.settings.technicians As t, t.id in steps.who.busy), name, \", \") }}"
+  - name: anyone
+    if:
+      when: "{{ CountRows(steps.team.free) > 0 }}"
+      then:
+        - name: drives
+          google_maps:
+            action: drive_times
+            credential: google_maps
+            origins: "{{ ForAll(steps.team.free As t, t.base) }}"
+            destinations: "{{ [steps.job_address.text] }}"
+            traffic: TRAFFIC_AWARE
+          retry: { attempts: 3, wait: 30s }
+        - name: ranked
+          set:
+            list: >-
+              {{ Sort(ForAll(Filter(Coalesce(steps.drives, []) As d, d.found) As d,
+                { name: Index(steps.team.free, d.origin_index + 1).name, minutes: d.duration_minutes }) As r, r.minutes) }}
+  - name: note
+    set:
+      text: >-
+        {{ If(CountRows(Coalesce(steps.ranked.list, [])) = 0,
+          "No technician on the emergency list is free now" & If(IsBlank(steps.team.busy_names), ".", " (busy: " & steps.team.busy_names & ")."),
+          "Nearest free technician: " & First(steps.ranked.list).name & ", " & First(steps.ranked.list).minutes & " min drive to " & steps.job_address.text & "." &
+          If(CountRows(steps.ranked.list) > 1, " Then: " & Concat(LastN(steps.ranked.list, CountRows(steps.ranked.list) - 1) As r, r.name & " " & r.minutes & " min", ", ") & ".", "") &
+          If(IsBlank(steps.team.busy_names), "", " Busy: " & steps.team.busy_names & ".")) }}
+  - name: pinned
+    servicetitan: { action: add_job_note, credential: servicetitan, job_id: "{{ id }}", text: "{{ steps.note.text }}", pin: true }
+    retry: { attempts: 3, wait: 30s }

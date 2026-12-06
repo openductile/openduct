@@ -1,0 +1,130 @@
+format: 2
+name: Answer LINE customers in polite Japanese from your FAQ and their Shopify order
+description: >-
+  Each message to your LINE Official Account is answered in polite Japanese within seconds: questions about
+  delivery, returns or opening hours from your FAQ - a Google Sheet your staff keeps - and "where is my order?" from
+  the order in Shopify, with its delivery status, carrier and tracking link. An order's status is only given once
+  the customer has written the order number and the email address it was placed with, and the two match; otherwise
+  they are asked for them, politely. When the FAQ does not cover the question, the model is unsure, or the customer
+  asks for a person, the customer is told staff will answer here, and your staff's LINE group gets the question. To
+  the model go the message, with email addresses and phone numbers hidden, the FAQ, and for a matched order only its
+  number, delivery status and carrier - never the customer's name, email or address. Needs: a LINE credential called
+  line (your Official Account, with its webhook, added to your staff's group), a Shopify credential called shopify, a
+  Google Sheets sign-in called sheets with a sheet named FAQ (question, answer), and an AI credential called model.
+category: Support
+trigger:
+  line: { when: message_received, credential: line }
+# What a test runs on: a message as LINE sends it.
+sample:
+  type: message
+  message: { type: text, id: "468789577898262531", text: "注文番号1042の配送状況を教えてください。メールは ana@shop.example です。" }
+  timestamp: 1796461200000
+  source: { type: user, userId: U8189cf6745fc0d808977bdb0b9f22995 }
+  replyToken: 38ef843bde154d9b91c21320ffd17a0f
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the FAQ sheet, your staff's LINE group, and how sure the model must be.
+      spreadsheet: '{{ "your-spreadsheet-id" }}'
+      staff_group: '{{ "C4af4980629d2c3a1b0a4f1e2d3c4b5a6" }}'
+      sure_enough: "{{ 0.6 }}"
+      # Words that mean "a person, please".
+      ask_person: '{{ ["担当者", "スタッフ", "人と話", "電話で", "オペレーター", "human", "staff"] }}'
+  # The event's message is value.message: a bare "message" is another thing in a formula.
+  - where: '{{ And(value.source.type = "user", value.message.type = "text") }}'
+  # An order number (written with 注文, # or order) and an email, as the customer wrote them (full-width digits too).
+  - name: given
+    set:
+      number: >-
+        {{ With({ t: Substitute(Substitute(Substitute(Substitute(Substitute(Substitute(Substitute(Substitute(Substitute(Substitute(
+        value.message.text, "０", "0"), "１", "1"), "２", "2"), "３", "3"), "４", "4"), "５", "5"), "６", "6"), "７", "7"), "８", "8"), "９", "9") },
+        Coalesce(regex_extract(t, "(?i)(?:注文|#|＃|order|オーダー)\s*(?:番号|no\.?)?\s*[:：は]?\s*([0-9]{3,10})", 1), regex_extract(t, "([0-9]{3,10})\s*の?\s*注文", 1))) }}
+      email: '{{ Lower(regex_extract(value.message.text, "[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+[.][A-Za-z]{2,}")) }}'
+  - name: order
+    if:
+      when: "{{ Not(IsBlank(steps.given.number)) }}"
+      then:
+        - name: found
+          shopify: { action: find_orders, credential: shopify, search: '{{ "name:" & steps.given.number }}', limit: 1 }
+          retry: { attempts: 2, wait: 5s }
+          on_error: continue
+  # Only an order whose email the customer gave: nobody learns about another person's order.
+  - name: checked
+    set:
+      order: "{{ First(Coalesce(steps.found, [])) }}"
+      matches: >-
+        {{ And(Not(IsBlank(steps.given.email)), Not(IsBlank(First(Coalesce(steps.found, [])).email)),
+        Lower(Coalesce(First(Coalesce(steps.found, [])).email, "")) = steps.given.email) }}
+  - name: facts
+    set:
+      order: >-
+        {{ If(steps.checked.matches,
+        { order: steps.checked.order.name, status: steps.checked.order.displayFulfillmentStatus,
+          carrier: Coalesce(First(First(Coalesce(steps.checked.order.fulfillments, [])).trackingInfo).company, ""),
+          cancelled: Not(IsBlank(steps.checked.order.cancelledAt)) }, Blank()) }}
+      tracking: '{{ If(steps.checked.matches, First(First(Coalesce(steps.checked.order.fulfillments, [])).trackingInfo).url, Blank()) }}'
+      asked_about_order: "{{ Not(IsBlank(steps.given.number)) }}"
+  - name: faq
+    google_sheets: { action: read_rows, credential: sheets, spreadsheet_id: "{{ steps.settings.spreadsheet }}", range: "FAQ!A2:B300" }
+    retry: { attempts: 2, wait: 5s }
+  - name: masked
+    set:
+      text: >-
+        {{ regex_replace(regex_replace(value.message.text, "[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+[.][A-Za-z]{2,}", "[email]"),
+        "[+＋]?[0-9０-９][0-9０-９ ()\-－]{7,}[0-9０-９]", "[phone]") }}
+  - name: answer
+    ai:
+      credential: model
+      system: >-
+        あなたはオンラインショップのLINE公式アカウントで、お客様に丁寧な日本語(です・ます調、敬語)でお答えします。
+        使ってよいのは、与えられたFAQと注文情報だけです。推測で答えないでください。注文番号が書かれていても注文情報が
+        ない場合は、ご注文時のメールアドレスと注文番号を一緒に送っていただくよう、丁寧にお願いしてください。
+        配送状況の値: FULFILLED=発送済み、UNFULFILLED=未発送、PARTIALLY_FULFILLED=一部発送済み、IN_PROGRESS=準備中、
+        ON_HOLD=保留中。5文以内。FAQと注文情報で答えられない場合は confidence を低くしてください。
+        confidence: 0から1、FAQや注文情報で正確に答えられている確かさ。
+      prompt: >-
+        {{ "FAQ:" & Char(10) & Concat(ForAll(Coalesce(steps.faq, []) As r, "Q: " & Index(r, 1) & Char(10) & "A: " & Index(r, 2)), Value, Char(10) & Char(10)) &
+        Char(10) & Char(10) & "注文情報: " & If(IsBlank(steps.facts.order), If(steps.facts.asked_about_order, "(確認できていません)", "(なし)"),
+        "注文 " & steps.facts.order.order & ", 配送状況 " & steps.facts.order.status & If(steps.facts.order.cancelled, ", キャンセル済み", "") &
+        If(steps.facts.order.carrier = "", "", ", 配送業者 " & steps.facts.order.carrier)) &
+        Char(10) & Char(10) & "お客様: " & steps.masked.text }}
+      schema:
+        type: object
+        properties:
+          reply: { type: string, maxLength: 1500 }
+          confidence: { type: number, minimum: 0, maximum: 1 }
+        required: [reply, confidence]
+      max_tokens: 600
+    retry: { attempts: 2, wait: 5s }
+    on_error: continue
+  - name: decide
+    set:
+      # A question about an order not yet matched is answered (the customer is asked for the email), not handed over.
+      handover: >-
+        {{ Or(Not(IsBlank(steps.answer.error)),
+        And(Coalesce(steps.answer.json.confidence, 0) < steps.settings.sure_enough, Not(And(steps.facts.asked_about_order, IsBlank(steps.facts.order)))),
+        CountRows(Filter(steps.settings.ask_person, contains(Lower(value.message.text), Lower(Value)))) > 0) }}
+  - name: replied
+    line:
+      action: reply
+      credential: line
+      reply_token: "{{ value.replyToken }}"
+      text: >-
+        {{ If(steps.decide.handover, "お問い合わせありがとうございます。担当者よりこちらでご連絡いたしますので、少々お待ちください。",
+        If(And(steps.facts.asked_about_order, IsBlank(steps.facts.order), IsBlank(steps.answer.json.reply)),
+        "お問い合わせありがとうございます。ご注文の確認のため、注文番号とご注文時のメールアドレスを一緒にお送りください。",
+        Left(steps.answer.json.reply, 1500) & If(IsBlank(steps.facts.tracking), "", Char(10) & "配送状況はこちらからご確認いただけます: " & steps.facts.tracking))) }}
+    retry: { attempts: 2, wait: 2s }
+  - name: staff
+    if:
+      when: "{{ steps.decide.handover }}"
+      then:
+        - name: told
+          line:
+            action: send_message
+            credential: line
+            to: "{{ steps.settings.staff_group }}"
+            text: >-
+              {{ "LINEのお客様が担当者の対応を待っています(LINE公式アカウントのチャットでご返信ください):" & Char(10) & Left(value.message.text, 800) &
+              If(steps.checked.matches, Char(10) & "注文: " & steps.checked.order.name, "") }}
+          retry: { attempts: 3, wait: 15s }

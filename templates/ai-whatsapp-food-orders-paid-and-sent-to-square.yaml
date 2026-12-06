@@ -1,0 +1,124 @@
+format: 2
+name: A WhatsApp assistant that takes food orders and sends them to the kitchen
+description: >-
+  Customers order by WhatsApp in their own words - "two oat flat whites and a salmon bagel, no dill" - and an
+  assistant answers from your Square menu, with its real prices: it asks what is missing, suggests what goes with
+  it, and reads the order back. When the customer says yes, Square prices the order and the customer gets a link to
+  pay; once paid, the order shows in your Square orders as a pickup with their name, for the kitchen to prepare.
+  Items are only ever taken from your menu, by their id, and the same message never makes two orders. Only the
+  messages' text goes to the model, never the customer's number or name. Needs: a WhatsApp credential called
+  whatsapp, a Square credential called square, and an AI credential called model.
+category: AI
+trigger:
+  whatsapp: { when: new_message, credential: whatsapp }
+# What a test runs on: a message as the trigger gives it.
+sample:
+  from: "4915100000000"
+  name: Lena
+  phone_number_id: "109876543210"
+  message:
+    id: wamid.HBgNNDkxNTEwMDAwMDAwMBUCABIYFjNFQjBDNUE
+    from: "4915100000000"
+    timestamp: "1796378400"
+    type: text
+    text: { body: "Hi! Two flat whites with oat milk and a salmon bagel without dill please. Yes that's all, for pickup." }
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the Square location orders are for, your shop's name, and minutes to prepare.
+      location: '{{ "L8Q2X0EXAMPLE" }}'
+      shop_name: '{{ "Harbour Cafe" }}'
+      ready_in: "{{ 15 }}"
+  # Only text: a picture or a voice note gets a short answer.
+  - name: kind
+    if:
+      when: '{{ value.message.type <> "text" }}'
+      then:
+        - name: not_text
+          whatsapp:
+            action: send
+            credential: whatsapp
+            to: "{{ from }}"
+            text: Thanks! Please write your order as a message - what you would like and how many.
+          retry: { attempts: 3, wait: 10s }
+        - stop: {}
+  - name: menu
+    square: { action: list_catalog, credential: square }
+    retry: { attempts: 3, wait: 30s }
+  - name: menu_list
+    set:
+      items: >-
+        {{ Flatten(ForAll(Coalesce(steps.menu, []) As i, ForAll(Coalesce(i.item_data.variations, []) As v,
+        { id: v.id, name: i.item_data.name & If(Or(IsBlank(v.item_variation_data.name), v.item_variation_data.name = "Regular"), "", " - " & v.item_variation_data.name),
+        price: Coalesce(v.item_variation_data.price_money.amount, 0) / 100, currency: v.item_variation_data.price_money.currency }))) }}
+  - name: menu_text
+    set:
+      lines: '{{ Concat(steps.menu_list.items, id & " | " & name & " | " & Text(price, "0.00") & " " & currency, Char(10)) }}'
+      ids: "{{ ForAll(steps.menu_list.items As m, m.id) }}"
+  - name: agent
+    agent:
+      credential: model
+      instructions: >-
+        {{ "You take pickup orders for " & steps.settings.shop_name & " on WhatsApp, in the customer's language, in two
+        or three short sentences. Only what is on the menu below (id | name | price): never another item, never another
+        price. Ask about anything unclear (which size, how many). When the order is complete, read it back with the
+        total and ask the customer to confirm; set confirmed to true only when they have clearly said yes to the order as
+        read back. items always holds the whole order so far, by the menu's ids. After a confirmed order, a new message
+        starts a new order." & Char(10) & "Menu:" & Char(10) & steps.menu_text.lines }}
+      input: "{{ value.message.text.body }}"
+      memory: { key: "{{ from }}", window: 20, forget_after: 3h }
+      output:
+        schema:
+          type: object
+          properties:
+            reply: { type: string, maxLength: 800 }
+            items:
+              type: array
+              items:
+                type: object
+                properties: { id: { type: string }, quantity: { type: integer, minimum: 1, maximum: 50 }, note: { type: string, maxLength: 120 } }
+                required: [id, quantity]
+            confirmed: { type: boolean }
+          required: [reply, items, confirmed]
+      max_turns: 2
+    retry: { attempts: 2, wait: 10s }
+  # Only items on the menu, by their id.
+  - name: order
+    set:
+      lines: >-
+        {{ ForAll(Filter(Coalesce(steps.agent.json.items, []), id in steps.menu_text.ids) As l,
+        { variation_id: l.id, quantity: l.quantity, note: Coalesce(l.note, "") }) }}
+  - name: ready
+    if:
+      when: "{{ And(Coalesce(steps.agent.json.confirmed, false), CountRows(steps.order.lines) > 0) }}"
+      then:
+        - name: link
+          square:
+            action: create_payment_link
+            credential: square
+            location_id: "{{ steps.settings.location }}"
+            lines: "{{ steps.order.lines }}"
+            name: '{{ Coalesce(name, "WhatsApp customer") }}'
+            phone: '{{ "+" & from }}'
+            note: Ordered on WhatsApp
+            ready_in: "{{ steps.settings.ready_in }}"
+            reference: '{{ "WA-" & Right(value.message.id, 8) }}'
+            idempotency_key: '{{ "wa-" & Left(sha256(value.message.id), 40) }}'
+          retry: { attempts: 3, wait: 15s }
+        - name: pay
+          whatsapp:
+            action: send
+            credential: whatsapp
+            to: "{{ from }}"
+            text: >-
+              {{ steps.agent.json.reply & Char(10) & Char(10) & "Total: " & Text(Coalesce(steps.link.total.amount, 0) / 100, "0.00") & " " &
+              Coalesce(steps.link.total.currency, "") & Char(10) & "Pay here and your order goes to the kitchen: " & steps.link.url }}
+          retry: { attempts: 3, wait: 10s }
+      else:
+        - name: answer
+          whatsapp:
+            action: send
+            credential: whatsapp
+            to: "{{ from }}"
+            text: '{{ Coalesce(steps.agent.json.reply, "Sorry, something went wrong on our side - please send your order again.") }}'
+          retry: { attempts: 3, wait: 10s }

@@ -1,0 +1,280 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Drift: written by hand from Drift's developer documentation, https://devdocs.drift.com/docs (read 2026-11-28;
+# Drift publishes no API description file).
+format: 2
+app: drift
+name: Drift
+category: messaging
+description: >-
+  Chat conversations, contacts and accounts in Drift: conversations read and answered, contacts found, added and
+  changed, and workflows started by a new chat message, a new conversation or a visitor who gives an email.
+docs: https://devdocs.drift.com/docs/using-drift-apis
+hosts: [driftapi.com, api.drift.com]
+base_url: https://driftapi.com
+sign_in:
+  - id: drift
+    label: "An access token of your own Drift app"
+    fields:
+      - { name: token, label: "The access token (dev.drift.com, your app, Install App to Drift)", secret: true }
+      - { name: verification_token, label: "The app's verification token (App Credentials), for triggers", secret: true, optional: true }
+    headers: { Authorization: 'Bearer {{ credential.token }}' }
+  - id: drift_oauth
+    label: Sign in with Drift
+    oauth2:
+      authorize: https://dev.drift.com/authorize
+      token: https://driftapi.com/oauth2/token
+      scopes: []
+    headers: { Authorization: 'Bearer {{ credential.access_token }}' }
+actions:
+  get_contact:
+    label: Look up a contact
+    description: "One contact, by id: its email, name and every other attribute."
+    method: GET
+    path: '/contacts/{{ input.contact_id }}'
+    inputs:
+      - { name: contact_id, label: "The contact's id", required: true }
+    result: value.data
+    output: &contact { id: number, createdAt: number, attributes: record }
+  find_contacts:
+    label: Find contacts by email
+    description: "The contacts with this email (more than one may share it)."
+    method: GET
+    path: /contacts
+    inputs:
+      - { name: email, label: Email, required: true }
+      - { name: limit, label: "How many at most", kind: number }
+    query: { email: '{{ input.email }}', limit: '{{ input.limit }}' }
+    result: value.data
+    output: *contact
+  create_contact:
+    label: Add a contact
+    description: "A new contact, by email, with a name and a phone (Change a contact sets other attributes). Drift refuses an email it has, unless an id of your own is given."
+    write: true
+    method: POST
+    path: /contacts
+    inputs:
+      - { name: email, label: Email, required: true }
+      - { name: name, label: Name }
+      - { name: phone, label: Phone }
+      - { name: external_id, label: "An id of your own for the contact (hard to guess)" }
+    send:
+      attributes:
+        email: '{{ input.email }}'
+        name: '{{ input.name }}'
+        phone: '{{ input.phone }}'
+        externalId: '{{ input.external_id }}'
+    result: value.data
+    output: *contact
+  update_contact:
+    label: Change a contact
+    description: "Changes the attributes given of a contact; the others stay. An attribute Drift does not have yet is added."
+    write: true
+    method: PATCH
+    path: '/contacts/{{ input.contact_id }}'
+    inputs:
+      - { name: contact_id, label: "The contact's id", required: true }
+      - { name: attributes, label: "The attributes to change, by name (email, name, phone, or your own)", required: true, kind: record }
+    send: { attributes: '{{ input.attributes }}' }
+    result: value.data
+    output: *contact
+  delete_contact:
+    label: Delete a contact
+    description: "Takes a contact out of your Drift contacts (not the full removal privacy law asks for, which Drift does apart)."
+    write: true
+    method: DELETE
+    path: '/contacts/{{ input.contact_id }}'
+    inputs:
+      - { name: contact_id, label: "The contact's id", required: true }
+    output: { result: text, ok: boolean }
+  add_timeline_event:
+    label: Add an event to a contact's timeline
+    description: "Notes something that happened - an order, a sign-up - on a contact's timeline in Drift."
+    write: true
+    method: POST
+    path: /contacts/timeline
+    inputs:
+      - { name: contact_id, label: "The contact's id", required: true, kind: number }
+      - { name: event, label: "What happened, such as Order placed (Shop)", required: true }
+      - { name: created_at, label: "When, in milliseconds since 1970 (now when empty)", kind: number }
+    send: { contactId: '{{ input.contact_id }}', event: '{{ input.event }}', createdAt: '{{ input.created_at }}' }
+  list_conversations:
+    label: List conversations
+    description: "Conversations, all of them or the open, closed or pending ones; every page."
+    method: GET
+    # This list is on another host than the rest of Drift's API.
+    path: /conversations/list
+    by:
+      drift: { url: "https://api.drift.com/conversations/list" }
+      drift_oauth: { url: "https://api.drift.com/conversations/list" }
+    inputs:
+      - { name: status_id, label: "Only these: 1 for open, 2 for closed, 3 for pending", kind: number }
+    query: { limit: "100", statusId: '{{ input.status_id }}' }
+    items: value.data
+    next: "has(value.links) && has(value.links.next) && value.links.next != null && value.links.next != '' ? value.links.next : null"
+    max_pages: 20
+    output: { id: number, status: text, contactId: number, createdAt: number, updatedAt: number, inboxId: number }
+  get_conversation:
+    label: Look up a conversation
+    description: "One conversation, by id: its status, contact, the users in it and its tags."
+    method: GET
+    path: '/conversations/{{ input.conversation_id }}'
+    inputs:
+      - { name: conversation_id, label: "The conversation's id", required: true }
+    result: value.data
+    output: &conversation
+      id: number
+      status: text
+      participants: list
+      contactId: number
+      createdAt: number
+      updatedAt: number
+      inboxId: number
+      relatedPlaybookId: number
+      conversationTags: list
+  list_messages:
+    label: List a conversation's messages
+    description: "Every message of a conversation, the first first; every page."
+    method: GET
+    path: '/conversations/{{ input.conversation_id }}/messages'
+    inputs:
+      - { name: conversation_id, label: "The conversation's id", required: true }
+    items: value.data.messages
+    next: "has(value.pagination) && has(value.pagination.next) && value.pagination.next != null ? {'next': string(value.pagination.next)} : null"
+    output: &message
+      id: number
+      conversationId: number
+      body: text
+      author: record
+      type: text
+      createdAt: number
+      attributes: record
+      buttons: list
+  send_message:
+    label: Send a message
+    description: "A message in a conversation, to the visitor - or a private note only your team sees."
+    write: true
+    method: POST
+    path: '/conversations/{{ input.conversation_id }}/messages'
+    inputs:
+      - { name: conversation_id, label: "The conversation's id", required: true }
+      - { name: body, label: The message, required: true }
+      - { name: type, label: "chat (to the visitor, the default) or private_note" }
+      - { name: user_id, label: "The user it is from (an id; the app's bot when empty)", kind: number }
+      - { name: buttons, label: "Buttons under it: each a label, a value and the type reply", kind: list }
+    send:
+      type: '{{ If(And(Not(IsMissing(input.type)), (input.type <> Blank())), input.type, "chat") }}'
+      body: '{{ input.body }}'
+      userId: '{{ input.user_id }}'
+      buttons: '{{ input.buttons }}'
+    result: value.data
+    output: { messages: list }
+  create_conversation:
+    label: Start a conversation
+    description: "A new conversation with the person of an email, with a first message - a chat begun elsewhere, carried on in Drift."
+    write: true
+    method: POST
+    path: /conversations/new
+    inputs:
+      - { name: email, label: "The person's email", required: true }
+      - { name: body, label: The first message, required: true }
+      - { name: source, label: "Where it comes from, shown with the message" }
+    send:
+      email: '{{ input.email }}'
+      message:
+        body: '{{ input.body }}'
+        attributes: '{{ If(And(Not(IsMissing(input.source)), (input.source <> Blank())), If(IsBlank(input.source), Blank(), { integrationSource: input.source }), Blank()) }}'
+    output: { id: number, status: text, participants: list, contactId: number, createdAt: number, inboxId: number }
+  list_users:
+    label: List users
+    description: "Your team's Drift users, with their ids."
+    method: GET
+    path: /users/list
+    result: value.data
+    output:
+      id: number
+      name: text
+      alias: text
+      email: text
+      phone: text
+      locale: text
+      verified: boolean
+      bot: boolean
+      createdAt: number
+      updatedAt: number
+  list_accounts:
+    label: List accounts
+    description: "The accounts (companies) in Drift; every page."
+    method: GET
+    path: /accounts
+    query: { size: "65" }
+    items: value.data.accounts
+    next: "has(value.data.next) && value.data.next != null && value.data.next != '' && size(value.data.accounts) > 0 ? 'https://driftapi.com' + value.data.next : null"
+    max_pages: 50
+    output: &account
+      accountId: text
+      ownerId: number
+      name: text
+      domain: text
+      targeted: boolean
+      customProperties: list
+  create_account:
+    label: Add an account
+    description: "A new account (company), owned by a user, with its domain and properties of your own."
+    write: true
+    method: POST
+    path: /accounts/create
+    inputs:
+      - { name: owner_id, label: "The owner's id (a user)", required: true, kind: number }
+      - { name: name, label: Name, required: true }
+      - { name: domain, label: "Its domain, such as www.example.com" }
+      - { name: targeted, label: A target account, kind: boolean }
+      - { name: custom_properties, label: "Properties of your own: each a label, a name, a value and a type (STRING, NUMBER...)", kind: list }
+    send:
+      ownerId: '{{ input.owner_id }}'
+      name: '{{ input.name }}'
+      domain: '{{ input.domain }}'
+      targeted: '{{ input.targeted }}'
+      customProperties: '{{ input.custom_properties }}'
+    result: value.data
+    output: *account
+triggers:
+  new_message:
+    label: A new chat message
+    description: "Each message in any conversation - a visitor's, a teammate's or a bot's - as Drift sends it."
+    webhook:
+      # Drift signs nothing: it puts the app's verification token in a header of each delivery.
+      signature: { header: x-verification-token, algorithm: token }
+      secret: verification_token
+      id: "value.type + ':' + string(value.data.id)"
+      only: "value.type == 'new_message'"
+      event: value.data
+      setup: >-
+        At dev.drift.com, in your app: under Events (Webhooks), give the workflow's address as the request URL and tick
+        the event; under App Credentials, copy the verification token into the credential.
+  new_conversation:
+    label: A new conversation
+    description: "Each conversation a visitor starts (not those a bot starts), as Drift sends it."
+    webhook:
+      # Drift signs nothing: it puts the app's verification token in a header of each delivery.
+      signature: { header: x-verification-token, algorithm: token }
+      secret: verification_token
+      id: "value.type + ':' + string(value.data.id)"
+      only: "value.type == 'new_conversation'"
+      event: value.data
+      setup: >-
+        At dev.drift.com, in your app: under Events (Webhooks), give the workflow's address as the request URL and tick
+        the event; under App Credentials, copy the verification token into the credential.
+  contact_identified:
+    label: A visitor gave an email
+    description: "Each contact who gives an email in chat, as Drift sends it: a new lead."
+    webhook:
+      # Drift signs nothing: it puts the app's verification token in a header of each delivery.
+      signature: { header: x-verification-token, algorithm: token }
+      secret: verification_token
+      id: "value.type + ':' + string(value.data.id)"
+      only: "value.type == 'contact_identified'"
+      event: value.data
+      setup: >-
+        At dev.drift.com, in your app: under Events (Webhooks), give the workflow's address as the request URL and tick
+        the event; under App Credentials, copy the verification token into the credential.

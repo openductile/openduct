@@ -1,0 +1,69 @@
+format: 2
+name: A Friday nudge in Slack for anyone short of hours in Harvest
+description: >-
+  Every Friday at 3:00 pm the week's Harvest time entries are added up for each active person. Anyone with fewer than
+  30 hours since Monday gets a direct message in Slack with their total and a reminder to fill in the week before
+  payroll; people at 30 hours or more hear nothing. A person Slack does not know by their Harvest e-mail address is
+  passed over. Needs: harvest, slack (a bot token that may read users by e-mail and open direct messages).
+category: HR
+trigger:
+  schedule: { every: week, on: [friday], at: "15:00", timezone: America/Chicago }
+# What a test runs on: an event as this trigger gives it.
+sample:
+  scheduled_at: '2026-11-27T21:00:00Z'
+steps:
+  - name: friday
+    datetime: { value: '{{ value.scheduled_at }}', timezone: America/Chicago, format: "%Y-%m-%d" }
+  - name: monday
+    datetime: { value: '{{ value.scheduled_at }}', subtract: 4d, timezone: America/Chicago, format: "%Y-%m-%d" }
+  - name: entries
+    harvest:
+      action: list_time_entries
+      credential: harvest
+      from: '{{ steps.monday.formatted }}'
+      to: '{{ steps.friday.formatted }}'
+    retry: { attempts: 3, wait: 30s }
+  - name: people
+    harvest:
+      action: list_users
+      credential: harvest
+      is_active: true
+    retry: { attempts: 3, wait: 30s }
+  # Each person's hours this week: someone with no entry at all has 0.
+  - name: hours
+    set:
+      per_person: >-
+        {{ ForAll(steps.people As p, { id: p.id, name: ((p.first_name & " ") & p.last_name), email: p.email, hours:
+        Round(Sum(ForAll(Filter(steps.entries As e, e.user.id = p.id) As e, e.hours)), 2) }) }}
+  - name: short
+    list:
+      items: '{{ steps.hours.per_person }}'
+      filter: '{{ item.hours < 30 }}'
+  - name: nudge
+    for_each:
+      items: '{{ steps.short }}'
+      steps:
+        - name: member
+          slack:
+            action: find_user_by_email
+            credential: slack
+            email: '{{ item.email }}'
+          retry: { attempts: 2, wait: 10s }
+          on_error: continue
+        - name: known
+          if:
+            when: '{{ Not(IsMissing(steps.member.id)) }}'
+            then:
+              - name: dm
+                slack:
+                  action: open_dm
+                  credential: slack
+                  users: '{{ steps.member.id }}'
+                retry: { attempts: 3, wait: 10s }
+              - name: message
+                slack:
+                  action: send
+                  credential: slack
+                  channel: '{{ steps.dm.id }}'
+                  text: 'Hi {{ item.name }} - Harvest shows {{ item.hours }} hours for you this week (since {{ steps.monday.formatted }}). Please fill in the rest today, before payroll closes.'
+                retry: { attempts: 3, wait: 10s }

@@ -17,8 +17,8 @@ In the Twilio Console's account dashboard, copy the **Account SID** and **Auth t
 
 ## Tested
 
+Not run against a live account; tested against recorded exchanges.
+
 Recorded exchanges from Twilio's documented requests and answers (`tests/`).
 
-Tried on 2026-11-16: the test account's trial had run out, and Twilio's refusal was said as it gave it. Not otherwise run against a live account yet.
-
-Triggers are tested with recorded exchanges and signed deliveries (`tests/trigger_*.yaml`), signatures made as the app documents them; none was run against a live account.
+Triggers are tested with recorded exchanges and signed deliveries (`tests/trigger_*.yaml`), signatures made as the app documents them.

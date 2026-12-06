@@ -52,8 +52,10 @@ scheme, so the app was not generated from them.
 
 ## Tested
 
-Recorded exchanges (`tests/`) made from the API descriptions and their example answers, with made-up values. Not run
-against a live Rocket.Chat workspace.
+Not run against a live account; tested against recorded exchanges.
+
+Recorded exchanges (`tests/`) made from the API descriptions and their example answers, with made-up values.Chat
+workspace.
 
 ```sh
 openduct app check apps/rocketchat --bar 80

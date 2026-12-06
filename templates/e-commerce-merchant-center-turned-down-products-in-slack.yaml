@@ -1,0 +1,63 @@
+format: 2
+name: Products Google Merchant Center turned down, with the reason, in Slack
+description: >-
+  Every morning your team hears in Slack about products Google Merchant Center newly turned down - so they no longer
+  show in Shopping ads or free listings - each with its title, offer id, where it is turned down (Shopping ads, free
+  listings, which countries), Google's reason in its own words, what to fix, and the help page for it. Products
+  already reported are not repeated: the message ends with how many are still turned down and how many were fixed
+  since the last look, so nothing slips through and nothing is shouted about twice. A quiet morning posts nothing.
+  Nothing is sent to a model. Needs: a Google Merchant Center sign-in called merchant_center and a Slack credential
+  called slack.
+category: E-commerce
+trigger:
+  schedule: { every: day, at: "08:30", timezone: Europe/London }
+sample:
+  scheduled_at: "2026-12-04T08:30:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the Merchant Center account's id (top of Merchant Center) and the Slack channel.
+      account_id: '{{ "123456789" }}'
+      channel: '{{ "#shop-feed" }}'
+  - name: products
+    google_merchant_center: { action: list_products, credential: merchant_center, account_id: "{{ steps.settings.account_id }}" }
+    retry: { attempts: 3, wait: 30s }
+  - name: reported
+    state: { get: [down] }
+  - name: review
+    javascript:
+      code: |
+        // The products turned down now, against those reported before (kept between runs).
+        const before = new Set(steps.reported.down || []);
+        const down = (steps.products || []).filter(p => p.disapproved);
+        const fresh = down.filter(p => !before.has(p.name)).slice(0, 25);
+        const now = new Set(down.map(p => p.name));
+        const fixed = [...before].filter(n => !now.has(n)).length;
+        const lines = fresh.map(p => {
+          const why = (p.issues || []).filter(i => i.severity === "DISAPPROVED").map(i =>
+            "    - " + (i.reportingContext || "").replace(/_/g, " ").toLowerCase() +
+            (i.applicableCountries && i.applicableCountries.length ? " in " + i.applicableCountries.join(", ") : "") + ": " +
+            (i.description || i.code) + (i.detail ? ". " + i.detail : "") + (i.documentation ? " (" + i.documentation + ")" : ""));
+          return "- *" + (p.title || p.offer_id) + "* (" + p.offer_id + ", " + p.feed_label + ")" + (p.link ? " " + p.link : "") + "\n" + why.join("\n");
+        });
+        // Those not reported this time (over 25) are kept back for the next run.
+        const kept = down.map(p => p.name).filter(n => before.has(n) || fresh.some(f => f.name === n));
+        return { fresh: fresh.length, lines: lines.join("\n"), still: down.length, fixed: fixed, kept: kept };
+  - name: told
+    if:
+      when: "{{ steps.review.fresh > 0 }}"
+      then:
+        - name: posted
+          slack:
+            action: send
+            credential: slack
+            channel: "{{ steps.settings.channel }}"
+            text: >-
+              {{ ":no_entry: *Google Merchant Center turned down " & steps.review.fresh & If(steps.review.fresh = 1, " product", " products") & "*" &
+                 Char(10) & steps.review.lines & Char(10) & Char(10) &
+                 steps.review.still & " turned down in all, " & steps.review.fixed & " fixed since the last look." }}
+          retry: { attempts: 3, wait: 30s }
+  # Kept once told: a message that could not be posted is tried again tomorrow.
+  - name: remember
+    state:
+      set: { down: "{{ steps.review.kept }}" }

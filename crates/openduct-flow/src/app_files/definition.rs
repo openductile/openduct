@@ -11,7 +11,7 @@ use serde::Deserialize;
 use serde_json::Value as Json;
 
 use crate::model::Tree;
-use crate::template::Template;
+use crate::template::{Format, Template};
 
 /// The language an app's templates and expressions are written in.
 const LANGUAGE: &str = "cel";
@@ -27,6 +27,9 @@ const MOST_WAIT: u64 = 300;
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct AppFile {
+    /// What is between its fields' `{{` and `}}`: see [`Format`].
+    #[serde(default)]
+    format: Option<Json>,
     app: String,
     name: String,
     #[serde(default)]
@@ -41,83 +44,17 @@ struct AppFile {
     base_url: String,
     #[serde(default)]
     base_url_field: Option<String>,
+    /// Left out by an app that is open to all: its steps name no credential.
+    #[serde(default)]
     sign_in: Vec<Json>,
     #[serde(default)]
     default_action: Option<String>,
     actions: BTreeMap<String, Json>,
     #[serde(default)]
     error: Option<String>,
-    // G3 app triggers
+    // app triggers
     #[serde(default)]
     triggers: BTreeMap<String, Json>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct SignInFile {
-    id: String,
-    label: String,
-    #[serde(default)]
-    fields: Vec<FieldFile>,
-    #[serde(default)]
-    headers: BTreeMap<String, String>,
-    #[serde(default)]
-    query: BTreeMap<String, String>,
-    #[serde(default)]
-    basic: Option<BasicFile>,
-    #[serde(default)]
-    url_field: Option<String>,
-    #[serde(default)]
-    base_url: Option<String>,
-    #[serde(default)]
-    oauth2: Option<OAuth2File>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct FieldFile {
-    name: String,
-    label: String,
-    #[serde(default)]
-    secret: bool,
-    #[serde(default)]
-    optional: bool,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct BasicFile {
-    username: String,
-    /// Left out for a vendor that takes a key as the user name and no password.
-    #[serde(default)]
-    password: String,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct OAuth2File {
-    #[serde(default)]
-    grant: Option<String>,
-    #[serde(default)]
-    authorize: Option<String>,
-    token: String,
-    #[serde(default)]
-    scopes: Vec<String>,
-    #[serde(default)]
-    extra: BTreeMap<String, String>,
-    #[serde(default)]
-    client_auth: Option<String>,
-    #[serde(default)]
-    callback_fields: BTreeMap<String, String>,
-    #[serde(default)]
-    after_connect: Option<AfterConnectFile>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct AfterConnectFile {
-    url: String,
-    keep: BTreeMap<String, String>,
 }
 
 #[derive(Deserialize)]
@@ -132,12 +69,18 @@ struct ActionFile {
     method: String,
     #[serde(default)]
     path: String,
+    /// Its own base address, in place of the app's: another of the app's hosts (an upload server, a search).
+    #[serde(default)]
+    base_url: Option<String>,
     #[serde(default)]
     body: Option<String>,
     #[serde(default)]
     inputs: Vec<InputFile>,
     #[serde(default)]
     send: Option<Json>,
+    /// Fields of a JSON body sent even when they come empty, as an empty record (Dify's `inputs: {}`).
+    #[serde(default)]
+    keep_empty: Vec<String>,
     #[serde(default)]
     query: BTreeMap<String, String>,
     #[serde(default)]
@@ -154,6 +97,14 @@ struct ActionFile {
     page_in: Option<String>,
     #[serde(default)]
     timeout: Option<u64>,
+    /// A request that follows, asked again until its answer says the work is done: every so many seconds, so
+    /// many times at most.
+    #[serde(default)]
+    until: Option<String>,
+    #[serde(default)]
+    every: Option<u64>,
+    #[serde(default)]
+    tries: Option<u32>,
     #[serde(default)]
     error: Option<String>,
     #[serde(default)]
@@ -166,6 +117,9 @@ struct ActionFile {
     /// messaging: requests made after this one, each reading what the one before gave (`input.previous`).
     #[serde(default)]
     then: Vec<Json>,
+    /// `file`: the answer is a file the run keeps (a voice note, a recording, a document).
+    #[serde(default)]
+    response: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -209,15 +163,19 @@ pub struct AppDef {
     /// The only hosts its own addresses may name (`*.zendesk.com` for any of its subdomains).
     pub hosts: Vec<String>,
     pub base_url: String,
-    /// `base_url` as a template: it may name the credential's fields (`https://{{ credential.shop }}.myshopify.com`).
+    /// `base_url` as a field: a formula may name the credential's fields
+    /// (`https://{{ credential.shop }}.myshopify.com`).
     pub base: Template,
     /// A credential field that, given, replaces `base_url` (a self-hosted copy, or a stand-in in tests).
     pub base_url_field: Option<String>,
     pub sign_ins: Vec<SignIn>,
+    /// It has no sign-in at all (its definition writes none): a step of it names no credential, and its requests
+    /// carry nothing of one.
+    pub open: bool,
     pub default_action: Option<String>,
     pub actions: Vec<(String, Action)>,
     pub error: Option<Compiled>,
-    /// What starts a workflow from the app: polls and webhooks (see [`super::triggers`]). // G3 app triggers
+    /// What starts a workflow from the app: polls and webhooks (see [`super::triggers`]).
     pub triggers: Vec<(String, super::triggers::TriggerDef)>,
     /// Where it was read from, for messages.
     pub source: String,
@@ -230,15 +188,26 @@ pub struct SignIn {
     pub id: String,
     pub label: String,
     pub fields: Vec<Field>,
+    /// The fields a person gives: those the definition writes, not those OpenDuct keeps beside them (a token).
+    pub asked: Vec<String>,
     pub headers: Vec<(String, Template)>,
     pub query: Vec<(String, Template)>,
+    /// Fields added to each request's body, JSON or a form: a key a service takes there (Vero's `auth_token`).
+    pub body: Vec<(String, Template)>,
+    /// A signature of each request's query, in a header (Unleashed).
+    pub sign: Option<super::request_sign::QuerySign>,
+    /// Each request signed with AWS Signature Version 4.
+    pub aws: Option<super::aws_sign::AwsSign>,
     pub basic: Option<(Template, Template)>,
     /// A field that is the whole address requests go to (a webhook's URL).
     pub url_field: Option<String>,
     /// Its own base address, in place of the app's (a sandbox, say).
     pub base: Option<Template>,
-    base_source: Option<String>,
+    pub(super) base_source: Option<String>,
     pub oauth2: Option<OAuth2>,
+    /// A signed token it makes itself from a key the credential holds: read as `credential.jwt`, or (grant
+    /// `jwt_bearer`) traded for an access token.
+    pub jwt: Option<super::jwt::Jwt>,
 }
 
 #[derive(Debug, Clone)]
@@ -257,6 +226,10 @@ pub enum Grant {
     AuthorizationCode,
     /// The credential's own client id and secret are traded for a token (PayPal and the like).
     ClientCredentials,
+    /// A token the sign-in signs itself (`jwt:`) is traded for an access token (a Google service account).
+    JwtBearer,
+    /// The app is asked for a token with what the credential holds - a name and a password (`login:`).
+    Login,
 }
 
 #[derive(Debug)]
@@ -265,9 +238,16 @@ pub struct OAuth2 {
     /// Where a person signs in (authorization code).
     pub authorize: String,
     pub token: String,
-    /// A token address that names the credential's fields (a store's own: Shopify, Zendesk), and the hosts it may
-    /// name once filled in - the app's. Client credentials only.
-    pub(crate) token_named: Option<(Template, Vec<String>)>,
+    /// A token address that names the credential's fields (a store's own: Shopify, Zendesk; an instance's), and
+    /// the address a person signs in at when it does. Once filled in each is one of `hosts` - the app's - or the
+    /// address the credential itself gives in its `own` field.
+    pub(crate) token_named: Option<Template>,
+    pub(crate) authorize_named: Option<Template>,
+    pub(crate) hosts: Vec<String>,
+    pub(crate) own: Option<String>,
+    /// The client a person signs in through is the credential's own (`client_id`, `client_secret`: registered at
+    /// the instance), not the install's registration with the vendor.
+    pub own_client: bool,
     pub scopes: Vec<String>,
     pub extra: Vec<(String, String)>,
     /// How the client id and secret go to the token address: in the form (`body`) or as HTTP basic (`basic`).
@@ -276,6 +256,18 @@ pub struct OAuth2 {
     pub callback_fields: Vec<(String, String)>,
     /// A request made once connected (with the new token), and what of its answer is kept: (field, expression).
     pub after_connect: Option<(String, Vec<(String, Compiled)>)>,
+    /// What of each token answer is kept in the credential beside the token: (field, expression over the answer) -
+    /// the address the account's requests go to (Pipedrive's `api_domain`, Salesforce's `instance_url`).
+    pub keep: Vec<(String, Compiled)>,
+    /// What the install's registration with the vendor holds beside its client id and secret (Google Ads'
+    /// developer token): read by the sign-in's text as the credential's fields are, and kept in no credential.
+    pub registration_fields: Vec<Field>,
+    /// The token address takes its names and values as JSON, not as the form OAuth 2.0 says (Raindrop.io).
+    pub json_body: bool,
+    /// What the vendor is given as `redirect_uri`, in place of OpenDuct's callback address (eBay's RuName).
+    pub(crate) redirect_uri: Option<Template>,
+    /// How the app is asked for a token, for [`Grant::Login`].
+    pub(crate) login: Option<super::login::Login>,
 }
 
 /// The fields a sign-in by OAuth keeps its token in, managed by OpenDuct.
@@ -298,6 +290,8 @@ pub enum BodyKind {
     None,
     /// messaging: the bytes of `send` as they are - text, or a run's file.
     Raw,
+    /// A form's parts (`multipart/form-data`): `send`'s fields, text or a run's file each.
+    Multipart,
 }
 
 /// Something the app can do: one request (or a list of them, page after page).
@@ -309,6 +303,9 @@ pub struct Action {
     pub write: bool,
     pub method: String,
     pub path: Template,
+    /// Its own base address, in place of the app's and the credential's: on another of the app's hosts.
+    pub base: Option<Template>,
+    pub(super) base_source: Option<String>,
     pub body: BodyKind,
     pub inputs: Vec<Input>,
     pub send: Option<Tree>,
@@ -323,16 +320,67 @@ pub struct Action {
     /// How long one request may take: 30 seconds, or what the action says (a service that answers when its work is
     /// done, such as Apify's run-and-wait).
     pub timeout: std::time::Duration,
+    /// A request that follows another, asked again until its result says the work is done.
+    pub wait: Option<Wait>,
     pub error: Option<Compiled>,
     /// What differs for a credential of one sign-in or another.
     pub by: Vec<(String, Override)>,
-    /// What the step's result holds - for a list, each record - field by field, with its kind. // app generator
+    /// What the step's result holds - for a list, each record - field by field, with its kind.
     pub output: Vec<(String, String)>,
-    /// The tool of the app's MCP server the action calls, in place of a request. // app generator
+    /// The tool of the app's MCP server the action calls, in place of a request.
     pub mcp: Option<String>,
     /// messaging: requests made after this one, in order, each reading the step's inputs and `input.previous` (what
     /// the request before gave): an upload that takes three (Slack's). The last one's result is the step's.
     pub then: Vec<Action>,
+    /// The answer is a file the run keeps, passed on by reference as an HTTP step's is (`response: file`).
+    pub file: bool,
+    /// Whether the answer is read as XML: always (`response: xml`), never (`response: text`), or - none - when its
+    /// content type says it is.
+    pub xml: Option<bool>,
+    /// Fields of a JSON body sent as an empty record when they come empty, each by its names from the top.
+    pub keep_empty: Vec<Vec<String>>,
+}
+
+/// How a request that follows waits on a job: asked every `every`, at most `tries` times, until `until` is true of
+/// its result.
+#[derive(Debug)]
+pub struct Wait {
+    pub until: Compiled,
+    pub every: std::time::Duration,
+    pub tries: u32,
+}
+
+/// The longest an action waits on a job in all, in seconds.
+const MOST_WAITED: u64 = 600;
+
+fn wait_of(a: &ActionFile, at: &str) -> Result<Option<Wait>, String> {
+    let Some(until) = expression(a.until.as_ref(), &format!("{at}.until"))? else {
+        if a.every.is_some() || a.tries.is_some() {
+            return Err(format!(
+                "{at}.until: what says the work is done, for every and tries"
+            ));
+        }
+        return Ok(None);
+    };
+    if until.names().iter().any(|n| n == "credential") {
+        return Err(format!(
+            "{at}.until: reads credential, which means nothing here: it reads the request's result (value)"
+        ));
+    }
+    let (every, tries) = (a.every.unwrap_or(5), a.tries.unwrap_or(30));
+    if every == 0 || every > 60 {
+        return Err(format!("{at}.every: 1 to 60 seconds"));
+    }
+    if tries == 0 || u64::from(tries) * every > MOST_WAITED {
+        return Err(format!(
+            "{at}.tries: at least 1, and with every no more than {MOST_WAITED} seconds in all"
+        ));
+    }
+    Ok(Some(Wait {
+        until,
+        every: std::time::Duration::from_secs(every),
+        tries,
+    }))
 }
 
 #[derive(Debug)]
@@ -364,36 +412,40 @@ pub(super) fn named(name: &str) -> bool {
         && name.starts_with(|c: char| c.is_ascii_lowercase())
 }
 
-fn template(source: &str, at: &str) -> Result<Template, String> {
-    Template::compile(source, LANGUAGE).map_err(|e| format!("{at}: {e}"))
+pub(super) fn template(source: &str, at: &str, format: Format) -> Result<Template, String> {
+    Template::read(source, LANGUAGE, format).map_err(|e| format!("{at}: {e}"))
 }
 
-fn expression(source: Option<&String>, at: &str) -> Result<Option<Compiled>, String> {
+pub(super) fn expression(source: Option<&String>, at: &str) -> Result<Option<Compiled>, String> {
     source
         .map(|s| openduct_expr::compile(LANGUAGE, s).map_err(|e| format!("{at}: {e}")))
         .transpose()
 }
 
-fn templates(map: &BTreeMap<String, String>, at: &str) -> Result<Vec<(String, Template)>, String> {
+pub(super) fn templates(
+    map: &BTreeMap<String, String>,
+    at: &str,
+    format: Format,
+) -> Result<Vec<(String, Template)>, String> {
     map.iter()
-        .map(|(k, v)| Ok((k.clone(), template(v, &format!("{at}.{k}"))?)))
+        .map(|(k, v)| Ok((k.clone(), template(v, &format!("{at}.{k}"), format)?)))
         .collect()
 }
 
-pub(super) fn tree(source: &Json, at: &str) -> Result<Tree, String> {
+pub(super) fn tree(source: &Json, at: &str, format: Format) -> Result<Tree, String> {
     Ok(match source {
-        Json::String(s) => Tree::Template(template(s, at)?),
+        Json::String(s) => Tree::Template(template(s, at, format)?),
         Json::Array(items) => Tree::List(
             items
                 .iter()
                 .enumerate()
-                .map(|(i, v)| tree(v, &format!("{at}[{i}]")))
+                .map(|(i, v)| tree(v, &format!("{at}[{i}]"), format))
                 .collect::<Result<_, _>>()?,
         ),
         Json::Object(fields) => Tree::Record(
             fields
                 .iter()
-                .map(|(k, v)| Ok((k.clone(), tree(v, &format!("{at}.{k}"))?)))
+                .map(|(k, v)| Ok((k.clone(), tree(v, &format!("{at}.{k}"), format)?)))
                 .collect::<Result<_, String>>()?,
         ),
         other => Tree::Literal(other.clone()),
@@ -419,6 +471,7 @@ impl AppDef {
         let json = crate::yaml::to_json(text).map_err(|e| format!("{source}: {e}"))?;
         let at = |rest: &str| format!("{source}: {rest}");
         let file: AppFile = parse(&json, source)?;
+        let format = Format::read(file.format.as_ref()).map_err(|e| at(&e))?;
         if !named(&file.app) {
             return Err(at(&format!(
                 "app: {:?} is a name of lowercase letters, digits and '_', at most 40",
@@ -431,21 +484,36 @@ impl AppDef {
         let mut sign_ins = Vec::new();
         for (i, s) in file.sign_in.iter().enumerate() {
             let here = format!("sign_in[{i}]");
-            let s: SignInFile = parse(s, &at(&here))?;
-            sign_ins.push(sign_in(s, &at(&here))?);
+            let s: super::sign_in_def::SignInFile = parse(s, &at(&here))?;
+            sign_ins.push(super::sign_in_def::sign_in(s, &at(&here), format)?);
         }
-        if sign_ins.is_empty() {
-            return Err(at("sign_in: how a credential of the app signs in"));
+        // An app open to all writes no sign-in. It still has a credential kind of its own name, which holds
+        // nothing: what a trigger names, and what a step may name.
+        let open = sign_ins.is_empty();
+        if open {
+            sign_ins.push(super::sign_in_def::none(&file.app));
         }
+        // An address a sign-in fills in from the credential is checked against the app's hosts, or the address
+        // the credential itself gives (a server of one's own).
         for s in &mut sign_ins {
-            if let Some((_, hosts)) = s.oauth2.as_mut().and_then(|o| o.token_named.as_mut()) {
-                if file.hosts.is_empty() {
+            let own = s.url_field.clone().or_else(|| {
+                file.base_url_field
+                    .clone()
+                    .filter(|f| s.fields.iter().any(|x| &x.name == f))
+            });
+            if let Some(o) = s
+                .oauth2
+                .as_mut()
+                .filter(|o| o.token_named.is_some() || o.authorize_named.is_some() || o.login.is_some())
+            {
+                if file.hosts.is_empty() && own.is_none() {
                     return Err(at(&format!(
-                        "hosts: sign_in {}'s token address names the credential's fields, so is checked against them",
+                        "hosts: sign_in {}'s token address is checked against them, or an address the credential gives",
                         s.id
                     )));
                 }
-                hosts.clone_from(&file.hosts);
+                o.hosts.clone_from(&file.hosts);
+                o.own = own;
             }
         }
         let mut seen = Vec::new();
@@ -484,12 +552,29 @@ impl AppDef {
                 ));
             }
             let a: ActionFile = parse(a, &here)?;
-            actions.push((name.clone(), action(a, &here, &ids)?));
+            let read = action(a, &here, &ids, format)?;
+            if read.wait.is_some() {
+                return Err(format!(
+                    "{here}.until: for a request that follows (then:): the action's own starts the work"
+                ));
+            }
+            // An action's own address is another of the app's hosts, as the app's own is one of them.
+            for a in std::iter::once(&read).chain(&read.then) {
+                if let Some(base) = &a.base_source {
+                    if file.hosts.is_empty() {
+                        return Err(format!(
+                            "{here}.base_url: needs hosts, the only ones its addresses may name"
+                        ));
+                    }
+                    check_base(base, &file.hosts, &format!("{here}.base_url"))?;
+                }
+            }
+            actions.push((name.clone(), read));
         }
         if actions.is_empty() {
             return Err(at("actions: what the app can do"));
         }
-        let triggers = super::triggers::read(&file.triggers, &at, &sign_ins, &actions)?; // G3 app triggers
+        let triggers = super::triggers::read(&file.triggers, &at, &sign_ins, &actions, format)?; // app triggers
         super::mcp_action::check_app(&sign_ins, &actions, &at)?; // app generator
         if let Some(d) = &file.default_action
             && !actions.iter().any(|(n, _)| n == d)
@@ -503,10 +588,11 @@ impl AppDef {
             description: file.description,
             docs: file.docs,
             hosts: file.hosts,
-            base: template(file.base_url.trim_end_matches('/'), &at("base_url"))?,
+            base: template(file.base_url.trim_end_matches('/'), &at("base_url"), format)?,
             base_url: file.base_url.trim_end_matches('/').to_owned(),
             base_url_field: file.base_url_field,
             sign_ins,
+            open,
             default_action: file.default_action,
             actions,
             error: expression(file.error.as_ref(), &at("error"))?,
@@ -529,7 +615,7 @@ impl AppDef {
         self.sign_ins.iter().find(|s| s.id == kind)
     }
 
-    /// The trigger called `name`, or its only one when there is no name. // G3 app triggers
+    /// The trigger called `name`, or its only one when there is no name.
     pub fn trigger(&self, name: Option<&str>) -> Option<(&str, &super::triggers::TriggerDef)> {
         match name {
             Some(name) => self.triggers.iter().find(|(n, _)| n == name),
@@ -540,11 +626,14 @@ impl AppDef {
     }
 }
 
-/// A base address: https (or http to this machine) on the app's hosts. One with `{{ }}` in it (a credential's field)
+/// A base address: https (or http to this machine) on the app's hosts. One with `{{ }}` in it (it names a credential's field)
 /// is checked for its form here and for its host as each request is made.
 fn check_base(base: &str, hosts: &[String], at: &str) -> Result<(), String> {
-    if base.contains("{{") {
+    if crate::template::is_worked_out(base) {
+        // One that begins with a field (an address the sign-in was given, kept in the credential) is checked whole
+        // as each request is made: https, and one of the app's hosts.
         if !(base.starts_with("https://")
+            || base.starts_with("{{")
             || base.starts_with("http://localhost")
             || base.starts_with("http://127.0.0.1"))
         {
@@ -563,197 +652,6 @@ fn check_base(base: &str, hosts: &[String], at: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn sign_in(s: SignInFile, at: &str) -> Result<SignIn, String> {
-    if !named(&s.id) {
-        return Err(format!(
-            "{at}.id: a credential kind's name is lowercase letters, digits and '_'"
-        ));
-    }
-    let mut fields = Vec::new();
-    if s.oauth2
-        .as_ref()
-        .is_some_and(|o| o.grant.as_deref() != Some("client_credentials"))
-        && !s.fields.is_empty()
-    {
-        return Err(format!(
-            "{at}.fields: a sign-in where a person signs in at the vendor has no fields: its token is OpenDuct's to keep"
-        ));
-    }
-    for f in s.fields {
-        if !named(&f.name) {
-            return Err(format!(
-                "{at}.fields: {:?} is lowercase letters, digits and '_'",
-                f.name
-            ));
-        }
-        fields.push(Field {
-            name: f.name,
-            label: f.label,
-            secret: f.secret,
-            optional: f.optional,
-        });
-    }
-    if let Some(u) = &s.url_field
-        && !fields.iter().any(|f| &f.name == u)
-    {
-        return Err(format!("{at}.url_field: there is no field {u}"));
-    }
-    let oauth2 = match s.oauth2 {
-        Some(o) => {
-            let grant = match o.grant.as_deref() {
-                None | Some("authorization_code") => Grant::AuthorizationCode,
-                Some("client_credentials") => Grant::ClientCredentials,
-                Some(other) => {
-                    return Err(format!(
-                        "{at}.oauth2.grant: authorization_code or client_credentials, not {other:?}"
-                    ));
-                }
-            };
-            let authorize = match (grant, o.authorize) {
-                (Grant::AuthorizationCode, Some(a)) => a,
-                (Grant::AuthorizationCode, None) => {
-                    return Err(format!(
-                        "{at}.oauth2.authorize: where a person signs in at the vendor"
-                    ));
-                }
-                (Grant::ClientCredentials, _) => String::new(),
-            };
-            // A token address naming the credential's fields is filled in, and checked against the app's hosts, as a
-            // token is asked for: only the credential's own client id and secret are sent to it.
-            let token_named = if o.token.contains("{{") {
-                if grant != Grant::ClientCredentials {
-                    return Err(format!(
-                        "{at}.oauth2.token: only a client_credentials sign-in's token address may name the credential's fields"
-                    ));
-                }
-                if !o.token.starts_with("https://") {
-                    return Err(format!("{at}.oauth2.token: is an https:// address"));
-                }
-                Some((template(&o.token, &format!("{at}.oauth2.token"))?, Vec::new()))
-            } else {
-                None
-            };
-            for (name, url) in [("authorize", &authorize), ("token", &o.token)] {
-                if url.is_empty() || (name == "token" && token_named.is_some()) {
-                    continue;
-                }
-                let parsed = reqwest::Url::parse(url).map_err(|e| format!("{at}.oauth2.{name}: {e}"))?;
-                if !secure_address(&parsed) {
-                    return Err(format!("{at}.oauth2.{name}: is an https:// address"));
-                }
-            }
-            if grant == Grant::ClientCredentials {
-                for needed in ["client_id", "client_secret"] {
-                    if !fields.iter().any(|f: &Field| f.name == needed) {
-                        return Err(format!(
-                            "{at}.fields: a client_credentials sign-in has a {needed} field"
-                        ));
-                    }
-                }
-            }
-            let client_basic = match o.client_auth.as_deref() {
-                None | Some("body") => false,
-                Some("basic") => true,
-                Some(other) => return Err(format!("{at}.oauth2.client_auth: body or basic, not {other:?}")),
-            };
-            let after_connect = match o.after_connect {
-                Some(a) => {
-                    let parsed = reqwest::Url::parse(&a.url)
-                        .map_err(|e| format!("{at}.oauth2.after_connect.url: {e}"))?;
-                    if !secure_address(&parsed) {
-                        return Err(format!("{at}.oauth2.after_connect.url: is an https:// address"));
-                    }
-                    let keep = a
-                        .keep
-                        .iter()
-                        .map(|(k, e)| {
-                            expression(Some(e), &format!("{at}.oauth2.after_connect.keep.{k}"))
-                                .map(|c| (k.clone(), c))
-                        })
-                        .collect::<Result<Vec<_>, String>>()?
-                        .into_iter()
-                        .filter_map(|(k, c)| c.map(|c| (k, c)))
-                        .collect();
-                    Some((a.url, keep))
-                }
-                None => None,
-            };
-            Some(OAuth2 {
-                grant,
-                authorize,
-                token: o.token,
-                token_named,
-                scopes: o.scopes,
-                extra: o.extra.into_iter().collect(),
-                client_basic,
-                callback_fields: o.callback_fields.into_iter().collect(),
-                after_connect,
-            })
-        }
-        None => None,
-    };
-    // What the vendor's callback, and a request once connected, give are kept beside the token.
-    if let Some(o) = &oauth2 {
-        let extra = o.callback_fields.iter().map(|(k, _)| k.clone()).chain(
-            o.after_connect
-                .iter()
-                .flat_map(|(_, keep)| keep.iter().map(|(k, _)| k.clone())),
-        );
-        for name in extra.collect::<Vec<_>>() {
-            if !named(&name) {
-                return Err(format!(
-                    "{at}.oauth2: {name:?} is lowercase letters, digits and '_'"
-                ));
-            }
-            if !fields.iter().any(|f| f.name == name) {
-                fields.push(Field {
-                    label: name.replace('_', " "),
-                    name,
-                    secret: false,
-                    optional: true,
-                });
-            }
-        }
-    }
-    // A token the vendor gives is kept in fields of OpenDuct's own: secret, and never asked of a person.
-    if oauth2.is_some() {
-        for name in TOKEN_FIELDS {
-            if !fields.iter().any(|f| f.name == *name) {
-                fields.push(Field {
-                    name: (*name).to_owned(),
-                    label: (*name).replace('_', " "),
-                    secret: *name != "expires_at",
-                    optional: true,
-                });
-            }
-        }
-    }
-    Ok(SignIn {
-        id: s.id,
-        label: s.label,
-        fields,
-        headers: templates(&s.headers, &format!("{at}.headers"))?,
-        query: templates(&s.query, &format!("{at}.query"))?,
-        basic: s
-            .basic
-            .map(|b| {
-                Ok::<_, String>((
-                    template(&b.username, &format!("{at}.basic.username"))?,
-                    template(&b.password, &format!("{at}.basic.password"))?,
-                ))
-            })
-            .transpose()?,
-        url_field: s.url_field,
-        base: s
-            .base_url
-            .as_deref()
-            .map(|b| template(b.trim_end_matches('/'), &format!("{at}.base_url")))
-            .transpose()?,
-        base_source: s.base_url,
-        oauth2,
-    })
-}
-
 /// An action's (or a trigger's) inputs as written, checked: their names and kinds, none twice.
 pub(super) fn inputs_of(files: &[Json], at: &str) -> Result<Vec<Input>, String> {
     let files: Vec<InputFile> = files
@@ -764,9 +662,14 @@ pub(super) fn inputs_of(files: &[Json], at: &str) -> Result<Vec<Input>, String> 
     inputs_from(files, at)
 }
 
-/// An action written as JSON (a trigger's own request), read as the app's actions are. // G3 app triggers
-pub(super) fn action_of(json: &Json, at: &str, sign_ins: &[String]) -> Result<Action, String> {
-    action(parse(json, at)?, at, sign_ins)
+/// An action written as JSON (a trigger's own request), read as the app's actions are.
+pub(super) fn action_of(
+    json: &Json,
+    at: &str,
+    sign_ins: &[String],
+    format: Format,
+) -> Result<Action, String> {
+    action(parse(json, at)?, at, sign_ins, format)
 }
 
 fn inputs_from(files: Vec<InputFile>, at: &str) -> Result<Vec<Input>, String> {
@@ -802,19 +705,28 @@ fn inputs_from(files: Vec<InputFile>, at: &str) -> Result<Vec<Input>, String> {
     Ok(inputs)
 }
 
-fn action(a: ActionFile, at: &str, sign_ins: &[String]) -> Result<Action, String> {
+fn action(a: ActionFile, at: &str, sign_ins: &[String], format: Format) -> Result<Action, String> {
     let method = super::mcp_action::method_of(a.mcp.as_deref(), &a.method, at)?; // app generator
-    if !matches!(method.as_str(), "GET" | "POST" | "PUT" | "PATCH" | "DELETE") {
-        return Err(format!("{at}.method: GET, POST, PUT, PATCH or DELETE"));
+    if !super::body::method_named(&method) {
+        return Err(format!(
+            "{at}.method: GET, POST, PUT, PATCH, DELETE or another the service takes, in capitals (WebDAV's \
+             PROPFIND, MKCOL, MOVE, COPY) - not CONNECT or TRACE"
+        ));
     }
     let body = match a.body.as_deref() {
         None | Some("json") => BodyKind::Json,
         Some("form") => BodyKind::Form,
         Some("none") => BodyKind::None,
         Some("raw") => BodyKind::Raw, // messaging
-        Some(other) => return Err(format!("{at}.body: json, form, raw or none, not {other:?}")),
+        Some("multipart") => BodyKind::Multipart,
+        Some(other) => {
+            return Err(format!(
+                "{at}.body: json, form, multipart, raw or none, not {other:?}"
+            ));
+        }
     };
-    let then = super::follow_ups::read(&a.then, at, &a.label, a.write, sign_ins)?; // messaging
+    let wait = wait_of(&a, at)?;
+    let then = super::follow_ups::read(&a.then, at, &a.label, a.write, sign_ins, format)?; // messaging
     if !then.is_empty() && a.items.is_some() {
         return Err(format!(
             "{at}.then: a list's pages are not followed by other requests"
@@ -833,6 +745,18 @@ fn action(a: ActionFile, at: &str, sign_ins: &[String]) -> Result<Action, String
     if a.next.is_some() && a.items.is_none() {
         return Err(format!("{at}.next: pages need items, the records of each"));
     }
+    let (file, xml) = match a.response.as_deref() {
+        None => (false, None),
+        Some("file") if a.items.is_none() && a.then.is_empty() => (true, None),
+        Some("file") => {
+            return Err(format!(
+                "{at}.response: a file is one answer, not pages or requests after it"
+            ));
+        }
+        Some("xml") => (false, Some(true)),
+        Some("text") => (false, Some(false)),
+        Some(other) => return Err(format!("{at}.response: file, xml or text, not {other:?}")),
+    };
     let timeout = a.timeout.unwrap_or(WAIT);
     if timeout == 0 || timeout > MOST_WAIT {
         return Err(format!("{at}.timeout: 1 to {MOST_WAIT} seconds"));
@@ -850,49 +774,62 @@ fn action(a: ActionFile, at: &str, sign_ins: &[String]) -> Result<Action, String
                 url: o
                     .url
                     .as_deref()
-                    .map(|u| template(u, &format!("{here}.url")))
+                    .map(|u| template(u, &format!("{here}.url"), format))
                     .transpose()?,
                 path: o
                     .path
                     .as_deref()
-                    .map(|p| template(p, &format!("{here}.path")))
+                    .map(|p| template(p, &format!("{here}.path"), format))
                     .transpose()?,
                 send: o
                     .send
                     .as_ref()
-                    .map(|s| tree(s, &format!("{here}.send")))
+                    .map(|s| tree(s, &format!("{here}.send"), format))
                     .transpose()?,
-                headers: templates(&o.headers, &format!("{here}.headers"))?,
+                headers: templates(&o.headers, &format!("{here}.headers"), format)?,
                 result: expression(o.result.as_ref(), &format!("{here}.result"))?,
                 error: expression(o.error.as_ref(), &format!("{here}.error"))?,
             },
         ));
     }
-    Ok(Action {
+    let action = Action {
         label: a.label,
         description: a.description,
         write: a.write,
         method,
-        path: template(&a.path, &format!("{at}.path"))?,
+        path: template(&a.path, &format!("{at}.path"), format)?,
+        base: a
+            .base_url
+            .as_deref()
+            .map(|b| template(b.trim_end_matches('/'), &format!("{at}.base_url"), format))
+            .transpose()?,
+        base_source: a.base_url,
         body,
         inputs,
         send: a
             .send
             .as_ref()
-            .map(|s| tree(s, &format!("{at}.send")))
+            .map(|s| tree(s, &format!("{at}.send"), format))
             .transpose()?,
-        query: templates(&a.query, &format!("{at}.query"))?,
-        headers: templates(&a.headers, &format!("{at}.headers"))?,
+        query: templates(&a.query, &format!("{at}.query"), format)?,
+        headers: templates(&a.headers, &format!("{at}.headers"), format)?,
         result: expression(a.result.as_ref(), &format!("{at}.result"))?,
         items: expression(a.items.as_ref(), &format!("{at}.items"))?,
         next: expression(a.next.as_ref(), &format!("{at}.next"))?,
         max_pages,
         page_in_body,
         timeout: std::time::Duration::from_secs(timeout),
+        wait,
         error: expression(a.error.as_ref(), &format!("{at}.error"))?,
         by,
         output: super::quality::output_of(a.output.as_ref(), at)?, // app generator
         mcp: a.mcp,
         then, // messaging
-    })
+        file,
+        xml,
+        keep_empty: Vec::new(),
+    };
+    super::reads::action(&action, at)?;
+    let keep_empty = super::body::keep_empty(&a.keep_empty, &action, &format!("{at}.keep_empty"))?;
+    Ok(Action { keep_empty, ..action })
 }

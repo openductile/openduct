@@ -1,0 +1,160 @@
+format: 2
+name: Answer your trade business's Google reviews the same day, in your own voice
+description: >-
+  For plumbers, electricians, cleaners and other trades: each new Google review gets a reply drafted in your voice -
+  from a few of your own past replies - that names the job and the technician who did it, found in your jobs sheet by
+  the reviewer's name. Four and five stars: the draft is posted in Slack and goes out on Google after an hour unless
+  someone changes or stops it. Three stars or fewer: it waits for the owner, who edits and posts it, or leaves the
+  review unanswered; no answer in three days posts nothing. Reviews that already have a reply are passed over. To the
+  model go the stars, the review's text (email addresses and phone numbers hidden), the job's kind and your example
+  replies - not the reviewer's or the technician's name, which are put in after. Needs: a Google Business Profile
+  credential called business_profile (a manager of the location), a Google Sheets sign-in called sheets with a sheet
+  named Jobs (date, customer, job, technician), an AI credential called model, and a Slack credential called slack.
+category: Marketing
+trigger:
+  # Your account's and location's ids (List my accounts and List locations give them).
+  google_business_profile: { when: new_review, credential: business_profile, account_id: "1001", location_id: "2002" }
+# What a test runs on: a review as Google gives it.
+sample:
+  name: accounts/1001/locations/2002/reviews/rv12
+  reviewId: rv12
+  reviewer: { displayName: Ana Beispiel, isAnonymous: false }
+  starRating: FIVE
+  comment: "Boiler stopped on a Sunday, they came the same afternoon and had it running in an hour. Tidy and friendly."
+  createTime: "2026-12-04T08:12:00Z"
+  updateTime: "2026-12-04T08:12:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the account and location again (as in the trigger), the business, how replies
+      # are signed, how unhappy customers reach you, the jobs sheet, the channel, and a few of your own replies.
+      account: '{{ "1001" }}'
+      location: '{{ "2002" }}'
+      business: '{{ "Beispiel Heating" }}'
+      signed: '{{ "Bo, Beispiel Heating" }}'
+      contact: '{{ "+4915100000000" }}'
+      spreadsheet: '{{ "your-spreadsheet-id" }}'
+      channel: '{{ "#reviews" }}'
+      examples: >-
+        {{ ["Thanks so much, [NAME]! [TECH] will be chuffed to hear the new radiators are keeping you warm.",
+        "Sorry the first visit didn't sort it, [NAME] - that's not how we like to work. Give us a ring and we'll make it right."] }}
+  - where: "{{ IsBlank(reviewReply) }}"
+  - name: review
+    set:
+      stars: '{{ Switch(starRating, "ONE", 1, "TWO", 2, "THREE", 3, "FOUR", 4, "FIVE", 5, 0) }}'
+      first_name: '{{ If(Coalesce(reviewer.isAnonymous, false), "", First(Split(Trim(Coalesce(reviewer.displayName, "")), " "))) }}'
+      who: '{{ If(Coalesce(reviewer.isAnonymous, false), "A Google user", Coalesce(reviewer.displayName, "A Google user")) }}'
+  # The reviewer's latest job, matched by name here - the name never reaches the model.
+  - name: jobs
+    google_sheets: { action: read_rows, credential: sheets, spreadsheet_id: "{{ steps.settings.spreadsheet }}", range: "Jobs!A2:D2000" }
+    retry: { attempts: 3, wait: 30s }
+  - name: job_row
+    set:
+      row: >-
+        {{ If(steps.review.who = "A Google user", Blank(),
+        Last(Filter(Coalesce(steps.jobs, []) As r, Lower(Trim(Coalesce(Index(r, 2), ""))) = Lower(Trim(steps.review.who))))) }}
+  - name: job
+    set:
+      kind: "{{ Index(steps.job_row.row, 3) }}"
+      tech: '{{ Trim(First(Split(Coalesce(Index(steps.job_row.row, 4), ""), " "))) }}'
+  - name: masked
+    set:
+      text: >-
+        {{ regex_replace(regex_replace(Coalesce(comment, ""), "[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+[.][A-Za-z]{2,}", "[email]"),
+        "[+]?[0-9][0-9 ()/-]{8,}[0-9]", "[phone]") }}
+  - name: draft
+    ai:
+      credential: model
+      system: >-
+        You write replies to Google reviews for a local trade business, in the owner's voice: match the tone and
+        length of the example replies. Two to four sentences, plain and warm, no hashtags. Write [NAME] where the
+        reviewer's first name goes and [TECH] where the technician's name goes, only when you are told they are
+        known. Mention the job when it is given. For three stars or fewer, thank them, say sorry for what went wrong
+        without arguing, and ask them to call [CONTACT]. Never promise refunds.
+      prompt: >-
+        {{ "Example replies:" & Char(10) & Concat(steps.settings.examples, "- " & Value, Char(10)) & Char(10) & Char(10) &
+        "Stars: " & steps.review.stars & Char(10) &
+        "Reviewer's first name known: " & If(IsBlank(steps.review.first_name), "no", "yes") & Char(10) &
+        "Technician known: " & If(IsBlank(steps.job.tech), "no", "yes") & Char(10) &
+        "Job: " & If(IsBlank(steps.job.kind), "not known", steps.job.kind) & Char(10) &
+        "Review: " & If(IsBlank(steps.masked.text), "(stars only, no text)", steps.masked.text) }}
+      max_tokens: 300
+    retry: { attempts: 2, wait: 15s }
+  - name: reply
+    set:
+      text: >-
+        {{ Substitute(Substitute(Substitute(Trim(Coalesce(steps.draft.text, "")), "[NAME]", Coalesce(steps.review.first_name, "")), "[TECH]",
+        Coalesce(steps.job.tech, "the team")), "[CONTACT]", steps.settings.contact) & Char(10) & Char(10) & steps.settings.signed }}
+      # Good reviews go out after an hour unless stopped; low ones wait for the owner.
+      way: '{{ If(steps.review.stars <= 3, "owner approves", "post after 1 hour unless stopped") }}'
+  - name: summary
+    set:
+      text: >-
+        {{ steps.review.who & " gave " & steps.review.stars & " stars" & If(IsBlank(steps.job.kind), "", " (" & steps.job.kind & If(IsBlank(steps.job.tech), "", ", " & steps.job.tech) & ")") & ":" & Char(10) &
+        "> " & If(IsBlank(comment), "(no text)", Left(comment, 1500)) & Char(10) & Char(10) &
+        "Reply drafted:" & Char(10) & steps.reply.text & Char(10) & Char(10) }}
+  - name: asked
+    if:
+      when: '{{ steps.reply.way = "owner approves" }}'
+      then:
+        - name: told_owner
+          slack:
+            action: send
+            credential: slack
+            channel: "{{ steps.settings.channel }}"
+            text: '{{ steps.summary.text & "It waits for the owner: edit and post it, or don''t reply - " & links.decide_owner }}'
+          retry: { attempts: 3, wait: 30s }
+        - name: decide_owner
+          form:
+            title: '{{ "Reply to " & steps.review.who & "''s " & steps.review.stars & "-star review" }}'
+            description: '{{ If(IsBlank(comment), "(no text)", comment) }}'
+            fields: &fields
+              - { name: reply, label: "The reply, as it will show on Google", type: long_text, required: true, max_length: 4000, default: "{{ steps.reply.text }}" }
+              - { name: choice, label: "Post it?", type: dropdown, required: true, options: [Post this reply, "Don't reply"], default: Post this reply }
+            timeout: 3d
+            on_timeout: continue
+      else:
+        - name: told_auto
+          slack:
+            action: send
+            credential: slack
+            channel: "{{ steps.settings.channel }}"
+            text: '{{ steps.summary.text & "It goes out on Google in an hour; to change or stop it: " & links.decide_auto }}'
+          retry: { attempts: 3, wait: 30s }
+        - name: decide_auto
+          form:
+            title: '{{ "Reply to " & steps.review.who & "''s " & steps.review.stars & "-star review" }}'
+            description: '{{ If(IsBlank(comment), "(no text)", comment) }}'
+            fields: *fields
+            timeout: 1h
+            on_timeout: continue
+  - name: go
+    set:
+      # No answer in time: a good review's reply goes out, a low one's does not.
+      post: >-
+        {{ If(Coalesce(Coalesce(steps.decide_owner, steps.decide_auto).timed_out, false), steps.reply.way <> "owner approves",
+        Coalesce(steps.decide_owner, steps.decide_auto).choice = "Post this reply") }}
+      text: >-
+        {{ If(Coalesce(Coalesce(steps.decide_owner, steps.decide_auto).timed_out, false), steps.reply.text,
+        Coalesce(Coalesce(steps.decide_owner, steps.decide_auto).reply, steps.reply.text)) }}
+  - name: posted
+    if:
+      when: "{{ steps.go.post }}"
+      then:
+        - name: on_google
+          google_business_profile:
+            action: reply_to_review
+            credential: business_profile
+            account_id: "{{ steps.settings.account }}"
+            location_id: "{{ steps.settings.location }}"
+            review_id: "{{ reviewId }}"
+            comment: "{{ steps.go.text }}"
+          retry: { attempts: 3, wait: 1m }
+  - name: outcome
+    slack:
+      action: reply
+      credential: slack
+      channel: "{{ Coalesce(steps.told_owner.answer.channel, steps.told_auto.answer.channel, steps.settings.channel) }}"
+      thread_ts: "{{ Coalesce(steps.told_owner.answer.ts, steps.told_auto.answer.ts) }}"
+      text: '{{ If(steps.go.post, "Posted on Google.", "Not posted: the review is left unanswered.") }}'
+    retry: { attempts: 3, wait: 30s }

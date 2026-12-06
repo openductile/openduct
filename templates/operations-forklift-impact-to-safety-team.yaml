@@ -1,0 +1,40 @@
+format: 2
+name: Tell the safety team in Microsoft Teams when a forklift reports a hard impact
+description: >-
+  For warehouses whose forklift telematics post impact events to a webhook. An impact of 2.5 g or more is posted to
+  the safety team's channel at once - truck, driver, force, speed, zone and the time - marked severe from 4 g, when
+  the truck is usually locked out until checked. Smaller knocks are counted, not posted. The telematics system is
+  answered with what was done. Needs: a Microsoft Teams credential called teams.
+category: Operations
+trigger:
+  webhook: {}
+# What a test runs on: an impact as the telematics system posts it.
+sample:
+  truck: FL-12
+  driver: Marcus Webb
+  impact_g: 3.1
+  speed_kmh: 9
+  zone: Aisle 14, dock side
+  at: "2026-12-03T13:27:51Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own.
+      timezone: '{{ "Europe/Amsterdam" }}'
+  - name: hard
+    if:
+      when: "{{ impact_g >= 2.5 }}"
+      then:
+        - name: tell
+          teams:
+            credential: teams
+            text: >-
+              {{ If(impact_g >= 4, "SEVERE impact - lock the truck out until it is checked. ", "Impact. ") &
+              truck & " driven by " & driver & ": " & Round(impact_g, 1) & " g at " & speed_kmh & " km/h in " & zone &
+              ", " & format_time(at, "%H:%M", steps.settings.timezone) & "." }}
+          retry: { attempts: 3, wait: 10s }
+        - name: posted
+          respond: { status: 200, body: { posted: true, severe: "{{ impact_g >= 4 }}" } }
+      else:
+        - name: counted
+          respond: { status: 200, body: { posted: false } }

@@ -1,0 +1,138 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Bluesky: written by hand from Bluesky's developer documentation (https://github.com/bluesky-social/bsky-docs, the
+# pages "Get Started", "Posts" and "Rate Limits", read 2026-12-04; shown at https://docs.bsky.app) and the lexicons
+# com.atproto.server.createSession, com.atproto.repo.createRecord, com.atproto.repo.deleteRecord
+# (https://github.com/bluesky-social/atproto, lexicons/) and app.bsky.feed.post, app.bsky.feed.getAuthorFeed,
+# app.bsky.feed.defs, app.bsky.actor.getProfile (https://github.com/bluesky-social/bsky, lexicons/), read 2026-12-04:
+# a session made with a handle and an app password (accessJwt as a bearer token, did), a post record ($type, text up to
+# 300 graphemes, createdAt, langs, reply with root and parent strong references {uri, cid}), the public AppView at
+# public.api.bsky.app (no sign-in), and XRPC refusals {error, message}. createSession is limited to 30 a 5 minutes and
+# 300 a day for an account. Labels and descriptions are our own words.
+format: 2
+app: bluesky
+name: Bluesky
+category: social
+description: "Posts on Bluesky: written as yourself (a reply too, for a thread), deleted, and an account's posts and profile read with their likes, reposts and replies."
+docs: https://docs.bsky.app
+hosts: [bsky.social, public.api.bsky.app]
+base_url: https://bsky.social/xrpc
+sign_in:
+  - id: bluesky
+    label: A handle and an app password
+    fields:
+      - { name: handle, label: "Your handle, such as ana.bsky.social" }
+      - { name: app_password, label: "An app password (Settings → Privacy and security → App passwords), not your own password", secret: true }
+error: >-
+  type(value) == map && has(value.message) && value.message != null
+  ? (has(value.error) && value.error != null ? string(value.error) + ': ' : '') + string(value.message) : null
+default_action: post
+# Each writing action signs in first (Bluesky gives a short-lived token for the handle and app password), then writes.
+actions:
+  post:
+    label: Post
+    description: >-
+      A post as yourself (up to 300 characters; longer text is cut), in a language if given; or a reply to a post,
+      by its uri and cid - with the thread's first post as its root, to continue a thread.
+    write: true
+    method: POST
+    path: /com.atproto.server.createSession
+    send: &session { identifier: "{{ credential.handle }}", password: "{{ credential.app_password }}" }
+    inputs:
+      - { name: text, label: "What it says (up to 300 characters)", required: true }
+      - { name: language, label: "Its language, such as en or de" }
+      - { name: reply_to_uri, label: "A reply to this post: its uri (at://...)" }
+      - { name: reply_to_cid, label: "...and its cid" }
+      - { name: root_uri, label: "The thread's first post: its uri (the post replied to when empty)" }
+      - { name: root_cid, label: "...and its cid" }
+      - { name: at, label: "When it was written (now when empty), such as 2026-12-04T09:00:00Z" }
+    then:
+      - method: POST
+        path: /com.atproto.repo.createRecord
+        headers: &token { Authorization: "Bearer {{ input.previous.accessJwt }}" }
+        send:
+          repo: "{{ input.previous.did }}"
+          collection: app.bsky.feed.post
+          record:
+            $type: app.bsky.feed.post
+            text: "{{ Left(input.text, 300) }}"
+            createdAt: '{{ format_time(If(IsBlank(input.at), Now(), parse_time(input.at)), "%Y-%m-%dT%H:%M:%S.000Z") }}'
+            langs: "{{ If(IsBlank(input.language), Blank(), [input.language]) }}"
+            reply: >-
+              {{ If(Or(IsBlank(input.reply_to_uri), IsBlank(input.reply_to_cid)), Blank(),
+              { root: { uri: Coalesce(input.root_uri, input.reply_to_uri), cid: Coalesce(input.root_cid, input.reply_to_cid) },
+                parent: { uri: input.reply_to_uri, cid: input.reply_to_cid } }) }}
+        result: >-
+          {'uri': value.uri, 'cid': value.cid,
+           'link': 'https://bsky.app/profile/' + value.uri.split('/')[2] + '/post/' + value.uri.split('/')[4]}
+    output: { uri: text, cid: text, link: text }
+  delete_post:
+    label: Delete a post
+    description: One of your own posts, by its uri.
+    write: true
+    method: POST
+    path: /com.atproto.server.createSession
+    send: *session
+    inputs:
+      - { name: uri, label: "The post's uri (at://did:.../app.bsky.feed.post/...)", required: true }
+    then:
+      - method: POST
+        path: /com.atproto.repo.deleteRecord
+        headers: *token
+        send:
+          repo: "{{ input.previous.did }}"
+          collection: app.bsky.feed.post
+          rkey: '{{ Last(Split(input.uri, "/")) }}'
+        result: "{'deleted': true}"
+    output: { deleted: boolean }
+  list_posts:
+    label: List an account's posts
+    description: >-
+      An account's posts, newest first (up to 100 a page, as many pages as asked), each with its text, when it was
+      written, its likes, reposts, replies and quotes, and its link. Public: read from Bluesky's public service.
+    method: GET
+    path: /app.bsky.feed.getAuthorFeed
+    by:
+      bluesky: { url: "https://public.api.bsky.app/xrpc/app.bsky.feed.getAuthorFeed" }
+    query:
+      actor: "{{ input.account }}"
+      limit: '{{ If(IsBlank(input.limit), "50", Text(Min(100, Value(input.limit)))) }}'
+      filter: '{{ If(IsBlank(input.filter), "posts_no_replies", input.filter) }}'
+    inputs:
+      - { name: account, label: "Whose: a handle (ana.bsky.social) or did", required: true }
+      - { name: filter, label: "posts_no_replies (the default), posts_with_replies, posts_with_media or posts_and_author_threads" }
+      - { name: limit, label: "How many a page (50 when empty; up to 100)", kind: number }
+    items: >-
+      value.feed.map(f, {'uri': f.post.uri, 'cid': f.post.cid, 'text': has(f.post.record.text) ? f.post.record.text : '',
+        'written_at': has(f.post.record.createdAt) ? f.post.record.createdAt : '', 'author': f.post.author.handle,
+        'likes': has(f.post.likeCount) ? f.post.likeCount : 0, 'reposts': has(f.post.repostCount) ? f.post.repostCount : 0,
+        'replies': has(f.post.replyCount) ? f.post.replyCount : 0, 'quotes': has(f.post.quoteCount) ? f.post.quoteCount : 0,
+        'repost': has(f.reason),
+        'link': 'https://bsky.app/profile/' + f.post.uri.split('/')[2] + '/post/' + f.post.uri.split('/')[4]})
+    next: "has(value.cursor) && value.cursor != '' ? {'cursor': value.cursor} : null"
+    max_pages: 4
+    output: { uri: text, cid: text, text: text, written_at: text, author: text, likes: number, reposts: number, replies: number, quotes: number, repost: boolean, link: text }
+  get_profile:
+    label: Get an account's profile
+    description: "An account's name, description, and numbers of followers, follows and posts. Public."
+    method: GET
+    path: /app.bsky.actor.getProfile
+    by:
+      bluesky: { url: "https://public.api.bsky.app/xrpc/app.bsky.actor.getProfile" }
+    query: { actor: "{{ input.account }}" }
+    inputs:
+      - { name: account, label: "Whose: a handle (ana.bsky.social) or did", required: true }
+    output: { did: text, handle: text, displayName: text, description: text, followersCount: number, followsCount: number, postsCount: number, createdAt: text }
+triggers:
+  new_post:
+    label: A new post by an account
+    description: "Each new post by an account - yours, or one you follow for news - asked every 10 minutes, with its text, counts and link."
+    inputs:
+      - { name: account, label: "Whose: a handle (ana.bsky.social) or did", required: true }
+      - { name: filter, label: "posts_no_replies (the default), posts_with_replies or posts_with_media" }
+    poll:
+      action: list_posts
+      input: { account: "{{ input.account }}", filter: "{{ input.filter }}" }
+      id: item.uri
+      newest_first: true
+      every: 10m

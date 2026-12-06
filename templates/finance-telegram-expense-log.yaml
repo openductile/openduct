@@ -1,3 +1,4 @@
+format: 2
 name: Log what you spend by writing to a Telegram bot
 description: >-
   Write to your Telegram bot the way you would jot it down - "18.40 lunch with a client", "taxi 32 eur" - and a model
@@ -16,10 +17,10 @@ sample:
   text: 18.40 lunch with a client
 steps:
   # Your own chat's id (the bot can tell you: it is value.chat.id in a run): nobody else's messages are logged.
-  - where: value.chat.id == 203398115 && value.text != null && value.text != ''
+  - where: '{{ And(value.chat.id = 203398115, value.text <> Blank(), value.text <> "") }}'
   - name: totals
     if:
-      when: value.text.trim().lowerAscii() == '/month'
+      when: '{{ Lower(TrimEnds(value.text)) = "/month" }}'
       then:
         - name: rows
           google_sheets: { action: read_rows, credential: sheets, spreadsheet_id: your-spreadsheet-id, range: "Expenses!A1:E5000" }
@@ -33,13 +34,13 @@ steps:
               if (!String(day || "").startsWith(month)) continue;
               const n = Number(String(amount).replace(",", "."));
               if (!Number.isFinite(n)) continue;
-              const key = `${currency || "?"} ${category || "other"}`;
+              const key = (currency || "?") + " " + (category || "other");
               sums[key] = Math.round(((sums[key] || 0) + n) * 100) / 100;
             }
             const lines = Object.entries(sums)
               .sort((a, b) => b[1] - a[1])
-              .map(([k, v]) => `${k.split(" ").slice(1).join(" ")}: ${v.toFixed(2)} ${k.split(" ")[0]}`);
-            return { text: lines.length ? `${month}\n${lines.join("\n")}` : `Nothing logged in ${month} yet.` };
+              .map(([k, v]) => k.split(" ").slice(1).join(" ") + ": " + v.toFixed(2) + " " + k.split(" ")[0]);
+            return { text: lines.length ? month + "\n" + lines.join("\n") : "Nothing logged in " + month + " yet." };
         - name: send_totals
           telegram:
             credential: bot
@@ -66,7 +67,7 @@ steps:
       max_tokens: 120
   - name: not_spending
     if:
-      when: steps.read.json.is_expense == false
+      when: '{{ steps.read.json.is_expense = false }}'
       then:
         - name: help
           telegram:
@@ -81,7 +82,7 @@ steps:
       spreadsheet_id: your-spreadsheet-id
       sheet: Expenses
       values:
-        - "{{ string(timestamp(value.date)).substring(0, 10) }}"
+        - "{{ Mid(Text(DateTimeValue(value.date)), 1, 10) }}"
         - "{{ steps.read.json.amount }}"
         - "{{ steps.read.json.currency }}"
         - "{{ steps.read.json.category }}"

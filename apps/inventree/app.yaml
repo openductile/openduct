@@ -1,0 +1,120 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# InvenTree: written by hand from its API documentation (https://docs.inventree.org/en/stable/api/, read 2026-12-04:
+# Authorization: Token <token>) and its OpenAPI description (the inventree/schema repository, API version 570, the
+# one each InvenTree serves at /api/schema/): GET and PATCH /api/part/ and /api/part/{id}/ (search, category,
+# low_stock, purchaseable, active, limit, offset; {count, next, previous, results}), GET /api/company/part/ (part,
+# supplier, supplier_detail, primary), GET /api/company/ and /api/company/{id}/. Refusals are Django REST
+# framework's: {detail} or the fields refused.
+format: 2
+app: inventree
+name: InvenTree
+category: inventory
+description: "Your own InvenTree inventory: parts found - by words, category, or those below their minimum stock - read and changed, the suppliers' parts for each, and the suppliers with their email address."
+docs: https://docs.inventree.org/en/stable/api/
+base_url_field: address
+sign_in:
+  - id: inventree
+    label: "Your InvenTree's address and an access token"
+    fields:
+      - { name: address, label: "Your InvenTree's address, such as https://stock.example.com" }
+      - { name: token, label: "An access token (User settings → Security)", secret: true }
+    headers: { Authorization: "Token {{ credential.token }}" }
+# InvenTree refuses with {detail}, or with each field refused and why.
+error: "status >= 400 && type(value) == map && has(value.detail) ? string(value.detail) : null"
+actions:
+  list_parts:
+    label: Find parts
+    description: "Parts matching words (name, IPN, description, keywords, supplier SKU), of a category, active or not, purchaseable, or only those below their minimum stock - each with its stock in hand, minimum stock, on order and units; up to 1,000."
+    method: GET
+    path: /api/part/
+    inputs:
+      - { name: search, label: "Words in the name, IPN, description or keywords" }
+      - { name: category, label: "Only this category's (its id)", kind: number }
+      - { name: low_stock, label: "Only those below their minimum stock", kind: boolean }
+      - { name: purchaseable, label: "Only those bought in", kind: boolean }
+      - { name: active, label: "Active (true) or not (false); both when empty", kind: boolean }
+    query:
+      search: "{{ input.search }}"
+      category: "{{ input.category }}"
+      low_stock: "{{ input.low_stock }}"
+      purchaseable: "{{ input.purchaseable }}"
+      active: "{{ input.active }}"
+      limit: "100"
+    items: value.results
+    next: "value.next == null ? null : {'offset': string((page == null ? 0 : int(page.offset)) + size(value.results))}"
+    max_pages: 10
+    output: &part { pk: number, name: text, full_name: text, IPN: text, description: text, category: number, category_name: text, units: text, active: boolean, purchaseable: boolean, in_stock: number, total_in_stock: number, unallocated_stock: number, minimum_stock: number, ordering: number, link: text, keywords: text }
+  get_part:
+    label: Get a part
+    description: "One part by its id: name, IPN, description, category, stock in hand, minimum stock, on order and units."
+    method: GET
+    path: "/api/part/{{ input.part_id }}/"
+    inputs:
+      - &part_id { name: part_id, label: "The part's id", kind: number, required: true }
+    output: *part
+  update_part:
+    label: Change a part
+    description: "Changes only what is given of a part: its name, IPN, description, keywords, minimum stock, link, or whether it is active."
+    write: true
+    method: PATCH
+    path: "/api/part/{{ input.part_id }}/"
+    inputs:
+      - *part_id
+      - { name: name, label: "Its new name" }
+      - { name: ipn, label: "Its new IPN (internal part number)" }
+      - { name: description, label: "Its new description" }
+      - { name: keywords, label: "Its new keywords" }
+      - { name: minimum_stock, label: "Its new minimum stock", kind: number }
+      - { name: link, label: "Its new link" }
+      - { name: active, label: "Active", kind: boolean }
+    send:
+      name: "{{ input.name }}"
+      IPN: "{{ input.ipn }}"
+      description: "{{ input.description }}"
+      keywords: "{{ input.keywords }}"
+      minimum_stock: "{{ input.minimum_stock }}"
+      link: "{{ input.link }}"
+      active: "{{ input.active }}"
+    output: *part
+  list_supplier_parts:
+    label: Find suppliers' parts
+    description: "The parts suppliers sell - for one part, of one supplier, or the primary one - each with the supplier's SKU, pack size, link and the supplier (id and name)."
+    method: GET
+    path: /api/company/part/
+    inputs:
+      - { name: part_id, label: "For this part (its id)", kind: number }
+      - { name: supplier_id, label: "Of this supplier (its id)", kind: number }
+      - { name: primary, label: "Only the primary supplier's", kind: boolean }
+    query:
+      part: "{{ input.part_id }}"
+      supplier: "{{ input.supplier_id }}"
+      primary: "{{ input.primary }}"
+      supplier_detail: "true"
+      limit: "100"
+    items: value.results
+    next: "value.next == null ? null : {'offset': string((page == null ? 0 : int(page.offset)) + size(value.results))}"
+    max_pages: 10
+    output: { pk: number, part: number, supplier: number, supplier_detail: record, SKU: text, MPN: text, description: text, pack_quantity: text, link: text, primary: boolean, active: boolean, in_stock: number, on_order: number, note: text }
+  list_companies:
+    label: Find companies
+    description: "Suppliers, customers and manufacturers - by words in the name, or of one kind - each with its email address, phone, contact and website."
+    method: GET
+    path: /api/company/
+    inputs:
+      - { name: search, label: "Words in the name or description" }
+      - { name: is_supplier, label: "Only suppliers", kind: boolean }
+      - { name: is_customer, label: "Only customers", kind: boolean }
+    query: { search: "{{ input.search }}", is_supplier: "{{ input.is_supplier }}", is_customer: "{{ input.is_customer }}", limit: "100" }
+    items: value.results
+    next: "value.next == null ? null : {'offset': string((page == null ? 0 : int(page.offset)) + size(value.results))}"
+    max_pages: 10
+    output: &company { pk: number, name: text, description: text, email: text, phone: text, contact: text, website: text, currency: text, is_supplier: boolean, is_customer: boolean, is_manufacturer: boolean, active: boolean }
+  get_company:
+    label: Get a company
+    description: "One supplier, customer or manufacturer by its id, with its email address, phone, contact and website."
+    method: GET
+    path: "/api/company/{{ input.company_id }}/"
+    inputs:
+      - { name: company_id, label: "The company's id", kind: number, required: true }
+    output: *company

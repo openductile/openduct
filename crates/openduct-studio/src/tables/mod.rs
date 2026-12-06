@@ -29,19 +29,31 @@ pub(crate) struct WorkspaceTables {
 
 impl Tables for WorkspaceTables {
     fn read<'a>(&'a self, name: &'a str) -> Pending<'a, Arc<TableData>> {
-        Box::pin(self.store.table(&self.workspace, name))
+        Box::pin(async move {
+            openduct_flow::keep_values::needed_for("a data table")?; // Keep nothing
+            self.store.table(&self.workspace, name).await
+        })
     }
 
     fn change<'a>(&'a self, name: &'a str, plan: Plan<'a>) -> Pending<'a, Value> {
-        Box::pin(self.store.change_table(&self.workspace, name, plan))
+        Box::pin(async move {
+            openduct_flow::keep_values::needed_for("a data table")?; // Keep nothing
+            self.store.change_table(&self.workspace, name, plan).await
+        })
     }
 
     fn state<'a>(&'a self, workflow: &'a str) -> Pending<'a, Arc<Record>> {
-        Box::pin(self.store.state(&self.workspace, workflow))
+        Box::pin(async move {
+            openduct_flow::keep_values::needed_for("the workflow's state")?; // Keep nothing
+            self.store.state(&self.workspace, workflow).await
+        })
     }
 
     fn change_state<'a>(&'a self, workflow: &'a str, plan: StatePlan<'a>) -> Pending<'a, Value> {
-        Box::pin(self.store.change_state(&self.workspace, workflow, plan))
+        Box::pin(async move {
+            openduct_flow::keep_values::needed_for("the workflow's state")?; // Keep nothing
+            self.store.change_state(&self.workspace, workflow, plan).await
+        })
     }
 
     // test runs: only a table not there, not one the store cannot reach, is a test run's stand-in.

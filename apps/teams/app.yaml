@@ -1,5 +1,6 @@
 # Copyright 2026 Ductile AI, Inc
 # SPDX-License-Identifier: Apache-2.0
+format: 2
 app: teams
 name: Microsoft Teams
 category: messaging
@@ -62,7 +63,7 @@ actions:
       - { name: subject, label: "A subject, shown above it" }
     send:
       subject: "{{ input.subject }}"
-      body: { contentType: "{{ has(input.format) && input.format == 'html' ? 'html' : 'text' }}", content: "{{ input.text }}" }
+      body: { contentType: '{{ If(And(Not(IsMissing(input.format)), (input.format = "html")), "html", "text") }}', content: "{{ input.text }}" }
     output: { id: text, createdDateTime: text, webUrl: text, body: record, channelIdentity: record }
   send_chat_message:
     label: Send a message to a chat
@@ -75,7 +76,7 @@ actions:
       - { name: text, label: The message, required: true }
       - { name: format, label: "text (the default) or html" }
     send:
-      body: { contentType: "{{ has(input.format) && input.format == 'html' ? 'html' : 'text' }}", content: "{{ input.text }}" }
+      body: { contentType: '{{ If(And(Not(IsMissing(input.format)), (input.format = "html")), "html", "text") }}', content: "{{ input.text }}" }
     output: { id: text, chatId: text, createdDateTime: text, body: record }
   reply_in_thread:
     label: Reply in a channel's thread
@@ -90,7 +91,7 @@ actions:
       - { name: text, label: The reply, required: true }
       - { name: format, label: "text (the default) or html" }
     send:
-      body: { contentType: "{{ has(input.format) && input.format == 'html' ? 'html' : 'text' }}", content: "{{ input.text }}" }
+      body: { contentType: '{{ If(And(Not(IsMissing(input.format)), (input.format = "html")), "html", "text") }}', content: "{{ input.text }}" }
     output: { id: text, replyToId: text, createdDateTime: text, body: record }
   post_card:
     label: Post an Adaptive Card
@@ -99,7 +100,7 @@ actions:
       is given.
     write: true
     method: POST
-    path: "{{ has(input.chat_id) && input.chat_id != null && input.chat_id != '' ? '/chats/' + input.chat_id + '/messages' : '/teams/' + input.team_id + '/channels/' + input.channel_id + '/messages' }}"
+    path: '{{ If(And(And(Not(IsMissing(input.chat_id)), (input.chat_id <> Blank())), (input.chat_id <> "")), If(IsBlank(input.chat_id), Blank(), ("/chats/" & input.chat_id) & "/messages"), If(Or(IsBlank(input.team_id), IsBlank(input.channel_id)), Blank(), ((("/teams/" & input.team_id) & "/channels/") & input.channel_id) & "/messages")) }}'
     inputs:
       - { name: card, label: "The card (its JSON)", required: true, kind: record }
       - { name: team_id, label: "The team's id (for a channel)" }
@@ -109,9 +110,9 @@ actions:
     send:
       body:
         contentType: html
-        content: "{{ has(input.text) && input.text != null ? input.text : '' }}<attachment id=\"card\"></attachment>"
+        content: '{{ If(And(Not(IsMissing(input.text)), (input.text <> Blank())), input.text, "") }}<attachment id="card"></attachment>'
       # Graph takes the card as text: its JSON, written out.
-      attachments: [{ id: card, contentType: application/vnd.microsoft.card.adaptive, content: "{{ input.card }}{{ '' }}" }]
+      attachments: [{ id: card, contentType: application/vnd.microsoft.card.adaptive, content: '{{ input.card & "" }}' }]
     output: { id: text, createdDateTime: text, attachments: list }
   list_teams:
     label: List teams
@@ -137,7 +138,7 @@ actions:
     description: >-
       A message of a channel or a chat, in full - the trigger gives its ids (a reply's too) - as it is now.
     method: GET
-    path: "{{ has(input.chat_id) && input.chat_id != null && input.chat_id != '' ? '/chats/' + input.chat_id + '/messages/' + input.message_id : '/teams/' + input.team_id + '/channels/' + input.channel_id + '/messages/' + input.message_id + (has(input.reply_id) && input.reply_id != null && input.reply_id != '' ? '/replies/' + input.reply_id : '') }}"
+    path: '{{ If(And(And(Not(IsMissing(input.chat_id)), (input.chat_id <> Blank())), (input.chat_id <> "")), If(Or(IsBlank(input.chat_id), IsBlank(input.message_id)), Blank(), (("/chats/" & input.chat_id) & "/messages/") & input.message_id), If(Or(IsBlank(input.team_id), IsBlank(input.channel_id), IsBlank(input.message_id)), Blank(), ((((("/teams/" & input.team_id) & "/channels/") & input.channel_id) & "/messages/") & input.message_id) & If(And(And(Not(IsMissing(input.reply_id)), (input.reply_id <> Blank())), (input.reply_id <> "")), If(IsBlank(input.reply_id), Blank(), "/replies/" & input.reply_id), ""))) }}'
     inputs:
       - { name: message_id, label: "The message's id", required: true }
       - { name: team_id, label: "The team's id (for a channel)" }
@@ -182,16 +183,16 @@ triggers:
           send:
             changeType: created
             notificationUrl: "{{ input.address }}"
-            resource: "{{ input.chat_id != null && input.chat_id != '' ? '/chats/' + input.chat_id + '/messages' : '/teams/' + input.team_id + '/channels/' + input.channel_id + '/messages' }}"
+            resource: '{{ If(And((input.chat_id <> Blank()), (input.chat_id <> "")), If(IsBlank(input.chat_id), Blank(), ("/chats/" & input.chat_id) & "/messages"), If(Or(IsBlank(input.team_id), IsBlank(input.channel_id)), Blank(), ((("/teams/" & input.team_id) & "/channels/") & input.channel_id) & "/messages")) }}'
             includeResourceData: false
             # Under an hour, so Graph asks for no lifecycle address; renewed every 20 minutes.
-            expirationDateTime: "{{ string(timestamp(input.now) + duration('55m')) }}"
+            expirationDateTime: '{{ If(IsBlank(input.now), Blank(), Text(DateAdd(DateTimeValue(input.now), 55, "minutes"))) }}'
             clientState: "{{ input.secret }}"
       keep: { client_state: input.secret, subscription_id: value.id, address: input.address }
       renew:
         - method: PATCH
           path: "/subscriptions/{{ input.registered.subscription_id }}"
-          send: { expirationDateTime: "{{ string(timestamp(input.now) + duration('55m')) }}" }
+          send: { expirationDateTime: '{{ If(IsBlank(input.now), Blank(), Text(DateAdd(DateTimeValue(input.now), 55, "minutes"))) }}' }
       renew_every: 20m
       unregister:
         - { method: DELETE, path: "/subscriptions/{{ input.registered.subscription_id }}" }

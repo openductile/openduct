@@ -1,0 +1,41 @@
+format: 2
+name: Fetch the month's invoice from a supplier's portal
+description: >-
+  For suppliers whose invoices live behind a sign-in page and no API: on the 2nd of each month a browser signs in to
+  the portal with a stored password, reads the amount due and fetches the newest invoice as the page itself would,
+  and the invoice goes to your bookkeeping inbox. Change the selectors to your portal's. Needs: a browser set up by
+  the installation's admin (--browser), portal (basic: the portal's user and password), mail (smtp). A test run opens
+  nothing and uses the sample below.
+category: Finance
+trigger:
+  schedule: { every: month, on: [2], at: "07:00" }
+# What a test runs on: an event as this trigger gives it.
+sample:
+  scheduled_at: '2026-12-02T07:00:00Z'
+steps:
+  - name: portal
+    browser:
+      # Your supplier's sign-in page, and the elements of its pages.
+      url: https://portal.example.com/login
+      actions:
+        - type: { into: "#email", text: "billing@example.com" }
+        - type: { into: "#password", secret: portal.password }
+        - click: { text: Sign in }
+        - wait_for: ".invoices"
+        - read: { name: number, selector: ".invoices tr:first-child .number" }
+        - read: { name: due, selector: ".invoices tr:first-child .amount" }
+        - download: { name: invoice, link: ".invoices tr:first-child a.pdf" }
+      timeout: 2m
+      # What a test run gives instead of opening the portal.
+      sample:
+        url: https://portal.example.com/invoices
+        title: Invoices
+        read: { number: INV-2042, due: "1,250.00 EUR" }
+    retry: { attempts: 2, wait: 1m }
+  - name: send
+    email:
+      credential: mail
+      to: bookkeeping@example.com
+      subject: 'Invoice {{ steps.portal.read.number }}: {{ steps.portal.read.due }}'
+      text: 'The supplier''s invoice {{ steps.portal.read.number }} for {{ steps.portal.read.due }} is attached, fetched from their portal.'
+      attachments: '{{ steps.portal.files.invoice }}'

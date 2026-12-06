@@ -217,6 +217,7 @@ impl<'a> Session<'a> {
         let mut signed = sigv4::headers(&request, &headers, &payload, &self.keys(), chrono::Utc::now());
         headers.retain(|(k, _)| k != "content-type");
         signed.extend(headers);
+        super::cloud::web::as_kept(&mut signed);
         let canonical = sigv4::canonical_query(query);
         let url = if canonical.is_empty() {
             format!("{}://{host}{path}", self.scheme)

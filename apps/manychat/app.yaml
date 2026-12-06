@@ -1,0 +1,157 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# ManyChat: written by hand from ManyChat's API description for a page's API key (https://api.manychat.com/swagger,
+# the Page API's OpenAPI, version beta, read 2026-12-04): Bearer authentication; /fb/subscriber/getInfo,
+# findBySystemField, findByName, findByCustomField, addTagByName, removeTagByName, setCustomFieldByName;
+# /fb/sending/sendContent and sendFlow; /fb/page/getFlows and getTags; the Response Error shapes. The message format
+# is ManyChat's Dynamic Block reference for Instagram, WhatsApp and Telegram (manychat/dynamic_block_docs,
+# channels/README.md, version v2). Labels are our own words.
+format: 2
+app: manychat
+name: ManyChat
+category: marketing
+description: "Your ManyChat contacts on Instagram, Messenger, WhatsApp and Telegram: found by email, phone, name or field, tagged, their fields set, and messages or automations sent to them."
+docs: https://api.manychat.com/swagger
+hosts: [api.manychat.com]
+base_url: https://api.manychat.com
+sign_in:
+  - id: manychat
+    label: An API key
+    fields:
+      - { name: api_key, label: "The API key of your ManyChat account (Settings, API)", secret: true }
+    headers: { Authorization: "Bearer {{ credential.api_key }}" }
+# ManyChat's refusals: {status: error, message, details: {messages: [{message}]}} or {status: error, message, code}.
+error: >-
+  type(value) == map && has(value.status) && value.status == 'error'
+  ? (has(value.message) ? value.message : 'ManyChat refused it')
+    + (has(value.details) && type(value.details) == map && has(value.details.messages) && size(value.details.messages) > 0
+       ? ': ' + value.details.messages.map(m, has(m.message) ? string(m.message) : '').join('; ') : '')
+  : (status >= 400 ? 'ManyChat refused it' : null)
+default_action: send_text
+actions:
+  get_subscriber:
+    label: Read a contact
+    description: A contact by their ManyChat id, with their names, email, phone, Instagram id and username, tags, fields, and their last message and its time.
+    method: GET
+    path: /fb/subscriber/getInfo
+    inputs:
+      - &subscriber { name: subscriber_id, label: "The contact's ManyChat id", kind: number, required: true }
+    query: { subscriber_id: "{{ input.subscriber_id }}" }
+    result: value.data
+    output: &contact { id: text, name: text, first_name: text, last_name: text, email: text, phone: text, ig_id: number, ig_username: text, whatsapp_phone: text, last_input_text: text, last_interaction: text, subscribed: text, live_chat_url: text, tags: list, custom_fields: list }
+  find_by_email_or_phone:
+    label: Find a contact by email or phone
+    description: The contact with this email, or this phone number (with its country code) - one of the two.
+    method: GET
+    path: /fb/subscriber/findBySystemField
+    inputs:
+      - { name: email, label: "Their email" }
+      - { name: phone, label: "Or their phone number, such as +4915100000000" }
+    query: { email: "{{ input.email }}", phone: "{{ If(IsBlank(input.email), input.phone, Blank()) }}" }
+    result: "has(value.data) ? value.data : null"
+    output: *contact
+  find_by_name:
+    label: Find contacts by name
+    description: The contacts with this full name (100 at most).
+    method: GET
+    path: /fb/subscriber/findByName
+    inputs:
+      - { name: name, label: "Their full name", required: true }
+    query: { name: "{{ input.name }}" }
+    items: "has(value.data) ? value.data : []"
+    output: *contact
+  find_by_field:
+    label: Find contacts by a field
+    description: The contacts whose field of yours (text or number) holds this value, the latest set first (100 at most).
+    method: GET
+    path: /fb/subscriber/findByCustomField
+    inputs:
+      - { name: field_id, label: "The field's id (ManyChat's Settings, Fields)", kind: number, required: true }
+      - { name: field_value, label: "The value", required: true }
+    query: { field_id: "{{ input.field_id }}", field_value: "{{ input.field_value }}" }
+    items: "has(value.data) ? value.data : []"
+    output: *contact
+  send_text:
+    label: Send a message
+    description: >-
+      Text sent to a contact on their channel - Instagram, WhatsApp, Telegram or Messenger. Outside the 24 hours after
+      their last message, Messenger needs a message tag, and the others may refuse it.
+    write: true
+    method: POST
+    path: /fb/sending/sendContent
+    inputs:
+      - *subscriber
+      - { name: text, label: "The message", required: true }
+      - { name: channel, label: "instagram, whatsapp or telegram (Messenger when empty)" }
+      - { name: message_tag, label: "A message tag, for Messenger outside 24 hours (such as ACCOUNT_UPDATE)" }
+    send:
+      subscriber_id: "{{ input.subscriber_id }}"
+      data:
+        version: v2
+        content:
+          type: "{{ input.channel }}"
+          messages: ['{{ { type: "text", text: input.text } }}']
+      message_tag: "{{ input.message_tag }}"
+    result: "{'sent': true}"
+    output: { sent: boolean }
+  send_flow:
+    label: Start an automation for a contact
+    description: One of your ManyChat automations started for a contact, by its id (ns, from List automations).
+    write: true
+    method: POST
+    path: /fb/sending/sendFlow
+    inputs:
+      - *subscriber
+      - { name: flow_ns, label: "The automation's id (ns), such as content20260101000000_000000", required: true }
+    send: { subscriber_id: "{{ input.subscriber_id }}", flow_ns: "{{ input.flow_ns }}" }
+    result: "{'sent': true}"
+    output: { sent: boolean }
+  add_tag:
+    label: Tag a contact
+    description: A tag of yours added to a contact, by its name.
+    write: true
+    method: POST
+    path: /fb/subscriber/addTagByName
+    inputs:
+      - *subscriber
+      - &tag { name: tag_name, label: "The tag's name", required: true }
+    send: { subscriber_id: "{{ input.subscriber_id }}", tag_name: "{{ input.tag_name }}" }
+    result: "{'done': true}"
+    output: { done: boolean }
+  remove_tag:
+    label: Take a tag off a contact
+    description: A tag taken off a contact, by its name.
+    write: true
+    method: POST
+    path: /fb/subscriber/removeTagByName
+    inputs: [*subscriber, *tag]
+    send: { subscriber_id: "{{ input.subscriber_id }}", tag_name: "{{ input.tag_name }}" }
+    result: "{'done': true}"
+    output: { done: boolean }
+  set_field:
+    label: Set a contact's field
+    description: "A field of yours set on a contact, by its name: text, a number, true or false, a date (2026-12-04) or a time (2026-12-04T09:30:00+01:00)."
+    write: true
+    method: POST
+    path: /fb/subscriber/setCustomFieldByName
+    inputs:
+      - *subscriber
+      - { name: field_name, label: "The field's name", required: true }
+      - { name: field_value, label: "Its value", required: true }
+    send: { subscriber_id: "{{ input.subscriber_id }}", field_name: "{{ input.field_name }}", field_value: "{{ input.field_value }}" }
+    result: "{'done': true}"
+    output: { done: boolean }
+  list_flows:
+    label: List automations
+    description: Your automations, each with its id (ns), name and folder.
+    method: GET
+    path: /fb/page/getFlows
+    items: "has(value.data) && has(value.data.flows) ? value.data.flows : []"
+    output: { ns: text, name: text, folder_id: number }
+  list_tags:
+    label: List tags
+    description: Your tags, each with its id and name.
+    method: GET
+    path: /fb/page/getTags
+    items: "has(value.data) ? value.data : []"
+    output: { id: number, name: text }

@@ -1,0 +1,61 @@
+format: 2
+name: VAT due this quarter from FreeAgent, with a reminder a week before
+description: >-
+  Every morning FreeAgent's VAT returns are looked at, and a week before a return is due to be filed - while it is
+  still unfiled, pending or rejected - you get one email: the quarter it covers, the filing date, what is due to be
+  paid and by when, and the link to the return. A return already filed (or marked as filed) sends nothing, and each
+  return is reminded about once, on the day it is a week away. Nothing is sent to a model. Needs: a FreeAgent
+  sign-in called freeagent (a user who may see Tax, Accounting and Users), and a Gmail credential called gmail.
+category: Finance
+trigger:
+  schedule: { every: day, at: "08:00", timezone: Europe/London }
+# What a test runs on: an event as this trigger gives it.
+sample:
+  scheduled_at: "2027-01-31T08:00:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own.
+      # Who is reminded, how many days before the filing date, and the time zone dates are read in.
+      to: '{{ "ana@studio.example" }}'
+      days_before: "{{ 7 }}"
+      time_zone: '{{ "Europe/London" }}'
+  - name: returns
+    freeagent: { action: list_vat_returns, credential: freeagent }
+    retry: { attempts: 3, wait: 30s }
+  - name: day
+    set:
+      # The filing date that is days_before away today.
+      due_on: '{{ format_time(add_time(parse_time(value.scheduled_at), steps.settings.days_before, "days"), "%Y-%m-%d", steps.settings.time_zone) }}'
+  - name: due
+    set:
+      returns: '{{ Filter(steps.returns As r, And(r.filing_due_on = steps.day.due_on, Not(r.filing_status in ["filed", "marked_as_filed"]))) }}'
+  - where: "{{ CountRows(steps.due.returns) > 0 }}"
+  - name: remind
+    for_each:
+      items: "{{ steps.due.returns }}"
+      steps:
+        - name: vat_return
+          set:
+            quarter: '{{ format_time(parse_time(item.period_starts_on, "%Y-%m-%d"), "%d %B %Y") & " to " & format_time(parse_time(item.period_ends_on, "%Y-%m-%d"), "%d %B %Y") }}'
+            filing_date: '{{ format_time(parse_time(item.filing_due_on, "%Y-%m-%d"), "%A %d %B %Y") }}'
+            unpaid: '{{ Filter(Coalesce(item.payments, []) As p, Not(p.status in ["paid", "marked_as_paid"])) }}'
+            status: '{{ Switch(item.filing_status, "unfiled", "not filed yet", "pending", "sent to HMRC, waiting for its answer", "rejected", "rejected by HMRC - it needs another look", item.filing_status) }}'
+        - name: lines
+          set:
+            payments: >-
+              {{ If(CountRows(steps.vat_return.unpaid) = 0, "Nothing is shown as due to pay.",
+                 Concat(ForAll(steps.vat_return.unpaid As p, "- " & p.label & ": " & Text(Value(p.amount_due), "#,##0.00") &
+                 " GBP by " & format_time(parse_time(p.due_on, "%Y-%m-%d"), "%d %B %Y")), Value, Char(10))) }}
+        - name: email
+          gmail:
+            action: send_email
+            credential: gmail
+            to: "{{ steps.settings.to }}"
+            subject: '{{ "VAT return due " & steps.vat_return.filing_date & " (" & steps.vat_return.quarter & ")" }}'
+            text: >-
+              {{ "The VAT return for " & steps.vat_return.quarter & " is due to be filed on " & steps.vat_return.filing_date &
+                 ", " & steps.settings.days_before & " days from today. In FreeAgent it is " & steps.vat_return.status & "." & Char(10) & Char(10) &
+                 "To pay:" & Char(10) & steps.lines.payments & Char(10) & Char(10) &
+                 "Check it in FreeAgent under Taxes - VAT: " & item.url }}
+          retry: { attempts: 3, wait: 30s }

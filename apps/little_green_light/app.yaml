@@ -1,0 +1,143 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Little Green Light: written by hand from LGL's REST API reference (https://api.littlegreenlight.com/api-docs/, its
+# Swagger 1.2 description at /api-docs/json/api-docs.json and the static page /api-docs/static.html, read 2026-12-04):
+# the API key as a bearer token, constituents (search, show, create), gifts (search, show, create), the search terms
+# in q[] (created_from, updated_from, eaddr, name, ...), next_link pages, expand, and the {error, description} refusal.
+# LGL sends no webhooks: new gifts are asked for. Labels and descriptions are our own words.
+format: 2
+app: little_green_light
+name: Little Green Light
+category: crm
+description: "Donors and gifts in Little Green Light, the donor database for nonprofits: found, read and added, and each new gift as it is entered."
+docs: https://api.littlegreenlight.com/api-docs/static.html
+hosts: [api.littlegreenlight.com]
+base_url: https://api.littlegreenlight.com/api/v1
+sign_in:
+  - id: little_green_light
+    label: An API key
+    fields:
+      - { name: api_key, label: "The API key (Settings → Integration settings → LGL API)", secret: true }
+    headers: { Authorization: "Bearer {{ credential.api_key }}" }
+error: >-
+  status < 400 && !has(value.error) ? null
+  : (has(value.error) ? string(value.error) + (has(value.description) && value.description != null ? ': ' + string(value.description) : '') : null)
+actions:
+  find_constituents:
+    label: Find constituents
+    description: "Donors and organisations by name, email, phone, city or postal code, or changed since a time, with their email addresses, phone numbers and street addresses; up to 1,000."
+    method: GET
+    path: /constituents/search
+    inputs:
+      - { name: query, label: "What to look for, as LGL's search terms joined with ';' (such as eaddr=ana@mail.example or name=Weber;updated_from=2026-12-01T00:00:00Z)", required: true }
+      - { name: sort, label: "Sort by: name, date_created, date_updated, ... (a trailing ! for the other way)" }
+    query:
+      "q[]": "{{ input.query }}"
+      sort: "{{ input.sort }}"
+      expand: "email_addresses,phone_numbers,street_addresses"
+      limit: "100"
+    items: value.items
+    next: "has(value.next_link) && value.next_link != null && value.next_link != '' ? value.next_link : null"
+    max_pages: 10
+    output: &constituent { id: number, external_constituent_id: text, is_org: boolean, first_name: text, last_name: text, org_name: text, salutation: text, addressee: text, sort_name: text, email_addresses: list, phone_numbers: list, street_addresses: list, created_at: text, updated_at: text }
+  get_constituent:
+    label: Get a constituent
+    description: "One donor or organisation: names, salutation, email addresses, phone numbers, street addresses, groups and memberships."
+    method: GET
+    path: "/constituents/{{ input.constituent_id }}"
+    inputs:
+      - { name: constituent_id, label: "The constituent's LGL id", kind: number, required: true }
+    output: *constituent
+  create_constituent:
+    label: Add a constituent
+    description: "A new donor, with an email address, a phone number and a street address when given."
+    write: true
+    method: POST
+    path: /constituents
+    inputs:
+      - { name: first_name, label: First name, required: true }
+      - { name: last_name, label: Last name, required: true }
+      - { name: email, label: Email address }
+      - { name: phone, label: Phone number }
+      - { name: street_address, label: "Street address: street, city, state, postal_code, country", kind: record }
+      - { name: external_id, label: "An id from another system (such as a donation platform's donor id)" }
+    send:
+      first_name: "{{ input.first_name }}"
+      last_name: "{{ input.last_name }}"
+      external_constituent_id: "{{ input.external_id }}"
+      email_addresses: '{{ If(IsBlank(input.email), Blank(), [{ address: input.email, email_type_name: "Home", is_preferred: true }]) }}'
+      phone_numbers: '{{ If(IsBlank(input.phone), Blank(), [{ number: input.phone, phone_type_name: "Mobile", is_preferred: true }]) }}'
+      street_addresses: '{{ If(IsBlank(input.street_address), Blank(), [Patch(input.street_address, { street_type_name: "Home", is_preferred: true })]) }}'
+    output: *constituent
+  find_gifts:
+    label: Find gifts
+    description: "Gifts by date, amount, fund, campaign, appeal or type, or entered or changed since a time, with the donor's name and email addresses; up to 1,000."
+    method: GET
+    path: /gifts/search
+    inputs:
+      - { name: query, label: "What to look for, as LGL's search terms joined with ';' (such as date_from=2026-12-01 or created_from=2026-12-01T00:00:00Z)", required: true }
+      - { name: sort, label: "Sort by: date, gift_amount, date_created, date_updated, ... (a trailing ! for the other way)" }
+    query:
+      "q[]": "{{ input.query }}"
+      sort: "{{ input.sort }}"
+      expand: "first_name,last_name,org_name,constituent_is_org,email_addresses,street_addresses"
+      limit: "100"
+    items: value.items
+    next: "has(value.next_link) && value.next_link != null && value.next_link != '' ? value.next_link : null"
+    max_pages: 10
+    output: &gift { id: number, constituent_id: number, external_id: text, is_anon: boolean, gift_type_name: text, gift_category_name: text, campaign_name: text, fund_name: text, appeal_name: text, event_name: text, received_amount: number, received_date: text, deductible_amount: number, payment_type_name: text, check_number: text, note: text, ack_template_name: text, first_name: text, last_name: text, org_name: text, email_addresses: list, street_addresses: list, created_at: text, updated_at: text }
+  get_gift:
+    label: Get a gift
+    description: "One gift: the donor's id, amount, date, deductible amount, type, fund, campaign, appeal and payment."
+    method: GET
+    path: "/gifts/{{ input.gift_id }}"
+    inputs:
+      - { name: gift_id, label: "The gift's LGL id", kind: number, required: true }
+    output: *gift
+  create_gift:
+    label: Add a gift
+    description: "A gift for a donor: its amount, date, type (Gift, Pledge, In Kind, ...), fund, campaign, appeal and payment type, by name or id."
+    write: true
+    method: POST
+    path: "/constituents/{{ input.constituent_id }}/gifts"
+    inputs:
+      - { name: constituent_id, label: "The donor's LGL id", kind: number, required: true }
+      - { name: received_amount, label: Amount, kind: number, required: true }
+      - { name: received_date, label: "Date (such as 2026-12-04)", required: true }
+      - { name: gift_type_name, label: "Type, as LGL names it (Gift by default)" }
+      - { name: deductible_amount, label: Tax-deductible amount, kind: number }
+      - { name: fund_name, label: Fund }
+      - { name: campaign_name, label: Campaign }
+      - { name: appeal_name, label: Appeal }
+      - { name: payment_type_name, label: "Payment type (Credit Card, Check, Cash, ...)" }
+      - { name: external_id, label: "An id from another system (such as the donation's id), to tell gifts apart" }
+      - { name: note, label: Note }
+    send:
+      received_amount: "{{ input.received_amount }}"
+      received_date: "{{ input.received_date }}"
+      gift_type_name: '{{ Coalesce(input.gift_type_name, "Gift") }}'
+      deductible_amount: "{{ input.deductible_amount }}"
+      fund_name: "{{ input.fund_name }}"
+      campaign_name: "{{ input.campaign_name }}"
+      appeal_name: "{{ input.appeal_name }}"
+      payment_type_name: "{{ input.payment_type_name }}"
+      external_id: "{{ input.external_id }}"
+      note: "{{ input.note }}"
+    output: *gift
+triggers:
+  new_gift:
+    label: A new gift
+    description: "Each gift entered in LGL (by hand, an import or a form), asked for every few minutes, with the donor's name and email addresses."
+    poll:
+      method: GET
+      path: /gifts/search
+      query:
+        "q[]": '{{ "created_from=" & format_time(add_time(Coalesce(input.now, Now()), -2, "days"), "%Y-%m-%dT%H:%M:%SZ") }}'
+        sort: "date_created!"
+        expand: "first_name,last_name,org_name,constituent_is_org,email_addresses,street_addresses"
+        limit: "100"
+      items: value.items
+      next: "has(value.next_link) && value.next_link != null && value.next_link != '' ? value.next_link : null"
+      id: string(item.id)
+      newest_first: true
+      every: 5m

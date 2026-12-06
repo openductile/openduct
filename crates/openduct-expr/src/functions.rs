@@ -7,7 +7,8 @@
 //! taken from the extension, so that every text they make is at most [`MAX_TEXT`] long and no chain of them can fill
 //! the memory (the extension's `replace` has no such limit), with its `format` - and, OpenDuct's own,
 //! `round(x, places)` (rounding as people round money), `list.sum()`, `sha256(text)` (to stand in for personal data), `timestamp(seconds)` for seconds that are not whole and
-//! `timestamp(text, layout)` for times not written as RFC 3339.
+//! `timestamp(text, layout)` for times not written as RFC 3339. What a service's API asks of a value is in
+//! [`crate::encode`]: `md5`, `json.encode`, `url.encode` and `merge`.
 //! Every number they take may be whole or not, as every number in OpenDuct's expressions is a decimal.
 
 use std::sync::Arc;
@@ -20,6 +21,9 @@ use rust_decimal::prelude::{FromPrimitive, ToPrimitive};
 use rust_decimal::{Decimal, RoundingStrategy};
 use sha2::{Digest, Sha256};
 
+/// The widest a `format` clause or a padding makes a text, in characters.
+const MAX_WIDTH: usize = 1000;
+
 /// The longest text a function makes, in bytes.
 pub(crate) const MAX_TEXT: usize = 1024 * 1024;
 
@@ -27,6 +31,11 @@ pub(crate) const MAX_TEXT: usize = 1024 * 1024;
 /// expression cannot write, so they are reached only through the operators.
 pub(crate) const DIVIDE: &str = "_/_decimal";
 pub(crate) const REMAINDER: &str = "_%_decimal";
+/// What a field read compiles to where it is compared with null (`order.customer.email == null`): the field's
+/// value, or null when it is not there - or when what it is read from is itself null. Read the usual way, a field
+/// that is not there ends the whole expression as null before the comparison is made, so `== null` could never
+/// answer true for it (found 2026-11-30: a workflow's `value.amount == null` took the wrong branch).
+pub(crate) const FIELD_OR_NULL: &str = "_.?_or_null";
 
 /// The functions added here: with the environment's own, the names an expression may call.
 pub(crate) const ADDED: &[&str] = &[
@@ -41,10 +50,18 @@ pub(crate) const ADDED: &[&str] = &[
     "lastIndexOf",
     "charAt",
     "join",
+    "flatten",
     "format",
     "sum",
     "sha256",
     "json.decode",
+    "padStart",
+    "padEnd",
+    "md5",
+    "json.encode",
+    "url.encode",
+    "merge",
+    "uuid",
 ];
 
 /// Adds them to a root context. Fails only if a name is already declared by the environment.
@@ -64,16 +81,41 @@ pub(crate) fn add(ctx: &mut Context<'_, '_>) -> Result<(), cel::DeclarationError
     })?;
     ctx.add_function("charAt", char_at)?;
     ctx.add_function("join", join)?;
+    ctx.add_function("flatten", flatten)?;
     ctx.add_function("format", format)?;
     ctx.add_function("sum", sum)?;
     ctx.add_function("sha256", sha256)?;
     ctx.add_function("json.decode", json_decode)?;
+    ctx.add_function(
+        "padStart",
+        |ftx: &FunctionContext, This(s): This<Arc<String>>, Arguments(args): Arguments| {
+            pad(ftx, &s, &args, true)
+        },
+    )?;
+    ctx.add_function(
+        "padEnd",
+        |ftx: &FunctionContext, This(s): This<Arc<String>>, Arguments(args): Arguments| {
+            pad(ftx, &s, &args, false)
+        },
+    )?;
+    crate::encode::add(ctx)?;
     ctx.add_function(DIVIDE, |ftx: &FunctionContext, a: Value, b: Value| {
         arithmetic(ftx, "divide", &a, &b, |x, y| x / y)
     })?;
     ctx.add_function(REMAINDER, |ftx: &FunctionContext, a: Value, b: Value| {
         arithmetic(ftx, "take the remainder of", &a, &b, |x, y| x % y)
     })?;
+    ctx.add_function(
+        FIELD_OR_NULL,
+        |ftx: &FunctionContext, from: Value, name: Arc<String>| match from {
+            Value::Map(map) => Ok(map
+                .get(&cel::objects::Key::String(name))
+                .cloned()
+                .unwrap_or(Value::Null)),
+            Value::Null => Ok(Value::Null),
+            other => Err(ftx.error(format!("cannot read the field {name} of {}", kind(&other)))),
+        },
+    )?;
     Ok(())
 }
 
@@ -311,6 +353,25 @@ fn char_at(ftx: &FunctionContext, This(s): This<Arc<String>>, at: Value) -> Resu
 }
 
 /// `list.join()`, `list.join(separator)`: a list of text as one text.
+/// The most items `flatten` makes.
+const MAX_FLATTENED: usize = 100_000;
+
+/// A list whose items that are lists are put in its place, one level deep: `[[1, 2], [3], 4].flatten()` is
+/// `[1, 2, 3, 4]` - an app's answer in pieces (each search's results) as one list.
+fn flatten(ftx: &FunctionContext, This(list): This<Arc<Vec<Value>>>) -> Result<Value, ExecutionError> {
+    let mut out = Vec::new();
+    for item in list.iter() {
+        match item {
+            Value::List(inner) => out.extend(inner.iter().cloned()),
+            other => out.push(other.clone()),
+        }
+        if out.len() > MAX_FLATTENED {
+            return Err(ftx.error(format!("would make a list of over {MAX_FLATTENED} items")));
+        }
+    }
+    Ok(Value::List(Arc::new(out)))
+}
+
 fn join(
     ftx: &FunctionContext,
     This(list): This<Arc<Vec<Value>>>,
@@ -363,6 +424,18 @@ fn format(
             rest = after;
             continue;
         }
+        // A width before the clause: `%5d` fills with spaces up to 5 characters, `%05d` with zeros.
+        let zeros = rest.starts_with('0');
+        let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+        let width: usize = match rest.get(..digits).filter(|d| !d.is_empty()) {
+            None => 0,
+            Some(d) => d
+                .parse()
+                .ok()
+                .filter(|w| *w <= MAX_WIDTH)
+                .ok_or_else(|| ftx.error(format!("a width is at most {MAX_WIDTH}, as in %05d")))?,
+        };
+        rest = rest.get(digits..).unwrap_or_default();
         let (places, after) = match rest.strip_prefix('.') {
             None => (None, rest),
             Some(r) => {
@@ -383,7 +456,24 @@ fn format(
             .get(next)
             .ok_or_else(|| ftx.error(format!("has more clauses than the {} values given", values.len())))?;
         next += 1;
-        out.push_str(&clause_text(ftx, clause, places, value)?);
+        let written = clause_text(ftx, clause, places, value)?;
+        let short = width.saturating_sub(written.chars().count());
+        match (short, zeros && clause != 's') {
+            (0, _) => out.push_str(&written),
+            // Zeros go after a sign: -007, not 00-7.
+            (n, true) => {
+                let (sign, number) = written
+                    .strip_prefix('-')
+                    .map_or(("", written.as_str()), |n| ("-", n));
+                out.push_str(sign);
+                out.push_str(&"0".repeat(n));
+                out.push_str(number);
+            }
+            (n, false) => {
+                out.push_str(&" ".repeat(n));
+                out.push_str(&written);
+            }
+        }
         if out.len() > MAX_TEXT {
             return Err(ftx.error(format!("would make text over {MAX_TEXT} bytes")));
         }
@@ -494,6 +584,34 @@ fn display(v: &Value) -> String {
             crate::convert::from_cel(other.clone()).map_or_else(|_| kind(other).to_owned(), |v| v.to_json())
         }
     }
+}
+
+/// `text.padStart(width)` and `text.padEnd(width)`, with what to fill with (a space when not given): the text made
+/// `width` characters long, filled before it or after it. A text already that long is left as it is.
+fn pad(ftx: &FunctionContext, s: &str, args: &[Value], before: bool) -> Result<Value, ExecutionError> {
+    let width = match args.first() {
+        Some(Value::Null) | None => return Err(null_given("a width")),
+        Some(w) => whole(ftx, w)?,
+    };
+    if width > MAX_WIDTH {
+        return Err(ftx.error(format!("a width is at most {MAX_WIDTH}")));
+    }
+    let fill = match args.get(1) {
+        None => " ",
+        Some(Value::String(f)) if !f.is_empty() => f.as_str(),
+        Some(Value::Null) => return Err(null_given("what to fill with")),
+        Some(_) => return Err(ftx.error("fills with text, as '0'")),
+    };
+    let short = width.saturating_sub(s.chars().count());
+    let filling: String = fill.chars().cycle().take(short).collect();
+    text(
+        ftx,
+        if before {
+            format!("{filling}{s}")
+        } else {
+            format!("{s}{filling}")
+        },
+    )
 }
 
 /// `list.sum()`: the numbers added, as `+` adds them, nulls left out as SQL's SUM leaves them; an empty list sums to 0.

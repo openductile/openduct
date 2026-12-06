@@ -1,0 +1,94 @@
+format: 2
+name: Form entries from your Bubble app checked and saved
+description: >-
+  Each enquiry people send through the form in your Bubble app is checked - every required field filled in, an
+  email address that looks like one, a budget that is a number - and saved in your PostgreSQL database for your
+  reports and other systems. An entry that fails is not lost and not saved half-right: it goes to a review list in
+  the same database with each reason, in plain words, for someone to fix or answer by hand; your team's channel in
+  Slack hears about it. Each entry is saved once, even when it comes again. Nothing is sent to a model. Needs: a
+  Bubble credential called bubble (its Data API on, for the type enquiry), a PostgreSQL credential called db (tables
+  enquiries and enquiry_review, below), and a Slack credential called slack.
+category: Data
+trigger:
+  bubble: { when: new_thing, credential: bubble, type: enquiry }
+# What a test runs on: an entry as the trigger gives it. The tables, once:
+#   CREATE TABLE enquiries (bubble_id text PRIMARY KEY, name text, email text, phone text, company text,
+#     message text, budget numeric, sent_at timestamptz, saved_at timestamptz DEFAULT now());
+#   CREATE TABLE enquiry_review (bubble_id text PRIMARY KEY, entry jsonb, reasons text, sent_at timestamptz,
+#     added_at timestamptz DEFAULT now(), done boolean DEFAULT false);
+sample:
+  _id: "1796380000001x420000000000000001"
+  Created Date: "2026-12-04T09:41:12.310Z"
+  Modified Date: "2026-12-04T09:41:12.310Z"
+  Name: Bo Lindqvist
+  Email: bo@harbourworks.example
+  Phone: "+4915100000000"
+  Company: Harbour Works
+  Message: We need a booking page for 12 rental units, with deposits taken online.
+  Budget: "4,500"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the fields that must be filled in (as the Data API names them), and the channel.
+      required: '{{ ["Name", "Email", "Message"] }}'
+      channel: '{{ "#enquiries" }}'
+  - name: entry
+    set:
+      name: '{{ Trim(Coalesce(get(value, "Name"), "")) }}'
+      email: '{{ Lower(Trim(Coalesce(get(value, "Email"), ""))) }}'
+      phone: '{{ Trim(Coalesce(get(value, "Phone"), "")) }}'
+      company: '{{ Trim(Coalesce(get(value, "Company"), "")) }}'
+      message: '{{ Trim(Coalesce(get(value, "Message"), "")) }}'
+      budget_text: '{{ Substitute(Substitute(Trim(Text(Coalesce(get(value, "Budget"), ""))), ",", ""), " ", "") }}'
+      missing: '{{ Filter(steps.settings.required As f, IsBlank(Trim(Text(Coalesce(get(value, f), ""))))) }}'
+  - name: check
+    set:
+      reasons: >-
+        {{ Filter(Flatten([
+        ForAll(steps.entry.missing As f, f & " is empty"),
+        [If(And(Not(IsBlank(steps.entry.email)), Not(regex_match(steps.entry.email, "^[^@\s]+@[^@\s]+[.][^@\s]+$"))), "the email address " & Char(34) & steps.entry.email & Char(34) & " does not look like one", "")],
+        [If(And(Not(IsBlank(steps.entry.budget_text)), Not(regex_match(steps.entry.budget_text, "^[0-9]+([.][0-9]+)?$"))), "the budget " & Char(34) & Trim(Text(get(value, "Budget"))) & Char(34) & " is not a number", "")]
+        ]) As r, Not(IsBlank(r))) }}
+  - name: kept
+    if:
+      when: "{{ CountRows(steps.check.reasons) = 0 }}"
+      then:
+        - name: saved
+          postgres:
+            credential: db
+            sql: >-
+              INSERT INTO enquiries (bubble_id, name, email, phone, company, message, budget, sent_at)
+              VALUES (:id, :name, :email, :phone, :company, :message, CAST(NULLIF(:budget, '') AS numeric), :sent_at::timestamptz)
+              ON CONFLICT (bubble_id) DO NOTHING
+            params:
+              id: "{{ _id }}"
+              name: "{{ steps.entry.name }}"
+              email: "{{ steps.entry.email }}"
+              phone: "{{ steps.entry.phone }}"
+              company: "{{ steps.entry.company }}"
+              message: "{{ steps.entry.message }}"
+              budget: "{{ steps.entry.budget_text }}"
+              sent_at: '{{ get(value, "Created Date") }}'
+          retry: { attempts: 3, wait: 30s }
+      else:
+        - name: to_review
+          postgres:
+            credential: db
+            sql: >-
+              INSERT INTO enquiry_review (bubble_id, entry, reasons, sent_at)
+              VALUES (:id, :entry::jsonb, :reasons, :sent_at::timestamptz)
+              ON CONFLICT (bubble_id) DO NOTHING
+            params:
+              id: "{{ _id }}"
+              entry: "{{ JSON(value) }}"
+              reasons: '{{ Concat(steps.check.reasons, Value, "; ") }}'
+              sent_at: '{{ get(value, "Created Date") }}'
+          retry: { attempts: 3, wait: 30s }
+        - slack:
+            action: send
+            credential: slack
+            channel: "{{ steps.settings.channel }}"
+            text: >-
+              {{ "An enquiry from " & Coalesce(steps.entry.name, "someone") & If(IsBlank(steps.entry.company), "", " (" & steps.entry.company & ")") &
+              " needs a look before it is saved: " & Concat(steps.check.reasons, Value, "; ") & ". It is on the review list (enquiry_review)." }}
+          retry: { attempts: 3, wait: 15s }

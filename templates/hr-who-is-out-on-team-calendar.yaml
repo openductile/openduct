@@ -1,0 +1,48 @@
+format: 2
+name: Who is out today, on the team's Google Calendar each morning
+description: >-
+  Every weekday at 7:00 BambooHR is asked who is off today, and each person is put on the team's Google Calendar as
+  "Out: their name", from the start of the day to its end, with the day they are back. Company holidays in BambooHR's
+  answer are left out. The calendar entry covers the whole day as a timed event (midnight to midnight in your time
+  zone). Needs: bamboohr, calendar (google_calendar).
+category: HR
+trigger:
+  # Choose your own time zone, here and in the three date steps below.
+  schedule: { every: weekday, at: "07:00", timezone: America/New_York }
+# What a test runs on: an event as this trigger gives it.
+sample:
+  scheduled_at: '2026-12-21T12:00:00Z'
+steps:
+  - name: today
+    datetime: { value: '{{ value.scheduled_at }}', timezone: America/New_York, format: "%Y-%m-%d" }
+  # Today's midnight and tomorrow's, with the zone's offset: the entry's start and end.
+  - name: from
+    datetime: { value: '{{ value.scheduled_at }}', timezone: America/New_York, format: "%Y-%m-%dT00:00:00%:z" }
+  - name: until
+    datetime: { value: '{{ value.scheduled_at }}', add: 1d, timezone: America/New_York, format: "%Y-%m-%dT00:00:00%:z" }
+  - name: out
+    bamboohr:
+      action: whos_out
+      credential: bamboohr
+      start: '{{ steps.today.formatted }}'
+      end: '{{ steps.today.formatted }}'
+    retry: { attempts: 3, wait: 30s }
+  - name: people
+    list:
+      items: '{{ steps.out }}'
+      filter: '{{ item.type = "timeOff" }}'
+  - name: entries
+    for_each:
+      items: '{{ steps.people }}'
+      steps:
+        - name: entry
+          google_calendar:
+            action: add_event
+            credential: calendar
+            # The team calendar's id: its settings, under Integrate calendar.
+            calendar_id: your-team-calendar-id
+            title: 'Out: {{ item.name }}'
+            start: '{{ steps.from.formatted }}'
+            end: '{{ steps.until.formatted }}'
+            description: 'Off from {{ item.start }} to {{ item.end }} (BambooHR).'
+          retry: { attempts: 3, wait: 15s }

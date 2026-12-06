@@ -1,0 +1,86 @@
+format: 2
+name: Run a Langflow flow on each row added to a Google Sheet, every night
+description: >-
+  Every night at 02:00 the rows added to a Google Sheet since the night before - support emails pasted in,
+  product descriptions to write, leads to classify - are each sent to a flow you built in Langflow, and what the
+  flow answers is written back into the row's output column, with the time it ran. The morning shows every new row
+  done; a row the flow fails on is marked so, and is not tried again unless you clear its output. The first night
+  starts from the rows there are. Only the input column of each new row goes to the flow; what the flow passes to a
+  model is the flow's own. Needs: OpenDuct allowed to reach your Langflow server (--allow-private-network when it is
+  on your own network), a header credential called langflow (x-api-key and a Langflow API key), and a Google Sheets
+  sign-in called sheets.
+category: AI
+trigger:
+  schedule: { every: day, at: "02:00", timezone: Europe/Paris }
+sample:
+  scheduled_at: "2026-12-04T01:00:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own.
+      spreadsheet: '{{ "your-spreadsheet-id" }}'
+      sheet: '{{ "Inbox" }}'
+      # The column the flow reads (A is 1), and the two the answer and its time are written to.
+      input_column: "{{ 2 }}"
+      output_columns: '{{ "E:F" }}'
+      langflow: '{{ "http://langflow.internal:7860" }}'
+      flow: '{{ "your-flow-id" }}'
+      most_a_night: "{{ 200 }}"
+  - name: rows
+    google_sheets:
+      action: read_rows
+      credential: sheets
+      spreadsheet_id: "{{ steps.settings.spreadsheet }}"
+      range: '{{ steps.settings.sheet & "!A2:" & Right(steps.settings.output_columns, 1) & "5000" }}'
+    retry: { attempts: 3, wait: 1m }
+  - name: since
+    javascript:
+      state: true
+      code: |
+        // The last row done, kept between runs; the first night starts after the rows already there.
+        const rows = steps.rows || [];
+        const first = !(state && state.last_row);
+        const last = first ? rows.length + 1 : state.last_row;
+        const col = steps.settings.input_column - 1;
+        const out = steps.settings.output_columns.toUpperCase().charCodeAt(0) - 65;
+        const fresh = [];
+        rows.forEach((r, i) => {
+          const n = i + 2;
+          const text = String((r || [])[col] || "").trim();
+          const done = String((r || [])[out] || "").trim() !== "";
+          if (n > last && text && !done) fresh.push({ row: n, text: text.slice(0, 20000) });
+        });
+        const batch = fresh.slice(0, steps.settings.most_a_night);
+        state.last_row = batch.length ? batch[batch.length - 1].row : Math.max(last, rows.length + 1);
+        return { first, batch, left: fresh.length - batch.length };
+  - name: each
+    for_each:
+      items: "{{ steps.since.batch }}"
+      steps:
+        - name: flow
+          http:
+            method: POST
+            url: '{{ steps.settings.langflow & "/api/v1/run/" & steps.settings.flow }}'
+            query: { stream: "false" }
+            credential: langflow
+            json: { input_value: "{{ item.text }}", input_type: chat, output_type: chat, session_id: '{{ "sheet-row-" & item.row }}' }
+            timeout: 2m
+            fail_on_status: true
+            sample:
+              session_id: sheet-row-48
+              outputs:
+                - inputs: { input_value: "Order 1042 arrived with a cracked lid, can I get a new one?" }
+                  outputs:
+                    - results: { message: { text: "Category: damaged item. Suggested reply: Sorry about the lid - a new one is on its way today, no need to send the old one back." } }
+          retry: { attempts: 2, wait: 30s }
+          on_error: continue
+        - name: written
+          google_sheets:
+            action: set_rows
+            credential: sheets
+            spreadsheet_id: "{{ steps.settings.spreadsheet }}"
+            range: '{{ steps.settings.sheet & "!" & Left(steps.settings.output_columns, 1) & item.row & ":" & Right(steps.settings.output_columns, 1) & item.row }}'
+            rows: >-
+              {{ [[If(IsBlank(steps.flow.error), Coalesce(First(First(steps.flow.body.outputs).outputs).results.message.text, "(the flow gave no text)"),
+              "Failed: " & Left(steps.flow.error, 200)), format_time(Now(), "%Y-%m-%d %H:%M")]] }}
+          retry: { attempts: 3, wait: 30s }

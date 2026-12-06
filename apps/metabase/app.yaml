@@ -1,0 +1,62 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Metabase: written by hand from Metabase's OpenAPI description (https://www.metabase.com/docs/latest/api.json,
+# read 2026-12-04), its API keys page and its API guide (results under data: rows as lists, cols as their columns).
+format: 2
+app: metabase
+name: Metabase
+category: data
+description: Saved questions in your own Metabase - run one and get its rows, or look one up.
+docs: https://www.metabase.com/docs/latest/api
+base_url_field: url
+sign_in:
+  - id: metabase
+    label: An API key
+    fields:
+      - { name: url, label: "Your Metabase's address, such as https://metabase.example.com" }
+      - { name: api_key, label: "An API key (Admin, Settings, Authentication, API keys)", secret: true }
+    headers: { X-API-Key: "{{ credential.api_key }}" }
+# A question whose query fails is answered with status "failed" and the database's error.
+error: >-
+  has(value.status) && value.status == 'failed'
+  ? (has(value.error) ? string(value.error) : 'the question failed')
+  : (status < 400 ? null : (has(value.message) ? string(value.message) : null))
+actions:
+  run_question:
+    label: Run a saved question
+    description: >-
+      Runs a saved question (a card) as it is saved, or with values for its filters, and gives its columns' names and
+      its rows - each a list of values in the columns' order - and how many rows there are.
+    method: POST
+    path: "/api/card/{{ input.question_id }}/query"
+    inputs:
+      - { name: question_id, label: "The question's number (in its address: /question/42-...)", required: true }
+      - name: parameters
+        label: "Values for its filters, in Metabase's form: [{type, target, value}]"
+        kind: list
+      - { name: fresh, label: "Run it again rather than give a cached result", kind: boolean }
+    send:
+      parameters: "{{ input.parameters }}"
+      ignore_cache: "{{ input.fresh }}"
+    result: >-
+      {'columns': value.data.cols.map(c, has(c.display_name) ? c.display_name : c.name),
+       'rows': value.data.rows, 'row_count': size(value.data.rows)}
+    output: { columns: list, rows: list, row_count: number }
+  get_question:
+    label: Look up a saved question
+    description: A saved question's name, description, how it is shown, and the collection it is in.
+    method: GET
+    path: "/api/card/{{ input.question_id }}"
+    inputs:
+      - { name: question_id, label: "The question's number", required: true }
+    output: { id: number, name: text, description: text, display: text, collection_id: number, archived: boolean }
+  list_questions:
+    label: List saved questions
+    description: Every saved question the key may see - or only some (mine, bookmarked, archived) - with its id and name.
+    method: GET
+    path: /api/card
+    inputs:
+      - { name: which, label: "all (the default), mine, bookmarked or archived" }
+    query: { f: "{{ input.which }}" }
+    items: value
+    output: { id: number, name: text, description: text, display: text, collection_id: number }

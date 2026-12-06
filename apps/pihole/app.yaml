@@ -1,0 +1,101 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Pi-hole (v6): written by hand from its API documentation, https://docs.pi-hole.net/api/ (the OpenAPI files in
+# github.com/pi-hole/FTL, src/api/docs/content/specs, read 2026-12-04): auth.yaml (POST /api/auth {password} answered
+# {session: {valid, sid, ...}}, the SID sent back in X-FTL-SID, sessions lasting 30 minutes by default, an app password
+# that needs no 2FA, a wrong password answered 401 with the session's message), stats.yaml (GET /api/stats/summary,
+# /api/stats/database/summary with from and until, /api/stats/top_domains and /api/stats/top_clients with blocked and
+# count), dns.yaml (POST /api/dns/blocking {blocking, timer}) and common.yaml (refusals as {error: {key, message,
+# hint}}). Pi-hole has no key for each request: each action signs in first, then makes its own request with the
+# session it was given. Labels and descriptions are our own words.
+format: 2
+app: pihole
+name: Pi-hole
+category: engineering
+description: "Your Pi-hole's DNS blocking: queries and blocked queries over the last day or any period, the domains and devices asked or blocked most, and blocking turned off for a while or on again."
+docs: https://docs.pi-hole.net/api/
+base_url_field: address
+sign_in:
+  - id: pihole
+    label: "Your Pi-hole's address, and its password or an app password"
+    fields:
+      - { name: address, label: "Your Pi-hole's address, such as http://pi.hole or https://pihole.home.example" }
+      - { name: password, label: "An app password (Settings, Web interface / API; it needs no 2FA), or the web interface's password", secret: true }
+# Refusals are {error: {key, message, hint}}; a wrong password is the session's own message.
+error: >-
+  status < 400 ? null
+  : (type(value) == map && has(value.error) && type(value.error) == map && has(value.error.message) ? string(value.error.message)
+  : (type(value) == map && has(value.session) && has(value.session.message) ? 'Pi-hole: ' + string(value.session.message) : null))
+actions:
+  summary:
+    label: "The last day's queries"
+    description: "Over the last 24 hours: queries, blocked queries and the percent blocked, unique domains, forwarded and cached queries, queries by type and status, active and known devices, and how many domains the block lists hold."
+    method: POST
+    path: /api/auth
+    send: &login { password: "{{ credential.password }}" }
+    then:
+      - method: GET
+        path: /api/stats/summary
+        headers: &sid { X-FTL-SID: "{{ input.previous.session.sid }}" }
+    output: { queries: record, clients: record, gravity: record }
+  summary_between:
+    label: "Queries over a period"
+    description: "From Pi-hole's long-term database, between two times: queries, blocked queries, the percent blocked and how many devices asked - for a week, a month or a day before today."
+    method: POST
+    path: /api/auth
+    send: *login
+    inputs:
+      - { name: from, label: "From (Unix time, in seconds)", kind: number, required: true }
+      - { name: until, label: "Until (Unix time, in seconds)", kind: number, required: true }
+    then:
+      - method: GET
+        path: /api/stats/database/summary
+        headers: *sid
+        query: { from: "{{ input.from }}", until: "{{ input.until }}" }
+    output: { sum_queries: number, sum_blocked: number, percent_blocked: number, total_clients: number }
+  top_domains:
+    label: "The domains asked for or blocked most"
+    description: "Over the last 24 hours, the domains asked for most - or, with blocked, blocked most - each with how many times, and the total and blocked queries."
+    method: POST
+    path: /api/auth
+    send: *login
+    inputs:
+      - { name: blocked, label: "The blocked ones", kind: boolean }
+      - { name: count, label: "How many (10 when empty)", kind: number }
+    then:
+      - method: GET
+        path: /api/stats/top_domains
+        headers: *sid
+        query: { blocked: "{{ If(Coalesce(input.blocked, false), \"true\", \"false\") }}", count: "{{ Coalesce(input.count, 10) }}" }
+    output: { domains: list, total_queries: number, blocked_queries: number }
+  top_clients:
+    label: "The devices asking or blocked most"
+    description: "Over the last 24 hours, the devices that asked most - or, with blocked, were blocked most - each with its address, its name when Pi-hole knows it, and how many times."
+    method: POST
+    path: /api/auth
+    send: *login
+    inputs:
+      - { name: blocked, label: "Those blocked most", kind: boolean }
+      - { name: count, label: "How many (10 when empty)", kind: number }
+    then:
+      - method: GET
+        path: /api/stats/top_clients
+        headers: *sid
+        query: { blocked: "{{ If(Coalesce(input.blocked, false), \"true\", \"false\") }}", count: "{{ Coalesce(input.count, 10) }}" }
+    output: { clients: list, total_queries: number, blocked_queries: number }
+  set_blocking:
+    label: "Turn blocking off or on"
+    description: "Turns ad blocking off - for a number of seconds, after which it comes back on by itself, or until turned on again - or on."
+    write: true
+    method: POST
+    path: /api/auth
+    send: *login
+    inputs:
+      - { name: blocking, label: "Blocking on (true) or off (false)", kind: boolean, required: true }
+      - { name: seconds, label: "For how many seconds, after which it turns back (for good when empty)", kind: number }
+    then:
+      - method: POST
+        path: /api/dns/blocking
+        headers: *sid
+        send: { blocking: "{{ input.blocking }}", timer: "{{ input.seconds }}" }
+    output: { blocking: text, timer: number }

@@ -1,0 +1,154 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# AgencyZoom: written by hand from AgencyZoom's OpenAPI reference, https://app.agencyzoom.com/openapi/agencyzoom.yaml
+# (read 2026-12-04; the reference page is https://app.agencyzoom.com/openapi/): Log the user in (POST
+# /v1/api/auth/login, username and password, a JWT given as a bearer token; the caller has the user's own rights),
+# Search leads (POST /v1/api/leads/list: pageSize up to 100, page from 0, totalCount), Get the lead details, Create lead
+# (pipelineId and stageId required), Create a lead note, Get a list of pipelines and stages, Get a list of employees,
+# Get a list of lead sources, and the ErrorResponse model (error, fieldErrors). The rate limit is 120 calls a minute.
+# Labels and descriptions are our own words.
+format: 2
+app: agencyzoom
+name: AgencyZoom
+category: insurance
+description: "Leads in AgencyZoom, the sales and service software for insurance agencies: found, read, added to the right pipeline and stage, and noted - with the agency's pipelines, producers and lead sources to choose from."
+docs: https://app.agencyzoom.com/openapi/
+hosts: [api.agencyzoom.com]
+base_url: https://api.agencyzoom.com
+sign_in:
+  - id: agencyzoom
+    label: "An AgencyZoom user's email and password"
+    fields:
+      - { name: username, label: "The user's email (the agency owner's, to reach everything)" }
+      - { name: password, label: "The user's password", secret: true }
+error: >-
+  type(value) == map && has(value.error) && value.error != null && string(value.error) != ''
+  ? string(value.error) + (has(value.fieldErrors) && type(value.fieldErrors) == list && size(value.fieldErrors) > 0
+    ? ': ' + value.fieldErrors.map(f, (has(f.field) ? string(f.field) + ' ' : '') + (has(f.error) ? string(f.error) : '')).join('; ') : '')
+  : null
+# Each action signs in first (AgencyZoom gives a token for a user's email and password), then makes its request.
+actions:
+  list_leads:
+    label: Find leads
+    description: "Up to 100 leads (a page of them) by name, email or phone (the start of it), status, pipeline, stage, producer, lead source or the days they were made - each with contact details, status, pipeline, stage, producer and quoted and sold premium."
+    method: POST
+    path: /v1/api/auth/login
+    send: &login { username: "{{ credential.username }}", password: "{{ credential.password }}" }
+    inputs:
+      - { name: name, label: "Whose name starts with" }
+      - { name: email, label: "Whose email starts with" }
+      - { name: phone, label: "Whose phone starts with" }
+      - { name: status, label: "Of this status: 0 new, 1 quoted, 2 won, 3 lost, 4 contacted", kind: number }
+      - { name: pipeline_id, label: "In this pipeline (its id)", kind: number }
+      - { name: stage_id, label: "In this stage (its id; several with commas)" }
+      - { name: producer_id, label: "Assigned to this producer (their id)", kind: number }
+      - { name: lead_source_id, label: "From this lead source (its id)", kind: number }
+      - { name: made_from, label: "Made on or after (such as 2026-12-01)" }
+      - { name: made_to, label: "Made on or before" }
+      - { name: page, label: "Which page of 100 (0 for the first)", kind: number }
+    then:
+      - method: POST
+        path: /v1/api/leads/list
+        headers: &token { Authorization: "Bearer {{ input.previous.jwt }}" }
+        send:
+          pageSize: 100
+          page: "{{ If(IsBlank(input.page), 0, input.page) }}"
+          customerName: "{{ input.name }}"
+          customerEmail: "{{ input.email }}"
+          customerPhone: "{{ input.phone }}"
+          status: "{{ input.status }}"
+          workflowId: "{{ input.pipeline_id }}"
+          workflowStageId: "{{ input.stage_id }}"
+          assignedTo: "{{ input.producer_id }}"
+          leadSourceId: "{{ input.lead_source_id }}"
+          startDate: "{{ input.made_from }}"
+          endDate: "{{ input.made_to }}"
+        result: value.leads
+    output: &lead { id: number, firstname: text, lastname: text, leadType: text, email: text, phone: text, city: text, state: text, zip: text, status: number, leadSourceName: text, createDate: text, quoted: number, premium: number, assignedTo: number, assignToFirstname: text, assignToLastname: text, workflowId: number, workflowName: text, workflowStageId: number }
+  get_lead:
+    label: Get a lead
+    description: "One lead in full: contact details and address, status, dates, quoted and sold premium, producer, service rep, pipeline and stage."
+    method: POST
+    path: /v1/api/auth/login
+    send: *login
+    inputs:
+      - &lead_id { name: lead_id, label: "The lead's id", required: true, kind: number }
+    then:
+      - method: GET
+        path: "/v1/api/leads/{{ input.lead_id }}"
+        headers: *token
+    output: *lead
+  create_lead:
+    label: Add a lead
+    description: "A personal lead in a pipeline and stage, assigned to a producer, from a lead source - with contact details, address, notes and tags; gives the new lead's id."
+    write: true
+    method: POST
+    path: /v1/api/auth/login
+    send: *login
+    inputs:
+      - { name: first_name, label: First name, required: true }
+      - { name: last_name, label: Last name }
+      - { name: email, label: Email, required: true }
+      - { name: phone, label: Phone }
+      - { name: pipeline_id, label: "The pipeline's id", required: true, kind: number }
+      - { name: stage_id, label: "The stage's id (in that pipeline)", required: true, kind: number }
+      - { name: producer_id, label: "Assigned to this producer (their id)", required: true, kind: number }
+      - { name: lead_source_id, label: "The lead source's id", required: true, kind: number }
+      - { name: street, label: Street address }
+      - { name: city, label: City }
+      - { name: state, label: State }
+      - { name: zip, label: ZIP or postal code }
+      - { name: country, label: "Country (such as USA)", required: true }
+      - { name: notes, label: Notes }
+      - { name: tags, label: "Tags, with semicolons between them" }
+    then:
+      - method: POST
+        path: /v1/api/leads/create
+        headers: *token
+        send:
+          firstname: "{{ input.first_name }}"
+          lastname: "{{ input.last_name }}"
+          email: "{{ input.email }}"
+          phone: "{{ input.phone }}"
+          pipelineId: "{{ input.pipeline_id }}"
+          stageId: "{{ input.stage_id }}"
+          assignTo: "{{ input.producer_id }}"
+          leadSourceId: "{{ input.lead_source_id }}"
+          streetAddress: "{{ input.street }}"
+          city: "{{ input.city }}"
+          state: "{{ input.state }}"
+          zip: "{{ input.zip }}"
+          country: "{{ input.country }}"
+          notes: "{{ input.notes }}"
+          tagNames: "{{ input.tags }}"
+    output: &done { id: number, message: text, result: boolean }
+  add_note:
+    label: Add a note to a lead
+    description: "A note on a lead's timeline."
+    write: true
+    method: POST
+    path: /v1/api/auth/login
+    send: *login
+    inputs:
+      - *lead_id
+      - { name: note, label: The note, required: true }
+    then:
+      - method: POST
+        path: "/v1/api/leads/{{ input.lead_id }}/notes"
+        headers: *token
+        send: { note: "{{ input.note }}" }
+    output: *done
+  list_setup:
+    label: List pipelines, producers or lead sources
+    description: "The agency's lead pipelines with their stages, its employees (who are producers, who are active), or its lead sources - for the ids other actions ask for."
+    method: POST
+    path: /v1/api/auth/login
+    send: *login
+    inputs:
+      - { name: what, label: "Which: pipelines, employees or lead_sources", required: true }
+    then:
+      - method: GET
+        path: "{{ Switch(input.what, \"employees\", \"/v1/api/employees\", \"lead_sources\", \"/v1/api/lead-sources\", \"/v1/api/pipelines-and-stages\") }}"
+        query: { type: "{{ If(Or(input.what = \"employees\", input.what = \"lead_sources\"), Blank(), \"lead\") }}" }
+        headers: *token
+    output: { id: number, name: text, stages: list, firstname: text, lastname: text, email: text, isProducer: boolean, isActive: boolean, categoryId: number }

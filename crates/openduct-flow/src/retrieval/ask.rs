@@ -169,18 +169,12 @@ pub(super) async fn run(
     let name = a.answer_with.as_deref().unwrap_or(&a.embed.credential);
     let credential = credential_of(effects, name, "ai", "answer_with")?;
     let asked = Instant::now();
-    let mut answer = effects
-        .http(crate::apps::request("ai", &credential, &fields)?)
-        .await?;
+    // Personal data and secrets masked on the way, and put back in the answer.
+    let mut answer = crate::masking::send(effects, crate::apps::request("ai", &credential, &fields)?).await?;
     // A model that refuses an optional sampling setting is asked again without it, once, as the AI step does.
-    let refused = crate::ai::refused_settings(&answer);
+    let refused = crate::ai::refused(&answer, &mut fields);
     if !refused.is_empty() {
-        for setting in &refused {
-            fields.remove(*setting);
-        }
-        answer = effects
-            .http(crate::apps::request("ai", &credential, &fields)?)
-            .await?;
+        answer = crate::masking::send(effects, crate::apps::request("ai", &credential, &fields)?).await?;
     }
     let ms = millis(asked);
     let result = as_json(

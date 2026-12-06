@@ -1,0 +1,142 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Perplexity: written by hand from Perplexity's own API reference, https://docs.perplexity.ai/api-reference/agent-post
+# (the Agent API, which took the place of the Sonar chat completions in 2026) and
+# https://docs.perplexity.ai/api-reference/search-post (the Search API), read 2026-12-05; every label and description
+# here is in our own words.
+app: perplexity
+name: Perplexity
+category: data
+description: "Answers from the web with numbered sources, at the effort asked for, and ranked search results - for research a team can check."
+docs: "https://docs.perplexity.ai/"
+hosts: [api.perplexity.ai]
+base_url: "https://api.perplexity.ai"
+sign_in:
+  - id: perplexity
+    label: "An API key"
+    fields:
+      - { name: api_key, label: "The API key (the API console's API Keys page; it starts pplx-)", secret: true }
+    headers: { Authorization: "Bearer {{ credential.api_key }}" }
+# A refusal's words; an answer of 200 that says the research failed fails the step too.
+error: >-
+  status < 400
+  ? (has(value.status) && value.status == 'failed' && has(value.error) && value.error != null ? value.error.message : null)
+  : (has(value.error) && type(value.error) == map && has(value.error.message) ? value.error.message : string(value))
+default_action: research
+actions:
+  research:
+    label: "Answer a question from the web, with sources"
+    description: >-
+      Perplexity searches the web, reads what it finds and writes an answer whose numbered marks ([web:1]) point to
+      its sources; with the answer, every page its searches found, the tokens and what it cost.
+    method: POST
+    path: /v1/agent
+    timeout: 300
+    inputs: &research_inputs
+      - { name: question, label: "The question", required: true }
+      - { name: instructions, label: "How to answer (such as: a short brief for a security team, with the date of each source)" }
+      - { name: effort, label: "How hard to work: fast, low (by default), medium, high, xhigh or ultra - higher reads more, takes longer and costs more" }
+      - { name: model, label: "A model of Perplexity's list instead of the effort's own, as provider/model (perplexity/sonar)" }
+      - { name: recency, label: "Only pages of the last hour, day, week, month or year" }
+      - { name: sites, label: "Only these sites, or never those written with a - before them, as a list such as [cisa.gov, nvd.nist.gov]", kind: list }
+      - { name: published_after, label: "Only pages published after this day, as 11/01/2026 (month first)" }
+      - { name: max_results, label: "At most this many results each search (1 to 50)", kind: number }
+      - { name: max_steps, label: "At most this many steps of searching and reading (1 to 500)", kind: number }
+      - { name: max_output_tokens, label: "At most this many tokens written in all", kind: number }
+    send:
+      input: "{{ input.question }}"
+      instructions: "{{ input.instructions }}"
+      effort: "{{ has(input.effort) && input.effort != null ? input.effort : (has(input.model) && input.model != null ? null : 'low') }}"
+      model: "{{ input.model }}"
+      max_steps: "{{ input.max_steps }}"
+      max_output_tokens: "{{ input.max_output_tokens }}"
+      tools:
+        - type: web_search
+          max_results: "{{ input.max_results }}"
+          filters:
+            search_recency_filter: "{{ input.recency }}"
+            search_domain_filter: "{{ input.sites }}"
+            search_after_date_filter: "{{ input.published_after }}"
+    result: &answered >-
+      {'answer': value.output.filter(o, o.type == 'message').map(o, o.content.filter(c, c.type == 'output_text').map(c, c.text).join('')).join('\n\n'),
+       'sources': value.output.filter(o, o.type == 'search_results').map(o, o.results).flatten(),
+       'status': value.status,
+       'model': value.model,
+       'tokens': has(value.usage) && value.usage != null ? value.usage.total_tokens : 0,
+       'cost_usd': has(value.usage) && value.usage != null && has(value.usage.cost) && value.usage.cost != null ? value.usage.cost.total_cost : null,
+       'id': value.id}
+    output: &answer_output { answer: text, sources: list, status: text, model: text, tokens: number, cost_usd: number, id: text }
+  start_research:
+    label: "Start research that takes a while"
+    description: >-
+      Sets Perplexity researching in the background - for a high effort that reads many pages, or anything over five
+      minutes - and gives its id at once; Check on research gives the answer once it is done.
+    write: true
+    method: POST
+    path: /v1/agent
+    timeout: 60
+    inputs: *research_inputs
+    send:
+      input: "{{ input.question }}"
+      instructions: "{{ input.instructions }}"
+      effort: "{{ has(input.effort) && input.effort != null ? input.effort : (has(input.model) && input.model != null ? null : 'low') }}"
+      model: "{{ input.model }}"
+      max_steps: "{{ input.max_steps }}"
+      max_output_tokens: "{{ input.max_output_tokens }}"
+      tools:
+        - type: web_search
+          max_results: "{{ input.max_results }}"
+          filters:
+            search_recency_filter: "{{ input.recency }}"
+            search_domain_filter: "{{ input.sites }}"
+            search_after_date_filter: "{{ input.published_after }}"
+      background: true
+    result: "{'id': value.id, 'status': value.status}"
+    output: { id: text, status: text }
+  get_research:
+    label: "Check on research"
+    description: >-
+      Research started in the background, by its id: queued or in_progress while it works; once completed, the
+      answer with its sources, tokens and cost, as Answer a question gives them.
+    method: GET
+    path: "/v1/agent/{{ input.id }}"
+    timeout: 60
+    inputs:
+      - { name: id, label: "The research's id (from Start research)", required: true }
+    result: *answered
+    output: *answer_output
+  cancel_research:
+    label: "Stop research"
+    description: "Stops research started in the background, by its id; it is then cancelled, and what it spent so far is spent."
+    write: true
+    method: POST
+    path: "/v1/agent/{{ input.id }}/cancel"
+    timeout: 60
+    inputs:
+      - { name: id, label: "The research's id", required: true }
+    result: "{'id': value.id, 'status': value.status}"
+    output: { id: text, status: text }
+  search:
+    label: "Search the web"
+    description: "Ranked pages for a search - or up to five searches at once - each with its title, address, the passage that fits and its date."
+    method: POST
+    path: /search
+    timeout: 60
+    inputs:
+      - { name: query, label: "What to search for (or a list of up to five searches)", required: true }
+      - { name: max_results, label: "At most this many results (1 to 20)", kind: number }
+      - { name: recency, label: "Only pages of the last hour, day, week, month or year" }
+      - { name: sites, label: "Only these sites, or never those written with a - before them, as a list", kind: list }
+      - { name: country, label: "Results for this country, as its two letters (LK, GB, US)" }
+      - { name: published_after, label: "Only pages published after this day, as 11/01/2026 (month first)" }
+      - { name: speed, label: "web (by default) or fast (cheaper, less thorough)" }
+    send:
+      query: "{{ input.query }}"
+      max_results: "{{ input.max_results }}"
+      search_recency_filter: "{{ input.recency }}"
+      search_domain_filter: "{{ input.sites }}"
+      country: "{{ input.country }}"
+      search_after_date_filter: "{{ input.published_after }}"
+      search_type: "{{ input.speed }}"
+    items: value.results
+    output: { title: text, url: text, snippet: text, date: text, last_updated: text }

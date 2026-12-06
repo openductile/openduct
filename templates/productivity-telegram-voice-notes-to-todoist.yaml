@@ -1,0 +1,114 @@
+format: 2
+name: Turn voice notes sent to your Telegram bot into Todoist tasks, confirmed in the chat
+description: >-
+  Send your Telegram bot a voice note - "remind Maria to send the Q4 price list by Friday" - or a text, from a chat
+  you allowed. The voice note is downloaded and written out by Deepgram's speech-to-text, and a model turns it into a
+  task: a short name, a due date in words, and who it is for. People are matched here to the collaborators of your
+  shared Todoist project: their names are replaced before the model reads the note, and put back after, so the model
+  never sees a name; email addresses and phone numbers are taken out too. The task is added and the bot confirms it
+  in the chat. Needs: a Telegram credential called telegram, a Deepgram credential called deepgram (a header
+  credential: Authorization and "Token" with your key), a Todoist credential called todoist, and an AI credential
+  called model.
+category: Productivity
+trigger:
+  telegram: { when: new_message, credential: telegram }
+# What a test runs on: a message as Telegram gives it.
+sample:
+  message_id: 412
+  date: 1796300000
+  chat: { id: 50123456, type: private }
+  from: { id: 50123456, is_bot: false }
+  voice: { file_id: AwACAgIAAxkBAAIBY2Z, duration: 7, mime_type: audio/ogg, file_size: 6200 }
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the chats allowed to add tasks (their ids) and the shared Todoist project.
+      chats: "{{ [50123456] }}"
+      project: '{{ "6Xproj0000000001" }}'
+  # Only the chats you allowed; a voice note or a text.
+  - where: "{{ And(chat.id in steps.settings.chats, Or(Not(IsBlank(voice)), Not(IsBlank(text)))) }}"
+  - name: heard
+    if:
+      when: "{{ Not(IsBlank(voice)) }}"
+      then:
+        - name: file
+          telegram: { action: get_file, credential: telegram, file_id: "{{ voice.file_id }}" }
+          retry: { attempts: 3, wait: 10s }
+        - name: voice_note
+          telegram: { action: download_file, credential: telegram, file_path: "{{ steps.file.file_path }}" }
+          retry: { attempts: 3, wait: 10s }
+        - name: listened
+          http:
+            method: POST
+            url: https://api.deepgram.com/v1/listen
+            credential: deepgram
+            query: { model: nova-3, smart_format: "true", detect_language: "true" }
+            file: '{{ steps.voice_note }}'
+            timeout: 2m
+            sample:
+              results:
+                channels:
+                  - alternatives:
+                      - transcript: "Remind Maria to send the Q4 price list to Nordfrakt by Friday."
+          retry: { attempts: 2, wait: 30s }
+  - name: people
+    todoist: { action: list_collaborators, credential: todoist, project_id: "{{ steps.settings.project }}" }
+    retry: { attempts: 3, wait: 10s }
+  # Each collaborator's name becomes [person n] before the model reads the note.
+  - name: note
+    javascript: |
+      const b = (steps.listened && steps.listened.body) || {};
+      const alt = (((b.results || {}).channels || [])[0] || {}).alternatives || [];
+      const { text: typed = "" } = value;
+      let text = String(value.voice ? ((alt[0] || {}).transcript || "") : typed).slice(0, 2000);
+      text = text.replace(/[\w.+-]+@[\w-]+(\.[\w-]+)+/g, "[email]").replace(/\+\d[\d\s().-]{7,}\d/g, "[phone]");
+      const people = (steps.people || []).map((p, i) => ({ tag: "[person " + (i + 1) + "]", id: p.id, name: String(p.name || "") }));
+      const esc = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      for (const p of people) {
+        const parts = [p.name, p.name.split(/\s+/)[0]].filter((n) => n.length > 1);
+        for (const n of parts) text = text.replace(new RegExp("\\b" + esc(n) + "\\b", "gi"), p.tag);
+      }
+      return { text, people: people.map((p) => ({ tag: p.tag, id: p.id })), names: Object.fromEntries(people.map((p) => [p.tag, p.name])) };
+  - where: "{{ Len(Trim(steps.note.text)) > 2 }}"
+  - name: task
+    ai:
+      credential: model
+      system: >-
+        You turn a short voice note into one to-do task: a name of a few words starting with a verb, the due date in
+        words only when the note says one ("Friday", "tomorrow 9am"), and who it is for - one of the [person n] tags
+        in the note, or none when it is for the one speaking. Write the task in the note's language.
+      prompt: '{{ "Today is " & format_time(Now(), "%A %d %B %Y") & "." & Char(10) & "People: " & Concat(steps.note.people, tag, ", ") & Char(10) & "Note: " & steps.note.text }}'
+      schema:
+        type: object
+        properties:
+          name: { type: string, maxLength: 150 }
+          due: { type: [string, "null"], maxLength: 40 }
+          for: { type: [string, "null"], maxLength: 20 }
+        required: [name]
+      temperature: 0
+      max_tokens: 200
+    retry: { attempts: 2, wait: 15s }
+  - name: filled
+    javascript: |
+      const t = (steps.task && steps.task.json) || {};
+      const names = steps.note.names;
+      const back = (s) => String(s || "").replace(/\[person \d+\]/g, (m) => names[m] || m);
+      const owner = steps.note.people.find((p) => p.tag === t.for);
+      const name = back(t.name).trim() || back(steps.note.text).slice(0, 120);
+      return { name, due: t.due || "", assignee: owner ? owner.id : "", who: owner ? names[owner.tag] : "", from_voice: !!value.voice, note: back(steps.note.text) };
+  - name: added
+    todoist:
+      action: create_task
+      credential: todoist
+      project_id: "{{ steps.settings.project }}"
+      content: "{{ steps.filled.name }}"
+      due_string: "{{ steps.filled.due }}"
+      assignee_id: "{{ steps.filled.assignee }}"
+      description: '{{ If(steps.filled.from_voice, "From a voice note: ", "From Telegram: ") & Left(steps.filled.note, 1000) }}'
+    retry: { attempts: 3, wait: 15s }
+  - name: confirm
+    telegram:
+      action: send
+      credential: telegram
+      chat_id: "{{ chat.id }}"
+      text: '{{ "Added: " & steps.filled.name & If(IsBlank(steps.filled.due), "", " - due " & steps.filled.due) & If(IsBlank(steps.filled.who), "", " - for " & steps.filled.who) }}'

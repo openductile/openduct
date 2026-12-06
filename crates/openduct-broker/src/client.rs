@@ -23,6 +23,7 @@ pub mod records;
 mod routed;
 mod secure;
 mod shared;
+mod trim; // a topic's retention changed, its oldest records taken away
 pub use group::{GroupState, Membership, range_assignment};
 pub use messages::{EARLIEST, Fetched, LATEST, Outgoing};
 pub use routed::Routed;

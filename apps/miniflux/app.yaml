@@ -1,0 +1,113 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Miniflux: written by hand from its REST API reference, internal/api/README.md in github.com/miniflux/v2 (read
+# 2026-12-04; linked from https://miniflux.app/docs/api.html: BASE_URL/v1, an API key in X-Auth-Token or Basic
+# authentication, refusals as {error_message}, GET /v1/entries with the entry filters as {total, entries}, default
+# limit 100 and at most 1000, PUT /v1/entries {entry_ids, status, starred} answered 204, GET /v1/feeds, POST /v1/feeds
+# {feed_url, category_id} answered 201 {feed_id}, GET /v1/categories with counts). Labels and descriptions are our own
+# words.
+format: 2
+app: miniflux
+name: Miniflux
+category: productivity
+description: "Your Miniflux reader: articles unread, starred or found by words - of a feed, a category or all, newest first - marked read or starred, the feeds and categories with their unread counts, a feed subscribed to, and a run for each new article."
+docs: https://miniflux.app/docs/api.html
+base_url_field: address
+sign_in:
+  - id: miniflux_api_key
+    label: An API key
+    fields:
+      - { name: address, label: "Your Miniflux's address with /v1, such as https://reader.example.com/v1" }
+      - { name: api_key, label: "The API key (Settings → API Keys)", secret: true }
+    headers: { X-Auth-Token: "{{ credential.api_key }}" }
+  - id: miniflux_password
+    label: Your user name and password
+    fields:
+      - { name: address, label: "Your Miniflux's address with /v1, such as https://reader.example.com/v1" }
+      - { name: username, label: User name }
+      - { name: password, label: Password, secret: true }
+    basic: { username: "{{ credential.username }}", password: "{{ credential.password }}" }
+error: "status >= 400 && type(value) == map && has(value.error_message) ? string(value.error_message) : (status >= 400 && type(value) == string && size(value) > 0 && size(value) < 500 ? value : null)"
+actions:
+  list_entries:
+    label: List articles
+    description: "Articles - unread, read or starred, of a feed or a category, published after a time, or with words in them - newest first unless said: each with its id, title, address, author, when published, whether read or starred, minutes to read, tags, its text (HTML) and its feed and category."
+    method: GET
+    path: /entries
+    query:
+      status: "{{ input.status }}"
+      starred: "{{ input.starred }}"
+      feed_id: "{{ input.feed_id }}"
+      category_id: "{{ input.category_id }}"
+      published_after: "{{ input.published_after }}"
+      search: "{{ input.search }}"
+      order: "{{ Coalesce(input.order, \"published_at\") }}"
+      direction: "{{ Coalesce(input.direction, \"desc\") }}"
+      limit: "{{ Coalesce(input.limit, 100) }}"
+    inputs:
+      - { name: status, label: "unread or read (both when empty)" }
+      - { name: starred, label: "Only starred (true) or not starred (false)", kind: boolean }
+      - { name: feed_id, label: "Only those of this feed (its id)", kind: number }
+      - { name: category_id, label: "Only those of this category (its id)", kind: number }
+      - { name: published_after, label: "Only those published after this time, in seconds since 1970", kind: number }
+      - { name: search, label: "Only those with these words" }
+      - { name: order, label: "Sorted by published_at (the default), created_at, changed_at, id, title, author, category_title" }
+      - { name: direction, label: "desc (the default) or asc" }
+      - { name: limit, label: "How many a page (100 when empty, at most 1000)", kind: number }
+    items: "type(value) == map && has(value.entries) && value.entries != null ? value.entries : []"
+    next: "type(value) == map && has(value.entries) && value.entries != null && size(value.entries) > 0 && (page == null ? 0 : int(page.offset)) + size(value.entries) < value.total ? {'offset': (page == null ? 0 : int(page.offset)) + size(value.entries)} : null"
+    max_pages: 10
+    output: { id: number, feed_id: number, status: text, title: text, url: text, author: text, published_at: text, created_at: text, starred: boolean, reading_time: number, tags: list, content: text, feed: record }
+  mark_entries:
+    label: Mark articles read or starred
+    description: "Marks articles, by their ids, read or unread, and starred or not."
+    write: true
+    method: PUT
+    path: /entries
+    inputs:
+      - { name: entry_ids, label: "The articles' ids", kind: list, required: true }
+      - { name: status, label: "read or unread" }
+      - { name: starred, label: "Starred (true) or not (false)", kind: boolean }
+    send: { entry_ids: "{{ input.entry_ids }}", status: "{{ input.status }}", starred: "{{ input.starred }}" }
+    result: "{'done': status < 300}"
+    output: { done: boolean }
+  list_feeds:
+    label: List feeds
+    description: "Every feed, those failing first: its id, title, site, feed address, category, when last and next checked, and its parsing error if any."
+    method: GET
+    path: /feeds
+    items: "type(value) == list ? value : []"
+    output: { id: number, title: text, site_url: text, feed_url: text, category: record, checked_at: text, next_check_at: text, parsing_error_message: text, parsing_error_count: number, disabled: boolean }
+  list_categories:
+    label: List categories
+    description: "Every category with its id and title, and how many feeds and unread articles it has."
+    method: GET
+    path: /categories
+    query: { counts: "true" }
+    items: "type(value) == list ? value : []"
+    output: { id: number, title: text, feed_count: number, total_unread: number, hide_globally: boolean }
+  subscribe:
+    label: Subscribe to a feed
+    description: "Subscribes to a feed by its address, in a category (your first when empty); Miniflux reads it before answering. Gives the new feed's id."
+    write: true
+    method: POST
+    path: /feeds
+    inputs:
+      - { name: feed_url, label: "The feed's address (RSS, Atom or JSON Feed)", required: true }
+      - { name: category_id, label: "The category's id", kind: number }
+      - { name: crawler, label: "Fetch each article's page for its whole text", kind: boolean }
+    send: { feed_url: "{{ input.feed_url }}", category_id: "{{ input.category_id }}", crawler: "{{ input.crawler }}" }
+    output: { feed_id: number }
+triggers:
+  new_entry:
+    label: A new article
+    description: "Each article that arrives in Miniflux (of a category, or all), checked every 5 minutes: its id, title, address, author, when published, its text and its feed. Those there before the workflow was turned on start nothing."
+    inputs:
+      - { name: category_id, label: "Only those of this category (its id)", kind: number }
+    poll:
+      method: GET
+      path: /entries
+      query: { category_id: "{{ input.category_id }}", order: id, direction: desc, limit: "100" }
+      items: "type(value) == map && has(value.entries) && value.entries != null ? value.entries : []"
+      id: string(item.id)
+      every: 5m

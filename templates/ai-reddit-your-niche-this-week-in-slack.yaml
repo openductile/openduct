@@ -1,0 +1,70 @@
+format: 2
+name: What your niche talks about on Reddit this week, summed up with the comments
+description: >-
+  Every Monday the week's top posts of the subreddits where your customers talk are gathered, the ten that drew the
+  most votes and conversation are read with their comments, and a model writes what people discussed: the
+  questions that keep coming up, what they recommend and complain about, and any mention of your kind of product -
+  with the links. One message in Slack, so product and marketing hear the market in its own words without spending
+  the morning on Reddit. Only the posts' and comments' text goes to the model, never who wrote them. Needs: a Reddit
+  sign-in called reddit, an AI credential called model, and a Slack credential called slack.
+  Before you use it: reading Reddit this way falls under Reddit's Data API terms - commercial use needs Reddit's
+  agreement, and its content may not be used to train a model without it. Check them first.
+category: AI
+trigger:
+  schedule: { every: week, on: [monday], at: "08:00", timezone: Europe/London }
+sample:
+  scheduled_at: "2026-12-07T08:00:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own.
+      subreddits: '{{ ["smallbusiness", "Entrepreneur", "ecommerce"] }}'
+      about: '{{ "We sell automation software for small shops." }}'
+      channel: '{{ "#market-watch" }}'
+  - name: top
+    for_each:
+      items: "{{ steps.settings.subreddits }}"
+      steps:
+        - name: posts
+          reddit: { action: list_top_posts, credential: reddit, subreddit: "{{ item }}", period: week }
+          retry: { attempts: 3, wait: 1m }
+          on_error: continue
+  - name: best
+    set:
+      list: >-
+        {{ FirstN(Sort(Filter(Flatten(ForAll(steps.top As t, FirstN(Coalesce(t.posts, []), 50))),
+        And(Not(over_18), diff_time(Now(), from_unix(created_utc), "days") <= 7)), score + num_comments * 2, "desc"), 10) }}
+  - where: "{{ CountRows(steps.best.list) > 0 }}"
+  - name: read
+    for_each:
+      items: "{{ steps.best.list }}"
+      steps:
+        - name: thread
+          reddit: { action: get_post_comments, credential: reddit, post_id: "{{ item.id }}", sort: top, limit: 30, depth: 1 }
+          retry: { attempts: 3, wait: 30s }
+          on_error: continue
+        - name: text
+          set:
+            body: >-
+              {{ "r/" & item.subreddit & " - " & item.title & " (" & Text(item.score) & " points, " & Text(item.num_comments) & " comments)" & Char(10) &
+              Left(Coalesce(item.selftext, ""), 1500) & Char(10) & "Comments:" & Char(10) &
+              Concat(ForAll(FirstN(Coalesce(steps.thread.comments, []), 30) As c, "- " & Left(c.body, 400)), Value, Char(10)) & Char(10) &
+              "Link: https://www.reddit.com" & item.permalink }}
+  - name: summary
+    ai:
+      credential: model
+      system: >-
+        You tell a small team what their market talked about on Reddit this week, from the posts and comments given.
+        {{ steps.settings.about }} Five short parts: the questions that keep coming up; what people recommend; what
+        they complain about; anything about a product like ours; two posts worth replying to, with their links. Only
+        what the text says; no user names. Slack formatting, under 2,500 characters.
+      prompt: '{{ Concat(ForAll(steps.read As r, r.text.body), Value, Char(10) & "---" & Char(10)) }}'
+      max_tokens: 1200
+    retry: { attempts: 2, wait: 1m }
+  - name: posted
+    slack:
+      action: send
+      credential: slack
+      channel: "{{ steps.settings.channel }}"
+      text: '{{ ":speech_balloon: *Your niche on Reddit this week*" & Char(10) & steps.summary.text }}'
+    retry: { attempts: 3, wait: 15s }

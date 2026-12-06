@@ -1,0 +1,60 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Lark (and Feishu): written by hand from the custom bot guide, "Custom bot usage guide"
+# (open.larksuite.com/document/client-docs/bot-v3/add-custom-bot, updated 2025-10-30, read 2026-12-04): a group's
+# custom bot is posted to at https://open.larksuite.com/open-apis/bot/v2/hook/<token> (open.feishu.cn for Feishu),
+# with {msg_type: text, content: {text}} or {msg_type: post, content: {post: {en_us: {title, content}}}}; it answers
+# {code: 0, msg: success} or a code and msg (9499 Bad Request, 19024 Key Words Not Found ...); 100 a minute, 5 a
+# second, and at most 20 KB a message.
+format: 2
+app: lark
+name: Lark
+category: communication
+description: "Messages to Lark (or Feishu) groups through their custom bots - one credential for all your groups, each picked by its name."
+docs: https://open.larksuite.com/document/client-docs/bot-v3/add-custom-bot
+hosts: [open.larksuite.com, open.feishu.cn]
+base_url: https://open.larksuite.com/open-apis/bot/v2/hook
+sign_in:
+  - id: lark_bots
+    label: "Lark groups' custom bots"
+    fields:
+      - name: bots
+        label: "Each group's name and its bot's webhook address, as name=address, separated by commas or one to a line"
+        secret: true
+  - id: feishu_bots
+    label: "Feishu groups' custom bots"
+    fields:
+      - name: bots
+        label: "Each group's name and its bot's webhook address, as name=address, separated by commas or one to a line"
+        secret: true
+    base_url: https://open.feishu.cn/open-apis/bot/v2/hook
+# Lark answers each message with a code: 0 is sent.
+error: >-
+  (type(value) == map && has(value.code) && value.code != 0)
+  ? (has(value.msg) ? value.msg + ' (' + string(value.code) + ')' : 'Lark answered code ' + string(value.code))
+  : (status >= 400 ? 'Lark answered ' + string(status) : null)
+actions:
+  send:
+    label: Post in a group
+    description: >-
+      A message in one of your groups, by the name you gave its bot: plain text, or with a title and a link (a rich
+      text post). A group whose name is not in the credential is refused by Lark.
+    write: true
+    method: POST
+    # The bot's token, from the line of the group named.
+    path: >-
+      /{{ Coalesce(regex_extract(First(Filter(Split(Substitute(credential.bots, Char(10), ","), ",") As l,
+      Lower(Trim(First(Split(l, "=")))) = Lower(Trim(input.group)))), "/hook/([A-Za-z0-9_-]+)", 1), EncodeUrl(Trim(input.group))) }}
+    inputs:
+      - { name: group, label: "The group, by the name given to its bot in the credential", required: true }
+      - { name: text, label: "The message (at most about 20 KB)", required: true }
+      - { name: title, label: "A title (the message is then a rich text post)" }
+      - { name: link, label: "A link under the message (with a title)" }
+      - { name: link_text, label: "The link's words (Open by default)" }
+    send: >-
+      {{ If(IsBlank(input.title), { msg_type: "text", content: { text: input.text } },
+      { msg_type: "post", content: { post: { en_us: { title: input.title,
+        content: If(IsBlank(input.link), [[{ tag: "text", text: input.text }]],
+          [[{ tag: "text", text: input.text }], [{ tag: "a", text: Coalesce(input.link_text, "Open"), href: input.link }]]) } } } }) }}
+    result: "{'sent': true}"
+    output: { sent: boolean }

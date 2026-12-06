@@ -1,3 +1,4 @@
+format: 2
 name: A supplier's PDF price list, read into Airtable
 description: >-
   Run it by hand with the address of a supplier's price list - the PDF on their website or in their e-mail's link - and
@@ -12,7 +13,7 @@ sample:
   url: https://supplier.example.com/files/price-list-2026-12.pdf
   supplier: Greenleaf Packaging
 steps:
-  - where: has(value.url) && value.url.startsWith('https://')
+  - where: '{{ And(Not(IsMissing(value.url)), StartsWith(value.url, "https://")) }}'
   - name: download
     http:
       url: "{{ value.url }}"
@@ -25,10 +26,10 @@ steps:
         GL-2201  Paper tape, 50 m               roll         $4.20
     retry: { attempts: 3, wait: 20s }
   - name: read
-    extract_file: { file: steps.download.body }
+    extract_file: { file: '{{ steps.download.body }}' }
   - name: enough
     if:
-      when: size(steps.read.text.trim()) < 40
+      when: '{{ Len(TrimEnds(steps.read.text)) < 40 }}'
       then:
         - stop: { error: "the price list holds almost no text - it may be a scan: ask the supplier for a PDF made from the document" }
   - name: lines
@@ -38,7 +39,7 @@ steps:
         You read suppliers' price lists. List every product with its code, its name, the unit it is sold in, its
         price as a number and the price's currency (three letters). Leave out lines that are not products. Answer
         with JSON only.
-      prompt: "{{ size(steps.read.text) > 60000 ? steps.read.text.substring(0, 60000) : steps.read.text }}"
+      prompt: "{{ If((Len(steps.read.text) > 60000), Mid(steps.read.text, 1, 60000), steps.read.text) }}"
       schema:
         type: object
         properties:
@@ -60,7 +61,7 @@ steps:
     datetime: {}
   - name: each
     for_each:
-      items: "has(steps.lines.json.products) && steps.lines.json.products != null ? steps.lines.json.products : []"
+      items: '{{ If(steps.lines.json.products <> Blank(), steps.lines.json.products, []) }}'
       steps:
         - name: record
           airtable:
@@ -81,5 +82,5 @@ steps:
           retry: { attempts: 3, wait: 10s }
   - name: done
     set:
-      supplier: value.supplier
-      products: size(steps.each)
+      supplier: '{{ value.supplier }}'
+      products: '{{ Len(steps.each) }}'

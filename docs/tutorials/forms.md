@@ -7,7 +7,7 @@ answers. Any form tool that can call a webhook works; this page shows the common
 
 1. A workflow whose trigger is a **Webhook**, with a token ([triggers](triggers.md#webhook-another-system-calls-its-address)).
 2. The studio reachable from the internet - behind HTTPS, named with `--studio-host` - so the form tool can call it
-   ([deployment](../deployment.md#the-studio-and-workflows-in-a-cluster)).
+   ([deployment](../cluster.md#the-studio-and-workflows-in-a-cluster)).
 3. The address to give the form tool: the workflow's address with the token added, as
    `https://flows.example.com/hooks/01a1e8a94aba7177bdd8d2734a236a7e?token=your-own-token`.
 4. A sample input shaped like what the form sends. The surest way: answer the form once with the workflow on, and
@@ -81,8 +81,9 @@ answer is then `value.answers['Your question']`.
 
 ## Microsoft Forms
 
-Microsoft Forms calls no webhook itself either. A Power Automate flow - *When a new response is submitted*, then *Get
-response details*, then an *HTTP* action posting the details as JSON to the address - does it.
+Microsoft Forms calls no webhook itself either. A flow in Microsoft's own automation service does it: *When a new
+response is submitted*, then *Get response details*, then an *HTTP* action posting the details as JSON to the
+address.
 
 ## A form on your own site
 

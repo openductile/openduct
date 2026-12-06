@@ -1,0 +1,146 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Cloudinary: written by hand from Cloudinary's documentation (https://cloudinary.com/documentation, read
+# 2026-12-04): Upload API overview (Basic Authentication with the API key and secret, the api-eu and api-ap hosts,
+# errors as {error: {message}}) and its reference for upload and destroy; Admin API overview and its reference for
+# Get resources, Get details of a single resource by public ID, Search for resources and Triggers (GET, POST and
+# DELETE /triggers); Notifications and Verifying notification signatures. Labels are our own words.
+format: 2
+app: cloudinary
+name: Cloudinary
+category: files
+description: "Images, videos and files in Cloudinary: uploaded from an address, read, listed, searched and removed, and the addresses Cloudinary tells when uploads finish."
+docs: https://cloudinary.com/documentation/admin_api
+hosts: [api.cloudinary.com, api-eu.cloudinary.com, api-ap.cloudinary.com]
+base_url: 'https://{{ If(Lower(Coalesce(credential.region, "")) = "eu", "api-eu", If(Lower(Coalesce(credential.region, "")) = "ap", "api-ap", "api")) }}.cloudinary.com/v1_1/{{ credential.cloud_name }}'
+sign_in:
+  - id: cloudinary
+    label: "Your cloud name, API key and API secret"
+    fields:
+      - { name: cloud_name, label: "Your product environment's cloud name (Console, Settings, API Keys)" }
+      - { name: api_key, label: "An API key" }
+      - { name: api_secret, label: "Its API secret", secret: true }
+      - { name: region, label: "eu or ap when your account is kept there (empty for the others)", optional: true }
+    basic: { username: "{{ credential.api_key }}", password: "{{ credential.api_secret }}" }
+error: "type(value) == map && has(value.error) && type(value.error) == map && has(value.error.message) ? value.error.message : (status >= 400 ? 'Cloudinary refused it' : null)"
+default_action: upload
+actions:
+  upload:
+    label: Upload from an address
+    description: >-
+      A file Cloudinary fetches from an address (or a data URI) and keeps, with its public id, folder and tags; gives
+      its public id, size, format and delivery address.
+    write: true
+    method: POST
+    path: '/{{ Coalesce(input.resource_type, "auto") }}/upload'
+    body: form
+    timeout: 120
+    inputs:
+      - { name: file, label: "The file's address (https://...), or a data URI", required: true }
+      - &rtype { name: resource_type, label: "image, video (and audio), raw, or auto (auto when empty)" }
+      - { name: public_id, label: "Its public id (made up by Cloudinary when empty)" }
+      - { name: asset_folder, label: "The folder it goes in, such as products/2026" }
+      - { name: tags, label: "Tags, separated by commas" }
+      - { name: overwrite, label: "Replace a file of the same public id", kind: boolean }
+    send:
+      file: "{{ input.file }}"
+      public_id: "{{ input.public_id }}"
+      asset_folder: "{{ input.asset_folder }}"
+      tags: "{{ input.tags }}"
+      overwrite: '{{ If(IsBlank(input.overwrite), Blank(), If(input.overwrite, "true", "false")) }}'
+    output: &asset { asset_id: text, public_id: text, version: number, resource_type: text, type: text, format: text, width: number, height: number, bytes: number, created_at: text, tags: list, secure_url: text, url: text, asset_folder: text, display_name: text, original_filename: text }
+  get_asset:
+    label: Read a file's details
+    description: A file's details by its public id - format, size, width and height, tags, folder and delivery address.
+    method: GET
+    path: '/resources/{{ Coalesce(input.resource_type, "image") }}/{{ Coalesce(input.type, "upload") }}/{{ input.public_id }}'
+    inputs:
+      - &public_id { name: public_id, label: "Its public id (with the file extension for raw files only)", required: true }
+      - { name: resource_type, label: "image, video or raw (image when empty)" }
+      - &dtype { name: type, label: "upload, private or authenticated (upload when empty)" }
+    output: *asset
+  list_assets:
+    label: List files
+    description: Files of one kind, every page, newest first - all, those whose public id starts with some text, or those made since a day.
+    method: GET
+    path: '/resources/{{ Coalesce(input.resource_type, "image") }}/{{ Coalesce(input.type, "upload") }}'
+    inputs:
+      - { name: resource_type, label: "image, video or raw (image when empty)" }
+      - *dtype
+      - { name: prefix, label: "Only public ids starting with this (then ordered by public id)" }
+      - { name: start_at, label: "Only those made since this time (2026-12-01)" }
+    query:
+      max_results: "500"
+      prefix: "{{ input.prefix }}"
+      start_at: "{{ input.start_at }}"
+      direction: '{{ If(IsBlank(input.prefix), "desc", Blank()) }}'
+    items: "has(value.resources) ? value.resources : []"
+    next: "has(value.next_cursor) && value.next_cursor != '' ? {'next_cursor': value.next_cursor} : null"
+    max_pages: 10
+    output: *asset
+  search:
+    label: Search files
+    description: >-
+      Files that match a search in Cloudinary's own words - such as tags=sale AND uploaded_at>1d, or folder:products
+      - newest first, every page, with their tags.
+    method: POST
+    path: /resources/search
+    inputs:
+      - { name: expression, label: "The search, such as tags=sale AND resource_type:image", required: true }
+    send:
+      expression: "{{ input.expression }}"
+      sort_by: [{ created_at: desc }]
+      max_results: 500
+      with_field: [tags]
+    items: "has(value.resources) ? value.resources : []"
+    next: "has(value.next_cursor) && value.next_cursor != '' ? {'next_cursor': value.next_cursor} : null"
+    max_pages: 10
+    output: *asset
+  destroy:
+    label: Remove a file
+    description: A file removed by its public id (and its copies at the edge cleared, if you say). Gives ok, or not found.
+    write: true
+    method: POST
+    path: '/{{ Coalesce(input.resource_type, "image") }}/destroy'
+    body: form
+    inputs:
+      - *public_id
+      - { name: resource_type, label: "image, video or raw (image when empty)" }
+      - { name: invalidate, label: "Clear the copies kept at the edge too", kind: boolean }
+    send:
+      public_id: "{{ input.public_id }}"
+      invalidate: '{{ If(Coalesce(input.invalidate, false), "true", Blank()) }}'
+    output: { result: text }
+  list_triggers:
+    label: List notification addresses
+    description: The addresses Cloudinary tells when something happens (an upload finished, a file removed ...), each with its id and event.
+    method: GET
+    path: /triggers
+    inputs:
+      - { name: event_type, label: "Only those of this event, such as upload" }
+    query: { event_type: "{{ input.event_type }}" }
+    items: "has(value.triggers) ? value.triggers : []"
+    output: &trigger { id: text, uri: text, event_type: text, uri_type: text, created_at: text, updated_at: text, auth_scheme: text }
+  add_trigger:
+    label: Add a notification address
+    description: >-
+      An address Cloudinary tells about an event - upload for each finished upload - for every upload of the product
+      environment. Cloudinary signs what it sends in its own way: give an address carrying a secret of its own.
+    write: true
+    method: POST
+    path: /triggers
+    inputs:
+      - { name: uri, label: "The address to tell", required: true }
+      - { name: event_type, label: "The event, such as upload, delete or rename (upload when empty)" }
+    send: { uri: "{{ input.uri }}", event_type: '{{ Coalesce(input.event_type, "upload") }}' }
+    output: *trigger
+  delete_trigger:
+    label: Remove a notification address
+    description: A notification address removed, by its id.
+    write: true
+    method: DELETE
+    path: "/triggers/{{ input.trigger_id }}"
+    inputs:
+      - { name: trigger_id, label: "Its id (List notification addresses)", required: true }
+    result: "{'deleted': true}"
+    output: { deleted: boolean }

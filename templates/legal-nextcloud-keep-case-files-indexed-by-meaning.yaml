@@ -1,0 +1,104 @@
+format: 2
+name: Keep case files in Nextcloud indexed by meaning, with their client and matter - on your own servers
+description: >-
+  Each PDF or text file added or changed under Cases/<client>/<matter>/ in your Nextcloud is read, cut into passages
+  page by page, and kept in PostgreSQL with pgvector as vectors made by an embedding model in Ollama on your own
+  server - with its client, matter, file and page, so "Search case files by meaning" can find and filter them. A file
+  deleted there is taken out of the index. Nothing leaves your network. Scans (a PDF of pictures holds no text) are
+  passed over. Needs: Nextcloud's webhook listeners sending file-created, file-written and file-deleted events to the
+  workflow's address, the files in a Team folder, a basic credential called nextcloud_files (a Nextcloud user who is a
+  member of it, and an app password), a PostgreSQL credential called cases_db (with the pgvector extension), an AI
+  credential called local_model with Ollama's address (http://<server>:11434/v1) and an embedding model
+  (nomic-embed-text), and OpenDuct started with --allow-private-network so it may reach them.
+category: Legal
+trigger:
+  webhook: {}
+# What a test runs on: a file event as Nextcloud's webhook listeners send it.
+sample:
+  user: { uid: legal, displayName: Legal }
+  time: 1764770400
+  event:
+    class: OCP\Files\Events\Node\NodeCreatedEvent
+    node: { id: 51870, path: /legal/files/Cases/Harbour Bakery/Lease dispute 2026/witness-statement.pdf }
+steps:
+  - name: settings
+    set:
+      # Change these to your own: Nextcloud's address and the folder cases are in. (The passages are kept in the
+      # table case_pieces: change it in both steps that name it, and in the search workflow, to keep them elsewhere.)
+      nextcloud: '{{ "https://cloud.example.internal" }}'
+      # The Nextcloud user of the credential nextcloud_files: files are read (and written) at the same path in its
+      # own files, so keep them in a Team folder it is a member of - a Team folder has the same path for everyone.
+      account: '{{ "openduct" }}'
+      cases: '{{ "Cases/" }}'
+  - name: file
+    javascript: |
+      const full = String(((value.event || {}).node || {}).path || "");
+      const user = (full.match(/^\/[^/]+/) || [""])[0];
+      const path = full.replace(/^\/[^/]+\/files\//, "");
+      const rest = path.startsWith(steps.settings.cases) ? path.slice(steps.settings.cases.length).split("/") : [];
+      const kind = String((value.event || {}).class || "").split("\\").pop();
+      return { user, path, name: rest[rest.length - 1] || "", client: rest.length >= 3 ? rest[0] : "", matter: rest.length >= 3 ? rest[1] : "", kind };
+  # A PDF or text file in a client's matter folder.
+  - where: '{{ And(Not(IsBlank(steps.file.client)), IsMatch(Lower(steps.file.name), ".*\.(pdf|txt|md)$")) }}'
+  - name: change
+    if:
+      when: '{{ steps.file.kind = "NodeDeletedEvent" }}'
+      then:
+        - name: forget
+          vector_store: { action: delete, store: postgres, credential: cases_db, table: case_pieces, source: "{{ steps.file.path }}" }
+          retry: { attempts: 3, wait: 15s }
+      else:
+        - name: download
+          http:
+            url: '{{ steps.settings.nextcloud & "/remote.php/dav/files/" & steps.settings.account & "/" & Substitute(EncodeUrl(steps.file.path), "%2F", "/") }}'
+            credential: nextcloud_files
+            response: file
+            fail_on_status: true
+            # What a test reads instead: a document's text.
+            sample: |-
+              WITNESS STATEMENT. I am the manager of the bakery at 4 Quay Street and have worked there since March 2021.
+
+              On 3 October 2026 water came through the ceiling above the ovens after heavy rain. I reported it to the
+              landlord's agent the same day by email and again on 10 October. No repair was made until 2 November.
+
+              We closed the shop for six trading days while the ovens were checked, and lost the bread orders of two
+              cafés for the rest of October.
+          retry: { attempts: 3, wait: 15s }
+        - name: read
+          extract_file: { file: "{{ steps.download.body }}", by_page: true }
+          on_error: continue
+        # Each page's paragraphs packed into passages of about 1,200 characters, each with its client, matter and page.
+        - name: pieces
+          javascript: |
+            const r = steps.read || {};
+            const pages = Array.isArray(r.page_texts) ? r.page_texts : (r.text ? [r.text] : []);
+            const out = [];
+            pages.forEach((page, p) => {
+              let cur = "";
+              const flush = () => {
+                if (cur.trim().length > 40) out.push({ source: steps.file.path, position: out.length, text: cur.trim(),
+                  metadata: { client: steps.file.client, matter: steps.file.matter, file: steps.file.name, page: Array.isArray(r.page_texts) ? p + 1 : null } });
+                cur = "";
+              };
+              for (const para of String(page).split(/\n\s*\n/)) {
+                if (cur && (cur + "\n\n" + para).length > 1200) flush();
+                cur = cur ? cur + "\n\n" + para : para;
+                while (cur.length > 2400) { const head = cur.slice(0, 1200); cur = cur.slice(1200); out.push({ source: steps.file.path, position: out.length, text: head, metadata: { client: steps.file.client, matter: steps.file.matter, file: steps.file.name, page: Array.isArray(r.page_texts) ? p + 1 : null } }); }
+              }
+              flush();
+            });
+            return out.slice(0, 4000);
+        - name: keep
+          if:
+            when: "{{ CountRows(steps.pieces) > 0 }}"
+            then:
+              - name: kept
+                vector_store:
+                  action: add
+                  store: postgres
+                  credential: cases_db
+                  table: case_pieces
+                  create: true
+                  embed_with: local_model
+                  pieces: "{{ steps.pieces }}"
+                retry: { attempts: 3, wait: 30s }

@@ -30,6 +30,9 @@ const SETTINGS: &[&str] = &[
     "max_total_tokens",
     "timeout",
     "temperature",
+    "files",
+    "fallback",
+    "guard",
 ];
 /// The steps that shape a run, which are not tools: a tool works something out or reaches out, and answers.
 const NOT_TOOLS: &[&str] = &["where", "if", "for_each", "switch", "respond", "wait", "stop"];
@@ -112,9 +115,8 @@ impl Reader {
         };
         let model = optional("model")?;
         let instructions = optional("instructions")?;
-        let input = optional("input")?.ok_or_else(|| {
-            format!("{at}.input: what the agent is to do in each run, as {{{{ value.message }}}}")
-        })?;
+        let input = optional("input")?
+            .ok_or_else(|| format!("{at}.input: what the agent is to do in each run, as =value.message"))?;
         let tools = self.tools(s.get("tools"), at)?;
         let allow = match s.get("allow") {
             None | Some(Json::Null) => None,
@@ -124,7 +126,9 @@ impl Reader {
                     let name = name
                         .as_str()
                         .ok_or_else(|| format!("{at}.allow[{i}]: a tool's name"))?;
-                    if !tools.iter().any(|t| t.spec.name == name) {
+                    // An MCP server's tools are known when the run starts.
+                    let served = tools.iter().any(|t| matches!(t.does, ToolKind::McpServer(_)));
+                    if !served && !tools.iter().any(|t| t.spec.name == name) {
                         return Err(format!("{at}.allow[{i}]: {name:?} is not one of its tools"));
                     }
                     names.push(name.to_owned());
@@ -148,26 +152,45 @@ impl Reader {
                 .filter(|d| *d >= Duration::from_secs(1) && *d <= MAX_TIMEOUT)
                 .ok_or_else(|| format!("{at}.timeout: as 5m, at most 30m"))?,
         };
+        // A limit may be a formula (a string), worked out when the step runs; the fixed one stays its default.
+        let mut limits_from = Vec::new();
+        for limit in crate::agent::Limit::ALL {
+            if let Some(v @ Json::String(_)) = s.get(limit.name()) {
+                limits_from.push((limit, self.template(v, &format!("{at}.{}", limit.name()))?));
+            }
+        }
+        let fixed = |limit: crate::agent::Limit, default: u64| -> Result<u64, String> {
+            if matches!(s.get(limit.name()), Some(Json::String(_))) {
+                Ok(default)
+            } else {
+                count(s, limit.name(), at, default, limit.range())
+            }
+        };
+        use crate::agent::Limit as L;
         let limits = Limits {
-            max_turns: u32::try_from(count(s, "max_turns", at, u64::from(defaults.max_turns), (1, 50))?)
+            max_turns: u32::try_from(fixed(L::Turns, u64::from(defaults.max_turns))?)
                 .unwrap_or(defaults.max_turns),
-            max_tool_calls: u32::try_from(count(
-                s,
-                "max_tool_calls",
-                at,
-                u64::from(defaults.max_tool_calls),
-                (0, 100),
-            )?)
-            .unwrap_or(defaults.max_tool_calls),
+            max_tool_calls: u32::try_from(fixed(L::ToolCalls, u64::from(defaults.max_tool_calls))?)
+                .unwrap_or(defaults.max_tool_calls),
             timeout,
             max_tokens: count(s, "max_tokens", at, defaults.max_tokens, (1, 200_000))?,
-            max_total_tokens: count(
-                s,
-                "max_total_tokens",
-                at,
-                defaults.max_total_tokens,
-                (1, 10_000_000),
-            )?,
+            max_total_tokens: fixed(L::TotalTokens, defaults.max_total_tokens)?,
+        };
+        let guard = match s.get("guard") {
+            None | Some(Json::Null) => None,
+            Some(Json::Object(g)) => {
+                let mut def = self.guard_def(g, &format!("{at}.guard"), &["refusal"])?;
+                // Topics are judged by the agent's own model unless the guard names another.
+                if def.credential.is_none() {
+                    def.credential = Some(credential.clone());
+                }
+                Some(Box::new(def))
+            }
+            Some(_) => {
+                return Err(format!(
+                    "{at}.guard: {{mask: personal, refuse: {{...}}, refusal: ...}}"
+                ));
+            }
         };
         Ok(Kind::Agent(Box::new(Agent {
             credential,
@@ -179,7 +202,17 @@ impl Reader {
             memory: self.memory(s.get("memory"), at)?,
             output: output(s.get("output"), at)?,
             limits,
+            limits_from,
             temperature,
+            files: s
+                .get("files")
+                .map(|f| self.tree(f, &format!("{at}.files")))
+                .transpose()?,
+            fallback: crate::ai_fallback::read(
+                s.get("fallback").unwrap_or(&Json::Null),
+                &format!("{at}.fallback"),
+            )?,
+            guard,
         })))
     }
 
@@ -200,6 +233,14 @@ impl Reader {
         let mut out = Vec::with_capacity(list.len());
         for (i, tool) in list.iter().enumerate() {
             let place = format!("{at}.tools[{i}]");
+            // The think tool, an MCP server's tools: tools of their own, not steps.
+            if let Some(kit) = crate::agent::kits::read(tool, &place, &|v, a| self.template(v, a))? {
+                if !kit.spec.name.is_empty() && !names.insert(kit.spec.name.clone()) {
+                    return Err(format!("{place}: another tool has the name {:?}", kit.spec.name));
+                }
+                out.push(kit);
+                continue;
+            }
             let t = settings(tool, &place)?;
             let name = text(t.get("name")).ok_or_else(|| format!("{place}.name: the tool's name"))?;
             if name.is_empty()
@@ -253,6 +294,25 @@ impl Reader {
                  name, description and parameters"
             ));
         };
+        // browser: `browse` is a tool of its own kind - one browser session for the agent's turns.
+        if kind == "browse" {
+            let def = crate::browser::tool::parse(
+                t.get("browse").unwrap_or(&Json::Null),
+                &format!("{at}.browse"),
+                &|v, a| self.template(v, a),
+            )?;
+            if t.contains_key("parameters") {
+                return Err(format!("{at}.parameters: the browse tool has its own"));
+            }
+            return Ok(ToolDef {
+                spec: ToolSpec {
+                    name: name.to_owned(),
+                    description: description.to_owned(),
+                    parameters: crate::browser::tool::parameters(&def),
+                },
+                does: ToolKind::Browse(Box::new(def)),
+            });
+        }
         if NOT_TOOLS.contains(&kind.as_str()) || !known(kind) {
             return Err(format!(
                 "{at}.{kind}: not a step a tool runs (http, javascript, python, run_workflow, agent, an app's action, \
@@ -289,6 +349,7 @@ impl Reader {
                 }
             }
             "web" => crate::web::tool_defaults(&mut body, &mut parameters), // web: the model gives the address
+            "command" | "ssh" => crate::shell::tool_defaults(&mut body, &mut parameters), // command and SSH
             other => {
                 if let (Some(def), Some(b)) = (crate::app_files::find(other), body.as_object_mut())
                     && let Some((_, action)) = def.action(b.get("action").and_then(Json::as_str))
@@ -331,7 +392,10 @@ impl Reader {
                 "{at}.parameters: a schema of type object - the arguments are a record of names and values"
             ));
         }
-        let step_kind = self.kind(kind, &body, &format!("{at}.{kind}"))?;
+        let mut step_kind = self.kind(kind, name, &body, &format!("{at}.{kind}"))?;
+        if let Kind::Shell(shell) = &mut step_kind {
+            shell.as_tool(); // command and SSH: a person approves each call
+        }
         Ok(ToolDef {
             spec: ToolSpec {
                 name: name.to_owned(),
@@ -369,7 +433,7 @@ impl Reader {
         }) {
             return Err(format!(
                 "{at}.{k}: not a setting of memory (key, window, clear, forget_after, store, credential, table, \
-                 create)"
+                 collection, create)"
             ));
         }
         let key = match s.get("key") {
@@ -377,9 +441,7 @@ impl Reader {
                 self.template(&json!(k), &format!("{at}.key"))?
             }
             _ => {
-                return Err(format!(
-                    "{at}.key: whose conversation it is, as {{{{ value.chat_id }}}}"
-                ));
+                return Err(format!("{at}.key: whose conversation it is, as =value.chat_id"));
             }
         };
         let window = usize::try_from(count(s, "window", &at, 10, (1, MAX_WINDOW))?).unwrap_or(10);
@@ -400,6 +462,78 @@ impl Reader {
             forget_after,
             store: crate::agent::stores::read(s, &at)?, // vector stores
         }))
+    }
+}
+
+impl Reader {
+    /// A `memory` step: the agent it names, whose conversation, and one of read, add or clear (see
+    /// [`crate::agent::memory_step`]). The agent's memory is found once every step is read.
+    pub(super) fn memory_step(&self, body: &Json, at: &str) -> Result<Kind, String> {
+        use crate::agent::memory_step::{MemoryAction, MemoryStep, how_many};
+        let at = format!("{at}.memory");
+        let s = body
+            .as_object()
+            .ok_or_else(|| format!("{at}: {{agent: <an agent step>, read: true}} - or add, or clear"))?;
+        if let Some(k) = s
+            .keys()
+            .find(|k| !matches!(k.as_str(), "agent" | "key" | "read" | "add" | "clear"))
+        {
+            return Err(format!(
+                "{at}.{k}: not a setting of memory (agent, key, read, add, clear)"
+            ));
+        }
+        let agent = text(s.get("agent"))
+            .ok_or_else(|| format!("{at}.agent: the agent step whose memory it is"))?
+            .trim()
+            .to_owned();
+        let key = match s.get("key") {
+            None | Some(Json::Null) => None,
+            Some(Json::String(k)) if !k.trim().is_empty() => {
+                Some(self.template(&json!(k), &format!("{at}.key"))?)
+            }
+            Some(_) => {
+                return Err(format!(
+                    "{at}.key: whose conversation, as {{{{ value.chat_id }}}}"
+                ));
+            }
+        };
+        let mut actions = ["read", "add", "clear"]
+            .into_iter()
+            .filter(|a| s.contains_key(*a));
+        let (Some(action), None) = (actions.next(), actions.next()) else {
+            return Err(format!("{at}: one of read, add or clear"));
+        };
+        let value = s.get(action).unwrap_or(&Json::Null);
+        let action = match action {
+            "read" => MemoryAction::Read(how_many(value, &format!("{at}.read"))?),
+            "clear" => MemoryAction::Clear(how_many(value, &format!("{at}.clear"))?),
+            _ => {
+                let a = value
+                    .as_object()
+                    .ok_or_else(|| format!("{at}.add: {{message: ..., answer: ...}}"))?;
+                if let Some(k) = a.keys().find(|k| !matches!(k.as_str(), "message" | "answer")) {
+                    return Err(format!("{at}.add.{k}: not a setting of add (message, answer)"));
+                }
+                let part = |name: &str| match a.get(name) {
+                    Some(v @ Json::String(t)) if !t.trim().is_empty() => {
+                        self.template(v, &format!("{at}.add.{name}"))
+                    }
+                    _ => Err(format!(
+                        "{at}.add.{name}: the turn's {name}, as text or a formula in {{{{ }}}}"
+                    )),
+                };
+                MemoryAction::Add {
+                    message: part("message")?,
+                    answer: part("answer")?,
+                }
+            }
+        };
+        Ok(Kind::Memory(Box::new(MemoryStep {
+            agent,
+            key,
+            action,
+            memory: None,
+        })))
     }
 }
 
@@ -495,7 +629,9 @@ mod tests {
           google_sheets: {{ action: add_row, credential: sheets, spreadsheet_id: abc }}
 "
         ));
-        let crate::agent::ToolKind::Step { fills, .. } = &a.tools[0].does;
+        let crate::agent::ToolKind::Step { fills, .. } = &a.tools[0].does else {
+            panic!("a step") // browser: another kind of tool is not one
+        };
         assert!(!fills.contains(&"spreadsheet_id".to_owned()), "{fills:?}");
         let p = &a.tools[0].spec.parameters;
         assert!(p["properties"].get("spreadsheet_id").is_none());

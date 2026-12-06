@@ -53,9 +53,11 @@ workflow's own webhook trigger can take it.
 
 ## Tested
 
+Not run against a live account; tested against recorded exchanges.
+
 Recorded exchanges (`tests/`), first made from the API description's schemas and then written by hand with made-up
-values: every action, a lead list over two pages, the trigger's first poll and a finished launch read with its
-results, and a launch that is not there refused (404). Not run against a live Phantombuster account.
+values: every action, a lead list over two pages, the trigger's first poll and a finished launch read with its results,
+and a launch that is not there refused (404).
 
 ```sh
 openduct app check apps/phantombuster --bar 80

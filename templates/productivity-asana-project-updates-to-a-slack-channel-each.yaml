@@ -1,0 +1,66 @@
+format: 2
+name: Give each Asana project its own Slack channel for updates
+description: >-
+  Every weekday at 5 pm each active Asana project posts its day to a Slack channel of its own - #proj- and the
+  project's name, made into a channel name (Website relaunch 2027 -> #proj-website-relaunch-2027): the tasks finished
+  since yesterday and by whom, and what is due in the next three days and not done. Each project's people follow one
+  channel instead of everyone's notifications; a project with nothing to say posts nothing, and one whose channel does
+  not exist yet is listed for you to create it. Nothing is sent to a model. Needs: an Asana credential called asana,
+  and a Slack credential called slack (a bot in the #proj- channels).
+category: Productivity
+trigger:
+  schedule: { every: weekday, at: "17:00", timezone: Europe/London }
+sample:
+  scheduled_at: "2026-12-04T17:00:00Z"
+steps:
+  - name: settings
+    set:
+      # Change this to your own: the workspace (its id is in Asana's address after /0/).
+      workspace: '{{ "1200000000000001" }}'
+  - name: projects
+    asana: { action: list_projects, credential: asana, workspace: "{{ steps.settings.workspace }}", archived: false }
+    retry: { attempts: 3, wait: 30s }
+  - name: seen
+    javascript:
+      state: true
+      code: |
+        // The tasks already seen done, by project, so each finished task is told once.
+        return { done: (state && state.done) || {} };
+  - name: each
+    for_each:
+      items: "{{ Coalesce(steps.projects, []) }}"
+      steps:
+        - name: tasks
+          asana: { action: list_project_tasks, credential: asana, project_id: "{{ item.gid }}" }
+          retry: { attempts: 3, wait: 30s }
+        - name: day
+          javascript: |
+            const before = steps.seen.done[item.gid] || [], tasks = steps.tasks || [];
+            const soon = Date.now() + 3 * 86400000;
+            const finished = tasks.filter((t) => t.completed && !before.includes(t.gid));
+            const due = tasks.filter((t) => !t.completed && t.due_on && Date.parse(t.due_on) <= soon);
+            const who = (t) => (t.assignee && t.assignee.name) ? " (" + t.assignee.name + ")" : "";
+            const lines = [];
+            if (finished.length) lines.push("*Done:*", ...finished.map((t) => "- " + t.name + who(t)));
+            if (due.length) lines.push("*Due in the next three days:*", ...due.map((t) => "- " + t.name + " - " + t.due_on + who(t)));
+            return { text: lines.join("\n"), done_now: tasks.filter((t) => t.completed).map((t) => t.gid) };
+        - name: channel
+          set:
+            name: '{{ "#proj-" & Left(Lower(regex_replace(Trim(item.name), "[^A-Za-z0-9]+", "-")), 70) }}'
+        - name: post
+          if:
+            when: "{{ Not(IsBlank(steps.day.text)) }}"
+            then:
+              - name: posted
+                slack: { action: send, credential: slack, channel: "{{ steps.channel.name }}", text: '{{ "*" & item.name & "* today" & Char(10) & steps.day.text }}' }
+                on_error: continue
+  - name: remember
+    javascript:
+      state: true
+      code: |
+        // What is done now, so tomorrow tells only what finishes after today.
+        state.done = {};
+        (steps.projects || []).forEach((p, i) => { state.done[p.gid] = ((steps.each[i] || {}).day || {}).done_now || []; });
+        // A channel Slack did not know: the bot is not in it, or it does not exist yet.
+        const missing = steps.each.filter((p) => p.posted && p.posted.error).map((p) => p.channel.name);
+        return { channels_to_create: missing };

@@ -1,0 +1,57 @@
+format: 2
+name: Email a weekly home-network report from AdGuard Home
+description: >-
+  Every Monday morning an e-mail sums up the last seven days of your network from AdGuard Home: how many DNS queries
+  the devices made, how many were blocked and what share that is, the sites kept from children by safe search and
+  parental control, threats caught by safe browsing, how fast answers came, the busiest day, the ten domains blocked
+  most and the devices that asked most. It is the week at a glance - whether a new television is phoning home all
+  day, or a laptop suddenly asks for far more than usual - without opening the dashboard. Nothing is sent to a model.
+  Needs: an AdGuard Home credential called adguard (its address, user name and password) with its statistics kept for
+  at least 7 days (Settings, General settings, Statistics), and a Gmail credential called gmail.
+category: Engineering
+trigger:
+  schedule: { every: week, on: [monday], at: "07:30", timezone: Europe/London }
+# What a test runs on: the time the schedule was due.
+sample:
+  scheduled_at: "2026-12-07T07:30:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: who gets the report, and your names for devices AdGuard Home knows by address.
+      to: '{{ "ana@home.example" }}'
+      device_names: '{{ [{ client: "192.168.1.40", name: "Living room TV" }, { client: "192.168.1.23", name: "Bo''s laptop" }] }}'
+  - name: stats
+    adguard_home: { action: get_stats, credential: adguard, hours: 168 }
+    retry: { attempts: 3, wait: 1m }
+  - name: week
+    set:
+      queries: '{{ Coalesce(steps.stats.num_dns_queries, 0) }}'
+      blocked: '{{ Coalesce(steps.stats.num_blocked_filtering, 0) }}'
+      top_blocked: '{{ Coalesce(steps.stats.top_blocked_domains, []) }}'
+      top_clients: '{{ Coalesce(steps.stats.top_clients, []) }}'
+      per_day: '{{ Coalesce(steps.stats.dns_queries, []) }}'
+  - name: report
+    set:
+      share: '{{ If(steps.week.queries = 0, 0, Round(steps.week.blocked / steps.week.queries * 100, 1)) }}'
+      busiest: '{{ If(CountRows(steps.week.per_day) = 0, 0, Max(steps.week.per_day)) }}'
+      blocked_list: '{{ Concat(FirstN(steps.week.top_blocked, 10), name & " (" & Text(count, "#,##0") & ")", Char(10) & "  ") }}'
+      devices: >-
+        {{ Concat(FirstN(steps.week.top_clients, 5) As c,
+        Coalesce(First(Filter(steps.settings.device_names As d, d.client = c.name)).name, c.name) & " (" & Text(c.count, "#,##0") & ")",
+        Char(10) & "  ") }}
+  - name: mail
+    gmail:
+      action: send_email
+      credential: gmail
+      to: "{{ steps.settings.to }}"
+      subject: '{{ "Home network, last 7 days: " & Text(steps.week.blocked, "#,##0") & " blocked (" & steps.report.share & "%)" }}'
+      text: >-
+        {{ "Your network over the last 7 days, from AdGuard Home:" & Char(10) & Char(10) &
+        "DNS queries: " & Text(steps.week.queries, "#,##0") & " (busiest day " & Text(steps.report.busiest, "#,##0") & ")" & Char(10) &
+        "Blocked by the filters: " & Text(steps.week.blocked, "#,##0") & " - " & steps.report.share & "%" & Char(10) &
+        "Threats stopped by safe browsing: " & Coalesce(steps.stats.num_replaced_safebrowsing, 0) & Char(10) &
+        "Safe search and parental control: " & (Coalesce(steps.stats.num_replaced_safesearch, 0) + Coalesce(steps.stats.num_replaced_parental, 0)) & Char(10) &
+        "Average answer time: " & Round(Coalesce(steps.stats.avg_processing_time, 0) * 1000, 0) & " ms" & Char(10) & Char(10) &
+        "Blocked most:" & Char(10) & "  " & If(steps.report.blocked_list = "", "nothing", steps.report.blocked_list) & Char(10) & Char(10) &
+        "Devices asking most:" & Char(10) & "  " & If(steps.report.devices = "", "none", steps.report.devices) }}
+    retry: { attempts: 3, wait: 30s }

@@ -66,8 +66,8 @@ pub(crate) async fn extract(
         Some(f) => f,
         None => Format::of(&file).ok_or_else(|| {
             format!(
-                "which format {} is in is not known from its name or type: set format (csv, json, xlsx, xls, text, \
-                 html, pdf or base64)",
+                "which format {} is in is not known from its name or type: set format (csv, json, xlsx, xls, ods, \
+                 text, html, pdf, docx, rtf, ics or base64)",
                 file.name
             )
         })?,
@@ -78,13 +78,15 @@ pub(crate) async fn extract(
         .map(|t| t.render(env))
         .transpose()
         .map_err(|e| format!("sheet: {e}"))?;
-    let (header, delimiter) = (x.header, x.delimiter);
+    let (header, delimiter, by_page, columns) = (x.header, x.delimiter, x.by_page, x.columns);
     work(move || {
         let asked = Asked {
             format,
             sheet: sheet.as_deref(),
             header,
             delimiter,
+            by_page,
+            columns,
         };
         super::extract::extract(&file, &asked).map_err(|e| format!("{} ({}): {e}", file.name, format.name()))
     })
@@ -181,19 +183,33 @@ pub(crate) async fn convert(
         })?;
     let (media_type, extension) = c.format.media_type();
     let bytes = match c.format {
-        Format::Csv | Format::Xlsx => {
+        Format::Csv | Format::Xlsx | Format::Xls | Format::Ods => {
             let cells = table(from.as_ref().unwrap_or(&Value::Null), &c.columns, c.header)?;
             let (format, sheet, delimiter, header) = (c.format, c.sheet.clone(), c.delimiter, c.header);
             work(move || match format {
                 Format::Csv => Ok(super::csv::write(&as_text(cells), delimiter).into_bytes()),
+                Format::Xls => super::xls_write::write(&sheet, &cells, header),
+                Format::Ods => super::ods::write(&sheet, &cells, header),
                 _ => super::xlsx::write(&sheet, &cells, header),
             })
             .await?
+        }
+        Format::Ics => {
+            let events = from.unwrap_or(Value::Null);
+            work(move || super::ics::write(&events, chrono::Utc::now())).await?
         }
         Format::Json => {
             let value = from.unwrap_or(Value::Null);
             let json: Json = serde_json::from_str(&value.to_json()).unwrap_or(Json::Null);
             serde_json::to_vec_pretty(&json).map_err(|e| e.to_string())?
+        }
+        Format::Rtf => {
+            let text = match (&c.text, from) {
+                (Some(t), _) => t.render(env).map_err(|e| format!("text: {e}"))?,
+                (None, Some(v)) => v.to_text(),
+                (None, None) => String::new(),
+            };
+            super::rtf::write(&text)
         }
         Format::Text | Format::Html => match (&c.text, from) {
             (Some(t), _) => t.render(env).map_err(|e| format!("text: {e}"))?.into_bytes(),
@@ -213,7 +229,7 @@ pub(crate) async fn convert(
                 .or_else(|_| base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(bare))
                 .map_err(|_| "base64: not Base64 text".to_owned())?
         }
-        Format::Xls | Format::Pdf => return Err(format!("files are not written as {}", c.format.name())),
+        Format::Pdf | Format::Docx => return Err(format!("files are not written as {}", c.format.name())),
     };
     let name = match &c.name {
         Some(t) => t.render(env).map_err(|e| format!("name: {e}"))?,
@@ -249,6 +265,10 @@ pub(crate) fn guess_type(name: &str) -> &'static str {
         "xml" => "application/xml",
         "zip" => "application/zip",
         "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "xls" => "application/vnd.ms-excel",
+        "ods" => "application/vnd.oasis.opendocument.spreadsheet",
+        "rtf" => "application/rtf",
+        "ics" => "text/calendar",
         "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
         "mp3" => "audio/mpeg",
         "mp4" => "video/mp4",
@@ -348,7 +368,17 @@ pub(crate) async fn http(
         }
         _ => {}
     }
-    if http.response == Response::Text {
+    kept(effects, files, built, http.response).await
+}
+
+/// An answer as `response` says: a file the run keeps (always, or when it is one), or text and JSON as they came.
+pub(crate) async fn kept(
+    effects: &dyn Effects,
+    files: &RunFiles,
+    built: HttpRequest,
+    response: Response,
+) -> Result<Value, String> {
+    if response == Response::Text {
         return effects.http(built).await;
     }
     let url = built.url.clone();
@@ -378,7 +408,7 @@ pub(crate) async fn http(
     };
     let wanted = status < 400
         && !body.is_empty()
-        && match http.response {
+        && match response {
             Response::File => true,
             Response::Auto => binary(&header("content-type"), &header("content-disposition"), &body),
             Response::Text => false,
@@ -431,7 +461,7 @@ fn binary(content_type: &str, disposition: &str, body: &[u8]) -> bool {
 }
 
 /// A downloaded file's name: the one its answer gives, or the last part of its address, or `download`.
-fn file_name(disposition: &str, url: &str) -> String {
+pub(crate) fn file_name(disposition: &str, url: &str) -> String {
     let lower = disposition.to_ascii_lowercase();
     if let Some(at) = lower.find("filename*=") {
         let value = disposition

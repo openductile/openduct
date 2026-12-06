@@ -1,0 +1,119 @@
+format: 2
+name: Office files turned into tidy PDFs with Gotenberg, then Stirling-PDF
+description: >-
+  Send a Word, Excel, PowerPoint or OpenDocument file to this workflow's address - from a scanner's or copier's send
+  to folder, a script, a shortcut on your phone - and it comes back by email as a tidy PDF: converted by your own
+  Gotenberg, with the blank pages taken out and the file made smaller and quick to open on the web by your own
+  Stirling-PDF. Useful for quotes, contracts and reports that must go out as PDFs, without anyone opening an office
+  program. The PDF goes to the address sent with the file when it is one of your company's, otherwise to your office
+  inbox. The file goes only to your two servers and your mail server; nothing is sent to a model. Needs: a header
+  credential called stirling (X-API-KEY: your Stirling-PDF API key), a mail server credential called mail, and - when
+  Gotenberg and Stirling-PDF are on your local network - OpenDuct started with --allow-private-network.
+category: Documents
+trigger:
+  # Left empty here: each workflow made from the template is given a token of its own. Post the file as a form
+  # (file=@quote.docx, and email=you@yourcompany.example if you like) or as JSON: {"name", "file_base64", "email"}.
+  webhook: { token: "" }
+# What a test runs on: the JSON form of a call (a form's file cannot be written here).
+sample:
+  email: lee@tilework.example
+  name: quote-2291 Harbour Road.docx
+  file_base64: UEsDBBQABgAIAAAAIQBxdW90ZS0yMjkxLmV4YW1wbGU=
+steps:
+  - name: settings
+    set:
+      # Change these to your own: your Gotenberg and Stirling-PDF addresses, your company's email domain, the inbox
+      # PDFs go to otherwise, and how hard Stirling-PDF compresses (1 light to 9 strong).
+      gotenberg: '{{ "http://gotenberg.office.example:3000" }}'
+      stirling: '{{ "http://pdf.office.example:8080" }}'
+      domain: '{{ "tilework.example" }}'
+      office_inbox: '{{ "office@tilework.example" }}'
+      compression: "{{ 5 }}"
+  - name: names
+    set:
+      document: '{{ Coalesce(get(get(value, "file", {}), "name", null), value.name, "") }}'
+      # The PDF's name: the document's, ending in .pdf.
+      pdf: '{{ regex_replace(Coalesce(get(get(value, "file", {}), "name", null), value.name, "document"), "[.][A-Za-z0-9]+$", "") & ".pdf" }}'
+      send_to: >-
+        {{ If(ends_with(Lower(Trim(Coalesce(value.email, ""))), "@" & Lower(steps.settings.domain)), Lower(Trim(value.email)),
+        steps.settings.office_inbox) }}
+  - name: refused
+    if:
+      when: '{{ Not(regex_match(Lower(steps.names.document), "[.](docx?|xlsx?|pptx?|odt|ods|odp|rtf|txt)$")) }}'
+      then:
+        - name: refuse
+          respond:
+            status: 400
+            body: { error: "Send a Word, Excel, PowerPoint or OpenDocument file: a form's field called file, or JSON with name and file_base64." }
+        - stop: {}
+  # A file sent as JSON, in Base64, made a file; a form's file is one already.
+  - name: as_json
+    if:
+      when: "{{ Not(IsBlank(value.file_base64)) }}"
+      then:
+        - name: decoded
+          convert: { format: base64, base64: "{{ value.file_base64 }}", name: "{{ steps.names.document }}" }
+  - name: converted
+    http:
+      method: POST
+      url: "{{ steps.settings.gotenberg & \"/forms/libreoffice/convert\" }}"
+      multipart:
+        files: { file: '{{ Coalesce(steps.decoded, get(value, "file", null)) }}', name: "{{ steps.names.document }}" }
+      response: file
+      fail_on_status: true
+      timeout: 120s
+      # What a test reads instead: the PDF.
+      sample: "%PDF-1.7 quote 2291"
+    retry: { attempts: 2, wait: 30s }
+  - name: without_blanks
+    http:
+      method: POST
+      url: "{{ steps.settings.stirling & \"/api/v1/misc/remove-blanks\" }}"
+      credential: stirling
+      multipart:
+        fileInput: { file: "{{ steps.converted.body }}", name: "{{ steps.names.pdf }}" }
+        threshold: "10"
+        whitePercent: "99.9"
+      response: file
+      fail_on_status: true
+      timeout: 120s
+      sample: "%PDF-1.7 quote 2291"
+    retry: { attempts: 2, wait: 30s }
+  - name: smaller
+    http:
+      method: POST
+      url: "{{ steps.settings.stirling & \"/api/v1/misc/compress-pdf\" }}"
+      credential: stirling
+      multipart:
+        fileInput: { file: "{{ steps.without_blanks.body }}", name: "{{ steps.names.pdf }}" }
+        optimizeLevel: "{{ Text(steps.settings.compression) }}"
+        linearize: "true"
+      response: file
+      fail_on_status: true
+      timeout: 120s
+      sample: "%PDF-1.7 quote 2291"
+    retry: { attempts: 2, wait: 30s }
+  # Named as the document was, ending in .pdf.
+  - name: bytes
+    extract_file: { file: "{{ steps.smaller.body }}", format: base64 }
+  - name: pdf
+    convert:
+      format: base64
+      base64: "{{ steps.bytes.base64 }}"
+      name: "{{ steps.names.pdf }}"
+      type: application/pdf
+  - name: sent
+    email:
+      credential: mail
+      to: "{{ steps.names.send_to }}"
+      subject: '{{ "PDF ready: " & steps.names.pdf }}'
+      text: >-
+        {{ "Here is " & steps.names.pdf & ", made from " & steps.names.document & " - blank pages taken out and made smaller for sending." }}
+      attachments: ["{{ steps.pdf }}"]
+    retry: { attempts: 3, wait: 30s }
+  - name: answered
+    respond:
+      status: 200
+      body:
+        pdf: "{{ steps.names.pdf }}"
+        sent_to: "{{ steps.names.send_to }}"

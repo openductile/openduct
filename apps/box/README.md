@@ -30,7 +30,7 @@ Made by `openduct app from-openapi` from https://github.com/box/box-openapi/blob
 - **Restore file** (`update_file`): Restores a file that has been moved to the trash.
 - **Restore folder** (`update_folder`): Restores a folder that has been moved to the trash.
 - **Update user** (`update_user`): Updates a managed or app user in an enterprise.
-- **Download file** (`get_content`): Returns the contents of a file in binary format.
+- **Download file** (`get_content`): Downloads a file: its contents are kept as a file of the run, for the steps after.
 - **Get trashed folder** (`get_folder_trash`): Retrieves a folder that has been moved to the trash.
 - **Update metadata taxonomy** (`update_metadata_taxonomy`): Updates an existing metadata taxonomy.
 - **Create metadata template** (`schema_metadata_template`): Creates a new metadata template that can be applied to files and folders.
@@ -54,18 +54,19 @@ Made by `openduct app from-openapi` from https://github.com/box/box-openapi/blob
 - update_file: the list fields in the query (sent once for each of its values)
 - update_folder: the list fields in the query (sent once for each of its values)
 - update_user: the list fields in the query (sent once for each of its values)
-- get_content: its answer is multipart, not JSON: the result is its text
 - get_folder_trash: the list fields in the query (sent once for each of its values)
 
 ## Files
 
 The **Files on a server or a folder** step (`storage`) and its trigger take a Box credential (or a developer
 token, kind `box_token`, for an hour): files by path from All Files, or inside a folder by its id (`folder_id`) -
-see [the studio's guide](../../docs/studio.md#stores-and-drives-over-their-own-apis).
+see [the studio's guide](../../docs/studio/storage.md#stores-and-drives-over-their-own-apis).
 
 ## Tested
 
-Recorded exchanges made from the API description's schemas (`tests/`): what each request must send, and an answer that fits. Not run against a live Box account.
+Not run against a live account; tested against recorded exchanges.
+
+Recorded exchanges made from the API description's schemas (`tests/`): what each request must send, and an answer that fits.
 
 ```sh
 openduct app check apps/box

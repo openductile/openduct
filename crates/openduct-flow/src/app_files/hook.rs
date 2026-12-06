@@ -11,14 +11,12 @@ use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::sync::Mutex;
 use std::time::Duration;
 
-use base64::Engine as _;
 use openduct_expr::{Env, Value};
-use ring::hmac;
 use serde_json::Value as Json;
 
 use super::definition::AppDef;
 use super::poll::{inputs_for, names_of, send};
-use super::triggers::{Algorithm, Hook, Signed, TimeUnit, TriggerDef};
+use super::triggers::{Algorithm, Hook, TriggerDef};
 use crate::apps::Credential;
 use crate::run::Effects;
 
@@ -60,7 +58,7 @@ pub struct Refused {
     pub reason: String,
 }
 
-fn refused(status: u16, reason: impl Into<String>) -> Refused {
+pub(super) fn refused(status: u16, reason: impl Into<String>) -> Refused {
     Refused {
         status,
         reason: reason.into(),
@@ -95,7 +93,7 @@ pub fn registered(hook: &Hook, credential: &Credential, workflow: &str) -> BTree
         .collect()
 }
 
-fn header<'a>(d: &Delivery<'a>, name: &str) -> Option<&'a str> {
+pub(super) fn header<'a>(d: &Delivery<'a>, name: &str) -> Option<&'a str> {
     d.headers.iter().find(|(k, _)| k == name).map(|(_, v)| v.as_str())
 }
 
@@ -146,127 +144,9 @@ fn truth(e: &openduct_expr::Compiled, env: &Env<'_>, what: &str) -> Result<bool,
     }
 }
 
-/// When a delivery was signed, in milliseconds since 1970.
-fn time_of(text: &str, unit: TimeUnit) -> Option<i64> {
-    let text = text.trim();
-    match unit {
-        TimeUnit::Seconds => text.parse::<i64>().ok()?.checked_mul(1000),
-        TimeUnit::Milliseconds => text.parse::<i64>().ok(),
-        TimeUnit::Text => chrono::DateTime::parse_from_rfc3339(text)
-            .ok()
-            .map(|t| t.timestamp_millis()),
-    }
-}
-
 /// Equal, in a time that does not depend on where they differ.
-fn same(a: &[u8], b: &[u8]) -> bool {
+pub(super) fn same(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
-}
-
-fn decode(text: &str, base64: bool) -> Option<Vec<u8>> {
-    let text = text.trim();
-    if base64 {
-        base64::engine::general_purpose::STANDARD
-            .decode(text)
-            .ok()
-            .or_else(|| base64::engine::general_purpose::URL_SAFE.decode(text).ok())
-    } else {
-        if !text.len().is_multiple_of(2) || text.len() > 512 {
-            return None;
-        }
-        (0..text.len())
-            .step_by(2)
-            .map(|i| text.get(i..i + 2).and_then(|h| u8::from_str_radix(h, 16).ok()))
-            .collect()
-    }
-}
-
-/// Checks a delivery's signature with `secret`: refused when there is none, it does not match, or (for a signature
-/// that carries its time) it is older, or later, than the trigger allows.
-fn signed(hook: &Hook, secret: &str, d: &Delivery<'_>, now_ms: i64) -> Result<(), Refused> {
-    let s = &hook.signature;
-    let given = header(d, &s.header)
-        .filter(|g| !g.trim().is_empty())
-        .ok_or_else(|| {
-            refused(
-                401,
-                format!("the delivery is not signed: it has no {} header", s.header),
-            )
-        })?;
-    if s.algorithm == Algorithm::Token {
-        return if same(given.trim().as_bytes(), secret.as_bytes()) {
-            Ok(())
-        } else {
-            Err(refused(401, "the delivery's token is wrong"))
-        };
-    }
-    let mut signatures: Vec<&str> = Vec::new();
-    let mut time: Option<&str> = s.time_header.as_deref().and_then(|h| header(d, h));
-    match &s.pairs {
-        Some((signature, time_name)) => {
-            for pair in given.split(',').take(20) {
-                let Some((k, v)) = pair.trim().split_once('=') else {
-                    continue;
-                };
-                if k == signature {
-                    signatures.push(v);
-                } else if time_name.as_deref() == Some(k) {
-                    time = Some(v);
-                }
-            }
-        }
-        None => signatures.extend(given.trim().strip_prefix(s.prefix.as_str())),
-    }
-    if signatures.is_empty() {
-        return Err(refused(
-            401,
-            format!("the {} header holds no signature", s.header),
-        ));
-    }
-    let carries_time = s.time_header.is_some() || s.pairs.as_ref().is_some_and(|(_, t)| t.is_some());
-    if carries_time {
-        let at = time
-            .and_then(|t| time_of(t, s.time_unit))
-            .ok_or_else(|| refused(401, "the delivery does not say when it was signed"))?;
-        let tolerance = i64::try_from(s.tolerance.as_millis()).unwrap_or(i64::MAX);
-        if (now_ms - at).abs() > tolerance {
-            return Err(refused(
-                401,
-                "the delivery was signed too long ago (or is not yet due): it is not run",
-            ));
-        }
-    }
-    let mut message: Vec<u8> = Vec::with_capacity(d.body.len() + 64);
-    for part in &s.signed {
-        match part {
-            Signed::Text(t) => message.extend_from_slice(t.as_bytes()),
-            Signed::Body => message.extend_from_slice(d.body),
-            Signed::Time => message.extend_from_slice(time.unwrap_or_default().trim().as_bytes()),
-            Signed::Address => message.extend_from_slice(d.address.as_bytes()),
-            Signed::Method => message.extend_from_slice(d.method.as_bytes()),
-        }
-    }
-    // messaging: Discord signs with Ed25519; the secret field holds its public key, in hex.
-    if s.algorithm == Algorithm::Ed25519 {
-        return ed25519(secret, &message, &signatures, s.base64);
-    }
-    let algorithm = match s.algorithm {
-        Algorithm::HmacSha1 => hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY,
-        _ => hmac::HMAC_SHA256,
-    };
-    let key = hmac::Key::new(algorithm, secret.as_bytes());
-    let matches = signatures
-        .iter()
-        .filter_map(|g| decode(g, s.base64))
-        .any(|tag| hmac::verify(&key, &message, &tag).is_ok());
-    if matches {
-        Ok(())
-    } else {
-        Err(refused(
-            401,
-            "the delivery's signature does not match: it was not sent by the app, or the secret is another",
-        ))
-    }
 }
 
 /// What a delivery to `trigger`'s address comes to: `secret` is its signing secret ([`secret_of`]), `settings` the
@@ -309,7 +189,7 @@ pub fn check(
     // messaging: a secret carried in the body (Graph's clientState) is checked where the body says.
     match &hook.signature.token {
         Some(token) if hook.signature.algorithm == Algorithm::BodyToken => body_token(token, secret, &env)?,
-        _ => signed(hook, secret, d, now_ms)?,
+        _ => super::signing::signed(hook, secret, d, now_ms, &env)?,
     }
     if let Some((when, answer)) = &hook.challenge
         && truth(when, &env, "challenge.when")?
@@ -363,27 +243,6 @@ pub fn check(
         runs.push((id, event));
     }
     Ok(Verdict::Run(runs))
-}
-
-// messaging
-/// An Ed25519 signature (RFC 8032) of `message` by the key `public_key` (hex): one of `signatures` must be it.
-fn ed25519(public_key: &str, message: &[u8], signatures: &[&str], base64: bool) -> Result<(), Refused> {
-    let key = decode(public_key, false)
-        .filter(|k| k.len() == 32)
-        .ok_or_else(|| refused(500, "the credential's public key is not 64 hexadecimal digits"))?;
-    let key = ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, key);
-    let matches = signatures
-        .iter()
-        .filter_map(|g| decode(g, base64))
-        .any(|sig| key.verify(message, &sig).is_ok());
-    if matches {
-        Ok(())
-    } else {
-        Err(refused(
-            401,
-            "the delivery's signature does not match: it was not sent by the app, or the public key is another",
-        ))
-    }
 }
 
 // messaging
@@ -576,7 +435,7 @@ pub async fn register(
     .await
 }
 
-/// Who a registration is for: the credential's name, the workflow, its address. // messaging
+/// Who a registration is for: the credential's name, the workflow, its address.
 #[derive(Debug, Clone, Copy)]
 pub struct Target<'a> {
     pub name: &'a str,
@@ -586,7 +445,7 @@ pub struct Target<'a> {
     pub secret: Option<&'a str>,
 }
 
-/// [`register`], its requests reading `input.now` as `now_ms` says (a recording's time). // messaging
+/// [`register`], its requests reading `input.now` as `now_ms` says (a recording's time).
 pub async fn register_at(
     effects: &dyn Effects,
     app: &AppDef,
@@ -742,7 +601,7 @@ async fn requests(
         })
         .await?
         .unwrap_or(Value::Null);
-        previous = super::answer(app, action, credential, &answer, &Value::Null)?.result;
+        previous = super::answer(app, action, credential, &inputs, &answer, &Value::Null)?.result;
     }
     Ok(previous)
 }
@@ -779,12 +638,15 @@ pub async fn renew(
         settings,
         name,
         workflow,
+        None,
         crate::runner::now_ms(),
     )
     .await
 }
 
-/// [`renew`], its requests reading `input.now` as `now_ms` says.
+/// [`renew`], its requests reading `input.now` as `now_ms` says; `secret` is the one a registration made again is
+/// told (a recording's), none: a random one.
+#[allow(clippy::too_many_arguments)] // each is the renewal's own, as a recording gives them
 pub async fn renew_at(
     effects: &dyn Effects,
     app: &AppDef,
@@ -792,6 +654,7 @@ pub async fn renew_at(
     settings: &Json,
     name: &str,
     workflow: &str,
+    secret: Option<&str>,
     now_ms: i64,
 ) -> Result<(), String> {
     let hook = trigger.hook().ok_or("this trigger takes no deliveries")?;
@@ -806,7 +669,7 @@ pub async fn renew_at(
         name,
         workflow,
         address: &address,
-        secret: None,
+        secret,
     };
     let renewed = if kept.is_empty() {
         Err(format!("{} has no registration for this workflow", app.name))

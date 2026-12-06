@@ -1,0 +1,132 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# OneSignal: written by hand from OneSignal's REST API reference and its OpenAPI description
+# (https://documentation.onesignal.com/openapi.json, version 11.6, and https://documentation.onesignal.com/reference/push-notification,
+# read 2026-12-04): the App API key as "Authorization: Key ..."; POST /notifications?c=push (app_id, include_aliases
+# with target_channel, included_segments, headings, contents, url, data, send_after, idempotency_key, name,
+# collapse_id); GET /notifications (limit up to 50, offset, newest first by queued_at); GET and DELETE
+# /notifications/{id}?app_id; GET and PATCH /apps/{app_id}/users/by/{alias_label}/{alias_id}; refusals as
+# {errors: [...]}, and a message not sent as 200 with an empty id and errors. OneSignal's own webhooks are for web
+# push in the browser (displayed, clicked, dismissed), sent from the subscriber's browser: new messages are polled for.
+format: 2
+app: onesignal
+name: OneSignal
+category: notifications
+description: "Push notifications with OneSignal: sent to people by your own user ids or to segments, now or later, read back with their delivery counts, cancelled, and people's tags set; and a run for each new message."
+docs: https://documentation.onesignal.com/reference/rest-api-overview
+hosts: [api.onesignal.com]
+base_url: https://api.onesignal.com
+sign_in:
+  - id: onesignal
+    label: An App API key
+    fields:
+      - { name: app_id, label: "The App ID (OneSignal: Settings → Keys & IDs)" }
+      - { name: api_key, label: "An App API key (Settings → Keys & IDs → Add Key)", secret: true }
+    headers: { Authorization: "Key {{ credential.api_key }}" }
+# OneSignal refuses with {errors: [...]}; a message it could not send comes back 200 with an empty id and errors.
+error: >-
+  type(value) == map && has(value.errors) && (status >= 400 || (has(value.id) && value.id == ''))
+  ? (type(value.errors) == list && size(value.errors) > 0 ? string(value.errors[0]) : string(value.errors))
+  : null
+actions:
+  send_push:
+    label: Send a push notification
+    description: >-
+      A push notification to people by your own user ids (external_id, up to 20,000), or to segments (such as
+      Subscribed Users): a title, the text, a link to open and data for your app, now or at a time; the same key
+      never sends twice within 30 days. Gives the message's id.
+    write: true
+    method: POST
+    path: /notifications
+    inputs:
+      - { name: user_ids, label: "To these people (your own user ids, their external_id)", kind: list }
+      - { name: segments, label: "Or to these segments (such as Subscribed Users)", kind: list }
+      - { name: title, label: "Title" }
+      - { name: text, label: "The text", required: true }
+      - { name: link, label: "A link to open when it is tapped (https://...)" }
+      - { name: data, label: "Data for your app (a record)", kind: record }
+      - { name: send_at, label: "Send at (2026-12-04T18:00:00Z); now when empty" }
+      - { name: key, label: "A key so the same message is never sent twice (a UUID, such as one made from an order and its status)" }
+      - { name: collapse_id, label: "Replaces an earlier notification with the same id on the phone" }
+      - { name: name, label: "A name for it in OneSignal (not shown to people)" }
+    query: { c: push }
+    send:
+      app_id: "{{ credential.app_id }}"
+      include_aliases: '{{ If(IsBlank(input.user_ids), Blank(), { external_id: ForAll(input.user_ids As u, Text(u)) }) }}'
+      target_channel: '{{ If(IsBlank(input.user_ids), Blank(), "push") }}'
+      included_segments: "{{ input.segments }}"
+      headings: '{{ If(IsBlank(input.title), Blank(), { en: input.title }) }}'
+      contents: { en: "{{ input.text }}" }
+      url: "{{ input.link }}"
+      data: "{{ input.data }}"
+      send_after: "{{ input.send_at }}"
+      idempotency_key: "{{ input.key }}"
+      collapse_id: "{{ input.collapse_id }}"
+      name: "{{ input.name }}"
+    output: { id: text, external_id: text, errors: record }
+  list_messages:
+    label: List messages
+    description: "The app's messages, newest first: each with its title, text, segments, when it was sent, and how many it reached, failed, were clicked; up to 500."
+    method: GET
+    path: /notifications
+    inputs:
+      - { name: kind, label: "Only those made in the dashboard (0), by the API (1) or by automations (3)" }
+    query: { app_id: "{{ credential.app_id }}", limit: "50", kind: "{{ input.kind }}" }
+    items: value.notifications
+    next: "size(value.notifications) < 50 ? null : {'offset': string((page == null ? 0 : int(page.offset)) + 50)}"
+    max_pages: 10
+    output: &message { id: text, name: text, headings: record, contents: record, url: text, data: record, included_segments: list, queued_at: number, send_after: number, completed_at: number, successful: number, failed: number, errored: number, converted: number, received: number, remaining: number, canceled: boolean }
+  get_message:
+    label: Get a message
+    description: "One message by its id: what it said, when it was sent, and how many it reached, failed and were clicked."
+    method: GET
+    path: "/notifications/{{ input.message_id }}"
+    inputs:
+      - &message_id { name: message_id, label: "The message's id", required: true }
+    query: { app_id: "{{ credential.app_id }}" }
+    output: *message
+  cancel_message:
+    label: Cancel a message
+    description: "Stops a message that is scheduled, or still going out."
+    write: true
+    method: DELETE
+    path: "/notifications/{{ input.message_id }}"
+    inputs:
+      - *message_id
+    query: { app_id: "{{ credential.app_id }}" }
+    output: { success: boolean }
+  get_user:
+    label: Get a person
+    description: "One person by your own user id (external_id): their tags, language, country, time zone, when last active, and their subscriptions (push, email, SMS)."
+    method: GET
+    path: "/apps/{{ credential.app_id }}/users/by/external_id/{{ url_encode(input.user_id) }}"
+    inputs:
+      - &user_id { name: user_id, label: "Your user id for them (external_id)", required: true }
+    output: { identity: record, properties: record, subscriptions: list }
+  set_tags:
+    label: Set a person's tags
+    description: "Sets tags on a person, by your own user id - such as plan: pro or last_order: 2026-12-04 - for segments and personal messages; an empty value takes a tag off."
+    write: true
+    method: PATCH
+    path: "/apps/{{ credential.app_id }}/users/by/external_id/{{ url_encode(input.user_id) }}"
+    inputs:
+      - *user_id
+      - { name: tags, label: "The tags (a record of texts)", required: true, kind: record }
+    send:
+      properties: { tags: "{{ input.tags }}" }
+    output: { properties: record }
+triggers:
+  new_message:
+    label: A new message
+    description: >-
+      Each new message of the app - sent from the dashboard, the API or an automation - asked for every 15 minutes. A
+      run gets the message: its title, text, segments and when it was queued (its counts are as they were then).
+    poll:
+      method: GET
+      path: /notifications
+      query: { app_id: "{{ credential.app_id }}", limit: "50" }
+      items: value.notifications
+      next: "size(value.notifications) < 50 ? null : {'offset': string((page == null ? 0 : int(page.offset)) + 50)}"
+      newest_first: true
+      id: item.id
+      every: 15m

@@ -1,0 +1,958 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+#
+# Started with `openduct app from-openapi` from Chargebee's own API description
+# (https://github.com/chargebee/openapi/blob/345a57f5a179bfafd2e186d8c2d02f7c133ac4a8/spec/chargebee_api_v2_pc_v2_spec.json,
+# MIT licence: API v2, product catalog 2.0); labels and descriptions are our own words; filters and the fields
+# Chargebee nests in a form (addresses, a subscription's items) written by hand.
+format: 2
+app: chargebee
+name: Chargebee
+category: payments
+description: Customers, subscriptions, invoices and payments in Chargebee.
+docs: https://apidocs.chargebee.com/docs/api
+hosts: ["*.chargebee.com"]
+base_url: 'https://{{ credential.site }}.chargebee.com/api/v2'
+sign_in:
+  - id: chargebee
+    label: An API key
+    fields:
+      - { name: site, label: "Your site's name: acme for acme.chargebee.com (acme-test for its test site)" }
+      - { name: api_key, label: "The API key (Settings, Configure Chargebee, API keys and webhooks)", secret: true }
+    # The key is the user name; there is no password.
+    basic: { username: '{{ credential.api_key }}' }
+error: value.message
+actions:
+  list_customers:
+    label: "Find customers"
+    description: "Customers, all of them or those of an email or a company, or made or changed since a moment."
+    method: GET
+    path: "/customers"
+    inputs:
+      - { name: email, label: "Only the customer with this email" }
+      - { name: company, label: "Only those of this company" }
+      - { name: first_name, label: "Only those with this first name" }
+      - { name: last_name, label: "Only those with this last name" }
+      - { name: created_after, label: "Made since (a Unix time in seconds)" }
+      - { name: updated_after, label: "Changed since (a Unix time in seconds)" }
+    query:
+      limit: "100"
+      "sort_by[desc]": created_at
+      "email[is]": '{{ input.email }}'
+      "company[is]": '{{ input.company }}'
+      "first_name[is]": '{{ input.first_name }}'
+      "last_name[is]": '{{ input.last_name }}'
+      "created_at[after]": '{{ input.created_after }}'
+      "updated_at[after]": '{{ input.updated_after }}'
+    items: "value.list.map(e, e.customer)"
+    next: "has(value.next_offset) && value.next_offset != null ? {'offset': value.next_offset} : null"
+    output: &customer
+      id: text
+      first_name: text
+      last_name: text
+      email: text
+      phone: text
+      company: text
+      vat_number: text
+      auto_collection: text
+      offline_payment_method: text
+      net_term_days: number
+      vat_number_validated_time: number
+      vat_number_status: text
+      allow_direct_debit: boolean
+      is_location_valid: boolean
+      created_at: number
+      created_from_ip: text
+      exemption_details: list
+      taxability: text
+      entity_code: text
+      exempt_number: text
+      resource_version: number
+      updated_at: number
+      locale: text
+      billing_date: number
+      billing_month: number
+      billing_date_mode: text
+      billing_day_of_week: text
+      billing_day_of_week_mode: text
+      pii_cleared: text
+      auto_close_invoices: boolean
+      channel: text
+      active_id: text
+      fraud_flag: text
+      primary_payment_source_id: text
+      backup_payment_source_id: text
+      invoice_notes: text
+      business_entity_id: text
+      preferred_currency_code: text
+      promotional_credits: number
+      unbilled_charges: number
+      refundable_credits: number
+      excess_payments: number
+      is_einvoice_enabled: boolean
+      einvoicing_method: text
+      meta_data: record
+      deleted: boolean
+      registered_for_gst: boolean
+      consolidated_invoicing: boolean
+      customer_type: text
+      business_customer_without_vat_number: boolean
+      client_profile_id: text
+      use_default_hierarchy_settings: boolean
+      vat_number_prefix: text
+      entity_identifier_scheme: text
+      entity_identifier_standard: text
+      brand_id: text
+      billing_address: record
+      referral_urls: list
+      contacts: list
+      payment_method: record
+  get_customer:
+    label: "Look up a customer"
+    description: "One customer, by its id."
+    method: GET
+    path: '/customers/{{ input.customer_id }}'
+    inputs: [{ name: customer_id, label: "The customer's id", required: true }]
+    result: value.customer
+    output: *customer
+  create_customer:
+    label: "Create a customer"
+    description: "Adds a customer, with a billing address when given."
+    write: true
+    method: POST
+    path: "/customers"
+    body: form
+    inputs:
+      - { name: id, label: "An id of your own for the customer (Chargebee makes one when empty)" }
+      - { name: first_name, label: "First name" }
+      - { name: last_name, label: "Last name" }
+      - { name: email, label: "Email" }
+      - { name: preferred_currency_code, label: "The currency they are billed in, such as USD" }
+      - { name: phone, label: "Phone" }
+      - { name: company, label: "Company" }
+      - { name: auto_collection, label: "Charge the payment method on file automatically: on or off" }
+      - { name: net_term_days, label: "Days they have to pay an invoice", kind: number }
+      - { name: vat_number, label: "VAT number" }
+      - { name: locale, label: "Their language, such as en-US or fr-FR" }
+      - { name: invoice_notes, label: "A note printed on their invoices" }
+      - { name: billing_line1, label: "Billing address: street" }
+      - { name: billing_line2, label: "Billing address: second line" }
+      - { name: billing_city, label: "Billing address: city" }
+      - { name: billing_state, label: "Billing address: state or province" }
+      - { name: billing_zip, label: "Billing address: postal code" }
+      - { name: billing_country, label: "Billing address: country, as two letters such as US" }
+    send:
+      id: '{{ input.id }}'
+      first_name: '{{ input.first_name }}'
+      last_name: '{{ input.last_name }}'
+      email: '{{ input.email }}'
+      preferred_currency_code: '{{ input.preferred_currency_code }}'
+      phone: '{{ input.phone }}'
+      company: '{{ input.company }}'
+      auto_collection: '{{ input.auto_collection }}'
+      net_term_days: '{{ input.net_term_days }}'
+      vat_number: '{{ input.vat_number }}'
+      locale: '{{ input.locale }}'
+      invoice_notes: '{{ input.invoice_notes }}'
+      "billing_address[line1]": '{{ input.billing_line1 }}'
+      "billing_address[line2]": '{{ input.billing_line2 }}'
+      "billing_address[city]": '{{ input.billing_city }}'
+      "billing_address[state]": '{{ input.billing_state }}'
+      "billing_address[zip]": '{{ input.billing_zip }}'
+      "billing_address[country]": '{{ input.billing_country }}'
+    result: value.customer
+    output: *customer
+  update_customer:
+    label: "Update a customer"
+    description: "Changes a customer's name, contact details or billing settings; what is left empty stays as it is."
+    write: true
+    method: POST
+    path: '/customers/{{ input.customer_id }}'
+    body: form
+    inputs:
+      - { name: customer_id, label: "The customer's id", required: true }
+      - { name: first_name, label: "First name" }
+      - { name: last_name, label: "Last name" }
+      - { name: email, label: "Email" }
+      - { name: preferred_currency_code, label: "The currency they are billed in, such as USD" }
+      - { name: phone, label: "Phone" }
+      - { name: company, label: "Company" }
+      - { name: auto_collection, label: "Charge the payment method on file automatically: on or off" }
+      - { name: net_term_days, label: "Days they have to pay an invoice", kind: number }
+      - { name: locale, label: "Their language, such as en-US or fr-FR" }
+      - { name: invoice_notes, label: "A note printed on their invoices" }
+    send:
+      first_name: '{{ input.first_name }}'
+      last_name: '{{ input.last_name }}'
+      email: '{{ input.email }}'
+      preferred_currency_code: '{{ input.preferred_currency_code }}'
+      phone: '{{ input.phone }}'
+      company: '{{ input.company }}'
+      auto_collection: '{{ input.auto_collection }}'
+      net_term_days: '{{ input.net_term_days }}'
+      locale: '{{ input.locale }}'
+      invoice_notes: '{{ input.invoice_notes }}'
+    result: value.customer
+    output: *customer
+  update_billing_address:
+    label: "Update a customer's billing address"
+    description: "Changes the billing address and VAT number invoices are made out to."
+    write: true
+    method: POST
+    path: '/customers/{{ input.customer_id }}/update_billing_info'
+    body: form
+    inputs:
+      - { name: customer_id, label: "The customer's id", required: true }
+      - { name: vat_number, label: "VAT number" }
+      - { name: billing_line1, label: "Billing address: street" }
+      - { name: billing_line2, label: "Billing address: second line" }
+      - { name: billing_city, label: "Billing address: city" }
+      - { name: billing_state, label: "Billing address: state or province" }
+      - { name: billing_zip, label: "Billing address: postal code" }
+      - { name: billing_country, label: "Billing address: country, as two letters such as US" }
+      - { name: billing_first_name, label: "Billing address: first name" }
+      - { name: billing_last_name, label: "Billing address: last name" }
+      - { name: billing_company, label: "Billing address: company" }
+    send:
+      vat_number: '{{ input.vat_number }}'
+      "billing_address[line1]": '{{ input.billing_line1 }}'
+      "billing_address[line2]": '{{ input.billing_line2 }}'
+      "billing_address[city]": '{{ input.billing_city }}'
+      "billing_address[state]": '{{ input.billing_state }}'
+      "billing_address[zip]": '{{ input.billing_zip }}'
+      "billing_address[country]": '{{ input.billing_country }}'
+      "billing_address[first_name]": '{{ input.billing_first_name }}'
+      "billing_address[last_name]": '{{ input.billing_last_name }}'
+      "billing_address[company]": '{{ input.billing_company }}'
+    result: value.customer
+    output: *customer
+  list_subscriptions:
+    label: "Find subscriptions"
+    description: "Subscriptions, all of them or those of a customer, a status or a plan's price, or changed since a moment."
+    method: GET
+    path: "/subscriptions"
+    inputs:
+      - { name: customer_id, label: "Only this customer's (an id)" }
+      - { name: status, label: "Only those of this status: future, in_trial, active, non_renewing, paused or cancelled" }
+      - { name: item_price_id, label: "Only those with this plan's price (an id)" }
+      - { name: updated_after, label: "Changed since (a Unix time in seconds)" }
+    query:
+      limit: "100"
+      "sort_by[desc]": created_at
+      "customer_id[is]": '{{ input.customer_id }}'
+      "status[is]": '{{ input.status }}'
+      "item_price_id[is]": '{{ input.item_price_id }}'
+      "updated_at[after]": '{{ input.updated_after }}'
+    items: "value.list.map(e, e.subscription)"
+    next: "has(value.next_offset) && value.next_offset != null ? {'offset': value.next_offset} : null"
+    output: &subscription
+      id: text
+      currency_code: text
+      billing_period: number
+      billing_period_unit: text
+      start_date: number
+      trial_end: number
+      remaining_billing_cycles: number
+      po_number: text
+      auto_collection: text
+      plan_quantity_in_decimal: text
+      plan_unit_price_in_decimal: text
+      customer_id: text
+      status: text
+      trial_start: number
+      trial_end_action: text
+      current_term_start: number
+      current_term_end: number
+      next_billing_at: number
+      created_at: number
+      started_at: number
+      activated_at: number
+      contract_term_billing_cycle_on_renewal: number
+      override_relationship: boolean
+      pause_date: number
+      resume_date: number
+      cancelled_at: number
+      cancel_reason: text
+      created_from_ip: text
+      resource_version: number
+      updated_at: number
+      has_scheduled_advance_invoices: boolean
+      has_scheduled_changes: boolean
+      payment_source_id: text
+      plan_free_quantity_in_decimal: text
+      plan_amount_in_decimal: text
+      cancel_schedule_created_at: number
+      offline_payment_method: text
+      channel: text
+      net_term_days: number
+      active_id: text
+      due_invoices_count: number
+      due_since: number
+      total_dues: number
+      mrr: number
+      exchange_rate: number
+      base_currency_code: text
+      invoice_notes: text
+      meta_data: record
+      deleted: boolean
+      changes_scheduled_at: number
+      cancel_reason_code: text
+      free_period: number
+      free_period_unit: text
+      create_pending_invoices: boolean
+      auto_close_invoices: boolean
+      business_entity_id: text
+      decommissioned: boolean
+      brand_id: text
+      subscription_items: list
+      item_tiers: list
+  get_subscription:
+    label: "Look up a subscription"
+    description: "One subscription, by its id."
+    method: GET
+    path: '/subscriptions/{{ input.subscription_id }}'
+    inputs: [{ name: subscription_id, label: "The subscription's id", required: true }]
+    result: value.subscription
+    output: *subscription
+  create_subscription:
+    label: "Create a subscription"
+    description: "Subscribes a customer to a plan's price, with an addon or a charge when given."
+    write: true
+    method: POST
+    path: '/customers/{{ input.customer_id }}/subscription_for_items'
+    body: form
+    inputs:
+      - { name: customer_id, label: "The customer's id", required: true }
+      - { name: id, label: "An id of your own for the subscription (Chargebee makes one when empty)" }
+      - { name: trial_end, label: "When the trial ends (a Unix time in seconds; 0 for no trial)", kind: number }
+      - { name: billing_cycles, label: "How many billing periods it runs for (without end when empty)", kind: number }
+      - { name: start_date, label: "When it starts, for one that starts later (a Unix time in seconds)", kind: number }
+      - { name: auto_collection, label: "Charge the payment method on file automatically: on or off" }
+      - { name: po_number, label: "Purchase order number" }
+      - { name: payment_source_id, label: "The payment method to charge (its id)" }
+      - { name: invoice_notes, label: "A note printed on its invoices" }
+      - { name: invoice_immediately, label: "false to leave the charges unbilled for now", kind: boolean }
+      - { name: item_price_id, label: "The plan's price (an id from List prices)", required: true }
+      - { name: quantity, label: "How many of it (1 when empty)", kind: number }
+      - { name: unit_price, label: "A price of your own for it, in cents (the catalog's when empty)", kind: number }
+      - { name: addon_item_price_id, label: "An addon's or a charge's price to add (an id)" }
+      - { name: addon_quantity, label: "How many of the addon", kind: number }
+      - { name: coupon, label: "A coupon's id or code to apply" }
+    send:
+      id: '{{ input.id }}'
+      trial_end: '{{ input.trial_end }}'
+      billing_cycles: '{{ input.billing_cycles }}'
+      start_date: '{{ input.start_date }}'
+      auto_collection: '{{ input.auto_collection }}'
+      po_number: '{{ input.po_number }}'
+      payment_source_id: '{{ input.payment_source_id }}'
+      invoice_notes: '{{ input.invoice_notes }}'
+      invoice_immediately: '{{ input.invoice_immediately }}'
+      "subscription_items[item_price_id][0]": '{{ input.item_price_id }}'
+      "subscription_items[quantity][0]": '{{ input.quantity }}'
+      "subscription_items[unit_price][0]": '{{ input.unit_price }}'
+      "subscription_items[item_price_id][1]": '{{ input.addon_item_price_id }}'
+      "subscription_items[quantity][1]": '{{ input.addon_quantity }}'
+      "coupon_ids[0]": '{{ input.coupon }}'
+    result: value.subscription
+    output: *subscription
+  update_subscription:
+    label: "Change a subscription"
+    description: "Changes a subscription's plan, quantity or settings, now or at the end of the term."
+    write: true
+    method: POST
+    path: '/subscriptions/{{ input.subscription_id }}/update_for_items'
+    body: form
+    inputs:
+      - { name: subscription_id, label: "The subscription's id", required: true }
+      - { name: replace_items_list, label: "true to replace all its items with those given (otherwise they are added or changed)", kind: boolean }
+      - { name: trial_end, label: "When the trial ends (a Unix time in seconds)", kind: number }
+      - { name: billing_cycles, label: "How many billing periods are left", kind: number }
+      - { name: auto_collection, label: "Charge the payment method on file automatically: on or off" }
+      - { name: po_number, label: "Purchase order number" }
+      - { name: prorate, label: "true to charge or credit for the part of the term left", kind: boolean }
+      - { name: end_of_term, label: "true to make the change at the end of the term", kind: boolean }
+      - { name: invoice_notes, label: "A note printed on its invoices" }
+      - { name: invoice_immediately, label: "false to leave the charges unbilled for now", kind: boolean }
+      - { name: item_price_id, label: "The plan's price to move to or change (an id from List prices)" }
+      - { name: quantity, label: "How many of it (1 when empty)", kind: number }
+      - { name: unit_price, label: "A price of your own for it, in cents (the catalog's when empty)", kind: number }
+      - { name: addon_item_price_id, label: "An addon's or a charge's price to add (an id)" }
+      - { name: addon_quantity, label: "How many of the addon", kind: number }
+      - { name: coupon, label: "A coupon's id or code to apply" }
+    send:
+      replace_items_list: '{{ input.replace_items_list }}'
+      trial_end: '{{ input.trial_end }}'
+      billing_cycles: '{{ input.billing_cycles }}'
+      auto_collection: '{{ input.auto_collection }}'
+      po_number: '{{ input.po_number }}'
+      prorate: '{{ input.prorate }}'
+      end_of_term: '{{ input.end_of_term }}'
+      invoice_notes: '{{ input.invoice_notes }}'
+      invoice_immediately: '{{ input.invoice_immediately }}'
+      "subscription_items[item_price_id][0]": '{{ input.item_price_id }}'
+      "subscription_items[quantity][0]": '{{ input.quantity }}'
+      "subscription_items[unit_price][0]": '{{ input.unit_price }}'
+      "subscription_items[item_price_id][1]": '{{ input.addon_item_price_id }}'
+      "subscription_items[quantity][1]": '{{ input.addon_quantity }}'
+      "coupon_ids[0]": '{{ input.coupon }}'
+    result: value.subscription
+    output: *subscription
+  cancel_subscription:
+    label: "Cancel a subscription"
+    description: "Cancels a subscription now, at the end of the term, or on a date."
+    write: true
+    method: POST
+    path: '/subscriptions/{{ input.subscription_id }}/cancel_for_items'
+    body: form
+    inputs:
+      - { name: subscription_id, label: "The subscription's id", required: true }
+      - { name: cancel_option, label: "When: immediately, end_of_term, specific_date or end_of_billing_term" }
+      - { name: cancel_at, label: "The date, for specific_date (a Unix time in seconds)", kind: number }
+      - { name: credit_option_for_current_term_charges, label: "Credit for the term already paid: none, prorate or full" }
+      - { name: unbilled_charges_option, label: "Charges not yet billed: invoice or delete" }
+      - { name: cancel_reason_code, label: "Why (a reason code set up in Chargebee)" }
+    send:
+      cancel_option: '{{ input.cancel_option }}'
+      cancel_at: '{{ input.cancel_at }}'
+      credit_option_for_current_term_charges: '{{ input.credit_option_for_current_term_charges }}'
+      unbilled_charges_option: '{{ input.unbilled_charges_option }}'
+      cancel_reason_code: '{{ input.cancel_reason_code }}'
+    result: value.subscription
+    output: *subscription
+  pause_subscription:
+    label: "Pause a subscription"
+    description: "Pauses a subscription now, at the end of the term, or on a date."
+    write: true
+    method: POST
+    path: '/subscriptions/{{ input.subscription_id }}/pause'
+    body: form
+    inputs:
+      - { name: subscription_id, label: "The subscription's id", required: true }
+      - { name: pause_option, label: "When: immediately, end_of_term, specific_date or billing_cycles" }
+      - { name: pause_date, label: "The date, for specific_date (a Unix time in seconds)", kind: number }
+      - { name: skip_billing_cycles, label: "How many billing periods to skip, for billing_cycles", kind: number }
+      - { name: resume_date, label: "When it resumes by itself (a Unix time in seconds)", kind: number }
+    send:
+      pause_option: '{{ input.pause_option }}'
+      pause_date: '{{ input.pause_date }}'
+      skip_billing_cycles: '{{ input.skip_billing_cycles }}'
+      resume_date: '{{ input.resume_date }}'
+    result: value.subscription
+    output: *subscription
+  resume_subscription:
+    label: "Resume a subscription"
+    description: "Resumes a paused subscription now or on a date."
+    write: true
+    method: POST
+    path: '/subscriptions/{{ input.subscription_id }}/resume'
+    body: form
+    inputs:
+      - { name: subscription_id, label: "The subscription's id", required: true }
+      - { name: resume_option, label: "When: immediately or specific_date" }
+      - { name: resume_date, label: "The date, for specific_date (a Unix time in seconds)", kind: number }
+      - { name: charges_handling, label: "The charges on resuming: invoice_immediately or add_to_unbilled_charges" }
+    send:
+      resume_option: '{{ input.resume_option }}'
+      resume_date: '{{ input.resume_date }}'
+      charges_handling: '{{ input.charges_handling }}'
+    result: value.subscription
+    output: *subscription
+  reactivate_subscription:
+    label: "Reactivate a subscription"
+    description: "Starts a cancelled subscription again."
+    write: true
+    method: POST
+    path: '/subscriptions/{{ input.subscription_id }}/reactivate'
+    body: form
+    inputs:
+      - { name: subscription_id, label: "The subscription's id", required: true }
+      - { name: trial_end, label: "When a new trial ends (a Unix time in seconds)", kind: number }
+      - { name: billing_cycles, label: "How many billing periods it runs for", kind: number }
+      - { name: invoice_immediately, label: "false to leave the charges unbilled for now", kind: boolean }
+    send:
+      trial_end: '{{ input.trial_end }}'
+      billing_cycles: '{{ input.billing_cycles }}'
+      invoice_immediately: '{{ input.invoice_immediately }}'
+    result: value.subscription
+    output: *subscription
+  list_invoices:
+    label: "Find invoices"
+    description: "Invoices, all of them or those of a customer, a subscription or a status, or dated or changed since a moment."
+    method: GET
+    path: "/invoices"
+    inputs:
+      - { name: customer_id, label: "Only this customer's (an id)" }
+      - { name: subscription_id, label: "Only this subscription's (an id)" }
+      - { name: status, label: "Only those of this status: paid, posted, payment_due, not_paid, voided or pending" }
+      - { name: date_after, label: "Dated since (a Unix time in seconds)" }
+      - { name: updated_after, label: "Changed since (a Unix time in seconds)" }
+    query:
+      limit: "100"
+      "sort_by[desc]": date
+      "customer_id[is]": '{{ input.customer_id }}'
+      "subscription_id[is]": '{{ input.subscription_id }}'
+      "status[is]": '{{ input.status }}'
+      "date[after]": '{{ input.date_after }}'
+      "updated_at[after]": '{{ input.updated_after }}'
+    items: "value.list.map(e, e.invoice)"
+    next: "has(value.next_offset) && value.next_offset != null ? {'offset': value.next_offset} : null"
+    output: &invoice
+      id: text
+      customer_id: text
+      payment_owner: text
+      subscription_id: text
+      recurring: boolean
+      status: text
+      date: number
+      due_date: number
+      net_term_days: number
+      po_number: text
+      vat_number: text
+      price_type: text
+      exchange_rate: number
+      local_currency_exchange_rate: number
+      currency_code: text
+      local_currency_code: text
+      tax: number
+      sub_total: number
+      sub_total_in_local_currency: number
+      total: number
+      total_in_local_currency: number
+      amount_due: number
+      amount_adjusted: number
+      amount_paid: number
+      paid_at: number
+      write_off_amount: number
+      credits_applied: number
+      dunning_status: text
+      next_retry_at: number
+      voided_at: number
+      resource_version: number
+      updated_at: number
+      line_items_next_offset: text
+      first_invoice: boolean
+      new_sales_amount: number
+      has_advance_charges: boolean
+      offline_payment_method: text
+      term_finalized: boolean
+      is_gifted: boolean
+      generated_at: number
+      expected_payment_date: number
+      amount_to_collect: number
+      round_off_amount: number
+      retry_segment_id: text
+      void_reason_code: text
+      deleted: boolean
+      tax_category: text
+      vat_number_prefix: text
+      channel: text
+      business_entity_id: text
+      brand_id: text
+      exchange_rates: list
+      line_items: list
+      line_item_tiers: list
+      line_item_discounts: list
+      line_item_taxes: list
+      line_item_credits: list
+      line_item_addresses: list
+      discounts: list
+      taxes: list
+  get_invoice:
+    label: "Look up an invoice"
+    description: "One invoice with its lines, by its id."
+    method: GET
+    path: '/invoices/{{ input.invoice_id }}'
+    inputs: [{ name: invoice_id, label: "The invoice's id", required: true }]
+    result: value.invoice
+    output: *invoice
+  get_invoice_pdf:
+    label: "Get an invoice as a PDF"
+    description: "A link to download the invoice as a PDF, good for a short while."
+    write: true
+    method: POST
+    path: '/invoices/{{ input.invoice_id }}/pdf'
+    body: form
+    inputs:
+      - { name: invoice_id, label: "The invoice's id", required: true }
+      - { name: disposition_type, label: "attachment (download it) or inline (show it in the browser)" }
+    send: { disposition_type: '{{ input.disposition_type }}' }
+    result: value.download
+    output: { download_url: text, valid_till: number, mime_type: text }
+  void_invoice:
+    label: "Void an invoice"
+    description: "Marks an invoice as void; it is no longer owed."
+    write: true
+    method: POST
+    path: '/invoices/{{ input.invoice_id }}/void'
+    body: form
+    inputs: [{ name: invoice_id, label: "The invoice's id", required: true }, { name: comment, label: "A note for your team" }]
+    send: { comment: '{{ input.comment }}' }
+    result: value.invoice
+    output: *invoice
+  collect_invoice_payment:
+    label: "Charge an invoice"
+    description: "Charges what an invoice still owes to the customer's payment method."
+    write: true
+    method: POST
+    path: '/invoices/{{ input.invoice_id }}/collect_payment'
+    body: form
+    inputs:
+      - { name: invoice_id, label: "The invoice's id", required: true }
+      - { name: amount, label: "How much, in cents (all that is due when empty)", kind: number }
+      - { name: payment_source_id, label: "The payment method to charge (the customer's main one when empty)" }
+      - { name: comment, label: "A note for your team" }
+    send:
+      amount: '{{ input.amount }}'
+      payment_source_id: '{{ input.payment_source_id }}'
+      comment: '{{ input.comment }}'
+    result: value.invoice
+    output: *invoice
+  refund_invoice:
+    label: "Refund an invoice"
+    description: "Pays back all or part of what was paid for an invoice, with a credit note."
+    write: true
+    method: POST
+    path: '/invoices/{{ input.invoice_id }}/refund'
+    body: form
+    inputs:
+      - { name: invoice_id, label: "The invoice's id", required: true }
+      - { name: refund_amount, label: "How much, in cents (all of it when empty)", kind: number }
+      - { name: comment, label: "A note for your team" }
+      - { name: customer_notes, label: "A note for the customer, on the credit note" }
+      - { name: reason_code, label: "Why: product_unsatisfactory, service_unsatisfactory, order_change, order_cancellation, waiver or other" }
+    send:
+      refund_amount: '{{ input.refund_amount }}'
+      comment: '{{ input.comment }}'
+      customer_notes: '{{ input.customer_notes }}'
+      "credit_note[reason_code]": '{{ input.reason_code }}'
+    result: value.invoice
+    output: *invoice
+  list_transactions:
+    label: "Find payments and refunds"
+    description: "Transactions - payments, refunds, authorizations - all of them or those of a customer, a subscription, a kind or a status."
+    method: GET
+    path: "/transactions"
+    inputs:
+      - { name: customer_id, label: "Only this customer's (an id)" }
+      - { name: subscription_id, label: "Only this subscription's (an id)" }
+      - { name: type, label: "Only this kind: payment, refund, authorization or payment_reversal" }
+      - { name: status, label: "Only those of this status: success, failure, in_progress, voided, timeout, needs_attention or late_failure" }
+      - { name: date_after, label: "Dated since (a Unix time in seconds)" }
+    query:
+      limit: "100"
+      "sort_by[desc]": date
+      "customer_id[is]": '{{ input.customer_id }}'
+      "subscription_id[is]": '{{ input.subscription_id }}'
+      "type[is]": '{{ input.type }}'
+      "status[is]": '{{ input.status }}'
+      "date[after]": '{{ input.date_after }}'
+    items: "value.list.map(e, e.transaction)"
+    next: "has(value.next_offset) && value.next_offset != null ? {'offset': value.next_offset} : null"
+    output:
+      id: text
+      customer_id: text
+      subscription_id: text
+      gateway_account_id: text
+      payment_source_id: text
+      payment_method: text
+      reference_number: text
+      gateway: text
+      type: text
+      date: number
+      settled_at: number
+      exchange_rate: number
+      currency_code: text
+      amount: number
+      id_at_gateway: text
+      status: text
+      fraud_flag: text
+      initiator_type: text
+      three_d_secure: boolean
+      authorization_reason: text
+      error_code: text
+      error_text: text
+      voided_at: number
+      resource_version: number
+      updated_at: number
+      fraud_reason: text
+      custom_payment_method_id: text
+      amount_unused: number
+      masked_card_number: text
+      reference_transaction_id: text
+      refunded_txn_id: text
+      reference_authorization_id: text
+      amount_capturable: number
+      reversal_transaction_id: text
+      deleted: boolean
+      iin: text
+      last4: text
+      merchant_reference_id: text
+      business_entity_id: text
+      payment_method_details: text
+      custom_payment_method_name: text
+      linked_invoices: list
+      linked_credit_notes: list
+      linked_refunds: list
+      linked_payments: list
+      gateway_metadata: record
+      error_detail: record
+      network_transaction_details: record
+  list_items:
+    label: "List plans, addons and charges"
+    description: "The items of the product catalog - plans, addons, charges."
+    method: GET
+    path: "/items"
+    inputs:
+      - { name: type, label: "Only this kind: plan, addon or charge" }
+      - { name: status, label: "Only those of this status: active, archived or deleted" }
+    query:
+      limit: "100"
+      "type[is]": '{{ input.type }}'
+      "status[is]": '{{ input.status }}'
+    items: "value.list.map(e, e.item)"
+    next: "has(value.next_offset) && value.next_offset != null ? {'offset': value.next_offset} : null"
+    output:
+      id: text
+      name: text
+      external_name: text
+      description: text
+      status: text
+      resource_version: number
+      updated_at: number
+      item_family_id: text
+      type: text
+      is_shippable: boolean
+      is_giftable: boolean
+      redirect_url: text
+      enabled_for_checkout: boolean
+      enabled_in_portal: boolean
+      included_in_mrr: boolean
+      item_applicability: text
+      gift_claim_redirect_url: text
+      unit: text
+      metered: boolean
+      usage_calculation: text
+      is_percentage_pricing: boolean
+      archived_at: number
+      channel: text
+      metadata: record
+      deleted: boolean
+      business_entity_id: text
+      applicable_items: list
+      bundle_items: list
+      bundle_configuration: record
+  list_item_prices:
+    label: "List prices"
+    description: "The prices of plans, addons and charges - what a subscription is made of."
+    method: GET
+    path: "/item_prices"
+    inputs:
+      - { name: item_id, label: "Only the prices of this plan, addon or charge (an id)" }
+      - { name: currency_code, label: "Only those in this currency, such as USD" }
+      - { name: status, label: "Only those of this status: active, archived or deleted" }
+    query:
+      limit: "100"
+      "item_id[is]": '{{ input.item_id }}'
+      "currency_code[is]": '{{ input.currency_code }}'
+      "status[is]": '{{ input.status }}'
+    items: "value.list.map(e, e.item_price)"
+    next: "has(value.next_offset) && value.next_offset != null ? {'offset': value.next_offset} : null"
+    output:
+      id: text
+      name: text
+      item_family_id: text
+      item_id: text
+      description: text
+      status: text
+      external_name: text
+      price_variant_id: text
+      price_ramp_id: text
+      proration_type: text
+      pricing_model: text
+      price: number
+      price_in_decimal: text
+      period: number
+      currency_code: text
+      period_unit: text
+      trial_period: number
+      trial_period_unit: text
+      trial_end_action: text
+      shipping_period: number
+      shipping_period_unit: text
+      billing_cycles: number
+      free_quantity: number
+      free_quantity_in_decimal: text
+      channel: text
+      resource_version: number
+      updated_at: number
+      created_at: number
+      usage_accumulation_reset_frequency: text
+      archived_at: number
+      invoice_notes: text
+      is_taxable: boolean
+      metadata: record
+      item_type: text
+      show_description_in_invoices: boolean
+      show_description_in_quotes: boolean
+      deleted: boolean
+      business_entity_id: text
+      tiers: list
+      tax_detail: record
+      tax_providers_fields: list
+      accounting_detail: record
+  list_credit_notes:
+    label: "Find credit notes"
+    description: "Credit notes, all of them or those of a customer or a status, or dated since a moment."
+    method: GET
+    path: "/credit_notes"
+    inputs:
+      - { name: customer_id, label: "Only this customer's (an id)" }
+      - { name: status, label: "Only those of this status: adjusted, refunded, refund_due or voided" }
+      - { name: date_after, label: "Dated since (a Unix time in seconds)" }
+    query:
+      limit: "100"
+      "sort_by[desc]": date
+      "customer_id[is]": '{{ input.customer_id }}'
+      "status[is]": '{{ input.status }}'
+      "date[after]": '{{ input.date_after }}'
+    items: "value.list.map(e, e.credit_note)"
+    next: "has(value.next_offset) && value.next_offset != null ? {'offset': value.next_offset} : null"
+    output:
+      id: text
+      customer_id: text
+      subscription_id: text
+      reference_invoice_id: text
+      type: text
+      reason_code: text
+      status: text
+      vat_number: text
+      date: number
+      price_type: text
+      currency_code: text
+      total: number
+      amount_allocated: number
+      amount_refunded: number
+      amount_available: number
+      refunded_at: number
+      voided_at: number
+      generated_at: number
+      resource_version: number
+      updated_at: number
+      channel: text
+      line_items_next_offset: text
+      sub_total: number
+      sub_total_in_local_currency: number
+      total_in_local_currency: number
+      local_currency_code: text
+      round_off_amount: number
+      fractional_correction: number
+      notes: list
+      deleted: boolean
+      tax_category: text
+      local_currency_exchange_rate: number
+      create_reason_code: text
+      vat_number_prefix: text
+      business_entity_id: text
+      brand_id: text
+      line_items: list
+      line_item_tiers: list
+      line_item_discounts: list
+      line_item_taxes: list
+      line_item_addresses: list
+      discounts: list
+      taxes: list
+      tax_origin: record
+      linked_refunds: list
+      linked_tax_withheld_refunds: list
+      allocations: list
+      exchange_rates: list
+      shipping_address: record
+      billing_address: record
+      einvoice: record
+      site_details_at_creation: record
+  list_events:
+    label: "List events"
+    description: "What happened in the account - a subscription made, a payment taken or failed, an invoice made - the newest first."
+    method: GET
+    path: "/events"
+    inputs:
+      - { name: event_types, label: "Only these kinds, with commas, such as subscription_created,payment_failed" }
+      - { name: occurred_after, label: "Since (a Unix time in seconds)" }
+    query:
+      limit: "100"
+      "sort_by[desc]": occurred_at
+      "event_type[in]": '{{ If(IsBlank(input.event_types), Blank(), ("[" & input.event_types) & "]") }}'
+      "occurred_at[after]": '{{ input.occurred_after }}'
+    items: "value.list.map(e, e.event)"
+    next: "has(value.next_offset) && value.next_offset != null ? {'offset': value.next_offset} : null"
+    output:
+      id: text
+      occurred_at: number
+      source: text
+      user: text
+      event_type: text
+      site_id: text
+      api_version: text
+      content: record
+      origin_user: text
+      webhooks: list
+  create_checkout:
+    label: "Create a checkout page for a new subscription"
+    description: "Makes a hosted page where a customer subscribes and pays; send them its address."
+    write: true
+    method: POST
+    path: "/hosted_pages/checkout_new_for_items"
+    body: form
+    inputs:
+      - { name: billing_cycles, label: "How many billing periods the subscription runs for", kind: number }
+      - { name: redirect_url, label: "Where they are sent once they have paid" }
+      - { name: cancel_url, label: "Where they are sent when they give up" }
+      - { name: pass_thru_content, label: "Text of your own that comes back with the page (an order number, for one)" }
+      - { name: item_price_id, label: "The plan's price (an id from List prices)", required: true }
+      - { name: quantity, label: "How many of it (1 when empty)", kind: number }
+      - { name: customer_id, label: "An existing customer's id (a new customer when empty)" }
+      - { name: customer_email, label: "The customer's email, filled in for them" }
+      - { name: customer_first_name, label: "The customer's first name, filled in for them" }
+      - { name: customer_last_name, label: "The customer's last name, filled in for them" }
+    send:
+      billing_cycles: '{{ input.billing_cycles }}'
+      redirect_url: '{{ input.redirect_url }}'
+      cancel_url: '{{ input.cancel_url }}'
+      pass_thru_content: '{{ input.pass_thru_content }}'
+      "subscription_items[item_price_id][0]": '{{ input.item_price_id }}'
+      "subscription_items[quantity][0]": '{{ input.quantity }}'
+      "customer[id]": '{{ input.customer_id }}'
+      "customer[email]": '{{ input.customer_email }}'
+      "customer[first_name]": '{{ input.customer_first_name }}'
+      "customer[last_name]": '{{ input.customer_last_name }}'
+    result: value.hosted_page
+    output:
+      id: text
+      type: text
+      url: text
+      state: text
+      pass_thru_content: text
+      created_at: number
+      expires_at: number
+      layout: text
+      content: record
+      updated_at: number
+      resource_version: number
+      checkout_info: record
+      business_entity_id: text
+      brand_id: text
+triggers:
+  event:
+    label: An event (a subscription made or cancelled, a payment taken or failed, an invoice made ...)
+    description: >-
+      Each event in the account of the kinds chosen, the newest asked for every few minutes. A run gets the event:
+      its event_type, and in content the customer, subscription, invoice or transaction it is about.
+    inputs:
+      - { name: events, label: "Which kinds, with commas (all when empty)", description: "As Chargebee names them: subscription_created, subscription_cancelled, payment_succeeded, payment_failed, invoice_generated, customer_created ..." }
+    poll:
+      action: list_events
+      input: { event_types: '{{ input.events }}' }
+      newest_first: true
+      id: item.id
+      every: 5m

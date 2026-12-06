@@ -1,0 +1,79 @@
+format: 2
+name: A pump running hot opens a work order and pages the technician, once an hour
+description: >-
+  Pump telemetry ({"device", "ts", "temp_c"}) arrives on the pump-telemetry topic - written there by a pipeline with
+  the MQTT connector, which reads your plant's MQTT broker. Each sane reading updates the pump's row for the hour in
+  the pump_readings data table (the latest and the highest temperature). A reading above 75 C opens a ServiceNow work
+  order and a PagerDuty incident for the technician - once per pump per hour, however many hot readings follow, kept
+  in the pump_alerts table. Readings without a device, a time or a temperature between -40 and 200 C are dropped.
+  Make the tables once, under Tables: pump_readings with the columns key, device and hour (text), last_c and max_c
+  (number); pump_alerts with key, device and work_order (text) and temp_c (number). Needs: servicenow, pagerduty.
+category: Operations
+trigger:
+  topic: { name: pump-telemetry }
+# What a test runs on: a reading as it arrives on the topic.
+sample:
+  device: PUMP-07
+  ts: '2026-11-27T08:41:12Z'
+  temp_c: 79.5
+steps:
+  # Sane: a device, a time written as 2026-11-27T08:41:12Z, and a temperature a pump can have.
+  - where: >-
+      {{ And(Not(IsMissing(value.device)), Not(IsMissing(value.ts)), Not(IsMissing(value.temp_c)),
+      TrimEnds(Text(value.device)) <> "", IsMatch(Text(value.ts), "^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}", "Contains"),
+      IsNumeric(value.temp_c), value.temp_c > -40, value.temp_c < 200) }}
+  # The pump and the hour: PUMP-07@2026-11-27 08
+  - name: reading
+    set:
+      hour: '{{ Substitute(Mid(Text(value.ts), 1, 13), "T", " ") }}'
+      key: '{{ (TrimEnds(Text(value.device)) & "@") & Substitute(Mid(Text(value.ts), 1, 13), "T", " ") }}'
+  - name: before
+    table: { name: pump_readings, action: get, where: { key: '{{ steps.reading.key }}' }, limit: 1 }
+  - name: history
+    table:
+      name: pump_readings
+      action: upsert
+      key: key
+      row:
+        key: '{{ steps.reading.key }}'
+        device: '{{ TrimEnds(Text(value.device)) }}'
+        hour: '{{ steps.reading.hour }}'
+        last_c: '{{ value.temp_c }}'
+        max_c: '{{ If(And((Len(steps.before) > 0), (steps.before[0].max_c <> Blank())), Max(steps.before[0].max_c, value.temp_c), value.temp_c) }}'
+  - where: '{{ value.temp_c > 75 }}'
+  # Once per pump per hour.
+  - name: alerted
+    table: { name: pump_alerts, action: count, where: { key: '{{ steps.reading.key }}' } }
+  - where: '{{ steps.alerted.count = 0 }}'
+  - name: work_order
+    servicenow:
+      action: create_record
+      credential: servicenow
+      # ServiceNow's work order table; your instance may name another.
+      table: wm_order
+      fields:
+        short_description: '{{ TrimEnds(Text(value.device)) }} is running hot: {{ value.temp_c }} C'
+        description: 'Telemetry at {{ value.ts }} read {{ value.temp_c }} C, above the 75 C limit. Opened once for {{ steps.reading.key }}.'
+        priority: "2"
+    retry: { attempts: 3, wait: 15s }
+  - name: claim
+    table:
+      name: pump_alerts
+      action: insert
+      row:
+        key: '{{ steps.reading.key }}'
+        device: '{{ TrimEnds(Text(value.device)) }}'
+        temp_c: '{{ value.temp_c }}'
+        work_order: '{{ If(Not(IsMissing(steps.work_order.number)), steps.work_order.number, "") }}'
+  - name: page
+    pagerduty:
+      action: create_incident
+      credential: pagerduty
+      # Who opens it (a PagerDuty login e-mail) and the maintenance service's id.
+      from: maintenance@example.com
+      service_id: your-service-id
+      title: '{{ TrimEnds(Text(value.device)) }} at {{ value.temp_c }} C'
+      urgency: high
+      details: 'Above 75 C at {{ value.ts }}. Work order {{ If(Not(IsMissing(steps.work_order.number)), steps.work_order.number, "opened") }} in ServiceNow.'
+      incident_key: '{{ steps.reading.key }}'
+    retry: { attempts: 3, wait: 15s }

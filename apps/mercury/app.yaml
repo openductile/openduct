@@ -1,0 +1,89 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Mercury: written by hand from Mercury's API reference, read 2026-12-04 - https://docs.mercury.com/reference/getaccounts
+# (GET /accounts, up to 1,000), /listaccounttransactions (GET /account/{accountId}/transactions: start, end, status,
+# search, mercuryCategory, order, limit up to 1,000, offset; {total, transactions}), /listtransactions
+# (GET /transactions across accounts), /gettransactionbyid (GET /transaction/{transactionId}), and
+# https://docs.mercury.com/docs/getting-started (the bearer token with its secret-token: prefix; read-only tokens).
+# Mercury's reference shows no shape for its refusals, so none is read here: a refusal fails the step with its status.
+format: 2
+app: mercury
+name: Mercury
+category: finance
+description: A Mercury business bank account's balances and transactions, read only - by account, by dates, by kind of spending.
+docs: https://docs.mercury.com/reference
+hosts: [api.mercury.com]
+base_url: https://api.mercury.com/api/v1
+sign_in:
+  - id: mercury
+    label: An API token (read only)
+    fields:
+      - { name: api_token, label: "A read-only API token (Settings → Tokens), starting secret-token:", secret: true }
+    headers:
+      Authorization: "Bearer {{ credential.api_token }}"
+default_action: list_accounts
+actions:
+  list_accounts:
+    label: List accounts
+    description: The organisation's Mercury accounts - checking, savings, credit - each with its name, kind, status, and current and available balance.
+    method: GET
+    path: /accounts
+    query: { limit: "1000" }
+    items: value.accounts
+    output: { id: text, name: text, nickname: text, kind: text, type: text, status: text, currentBalance: number, availableBalance: number, legalBusinessName: text, dashboardLink: text, createdAt: text }
+  list_account_transactions:
+    label: List an account's transactions
+    description: >-
+      One account's money in and out (spending is negative), newest first - between two days (the last 30 by default),
+      of one status or kind of spending, or matching a word - each with its counterparty, Mercury's category and yours,
+      and when it was made and posted; up to 10,000.
+    method: GET
+    path: "/account/{{ input.account_id }}/transactions"
+    inputs:
+      - { name: account_id, label: "The account's id (from List accounts)", required: true }
+      - { name: start, label: "From this day, as 2026-11-27 (30 days ago when empty)" }
+      - { name: end, label: "To this day, as 2026-12-03 (today when empty)" }
+      - { name: status, label: "Only of this status: pending, sent, cancelled, failed, reversed or blocked" }
+      - { name: mercury_category, label: "Only of this kind of spending, as Software or Restaurants" }
+      - { name: search, label: "Only those whose description, note or counterparty holds this" }
+    query:
+      start: "{{ input.start }}"
+      end: "{{ input.end }}"
+      status: "{{ input.status }}"
+      mercuryCategory: "{{ input.mercury_category }}"
+      search: "{{ input.search }}"
+      order: desc
+      limit: "1000"
+    items: value.transactions
+    next: "(page == null ? 0 : int(page.offset)) + size(value.transactions) < value.total ? {'offset': string((page == null ? 0 : int(page.offset)) + 1000)} : null"
+    max_pages: 10
+    output: &transaction { id: text, accountId: text, amount: number, status: text, kind: text, counterpartyName: text, mercuryCategory: text, categoryData: record, note: text, bankDescription: text, createdAt: text, postedAt: text, dashboardLink: text }
+  list_transactions:
+    label: List transactions of every account
+    description: >-
+      Money in and out of all the organisation's accounts, newest first - between two days, of one kind of spending,
+      or matching a word; one page of up to 1,000 (narrow the days for more).
+    method: GET
+    path: /transactions
+    inputs:
+      - { name: start, label: "From this day, as 2026-11-27 (the first transaction when empty)" }
+      - { name: end, label: "To this day, as 2026-12-03 (today when empty)" }
+      - { name: mercury_category, label: "Only of this kind of spending, as Software" }
+      - { name: search, label: "Only those whose description, note or counterparty holds this" }
+    query:
+      start: "{{ input.start }}"
+      end: "{{ input.end }}"
+      mercuryCategory: "{{ input.mercury_category }}"
+      search: "{{ input.search }}"
+      order: desc
+      limit: "1000"
+    items: value.transactions
+    output: *transaction
+  get_transaction:
+    label: Get a transaction
+    description: One transaction by its id, with its counterparty, categories, note and attachments.
+    method: GET
+    path: "/transaction/{{ input.transaction_id }}"
+    inputs:
+      - { name: transaction_id, label: "The transaction's id", required: true }
+    output: *transaction

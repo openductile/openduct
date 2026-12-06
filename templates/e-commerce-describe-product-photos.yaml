@@ -1,3 +1,4 @@
+format: 2
 name: Describe each new product photo in your product sheet
 description: >-
   When a product is added to your Products sheet with a photo's address, Google Cloud Vision says what the photo
@@ -16,7 +17,9 @@ sample:
   alt_text: ""
   row_number: 7
 steps:
-  - where: has(value.image_url) && value.image_url != '' && (!has(value.alt_text) || value.alt_text == '')
+  - where: >-
+      {{ And(Not(IsMissing(value.image_url)), value.image_url <> "", Or(IsMissing(value.alt_text), value.alt_text =
+      "")) }}
   - name: look
     http:
       method: POST
@@ -46,8 +49,8 @@ steps:
         product's name say, never invent materials or sizes.
       prompt: >-
         Product: {{ value.name }} ({{ value.sku }}).
-        The photo shows: {{ steps.look.body.responses[0].labelAnnotations.map(l, l.description).join(', ') }}.
-        Text on it: {{ has(steps.look.body.responses[0].textAnnotations) ? steps.look.body.responses[0].textAnnotations[0].description : 'none' }}.
+        The photo shows: {{ Concat(ForAll(steps.look.body.responses[0].labelAnnotations As l, l.description), Value, ", ") }}.
+        Text on it: {{ If(Not(IsMissing(steps.look.body.responses[0].textAnnotations)), steps.look.body.responses[0].textAnnotations[0].description, "none") }}.
         Write the alt text (one sentence), a description of two sentences, and five search tags.
       schema:
         type: object
@@ -63,5 +66,5 @@ steps:
       credential: google_sheets
       spreadsheet_id: your-spreadsheet-id
       range: "Products!D{{ value.row_number }}:F{{ value.row_number }}"
-      rows: "{{ [[steps.words.json.alt_text, steps.words.json.description, steps.words.json.tags != null ? steps.words.json.tags.join(', ') : '']] }}"
+      rows: '{{ [[steps.words.json.alt_text, steps.words.json.description, If((steps.words.json.tags <> Blank()), Concat(steps.words.json.tags, Value, ", "), "")]] }}'
     retry: { attempts: 3, wait: 10s }

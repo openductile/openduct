@@ -1,0 +1,65 @@
+format: 2
+name: File new Paperless-ngx documents by who sent them
+description: >-
+  Each new document in Paperless-ngx is filed by its sender (its correspondent): a bank's letters go to the Finance
+  storage path with the finance tag, an insurer's to Insurance, and so on, by words in the sender's name you choose -
+  "bank", "sparkasse", "versicherung", "insurance". The document keeps its other tags, leaves the inbox, and gets a
+  note saying how it was filed; one from a sender no rule names stays in the inbox for you. Rules by word cover every
+  bank or insurer at once, without one matching rule per correspondent. Nothing is sent to a model. Needs: a
+  Paperless-ngx credential called paperless, the storage paths and tags the rules name, and a Paperless-ngx workflow
+  (Document Added) whose Webhook action calls this workflow's address with the header "Authorization: Bearer <this
+  workflow's token>" and the parameters doc_id = {{ doc_id }} and correspondent = {{ correspondent }}.
+category: Documents
+trigger:
+  webhook: { token: "" }
+# What a test runs on: the parameters the Paperless-ngx workflow's webhook sends.
+sample:
+  doc_id: "412"
+  correspondent: Sparkasse Beispielstadt
+steps:
+  - name: settings
+    set:
+      # Change these to your own: words in the sender's name (small letters), and where such documents go.
+      rules: >-
+        {{ [{ words: ["bank", "sparkasse", "volksbank"], storage_path: "Finance", tag: "finance" },
+        { words: ["insurance", "versicherung", "allianz"], storage_path: "Insurance", tag: "insurance" },
+        { words: ["finanzamt", "tax office"], storage_path: "Taxes", tag: "taxes" }] }}
+  - name: rule
+    set:
+      chosen: '{{ First(Filter(steps.settings.rules As r, CountRows(Filter(r.words, contains(Lower(Coalesce(correspondent, "")), Value))) > 0)) }}'
+  # A sender no rule names: the document stays in the inbox.
+  - where: "{{ Not(IsBlank(steps.rule.chosen)) }}"
+  - name: paths
+    paperless_ngx: { action: list_labels, credential: paperless, kind: storage_paths }
+    retry: { attempts: 3, wait: 30s }
+  - name: tags
+    paperless_ngx: { action: list_labels, credential: paperless, kind: tags }
+    retry: { attempts: 3, wait: 30s }
+  - name: document
+    paperless_ngx: { action: get_document, credential: paperless, document_id: "{{ Value(doc_id) }}" }
+    retry: { attempts: 3, wait: 30s }
+  - name: ids
+    set:
+      path: '{{ First(Filter(Coalesce(steps.paths, []), Lower(name) = Lower(steps.rule.chosen.storage_path))).id }}'
+      tag: '{{ First(Filter(Coalesce(steps.tags, []), Lower(name) = Lower(steps.rule.chosen.tag))).id }}'
+      inbox: "{{ ForAll(Filter(Coalesce(steps.tags, []), Coalesce(is_inbox_tag, false)), id) }}"
+  - name: filed
+    paperless_ngx:
+      action: update_document
+      credential: paperless
+      document_id: "{{ steps.document.id }}"
+      storage_path_id: "{{ steps.ids.path }}"
+      # The tags it has, less the inbox tags, and the rule's.
+      tag_ids: >-
+        {{ Filter(Distinct(Flatten([Coalesce(steps.document.tags, []), If(IsBlank(steps.ids.tag), [], [steps.ids.tag])])),
+        Not(Value in steps.ids.inbox)) }}
+    retry: { attempts: 3, wait: 30s }
+  - name: noted
+    paperless_ngx:
+      action: add_note
+      credential: paperless
+      document_id: "{{ steps.document.id }}"
+      note: >-
+        {{ "Filed by its sender (" & correspondent & "): " & If(IsBlank(steps.ids.path), "no storage path called " & steps.rule.chosen.storage_path & " was found",
+        "storage path " & steps.rule.chosen.storage_path) & If(IsBlank(steps.ids.tag), "", ", tag " & steps.rule.chosen.tag) & "." }}
+    retry: { attempts: 3, wait: 30s }

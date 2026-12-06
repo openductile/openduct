@@ -1,0 +1,112 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Runway: written by hand from its API reference (https://docs.dev.runwayml.com/api/, the description at
+# https://docs.dev.runwayml.com/openapi.json, read 2026-12-04): a bearer API key and the X-Runway-Version header
+# (2024-11-06); POST /v1/text_to_video, /v1/image_to_video and /v1/text_to_image (model, promptText, promptImage,
+# ratio, duration, seed), each answered {id, estimatedCost}; GET /v1/tasks/{id} (status PENDING, THROTTLED, RUNNING,
+# SUCCEEDED with output, FAILED with failure and failureCode, CANCELLED; asked no more than every five seconds);
+# DELETE /v1/tasks/{id} (204); GET /v1/organization (tier, creditBalance, usage); refusals {error, issues}.
+format: 2
+app: runway
+name: Runway
+category: ai
+description: "Videos and images made with Runway's models from a prompt or a picture - b-roll, product shots, social clips: started, followed until done, and their files' addresses; the credits left."
+docs: https://docs.dev.runwayml.com/api/
+hosts: [api.dev.runwayml.com]
+base_url: https://api.dev.runwayml.com
+sign_in:
+  - id: runway
+    label: An API key
+    fields:
+      - { name: api_key, label: "The API key (developer portal → API Keys)", secret: true }
+    headers:
+      Authorization: "Bearer {{ credential.api_key }}"
+      X-Runway-Version: "2024-11-06"
+# Runway refuses with {error} and, for fields it cannot read, issues [{path, message}].
+error: >-
+  status < 400 || type(value) != map ? null
+  : (has(value.issues) && type(value.issues) == list && size(value.issues) > 0
+    ? (has(value.error) ? value.error + ': ' : '') + value.issues.map(i, has(i.message) ? i.message : string(i)).join('; ')
+    : (has(value.error) ? value.error : null))
+actions:
+  text_to_video:
+    label: Make a video from a prompt
+    description: "A video started from a description of what is seen: the task's id, to follow with Get a task until its file is ready (often a minute or two)."
+    write: true
+    method: POST
+    path: /v1/text_to_video
+    inputs:
+      - { name: prompt_text, label: "What the video shows, in detail (up to 1,000 characters for gen4.5)", required: true }
+      - { name: model, label: "The model: gen4.5 (the default), veo3.1, veo3.1_fast, kling3.0_standard ... (each takes its own ratios and lengths)" }
+      - { name: ratio, label: "The size: 1280:720 (wide, the default) or 720:1280 (tall) for gen4.5" }
+      - { name: duration, label: "Seconds: 2 to 10 for gen4.5 (5 when empty)", kind: number }
+      - { name: seed, label: "A number for the same result again", kind: number }
+    send:
+      model: '{{ Coalesce(input.model, "gen4.5") }}'
+      promptText: "{{ input.prompt_text }}"
+      ratio: '{{ Coalesce(input.ratio, "1280:720") }}'
+      duration: "{{ If(IsBlank(input.duration), 5, input.duration) }}"
+      seed: "{{ input.seed }}"
+    output: &started { id: text, estimatedCost: record }
+  image_to_video:
+    label: Make a video from a picture
+    description: "A video started from a picture (its https address) and a prompt of how it moves: the task's id, to follow with Get a task."
+    write: true
+    method: POST
+    path: /v1/image_to_video
+    inputs:
+      - { name: prompt_image, label: "The picture's address (https), the first frame", required: true }
+      - { name: prompt_text, label: "How it moves, what happens (up to 1,000 characters; gen4.5 needs one)" }
+      - { name: model, label: "The model: gen4.5 (the default), gen4_turbo, veo3.1 ..." }
+      - { name: ratio, label: "The size, such as 1280:720 (the default), 720:1280 or 960:960" }
+      - { name: duration, label: "Seconds: 2 to 10 for gen4.5 (5 when empty)", kind: number }
+      - { name: seed, label: "A number for the same result again", kind: number }
+    send:
+      model: '{{ Coalesce(input.model, "gen4.5") }}'
+      promptImage: "{{ input.prompt_image }}"
+      promptText: "{{ input.prompt_text }}"
+      ratio: '{{ Coalesce(input.ratio, "1280:720") }}'
+      duration: "{{ If(IsBlank(input.duration), 5, input.duration) }}"
+      seed: "{{ input.seed }}"
+    output: *started
+  text_to_image:
+    label: Make an image from a prompt
+    description: "An image started from a description: the task's id, to follow with Get a task until its file is ready."
+    write: true
+    method: POST
+    path: /v1/text_to_image
+    inputs:
+      - { name: prompt_text, label: "What the image shows, in detail", required: true }
+      - { name: model, label: "The model: gen4_image (the default), gpt_image_2, gemini_image3.1_flash ..." }
+      - { name: ratio, label: "The size, such as 1920:1080 (the default) or 1080:1080" }
+      - { name: seed, label: "A number for the same result again", kind: number }
+    send:
+      model: '{{ Coalesce(input.model, "gen4_image") }}'
+      promptText: "{{ input.prompt_text }}"
+      ratio: '{{ Coalesce(input.ratio, "1920:1080") }}'
+      seed: "{{ input.seed }}"
+    output: *started
+  get_task:
+    label: Get a task
+    description: "Where a video or image is: PENDING, THROTTLED, RUNNING (with its progress), SUCCEEDED with the addresses of its files (good for a day or two), FAILED with why, or CANCELLED."
+    method: GET
+    path: "/v1/tasks/{{ input.task_id }}"
+    inputs:
+      - &task_id { name: task_id, label: "The task's id, from the step that started it", required: true }
+    output: { id: text, status: text, createdAt: text, progress: number, output: list, failure: text, failureCode: text, cost: record }
+  cancel_task:
+    label: Cancel or delete a task
+    description: "A task still waiting or running is cancelled; one done is deleted, with its files."
+    write: true
+    method: DELETE
+    path: "/v1/tasks/{{ input.task_id }}"
+    inputs:
+      - *task_id
+    result: "{'done': status < 300}"
+    output: { done: boolean }
+  get_organization:
+    label: Credits left
+    description: "The organisation's credit balance, its tier's limits and its use of each model."
+    method: GET
+    path: /v1/organization
+    output: { creditBalance: number, tier: record, usage: record }

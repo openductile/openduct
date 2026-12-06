@@ -1,14 +1,53 @@
 // Copyright 2026 Ductile AI, Inc
 // SPDX-License-Identifier: Apache-2.0
 
-//! Reading the steps that shape a run and its data: switch, merge, list tools, group, respond, run another
+//! Reading the steps that shape a run and its data: switch, list tools, group, respond, run another
 //! workflow, date and time.
 
+use std::time::Duration;
+
+use openduct_expr::Compiled;
 use serde_json::{Map, Value as Json};
 
-use super::{Aggregate, Case, DateTimeOps, GroupOps, Kind, ListOps, MergeMode, Reader, duration, text};
+use super::{Aggregate, Case, DateTimeOps, GroupOps, Kind, ListOps, Reader, Tree, text};
+use crate::template::Template;
 
-/// The most cases a switch has, and the most lists a merge takes.
+/// `500ms`, `30s`, `5m`, `1h`, `1d`.
+pub fn duration(text: &str) -> Option<Duration> {
+    let text = text.trim();
+    let digits: String = text.chars().take_while(char::is_ascii_digit).collect();
+    let n: u64 = digits.parse().ok()?;
+    let millis = match text.get(digits.len()..)?.trim() {
+        "ms" => n,
+        "s" | "" => n.checked_mul(1_000)?,
+        "m" => n.checked_mul(60_000)?,
+        "h" => n.checked_mul(3_600_000)?,
+        "d" => n.checked_mul(86_400_000)?,
+        _ => return None,
+    };
+    Some(Duration::from_millis(millis))
+}
+
+/// How long a webhook's caller waits for its answer, unless a respond step says; and the longest it may say.
+pub const RESPOND_WITHIN: Duration = Duration::from_secs(30);
+pub const MAX_RESPOND_WITHIN: Duration = Duration::from_secs(300);
+
+/// The answer a webhook's caller gets: a status, headers, and a body or a file.
+#[derive(Debug, Clone)]
+pub struct Respond {
+    pub status: u16,
+    pub headers: Vec<(String, Template)>,
+    pub body: Tree,
+    /// A file a step made or a delivery brought, answered as its bytes (with its type and name).
+    pub file: Option<Compiled>,
+    /// The file shown where it is opened (`disposition: inline`), not saved as a download.
+    pub inline: bool,
+    /// How long the caller waits for this answer: [`RESPOND_WITHIN`] unless it says, at most
+    /// [`MAX_RESPOND_WITHIN`].
+    pub within: Option<Duration>,
+}
+
+/// The most cases a switch has.
 const MAX_CASES: usize = 20;
 
 fn settings<'a>(body: &'a Json, at: &str) -> Result<&'a Map<String, Json>, String> {
@@ -51,35 +90,6 @@ impl Reader {
             cases,
             otherwise: self.steps(s.get("default"), &format!("{at}.default"))?,
         })
-    }
-
-    pub(super) fn merge(&self, body: &Json, at: &str) -> Result<Kind, String> {
-        let s = settings(body, at)?;
-        only(s, at, &["of", "mode", "key"])?;
-        let Some(Json::Array(list)) = s.get("of") else {
-            return Err(format!(
-                "{at}.of: the lists (or records) to merge, each an expression"
-            ));
-        };
-        if list.is_empty() || list.len() > MAX_CASES {
-            return Err(format!("{at}.of: 1 to {MAX_CASES} of them"));
-        }
-        let of = list
-            .iter()
-            .enumerate()
-            .map(|(i, v)| self.expression(v, &format!("{at}.of[{i}]")))
-            .collect::<Result<_, _>>()?;
-        let mode = match text(s.get("mode")).unwrap_or("append") {
-            "append" => MergeMode::Append,
-            "fields" => MergeMode::Fields,
-            "key" => MergeMode::Key,
-            other => return Err(format!("{at}.mode: append, fields or key, not {other:?}")),
-        };
-        let key = text(s.get("key")).map(str::to_owned);
-        if mode == MergeMode::Key && key.as_deref().is_none_or(|k| k.trim().is_empty()) {
-            return Err(format!("{at}.key: the field records are joined on, as id"));
-        }
-        Ok(Kind::Merge { of, mode, key })
     }
 
     pub(super) fn list_ops(&self, body: &Json, at: &str) -> Result<Kind, String> {
@@ -154,7 +164,11 @@ impl Reader {
 
     pub(super) fn respond(&self, body: &Json, at: &str) -> Result<Kind, String> {
         let s = settings(body, at)?;
-        only(s, at, &["status", "headers", "body"])?;
+        only(
+            s,
+            at,
+            &["status", "headers", "body", "file", "disposition", "within"],
+        )?;
         let status = match s.get("status") {
             None => 200,
             Some(v) => v
@@ -163,11 +177,44 @@ impl Reader {
                 .filter(|n| (100..600).contains(n))
                 .ok_or_else(|| format!("{at}.status: an HTTP status, 100 to 599"))?,
         };
-        Ok(Kind::Respond {
+        let file = s
+            .get("file")
+            .filter(|f| !f.is_null())
+            .map(|f| self.expression(f, &format!("{at}.file")))
+            .transpose()?;
+        if file.is_some() && s.get("body").is_some_and(|b| !b.is_null()) {
+            return Err(format!("{at}: body or file - the caller gets one of them"));
+        }
+        let inline = match text(s.get("disposition")) {
+            None | Some("attachment") => false,
+            Some("inline") => true,
+            Some(other) => {
+                return Err(format!(
+                    "{at}.disposition: {other:?} - attachment (saved, the default) or inline (shown where it is \
+                     opened)"
+                ));
+            }
+        };
+        if s.contains_key("disposition") && file.is_none() {
+            return Err(format!("{at}.disposition: for a file the step answers with"));
+        }
+        let within = text(s.get("within"))
+            .map(|t| {
+                duration(t)
+                    .filter(|d| *d >= Duration::from_secs(1) && *d <= MAX_RESPOND_WITHIN)
+                    .ok_or_else(|| {
+                        format!("{at}.within: how long the caller waits, as 30s or 2m; at most 5m")
+                    })
+            })
+            .transpose()?;
+        Ok(Kind::Respond(Box::new(Respond {
             status,
             headers: self.pairs(s.get("headers"), &format!("{at}.headers"))?,
             body: self.tree(s.get("body").unwrap_or(&Json::Null), &format!("{at}.body"))?,
-        })
+            file,
+            inline,
+            within,
+        })))
     }
 
     pub(super) fn run_workflow(&self, body: &Json, at: &str) -> Result<Kind, String> {

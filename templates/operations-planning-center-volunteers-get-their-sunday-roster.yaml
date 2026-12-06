@@ -1,0 +1,109 @@
+format: 2
+name: Email Planning Center volunteers their roster for Sunday
+description: >-
+  Every Wednesday evening, everyone scheduled for the next Sunday plan in Planning Center Services gets an email with
+  their own roster: the service and its date, then each team and position they are on - "Band: Drums", "Welcome:
+  Greeter" - with a note when they have not yet confirmed, asking them to accept or decline in Planning Center. People
+  who declined are left out. The person who schedules gets one email with the whole roster by team, and the names of
+  anyone with no email address in Planning Center, to reach another way. Nothing is sent to a model. Needs: a Planning
+  Center credential called planning_center (a personal access token, or the OAuth sign-in, of someone who can see
+  the service type's plans and people) and a Gmail credential called gmail.
+category: Operations
+trigger:
+  schedule: { every: week, on: [wednesday], at: "18:00", timezone: America/Chicago }
+# What a test runs on: an event as this trigger gives it.
+sample:
+  scheduled_at: "2026-12-02T00:00:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the service type (its id: List service types shows it), who schedules, and who
+      # signs the emails.
+      service_type_id: '{{ "201" }}'
+      scheduler: '{{ "worship@church.example" }}'
+      signed: '{{ "The worship team" }}'
+  - name: plans
+    planning_center:
+      action: list_plans
+      credential: planning_center
+      service_type_id: "{{ steps.settings.service_type_id }}"
+      how_many: 1
+    retry: { attempts: 3, wait: 30s }
+  - where: "{{ CountRows(Coalesce(steps.plans, [])) > 0 }}"
+  - name: plan
+    set:
+      it: "{{ First(steps.plans) }}"
+  - name: when
+    set:
+      title: '{{ Coalesce(steps.plan.it.title, steps.plan.it.series_title, "Sunday service") & ", " & Coalesce(steps.plan.it.dates, steps.plan.it.short_dates, "") }}'
+  - name: members
+    planning_center:
+      action: list_team_members
+      credential: planning_center
+      service_type_id: "{{ steps.settings.service_type_id }}"
+      plan_id: "{{ steps.plan.it.id }}"
+    retry: { attempts: 3, wait: 30s }
+  - name: people
+    set:
+      ids: '{{ ForAll(Distinct(Filter(ForAll(Coalesce(steps.members, []) As m, m.person_id) As p, Not(IsBlank(p)))) As q, q) }}'
+  - name: rosters
+    for_each:
+      items: "{{ steps.people.ids }}"
+      steps:
+        - name: positions
+          set:
+            list: '{{ With({ wanted: item, all: Coalesce(steps.members, []) }, Filter(all As m, m.person_id = wanted)) }}'
+        - name: roster
+          set:
+            name: "{{ First(steps.positions.list).name }}"
+            lines: >-
+              {{ Concat(steps.positions.list As r, Coalesce(r.team_name, "Team") & ": " & Coalesce(r.team_position_name, "on the team") &
+              If(r.status = "U", " (not confirmed yet)", ""), Char(10)) }}
+            unconfirmed: '{{ CountRows(Filter(steps.positions.list As r, r.status = "U")) > 0 }}'
+        - name: person
+          planning_center:
+            action: get_person
+            credential: planning_center
+            person_id: "{{ item }}"
+          retry: { attempts: 3, wait: 30s }
+          on_error: continue
+        - name: send
+          if:
+            when: "{{ Not(IsBlank(steps.person.email)) }}"
+            then:
+              - name: email
+                gmail:
+                  action: send_email
+                  credential: gmail
+                  to: "{{ steps.person.email }}"
+                  subject: '{{ "Your roster: " & steps.when.title }}'
+                  text: >-
+                    {{ "Hi " & Coalesce(steps.person.first_name, steps.roster.name, "there") & "," & Char(10) & Char(10) &
+                    "thank you for serving at " & steps.when.title & ". You are on:" & Char(10) & steps.roster.lines & Char(10) & Char(10) &
+                    If(steps.roster.unconfirmed, "Please accept or decline in Planning Center (or the Planning Center app) so the team can plan." & Char(10) & Char(10), "") &
+                    steps.settings.signed }}
+                retry: { attempts: 3, wait: 30s }
+        - name: missing
+          set:
+            name: '{{ If(IsBlank(steps.person.email), steps.roster.name, "") }}'
+  - name: overview
+    set:
+      teams: '{{ ForAll(Distinct(ForAll(Coalesce(steps.members, []) As m, Coalesce(m.team_name, "Team"))) As t, t) }}'
+      no_email: '{{ Filter(ForAll(steps.rosters As r, r.missing.name) As n, Not(IsBlank(n))) }}'
+  - name: to_scheduler
+    gmail:
+      action: send_email
+      credential: gmail
+      to: "{{ steps.settings.scheduler }}"
+      subject: '{{ "Roster sent: " & steps.when.title }}'
+      text: >-
+        {{ "Rosters went to " & (CountRows(steps.rosters) - CountRows(steps.overview.no_email)) & " people for " & steps.when.title & "." & Char(10) & Char(10) &
+        Concat(steps.overview.teams As t,
+          t & ":" & Char(10) &
+          With({ team: t, all: Coalesce(steps.members, []) },
+            Concat(Filter(all As m, Coalesce(m.team_name, "Team") = team) As m,
+              "  " & Coalesce(m.team_position_name, "on the team") & " - " & m.name & If(m.status = "U", " (not confirmed)", ""), Char(10))),
+          Char(10)) &
+        If(CountRows(steps.overview.no_email) = 0, "",
+          Char(10) & Char(10) & "No email address in Planning Center (reach them another way): " & Concat(steps.overview.no_email As n, n, ", ")) }}
+    retry: { attempts: 3, wait: 30s }

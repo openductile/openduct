@@ -1,0 +1,153 @@
+format: 2
+name: Tasks kept in step between Smartsheet and Jira both ways, without loops
+description: >-
+  Every ten minutes a Smartsheet task sheet and a Jira project are kept in step. A new row in the sheet opens a Jira
+  issue, and the issue's key is written back into the row's "Jira key" column. A task renamed or moved to another
+  status in the sheet renames or moves its issue in Jira; an issue renamed or moved in Jira changes its row. Each
+  linked task keeps a short history of where its changes came from (sheet or Jira, and when), and the state last
+  copied: a change is only copied when it differs from that state, so a change made here never comes back as a new
+  one, and the two never bounce a task back and forth. When both sides changed the same task within ten minutes, the
+  sheet wins. Rows that already have a key when the workflow starts are linked as they are, without copying. Nothing
+  is sent to a model. Needs: a Smartsheet credential called smartsheet, a Jira credential called jira, and a data
+  table called sheet_jira_sync (key, row_id, state, history).
+category: Productivity
+trigger:
+  schedule: { every: 10m }
+# What a test runs on: an event as this trigger gives it.
+sample:
+  scheduled_at: "2026-12-04T09:00:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own.
+      # The sheet (with the columns Task, Status and Jira key), the Jira project and issue type, and each sheet
+      # status with its Jira status.
+      sheet_id: '{{ "4583173393803140" }}'
+      project: '{{ "OPS" }}'
+      issue_type: '{{ "Task" }}'
+      statuses: '{{ [{ sheet: "Open", jira: "To Do" }, { sheet: "In progress", jira: "In Progress" }, { sheet: "Done", jira: "Done" }] }}'
+  - name: sheet
+    smartsheet: { action: list_rows, credential: smartsheet, sheet_id: "{{ steps.settings.sheet_id }}" }
+    retry: { attempts: 3, wait: 30s }
+  - name: links
+    table: { name: sheet_jira_sync, action: get, limit: 5000 }
+  - name: rows
+    set:
+      list: >-
+        {{ ForAll(steps.sheet As r, With({ cells: Coalesce(r.cells, []) },
+           { id: Text(r.id),
+             task: Trim(Text(Coalesce(First(Filter(cells As c, c.column = "Task")).value, ""))),
+             status: Coalesce(First(Filter(cells As c, c.column = "Status")).value, First(steps.settings.statuses).sheet),
+             key: Trim(Text(Coalesce(First(Filter(cells As c, c.column = "Jira key")).value, ""))) })) }}
+  # The state of a task, the same written from either side: its name and its sheet status.
+  - name: sides
+    set:
+      new_rows: "{{ Filter(steps.rows.list As r, And(IsBlank(r.key), Not(IsBlank(r.task)))) }}"
+      linked: >-
+        {{ ForAll(Filter(steps.rows.list As r, Not(IsBlank(r.key))) As r,
+           With({ link: First(Filter(steps.links As l, l.key = r.key)) },
+             { row: r, link: link, state: Lower(r.task) & "|" & r.status })) }}
+  - name: changed_in_sheet
+    set:
+      list: "{{ Filter(steps.sides.linked As x, And(Not(IsBlank(x.link)), x.state <> x.link.state)) }}"
+      adopt: "{{ Filter(steps.sides.linked As x, IsBlank(x.link)) }}"
+  # Rows that had a key before the workflow knew them: linked as they are.
+  - name: adopted
+    table:
+      name: sheet_jira_sync
+      action: insert
+      rows: '{{ ForAll(steps.changed_in_sheet.adopt As x, { key: x.row.key, row_id: x.row.id, state: x.state, history: "linked@" & Text(Now()) }) }}'
+  # From the sheet to Jira: new rows open issues.
+  - name: opened
+    for_each:
+      items: "{{ steps.sides.new_rows }}"
+      steps:
+        - name: issue
+          jira:
+            action: open_issue
+            credential: jira
+            project: "{{ steps.settings.project }}"
+            summary: "{{ item.task }}"
+            issue_type: "{{ steps.settings.issue_type }}"
+            description: '{{ "Opened from the Smartsheet task sheet (row " & item.id & ")." }}'
+          retry: { attempts: 3, wait: 30s }
+        - name: key_back
+          smartsheet:
+            action: update_row
+            credential: smartsheet
+            sheet_id: "{{ steps.settings.sheet_id }}"
+            row_id: "{{ item.id }}"
+            values: '{{ { "Jira key": steps.issue.key } }}'
+          retry: { attempts: 3, wait: 30s }
+        - name: linked_new
+          table:
+            name: sheet_jira_sync
+            action: insert
+            row: { key: "{{ steps.issue.key }}", row_id: "{{ item.id }}", state: '{{ Lower(item.task) & "|" & item.status }}', history: '{{ "sheet@" & Text(Now()) }}' }
+  # From the sheet to Jira: renamed or moved rows.
+  - name: to_jira
+    for_each:
+      items: "{{ steps.changed_in_sheet.list }}"
+      steps:
+        - name: renamed
+          jira: { action: update_issue, credential: jira, issue: "{{ item.row.key }}", summary: "{{ item.row.task }}" }
+          retry: { attempts: 3, wait: 30s }
+        - name: status_moved
+          if:
+            when: '{{ item.row.status <> Last(Split(item.link.state, "|")) }}'
+            then:
+              - name: ways
+                jira: { action: list_transitions, credential: jira, issue: "{{ item.row.key }}" }
+                retry: { attempts: 3, wait: 30s }
+              - name: way
+                set:
+                  to: "{{ First(Filter(steps.settings.statuses As s, s.sheet = item.row.status)).jira }}"
+              - name: moved
+                jira:
+                  action: move_issue
+                  credential: jira
+                  issue: "{{ item.row.key }}"
+                  transition_id: "{{ First(Filter(steps.ways As t, Or(Lower(t.name) = Lower(steps.way.to), Lower(t.to.name) = Lower(steps.way.to)))).id }}"
+                retry: { attempts: 3, wait: 30s }
+                on_error: continue
+        - name: noted_sheet
+          table:
+            name: sheet_jira_sync
+            action: upsert
+            key: key
+            row: { key: "{{ item.row.key }}", row_id: "{{ item.row.id }}", state: "{{ item.state }}", history: '{{ Right(item.link.history & "|sheet@" & Text(Now()), 500) }}' }
+  # From Jira to the sheet: issues changed in the last hour that are linked to a row, and not changed in the sheet now.
+  - name: issues
+    jira:
+      action: find_issues
+      credential: jira
+      jql: '{{ "project = " & steps.settings.project & " AND updated >= -60m ORDER BY updated ASC" }}'
+      fields: summary,status
+    retry: { attempts: 3, wait: 30s }
+  - name: from_jira
+    set:
+      list: >-
+        {{ With({ done: ForAll(steps.changed_in_sheet.list As x, x.row.key) },
+           Filter(ForAll(steps.issues As i, With({ link: First(Filter(steps.links As l, l.key = i.key)),
+               status: Coalesce(First(Filter(steps.settings.statuses As s, Lower(s.jira) = Lower(i.fields.status.name))).sheet, i.fields.status.name) },
+             { key: i.key, link: link, task: Trim(Coalesce(i.fields.summary, "")), status: status,
+               state: Lower(Trim(Coalesce(i.fields.summary, ""))) & "|" & status })),
+           And(Not(IsBlank(link)), Not(key in done), state <> link.state))) }}
+  - name: to_sheet
+    for_each:
+      items: "{{ steps.from_jira.list }}"
+      steps:
+        - name: row_changed
+          smartsheet:
+            action: update_row
+            credential: smartsheet
+            sheet_id: "{{ steps.settings.sheet_id }}"
+            row_id: "{{ item.link.row_id }}"
+            values: "{{ { Task: item.task, Status: item.status } }}"
+          retry: { attempts: 3, wait: 30s }
+        - name: noted_jira
+          table:
+            name: sheet_jira_sync
+            action: upsert
+            key: key
+            row: { key: "{{ item.key }}", row_id: "{{ item.link.row_id }}", state: "{{ item.state }}", history: '{{ Right(item.link.history & "|jira@" & Text(Now()), 500) }}' }

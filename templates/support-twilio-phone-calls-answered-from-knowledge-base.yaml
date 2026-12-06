@@ -1,0 +1,84 @@
+format: 2
+name: Answer phone calls from your knowledge base with Twilio, and put callers through to a person
+description: >-
+  Calls to your Twilio number are answered: the caller says what they need, Twilio writes it out as they speak, the
+  passages of your documents nearest it are found in Qdrant, and a model answers from them alone in two or three
+  plain sentences that Twilio reads back - then asks if there is anything else. A caller who asks for a person,
+  or whose question the documents do not answer, is put through to your team's number; one who says that is all
+  hears goodbye. Email addresses and phone numbers in what callers say are taken out before the model reads it,
+  and the caller's own number never reaches it. Needs: your Twilio number's voice webhook set to the workflow's
+  address with its token (?token=...), a Qdrant credential called vectors (the collection handbook), and an AI
+  credential called model.
+category: Support
+trigger:
+  webhook: { token: "" }
+# What a test runs on: a turn of a call, as Twilio sends it (a form) after the caller has spoken.
+sample:
+  CallSid: CA5f3c0e1d2b4a59687f0e1d2c3b4a5968
+  From: "+441134960712"
+  To: "+441134960000"
+  CallStatus: in-progress
+  SpeechResult: How long does delivery to Leeds take?
+  Confidence: "0.91"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: this workflow's address with its token (Twilio is sent back to it after each
+      # answer), your team's number for callers who want a person, the language callers speak, and the greeting.
+      address: '{{ "https://openduct.harbourworks.example/hooks/7d2e91c4?token=change-this-token" }}'
+      team: '{{ "+441134960001" }}'
+      language: '{{ "en-GB" }}'
+      greeting: '{{ "Hello, you are through to Harbourworks. Ask me anything about orders, delivery or returns, or say agent to talk to a person." }}'
+  - name: heard
+    javascript: |
+      const said = String(value.SpeechResult || "").trim();
+      const text = said.replace(/[\w.+-]+@[\w-]+(\.[\w-]+)+/g, "[email]").replace(/\+?\d[\d\s().-]{6,}\d/g, "[number]").slice(0, 600);
+      // Sent back after a silence (the address with again=1): asked again briefly, not greeted again.
+      const again = String(((typeof trigger === "object" && trigger.query) || {}).again || "") === "1";
+      return {
+        text, first: !said && !again, again: !said && again,
+        person: /\b(agent|person|human|operator|someone|somebody|representative|speak to|talk to)\b/i.test(said),
+        done: /^(no|nope|no thanks?|no thank you|that'?s (all|it)|nothing( else)?|bye|goodbye)\b[.!]?$/i.test(said),
+      };
+  - name: answered
+    if:
+      when: "{{ And(Not(IsBlank(steps.heard.text)), Not(steps.heard.person), Not(steps.heard.done)) }}"
+      then:
+        - name: answer
+          ask_documents:
+            store: qdrant
+            credential: vectors
+            collection: handbook
+            embed_with: model
+            question: "{{ steps.heard.text }}"
+            top_k: 4
+            max_tokens: 200
+            instructions: >-
+              This answer is read aloud on a phone call: two or three short, plain sentences, no lists, no links,
+              no markdown. Say numbers as a person would.
+          retry: { attempts: 1, wait: 2s }
+          on_error: continue
+  # What Twilio does next, in its own words (TwiML): ask, answer and ask again, put the caller through, or end.
+  - name: twiml
+    javascript: |
+      const s = steps.settings, h = steps.heard;
+      const esc = (t) => String(t).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&apos;");
+      const say = (t) => "<Say language=\"" + esc(s.language) + "\">" + esc(t) + "</Say>";
+      const ask = (t) => "<Gather input=\"speech\" action=\"" + esc(s.address) + "\" method=\"POST\" language=\"" + esc(s.language) + "\" speechTimeout=\"auto\">" + say(t) + "</Gather>" +
+        say("Sorry, I did not catch that.") + ("<Redirect method=\"POST\">" + esc(s.address + (s.address.includes("?") ? "&" : "?") + "again=1") + "</Redirect>");
+      const through = (t) => say(t) + ("<Dial>" + esc(s.team) + "</Dial>");
+      const a = steps.answer || {};
+      const spoken = String(a.text || "").replace(/\s*\[\d+\]/g, "").replace(/[*_#`]/g, "").trim().slice(0, 400);
+      let body;
+      if (h.first) body = ask(s.greeting);
+      else if (h.again) body = ask("What can I help you with?");
+      else if (h.person) body = through("Of course - putting you through to the team now.");
+      else if (h.done) body = say("Thank you for calling. Goodbye.") + "<Hangup/>";
+      else if (a.error || !a.answered || !spoken) body = through("I am sorry, I do not have that answer. I will put you through to the team.");
+      else body = ask(spoken + " Is there anything else?");
+      return { xml: "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Response>" + body + "</Response>" };
+  - name: reply
+    respond:
+      status: 200
+      headers: { content-type: text/xml }
+      body: "{{ steps.twiml.xml }}"

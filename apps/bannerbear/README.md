@@ -43,8 +43,10 @@ Lists read up to 25 a page, every page up to their most (100 images, 200 templat
 
 ## Tested
 
+Not run against a live account; tested against recorded exchanges.
+
 Recorded exchanges (`tests/`) for every action, a refusal and the synchronous timeout - made-up values (and made-up
-refusal messages) in the shapes Bannerbear's API description gives. Not run against a live Bannerbear account.
+refusal messages) in the shapes Bannerbear's API description gives.
 
 ```sh
 openduct app check apps/bannerbear --bar 80

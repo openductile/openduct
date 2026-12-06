@@ -1,0 +1,142 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Postmark: written by hand from Postmark's API reference, read 2026-12-04: https://postmarkapp.com/developer/api/overview
+# (the X-Postmark-Server-Token header, the {ErrorCode, Message} refusals), /email-api (POST /email),
+# /templates-api (POST /email/withTemplate, GET /templates), /messages-api (GET /messages/outbound/{messageid}/details)
+# and /bounce-api (GET /bounces: count up to 500, count + offset up to 10,000).
+format: 2
+app: postmark
+name: Postmark
+category: email
+description: Emails sent through Postmark - written out or from a Postmark template - their delivery read back, and bounces listed.
+docs: https://postmarkapp.com/developer/api/overview
+hosts: [api.postmarkapp.com]
+base_url: https://api.postmarkapp.com
+sign_in:
+  - id: postmark
+    label: A server's API token
+    fields:
+      - { name: server_token, label: "The server's API token (Servers → your server → API Tokens)", secret: true }
+    headers:
+      X-Postmark-Server-Token: "{{ credential.server_token }}"
+      Accept: application/json
+error: "status >= 400 && has(value.Message) ? value.Message : null"
+default_action: send_email
+actions:
+  send_email:
+    label: Send an email
+    description: >-
+      One email, as text, HTML or both, from an address or domain confirmed in Postmark, to up to 50 people across To,
+      Cc and Bcc; with a tag and details of your own kept with it. Gives back its MessageID.
+    write: true
+    method: POST
+    path: /email
+    inputs:
+      - { name: from, label: "From (an address or domain confirmed in Postmark)", required: true }
+      - { name: to, label: "To (addresses, separated by commas)", required: true }
+      - { name: subject, label: Subject, required: true }
+      - { name: text, label: The message as plain text }
+      - { name: html, label: The message as HTML }
+      - { name: cc, label: Cc }
+      - { name: bcc, label: Bcc }
+      - { name: reply_to, label: Reply to }
+      - { name: tag, label: "A tag, to count these emails together (such as receipt)" }
+      - { name: metadata, label: "Details of your own kept with it, as an order number (a record)", kind: record }
+      - { name: message_stream, label: "The message stream (outbound, the transactional one, by default)" }
+      - { name: track_opens, label: Track opens, kind: boolean }
+    send:
+      From: "{{ input.from }}"
+      To: "{{ input.to }}"
+      Cc: "{{ input.cc }}"
+      Bcc: "{{ input.bcc }}"
+      Subject: "{{ input.subject }}"
+      TextBody: "{{ input.text }}"
+      HtmlBody: "{{ input.html }}"
+      ReplyTo: "{{ input.reply_to }}"
+      Tag: "{{ input.tag }}"
+      Metadata: "{{ input.metadata }}"
+      MessageStream: "{{ input.message_stream }}"
+      TrackOpens: "{{ input.track_opens }}"
+    output: &sent { To: text, SubmittedAt: text, MessageID: text, ErrorCode: number, Message: text }
+  send_with_template:
+    label: Send an email from a template
+    description: >-
+      An email made from one of the server's Postmark templates (by its id or alias), filled in with the values given -
+      a receipt, a password reset, a welcome. Gives back its MessageID.
+    write: true
+    method: POST
+    path: /email/withTemplate
+    inputs:
+      - { name: from, label: "From (an address or domain confirmed in Postmark)", required: true }
+      - { name: to, label: "To (addresses, separated by commas)", required: true }
+      - { name: template_alias, label: "The template's alias, such as password-reset" }
+      - { name: template_id, label: "Or its id (from List templates)", kind: number }
+      - { name: model, label: "The values the template fills in (a record, such as name and action_url)", kind: record }
+      - { name: cc, label: Cc }
+      - { name: bcc, label: Bcc }
+      - { name: reply_to, label: Reply to }
+      - { name: tag, label: "A tag, to count these emails together" }
+      - { name: metadata, label: "Details of your own kept with it (a record)", kind: record }
+      - { name: message_stream, label: "The message stream (outbound by default)" }
+    send:
+      From: "{{ input.from }}"
+      To: "{{ input.to }}"
+      TemplateAlias: "{{ input.template_alias }}"
+      TemplateId: "{{ input.template_id }}"
+      TemplateModel: "{{ input.model }}"
+      Cc: "{{ input.cc }}"
+      Bcc: "{{ input.bcc }}"
+      ReplyTo: "{{ input.reply_to }}"
+      Tag: "{{ input.tag }}"
+      Metadata: "{{ input.metadata }}"
+      MessageStream: "{{ input.message_stream }}"
+    output: *sent
+  get_message:
+    label: Read a sent email
+    description: >-
+      A sent email by its MessageID - its recipients, subject, tag, status and details of your own - with what happened
+      to it since: delivered, bounced, opened, clicked.
+    method: GET
+    path: "/messages/outbound/{{ input.message_id }}/details"
+    inputs:
+      - { name: message_id, label: "The email's MessageID", required: true }
+    output: { MessageID: text, Status: text, Subject: text, From: text, Recipients: list, Tag: text, ReceivedAt: text, Metadata: record, MessageEvents: list }
+  list_bounces:
+    label: List bounces
+    description: >-
+      Emails that bounced or were refused - of one kind, to one address, with one tag, or of one email - each with why
+      and whether Postmark stopped sending to the address; up to 10,000.
+    method: GET
+    path: /bounces
+    inputs:
+      - { name: type, label: "Only of this kind, such as HardBounce, SoftBounce or SpamNotification" }
+      - { name: email, label: Only to this address }
+      - { name: tag, label: Only with this tag }
+      - { name: message_id, label: "Only of this email (its MessageID)" }
+      - { name: inactive, label: "Only those whose address Postmark stopped sending to (true), or not (false)" }
+      - { name: from_date, label: "From this day and hour on, US Eastern time, as 2026-12-01T00:00:00" }
+      - { name: message_stream, label: "The message stream (outbound by default)" }
+    query:
+      type: "{{ input.type }}"
+      emailFilter: "{{ input.email }}"
+      tag: "{{ input.tag }}"
+      messageID: "{{ input.message_id }}"
+      inactive: "{{ input.inactive }}"
+      fromdate: "{{ input.from_date }}"
+      messagestream: "{{ input.message_stream }}"
+      count: "500"
+      offset: "0"
+    items: value.Bounces
+    next: "(page == null ? 0 : int(page.offset)) + size(value.Bounces) < value.TotalCount ? {'offset': string((page == null ? 0 : int(page.offset)) + 500)} : null"
+    max_pages: 20
+    output: { ID: number, Type: text, Name: text, Email: text, From: text, Subject: text, Tag: text, MessageID: text, Description: text, Details: text, BouncedAt: text, Inactive: boolean, CanActivate: boolean }
+  list_templates:
+    label: List templates
+    description: The server's templates and layouts, each with its id, name, alias and whether it is in use.
+    method: GET
+    path: /templates
+    query: { Count: "100", Offset: "0" }
+    items: value.Templates
+    next: "(page == null ? 0 : int(page.Offset)) + size(value.Templates) < value.TotalCount ? {'Offset': string((page == null ? 0 : int(page.Offset)) + 100)} : null"
+    max_pages: 10
+    output: { TemplateId: number, Name: text, Alias: text, TemplateType: text, Active: boolean, LayoutTemplate: text }

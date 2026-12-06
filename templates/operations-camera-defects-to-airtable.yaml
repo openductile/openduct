@@ -1,0 +1,53 @@
+format: 2
+name: Log each defect a vision camera finds to the quality record in Airtable
+description: >-
+  For lines with a camera inspection system that posts each rejected part to a webhook. Every defect becomes a record
+  in the Quality table of your Airtable base - part number, defect, confidence, camera, the picture's link, and the hour
+  it falls in - with how many of that defect the line has had in the hour so far, so a run of the same defect stands
+  out on the record itself. The camera is answered with that count. Needs: an Airtable credential called airtable, and
+  a table called Quality with those fields.
+category: Operations
+trigger:
+  webhook: {}
+# What a test runs on: a defect as the inspection system posts it.
+sample:
+  part_number: BRK-2210
+  defect_type: Scratch
+  confidence: 0.94
+  camera: Line 2 / Cam 3
+  image_url: https://vision.example.local/images/2026-12-03/cam3-104412.jpg
+  at: "2026-12-03T10:44:12Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own.
+      base: '{{ "appXXXXXXXXXXXXXX" }}'
+  - name: hour
+    set:
+      # The defect, on its part, in its hour: what a run of the same fault has in common.
+      key: '{{ part_number & " " & defect_type & " " & format_time(at, "%Y-%m-%d %H:00") }}'
+  - name: counted
+    javascript:
+      # Given the state: this hour's count of each defect on each part.
+      state: true
+      code: |
+        const hour = steps.hour.key.slice(-16);
+        const counts = state && state.hour === hour ? (state.counts || {}) : {};
+        counts[steps.hour.key] = (counts[steps.hour.key] || 0) + 1;
+        return { hour, counts, this_hour: counts[steps.hour.key] };
+  - name: remember
+    state:
+      set: { hour: "{{ steps.counted.hour }}", counts: "{{ steps.counted.counts }}" }
+  - name: record
+    airtable:
+      action: add_record
+      credential: airtable
+      base_id: "{{ steps.settings.base }}"
+      table: Quality
+      fields: >-
+        {{ { "Part number": part_number, "Defect": defect_type, "Confidence": confidence, "Camera": camera,
+             "Picture": image_url, "Hour": format_time(at, "%Y-%m-%d %H:00"), "Found at": at,
+             "Same defect this hour": steps.counted.this_hour } }}
+    retry: { attempts: 3, wait: 15s }
+  - name: answer
+    respond: { status: 200, body: { recorded: true, this_hour: "{{ steps.counted.this_hour }}" } }

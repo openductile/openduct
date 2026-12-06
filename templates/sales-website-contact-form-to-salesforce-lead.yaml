@@ -1,0 +1,65 @@
+format: 2
+name: An address for your website's contact form that makes Salesforce leads
+description: >-
+  Your website posts its contact form to this workflow's address (with its token): {"first_name", "last_name",
+  "email", "company", "phone", "message"}. A form missing the last name, the e-mail or the company - or with an
+  e-mail that is not one - is answered 422 with what is missing, and nothing is sent on. A good one is handed to
+  Salesforce's own Web-to-Lead address with your organisation's id, names and e-mail tidied and the message as its
+  description, and the caller is answered 202: Salesforce makes the lead a moment later and gives no id back, so
+  turn Web-to-Lead on in Setup first. No credential is needed.
+category: Sales
+trigger:
+  # Each workflow made from the template is given an address of its own; set a token in the trigger's window.
+  webhook: {}
+# What a test runs on: an event as this trigger gives it.
+sample:
+  first_name: " dana"
+  last_name: Whitfield
+  email: Dana.Whitfield@Brightline-Dental.example
+  company: Brightline Dental
+  phone: +1 555 0142
+  message: We have three practices and want to see a demo next week.
+steps:
+  # What is required, and what is missing of it.
+  - name: checked
+    set:
+      missing: >-
+        {{ Filter(["last_name", "email", "company"] As need, If(need = "email",
+        Not(IsMatch(TrimEnds(Text(value.email)), "^[^@\s]+@[^@\s]+\.[^@\s]+$")), IsBlank(TrimEnds(Text(get(value,
+        need)))))) }}
+  - name: valid
+    if:
+      when: '{{ Len(steps.checked.missing) > 0 }}'
+      then:
+        - respond: { status: 422, body: { error: 'missing or not valid: {{ Concat(steps.checked.missing, Value, ", ") }}' } }
+        - stop: {}
+  # The form's fields, as the lead's.
+  - name: lead
+    set:
+      first_name: '{{ If(value.first_name <> Blank(), TrimEnds(Text(value.first_name)), "") }}'
+      last_name: '{{ TrimEnds(Text(value.last_name)) }}'
+      email: '{{ Lower(TrimEnds(Text(value.email))) }}'
+      company: '{{ TrimEnds(Text(value.company)) }}'
+      phone: '{{ If(value.phone <> Blank(), Text(value.phone), "") }}'
+      description: '{{ If(value.message <> Blank(), Text(value.message), "") }}'
+  - name: send
+    http:
+      method: POST
+      url: https://webto.salesforce.com/servlet/servlet.WebToLead
+      query: { encoding: UTF-8 }
+      form:
+        # Your organisation's id: Setup, Company Information (15 or 18 characters, starting 00D).
+        oid: your-organization-id
+        first_name: '{{ steps.lead.first_name }}'
+        last_name: '{{ steps.lead.last_name }}'
+        email: '{{ steps.lead.email }}'
+        company: '{{ steps.lead.company }}'
+        phone: '{{ steps.lead.phone }}'
+        description: '{{ steps.lead.description }}'
+        lead_source: Web
+      response: text
+    retry: { attempts: 3, wait: 15s }
+  - name: reply
+    respond:
+      status: 202
+      body: { accepted: true, email: '{{ steps.lead.email }}' }

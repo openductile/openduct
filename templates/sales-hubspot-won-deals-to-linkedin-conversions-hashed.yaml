@@ -1,0 +1,61 @@
+format: 2
+name: Send won deals to LinkedIn Conversions with hashed emails
+description: >-
+  When a deal is won in HubSpot, LinkedIn is told, so your LinkedIn ads are credited with the customers they brought
+  in and LinkedIn can find more people like them: a conversion with the deal's value, its currency and the day it
+  closed, for the deal's contact. The contact's email (and phone, when it is written with its country code, +49 ...)
+  is turned into a SHA-256 hash inside this workflow, and only the hash goes to LinkedIn - never the address itself.
+  A deal with no contact, or a contact with neither, is passed over. The deal's id goes with it, so a deal sent twice
+  counts once. LinkedIn takes conversions from the last 90 days. Nothing is sent to a model. Needs: a HubSpot
+  credential called hubspot and a LinkedIn Conversions credential called linkedin (an access token made in Campaign
+  Manager, and a conversion rule for the Conversions API).
+category: Sales
+trigger:
+  hubspot: { when: deal_won, credential: hubspot }
+# What a test runs on: a won deal as the trigger gives it.
+sample:
+  id: "18820"
+  properties:
+    dealname: Nordfrakt - Fleet plan
+    amount: "24000"
+    deal_currency_code: EUR
+    dealstage: closedwon
+    closedate: "2026-12-02T15:00:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the LinkedIn conversion rule's id (List conversion rules in the LinkedIn
+      # Conversions app), and the currency of deals that have none.
+      conversion_rule_id: '{{ "104012" }}'
+      currency: '{{ "EUR" }}'
+  - name: deal
+    hubspot: { action: get_deal, credential: hubspot, deal_id: "{{ value.id }}" }
+    retry: { attempts: 3, wait: 30s }
+  - name: contact_ids
+    set:
+      ids: "{{ FirstN(ForAll(Coalesce(steps.deal.associations.contacts.results, []) As c, c.id), 1) }}"
+  - where: "{{ CountRows(steps.contact_ids.ids) > 0 }}"
+  - name: contacts
+    hubspot: { action: get_contacts, credential: hubspot, ids: "{{ steps.contact_ids.ids }}", properties: "email,phone" }
+    retry: { attempts: 3, wait: 30s }
+  - name: hashed
+    set:
+      # Only the hashes are kept: an email lower-cased and trimmed, a phone as its digits with the country code.
+      email_sha256: >-
+        {{ With({ e: Lower(Trim(Coalesce(First(steps.contacts).properties.email, ""))) }, If(IsBlank(e), "", sha256(e))) }}
+      phone_sha256: >-
+        {{ With({ p: Trim(Coalesce(First(steps.contacts).properties.phone, "")) },
+           If(Left(p, 1) = "+", sha256(regex_replace(p, "[^0-9]", "")), "")) }}
+  - where: "{{ Or(Not(IsBlank(steps.hashed.email_sha256)), Not(IsBlank(steps.hashed.phone_sha256))) }}"
+  - name: conversion
+    linkedin_conversions:
+      action: send_conversion
+      credential: linkedin
+      conversion_rule_id: "{{ steps.settings.conversion_rule_id }}"
+      email_sha256: "{{ steps.hashed.email_sha256 }}"
+      phone_sha256: "{{ steps.hashed.phone_sha256 }}"
+      happened_at: "{{ Coalesce(steps.deal.properties.closedate, value.properties.closedate) }}"
+      value: "{{ Value(Coalesce(steps.deal.properties.amount, value.properties.amount, \"0\")) }}"
+      currency: "{{ Coalesce(steps.deal.properties.deal_currency_code, steps.settings.currency) }}"
+      event_id: '{{ "hubspot-deal-" & value.id }}'
+    retry: { attempts: 3, wait: 30s }

@@ -1,0 +1,221 @@
+format: 2
+name: A home-service chat in Tidio that answers questions and books the visit in Housecall Pro
+description: >-
+  The chat on your website, in Tidio, answers people's questions about your prices and how soon you can come, checks
+  their address is in the area you cover, and books the first free time that suits them in Housecall Pro - the
+  customer and their address are added (or found by email), a job is made with what they need, and it is booked in
+  the window with an arrival window of an hour, Housecall Pro telling the customer. When the ZIP code is outside your
+  service zones, or nothing is free in the next week, a ticket is opened in Tidio's inbox for your team to call them
+  back. Questions go to an AI agent that answers from your price notes and can look up your service zones and free
+  times; email addresses and phone numbers are taken out of what it is given. Needs: a Housecall Pro credential called
+  hcp (a MAX plan API key, with online booking set up), a Tidio credential called tidio, an AI credential called model,
+  and a Tidio Flow whose API call action POSTs to this chat's address followed by /messages: for a question,
+  {"message": <what they wrote>, "session": <a session variable saved from the last answer's session>}; for a booking,
+  {"message": "book", "person": {"job_type", "zip", "first_name", "last_name", "email", "phone", "street", "city",
+  "state", "when": "morning", "afternoon" or "any"}} - and shows the answer's answer.
+category: Operations
+trigger:
+  chat:
+    texts:
+      title: Book a visit
+      welcome: "Hi! Ask about prices or timing, or book a visit."
+      placeholder: Your question
+    # Tidio's Flow calls the chat from Tidio's servers, so no site needs to be named here.
+    origins: []
+    history: 10
+    limits: { message: 2000, per_session: 30, per_address: 300 }
+    wait: 1m
+# What a test runs on: a booking as the Tidio Flow sends it.
+sample:
+  message: book
+  session: tidio-5c1e0a9d8b7f6e5d4c3b2a19
+  history: []
+  person: { job_type: Water heater, zip: "78704-1234", first_name: Rosa, last_name: Diaz, email: Rosa@Home.example, phone: "+1 555 0100", street: 12 Elm Street, city: Austin, state: TX, when: morning }
+steps:
+  - name: settings
+    set:
+      # Change these to your own: your time zone, what the agent may say about prices and timing, and how long each
+      # kind of visit takes (in minutes; 60 for any other).
+      time_zone: '{{ "America/Chicago" }}'
+      facts: >-
+        {{ "We are plumbers in South Austin. A visit to look at a problem is $89, taken off the repair when you go ahead.
+        Drain cleaning starts at $149, a water heater flush at $129, a new tank water heater is quoted on the visit. We
+        work Monday to Friday, 8:00 to 18:00, and can usually come the next working day. Emergencies: call
+        (555) 010-0199." }}
+      minutes: "{{ { 'Leak or drip': 60, 'Drain': 90, 'Water heater': 120 } }}"
+  - where: '{{ Len(Trim(Coalesce(value.message, ""))) > 0 }}'
+  - name: request
+    set:
+      booking: '{{ Lower(Trim(value.message)) = "book" }}'
+      job_type: '{{ Trim(Coalesce(value.person.job_type, "")) }}'
+      zip: '{{ Left(regex_replace(Coalesce(value.person.zip, ""), "[^0-9]", ""), 5) }}'
+      when: '{{ Lower(Coalesce(value.person.when, "any")) }}'
+      email: '{{ Lower(Trim(Coalesce(value.person.email, ""))) }}'
+      name: '{{ Trim(Coalesce(value.person.first_name, "") & " " & Coalesce(value.person.last_name, "")) }}'
+  # A question: the agent answers, with the service zones and free times to look at.
+  - if:
+      when: "{{ Not(steps.request.booking) }}"
+      then:
+        - name: masked
+          set:
+            question: >-
+              {{ regex_replace(regex_replace(Trim(value.message), "[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+([.][A-Za-z0-9-]+)+", "[email]"), "\+?[0-9][0-9 ()./-]{6,}[0-9]", "[phone]") }}
+        - name: answer
+          agent:
+            credential: model
+            instructions: >-
+              {{ "You answer people on a home-service business's website, in two or three short sentences, from these
+              notes only: " & steps.settings.facts & " To say whether a ZIP code is in the area, look it up with in_area
+              (none found means it is not). To say when the next free time is, use free_times and give the day and
+              time in " & steps.settings.time_zone & " time (the times it gives are UTC). Never promise a price the notes
+              do not give. To book, tell them to press Book a visit in the chat." }}
+            input: "{{ steps.masked.question }}"
+            tools:
+              - name: in_area
+                description: The service zones covering a 5-digit ZIP code; none means it is outside the area.
+                housecall_pro: { action: find_service_zones, credential: hcp }
+              - name: free_times
+                description: The booking windows of the next 7 days, each with its start and end (UTC) and whether it is free.
+                housecall_pro: { action: booking_windows, credential: hcp, days: 7 }
+            allow: [in_area, free_times]
+            memory: { key: "{{ value.session }}", window: 10 }
+            max_turns: 4
+            max_tool_calls: 3
+          retry: { attempts: 2, wait: 5s }
+        - respond:
+            body: { answer: '{{ Coalesce(steps.answer.text, "Sorry - I could not answer that just now. Please try again, or call us.") }}' }
+        - stop: {}
+  # A booking: everything needed must be there.
+  - if:
+      when: >-
+        {{ Or(Len(steps.request.zip) <> 5, Not(regex_match(steps.request.email, "^[^@\s]+@[^@\s]+[.][^@\s]+$")),
+        IsBlank(value.person.street), IsBlank(value.person.city), IsBlank(steps.request.name)) }}
+      then:
+        - respond:
+            body: { answer: "To book, I need your name, email, street, city and a 5-digit ZIP code - could you check them?" }
+        - stop: {}
+  - name: area
+    housecall_pro:
+      action: find_service_zones
+      credential: hcp
+      zip: "{{ steps.request.zip }}"
+    retry: { attempts: 3, wait: 10s }
+  - name: windows
+    if:
+      when: "{{ CountRows(steps.area) > 0 }}"
+      then:
+        - name: free
+          housecall_pro:
+            action: booking_windows
+            credential: hcp
+            start_date: '{{ format_time(add_time(Now(), 1, "days"), "%Y-%m-%dT00:00:00", steps.settings.time_zone) }}'
+            days: 7
+            minutes: "{{ Coalesce(get(steps.settings.minutes, steps.request.job_type), 60) }}"
+          retry: { attempts: 3, wait: 10s }
+  # The first free window that suits them: morning is before noon, their time.
+  - name: slots
+    set:
+      list: >-
+        {{ Filter(Coalesce(steps.free, []) As w, And(w.available = true,
+          Or(steps.request.when = "any",
+             And(steps.request.when = "morning", hour(parse_time(w.start_time), steps.settings.time_zone) < 12),
+             And(steps.request.when = "afternoon", hour(parse_time(w.start_time), steps.settings.time_zone) >= 12)))) }}
+  - name: offer
+    set:
+      job_type: "{{ steps.request.job_type }}"
+      zip: "{{ steps.request.zip }}"
+      first_free: '{{ If(CountRows(steps.slots.list) = 0, Blank(), format_time(parse_time(First(steps.slots.list).start_time), "%A %d %B, %H:%M", steps.settings.time_zone)) }}'
+  # Outside the area, or nothing free: the team calls them back.
+  - if:
+      when: "{{ IsBlank(steps.offer.first_free) }}"
+      then:
+        - tidio:
+            action: create_ticket
+            credential: tidio
+            contact_email: "{{ steps.request.email }}"
+            subject: '{{ If(CountRows(steps.area) = 0, "Visit outside our area: ZIP " & steps.request.zip, "No free time for a visit: " & steps.request.job_type) }}'
+            message: >-
+              {{ steps.request.name & " asked for a visit (" & Coalesce(steps.request.job_type, "not said") & ") at " & value.person.street & ", "
+              & value.person.city & " " & steps.request.zip & ", " & steps.request.when & ". Phone: " & Coalesce(value.person.phone, "not given") & "." }}
+          retry: { attempts: 3, wait: 10s }
+        - respond:
+            body:
+              answer: >-
+                {{ If(CountRows(steps.area) = 0, "Sorry - ZIP " & steps.request.zip & " is outside the area we cover.",
+                "Sorry - nothing suitable is free in the next week.") & " I have passed your request to the team, who will
+                get back to you at " & steps.request.email & "." }}
+              booked: false
+        - stop: {}
+  # The customer: found by email, or added with the address.
+  - name: found
+    housecall_pro:
+      action: find_customers
+      credential: hcp
+      query: "{{ steps.request.email }}"
+    retry: { attempts: 3, wait: 10s }
+  - name: known
+    set:
+      customer: '{{ First(Filter(steps.found As c, Lower(Coalesce(c.email, "")) = steps.request.email)) }}'
+  - name: place
+    set:
+      address: '{{ First(Filter(Coalesce(steps.known.customer.addresses, []) As a, And(a.zip = steps.request.zip, Lower(Trim(a.street)) = Lower(Trim(value.person.street))))) }}'
+  - if:
+      when: "{{ IsBlank(steps.known.customer) }}"
+      then:
+        - name: added
+          housecall_pro:
+            action: add_customer
+            credential: hcp
+            first_name: "{{ value.person.first_name }}"
+            last_name: "{{ value.person.last_name }}"
+            email: "{{ steps.request.email }}"
+            mobile_number: "{{ value.person.phone }}"
+            notify: true
+            lead_source: Website chat
+            street: "{{ value.person.street }}"
+            city: "{{ value.person.city }}"
+            state: "{{ value.person.state }}"
+            zip: "{{ steps.request.zip }}"
+            country: US
+      else:
+        - if:
+            when: "{{ IsBlank(steps.place.address) }}"
+            then:
+              - name: new_address
+                housecall_pro:
+                  action: add_address
+                  credential: hcp
+                  customer_id: "{{ steps.known.customer.id }}"
+                  street: "{{ value.person.street }}"
+                  city: "{{ value.person.city }}"
+                  state: '{{ Coalesce(value.person.state, "") }}'
+                  zip: "{{ steps.request.zip }}"
+                  country: US
+  - name: job
+    housecall_pro:
+      action: create_job
+      credential: hcp
+      customer_id: "{{ Coalesce(steps.added.id, steps.known.customer.id) }}"
+      address_id: "{{ Coalesce(steps.place.address.id, steps.new_address.id, First(Coalesce(steps.added.addresses, [])).id) }}"
+      tags: [website chat]
+      lead_source: Website chat
+      notes: '{{ "Booked in the website chat: " & Coalesce(steps.request.job_type, "a visit") & ", " & steps.request.when & " preferred." }}'
+    retry: { attempts: 3, wait: 10s }
+  - name: booked
+    housecall_pro:
+      action: schedule_job
+      credential: hcp
+      job_id: "{{ steps.job.id }}"
+      start: "{{ First(steps.slots.list).start_time }}"
+      end: "{{ First(steps.slots.list).end_time }}"
+      arrival_window: 60
+      notify: true
+      notify_pro: true
+    retry: { attempts: 3, wait: 10s }
+  - respond:
+      body:
+        answer: >-
+          {{ "You are booked: " & Lower(Coalesce(steps.offer.job_type, "a visit")) & " on " & steps.offer.first_free & " (we arrive within the
+          hour), at " & value.person.street & ". A confirmation is on its way to " & steps.request.email & ". To change it, just write here." }}
+        booked: true
+        first_free: "{{ steps.offer.first_free }}"

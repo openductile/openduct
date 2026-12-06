@@ -1,0 +1,146 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Sonos: written by hand from the Sonos Control API (cloud) reference at docs.sonos.com (read 2026-12-04), its
+# OpenAPI description (servers https://api.ws.sonos.com/control/api/v1) and the Authorize page: OAuth 2.0 with a
+# person signing in at api.sonos.com/login/v3/oauth (scope playback-control-all), tokens at /login/v3/oauth/access with
+# the client key and secret as HTTP basic, 24 hours each; GET /households, /households/{id}/groups and /favorites,
+# POST /players/{id}/audioClip, /groups/{id}/playback/play and /pause, /groups/{id}/groupVolume and
+# /groups/{id}/favorites; refusals {errorCode, reason}. Labels and descriptions are our own words.
+format: 2
+app: sonos
+name: Sonos
+category: home
+description: "Sonos speakers in a home: an announcement or chime played over what is playing, play and pause, the volume, and Sonos favorites started."
+docs: https://docs.sonos.com/reference/audioclip
+hosts: [api.ws.sonos.com]
+base_url: https://api.ws.sonos.com/control/api/v1
+sign_in:
+  - id: sonos
+    label: Sign in with Sonos
+    oauth2:
+      authorize: https://api.sonos.com/login/v3/oauth
+      token: https://api.sonos.com/login/v3/oauth/access
+      scopes: [playback-control-all]
+      client_auth: basic
+    headers: { Authorization: "Bearer {{ credential.access_token }}" }
+error: >-
+  status < 400 ? null
+  : (type(value) == map && has(value.errorCode)
+    ? value.errorCode + (has(value.reason) && value.reason != null && value.reason != '' ? ': ' + value.reason : '')
+    : (type(value) == map && has(value.fault) && has(value.fault.faultstring) ? value.fault.faultstring : null))
+actions:
+  list_households:
+    label: List homes
+    description: "The Sonos households (homes) the person signed in can control, with their ids - which the other actions ask for."
+    method: GET
+    path: /households
+    items: value.households
+    output: { id: text, name: text }
+  list_players:
+    label: List speakers
+    description: >-
+      The speakers of a home, each with its id, name, which group it plays in, and whether it can play an announcement
+      (audio_clip).
+    method: GET
+    path: "/households/{{ input.household_id }}/groups"
+    inputs:
+      - { name: household_id, label: "The home's id (from List homes)", required: true }
+    result: >-
+      value.players.map(p, {
+      'id': p.id,
+      'name': p.name,
+      'group_id': value.groups.exists(g, p.id in g.playerIds) ? value.groups.filter(g, p.id in g.playerIds)[0].id : null,
+      'audio_clip': (has(p.capabilities) && 'AUDIO_CLIP' in p.capabilities)
+        || (has(p.devices) && p.devices.exists(d, has(d.capabilities) && 'AUDIO_CLIP' in d.capabilities))})
+    output: { id: text, name: text, group_id: text, audio_clip: boolean }
+  list_groups:
+    label: List rooms playing together
+    description: "The groups of speakers in a home (a room, or rooms grouped), with what each is doing: playing, paused, idle."
+    method: GET
+    path: "/households/{{ input.household_id }}/groups"
+    inputs:
+      - { name: household_id, label: "The home's id (from List homes)", required: true }
+    result: >-
+      value.groups.map(g, {'id': g.id, 'name': g.name, 'coordinator_id': g.coordinatorId,
+      'playback_state': has(g.playbackState) ? g.playbackState.replace('PLAYBACK_STATE_', '') : null,
+      'player_ids': g.playerIds})
+    output: { id: text, name: text, coordinator_id: text, playback_state: text, player_ids: list }
+  play_clip:
+    label: Play an announcement on a speaker
+    description: >-
+      A short sound played on one speaker over what is playing - an MP3 or WAV at a web address (spoken words made by a
+      speak step, a doorbell sound), or Sonos's own chime - and then the music goes on. The speaker must be able to
+      (audio_clip in List speakers).
+    method: POST
+    path: "/players/{{ input.player_id }}/audioClip"
+    inputs:
+      - { name: player_id, label: "The speaker's id (from List speakers)", required: true }
+      - { name: name, label: "A name for it (such as Doorbell)", required: true }
+      - { name: url, label: "The MP3 or WAV's web address (the Sonos chime when empty)" }
+      - { name: volume, label: "Its volume, 0 to 100 (the speaker's own when empty)", kind: number }
+      - { name: high_priority, label: "Interrupt another announcement (yes or no)", kind: boolean }
+    send:
+      name: "{{ Left(input.name, 64) }}"
+      appId: com.openduct.app
+      clipType: '{{ If(IsBlank(input.url), "CHIME", "CUSTOM") }}'
+      streamUrl: "{{ If(IsBlank(input.url), Blank(), input.url) }}"
+      volume: "{{ If(IsBlank(input.volume), Blank(), input.volume) }}"
+      priority: '{{ If(input.high_priority, "HIGH", "LOW") }}'
+    result: "{'id': value.id, 'name': value.name, 'status': has(value.status) ? value.status : 'SCHEDULED'}"
+    output: { id: text, name: text, status: text }
+  play:
+    label: Play
+    description: "Starts or resumes what a group of speakers was playing."
+    method: POST
+    path: "/groups/{{ input.group_id }}/playback/play"
+    inputs:
+      - { name: group_id, label: "The group's id (from List rooms playing together)", required: true }
+    result: "{'playing': status < 300}"
+    output: { playing: boolean }
+  pause:
+    label: Pause
+    description: "Pauses a group of speakers."
+    method: POST
+    path: "/groups/{{ input.group_id }}/playback/pause"
+    inputs:
+      - { name: group_id, label: "The group's id (from List rooms playing together)", required: true }
+    result: "{'paused': status < 300}"
+    output: { paused: boolean }
+  set_volume:
+    label: Set the volume
+    description: "The volume of a whole group of speakers, 0 to 100."
+    method: POST
+    path: "/groups/{{ input.group_id }}/groupVolume"
+    inputs:
+      - { name: group_id, label: "The group's id", required: true }
+      - { name: volume, label: "The volume, 0 to 100", kind: number, required: true }
+    send: { volume: "{{ input.volume }}" }
+    result: "{'set': status < 300}"
+    output: { set: boolean }
+  list_favorites:
+    label: List Sonos favorites
+    description: "The home's Sonos favorites (stations, playlists, albums), with the service each comes from."
+    method: GET
+    path: "/households/{{ input.household_id }}/favorites"
+    inputs:
+      - { name: household_id, label: "The home's id", required: true }
+    result: >-
+      value.items.map(f, {'id': f.id, 'name': f.name, 'description': has(f.description) ? f.description : null,
+      'service': has(f.service) && has(f.service.name) ? f.service.name : null})
+    output: { id: text, name: text, description: text, service: text }
+  play_favorite:
+    label: Play a Sonos favorite
+    description: "Starts one of the home's favorites on a group of speakers, in place of what it was playing."
+    method: POST
+    path: "/groups/{{ input.group_id }}/favorites"
+    inputs:
+      - { name: group_id, label: "The group's id", required: true }
+      - { name: favorite_id, label: "The favorite's id (from List Sonos favorites)", required: true }
+      - { name: shuffle, label: "Shuffle (yes or no)", kind: boolean }
+    send:
+      favoriteId: "{{ input.favorite_id }}"
+      action: REPLACE
+      playOnCompletion: true
+      playModes: { shuffle: "{{ If(IsBlank(input.shuffle), Blank(), input.shuffle) }}" }
+    result: "{'playing': status < 300}"
+    output: { playing: boolean }

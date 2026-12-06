@@ -1,0 +1,67 @@
+format: 2
+name: List the vehicles due for service each Monday from Samsara odometer readings
+description: >-
+  Every Monday at 6:00 each vehicle's latest odometer reading is taken from Samsara (the engine's own, or the GPS
+  distance when the engine gives none) and compared with the odometer at its last service, kept in a Service sheet in
+  Google Sheets (one row per vehicle: its name as in Samsara, and the km at its last service). Every vehicle that has
+  covered your service interval - 15,000 km unless you change it - since then is added to a Due for service sheet with
+  today's date, the reading, the km since the last service and when the reading was taken, so the workshop can book
+  it in. After a service, update the vehicle's row in the Service sheet. Vehicles missing from the Service sheet are
+  listed too, as "no service recorded", so none is forgotten. Nothing is sent to a model. Needs: a Samsara credential
+  called samsara (a token with read access to vehicle statistics) and a Google Sheets credential called google_sheets.
+category: Operations
+trigger:
+  schedule: { every: week, on: [monday], at: "06:00", timezone: Europe/Berlin }
+# What a test runs on: the time the schedule was due.
+sample:
+  scheduled_at: "2026-12-07T05:00:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own.
+      spreadsheet_id: '{{ "1AbCdEfGhIjKlMnOpQrStUvWxYz0123456789" }}'
+      # The sheet with each vehicle's name (column A) and km at its last service (column B), a header in row 1.
+      service_sheet: '{{ "Service" }}'
+      due_sheet: '{{ "Due for service" }}'
+      interval_km: "{{ 15000 }}"
+      time_zone: '{{ "Europe/Berlin" }}'
+  - name: stats
+    samsara: { action: vehicle_stats, credential: samsara, types: "obdOdometerMeters,gpsOdometerMeters" }
+    retry: { attempts: 3, wait: 30s }
+  - name: service
+    google_sheets:
+      action: read_rows
+      credential: google_sheets
+      spreadsheet_id: "{{ steps.settings.spreadsheet_id }}"
+      range: '{{ steps.settings.service_sheet & "!A:B" }}'
+    retry: { attempts: 3, wait: 30s }
+  # Each vehicle's reading in km, and its km at the last service when the Service sheet has it.
+  - name: vehicles
+    set:
+      rows: >-
+        {{ ForAll(Filter(steps.stats As v, Or(Not(IsBlank(v.obdOdometerMeters)), Not(IsBlank(v.gpsOdometerMeters)))) As v,
+        { name: v.name,
+          km: round(Coalesce(v.obdOdometerMeters.value, v.gpsOdometerMeters.value) / 1000, 0),
+          read_at: Coalesce(v.obdOdometerMeters.time, v.gpsOdometerMeters.time),
+          last: First(Filter(Coalesce(steps.service, []) As r, Lower(Trim(Text(First(r)))) = Lower(Trim(v.name)))) }) }}
+  - name: due
+    set:
+      rows: >-
+        {{ Filter(ForAll(steps.vehicles.rows As v,
+        { name: v.name, km: v.km, read_at: v.read_at,
+          last_km: If(Or(IsBlank(v.last), CountRows(Coalesce(v.last, [])) < 2), Blank(), Value(regex_replace(Text(Last(v.last)), "[^0-9.]", ""))) }) As v,
+        Or(IsBlank(v.last_km), v.km - v.last_km >= steps.settings.interval_km)) }}
+  - where: "{{ CountRows(steps.due.rows) > 0 }}"
+  - name: listed
+    google_sheets:
+      action: add_rows
+      credential: google_sheets
+      spreadsheet_id: "{{ steps.settings.spreadsheet_id }}"
+      sheet: "{{ steps.settings.due_sheet }}"
+      rows: >-
+        {{ ForAll(Sort(steps.due.rows As d, Coalesce(d.last_km, 0) - d.km) As d,
+        [format_time(Now(), "%Y-%m-%d", steps.settings.time_zone), d.name, d.km,
+         If(IsBlank(d.last_km), "no service recorded", d.last_km),
+         If(IsBlank(d.last_km), "", d.km - d.last_km),
+         format_time(parse_time(d.read_at), "%Y-%m-%d %H:%M", steps.settings.time_zone)]) }}
+    retry: { attempts: 3, wait: 30s }

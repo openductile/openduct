@@ -1,0 +1,77 @@
+format: 2
+name: Invoice fields read with Mindee, checked and saved to Google Sheets
+description: >-
+  Each invoice Mindee reads for you comes back here, and its fields - supplier, invoice number, date, due date, net,
+  tax and total - are tidied (amounts as numbers, dates as YYYY-MM-DD) and checked before they go into your sheet:
+  that nothing needed is missing, that net and tax add up to the total, that the due date is not before the invoice
+  date, that Mindee was sure enough of each field, and that the same supplier's number has not come before. Each row
+  says "ok", or what to check, so bookkeeping only looks at the rows that need it. Nothing is sent to a model.
+  Needs: a Mindee credential called mindee (with its webhook's signing secret), and a Google Sheets sign-in called
+  sheets with a sheet named Invoices.
+category: Documents
+trigger:
+  mindee: { when: document_read, credential: mindee }
+# What a test runs on: a result as Mindee's webhook sends it.
+sample:
+  id: 6c2f2a8e-0000-4000-8000-0000000000a1
+  job: { id: 1b7e3c2d-0000-4000-8000-0000000000b1 }
+  model: { id: 9a1d6f3e-0000-4000-8000-0000000000c1 }
+  file: { name: invoice-1001.pdf, alias: order-1001, page_count: 1, mime_type: application/pdf }
+  result:
+    fields:
+      supplier_name: { value: Example Supplies Ltd, confidence: Certain }
+      invoice_number: { value: INV-1001, confidence: High }
+      date: { value: "2026-11-28", confidence: Certain }
+      due_date: { value: "2026-12-28", confidence: Medium }
+      total_net: { value: 100.42, confidence: High }
+      total_tax: { value: 20.08, confidence: High }
+      total_amount: { value: 120.5, confidence: Certain }
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the spreadsheet, the currency, and your model's field names (in Mindee: the
+      # model's Data Schema).
+      spreadsheet: '{{ "your-spreadsheet-id" }}'
+      currency: '{{ "EUR" }}'
+      fields: '{{ { supplier: "supplier_name", number: "invoice_number", date: "date", due: "due_date", net: "total_net", tax: "total_tax", total: "total_amount" } }}'
+  - name: read
+    set:
+      supplier: '{{ Trim(Coalesce(get(result.fields, steps.settings.fields.supplier).value, "")) }}'
+      number: '{{ Upper(Trim(Coalesce(get(result.fields, steps.settings.fields.number).value, ""))) }}'
+      date: '{{ Left(Coalesce(get(result.fields, steps.settings.fields.date).value, ""), 10) }}'
+      due: '{{ Left(Coalesce(get(result.fields, steps.settings.fields.due).value, ""), 10) }}'
+      net: '{{ get(result.fields, steps.settings.fields.net).value }}'
+      tax: '{{ get(result.fields, steps.settings.fields.tax).value }}'
+      total: '{{ get(result.fields, steps.settings.fields.total).value }}'
+      unsure: >-
+        {{ ForAll(Filter(ForAll(["supplier", "number", "date", "due", "net", "tax", "total"] As k,
+        { name: k, confidence: Coalesce(get(result.fields, get(steps.settings.fields, k)).confidence, "") }), confidence = "Low"), name) }}
+  - name: seen
+    table: { name: invoices_read, action: get, where: { key: '{{ sha256(Lower(steps.read.supplier) & "|" & steps.read.number) }}' }, limit: 1 }
+  - name: checks
+    set:
+      problems: >-
+        {{ Filter([
+          If(IsBlank(steps.read.supplier), "no supplier", ""),
+          If(IsBlank(steps.read.number), "no invoice number", ""),
+          If(IsBlank(steps.read.date), "no date", ""),
+          If(IsBlank(steps.read.total), "no total", ""),
+          If(And(Not(IsBlank(steps.read.net)), Not(IsBlank(steps.read.tax)), Not(IsBlank(steps.read.total))),
+            If(Abs(steps.read.net + steps.read.tax - steps.read.total) > 0.02, "net + tax is not the total", ""), ""),
+          If(And(Not(IsBlank(steps.read.due)), Not(IsBlank(steps.read.date))), If(steps.read.due < steps.read.date, "due before its date", ""), ""),
+          If(And(Not(IsBlank(steps.read.date)), steps.read.date > format_time(Now(), "%Y-%m-%d")), "dated in the future", ""),
+          If(CountRows(steps.read.unsure) = 0, "", "Mindee unsure of " & Concat(steps.read.unsure, Value, ", ")),
+          If(CountRows(steps.seen) = 0, "", "the same number came before")
+        ], Not(IsBlank(Value))) }}
+  - name: row
+    google_sheets:
+      action: add_rows
+      credential: sheets
+      spreadsheet_id: "{{ steps.settings.spreadsheet }}"
+      sheet: Invoices
+      rows: >-
+        {{ [[format_time(Now(), "%Y-%m-%d %H:%M"), file.name, steps.read.supplier, steps.read.number, steps.read.date, steps.read.due,
+        Coalesce(steps.read.net, ""), Coalesce(steps.read.tax, ""), Coalesce(steps.read.total, ""), steps.settings.currency,
+        If(CountRows(steps.checks.problems) = 0, "ok", "check: " & Concat(steps.checks.problems, Value, "; "))]] }}
+    retry: { attempts: 3, wait: 30s }
+  - table: { name: invoices_read, action: insert, row: { key: '{{ sha256(Lower(steps.read.supplier) & "|" & steps.read.number) }}', file: "{{ file.name }}", at: "{{ Now() }}" } }

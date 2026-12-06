@@ -69,8 +69,9 @@ pub(crate) fn shown(state: &State, a: &openduct_flow::app_files::AppDef) -> Valu
     json!({
         "id": a.id, "name": a.name, "category": a.category, "description": a.description, "docs": a.docs,
         "default_action": a.default_action, "sign_ins": sign_ins, "actions": actions,
+        "open": a.open, // it has no sign-in: a step of it names no credential
         "registered": registration(&state.vault, &a.id).is_some(),
-        "triggers": triggers_of(a), // G3 app triggers
+        "triggers": triggers_of(a), // app triggers
     })
 }
 

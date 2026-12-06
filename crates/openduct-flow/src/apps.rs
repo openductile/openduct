@@ -22,7 +22,8 @@ pub struct Credential {
 }
 
 impl Credential {
-    /// The credential as a test run may see it: its secret fields as •••.
+    /// The credential as a test run may see it: its secret fields as •••. A secret left empty holds none and stays
+    /// empty, so a test run reads it as not set, as a real run does.
     #[must_use]
     pub fn masked(&self) -> Self {
         let secrets = credential_kind(&self.kind).map_or(&[][..], |k| k.secrets);
@@ -32,7 +33,7 @@ impl Credential {
             .map(|(k, v)| {
                 (
                     k.clone(),
-                    if secrets.contains(&k.as_str()) {
+                    if secrets.contains(&k.as_str()) && !v.is_empty() {
                         MASK.to_owned()
                     } else {
                         v.clone()
@@ -46,9 +47,14 @@ impl Credential {
         }
     }
 
-    /// A field's value; in a test run, where no secret is read, `•••`.
+    /// A field's value: empty when the credential does not hold it. A test run's stand-in for a credential the
+    /// workspace does not have (kind `test`) holds none and reads `•••` for each, where a value would go.
     pub fn field(&self, name: &str) -> String {
-        self.fields.get(name).cloned().unwrap_or_else(|| MASK.to_owned())
+        match self.fields.get(name) {
+            Some(v) => v.clone(),
+            None if self.kind == "test" => MASK.to_owned(),
+            None => String::new(),
+        }
     }
 }
 
@@ -83,6 +89,59 @@ pub const CREDENTIALS: &[CredentialKind] = &[
         label: "A user name and password (HTTP basic)",
         fields: &["username", "password"],
         secrets: &["password"],
+    },
+    // the http step: more ways to sign in (see crate::http_step::sign_ins)
+    CredentialKind {
+        kind: "query",
+        label: "A key in the query (?api_key=...)",
+        fields: &["name", "value"],
+        secrets: &["value"],
+    },
+    CredentialKind {
+        kind: "custom",
+        label: "Headers and query values of your own, each as JSON ({\"X-Api-Key\": \"...\"})",
+        fields: &["headers?", "query?"],
+        secrets: &["headers", "query"],
+    },
+    CredentialKind {
+        kind: "digest",
+        label: "A user name and password (HTTP digest)",
+        fields: &["username", "password"],
+        secrets: &["password"],
+    },
+    CredentialKind {
+        kind: "oauth2",
+        label: "Any OAuth 2.0 service: its token address, your client id and secret, and the grant - \
+                client_credentials (the default: a token for the client) or authorization_code (a person signs in, \
+                under Credentials, at authorize_url)",
+        fields: &[
+            "token_url",
+            "client_id",
+            "client_secret?",
+            "grant?",
+            "authorize_url?",
+            "scope?",
+            "audience?",
+            "client_auth?",
+            "access_token?",
+            "refresh_token?",
+            "expires_at?",
+        ],
+        secrets: &["client_secret", "access_token", "refresh_token"],
+    },
+    CredentialKind {
+        kind: "oauth1",
+        label: "OAuth 1.0a: the consumer key and secret, a token and its secret; each request signed by HMAC-SHA1 \
+                (the default), HMAC-SHA256 or PLAINTEXT",
+        fields: &[
+            "consumer_key",
+            "consumer_secret",
+            "token?",
+            "token_secret?",
+            "signature?",
+            "realm?",
+        ],
+        secrets: &["consumer_secret", "token", "token_secret"],
     },
     CredentialKind {
         kind: "ai",
@@ -141,6 +200,30 @@ pub const CREDENTIALS: &[CredentialKind] = &[
         ],
         secrets: &["password"],
     },
+    // computer use
+    CredentialKind {
+        kind: "vnc",
+        label: "A desktop's VNC password: for a computer step, on a desktop the installation's admin named",
+        fields: &["password"],
+        secrets: &["password"],
+    },
+    // data steps: jwt; webhook sign-ins: what a webhook's callers sign in with (see the studio's hook_sign_in)
+    CredentialKind {
+        kind: "jwt",
+        label: "A key that signs and checks JSON Web Tokens: a shared secret (HS256, HS384, HS512), or a private key \
+                to sign and a public key to check (PEM; RS, PS, ES and EdDSA). A webhook's callers send one \
+                (Authorization: Bearer), checked with it; its issuer and audience, when given, must be these",
+        fields: &["secret?", "private_key?", "public_key?", "issuer?", "audience?"],
+        secrets: &["secret", "private_key"],
+    },
+    // the openduct step
+    CredentialKind {
+        kind: "openduct",
+        label: "An API token of this workspace, made in Settings: what an openduct step may do is what the token may \
+                (a viewer's reads; an editor's also runs and turns workflows on and off)",
+        fields: &["token"],
+        secrets: &["token"],
+    },
     CredentialKind {
         kind: "smtp",
         label: "A mail server: its host, port, security (starttls, the default, tls or none), who signs in, and the \
@@ -161,6 +244,21 @@ pub const CREDENTIALS: &[CredentialKind] = &[
             "private_key?",
             "host_key?",
             "folder?",
+        ],
+        secrets: &["password", "private_key"],
+    },
+    // command and SSH
+    CredentialKind {
+        kind: "ssh",
+        label: "A server commands are run on over SSH: its host, port (22), who signs in with a password or a private \
+                key, and its host key (as ssh-keyscan prints it, or its SHA256: fingerprint)",
+        fields: &[
+            "host",
+            "username",
+            "port?",
+            "password?",
+            "private_key?",
+            "host_key?",
         ],
         secrets: &["password", "private_key"],
     },
@@ -234,7 +332,7 @@ pub const CREDENTIALS: &[CredentialKind] = &[
     // vector stores
     CredentialKind {
         kind: "qdrant",
-        label: "Qdrant, for vector stores: its address (https://<cluster>:6333) and an API key",
+        label: "Qdrant, for vector stores and the Qdrant app: its address (https://<cluster>:6333) and an API key",
         fields: &["url", "api_key?"],
         secrets: &["api_key"],
     },
@@ -310,6 +408,8 @@ pub const APPS: &[AppKind] = &[
             "messages?",
             "prompt?",
             "system?",
+            "files?",
+            "fallback?",
             "response_format?",
             "json?",
             "temperature?",
@@ -323,7 +423,32 @@ pub const APPS: &[AppKind] = &[
         credentials: &["ai"],
         fields: &["model?", "input"],
     },
+    // transcribe, make_image, speak (see crate::ai_make)
+    AppKind {
+        kind: "transcribe",
+        credentials: &["ai"],
+        fields: &["file", "model", "language?", "prompt?", "timestamps?"],
+    },
+    AppKind {
+        kind: "make_image",
+        credentials: &["ai"],
+        fields: &["prompt", "model", "count?", "size?", "quality?", "name?"],
+    },
+    AppKind {
+        kind: "speak",
+        credentials: &["ai"],
+        fields: &["text", "model", "voice?", "instructions?", "format?", "name?"],
+    },
 ];
+
+/// A step's setting checked as the workflow is read, beyond being one of the step's: a fallback's form, and the
+/// choices of the model steps that are not a conversation.
+pub(crate) fn check_field(kind: &str, name: &str, value: &Json, at: &str) -> Result<(), String> {
+    if name == "fallback" {
+        crate::ai_fallback::read(value, at)?;
+    }
+    crate::ai_make::check(kind, name, value, at)
+}
 
 pub fn app(kind: &str) -> Option<&'static AppKind> {
     APPS.iter().find(|a| a.kind == kind)
@@ -344,6 +469,8 @@ pub fn credential_kinds() -> Vec<&'static CredentialKind> {
         all.extend(
             app.sign_ins
                 .iter()
+                // A sign-in with one of OpenDuct's own kinds (the Qdrant app's) is that kind, listed once.
+                .filter(|s| !CREDENTIALS.iter().any(|c| c.kind == s.id))
                 .filter_map(|s| crate::app_files::credential_kind(&s.id)),
         );
     }
@@ -416,7 +543,9 @@ pub fn answer(
     }
 }
 
-/// Adds an HTTP step's credential to its request: a bearer token, a header, or a user name and password.
+/// Adds an HTTP step's credential to its request: a bearer token, a header, or a user name and password; a kind of
+/// the step's own (see [`crate::http_step::sign_ins`]); or an app's own sign-in, to one of the app's hosts (see
+/// [`crate::app_files::sign_http`]).
 pub fn authorize(request: &mut HttpRequest, credential: &Credential) -> Result<(), String> {
     match credential.kind.as_str() {
         "bearer" => request.headers.push((
@@ -442,9 +571,16 @@ pub fn authorize(request: &mut HttpRequest, credential: &Credential) -> Result<(
             .headers
             .push(("authorization".to_owned(), MASK.to_owned())),
         other => {
-            return Err(format!(
-                "a {other} credential is not for an HTTP step: use bearer, header or basic"
-            ));
+            if let Some(done) = crate::http_step::sign_ins::apply(request, credential) {
+                return done;
+            }
+            let Some(done) = crate::app_files::sign_http(request, credential) else {
+                return Err(format!(
+                    "a {other} credential is not for an HTTP step: use bearer, header, basic, query, custom, digest, \
+                     oauth2 or oauth1, or an app's own"
+                ));
+            };
+            done?;
         }
     }
     Ok(())

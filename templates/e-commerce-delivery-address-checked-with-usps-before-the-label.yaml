@@ -1,0 +1,107 @@
+format: 2
+name: Delivery addresses checked with USPS before the label is printed
+description: >-
+  A page where customers confirm or correct where their order goes - linked from your order confirmation email.
+  The order number and email must match a Shopify order. The address is checked with USPS: when USPS confirms it can
+  deliver there, the order's notes get the address as USPS writes it (with the ZIP+4) and the order is tagged
+  address-confirmed, so the packing desk prints the label from it. When USPS cannot confirm it - an apartment
+  missing, a street it does not know - the order is tagged address-check, its notes say what USPS found, and it goes
+  on a review list for someone to ask the customer, instead of a parcel coming back. Nothing is sent to a model.
+  Needs: a Shopify credential called shopify, and a USPS credential called usps.
+category: E-commerce
+trigger:
+  form:
+    title: Confirm your delivery address
+    description: Check where your order goes, so it arrives the first time. US addresses only.
+    fields:
+      - { name: order, label: Order number, type: text, required: true, max_length: 20 }
+      - { name: email, label: The email you ordered with, type: email, required: true }
+      - { name: company, label: Company (if any), type: text, max_length: 80 }
+      - { name: address1, label: Street and number, type: text, required: true, max_length: 100 }
+      - { name: address2, label: "Apartment, suite, unit", type: text, max_length: 60 }
+      - { name: city, label: City, type: text, required: true, max_length: 60 }
+      - { name: state, label: "State (two letters, such as CO)", type: text, required: true, max_length: 2 }
+      - { name: zip, label: ZIP code, type: text, required: true, max_length: 10 }
+    thanks: Thank you - your address is checked before your parcel is packed. If something is unclear, you hear from the shop.
+# What a test runs on: the form as a customer fills it in.
+sample:
+  order: "1042"
+  email: ann@example.com
+  company: ""
+  address1: 9 elm street
+  address2: apt 4
+  city: denver
+  state: co
+  zip: "80202"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the tags the order gets.
+      ok_tag: '{{ "address-confirmed" }}'
+      check_tag: '{{ "address-check" }}'
+  - name: found
+    shopify: { action: find_orders, credential: shopify, search: '{{ "name:" & regex_replace(value.order, "[^0-9A-Za-z-]", "") }}', limit: 5 }
+    retry: { attempts: 3, wait: 30s }
+  # The order number and the email must belong together: nobody else's order is changed.
+  - name: order
+    set:
+      match: '{{ First(Filter(Coalesce(steps.found, []), Lower(Coalesce(email, "")) = Lower(Trim(value.email)))) }}'
+  - where: "{{ Not(IsBlank(steps.order.match)) }}"
+  - name: usps
+    usps:
+      action: validate_address
+      credential: usps
+      address:
+        firm: "{{ value.company }}"
+        address1: "{{ value.address1 }}"
+        address2: "{{ value.address2 }}"
+        city: "{{ value.city }}"
+        state: "{{ Upper(value.state) }}"
+        postal_code: "{{ value.zip }}"
+    retry: { attempts: 3, wait: 30s }
+    # An address USPS cannot find is refused: that is an answer here, not a failure.
+    on_error: continue
+  - name: verdict
+    set:
+      decision: '{{ If(And(IsBlank(steps.usps.error), Or(steps.usps.dpv_confirmation = "Y", steps.usps.return_code = 31)), "ship", "ask the customer") }}'
+      entered: '{{ value.address1 & If(IsBlank(value.address2), "", ", " & value.address2) & ", " & value.city & ", " & Upper(value.state) & " " & value.zip }}'
+  - name: outcome
+    if:
+      when: '{{ steps.verdict.decision = "ship" }}'
+      then:
+        - name: confirmed_note
+          shopify:
+            action: add_order_note
+            credential: shopify
+            order_id: "{{ steps.order.match.id }}"
+            text: >-
+              {{ "Delivery address confirmed by the customer and USPS (" & format_time(Now(), "%Y-%m-%d") & "): " &
+              If(IsBlank(steps.usps.firm), "", steps.usps.firm & ", ") & steps.usps.address1 &
+              If(IsBlank(steps.usps.address2), "", " " & steps.usps.address2) & ", " & steps.usps.city & " " & steps.usps.state & " " & steps.usps.postal_code }}
+          retry: { attempts: 3, wait: 30s }
+        - name: confirmed_tag
+          shopify: { action: add_tags, credential: shopify, id: "{{ steps.order.match.id }}", tags: "{{ [steps.settings.ok_tag] }}" }
+          retry: { attempts: 3, wait: 30s }
+      else:
+        - name: review
+          table:
+            name: address_review
+            action: insert
+            row:
+              order: "{{ steps.order.match.name }}"
+              entered: "{{ steps.verdict.entered }}"
+              usps_says: '{{ Coalesce(steps.usps.error, steps.usps.return_text, "No answer") }}'
+              dpv: '{{ Coalesce(steps.usps.dpv_confirmation, "") }}'
+              checked_at: "{{ Now() }}"
+        - name: check_note
+          shopify:
+            action: add_order_note
+            credential: shopify
+            order_id: "{{ steps.order.match.id }}"
+            text: >-
+              {{ "Address to check before shipping - the customer entered " & steps.verdict.entered & "; USPS: " &
+              Coalesce(steps.usps.error, steps.usps.return_text, "no answer") & ". Ask the customer before printing the label." }}
+          retry: { attempts: 3, wait: 30s }
+        - name: check_tag
+          shopify: { action: add_tags, credential: shopify, id: "{{ steps.order.match.id }}", tags: "{{ [steps.settings.check_tag] }}" }
+          retry: { attempts: 3, wait: 30s }

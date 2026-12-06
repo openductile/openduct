@@ -1,0 +1,324 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+#
+# Written from Transcript LOL's own API description (https://transcript.lol/openapi.yaml, version 1.3, OpenAPI 3.1,
+# fetched 2026-11-28) and its pages on authentication and errors, after `openduct app from-openapi` showed the
+# operations.
+format: 2
+app: transcript_lol
+name: Transcript LOL
+category: media
+description: Transcribe audio and video from a web address, read and search the transcripts, translate them and get AI insights.
+docs: https://transcript.lol/docs
+hosts: [transcript.lol]
+base_url: https://transcript.lol/api/v1
+sign_in:
+  - id: transcript_lol
+    label: An API key
+    fields:
+      - { name: api_key, label: "The API key (Integrations, in your Transcript LOL dashboard)", secret: true }
+    headers: { x-api-key: '{{ credential.api_key }}' }
+error: "status >= 400 && has(value.error) ? (type(value.error) == string ? value.error : value.error.message) : null"
+actions:
+  transcribe_url:
+    label: Transcribe a recording from a web address
+    description: >-
+      Brings an audio or video file in from a public web address and transcribes it. The answer is the recording;
+      its transcript is ready a little later (Get a recording, then Get a transcript).
+    write: true
+    method: POST
+    path: '/spaces/{{ input.workspace_id }}/recordings'
+    inputs:
+      - { name: workspace_id, label: "The workspace's id (from List workspaces)", required: true }
+      - { name: url, label: "The file's web address (public)", required: true }
+      - { name: title, label: "A title for the recording", required: true }
+      - { name: language, label: "The language spoken (en, es, de, fr ... or multi)", required: true }
+      - { name: media_type, label: "AUDIO or VIDEO", required: true }
+      - { name: source, label: "Where it is from: YOUTUBE, VIMEO, INSTAGRAM, X, FACEBOOK, TIKTOK or UNKNOWN (by default)" }
+      - { name: translate_to, label: "Also translate it into these languages, separated by commas (es,fr)" }
+      - { name: speakers, label: "Tell the speakers apart", kind: boolean }
+      - { name: speaker_count, label: "How many speakers there are, if known", kind: number }
+      - { name: folder_id, label: "Put it in this folder (its id)" }
+      - { name: external_id, label: "An id of your own: a recording with the same one is not made twice" }
+      - { name: delete_media_after_days, label: "Delete the media after this many days", kind: number }
+    send:
+      title: '{{ input.title }}'
+      language: '{{ input.language }}'
+      mediaType: '{{ input.media_type }}'
+      source: '{{ If(And(Not(IsMissing(input.source)), (input.source <> Blank())), input.source, "UNKNOWN") }}'
+      sourceUrl: '{{ input.url }}'
+      translationLanguages: '{{ If(And(Not(IsMissing(input.translate_to)), (input.translate_to <> Blank())), If(IsBlank(input.translate_to), Blank(), ForAll(Split(input.translate_to, ",") As l, TrimEnds(l))), Blank()) }}'
+      speakerDiarization: '{{ input.speakers }}'
+      speakerCount: '{{ input.speaker_count }}'
+      recordingFolderId: '{{ input.folder_id }}'
+      externalId: '{{ input.external_id }}'
+      autoDeletePolicy: { mediaDeleteAfterDays: '{{ input.delete_media_after_days }}' }
+    output: &recording { id: text, title: text, status: text, workspaceId: text, sourceUrl: text, mediaType: text, source: text, duration: number, recordingFolderId: text, isMediaDeleted: boolean, createdById: text, autoDeleteMediaAfter: text, createdAt: text, updatedAt: text }
+  list_recordings:
+    label: List recordings
+    description: A workspace's recordings, the newest first, of one folder or all; every page.
+    method: GET
+    path: '/spaces/{{ input.workspace_id }}/recordings'
+    inputs:
+      - { name: workspace_id, label: "The workspace's id", required: true }
+      - { name: folder_id, label: "Only recordings in this folder" }
+    query: { pagination: "true", limit: "100", orderBy: createdAt, orderDirection: desc, recordingFolderId: '{{ input.folder_id }}' }
+    items: value.recordings
+    next: "has(value.next_cursor) && value.next_cursor != null && value.next_cursor != '' ? {'after': value.next_cursor} : null"
+    max_pages: 20
+    output: *recording
+  get_recording:
+    label: Get a recording
+    description: >-
+      A recording's transcript job (its status, TRANSCRIPTION_COMPLETE when done) and the addresses of its media
+      files. The text itself comes from Get a transcript.
+    method: GET
+    path: '/spaces/{{ input.workspace_id }}/recordings/{{ input.recording_id }}'
+    inputs: &rec_inputs
+      - { name: workspace_id, label: "The workspace's id", required: true }
+      - { name: recording_id, label: "The recording's id", required: true }
+    output: { transcript: record, audioFile: record, originalFile: record, webhooks: list }
+  update_recording:
+    label: Rename or move a recording
+    description: Gives a recording a new title, or moves it into a folder.
+    write: true
+    method: PATCH
+    path: '/spaces/{{ input.workspace_id }}/recordings/{{ input.recording_id }}'
+    inputs:
+      - { name: workspace_id, label: "The workspace's id", required: true }
+      - { name: recording_id, label: "The recording's id", required: true }
+      - { name: title, label: "The new title" }
+      - { name: folder_id, label: "The folder to move it to (its id)" }
+    send: { title: '{{ input.title }}', recordingFolderId: '{{ input.folder_id }}' }
+    output: *recording
+  delete_recording:
+    label: Delete a recording
+    description: Removes a recording with all it holds - its transcript, media, translations and insights.
+    write: true
+    method: DELETE
+    path: '/spaces/{{ input.workspace_id }}/recordings/{{ input.recording_id }}'
+    inputs: *rec_inputs
+    output: { success: boolean }
+  get_transcript:
+    label: Get a transcript
+    description: >-
+      A finished transcript, as paragraphs (by default), words or segments, each with its start and end time and
+      its speaker.
+    method: GET
+    path: '/spaces/{{ input.workspace_id }}/recordings/{{ input.recording_id }}/transcript'
+    inputs:
+      - { name: workspace_id, label: "The workspace's id", required: true }
+      - { name: recording_id, label: "The recording's id", required: true }
+      - { name: as, label: "paragraphs (by default), words or segments" }
+      - { name: start_time, label: "Only from this second on", kind: number }
+      - { name: end_time, label: "Only up to this second", kind: number }
+    query: { format: json, jsonContentType: '{{ input.as }}', startTime: '{{ input.start_time }}', endTime: '{{ input.end_time }}' }
+    output: { paragraphs: list, words: list, segments: list }
+  get_transcript_text:
+    label: Get a transcript as text or subtitles
+    description: A finished transcript as one text - plain text (by default), CSV, or SRT or VTT subtitles.
+    method: GET
+    path: '/spaces/{{ input.workspace_id }}/recordings/{{ input.recording_id }}/transcript'
+    inputs:
+      - { name: workspace_id, label: "The workspace's id", required: true }
+      - { name: recording_id, label: "The recording's id", required: true }
+      - { name: format, label: "text (by default), csv, srt or vtt" }
+      - { name: speakers, label: "With who speaks, in text", kind: boolean }
+      - { name: timestamps, label: "With the time of each paragraph, in text", kind: boolean }
+      - { name: max_characters_per_line, label: "Subtitles: the most characters a line", kind: number }
+      - { name: max_seconds_per_subtitle, label: "Subtitles: the most seconds a subtitle stays", kind: number }
+    query:
+      format: '{{ If(And(Not(IsMissing(input.format)), (input.format <> Blank())), input.format, "text") }}'
+      docIncludeSpeakers: '{{ input.speakers }}'
+      docIncludeTimestamps: '{{ input.timestamps }}'
+      subMaxCharactersPerLine: '{{ input.max_characters_per_line }}'
+      subMaxSecondsPerLine: '{{ input.max_seconds_per_subtitle }}'
+    result: "{'text': value}"
+    output: { text: text }
+  search_transcripts:
+    label: Search transcripts
+    description: Finds the places in a workspace's transcripts that fit a question, by meaning or by the exact words, each with its recording, times and speakers.
+    method: GET
+    path: '/spaces/{{ input.workspace_id }}/recordings/search'
+    inputs:
+      - { name: workspace_id, label: "The workspace's id", required: true }
+      - { name: q, label: "What to look for", required: true }
+      - { name: mode, label: "semantic (by meaning, by default) or exact (the words themselves)" }
+      - { name: folder_ids, label: "Only in these folders (ids, separated by commas)" }
+      - { name: speaker_ids, label: "Only where these speakers talk (ids, separated by commas)" }
+      - { name: date_from, label: "Only recordings made on or after this day (2026-11-01)" }
+      - { name: date_to, label: "Only recordings made on or before this day" }
+    query: { q: '{{ input.q }}', mode: '{{ input.mode }}', folderIds: '{{ input.folder_ids }}', speakerIds: '{{ input.speaker_ids }}', dateFrom: '{{ input.date_from }}', dateTo: '{{ input.date_to }}' }
+    output: { documentId: text, text: text, start: number, end: number, speakers: list, score: number, transcriptId: text, recording: record }
+  list_translations:
+    label: List a recording's translations
+    description: The translations made of a recording, with their language and status.
+    method: GET
+    path: '/spaces/{{ input.workspace_id }}/recordings/{{ input.recording_id }}/translations'
+    inputs: *rec_inputs
+    output: &translation { id: text, recordingId: text, language: text, status: text, failure: text, createdById: text, queuedAt: text, startedAt: text, completedAt: text, createdAt: text, updatedAt: text }
+  create_translation:
+    label: Translate a recording
+    description: Starts a translation of a recording's transcript into another language; its text is ready a little later (Get a translation).
+    write: true
+    method: POST
+    path: '/spaces/{{ input.workspace_id }}/recordings/{{ input.recording_id }}/translations'
+    inputs:
+      - { name: workspace_id, label: "The workspace's id", required: true }
+      - { name: recording_id, label: "The recording's id", required: true }
+      - { name: language, label: "The language to translate into (es, fr, de ...)", required: true }
+    send: { language: '{{ input.language }}' }
+    output: *translation
+  get_translation:
+    label: Get a translation
+    description: A finished translation, as paragraphs (by default), words or segments.
+    method: GET
+    path: '/spaces/{{ input.workspace_id }}/recordings/{{ input.recording_id }}/translations/{{ input.translation_id }}'
+    inputs:
+      - { name: workspace_id, label: "The workspace's id", required: true }
+      - { name: recording_id, label: "The recording's id", required: true }
+      - { name: translation_id, label: "The translation's id (from List a recording's translations)", required: true }
+      - { name: as, label: "paragraphs (by default), words or segments" }
+    query: { format: json, jsonContentType: '{{ input.as }}' }
+    output: { paragraphs: list, words: list, segments: list }
+  get_insights:
+    label: Get a recording's insights
+    description: The AI insights made from a recording's transcript - summaries, action items and the like - each with the prompt it came from.
+    method: GET
+    path: '/spaces/{{ input.workspace_id }}/recordings/{{ input.recording_id }}/insights'
+    inputs: *rec_inputs
+    output: &insight { id: text, content: text, tweaks: list, prompt: record }
+  create_insight:
+    label: Make an insight from a recording
+    description: Runs one of the workspace's prompts over a recording's transcript - a summary, a follow-up e-mail, the action items - and gives what it wrote.
+    write: true
+    method: POST
+    path: '/spaces/{{ input.workspace_id }}/recordings/{{ input.recording_id }}/insights'
+    timeout: 120
+    inputs:
+      - { name: workspace_id, label: "The workspace's id", required: true }
+      - { name: recording_id, label: "The recording's id", required: true }
+      - { name: prompt_id, label: "The prompt's id (from List prompts)", required: true }
+      - { name: tweak, label: "A change for this time only, in your words (shorter, in German)" }
+    send: { promptId: '{{ input.prompt_id }}', tweakQuery: '{{ input.tweak }}' }
+    output: *insight
+  list_prompts:
+    label: List prompts
+    description: The insight prompts a workspace has, with their ids.
+    method: GET
+    path: '/spaces/{{ input.workspace_id }}/prompts'
+    inputs: &ws_inputs
+      - { name: workspace_id, label: "The workspace's id", required: true }
+    output: &prompt { id: text, title: text, prompt: text, sampleContent: text, adminManaged: boolean, autoGenerate: boolean }
+  create_prompt:
+    label: Create a prompt
+    description: Keeps a new insight prompt in a workspace's library, to run over recordings with Make an insight.
+    write: true
+    method: POST
+    path: '/spaces/{{ input.workspace_id }}/prompts'
+    inputs:
+      - { name: workspace_id, label: "The workspace's id", required: true }
+      - { name: title, label: "Its title", required: true }
+      - { name: prompt, label: "What to do with a transcript, in your words", required: true }
+      - { name: sample, label: "An example of the answer you want" }
+    send: { title: '{{ input.title }}', prompt: '{{ input.prompt }}', sampleContent: '{{ input.sample }}' }
+    output: *prompt
+  list_workspaces:
+    label: List workspaces
+    description: The workspaces you can reach, with their ids.
+    method: GET
+    path: /spaces
+    output: &workspace { id: text, name: text, language: text, privacy: text, templateId: text, ownerId: text, findAndReplaceWords: list, _count: record, createdAt: text, updatedAt: text }
+  get_workspace:
+    label: Get a workspace
+    description: A workspace's settings, owner and members.
+    method: GET
+    path: '/spaces/{{ input.workspace_id }}'
+    inputs: *ws_inputs
+    output: { id: text, name: text, language: text, privacy: text, templateId: text, ownerId: text, owner: record, memberships: list, monthlyCreditLimit: number, autoDeleteMediaAfterDays: number, findAndReplaceWords: list, _count: record, createdAt: text, updatedAt: text }
+  create_workspace:
+    label: Create a workspace
+    description: Makes a workspace of your own, to keep one kind of recordings apart.
+    write: true
+    method: POST
+    path: /spaces
+    inputs:
+      - { name: name, label: "Its name", required: true }
+      - { name: language, label: "The language its recordings are in (en, es, de ... or multi)", required: true }
+      - { name: privacy, label: "Who sees it: PRIVATE, WHOLE_TEAM or SPECIFIC_MEMBERS", required: true }
+    send: { name: '{{ input.name }}', language: '{{ input.language }}', privacy: '{{ input.privacy }}' }
+    output: *workspace
+  list_folders:
+    label: List folders
+    description: All the folders of a workspace, with their parents.
+    method: GET
+    path: '/spaces/{{ input.workspace_id }}/folders'
+    inputs: *ws_inputs
+    output: &folder { id: text, name: text, workspaceId: text, parentFolderId: text, createdAt: text, updatedAt: text }
+  create_folder:
+    label: Create a folder
+    description: Makes a folder in a workspace, at the top or inside another.
+    write: true
+    method: POST
+    path: '/spaces/{{ input.workspace_id }}/folders'
+    inputs:
+      - { name: workspace_id, label: "The workspace's id", required: true }
+      - { name: name, label: "Its name", required: true }
+      - { name: parent_folder_id, label: "The folder to put it in (at the top when left out)" }
+    send:
+      name: '{{ input.name }}'
+      parentFolderId: '{{ If(Not(IsMissing(input.parent_folder_id)), input.parent_folder_id, Blank()) }}'
+    output: *folder
+  list_speakers:
+    label: List speakers
+    description: The named speakers of a workspace.
+    method: GET
+    path: '/spaces/{{ input.workspace_id }}/speakers'
+    inputs: *ws_inputs
+    output: &speaker { id: text, name: text, role: text, workspaceId: text, imageId: text, createdAt: text, updatedAt: text }
+  create_speaker:
+    label: Create a speaker
+    description: Adds a named speaker to a workspace.
+    write: true
+    method: POST
+    path: '/spaces/{{ input.workspace_id }}/speakers'
+    inputs:
+      - { name: workspace_id, label: "The workspace's id", required: true }
+      - { name: name, label: "The speaker's name", required: true }
+      - { name: role, label: "HOST, GUEST or CALLER", required: true }
+    send: { name: '{{ input.name }}', role: '{{ input.role }}' }
+    output: *speaker
+  get_user:
+    label: Get my account
+    description: Your Transcript LOL account and its plan - a way to check the key.
+    method: GET
+    path: /me
+    output: { id: text, email: text, name: text, avatarUrl: text, signInProvider: text, subscriptionInfo: record, createdAt: text, updatedAt: text }
+triggers:
+  transcript_ready:
+    label: A transcript is ready
+    description: Each recording of a workspace whose transcription has finished, asked for every few minutes.
+    inputs:
+      - { name: workspace_id, label: "The workspace's id", required: true }
+      - { name: folder_id, label: "Only recordings in this folder" }
+    poll:
+      method: GET
+      path: '/spaces/{{ input.workspace_id }}/recordings'
+      query: { pagination: "true", limit: "100", orderBy: createdAt, orderDirection: desc, recordingFolderId: '{{ input.folder_id }}' }
+      items: "value.recordings.filter(r, r.status == 'TRANSCRIPTION_COMPLETE')"
+      next: "has(value.next_cursor) && value.next_cursor != null && value.next_cursor != '' ? {'after': value.next_cursor} : null"
+      max_pages: 5
+      id: item.id
+      every: 5m
+  new_recording:
+    label: A new recording
+    description: Each recording added to a workspace, asked for every few minutes.
+    inputs:
+      - { name: workspace_id, label: "The workspace's id", required: true }
+      - { name: folder_id, label: "Only recordings in this folder" }
+    poll:
+      action: list_recordings
+      input: { workspace_id: '{{ input.workspace_id }}', folder_id: '{{ input.folder_id }}' }
+      id: item.id
+      newest_first: true
+      every: 5m

@@ -1,0 +1,81 @@
+format: 2
+name: List the images in Harbor with critical vulnerabilities each week
+description: >-
+  Every Monday morning, each repository in the Harbor projects you name is looked at, and every tagged image still in
+  use - pushed or pulled in the last 30 days - whose last vulnerability scan found something critical is posted to
+  your Slack channel: its name and tag, how many critical and high vulnerabilities it has, how many of them a newer
+  package fixes, and when it was scanned, the worst first. Images that were never scanned are counted too, so nothing
+  hides behind a missing scan. When nothing critical is left, the channel hears that as well. Nothing is sent to a
+  model. Needs: a Harbor credential called harbor (your Harbor's address and a robot account that may list
+  repositories and artifacts), and a Slack credential called slack.
+category: Engineering
+trigger:
+  schedule: { every: week, on: [monday], at: "08:00", timezone: Europe/Berlin }
+# What a test runs on: an event as this trigger gives it.
+sample:
+  scheduled_at: "2026-12-07T07:00:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own.
+      projects: '{{ ["shop", "platform"] }}'
+      channel: '{{ "#security" }}'
+      # Only images pushed or pulled within this many days (older ones are not running anywhere).
+      in_use_days: "{{ 30 }}"
+      now: "{{ Coalesce(value.scheduled_at, Now()) }}"
+  - name: per_project
+    for_each:
+      items: "{{ steps.settings.projects }}"
+      steps:
+        - name: repositories
+          harbor: { action: list_repositories, credential: harbor, project: "{{ item }}" }
+          retry: { attempts: 3, wait: 30s }
+        - name: per_repository
+          for_each:
+            items: "{{ steps.repositories }}"
+            steps:
+              - name: images
+                harbor:
+                  action: list_artifacts
+                  credential: harbor
+                  project: '{{ regex_extract(item.name, "^([^/]+)/", 1) }}'
+                  repository: "{{ item.name }}"
+                  tagged_only: true
+                retry: { attempts: 3, wait: 30s }
+              - name: in_use
+                set:
+                  list: >-
+                    {{ ForAll(Filter(steps.images As a, Or(diff_time(steps.settings.now, parse_time(Coalesce(a.pull_time, a.push_time)), "days") <= steps.settings.in_use_days,
+                    diff_time(steps.settings.now, parse_time(a.push_time), "days") <= steps.settings.in_use_days)) As a,
+                    With({ scan: First(values(Coalesce(a.scan_overview, {}))) },
+                      { name: a.repository_name & ":" & Coalesce(First(a.tags).name, Left(a.digest, 19)),
+                        scanned: Not(IsBlank(scan)),
+                        status: Coalesce(scan.scan_status, "Not scanned"),
+                        critical: Coalesce(scan.summary.summary.Critical, 0),
+                        high: Coalesce(scan.summary.summary.High, 0),
+                        total: Coalesce(scan.summary.total, 0),
+                        fixable: Coalesce(scan.summary.fixable, 0),
+                        at: scan.end_time })) }}
+  - name: all
+    set:
+      images: "{{ Flatten(ForAll(steps.per_project As p, Flatten(ForAll(p.per_repository As r, r.in_use.list)))) }}"
+  - name: found
+    set:
+      critical: '{{ Sort(Filter(steps.all.images As i, i.critical > 0), critical, "desc") }}'
+      unscanned: '{{ Filter(steps.all.images As i, Or(Not(i.scanned), i.status <> "Success")) }}'
+  - name: post
+    slack:
+      action: send
+      credential: slack
+      channel: "{{ steps.settings.channel }}"
+      text: >-
+        {{ If(CountRows(steps.found.critical) = 0,
+        "Harbor this week: no image in use has a critical vulnerability (" & CountRows(steps.all.images) & " looked at).",
+        "Harbor this week: " & CountRows(steps.found.critical) & " image" & If(CountRows(steps.found.critical) = 1, "", "s") &
+        " in use with critical vulnerabilities" & Char(10) &
+        Concat(steps.found.critical As i, "- " & i.name & ": " & i.critical & " critical, " & i.high & " high (" & i.fixable & " of " & i.total &
+          " fixable), scanned " & If(IsBlank(i.at), "-", format_time(parse_time(i.at), "%d %b")), Char(10))) &
+        If(CountRows(steps.found.unscanned) = 0, "",
+        Char(10) & CountRows(steps.found.unscanned) & " image" & If(CountRows(steps.found.unscanned) = 1, " has", "s have") &
+        " no finished scan: " & Concat(FirstN(steps.found.unscanned, 10) As u, u.name, ", ")) }}
+    retry: { attempts: 3, wait: 30s }

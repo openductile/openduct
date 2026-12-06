@@ -1,0 +1,156 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# RAGFlow: written by hand from RAGFlow's HTTP API reference for its release 1.0.0 (infiniflow/ragflow, v1.0.0:
+# docs/references/http_api_reference.md, served at https://ragflow.io/docs/http_api_reference; read 2026-12-04):
+# error codes, List datasets, Upload documents (type=empty), List documents, Delete documents, Parse documents, Add
+# chunk and Retrieve chunks. Labels and descriptions are our own words.
+format: 2
+app: ragflow
+name: RAGFlow
+category: ai
+description: "Datasets in your own RAGFlow: their documents, parsing them into passages, passages added by hand, and the passages that best answer a question, with their similarity."
+docs: https://ragflow.io/docs/http_api_reference
+base_url_field: url
+sign_in:
+  - id: ragflow
+    label: "Your RAGFlow's address, and an API key"
+    fields:
+      - { name: url, label: "Your RAGFlow's address, such as http://ragflow.office.example" }
+      - { name: api_key, label: "An API key (your avatar, then API, then Create new key)", secret: true }
+    headers: { Authorization: "Bearer {{ credential.api_key }}" }
+# RAGFlow answers most refusals 200 with a code other than 0 and the reason in message.
+error: >-
+  type(value) == map && has(value.code) && value.code != 0
+  ? (has(value.message) && value.message != '' ? value.message : 'RAGFlow refused it (code ' + string(value.code) + ')')
+  : (status >= 400 && type(value) == map && has(value.message) ? value.message : null)
+default_action: retrieve
+actions:
+  retrieve:
+    label: Find the passages that answer a question
+    description: >-
+      The passages of one or more datasets that best match a question, best first, each with its text, document,
+      file name and similarity (0 to 1, from words and meaning together). Narrow it to some documents, or to passages
+      at least as similar as you say.
+    method: POST
+    path: /api/v1/retrieval
+    inputs:
+      - { name: question, label: The question, required: true }
+      - { name: dataset_ids, label: "The datasets' ids", kind: list, required: true }
+      - { name: document_ids, label: "Only these documents (their ids)", kind: list }
+      - { name: page_size, label: "At most this many passages (30 when empty, up to 100)", kind: number }
+      - { name: similarity_threshold, label: "Only passages at least this similar (0.2 when empty)", kind: number }
+      - { name: keywords_similarity_weight, label: "How much words count against meaning, 0 to 1 (0.7 when empty)", kind: number }
+      - { name: highlight, label: "Mark the matching words", kind: boolean }
+    send:
+      question: "{{ input.question }}"
+      dataset_ids: "{{ input.dataset_ids }}"
+      document_ids: "{{ input.document_ids }}"
+      page_size: "{{ input.page_size }}"
+      similarity_threshold: "{{ input.similarity_threshold }}"
+      keywords_similarity_weight: "{{ input.keywords_similarity_weight }}"
+      highlight: "{{ input.highlight }}"
+    items: "has(value.data) && has(value.data.chunks) ? value.data.chunks : []"
+    output:
+      id: text
+      content: text
+      document_id: text
+      document_keyword: text
+      dataset_id: text
+      similarity: number
+      term_similarity: number
+      vector_similarity: number
+      highlight: text
+      important_keywords: list
+      positions: list
+  list_datasets:
+    label: List datasets
+    description: "The datasets (knowledge bases), each with its id, name, how many documents and passages it holds and its embedding model; with parsing status, how many documents are done, waiting, running or failed."
+    method: GET
+    path: /api/v1/datasets
+    inputs:
+      - { name: name, label: "Only the dataset of this name" }
+      - { name: include_parsing_status, label: "Count its documents by parsing status too", kind: boolean }
+    query:
+      page_size: "100"
+      name: "{{ input.name }}"
+      include_parsing_status: '{{ If(Coalesce(input.include_parsing_status, false), "true", Blank()) }}'
+    items: "has(value.data) ? value.data : []"
+    next: "size(value.data) < 100 ? null : {'page': string((page == null ? 1 : int(page.page)) + 1)}"
+    max_pages: 20
+    output: { id: text, name: text, description: text, document_count: number, chunk_count: number, embedding_model: text, language: text, parser_id: text, done_count: number, running_count: number, unstart_count: number, fail_count: number, update_time: number }
+  list_documents:
+    label: List a dataset's documents
+    description: "A dataset's documents, newest first, each with its id, name, size, how many passages it gave and its parsing status (run: UNSTART, RUNNING, DONE, FAIL, CANCEL); or one document by its id."
+    method: GET
+    path: "/api/v1/datasets/{{ input.dataset_id }}/documents"
+    inputs:
+      - &dataset { name: dataset_id, label: "The dataset's id", required: true }
+      - { name: id, label: "Only the document of this id" }
+      - { name: name, label: "Only the document of this name" }
+      - { name: keywords, label: "Only documents whose names hold these words" }
+      - { name: run, label: "Only documents of this parsing status: UNSTART, RUNNING, DONE, FAIL or CANCEL" }
+    query:
+      page_size: "100"
+      id: "{{ input.id }}"
+      name: "{{ input.name }}"
+      keywords: "{{ input.keywords }}"
+      run: "{{ input.run }}"
+    items: "has(value.data) && has(value.data.docs) ? value.data.docs : []"
+    next: "size(value.data.docs) < 100 ? null : {'page': string((page == null ? 1 : int(page.page)) + 1)}"
+    max_pages: 20
+    output: { id: text, name: text, location: text, size: number, type: text, run: text, progress: number, progress_msg: text, chunk_count: number, token_count: number, create_time: number, update_time: number, source_type: text }
+  parse_documents:
+    label: Parse documents into passages
+    description: "Starts cutting documents into passages and indexing them (for datasets with the built-in parser). It runs in the background: List a dataset's documents shows each one's run and progress."
+    write: true
+    method: POST
+    path: "/api/v1/datasets/{{ input.dataset_id }}/chunks"
+    inputs:
+      - *dataset
+      - { name: document_ids, label: "The documents' ids", kind: list, required: true }
+    send: { document_ids: "{{ input.document_ids }}" }
+    result: "{'started': true}"
+    output: { started: boolean }
+  create_empty_document:
+    label: Add an empty document
+    description: "A document with a name and no file, for passages added by hand (Add a passage). Files are uploaded as a form instead - an HTTP step's multipart."
+    write: true
+    method: POST
+    path: "/api/v1/datasets/{{ input.dataset_id }}/documents"
+    query: { type: empty }
+    inputs:
+      - *dataset
+      - { name: name, label: "Its name, such as visit-notes-2026-12.txt", required: true }
+    send: { name: "{{ input.name }}" }
+    result: "has(value.data) && type(value.data) == list && size(value.data) > 0 ? value.data[0] : value.data"
+    output: { id: text, name: text, dataset_id: text, run: text, size: number, type: text }
+  add_chunk:
+    label: Add a passage
+    description: A passage of text added to a document by hand, with its key words and the questions it answers; it is indexed at once.
+    write: true
+    method: POST
+    path: "/api/v1/datasets/{{ input.dataset_id }}/documents/{{ input.document_id }}/chunks"
+    inputs:
+      - *dataset
+      - { name: document_id, label: "The document's id", required: true }
+      - { name: content, label: "The passage's text", required: true }
+      - { name: important_keywords, label: "Key words for it", kind: list }
+      - { name: questions, label: "Questions it answers", kind: list }
+    send:
+      content: "{{ input.content }}"
+      important_keywords: "{{ input.important_keywords }}"
+      questions: "{{ input.questions }}"
+    result: "has(value.data) && has(value.data.chunk) ? value.data.chunk : {}"
+    output: { id: text, content: text, document_id: text, dataset_id: text, important_keywords: list, questions: list, create_time: text }
+  delete_documents:
+    label: Remove documents
+    description: Documents taken out of a dataset, with their passages.
+    write: true
+    method: DELETE
+    path: "/api/v1/datasets/{{ input.dataset_id }}/documents"
+    inputs:
+      - *dataset
+      - { name: ids, label: "The documents' ids", kind: list, required: true }
+    send: { ids: "{{ input.ids }}" }
+    result: "{'deleted': true}"
+    output: { deleted: boolean }

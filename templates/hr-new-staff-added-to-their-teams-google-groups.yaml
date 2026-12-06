@@ -1,0 +1,83 @@
+format: 2
+name: Add new staff to the right Google Groups by team
+description: >-
+  When HR fills in the new-starter form - name, work email, start date and the teams the person joins - the person
+  is added to your all-staff group and to each of their teams' groups in Google Workspace (named like
+  sales-team@example.com), so they get the right emails and shared calendars and files from day one. Someone
+  already in a group is left as they are; a team with no group is reported rather than guessed. Each starter is
+  logged as a row in your Google Sheets onboarding log - who, when, which groups they joined and any that could not
+  be joined -. Nothing is sent to a model. Needs: a Google Groups
+  sign-in called google_groups (a Workspace admin who manages groups), and a Google Sheets credential called
+  google_sheets.
+category: HR
+trigger:
+  form:
+    title: New starter - Google Groups
+    description: Adds the new starter to all-staff and their teams' groups, and logs it.
+    fields:
+      - { name: name, label: Full name, type: text, required: true, max_length: 120 }
+      - { name: email, label: Work email, type: email, required: true }
+      - { name: start_date, label: Start date, type: date, required: true }
+      - { name: teams, label: Teams they join, type: checkbox, options: [Sales, Support, Finance, Operations, Marketing, Engineering], required: true }
+    thanks: Thank you - the groups are being set up now; the onboarding log shows the result.
+# What a test runs on: an answer as the form gives it.
+sample:
+  name: Cy Park
+  email: cy.park@harbourworks.example
+  start_date: "2026-12-14"
+  teams: [Sales, Support]
+steps:
+  - name: settings
+    set:
+      # Change these to your own: your Workspace domain, the group everyone joins, the onboarding log spreadsheet and
+      # its sheet. Team groups are named <team>-team@<domain>, as sales-team@harbourworks.example.
+      domain: '{{ "harbourworks.example" }}'
+      everyone: '{{ "all-staff" }}'
+      spreadsheet_id: '{{ "1AbCdEfGhIjKlMnOpQrStUvWxYz0123456789" }}'
+      sheet: '{{ "Onboarding log" }}'
+  - name: starter
+    set:
+      email: "{{ Lower(Trim(value.email)) }}"
+      teams: '{{ If(IsText(value.teams), Split(value.teams, ","), Coalesce(value.teams, [])) }}'
+  - name: groups
+    set:
+      # all-staff, then one group per team: Sales becomes sales-team@harbourworks.example.
+      list: >-
+        {{ Distinct(Flatten([[steps.settings.everyone & "@" & steps.settings.domain],
+        ForAll(Filter(steps.starter.teams As t, Not(IsBlank(Trim(t)))) As team,
+        regex_replace(Lower(Trim(team)), "[^a-z0-9]+", "-") & "-team@" & steps.settings.domain)])) }}
+  - name: join
+    for_each:
+      items: "{{ steps.groups.list }}"
+      steps:
+        - name: already
+          google_groups: { action: is_member, credential: google_groups, group: "{{ item }}", member: "{{ steps.starter.email }}" }
+          retry: { attempts: 3, wait: 30s }
+          on_error: continue
+        - name: added
+          if:
+            when: "{{ Not(Coalesce(steps.already.isMember, false)) }}"
+            then:
+              - name: add
+                google_groups: { action: add_member, credential: google_groups, group: "{{ item }}", email: "{{ steps.starter.email }}", role: MEMBER }
+                retry: { attempts: 3, wait: 30s }
+                on_error: continue
+        - name: outcome
+          set:
+            group: "{{ item }}"
+            ok: "{{ Or(Coalesce(steps.already.isMember, false), Not(IsBlank(steps.add.id))) }}"
+  - name: summary
+    set:
+      joined: '{{ Concat(Filter(ForAll(steps.join As j, j.outcome) As o, o.ok) As g, g.group, ", ") }}'
+      missing: '{{ Concat(Filter(ForAll(steps.join As j, j.outcome) As o, Not(o.ok)) As g, g.group, ", ") }}'
+  - name: log
+    google_sheets:
+      action: add_row
+      credential: google_sheets
+      spreadsheet_id: "{{ steps.settings.spreadsheet_id }}"
+      sheet: "{{ steps.settings.sheet }}"
+      values: >-
+        {{ [format_time(Now(), "%Y-%m-%d %H:%M"), value.name, steps.starter.email, value.start_date,
+        Concat(steps.starter.teams As t, t, ", "), steps.summary.joined,
+        If(IsBlank(steps.summary.missing), "", "Not joined (no such group, or refused): " & steps.summary.missing)] }}
+    retry: { attempts: 3, wait: 30s }

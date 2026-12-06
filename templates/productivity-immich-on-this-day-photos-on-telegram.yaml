@@ -1,0 +1,45 @@
+format: 2
+name: Get Immich's "on this day" photos on Telegram each morning
+description: >-
+  Each morning a Telegram message tells you what your Immich remembers for today - "On this day: 2 years ago (2024),
+  4 photos; 5 years ago (2021), 12 photos" - with a link under each year that opens its first photo in your own
+  Immich, so the memories come to you instead of waiting in the app. Days with no memory send nothing. The photos
+  themselves stay on your server: Telegram gets only the counts and the links, which open only for someone signed in
+  to your Immich. Immich makes the memories itself overnight (its Memories job), from photos taken on this day in
+  years before. Nothing is sent to a model. Needs: an Immich credential called immich (its address and an API key
+  with memory.read), and a Telegram credential called telegram (your bot, in a chat with you or your family).
+category: Productivity
+trigger:
+  schedule: { every: day, at: "08:00", timezone: Europe/Berlin }
+# What a test runs on: an event as this trigger gives it.
+sample:
+  scheduled_at: "2026-12-04T07:00:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: your Immich's address as you open it in a browser (for the links), the Telegram
+      # chat, and the day's date where you are.
+      immich_address: '{{ "https://photos.home.example" }}'
+      chat_id: '{{ "123456789" }}'
+      today: '{{ format_time(Now(), "%Y-%m-%d", "Europe/Berlin") }}'
+  - name: memories
+    immich: { action: list_memories, credential: immich, for: "{{ steps.settings.today }}", type: on_this_day }
+    retry: { attempts: 3, wait: 30s }
+  # Only the memories with photos still in them, the most recent year first.
+  - name: years
+    set:
+      list: >-
+        {{ map(Sort(filter(coalesce(steps.memories, []), m -> CountRows(coalesce(m.assets, [])) > 0), coalesce(m.data.year, 0), "desc"),
+             m -> {year: m.data.year, count: CountRows(m.assets), first: First(m.assets).id}) }}
+  - where: "{{ CountRows(steps.years.list) > 0 }}"
+  - name: message
+    telegram:
+      action: send
+      credential: telegram
+      chat_id: "{{ steps.settings.chat_id }}"
+      text: >-
+        {{ "On this day:" & Char(10) &
+           join(map(steps.years.list, y -> (Value(Left(steps.settings.today, 4)) - y.year) & If(Value(Left(steps.settings.today, 4)) - y.year = 1, " year", " years") &
+             " ago (" & y.year & "), " & y.count & If(y.count = 1, " photo", " photos") & Char(10) &
+             steps.settings.immich_address & "/photos/" & y.first), Char(10)) }}
+    retry: { attempts: 3, wait: 30s }

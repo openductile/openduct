@@ -64,8 +64,8 @@ pub struct Timing {
     pub empty_start_wait: Duration,
     /// How long a broker leads a partition before it may hand it back to the partition's first broker. Longer than
     /// any broker takes to stop (a pod's grace period is sixty seconds): a broker that has just given its
-    /// partitions away is stopping, and handing them straight back made it lead while it was being killed (UAT
-    /// drill, 2026-11-24). A broker that restarts gets its partitions back this long after it went.
+    /// partitions away is stopping, and handing them straight back made it lead while it was being killed (a
+    /// restart drill, 2026-11-24). A broker that restarts gets its partitions back this long after it went.
     pub hand_back_after: Duration,
 }
 

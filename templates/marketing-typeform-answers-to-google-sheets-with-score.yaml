@@ -1,0 +1,82 @@
+format: 2
+name: Add each Typeform answer to Google Sheets with a score and a band
+description: >-
+  Each time someone fills in your Typeform - a lead form, a quiz, an application - their answers go into a Google
+  Sheet as a row, a column for each question in the order you choose, with a score and a band (Hot, Warm or Cold)
+  at the end, so the best come first when you sort. The score is Typeform's own when the form keeps one (its score
+  variable); otherwise it is worked out here from the points you give each answer, plus any number answers you say
+  count as they are. A choice of several answers adds up their points. Nothing is sent to a model. Needs: a
+  Typeform credential called typeform (the webhook is added to the form for you), and a Google Sheets credential
+  called sheets.
+category: Marketing
+trigger:
+  # The form's id is in its address: form.typeform.com/to/<id>.
+  typeform: { when: new_answer, credential: typeform, form_id: AbCdEf12 }
+# What a test runs on: an answer as Typeform sends it (its form_response).
+sample:
+  form_id: AbCdEf12
+  token: a3a12ec67a1365927098a606107fac15
+  submitted_at: "2026-12-03T10:41:07Z"
+  definition:
+    fields:
+      - { id: f1, ref: name, title: Your name, type: short_text }
+      - { id: f2, ref: email, title: Your work email, type: email }
+      - { id: f3, ref: team_size, title: "How many people are on your team?", type: multiple_choice }
+      - { id: f4, ref: needs, title: "What do you need help with?", type: multiple_choice }
+      - { id: f5, ref: budget, title: Your monthly budget, type: number }
+  answers:
+    - { type: text, text: Ann Berg, field: { id: f1, type: short_text, ref: name } }
+    - { type: email, email: ann.berg@harbourworks.example, field: { id: f2, type: email, ref: email } }
+    - { type: choice, choice: { label: 6-20 }, field: { id: f3, type: multiple_choice, ref: team_size } }
+    - { type: choices, choices: { labels: [Stock, Invoicing] }, field: { id: f4, type: multiple_choice, ref: needs } }
+    - { type: number, number: 400, field: { id: f5, type: number, ref: budget } }
+  hidden: { utm_source: newsletter }
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the questions' refs (each question's "ref" in Typeform's settings) in the sheet's
+      # column order (every question, in the form's order, when empty); the points for answers, by question and
+      # answer; number answers that count as they are, each divided by the number given; where the bands start; and
+      # the spreadsheet (its id is in its address) and sheet.
+      columns: '{{ ["name", "email", "team_size", "needs", "budget"] }}'
+      points: >-
+        {{ { team_size: { "1-5": 1, "6-20": 3, "21+": 5 },
+             needs: { Stock: 2, Invoicing: 1, "Online shop": 2 } } }}
+      numbers: '{{ { budget: 100 } }}'
+      hot_from: "{{ 8 }}"
+      warm_from: "{{ 4 }}"
+      spreadsheet: '{{ "1BxiMVs0XRA5nFMdKvBdBZjgmUUqptlbs74OgvE2upms" }}'
+      sheet: '{{ "Leads" }}'
+  - name: row
+    javascript: |
+      const s = steps.settings;
+      const fields = ((value.definition || {}).fields || []);
+      const answers = {};
+      for (const a of value.answers || []) {
+        const ref = (a.field || {}).ref || (a.field || {}).id;
+        let v;
+        switch (a.type) {
+          case "choice": v = [(a.choice || {}).label || (a.choice || {}).other].filter(Boolean); break;
+          case "choices": v = [...((a.choices || {}).labels || []), (a.choices || {}).other].filter(Boolean); break;
+          case "payment": v = (a.payment || {}).amount; break;
+          default: v = a[a.type];
+        }
+        answers[ref] = v;
+      }
+      const cols = s.columns && s.columns.length ? s.columns : fields.map((f) => f.ref || f.id);
+      const shown = (v) => (Array.isArray(v) ? v.join(", ") : v === undefined || v === null ? "" : typeof v === "boolean" ? (v ? "Yes" : "No") : v);
+      // Typeform's own score, when the form works one out.
+      const { variables = [] } = value;
+      const kept = (variables.find((x) => x.key === "score") || {}).number;
+      let score = kept;
+      if (typeof score !== "number") {
+        score = 0;
+        for (const [ref, table] of Object.entries(s.points || {})) for (const label of [].concat(answers[ref] || [])) score += Number(table[label] || 0);
+        for (const [ref, per] of Object.entries(s.numbers || {})) if (typeof answers[ref] === "number" && Number(per)) score += answers[ref] / Number(per);
+        score = Math.round(score * 10) / 10;
+      }
+      const band = score >= s.hot_from ? "Hot" : score >= s.warm_from ? "Warm" : "Cold";
+      return { values: [String(value.submitted_at || "").slice(0, 16).replace("T", " "), ...cols.map((c) => shown(answers[c])), score, band], score, band };
+  - name: logged
+    google_sheets: { action: add_row, credential: sheets, spreadsheet_id: "{{ steps.settings.spreadsheet }}", sheet: "{{ steps.settings.sheet }}", values: "{{ steps.row.values }}" }
+    retry: { attempts: 3, wait: 1m }

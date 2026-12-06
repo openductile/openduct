@@ -1,0 +1,67 @@
+format: 2
+name: Put a machine's service on Google Calendar when its run hours come due
+description: >-
+  For workshops, farms and plants that service machines by run hours: a pipeline reads each machine's run-hour
+  counter (over Modbus, from its controller) into the run-hours topic. Each machine's service interval is a row of the
+  machines data table; the first reading past its next service adds a two-hour service slot to the maintenance
+  calendar on the next working morning, with the hours and what is due, and moves its next service on by the interval.
+  A machine read for the first time is added to the table with a 250-hour interval, to change. Needs: a pipeline into
+  the run-hours topic, a data table called machines (columns machine, interval_hours, next_service_hours, last_service_at),
+  and a Google Calendar sign-in called calendar.
+category: Operations
+trigger:
+  topic: { name: run-hours }
+# What a test runs on: a counter reading as the pipeline writes it.
+sample:
+  machine: Compressor C-2
+  run_hours: 2504.6
+  at: "2026-12-03T15:00:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own.
+      calendar: '{{ "maintenance@example.com" }}'
+      timezone: '{{ "America/Chicago" }}'
+  - name: known
+    table: { name: machines, action: get, where: { machine: "{{ machine }}" }, limit: 1 }
+  - name: first_seen
+    if:
+      when: "{{ CountRows(steps.known) = 0 }}"
+      then:
+        - name: add
+          table:
+            name: machines
+            action: insert
+            row: { machine: "{{ machine }}", interval_hours: 250, next_service_hours: "{{ RoundUp(run_hours / 250, 0) * 250 }}" }
+  - name: due
+    if:
+      # Its counter has passed the hours its next service was set for.
+      when: "{{ And(CountRows(steps.known) > 0, run_hours >= First(steps.known).next_service_hours) }}"
+      then:
+        - name: slot
+          set:
+            # The next working morning at 8:00 where the workshop is, for two hours.
+            day: >-
+              {{ With({ next: add_time(at, If(Weekday(at, steps.settings.timezone) = 6, 3, If(Weekday(at, steps.settings.timezone) = 7, 2, 1)), "days") },
+                 format_time(next, "%Y-%m-%d", steps.settings.timezone)) }}
+        - name: service
+          google_calendar:
+            action: add_event
+            credential: calendar
+            calendar_id: "{{ steps.settings.calendar }}"
+            title: '{{ "Service: " & machine & " (" & Text(First(steps.known).next_service_hours, "#,##0") & " h)" }}'
+            start: '{{ format_time(parse_time(steps.slot.day & " 08:00", "%Y-%m-%d %H:%M", steps.settings.timezone)) }}'
+            end: '{{ format_time(parse_time(steps.slot.day & " 10:00", "%Y-%m-%d %H:%M", steps.settings.timezone)) }}'
+            description: >-
+              {{ machine & " is at " & Text(run_hours, "#,##0.0") & " run hours; its " &
+              Text(First(steps.known).interval_hours, "#,##0") & "-hour service was due at " &
+              Text(First(steps.known).next_service_hours, "#,##0") & " h." }}
+          retry: { attempts: 3, wait: 15s }
+        - name: next
+          table:
+            name: machines
+            action: update
+            where: { machine: "{{ machine }}" }
+            set:
+              next_service_hours: "{{ First(steps.known).next_service_hours + First(steps.known).interval_hours }}"
+              last_service_at: "{{ steps.slot.day }}"

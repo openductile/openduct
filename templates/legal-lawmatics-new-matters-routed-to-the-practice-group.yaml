@@ -1,0 +1,74 @@
+format: 2
+name: Route each new Lawmatics matter to the right practice group
+description: >-
+  When a new matter comes into Lawmatics - from an intake form, a call or by hand - it goes to the practice group that
+  handles it: its practice area is read (family law, personal injury, anything else), the matter is given to that
+  group's intake lead in Lawmatics, and the group's Slack channel gets a message with who it is, the case title, what
+  it is about and the phone number, so someone calls back the same day. A matter with no practice area goes to
+  the general channel to be sorted by hand. Nothing is sent to a model. Needs: a Lawmatics sign-in called lawmatics and
+  a Slack credential called slack.
+category: Legal
+trigger:
+  lawmatics: { when: new_matter, credential: lawmatics }
+# What a test runs on: a matter as Lawmatics' API gives it.
+sample:
+  id: "6446501"
+  type: prospect
+  attributes:
+    first_name: Bo
+    last_name: Lind
+    email: bo.lind@mailbox.example
+    phone: "+15550104455"
+    case_title: Lind v. Example Haulage
+    case_blurb: "Rear-ended at a junction on 2 December; neck pain since, missed four days of work."
+    status: pnc
+    created_at: "2026-12-04T08:02:11.512-08:00"
+  relationships:
+    practice_area: { data: { id: "7", type: practice_area } }
+    stage: { data: { id: "2", type: stage } }
+    source: { data: { id: "6", type: source } }
+steps:
+  - name: settings
+    set:
+      # Change these to your own.
+      # Each group: words in the practice area's name that belong to it, its Slack channel, and its intake lead in
+      # Lawmatics (a user's id; blank leaves the owner as it is). A practice area no group's words match goes to general.
+      groups: >-
+        {{ [{ key: "family", words: "family|divorce|custody|adoption", channel: "#intake-family", owner_id: "15" },
+            { key: "pi", words: "injury|accident|malpractice", channel: "#intake-pi", owner_id: "22" }] }}
+      general_channel: '{{ "#intake-general" }}'
+  - name: areas
+    lawmatics: { action: list_practice_areas, credential: lawmatics }
+    retry: { attempts: 3, wait: 30s }
+  - name: area_name
+    set:
+      text: '{{ Coalesce(First(Filter(steps.areas As a, a.id = relationships.practice_area.data.id)).attributes.name, "") }}'
+  # The group whose words are in the practice area's name; none when no group's are.
+  - name: route
+    set:
+      group: >-
+        {{ If(IsBlank(steps.area_name.text), Blank(),
+        First(Filter(steps.settings.groups As g, regex_match(Lower(steps.area_name.text), g.words)))) }}
+  - name: matter
+    set:
+      who: '{{ Proper(Trim(Coalesce(attributes.first_name, "") & " " & Coalesce(attributes.last_name, ""))) }}'
+      title: '{{ Coalesce(attributes.case_title, "(no case title)") }}'
+      about: '{{ Left(Coalesce(attributes.case_blurb, ""), 600) }}'
+      channel: '{{ Coalesce(steps.route.group.channel, steps.settings.general_channel) }}'
+  - name: owner
+    if:
+      when: "{{ Not(IsBlank(steps.route.group.owner_id)) }}"
+      then:
+        - name: owned
+          lawmatics: { action: update_matter, credential: lawmatics, matter_id: "{{ id }}", owned_by_id: "{{ steps.route.group.owner_id }}" }
+          retry: { attempts: 3, wait: 30s }
+  - name: told
+    slack:
+      action: send
+      credential: slack
+      channel: "{{ steps.matter.channel }}"
+      text: >-
+        {{ "New matter" & If(IsBlank(steps.area_name.text), " - no practice area, please sort it", " - " & steps.area_name.text) & ": *" &
+        steps.matter.title & "* for " & steps.matter.who & Char(10) & steps.matter.about & Char(10) &
+        "Phone: " & Coalesce(attributes.phone, "none given") & " - Lawmatics matter " & id & If(IsBlank(steps.route.group.owner_id), "", " (given to the group's intake lead)") }}
+    retry: { attempts: 3, wait: 30s }

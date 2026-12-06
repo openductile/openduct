@@ -1,0 +1,74 @@
+format: 2
+name: Welcome each new Appwrite user
+description: >-
+  The moment someone signs up to your app, they get a welcome email from Brevo greeting them by their first name -
+  "Hi Ana, welcome to Harbour Bakery" - with what to do first, and they join your Brevo list of new users, so the
+  emails that follow in the coming days reach them too. Their account in Appwrite is labelled "welcomed", so you can
+  see who was greeted (and a label can unlock things for them). Someone created without an email (a phone sign-in)
+  is passed over. Nothing is sent to a model. Needs: an Appwrite credential called appwrite (with the webhook's
+  signature key - the trigger's window says where to set the webhook up) and a Brevo credential called brevo.
+category: Marketing
+trigger:
+  appwrite: { when: new_user, credential: appwrite }
+# What a test runs on: a user as Appwrite's webhook sends one.
+sample:
+  $id: 6750a1b2c3d4e5f6a7b8
+  $createdAt: "2026-12-04T08:12:40.120+00:00"
+  name: "ana lima "
+  email: Ana@Lima-Weddings.example
+  phone: ""
+  labels: []
+  status: true
+  emailVerification: false
+  prefs: {}
+steps:
+  - name: settings
+    set:
+      # Change these to your own: your app's name and address, who the email comes from, and the Brevo list.
+      app_name: '{{ "Harbour Bakery" }}'
+      app_url: '{{ "https://app.harbourbakery.example" }}'
+      sender_email: '{{ "hello@harbourbakery.example" }}'
+      sender_name: '{{ "Bo at Harbour Bakery" }}'
+      list_id: '{{ "12" }}'
+  - where: '{{ And(Not(IsBlank(email)), ismatch(email, "^[^@ ]+@[^@ ]+$")) }}'
+  - name: person
+    set:
+      first_name: '{{ If(IsBlank(Trim(Coalesce(name, ""))), "there", title(first(split(trim(name), " ")))) }}'
+      email: "{{ lower(trim(email)) }}"
+  - name: contact
+    brevo:
+      action: create_contact
+      credential: brevo
+      email: "{{ steps.person.email }}"
+      attributes: '{{ If(steps.person.first_name = "there", Blank(), { FIRSTNAME: steps.person.first_name }) }}'
+      list_ids: "{{ steps.settings.list_id }}"
+      update_if_there: true
+      ext_id: '{{ get(value, "$id") }}'
+    retry: { attempts: 3, wait: 30s }
+  - name: welcomed
+    brevo:
+      action: send_email
+      credential: brevo
+      to: "{{ steps.person.email }}"
+      sender_email: "{{ steps.settings.sender_email }}"
+      sender_name: "{{ steps.settings.sender_name }}"
+      subject: '{{ "Welcome to " & steps.settings.app_name & ", " & steps.person.first_name }}'
+      html: >-
+        {{ "<p>Hi " & steps.person.first_name & ",</p>" &
+        "<p>Welcome to " & steps.settings.app_name & " - your account is ready.</p>" &
+        "<p>Three things to do first:</p><ol>" &
+        "<li>Confirm your email address, with the link in the email that came from the app.</li>" &
+        "<li>Fill in your profile, so orders reach you without questions.</li>" &
+        "<li>Save your first favourite, to order it again in one tap.</li></ol>" &
+        "<p><a href=""" & steps.settings.app_url & """>Open " & steps.settings.app_name & "</a></p>" &
+        "<p>Just answer this email if anything is unclear - a person reads it.</p>" &
+        "<p>" & steps.settings.sender_name & "</p>" }}
+      tags: welcome
+    retry: { attempts: 3, wait: 30s }
+  - name: labelled
+    appwrite:
+      action: set_labels
+      credential: appwrite
+      user_id: '{{ get(value, "$id") }}'
+      labels: '{{ Distinct(Flatten([Coalesce(labels, []), ["welcomed"]])) }}'
+    retry: { attempts: 3, wait: 30s }

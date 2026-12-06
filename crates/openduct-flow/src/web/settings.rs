@@ -329,7 +329,7 @@ pub(crate) fn parse(
     }
     // An address written out is checked now; one worked out per run, when it runs.
     if let Some(Json::String(u)) = s.get("url")
-        && !u.contains("{{")
+        && !crate::template::is_worked_out(u)
     {
         super::fetch::checked(u, true).map_err(|e| format!("{at}.url: {e}"))?;
     }

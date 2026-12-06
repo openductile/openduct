@@ -9,7 +9,7 @@ use base64::Engine as _;
 use openduct_expr::{Env, Value};
 use serde_json::{Value as Json, json};
 
-use super::definition::{Action, AppDef, BodyKind, SignIn, host_matches};
+use super::definition::{Action, AppDef, SignIn, host_matches};
 use crate::apps::Credential;
 use crate::model::Tree;
 use crate::run::HttpRequest;
@@ -34,22 +34,73 @@ impl Names {
     }
 }
 
-/// A credential's fields as its sign-in declares them. A secret one it does not hold (a test run's, which reads no
-/// secret) is •••; another one left out is null.
+/// The names a sign-in's own templates read, for a request that is not one of the app's actions (an HTTP step
+/// signed in with the app's credential): the credential, and nothing given.
+pub(super) fn credential_env(
+    sign_in: &SignIn,
+    credential: &Credential,
+) -> Result<Vec<(String, Value)>, String> {
+    Ok(Names {
+        input: Value::Null,
+        credential: signed_credential(sign_in, credential)?,
+        page: Value::Null,
+    }
+    .env())
+}
+
+/// A credential's fields as its sign-in declares them. A field it does not hold - left out, or left empty (the studio
+/// keeps no field left blank) - is null, secret or not: an expression can tell that an optional key is not set
+/// (`IsBlank`, `has`) and send nothing for it. A test run reads no secret and shows ••• where one would go: each
+/// secret of its stand-in (a run with no credential at all), and the token a sign-in gets itself, which a real run
+/// fetches before the request is made.
 pub(super) fn credential_value(sign_in: &SignIn, credential: &Credential) -> Value {
+    let test_run = credential.kind == "test" || credential.fields.values().any(|v| v == crate::apps::MASK);
     let fields: serde_json::Map<String, Json> = sign_in
         .fields
         .iter()
         .filter_map(|f| {
-            let v = match credential.fields.get(&f.name) {
-                Some(v) => Some(v.clone()),
-                None if f.secret => Some(credential.field(&f.name)),
-                None => None,
+            let v = match credential.fields.get(&f.name).filter(|v| !v.is_empty()) {
+                Some(v) => v.clone(),
+                None if f.secret && credential.kind == "test" => crate::apps::MASK.to_owned(),
+                None if test_run && fetched_first(sign_in, &f.name) => crate::apps::MASK.to_owned(),
+                None => return None,
             };
-            v.map(|v| (f.name.clone(), Json::String(v)))
+            Some((f.name.clone(), Json::String(v)))
         })
         .collect();
     Value::from_json(&Json::Object(fields))
+}
+
+/// Whether `field` is the token a sign-in asks for itself (OAuth, or a name and password traded for one): a real
+/// run that has none gets one before the request, so a test run shows where it goes.
+fn fetched_first(sign_in: &SignIn, field: &str) -> bool {
+    sign_in.oauth2.is_some() && field == "access_token"
+}
+
+/// A credential's fields as its sign-in's text reads them: with the token the sign-in makes itself (`jwt:`) as
+/// `credential.jwt`, made now. Not for a sign-in that trades that token for another: its requests carry the other.
+pub(super) fn signed_credential(sign_in: &SignIn, credential: &Credential) -> Result<Value, String> {
+    let fields = credential_value(sign_in, credential);
+    let traded = sign_in
+        .oauth2
+        .as_ref()
+        .is_some_and(|o| o.grant == super::definition::Grant::JwtBearer);
+    match (&sign_in.jwt, &fields) {
+        (Some(jwt), Value::Record(record)) if !traded => {
+            let mut with = (**record).clone();
+            // A test run reads no secret: nothing is signed, and the request shows where the token would go.
+            let unread =
+                credential.kind == "test" || credential.fields.values().any(|v| v == crate::apps::MASK);
+            let token = if unread {
+                crate::apps::MASK.to_owned()
+            } else {
+                jwt.make(&fields, super::jwt::now())?
+            };
+            with.insert("jwt".to_owned(), Value::text(token));
+            Ok(Value::record(with))
+        }
+        _ => Ok(fields),
+    }
 }
 
 /// The sign-in a credential is of: its own kind's, or (a test run's stand-in) the app's first.
@@ -92,8 +143,25 @@ pub(super) fn tree_value(t: &Tree, names: &[(String, Value)]) -> Result<Value, S
     )
 }
 
+/// Whether `base` is an address with a host of its own: not empty, and not one whose host is only what a blank made
+/// of it (`https://.rocket.chat`).
+/// Whether an address goes to one of the app's own hosts.
+fn goes_to_its_hosts(app: &AppDef, base: &str) -> bool {
+    reqwest::Url::parse(base)
+        .ok()
+        .and_then(|u| u.host_str().map(|h| app.hosts.iter().any(|p| host_matches(p, h))))
+        .unwrap_or(false)
+}
+
+fn has_host(base: &str) -> bool {
+    reqwest::Url::parse(base)
+        .ok()
+        .and_then(|u| u.host_str().map(|h| !h.is_empty() && !h.starts_with('.')))
+        .unwrap_or(false)
+}
+
 /// The text a value is in a query or a form: itself for text, JSON for anything else, nothing for null.
-fn plain(v: &Json) -> String {
+pub(super) fn plain(v: &Json) -> String {
     match v {
         Json::Null => String::new(),
         Json::String(s) => s.clone(),
@@ -109,6 +177,18 @@ pub fn request(
     credential: &Credential,
     inputs: &Value,
     page: &Value,
+) -> Result<HttpRequest, String> {
+    request_at(app, action, credential, inputs, page, chrono::Utc::now())
+}
+
+/// [`request`], signed (for AWS) at `now`: a recording's own time, so its signature can be recorded.
+pub(super) fn request_at(
+    app: &AppDef,
+    action: &Action,
+    credential: &Credential,
+    inputs: &Value,
+    page: &Value,
+    now: chrono::DateTime<chrono::Utc>,
 ) -> Result<HttpRequest, String> {
     let sign_in = sign_in_of(app, credential)?;
     // An input the action needs that came empty (a value the event did not have) is not sent as nothing - an
@@ -132,43 +212,88 @@ pub fn request(
     }
     let names = Names {
         input: inputs.clone(),
-        credential: credential_value(sign_in, credential),
+        credential: signed_credential(sign_in, credential).map_err(|e| format!("{}: {e}", app.name))?,
         page: page.clone(),
     }
     .env();
     let way = action.by.iter().find(|(id, _)| *id == sign_in.id).map(|(_, o)| o);
     // Where it goes: a webhook's own address, a base the credential gives (a self-hosted copy), or the app's.
     let (base, from_credential) = match (&sign_in.url_field, &app.base_url_field) {
+        // An action on a host of its own: the app's, never the credential's, so it is checked as any of the app's.
+        _ if action.base.is_some() => {
+            let own = action.base.as_ref().map(|b| render(b, &names)).transpose()?;
+            (own.unwrap_or_default().trim_end_matches('/').to_owned(), false)
+        }
         (Some(field), _) => (credential.field(field), true),
         (None, Some(field)) if credential.fields.get(field).is_some_and(|b| !b.trim().is_empty()) => {
             (credential.field(field).trim_end_matches('/').to_owned(), true)
         }
         _ => {
             let base = sign_in.base.as_ref().unwrap_or(&app.base);
-            (render(base, &names)?.trim_end_matches('/').to_owned(), false)
+            let base = render(base, &names)?.trim_end_matches('/').to_owned();
+            // A test run's stand-in for an app at its owner's own address (a self-hosted copy, or one made of the
+            // credential's fields, as Salesforce's instance) has none, or only the bare shape of one: an address of its
+            // own stands in, as its secrets do, and nothing is sent to it.
+            if credential.kind == "test"
+                && ((app.base_url_field.is_some() && !has_host(&base)) || !goes_to_its_hosts(app, &base))
+            {
+                (format!("https://{}.example", app.id.replace('_', "-")), true)
+            } else {
+                (base, false)
+            }
         }
     };
+    // A test run with no credential at all has no address to read for an app whose address its credential gives
+    // (an org's, a site's): it sends nothing, so it stands one in, plainly not real, and shows the request.
+    let stand_in = credential.kind == "test"
+        && !from_credential
+        && !reqwest::Url::parse(&base).is_ok_and(|u| {
+            u.host_str()
+                .is_some_and(|h| app.hosts.iter().any(|p| host_matches(p, h)))
+        });
+    let base = if stand_in {
+        format!("https://{}.test", app.id)
+    } else {
+        base
+    };
     let url = match (way.and_then(|w| w.url.as_ref()), page) {
+        // A next page given as a path (`/v2/orders?cursor=b`) is on the server the list was asked of.
+        (_, Value::Text(next)) if next.starts_with('/') && !next.starts_with("//") => {
+            let from = way
+                .and_then(|w| w.url.as_ref())
+                .map(|u| render(u, &names))
+                .transpose()?;
+            let origin = reqwest::Url::parse(from.as_deref().unwrap_or(&base))
+                .map_err(|e| format!("{}: its address is not an address: {e}", app.name))?
+                .origin()
+                .ascii_serialization();
+            format!("{origin}{next}")
+        }
         (_, Value::Text(next)) => next.to_string(),
         (Some(u), _) => render(u, &names)?,
         (None, _) => {
             // A webhook's address is the whole of it: the action's path is for the app's own address.
             let path = match (way.and_then(|w| w.path.as_ref()), &sign_in.url_field) {
                 (Some(p), _) => render(p, &names)?,
-                (None, Some(_)) => String::new(),
-                (None, None) => render(&action.path, &names)?,
+                (None, Some(_)) if action.base.is_none() => String::new(),
+                (None, _) => render(&action.path, &names)?,
             };
             format!("{base}{path}")
         }
     };
     // The app's own addresses (and a next page's) go only to its hosts. One the credential gives is its owner's,
     // and is used as it is (in a test run, where secrets read •••, it is not even an address).
-    if !from_credential || matches!(page, Value::Text(_)) {
+    let elsewhere = matches!(page, Value::Text(next) if !next.starts_with('/') || next.starts_with("//"));
+    if !stand_in && (!from_credential || elsewhere) {
         let parsed =
             reqwest::Url::parse(&url).map_err(|e| format!("{}: {url:?} is not an address: {e}", app.name))?;
         let host = parsed.host_str().unwrap_or_default().to_owned();
         if !app.hosts.iter().any(|h| host_matches(h, &host)) {
             return Err(format!("{}: {host} is not one of the app's hosts", app.name));
+        }
+        // An address a kept field begins (the one a sign-in was given for the account) is https, as any is.
+        if !super::definition::secure_address(&parsed) {
+            return Err(format!("{}: {host} is not asked over https", app.name));
         }
     }
     let mut query: Vec<(String, String)> = Vec::new();
@@ -183,8 +308,19 @@ pub fn request(
         }
     }
     let signed = query.len();
+    // A list is sent once for each value and a record field by field (see [`super::query`]); the rest as text.
     for (k, t) in asked {
-        let v = render(t, &names)?;
+        let v = t.value(&Env {
+            value: &Value::Null,
+            message: &Value::Null,
+            names: &names,
+        })?;
+        if matches!(v, Value::List(_) | Value::Record(_)) {
+            let v: Json = serde_json::from_str(&v.to_json()).unwrap_or(Json::Null);
+            super::query::pairs(k, &v, &mut query).map_err(|e| format!("{}: {e}", app.name))?;
+            continue;
+        }
+        let v = crate::template::as_text(&v);
         if !v.is_empty() {
             query.push((k.clone(), v));
         }
@@ -205,13 +341,14 @@ pub fn request(
         }
     }
     let mut headers: Vec<(String, String)> = Vec::new();
-    let extra = way.map_or(&[][..], |w| w.headers.as_slice());
-    for (k, t) in sign_in
-        .headers
-        .iter()
-        .chain(action.headers.iter())
-        .chain(extra.iter())
-    {
+    // A signature of the query as it is sent: after everything that goes in it.
+    if let Some(sign) = &sign_in.sign {
+        headers.push(
+            sign.header(&names, &url, &query)
+                .map_err(|e| format!("{}: {e}", app.name))?,
+        );
+    }
+    for (k, t) in &sign_in.headers {
         let v = render(t, &names)?;
         if !v.is_empty() {
             headers.push((k.to_ascii_lowercase(), v));
@@ -224,68 +361,19 @@ pub fn request(
             format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(pair)),
         ));
     }
-    let send = match (way.and_then(|w| w.send.as_ref()), &action.send) {
-        (Some(s), _) | (None, Some(s)) => Some(tree_value(s, &names)?),
-        (None, None) if !matches!(action.method.as_str(), "GET" | "DELETE") => Some(inputs.clone()),
-        (None, None) => None,
-    };
-    let body = match (action.body, send) {
-        (BodyKind::None, _) | (_, None) => None,
-        // messaging: sent as it is - text's bytes, or a run's file (its bytes loaded before it goes).
-        (BodyKind::Raw, Some(v)) => Some(match &v {
-            Value::Text(t) => ("application/octet-stream".to_owned(), t.as_bytes().to_vec()),
-            file if crate::files::is_file(file) => (
-                super::follow_ups::FILE_BODY.to_owned(),
-                file.to_json().into_bytes(),
-            ),
-            other => (
-                "application/octet-stream".to_owned(),
-                other.to_json().into_bytes(),
-            ),
-        }),
-        (BodyKind::Json, Some(v)) => {
-            let mut json: Json = serde_json::from_str(&v.to_json()).unwrap_or(Json::Null);
-            // A next page's values in the body, for a service that takes them there.
-            if let (true, Value::Record(params), Json::Object(fields)) =
-                (action.page_in_body, page, &mut json)
-            {
-                for (k, v) in params.iter() {
-                    fields.insert(
-                        k.clone(),
-                        serde_json::from_str(&v.to_json()).unwrap_or(Json::Null),
-                    );
-                }
-            }
-            without_nulls(&mut json);
-            Some(("application/json".to_owned(), json.to_string().into_bytes()))
+    // The request's own header takes the place of the sign-in's of the same name, and one for this sign-in of the
+    // action's: the more particular wins, and a header is never sent twice (a token traded for another - SeaTable's
+    // - signs the request that follows). It goes where the request goes: to the app's hosts.
+    let extra = way.map_or(&[][..], |w| w.headers.as_slice());
+    for (k, t) in action.headers.iter().chain(extra.iter()) {
+        let (k, v) = (k.to_ascii_lowercase(), render(t, &names)?);
+        if !v.is_empty() {
+            headers.retain(|(name, _)| *name != k);
+            headers.push((k, v));
         }
-        (BodyKind::Form, Some(v)) => {
-            let json: Json = serde_json::from_str(&v.to_json()).unwrap_or(Json::Null);
-            let mut form = reqwest::Url::parse("http://form/").map_err(|e| e.to_string())?;
-            if let Json::Object(fields) = json {
-                let mut pairs = form.query_pairs_mut();
-                for (k, v) in &fields {
-                    match v {
-                        Json::Null => {}
-                        // A list is one pair for each of its items: `events[]=a&events[]=b`.
-                        Json::Array(items) => {
-                            for item in items.iter().filter(|i| !i.is_null()) {
-                                pairs.append_pair(k, &plain(item));
-                            }
-                        }
-                        v => {
-                            pairs.append_pair(k, &plain(v));
-                        }
-                    }
-                }
-            }
-            Some((
-                "application/x-www-form-urlencoded".to_owned(),
-                form.query().unwrap_or_default().as_bytes().to_vec(),
-            ))
-        }
-    };
-    Ok(HttpRequest {
+    }
+    let body = super::body::body(action, way, sign_in, &names, inputs, page)?;
+    let mut request = HttpRequest {
         read: !action.write,
         method: action.method.clone(),
         url,
@@ -293,7 +381,13 @@ pub fn request(
         query,
         body,
         timeout: action.timeout,
-    })
+    };
+    // AWS's signature covers all of it: made last.
+    if let Some(aws) = &sign_in.aws {
+        aws.sign(&names, &mut request, now)
+            .map_err(|e| format!("{}: {e}", app.name))?;
+    }
+    Ok(request)
 }
 
 /// What an answer of `action` gave: the step's result, or for a list action the page's records and what the next
@@ -350,18 +444,37 @@ pub(crate) fn links_of(header: Option<&str>) -> Json {
     Json::Object(out)
 }
 
-/// Reads an answer (`{status, headers, body}`) to the request for `page` (what `next` gave; null for the first):
-/// what it gave, or why the app refused.
+/// Reads an answer (`{status, headers, body}`) to the request made with the step's `inputs` for `page` (what `next`
+/// gave; null for the first): what it gave, or why the app refused. Its expressions read `input` as the request's
+/// templates do, so a next page may depend on what the step asked for.
 pub fn answer(
     app: &AppDef,
     action: &Action,
     credential: &Credential,
+    inputs: &Value,
     answer: &Value,
     page: &Value,
 ) -> Result<Answer, String> {
     let json: Json = serde_json::from_str(&answer.to_json()).unwrap_or(Json::Null);
     let status = json.get("status").and_then(Json::as_u64).unwrap_or(0);
     let body = json.get("body").cloned().unwrap_or(Json::Null);
+    // An answer in XML, read into records: when the action says so, or its content type does.
+    let xml = action.xml.unwrap_or_else(|| {
+        json.pointer("/headers")
+            .and_then(Json::as_object)
+            .and_then(|h| h.iter().find(|(k, _)| k.eq_ignore_ascii_case("content-type")))
+            .and_then(|(_, v)| v.as_str())
+            .is_some_and(super::xml_answer::is_xml)
+    });
+    let body = match &body {
+        Json::String(text) if xml && !text.trim().is_empty() => match super::xml_answer::records(text) {
+            Ok(records) => records,
+            // Said when the action says its answers are XML - unless the app refused, in words of its own.
+            Err(e) if action.xml == Some(true) && status < 400 => return Err(format!("{}: {e}", app.name)),
+            Err(_) => body,
+        },
+        _ => body,
+    };
     let value = Value::from_json(&body);
     let way = sign_in_of(app, credential)
         .ok()
@@ -385,6 +498,7 @@ pub fn answer(
         ("page".to_owned(), page.clone()),
         ("headers".to_owned(), Value::from_json(&Json::Object(headers))),
         ("links".to_owned(), Value::from_json(&links)),
+        ("input".to_owned(), inputs.clone()),
     ];
     let env = Env {
         value: &value,

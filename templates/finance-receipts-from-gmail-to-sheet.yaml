@@ -1,3 +1,4 @@
+format: 2
 name: Receipts from Gmail into an expenses sheet
 description: >-
   Every ten minutes, Gmail is asked for new receipts and invoices sent to you - mail with "receipt" or "invoice" in its
@@ -36,11 +37,9 @@ steps:
   - name: mail
     set:
       text: >-
-        cel.bind(p, value.message.payload,
-          cel.bind(parts, has(p.parts) ? p.parts.filter(x, x.mimeType == 'text/plain') : [p],
-            size(parts) > 0 && has(parts[0].body) && has(parts[0].body.data)
-              ? string(base64.decode(parts[0].body.data.replace('-', '+').replace('_', '/')))
-              : value.snippet))
+        {{ With({ p: value.message.payload }, With({ parts: If(IsMissing(p.parts), [p], Filter(p.parts As x,
+        x.mimeType = "text/plain")) }, If(IsBlank(First(parts).body.data), value.snippet,
+        Base64Decode(Substitute(Substitute(First(parts).body.data, "-", "+"), "_", "/"))))) }}
   - name: receipt
     extract:
       credential: model
@@ -53,7 +52,7 @@ steps:
         - { name: kind, type: string, description: "one of: office, travel, software, meals, equipment, other" }
   - name: found
     if:
-      when: steps.receipt.json.total != null
+      when: '{{ steps.receipt.json.total <> Blank() }}'
       then:
         - name: row
           google_sheets:

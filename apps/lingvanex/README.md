@@ -33,5 +33,6 @@ Lingvanex charges by the character translated; the dashboard sets daily and mont
 
 ## Tested
 
-Recorded exchanges from Lingvanex's documented requests and answers (`tests/`), with made-up data. Not run against a
-live Lingvanex account.
+Not run against a live account; tested against recorded exchanges.
+
+Recorded exchanges from Lingvanex's documented requests and answers (`tests/`), with made-up data.

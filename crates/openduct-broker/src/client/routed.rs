@@ -314,6 +314,42 @@ impl Routed {
         self.first().await?.delete_topic(name).await
     }
 
+    /// Sets how long `topic` keeps its records (asking the controller, when the broker first named is not it).
+    pub async fn set_retention(&mut self, topic: &str, retention_ms: i64) -> Result<(), ClientError> {
+        match self.first().await?.set_retention(topic, retention_ms).await {
+            Err(ClientError::Refused { code: 41, .. }) => {
+                self.learn(None).await?;
+                let controller = self
+                    .controller
+                    .ok_or_else(|| refused(41, "the cluster has no controller yet".to_owned()))?;
+                self.to(controller)
+                    .await?
+                    .set_retention(topic, retention_ms)
+                    .await
+            }
+            other => other,
+        }
+    }
+
+    /// Takes away the records of a partition before `offset`, at its leader: the partition's new start.
+    pub async fn delete_records_before(
+        &mut self,
+        topic: &str,
+        partition: i32,
+        offset: i64,
+    ) -> Result<i64, ClientError> {
+        let id = self.leader(topic, partition).await?;
+        let done = self
+            .to(id)
+            .await?
+            .delete_records_before(topic, partition, offset)
+            .await;
+        if let Err(e) = &done {
+            self.forget(id, e);
+        }
+        done
+    }
+
     /// How many partitions `topic` has.
     pub async fn partition_count(&mut self, topic: &str) -> Result<i32, ClientError> {
         let counted = self.first().await?.partition_count(topic).await;

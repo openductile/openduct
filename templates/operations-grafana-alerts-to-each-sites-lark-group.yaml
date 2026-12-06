@@ -1,0 +1,98 @@
+format: 2
+name: Send each site's Grafana alerts to that site's own Lark group
+description: >-
+  Every alert from Grafana goes to the Lark group of the site it is about, and to the urgent or the everyday group of
+  that site by its severity - a critical alert at the Osaka warehouse to ops-osaka-warehouse-urgent, a warning to
+  ops-osaka-warehouse-daily - with what tripped it, the reading, and a link to the graph. Each site's team sees its
+  own alerts and nobody else's, and urgent ones are not buried among the rest. An alert whose group cannot be reached
+  - a site with no group yet - goes to ops-other, saying which group it was meant for and why; a cleared alert is
+  posted where its alert went. Nothing is sent to a model. Needs: a Lark credential called lark (each group's custom
+  bot, by the name it is picked by), and a Grafana webhook contact point pointed at this workflow's address, with its
+  token as the Authorization header's credentials (scheme Bearer); each alert rule carries the labels site and
+  severity.
+category: Operations
+trigger:
+  webhook: { token: "" }
+# What a test runs on: a notification as Grafana's webhook contact point sends it.
+sample:
+  receiver: lark-sites
+  status: firing
+  orgId: 1
+  alerts:
+    - status: firing
+      labels: { alertname: Cold room temperature, site: Osaka Warehouse, severity: critical, room: cold-2 }
+      annotations:
+        summary: Cold room 2 above 8 °C for 10 minutes
+        runbook_url: https://wiki.example.com/runbooks/cold-room
+      startsAt: "2026-12-04T01:12:00Z"
+      endsAt: "0001-01-01T00:00:00Z"
+      generatorURL: https://grafana.example.com/alerting/grafana/ab12cd/view
+      fingerprint: 7e1f00aa23bc45de
+      dashboardURL: https://grafana.example.com/d/osaka
+      panelURL: https://grafana.example.com/d/osaka?viewPanel=3
+      values: { B: 9.4, C: 1 }
+  groupLabels: { alertname: Cold room temperature }
+  commonLabels: { site: Osaka Warehouse }
+  externalURL: https://grafana.example.com/
+  version: "1"
+  state: alerting
+  title: "[FIRING:1] Cold room temperature"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the group for alerts whose site has no group, the query whose value the alert is
+      # about (B in Grafana's default rule), and your time zone.
+      fallback: '{{ "ops-other" }}'
+      value_of: '{{ "B" }}'
+      zone: '{{ "Asia/Tokyo" }}'
+  - name: alerts
+    for_each:
+      items: "{{ Coalesce(value.alerts, []) }}"
+      steps:
+        - name: alert
+          set:
+            # ops-<site>-urgent for critical alerts, ops-<site>-daily for the rest.
+            group: >-
+              {{ "ops-" & regex_replace(Lower(Trim(Coalesce(item.labels.site, "unknown"))), "[^a-z0-9]+", "-") & "-" &
+              If(Lower(Coalesce(item.labels.severity, "")) = "critical", "urgent", "daily") }}
+            rule: '{{ Coalesce(item.labels.alertname, "Grafana alert") }}'
+            reading: '{{ Coalesce(get(Coalesce(item.values, {}), steps.settings.value_of), First(values(Coalesce(item.values, {})))) }}'
+        - name: message
+          set:
+            title: >-
+              {{ If(item.status = "resolved", "[CLEARED] ", If(Lower(Coalesce(item.labels.severity, "")) = "critical", "[URGENT] ", "[FIRING] ")) &
+              steps.alert.rule & " - " & Coalesce(item.labels.site, "no site") }}
+            text: >-
+              {{ Coalesce(item.annotations.summary, item.annotations.description, steps.alert.rule) & Char(10) &
+              If(IsBlank(steps.alert.reading), "", "Reading: " & fixed(steps.alert.reading, 2) & Char(10)) &
+              If(item.status = "resolved", "Cleared at " & format_time(parse_time(item.endsAt), "%Y-%m-%d %H:%M %Z", steps.settings.zone),
+              "Since " & format_time(parse_time(item.startsAt), "%Y-%m-%d %H:%M %Z", steps.settings.zone)) &
+              If(IsBlank(item.annotations.runbook_url), "", Char(10) & "What to do: " & item.annotations.runbook_url) }}
+            link: "{{ Coalesce(item.panelURL, item.dashboardURL, item.generatorURL) }}"
+        - name: posted
+          lark:
+            action: send
+            credential: lark
+            group: "{{ steps.alert.group }}"
+            title: "{{ steps.message.title }}"
+            text: "{{ steps.message.text }}"
+            link: "{{ steps.message.link }}"
+            link_text: Graph
+          retry: { attempts: 3, wait: 15s }
+          # A site with no group yet: the alert goes to the fallback group instead.
+          on_error: continue
+        - name: elsewhere
+          if:
+            when: "{{ Not(IsBlank(steps.posted.error)) }}"
+            then:
+              - name: fallback
+                lark:
+                  action: send
+                  credential: lark
+                  group: "{{ steps.settings.fallback }}"
+                  title: "{{ steps.message.title }}"
+                  text: '{{ steps.message.text & Char(10) & "(meant for " & steps.alert.group & ", which could not be reached: " & steps.posted.error & ")" }}'
+                  link: "{{ steps.message.link }}"
+                  link_text: Graph
+                retry: { attempts: 3, wait: 15s }
+                on_error: continue

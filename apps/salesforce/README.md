@@ -62,9 +62,11 @@ webhooks: polling is how the triggers learn of records.
 
 ## Tested
 
+Not run against a live account; tested against recorded exchanges.
+
 Recorded exchanges built from the REST API Developer Guide (`tests/`): each action, refusals in Salesforce's words (a
 list of a message and a code), the sandbox and server-to-server sign-ins, and both triggers (a first poll, new leads
-read in full, a contact changed again). Not run against a live Salesforce org.
+read in full, a contact changed again).
 
 ```sh
 openduct app check apps/salesforce --bar 80

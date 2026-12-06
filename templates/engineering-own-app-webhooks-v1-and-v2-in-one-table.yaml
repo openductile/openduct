@@ -1,0 +1,51 @@
+format: 2
+name: Take both the old and the new shape of your own app's webhooks into one table
+description: >-
+  While your app moves its webhooks from version 1 to version 2, both arrive at this address: each is recognised by
+  its shape - a version field of 2, or the old flat layout - and read into the same record (order, customer email,
+  amount in cents, currency, when) before it is written to PostgreSQL. Workflows and reports after it read one table
+  and never need to know which version sent it; the version is kept with each row, so you can see when the last v1
+  sender is gone. A payload that is neither is refused with a 422 and kept for a look. Nothing is sent to a model.
+  Needs: a PostgreSQL credential called app_db with an orders table (order_id unique).
+category: Engineering
+trigger:
+  webhook: { token: "" }
+# What a test runs on: a version 2 payload.
+sample:
+  version: 2
+  type: order.created
+  occurred_at: "2026-12-04T09:14:03Z"
+  data:
+    id: ord_8KQ2M4
+    customer: { email: Sam.Okafor@Example.com }
+    amount: { value: 15900, currency: GBP }
+steps:
+  - name: shape
+    set:
+      version: '{{ If(version = 2, "v2", If(And(IsBlank(data), Not(IsBlank(order_id))), "v1", "unknown")) }}'
+  - name: unknown
+    if:
+      when: '{{ steps.shape.version = "unknown" }}'
+      then:
+        - table: { name: webhooks_not_understood, action: insert, row: { at: "{{ Now() }}", body: "{{ to_json(value) }}" } }
+        - respond: { status: 422, body: { error: "neither a version 1 nor a version 2 payload" } }
+        - stop: {}
+  # Version 1: { order_id, customer_email, amount_cents, currency, created } - version 2 as in the sample.
+  - name: order
+    set:
+      id: '{{ If(steps.shape.version = "v2", data.id, order_id) }}'
+      email: '{{ Lower(Trim(If(steps.shape.version = "v2", data.customer.email, customer_email))) }}'
+      cents: '{{ If(steps.shape.version = "v2", data.amount.value, amount_cents) }}'
+      currency: '{{ Upper(If(steps.shape.version = "v2", data.amount.currency, currency)) }}'
+      at: '{{ If(steps.shape.version = "v2", occurred_at, created) }}'
+  - name: saved
+    postgres:
+      credential: app_db
+      sql: >-
+        INSERT INTO orders (order_id, email, amount_cents, currency, placed_at, payload_version)
+        VALUES (:id, :email, :cents, :currency, :at::timestamptz, :version)
+        ON CONFLICT (order_id) DO UPDATE SET email = EXCLUDED.email, amount_cents = EXCLUDED.amount_cents,
+          currency = EXCLUDED.currency, payload_version = EXCLUDED.payload_version
+      params: { id: "{{ steps.order.id }}", email: "{{ steps.order.email }}", cents: "{{ steps.order.cents }}", currency: "{{ steps.order.currency }}", at: "{{ steps.order.at }}", version: "{{ steps.shape.version }}" }
+    retry: { attempts: 3, wait: 5s }
+  - respond: { status: 200, body: { ok: true, version: "{{ steps.shape.version }}" } }

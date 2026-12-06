@@ -1,0 +1,135 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# listmonk: written by hand from its API documentation (https://listmonk.app/docs/apis/apis/, /apis/subscribers/
+# and /apis/lists/, the pages in knadh/listmonk docs/docs/content/apis, read 2026-12-04): Authorization: token
+# <api user>:<token>; answers {data}, refusals {message}; GET /api/lists (query, status, per_page all), GET
+# /api/subscribers (query: an SQL expression, list_id, page, per_page; {results, total, per_page, page}), GET, POST
+# and PATCH /api/subscribers[/{id}], PUT /api/subscribers/lists (ids, action, target_list_ids, status) and POST
+# /api/subscribers/{id}/optin.
+format: 2
+app: listmonk
+name: listmonk
+category: marketing
+description: "Your own listmonk newsletter server: lists, subscribers found by email address or a query, added (with the double opt-in email for lists that ask for it), changed, moved between lists, and sent the opt-in email again."
+docs: https://listmonk.app/docs/apis/apis/
+base_url_field: address
+sign_in:
+  - id: listmonk
+    label: "Your listmonk's address and an API user's token"
+    fields:
+      - { name: address, label: "Your listmonk's address, such as https://news.example.com" }
+      - { name: api_user, label: "The API user's name (Admin → Users, of type API)" }
+      - { name: token, label: "The API user's token", secret: true }
+    headers: { Authorization: "token {{ credential.api_user }}:{{ credential.token }}" }
+# listmonk refuses with {message}.
+error: "status >= 400 && type(value) == map && has(value.message) ? value.message : null"
+actions:
+  list_lists:
+    label: List lists
+    description: "Every list - or those whose name holds the words given - with its id, name, type (public or private), opt-in (single or double), status, tags and subscriber count."
+    method: GET
+    path: /api/lists
+    inputs:
+      - { name: query, label: "Only those whose name holds these words" }
+      - { name: status, label: "active or archived (both when empty)" }
+    query: { query: "{{ input.query }}", status: "{{ input.status }}", per_page: all }
+    items: value.data.results
+    output: { id: number, uuid: text, name: text, type: text, optin: text, status: text, tags: list, subscriber_count: number, created_at: text, updated_at: text }
+  find_subscribers:
+    label: Find subscribers
+    description: "Subscribers with an email address (any case), or matching a listmonk query - an SQL expression such as subscribers.attribs->>'city' = 'Berlin' - or on the lists given; each with their lists and whether each subscription is confirmed. Up to 1,000."
+    method: GET
+    path: /api/subscribers
+    inputs:
+      - { name: email, label: "Their email address (any case)" }
+      - { name: query, label: "Or a listmonk query, such as subscribers.name LIKE 'Ana%'" }
+      - { name: list_id, label: "Only on this list (its id)", kind: number }
+      - { name: subscription_status, label: "On that list: confirmed, unconfirmed or unsubscribed" }
+    query:
+      query: >-
+        {{ If(IsBlank(input.email), input.query, "LOWER(subscribers.email) = '" & Substitute(Lower(Trim(input.email)), "'", "''") & "'") }}
+      list_id: "{{ input.list_id }}"
+      subscription_status: "{{ input.subscription_status }}"
+      per_page: "100"
+    items: value.data.results
+    next: "value.data.page * value.data.per_page < value.data.total ? {'page': string(value.data.page + 1)} : null"
+    max_pages: 10
+    output: &subscriber { id: number, uuid: text, email: text, name: text, status: text, attribs: record, lists: list, created_at: text, updated_at: text }
+  get_subscriber:
+    label: Get a subscriber
+    description: "One subscriber by their id: email address, name, status, attributes and lists."
+    method: GET
+    path: "/api/subscribers/{{ input.subscriber_id }}"
+    inputs:
+      - &subscriber_id { name: subscriber_id, label: "The subscriber's id", kind: number, required: true }
+    result: value.data
+    output: *subscriber
+  add_subscriber:
+    label: Add a subscriber
+    description: "A new subscriber on the lists given. A list with double opt-in sends them its confirmation email, unless their subscriptions are marked confirmed. An address already there is refused (E-mail already exists)."
+    write: true
+    method: POST
+    path: /api/subscribers
+    inputs:
+      - { name: email, label: Email address, required: true }
+      - { name: name, label: Name, required: true }
+      - { name: lists, label: "The lists' ids (a list of numbers)", kind: list }
+      - { name: attribs, label: "Attributes for message templates (a record)", kind: record }
+      - { name: preconfirm, label: "Mark their subscriptions confirmed: no opt-in email", kind: boolean }
+    send:
+      email: "{{ input.email }}"
+      name: "{{ input.name }}"
+      status: enabled
+      lists: "{{ input.lists }}"
+      attribs: "{{ input.attribs }}"
+      preconfirm_subscriptions: "{{ input.preconfirm }}"
+    result: value.data
+    output: *subscriber
+  update_subscriber:
+    label: Change a subscriber
+    description: "Changes only what is given of a subscriber: email address, name, status (enabled, disabled, blocklisted) or attributes (merged with theirs); their lists stay."
+    write: true
+    method: PATCH
+    path: "/api/subscribers/{{ input.subscriber_id }}"
+    inputs:
+      - *subscriber_id
+      - { name: email, label: "Their new email address" }
+      - { name: name, label: "Their new name" }
+      - { name: status, label: "enabled, disabled or blocklisted" }
+      - { name: attribs, label: "Attributes to set (a record, merged with theirs)", kind: record }
+    send:
+      email: "{{ input.email }}"
+      name: "{{ input.name }}"
+      status: "{{ input.status }}"
+      attribs: "{{ input.attribs }}"
+    result: value.data
+    output: *subscriber
+  change_lists:
+    label: Add to or remove from lists
+    description: "Adds subscribers to lists (as confirmed, unconfirmed or unsubscribed), removes them, or unsubscribes them."
+    write: true
+    method: PUT
+    path: /api/subscribers/lists
+    inputs:
+      - { name: subscriber_ids, label: "The subscribers' ids (a list of numbers)", kind: list, required: true }
+      - { name: change, label: "add, remove or unsubscribe", required: true }
+      - { name: list_ids, label: "The lists' ids (a list of numbers)", kind: list, required: true }
+      - { name: status, label: "When adding: confirmed, unconfirmed (to confirm by email) or unsubscribed" }
+    send:
+      ids: "{{ input.subscriber_ids }}"
+      action: "{{ input.change }}"
+      target_list_ids: "{{ input.list_ids }}"
+      status: "{{ input.status }}"
+    result: "{'done': value.data == true}"
+    output: { done: boolean }
+  send_optin:
+    label: Send the opt-in email
+    description: "Sends a subscriber the confirmation email for their unconfirmed double opt-in lists."
+    write: true
+    method: POST
+    path: "/api/subscribers/{{ input.subscriber_id }}/optin"
+    inputs:
+      - *subscriber_id
+    send: "{{ {} }}"
+    result: "{'sent': value.data == true}"
+    output: { sent: boolean }

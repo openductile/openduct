@@ -1,0 +1,67 @@
+format: 2
+name: Email Metabase question results every week
+description: >-
+  Every Monday morning the saved questions you choose in your own Metabase - revenue by category, new customers, open
+  orders - are run afresh and their results land in one email: each question's name, how many rows it gave, the first
+  rows as a neat table and a link to open it in Metabase. So the people who never open Metabase still see the
+  numbers each week, and nobody has to export and paste them. A question that fails is named in the email with
+  Metabase's reason, and the others still go out. Nothing is sent to a model. Needs: a Metabase credential called
+  metabase (your Metabase's address and an API key in a group that may see the questions) and a Gmail credential
+  called gmail.
+category: Data
+trigger:
+  schedule: { every: week, on: [monday], at: "07:30", timezone: Europe/Berlin }
+# What a test runs on: the schedule's run.
+sample:
+  scheduled_at: "2026-12-07T06:30:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the questions' numbers (in their address, /question/42-...), your Metabase's
+      # address for the links, who gets the email, and how many rows of each to show.
+      questions: "{{ [42, 43] }}"
+      metabase: '{{ "https://metabase.example.com" }}'
+      to: '{{ "team@harbourbakery.example" }}'
+      rows_shown: "{{ 25 }}"
+      timezone: '{{ "Europe/Berlin" }}'
+  - name: each
+    for_each:
+      items: "{{ steps.settings.questions }}"
+      steps:
+        - name: question
+          metabase: { action: get_question, credential: metabase, question_id: "{{ item }}" }
+          retry: { attempts: 3, wait: 30s }
+          on_error: continue
+        - name: results
+          metabase: { action: run_question, credential: metabase, question_id: "{{ item }}", fresh: true }
+          retry: { attempts: 3, wait: 30s }
+          on_error: continue
+        # The rows as a table of text, each column as wide as its widest value.
+        - name: section
+          javascript: |
+            const q = steps.question || {};
+            const r = steps.results || {};
+            const name = q.name || "Question " + item;
+            const link = steps.settings.metabase.replace(/\/+$/, "") + "/question/" + item;
+            if (r.error || !Array.isArray(r.rows)) {
+              return { text: name + "\n  Not run: " + (r.error || q.error || "no answer") + "\n  " + link };
+            }
+            const show = (v) => v === null || v === undefined ? "" : typeof v === "number" && !Number.isInteger(v) ? v.toFixed(2) : String(v);
+            const head = (r.columns || []).map(show);
+            const body = r.rows.slice(0, Number(steps.settings.rows_shown)).map((row) => row.map(show));
+            const widths = head.map((h, i) => Math.min(40, Math.max(h.length, ...body.map((row) => (row[i] || "").length))));
+            const line = (cells) => cells.map((c, i) => (c.length > widths[i] ? c.slice(0, widths[i] - 1) + "~" : c).padEnd(widths[i])).join("  ").trimEnd();
+            const table = [line(head), widths.map((w) => "-".repeat(w)).join("  "), ...body.map(line)].join("\n");
+            const more = r.row_count > body.length ? "\n  ... and " + (r.row_count - body.length) + " more rows in Metabase" : "";
+            return { text: name + " - " + r.row_count + " row" + (r.row_count === 1 ? "" : "s") + "\n" + link + "\n\n" + table + more };
+  - name: emailed
+    gmail:
+      action: send_email
+      credential: gmail
+      to: "{{ steps.settings.to }}"
+      subject: '{{ "Weekly numbers from Metabase, " & format_time(Now(), "%d %B %Y", steps.settings.timezone) }}'
+      text: >-
+        {{ "This week's numbers, run fresh this morning:" & Char(10) & Char(10) &
+        Concat(steps.each, section.text, Char(10) & Char(10) & Char(10)) & Char(10) & Char(10) &
+        "Open a question for all its rows, filters and charts." }}
+    retry: { attempts: 3, wait: 30s }

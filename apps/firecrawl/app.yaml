@@ -1,0 +1,243 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Firecrawl: written by hand from Firecrawl's own API description, api-reference/v2-openapi.json of
+# https://github.com/firecrawl/firecrawl-docs at commit 129d70cc7ccbc0c2bb35017d44d4e37f06620815 (API v2, OpenAPI 3;
+# the repository names no licence, so every label and description here is in our own words), and its API
+# reference, https://docs.firecrawl.dev/api-reference/v2-introduction.
+format: 2
+app: firecrawl
+name: Firecrawl
+category: data
+description: "Web pages read as clean text, questions asked of a page, web search, whole sites crawled, and facts pulled out of pages as records."
+docs: "https://docs.firecrawl.dev/api-reference/v2-introduction"
+hosts: [api.firecrawl.dev]
+base_url: "https://api.firecrawl.dev/v2"
+sign_in:
+  - id: firecrawl
+    label: "An API key"
+    fields:
+      - { name: api_key, label: "The API key (firecrawl.dev, API Keys; it starts fc-)", secret: true }
+    headers: { Authorization: 'Bearer {{ credential.api_key }}' }
+error: "(status >= 400 || (has(value.success) && value.success == false)) && has(value.error) ? string(value.error) : null"
+default_action: read_page
+actions:
+  read_page:
+    label: "Read a web page"
+    description: "A web page as Markdown, with its title and details - or as HTML, a summary, its links or a picture of it, if asked."
+    method: POST
+    path: /scrape
+    timeout: 120
+    inputs:
+      - { name: url, label: "The page's address", required: true }
+      - name: formats
+        label: "As what, as a list: markdown (by default), summary, html, rawHtml, links, images, or a record such as {type: screenshot, fullPage: true}"
+        kind: list
+      - { name: only_main_content, label: "Leave out headers, menus and footers", kind: boolean }
+      - { name: wait_for, label: "Wait this many milliseconds for the page to settle before reading", kind: number }
+      - { name: mobile, label: "Read it as a phone would", kind: boolean }
+      - { name: max_age, label: "Take a copy read at most this many milliseconds ago, if there is one (0 reads it now)", kind: number }
+      - { name: country, label: "Read it as from this country, as a two-letter code such as US" }
+    send:
+      url: '{{ input.url }}'
+      formats: '{{ If(And(Not(IsMissing(input.formats)), (input.formats <> Blank())), If(IsBlank(input.formats), Blank(), ForAll(input.formats As f, If(IsText(f), If(IsBlank(f), Blank(), { type: f }), f))), Blank()) }}'
+      onlyMainContent: '{{ input.only_main_content }}'
+      waitFor: '{{ input.wait_for }}'
+      mobile: '{{ input.mobile }}'
+      maxAge: '{{ input.max_age }}'
+      location: { country: '{{ input.country }}' }
+    result: value.data
+    output: &page { markdown: text, summary: text, html: text, rawHtml: text, links: list, screenshot: text, metadata: record, warning: text }
+  ask_page:
+    label: "Ask a web page a question"
+    description: "Reads a page and answers one question from what it says."
+    method: POST
+    path: /scrape
+    timeout: 120
+    inputs:
+      - { name: url, label: "The page's address", required: true }
+      - { name: question, label: "The question, such as What does the Starter plan cost a month?", required: true }
+    send:
+      url: '{{ input.url }}'
+      formats: [{ type: question, question: '{{ input.question }}' }]
+    result: "{'answer': value.data.answer, 'metadata': value.data.metadata}"
+    output: { answer: text, metadata: record }
+  search:
+    label: "Search the web"
+    description: "The best pages for some words, each with its title, address and description - and its text as Markdown, if asked."
+    method: POST
+    path: /search
+    timeout: 120
+    inputs: &search_inputs
+      - { name: query, label: "What to search for", required: true }
+      - { name: limit, label: "At most this many results", kind: number }
+      - { name: read_pages, label: "Read each result's page too, as Markdown", kind: boolean }
+      - { name: include_domains, label: "Only these sites, as a list such as [example.com]", kind: list }
+      - { name: exclude_domains, label: "Never these sites, as a list", kind: list }
+      - { name: tbs, label: "Only of a stretch of time: qdr:d (the last day), qdr:w, qdr:m or qdr:y" }
+      - { name: country, label: "Results for this country, as a two-letter code such as US" }
+      - { name: location, label: "As searched from this place, such as Austin, Texas, United States" }
+    send:
+      query: '{{ input.query }}'
+      limit: '{{ input.limit }}'
+      includeDomains: '{{ input.include_domains }}'
+      excludeDomains: '{{ input.exclude_domains }}'
+      tbs: '{{ input.tbs }}'
+      country: '{{ input.country }}'
+      location: '{{ input.location }}'
+      scrapeOptions: &read_too
+        formats: '{{ If(And(Not(IsMissing(input.read_pages)), (input.read_pages = true)), [{ type: "markdown" }], Blank()) }}'
+    items: "has(value.data.web) && value.data.web != null ? value.data.web : []"
+    output: { title: text, description: text, url: text, markdown: text, metadata: record }
+  search_news:
+    label: "Search the news"
+    description: "News articles for some words, each with its title, address, first lines and date."
+    method: POST
+    path: /search
+    timeout: 120
+    inputs: *search_inputs
+    send:
+      query: '{{ input.query }}'
+      limit: '{{ input.limit }}'
+      sources: [{ type: news }]
+      includeDomains: '{{ input.include_domains }}'
+      excludeDomains: '{{ input.exclude_domains }}'
+      tbs: '{{ input.tbs }}'
+      country: '{{ input.country }}'
+      location: '{{ input.location }}'
+      scrapeOptions: *read_too
+    items: "has(value.data.news) && value.data.news != null ? value.data.news : []"
+    output: { title: text, snippet: text, url: text, date: text, imageUrl: text, position: number, markdown: text }
+  map_site:
+    label: "List a site's pages"
+    description: "The addresses of a site's pages, quickly, from its sitemap and links - those that fit some words first, if given."
+    method: POST
+    path: /map
+    timeout: 60
+    inputs:
+      - { name: url, label: "The site's address", required: true }
+      - { name: search, label: "Put the pages that fit these words first" }
+      - { name: limit, label: "At most this many addresses", kind: number }
+      - { name: include_subdomains, label: "With the site's subdomains", kind: boolean }
+      - { name: sitemap, label: "The sitemap: include, skip, or only" }
+    send:
+      url: '{{ input.url }}'
+      search: '{{ input.search }}'
+      limit: '{{ input.limit }}'
+      includeSubdomains: '{{ input.include_subdomains }}'
+      sitemap: '{{ input.sitemap }}'
+    items: value.links
+    output: { url: text, title: text, description: text }
+  start_crawl:
+    label: "Start crawling a site"
+    description: "Sets Firecrawl to follow a site's links from a starting page and read each page found; gives the crawl's id to look it up by."
+    write: true
+    method: POST
+    path: /crawl
+    inputs:
+      - { name: url, label: "The page to start from", required: true }
+      - { name: prompt, label: "What to crawl, in plain words (such as: only the blog posts of 2026)" }
+      - { name: limit, label: "Stop after this many pages", kind: number }
+      - { name: include_paths, label: "Only addresses whose path fits one of these patterns, as a list such as [blog/.*]", kind: list }
+      - { name: exclude_paths, label: "Never addresses whose path fits one of these patterns, as a list", kind: list }
+      - { name: max_discovery_depth, label: "How many links deep to go from the start", kind: number }
+      - { name: crawl_entire_domain, label: "Follow links to the site's other parts too, not only under the starting page", kind: boolean }
+      - { name: allow_subdomains, label: "Follow links to the site's subdomains", kind: boolean }
+      - { name: sitemap, label: "The sitemap: include, skip, or only" }
+      - { name: webhook_url, label: "An address Firecrawl tells as pages are read and when the crawl is done" }
+    send:
+      url: '{{ input.url }}'
+      prompt: '{{ input.prompt }}'
+      limit: '{{ input.limit }}'
+      includePaths: '{{ input.include_paths }}'
+      excludePaths: '{{ input.exclude_paths }}'
+      maxDiscoveryDepth: '{{ input.max_discovery_depth }}'
+      crawlEntireDomain: '{{ input.crawl_entire_domain }}'
+      allowSubdomains: '{{ input.allow_subdomains }}'
+      sitemap: '{{ input.sitemap }}'
+      webhook: { url: '{{ input.webhook_url }}' }
+    output: &started { success: boolean, id: text, url: text }
+  get_crawl:
+    label: "Look up a crawl"
+    description: "How a crawl is coming on - scraping, completed or failed, and how many pages of how many - with the first pages read."
+    method: GET
+    path: '/crawl/{{ input.crawl_id }}'
+    inputs:
+      - &crawl_id { name: crawl_id, label: "The crawl's id", required: true }
+    output: &job { status: text, total: number, completed: number, creditsUsed: number, expiresAt: text, next: text, data: list }
+  list_crawl_pages:
+    label: "List a crawl's pages"
+    description: "Every page a finished crawl read, each as Markdown with its title and address."
+    method: GET
+    path: '/crawl/{{ input.crawl_id }}'
+    inputs: [*crawl_id]
+    items: value.data
+    next: "value.status == 'completed' && has(value.next) && value.next != null && value.next != '' ? value.next : null"
+    max_pages: 50
+    output: { markdown: text, html: text, links: list, metadata: record }
+  cancel_crawl:
+    label: "Stop a crawl"
+    description: "Stops a crawl that is still going."
+    write: true
+    method: DELETE
+    path: '/crawl/{{ input.crawl_id }}'
+    inputs: [*crawl_id]
+    output: { status: text }
+  start_batch:
+    label: "Start reading many pages"
+    description: "Sets Firecrawl to read a list of pages at once; gives the batch's id to look it up by."
+    write: true
+    method: POST
+    path: /batch/scrape
+    inputs:
+      - { name: urls, label: "The pages' addresses, as a list", required: true, kind: list }
+      - { name: formats, label: "As what, as a list: markdown (by default), summary, html, links ...", kind: list }
+      - { name: only_main_content, label: "Leave out headers, menus and footers", kind: boolean }
+      - { name: webhook_url, label: "An address Firecrawl tells as pages are read and when the batch is done" }
+    send:
+      urls: '{{ input.urls }}'
+      formats: '{{ If(And(Not(IsMissing(input.formats)), (input.formats <> Blank())), If(IsBlank(input.formats), Blank(), ForAll(input.formats As f, If(IsText(f), If(IsBlank(f), Blank(), { type: f }), f))), Blank()) }}'
+      onlyMainContent: '{{ input.only_main_content }}'
+      webhook: { url: '{{ input.webhook_url }}' }
+    output: { success: boolean, id: text, url: text, invalidURLs: list }
+  get_batch:
+    label: "Look up a batch of pages"
+    description: "How a batch is coming on, with the pages read so far."
+    method: GET
+    path: '/batch/scrape/{{ input.batch_id }}'
+    inputs:
+      - { name: batch_id, label: "The batch's id", required: true }
+    output: *job
+  start_extract:
+    label: "Start pulling facts out of pages"
+    description: "Sets Firecrawl to read some pages (or a whole site, with /* after its address) and fill in a record: what a prompt asks for, in the shape a schema gives."
+    write: true
+    method: POST
+    path: /extract
+    inputs:
+      - { name: urls, label: "The pages' addresses, as a list; https://example.com/* for a whole site", required: true, kind: list }
+      - { name: prompt, label: "What to pull out, in plain words (such as: each plan's name and monthly price)" }
+      - { name: schema, label: "The shape of the record wanted, as a JSON Schema record", kind: record }
+      - { name: enable_web_search, label: "Look beyond the given pages for what is missing", kind: boolean }
+      - { name: show_sources, label: "Say which pages each fact came from", kind: boolean }
+    send:
+      urls: '{{ input.urls }}'
+      prompt: '{{ input.prompt }}'
+      schema: '{{ input.schema }}'
+      enableWebSearch: '{{ input.enable_web_search }}'
+      showSources: '{{ input.show_sources }}'
+    output: { success: boolean, id: text, invalidURLs: list }
+  get_extract:
+    label: "Look up facts pulled out"
+    description: "How an extraction is coming on (processing, completed, failed or cancelled) and, once completed, the record it filled in."
+    method: GET
+    path: '/extract/{{ input.extract_id }}'
+    inputs:
+      - { name: extract_id, label: "The extraction's id", required: true }
+    output: { success: boolean, status: text, data: record, expiresAt: text, tokensUsed: number }
+  get_credits:
+    label: "Look up credits"
+    description: "The credits the team has left, its plan's credits, and the billing period."
+    method: GET
+    path: /team/credit-usage
+    result: value.data
+    output: { remainingCredits: number, planCredits: number, billingPeriodStart: text, billingPeriodEnd: text }

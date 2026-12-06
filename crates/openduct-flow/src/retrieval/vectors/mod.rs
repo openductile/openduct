@@ -33,7 +33,7 @@ mod filter;
 mod http;
 mod memory;
 mod milvus;
-mod mongo;
+pub(crate) mod mongo; // its client also keeps agents' memories
 mod pinecone;
 mod qdrant;
 pub(crate) mod read;

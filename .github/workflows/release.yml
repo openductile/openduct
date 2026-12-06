@@ -8,6 +8,10 @@
 # Nothing is built until a maintainer approves the run (the `release` environment). Every package and the image get
 # a signed record of how they were built (build provenance) and signed bills of materials (SBOMs) for the programs and
 # the studio's page, both kept by GitHub (`gh attestation verify`, docs/security.md); the SBOMs are release files too.
+#
+# The release's text is a file of the tagged tree, docs/releases/<tag>.md: written and reviewed with the code, and
+# checked to be there before anything is built. A release cannot be changed once it is published, so its text is
+# never GitHub's generated list of pull requests.
 
 name: Release
 
@@ -27,6 +31,12 @@ jobs:
     runs-on: ubuntu-latest
     environment: release
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: The release's notes are in the tagged tree
+        run: |
+          notes="docs/releases/${GITHUB_REF_NAME}.md"
+          test -s "$notes" || { echo "::error::$notes is missing or empty: a release is published with its notes"; exit 1; }
+          grep -q "^# OpenDuct ${GITHUB_REF_NAME#v}\$" "$notes" || { echo "::error::$notes does not begin with '# OpenDuct ${GITHUB_REF_NAME#v}'"; exit 1; }
       - run: echo "Release $GITHUB_REF_NAME approved"
 
   program:
@@ -63,7 +73,7 @@ jobs:
           out=target/release
           if [ "$RUNNER_OS" = Linux ]; then out="target/${{ matrix.target }}/release"; fi
           mkdir -p "$name/licenses"
-          cp "$out/openduct" "$out/openduct-python" LICENSE README.md "$name/"
+          cp "$out/openduct" "$out/openduct-python" LICENSE NOTICE README.md "$name/"
           cp -R licenses/openduct-python "$name/licenses/"
           tar -czf "$name.tar.gz" "$name"
           shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256"
@@ -87,14 +97,19 @@ jobs:
       packages: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # Two images: the full one, with Python and Node.js for code steps that run on them, and -slim without them
+      # (the Dockerfile's slim stage, built from the same layers).
       - name: Built and pushed
         env:
           TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ARCH: ${{ matrix.arch }}
         run: |
           image="ghcr.io/${GITHUB_REPOSITORY,,}"
           echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
-          docker build --build-arg JOBS=4 -t "$image:${GITHUB_REF_NAME}-${{ matrix.arch }}" .
-          docker push "$image:${GITHUB_REF_NAME}-${{ matrix.arch }}"
+          docker build --build-arg JOBS=4 -t "$image:${GITHUB_REF_NAME}-$ARCH" .
+          docker build --build-arg JOBS=4 --target slim -t "$image:${GITHUB_REF_NAME}-$ARCH-slim" .
+          docker push "$image:${GITHUB_REF_NAME}-$ARCH"
+          docker push "$image:${GITHUB_REF_NAME}-$ARCH-slim"
 
   sbom:
     name: The bills of materials
@@ -132,20 +147,26 @@ jobs:
       artifact-metadata: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: One image for both architectures, as the version and as latest
+      - name: One image for both architectures, as the version and as latest (and each -slim)
         id: image
         env:
           TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           image="ghcr.io/${GITHUB_REPOSITORY,,}"
           echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
-          for tag in "$GITHUB_REF_NAME" latest; do
-            docker buildx imagetools create -t "$image:$tag" \
-              "$image:${GITHUB_REF_NAME}-amd64" "$image:${GITHUB_REF_NAME}-arm64"
+          for slim in "" "-slim"; do
+            for tag in "$GITHUB_REF_NAME" latest; do
+              docker buildx imagetools create -t "$image:$tag$slim" \
+                "$image:${GITHUB_REF_NAME}-amd64$slim" "$image:${GITHUB_REF_NAME}-arm64$slim"
+            done
           done
           digest=$(docker buildx imagetools inspect "$image:$GITHUB_REF_NAME" --format '{{json .Manifest}}' | jq -r .digest)
-          echo "name=$image" >> "$GITHUB_OUTPUT"
-          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          slim_digest=$(docker buildx imagetools inspect "$image:$GITHUB_REF_NAME-slim" --format '{{json .Manifest}}' | jq -r .digest)
+          {
+            echo "name=$image"
+            echo "digest=$digest"
+            echo "slim_digest=$slim_digest"
+          } >> "$GITHUB_OUTPUT"
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: program-*
@@ -188,10 +209,24 @@ jobs:
           subject-digest: ${{ steps.image.outputs.digest }}
           sbom-path: release/openduct-${{ github.ref_name }}.sbom.cdx.json
           push-to-registry: true
+      - name: How the slim image was built
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ steps.image.outputs.name }}
+          subject-digest: ${{ steps.image.outputs.slim_digest }}
+          push-to-registry: true
+      - name: What is in the slim image
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ steps.image.outputs.name }}
+          subject-digest: ${{ steps.image.outputs.slim_digest }}
+          sbom-path: release/openduct-${{ github.ref_name }}.sbom.cdx.json
+          push-to-registry: true
       # Releases cannot change once published (immutable releases): every file goes on a draft, then it is published.
       - name: The release, with the programs and their bills of materials
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh release create "$GITHUB_REF_NAME" release/* --draft --title "$GITHUB_REF_NAME" --generate-notes --verify-tag
+          gh release create "$GITHUB_REF_NAME" release/* --draft --title "$GITHUB_REF_NAME" \
+            --notes-file "docs/releases/${GITHUB_REF_NAME}.md" --verify-tag
           gh release edit "$GITHUB_REF_NAME" --draft=false

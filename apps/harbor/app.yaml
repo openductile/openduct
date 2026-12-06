@@ -1,0 +1,121 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Harbor: written by hand from Harbor's API v2.0 description, the swagger.yaml in its repository
+# (https://github.com/goharbor/harbor/blob/main/api/v2.0/swagger.yaml, read 2026-12-04): HTTP basic sign-in (a user or
+# a robot account), basePath /api/v2.0, GET /projects, GET /projects/{project_name}/repositories, GET and POST
+# /projects/{project_name}/repositories/{repository_name}/artifacts[/{reference}[/scan]] (with_scan_overview,
+# with_tag, q, page and page_size up to 100; a repository name with a slash encoded twice), and the {errors: [{code,
+# message}]} refusals. The webhook's events and body are from "Configure Webhooks"
+# (https://goharbor.io/docs/2.13.0/working-with-projects/project-configuration/configure-webhooks/, read 2026-12-04);
+# its Auth Header is sent as the Authorization header (src/pkg/notifier/handler/notification/http_handler.go).
+format: 2
+app: harbor
+name: Harbor
+category: developer
+description: "Your own Harbor container registry: projects, repositories and images with their vulnerability scan results, a scan started, and a run for each push or finished scan."
+docs: https://github.com/goharbor/harbor/blob/main/api/v2.0/swagger.yaml
+base_url_field: address
+sign_in:
+  - id: harbor
+    label: "Your Harbor's address, and a user or robot account"
+    fields:
+      - { name: address, label: "Your Harbor's address, such as https://registry.example.com" }
+      - { name: username, label: "User name (a robot account's is like robot$ci-reader)" }
+      - { name: password, label: "Password (a robot account's secret)", secret: true }
+      - { name: webhook_token, label: "A token of your choice for webhooks, entered as the webhook's Auth Header", secret: true, optional: true }
+    basic: { username: "{{ credential.username }}", password: "{{ credential.password }}" }
+# Harbor refuses with {errors: [{code, message}]}.
+error: >-
+  status < 400 ? null
+  : (type(value) == map && has(value.errors) && size(value.errors) > 0 ? value.errors.map(e, e.message).join('; ') : null)
+actions:
+  list_projects:
+    label: List projects
+    description: "The projects you can see - all, or those whose name holds the words given - each with its id, name, owner, whether it is public and how many repositories it holds; up to 1,000."
+    method: GET
+    path: /api/v2.0/projects
+    inputs:
+      - { name: name, label: "Only projects whose name holds this" }
+    query: { name: "{{ input.name }}", page_size: "100", with_detail: "true" }
+    items: value
+    next: "size(value) < 100 ? null : {'page': string((page == null ? 1 : int(page.page)) + 1)}"
+    max_pages: 10
+    output: { project_id: number, name: text, owner_name: text, repo_count: number, creation_time: text, update_time: text, metadata: record }
+  list_repositories:
+    label: List a project's repositories
+    description: "The repositories (images) of one project, most recently changed first, each with its full name (project/name), how many artifacts it holds and how often it was pulled; up to 1,000."
+    method: GET
+    path: "/api/v2.0/projects/{{ input.project }}/repositories"
+    inputs:
+      - &project { name: project, label: "The project's name, such as library", required: true }
+      - { name: name, label: "Only repositories whose name holds this" }
+    query: { q: '{{ If(IsBlank(input.name), Blank(), "name=~" & input.name) }}', sort: "-update_time", page_size: "100" }
+    items: value
+    next: "size(value) < 100 ? null : {'page': string((page == null ? 1 : int(page.page)) + 1)}"
+    max_pages: 10
+    output: { id: number, project_id: number, name: text, description: text, artifact_count: number, pull_count: number, creation_time: text, update_time: text }
+  list_artifacts:
+    label: List a repository's images
+    description: >-
+      The artifacts (image versions) of one repository, newest push first, each with its digest, tags, size, push and
+      pull times and its vulnerability scan overview: the scan's status, the worst severity and how many
+      vulnerabilities of each severity (Critical, High, Medium, Low) were found; only tagged ones when asked; up to 1,000.
+    method: GET
+    path: '/api/v2.0/projects/{{ input.project }}/repositories/{{ Substitute(regex_replace(Text(input.repository), "^" & input.project & "/", ""), "/", "%252F") }}/artifacts'
+    inputs:
+      - *project
+      - &repository { name: repository, label: "The repository's name, with or without the project's before it (library/nginx or nginx)", required: true }
+      - { name: tagged_only, label: "Only artifacts with a tag", kind: boolean }
+    query:
+      with_scan_overview: "true"
+      with_tag: "true"
+      q: '{{ If(input.tagged_only, "tags=*", Blank()) }}'
+      sort: "-push_time"
+      page_size: "100"
+    items: value
+    next: "size(value) < 100 ? null : {'page': string((page == null ? 1 : int(page.page)) + 1)}"
+    max_pages: 10
+    output: &artifact { id: number, type: text, digest: text, repository_name: text, project_id: number, size: number, push_time: text, pull_time: text, tags: list, labels: list, scan_overview: record }
+  get_artifact:
+    label: Get an image
+    description: "One artifact by its tag or digest: its digest, tags, size, push and pull times and its vulnerability scan overview."
+    method: GET
+    path: '/api/v2.0/projects/{{ input.project }}/repositories/{{ Substitute(regex_replace(Text(input.repository), "^" & input.project & "/", ""), "/", "%252F") }}/artifacts/{{ input.reference }}'
+    inputs:
+      - *project
+      - *repository
+      - &reference { name: reference, label: "Its tag (such as 1.4.2) or digest (sha256:...)", required: true }
+    query: { with_scan_overview: "true", with_tag: "true" }
+    output: *artifact
+  scan_artifact:
+    label: Scan an image
+    description: "Starts a vulnerability scan of one artifact with the project's scanner; the result comes later (a finished scan's webhook, or Get an image)."
+    write: true
+    method: POST
+    path: '/api/v2.0/projects/{{ input.project }}/repositories/{{ Substitute(regex_replace(Text(input.repository), "^" & input.project & "/", ""), "/", "%252F") }}/artifacts/{{ input.reference }}/scan'
+    inputs:
+      - *project
+      - *repository
+      - *reference
+    send: { scan_type: vulnerability }
+    result: "{'started': status == 202}"
+    output: { started: boolean }
+triggers:
+  event:
+    label: An image pushed or scanned
+    description: >-
+      Each event a project's webhook sends - by default an artifact pushed (PUSH_ARTIFACT) and a scan finished
+      (SCANNING_COMPLETED); others when named. A run gets type, occur_at, operator and event_data: resources (each
+      with digest, tag, resource_url and, for a scan, scan_overview) and repository (name, namespace, repo_full_name).
+    inputs:
+      - { name: events, label: "Which, separated by commas: PUSH_ARTIFACT, SCANNING_COMPLETED, SCANNING_FAILED, DELETE_ARTIFACT, QUOTA_WARNING...", description: "PUSH_ARTIFACT,SCANNING_COMPLETED when empty" }
+    webhook:
+      # Harbor signs nothing: it sends the webhook's Auth Header as the Authorization header, which must be the token.
+      signature: { header: authorization, algorithm: token }
+      secret: webhook_token
+      id: "value.type + ':' + string(value.occur_at) + ':' + (has(value.event_data.resources) && size(value.event_data.resources) > 0 ? value.event_data.resources[0].digest : '')"
+      only: "has(value.type) && value.type in (input.events == null ? ['PUSH_ARTIFACT', 'SCANNING_COMPLETED'] : input.events.split(',').map(e, e.trim()))"
+      setup: >-
+        In Harbor, the project → Webhooks → New webhook: notify type http, payload format Default, this address as the
+        Endpoint URL, the credential's webhook token as the Auth Header, and the events (Artifact pushed and Scanning
+        finished, or those you named).

@@ -1,0 +1,85 @@
+format: 2
+name: Text the operator when a LoRaWAN tank level from ChirpStack runs low
+description: >-
+  Each reading your LoRaWAN tank-level sensors send through ChirpStack is turned into a percentage of the tank, and
+  the first time a tank falls under 20% the operator gets a text message: the site, the tank, the level and, from
+  the last readings, about how many hours are left at the rate it is going down. A tank is not texted about again
+  until it has been filled above 30%, so a sensor sending every ten minutes does not send ten texts an hour. Sensors
+  that measure the distance down to the surface (most ultrasonic ones) are worked out from the tank's height.
+  Nothing is sent to a model. Needs: a pipeline from ChirpStack's MQTT integration (topic
+  application/<application id>/device/+/event/up) into the lorawan.tanks topic (see the MQTT connector), a codec in
+  the device profile that gives the reading in millimetres, and a Twilio credential called twilio.
+category: Operations
+trigger:
+  # Each uplink as the pipeline from ChirpStack's MQTT integration writes it.
+  topic: { name: lorawan.tanks }
+# What a test runs on: an uplink event as ChirpStack publishes it, decoded by the device profile's codec.
+sample:
+  deduplicationId: 3ac7e3c4-4401-4b8d-9386-a5c902f9202d
+  time: "2026-12-04T05:12:31.918Z"
+  deviceInfo:
+    tenantName: Harbour Fuels
+    applicationName: tank-monitoring
+    deviceProfileName: Ultrasonic level sensor
+    deviceName: tank-diesel-2
+    devEui: a840417eb1866c2f
+    tags: { site: Dock road depot }
+  fCnt: 4182
+  fPort: 2
+  data: AXwOxg==
+  object: { distance_mm: 1650, battery: 3.58 }
+steps:
+  - name: settings
+    set:
+      # Change these to your own: each tank's height and what its sensor gives.
+      tanks: >-
+        {{ [{ device: "tank-diesel-2", name: "Diesel tank 2", height_mm: 2000, field: "distance_mm", reads_distance: true },
+            { device: "tank-water-1", name: "Water tank 1", height_mm: 3000, field: "level_mm", reads_distance: false }] }}
+      low_percent: "{{ 20 }}"
+      refilled_percent: "{{ 30 }}"
+      operator_phone: '{{ "+4915100000000" }}'
+      from_number: '{{ "+4915200000000" }}'
+  - name: tank
+    set:
+      is: "{{ First(Filter(steps.settings.tanks As t, t.device = deviceInfo.deviceName)) }}"
+  - where: "{{ Not(IsBlank(steps.tank.is)) }}"
+  - name: level
+    set:
+      mm: >-
+        {{ If(steps.tank.is.reads_distance, steps.tank.is.height_mm - get(object, steps.tank.is.field), get(object, steps.tank.is.field)) }}
+  - name: percent
+    set:
+      now: "{{ Max(0, Min(100, Round(steps.level.mm / steps.tank.is.height_mm * 100, 0))) }}"
+  - name: watch
+    javascript:
+      state: true
+      code: |
+        // Each tank's readings of the last 12 hours, and whether it has been texted about, kept between runs.
+        const all = (state && state.tanks) || {};
+        const key = value.deviceInfo.deviceName;
+        const t = all[key] || { readings: [], told: false };
+        const at = Date.parse(value.time);
+        const pct = steps.percent.now;
+        t.readings = t.readings.filter((r) => at - r.at <= 12 * 3600000 && r.at < at).concat([{ at, pct }]);
+        // Hours left at the rate it fell since the oldest reading kept.
+        const first = t.readings[0];
+        const hours = (at - first.at) / 3600000;
+        const rate = hours > 0.5 ? (first.pct - pct) / hours : 0;
+        const hours_left = rate > 0 ? Math.round(pct / rate) : null;
+        let alert = false;
+        if (pct < steps.settings.low_percent && !t.told) { alert = true; t.told = true; }
+        if (pct >= steps.settings.refilled_percent) t.told = false;
+        all[key] = t;
+        state.tanks = all;
+        return { alert, hours_left };
+  - where: "{{ steps.watch.alert }}"
+  - name: texted
+    twilio:
+      action: send_sms
+      credential: twilio
+      to: "{{ steps.settings.operator_phone }}"
+      from: "{{ steps.settings.from_number }}"
+      text: >-
+        {{ steps.tank.is.name & " at " & Coalesce(deviceInfo.tags.site, deviceInfo.applicationName) & " is at " & steps.percent.now & "%" &
+        If(IsBlank(steps.watch.hours_left), ".", " - about " & steps.watch.hours_left & " hours left at the current rate.") }}
+    retry: { attempts: 3, wait: 30s }

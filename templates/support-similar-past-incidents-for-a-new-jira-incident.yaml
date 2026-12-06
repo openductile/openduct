@@ -1,0 +1,103 @@
+format: 2
+name: Find similar past incidents when a new one opens
+description: >-
+  Run it with a new incident's key from your Jira Service Management project (by hand, or from a Jira automation
+  rule that calls it): the incidents resolved since the last run are first added to a searchable history - each with
+  its summary, what caused it and how it was fixed (your cause field, else its resolution, and its last comment) -
+  then the three past incidents closest in meaning to the new one are found and put on it as a comment: their keys,
+  links, causes and fixes, so whoever picks it up starts from what worked before. Only incidents' summaries,
+  descriptions, causes and fixes - with email addresses and phone numbers hidden - go to the model that turns text
+  into vectors; no model writes anything. Needs: a Jira credential called jira, a PostgreSQL credential with pgvector
+  called incidents_db (the table is made on the first run), and an AI credential called model that makes embeddings.
+category: Support
+trigger: manual
+# What a test runs on: the input a run by hand is given.
+sample:
+  incident: OPS-412
+steps:
+  - name: settings
+    set:
+      # Change these to your own: your site's name, the service project, its incident type, and the field your
+      # team writes the root cause in (customfield_..., empty when there is none).
+      site: '{{ "harbourworks" }}'
+      project: '{{ "OPS" }}'
+      issue_type: '{{ "Incident" }}'
+      cause_field: '{{ "" }}'
+  - name: since
+    state: { get: [indexed_until] }
+  - name: now
+    set:
+      at: "{{ Now() }}"
+  - name: resolved
+    jira:
+      action: find_issues
+      credential: jira
+      jql: >-
+        {{ "project = """ & steps.settings.project & """ AND issuetype = """ & steps.settings.issue_type & """ AND statusCategory = Done AND resolved >= " &
+        If(IsBlank(steps.since.indexed_until), "-365d", """" & format_time(add_time(steps.since.indexed_until, -1, "hours"), "%Y-%m-%d %H:%M") & """") &
+        " ORDER BY resolved ASC" }}
+      fields: '{{ "summary,description,resolution,resolutiondate,comment" & If(IsBlank(steps.settings.cause_field), "", "," & steps.settings.cause_field) }}'
+    retry: { attempts: 3, wait: 30s }
+  # Each resolved incident as one piece: what happened, its cause and its fix, with addresses and phone numbers hidden.
+  - name: history
+    javascript: |
+      const mask = (t) => String(t || "").replace(/[\w.+-]+@[\w-]+(\.[\w-]+)+/g, "[email]").replace(/\+?\d[\d ()\/-]{7,}\d/g, "[phone]");
+      const adf = (n) => !n ? "" : typeof n === "string" ? n : n.type === "text" ? n.text : (n.content || []).map(adf).join(n.type === "paragraph" || n.type === "listItem" ? "\n" : "");
+      const cf = steps.settings.cause_field;
+      return (steps.resolved || []).filter((i) => i.key && (i.fields || {}).summary).map((i) => {
+        const f = i.fields || {};
+        const comments = ((f.comment || {}).comments || []);
+        const cause = mask(cf && f[cf] ? (typeof f[cf] === "object" ? adf(f[cf]) || f[cf].value || "" : f[cf]) : (f.resolution || {}).name || "").slice(0, 500);
+        const fix = mask(comments.length ? adf(comments[comments.length - 1].body) : "").slice(0, 800);
+        return { id: i.key, source: i.key, position: 0,
+          text: mask((f.summary || "") + "\n" + adf(f.description).slice(0, 1500) + "\nCause: " + cause + "\nFix: " + fix),
+          metadata: { number: i.key, summary: f.summary || "", cause, fix, resolved: f.resolutiondate || "" } };
+      });
+  - name: kept
+    if:
+      when: "{{ CountRows(steps.history) > 0 }}"
+      then:
+        - name: added
+          vector_store:
+            action: add
+            credential: incidents_db
+            table: incident_history
+            create: true
+            embed_with: model
+            pieces: "{{ steps.history }}"
+          retry: { attempts: 2, wait: 30s }
+  - name: remember
+    state: { set: { indexed_until: "{{ steps.now.at }}" } }
+  - name: incident
+    jira: { action: get_issue, credential: jira, issue: "{{ value.incident }}", fields: "summary,description" }
+    retry: { attempts: 3, wait: 30s }
+  - name: about
+    javascript: |
+      const adf = (n) => !n ? "" : typeof n === "string" ? n : n.type === "text" ? n.text : (n.content || []).map(adf).join(n.type === "paragraph" ? "\n" : "");
+      const f = (steps.incident || {}).fields || {};
+      return { text: ((f.summary || "") + "\n" + adf(f.description).slice(0, 1500)).replace(/[\w.+-]+@[\w-]+(\.[\w-]+)+/g, "[email]").replace(/\+?\d[\d ()\/-]{7,}\d/g, "[phone]") };
+  - where: "{{ Len(Trim(steps.about.text)) > 3 }}"
+  - name: near
+    vector_store:
+      action: search
+      credential: incidents_db
+      table: incident_history
+      embed_with: model
+      query: "{{ steps.about.text }}"
+      top_k: 4
+      min_score: 0.3
+    retry: { attempts: 2, wait: 30s }
+  - name: similar
+    set:
+      list: '{{ FirstN(ForAll(Filter(Coalesce(steps.near.matches, []), metadata.number <> value.incident) As m, m.metadata), 3) }}'
+  - where: "{{ CountRows(steps.similar.list) > 0 }}"
+  - name: commented
+    jira:
+      action: comment_on_issue
+      credential: jira
+      issue: "{{ value.incident }}"
+      text: >-
+        {{ "Similar incidents resolved before:" & Char(10) &
+        Concat(steps.similar.list As s, s.number & ": " & Coalesce(s.cause, "cause not written down") & " - " & s.summary & Char(10) &
+        "   Fix: " & If(IsBlank(s.fix), "see the incident", Left(s.fix, 300)) & Char(10) & "   https://" & steps.settings.site & ".atlassian.net/browse/" & s.number, Char(10)) }}
+    retry: { attempts: 3, wait: 30s }

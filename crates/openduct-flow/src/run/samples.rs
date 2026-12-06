@@ -39,14 +39,14 @@ pub(crate) fn http_sample(v: Option<&Json>, at: &str) -> Result<Option<Json>, St
 }
 
 /// The request a test run did not send, when `answer` is a test run's answer for one.
-fn not_sent(answer: &Value) -> Option<Value> {
+pub(super) fn not_sent(answer: &Value) -> Option<Value> {
     let Value::Record(r) = answer else { return None };
     let test = r.get("test").map(crate::template::as_text)?;
     (test == "not sent").then(|| r.get("request").cloned().unwrap_or(Value::Null))
 }
 
 /// `sample` as the step's result, its record saying so, with the request it would have sent.
-fn noted(sample: Value, request: Value) -> Done {
+pub(super) fn noted(sample: Value, request: Value) -> Done {
     let mut note = Record::new();
     note.insert("sample".to_owned(), Value::text(SAMPLE));
     note.insert("request".to_owned(), request);
@@ -55,7 +55,7 @@ fn noted(sample: Value, request: Value) -> Done {
 
 /// An app's action: in a test run, its recorded example in place of what it would have sent.
 pub(super) async fn app(run: &Run<'_>, d: &Defined, env: &Env<'_>) -> Result<Done, String> {
-    let answer = super::defined::run(run.effects, d, env).await?;
+    let answer = super::defined::run(run.effects, &run.files, d, env).await?;
     if run.effects.samples()
         && let Some(request) = not_sent(&answer)
     {
@@ -64,7 +64,27 @@ pub(super) async fn app(run: &Run<'_>, d: &Defined, env: &Env<'_>) -> Result<Don
             .credential(&d.credential)
             .map(|c| c.kind)
             .unwrap_or_default();
-        if let Some(example) = crate::app_files::example(d.app, &d.action, &kind) {
+        // The step's inputs as they were worked out: the recording made with the most alike answers it.
+        let inputs = super::defined::inputs(d, env)
+            .ok()
+            .and_then(|v| serde_json::from_str(&v.to_json()).ok())
+            .unwrap_or(serde_json::Value::Null);
+        if let Some(example) = crate::app_files::example(d.app, &d.action, &kind, &inputs) {
+            let is_file = d.app.action(Some(&d.action)).is_some_and(|(_, a)| a.file);
+            if is_file {
+                // A file's example is a small file of its name and type, for the steps after it to read.
+                let text = |k: &str| {
+                    example
+                        .get(k)
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("sample")
+                        .to_owned()
+                };
+                let (name, kind) = (text("name"), text("type"));
+                let bytes = format!("(a sample {kind} file: {name})").into_bytes();
+                let file = run.files.make(run.effects, &name, &kind, bytes).await?;
+                return Ok(noted(file, request));
+            }
             return Ok(noted(Value::from_json(&example), request));
         }
     }

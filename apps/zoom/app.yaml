@@ -1,11 +1,12 @@
 # Copyright 2026 Ductile AI, Inc
 # SPDX-License-Identifier: Apache-2.0
+format: 2
 app: zoom
 name: Zoom
 category: scheduling
 description: Zoom meetings scheduled, changed and cancelled, people registered for them, and their recordings, attendees and summaries after.
 docs: https://developers.zoom.us/docs/api/meetings/
-hosts: [api.zoom.us]
+hosts: [api.zoom.us, zoom.us, "*.zoom.us"]
 base_url: https://api.zoom.us/v2
 sign_in:
   - id: zoom
@@ -14,6 +15,23 @@ sign_in:
       authorize: https://zoom.us/oauth/authorize
       token: https://zoom.us/oauth/token
       client_auth: basic
+    headers:
+      Authorization: "Bearer {{ credential.access_token }}"
+  # A Server-to-Server OAuth app: the account's id, with the app's client id and secret, is traded for a token of an
+  # hour, asked for again as it runs out.
+  - id: zoom_server
+    label: A Server-to-Server OAuth app (the whole account)
+    fields:
+      - { name: account_id, label: "The account ID (the app's App Credentials page)" }
+      - { name: client_id, label: The client ID }
+      - { name: client_secret, label: The client secret, secret: true }
+    login:
+      url: https://zoom.us/oauth/token
+      body: none
+      query: { grant_type: account_credentials, account_id: "{{ credential.account_id }}" }
+      basic: { username: "{{ credential.client_id }}", password: "{{ credential.client_secret }}" }
+      token: value.access_token
+      expires_in: value.expires_in
     headers:
       Authorization: "Bearer {{ credential.access_token }}"
 error: "has(value.message) ? value.message : null"
@@ -49,8 +67,8 @@ actions:
       settings:
         waiting_room: "{{ input.waiting_room }}"
         join_before_host: "{{ input.join_before_host }}"
-        approval_type: "{{ input.registration == 'auto' ? 0 : (input.registration == 'manual' ? 1 : null) }}"
-        auto_recording: "{{ input.record_to_cloud == true ? 'cloud' : null }}"
+        approval_type: '{{ If(IsMissing(input.registration), Blank(), If((input.registration = "auto"), 0, If(IsMissing(input.registration), Blank(), If((input.registration = "manual"), 1, Blank())))) }}'
+        auto_recording: '{{ If(IsMissing(input.record_to_cloud), Blank(), If((input.record_to_cloud = true), "cloud", Blank())) }}'
     output: &meeting { id: number, uuid: text, topic: text, start_time: text, timezone: text, duration: number, agenda: text, join_url: text, start_url: text, password: text, registration_url: text, host_id: text, settings: record }
   list_meetings:
     label: List meetings
@@ -69,7 +87,7 @@ actions:
     label: Get a meeting
     description: A meeting's topic, time, links, passcode, settings and - for a repeating one - its occurrences.
     method: GET
-    path: "/meetings/{{ string(input.meeting_id).replace(' ', '') }}"
+    path: '/meetings/{{ If(IsBlank(input.meeting_id), Blank(), Substitute(Text(input.meeting_id), " ", "")) }}'
     inputs:
       - { name: meeting_id, label: "The meeting's id (its number)", required: true }
     output: *meeting
@@ -78,7 +96,7 @@ actions:
     description: A meeting's topic, time, length, agenda or passcode; what is left empty stays.
     write: true
     method: PATCH
-    path: "/meetings/{{ string(input.meeting_id).replace(' ', '') }}"
+    path: '/meetings/{{ If(IsBlank(input.meeting_id), Blank(), Substitute(Text(input.meeting_id), " ", "")) }}'
     inputs:
       - { name: meeting_id, label: "The meeting's id (its number)", required: true }
       - { name: topic, label: "Its new topic" }
@@ -101,7 +119,7 @@ actions:
     description: A meeting deleted; Zoom can tell the people registered for it.
     write: true
     method: DELETE
-    path: "/meetings/{{ string(input.meeting_id).replace(' ', '') }}"
+    path: '/meetings/{{ If(IsBlank(input.meeting_id), Blank(), Substitute(Text(input.meeting_id), " ", "")) }}'
     inputs:
       - { name: meeting_id, label: "The meeting's id (its number)", required: true }
       - { name: tell_registrants, label: "Email the people registered that it is cancelled", kind: boolean }
@@ -115,7 +133,7 @@ actions:
       each one first).
     write: true
     method: POST
-    path: "/meetings/{{ string(input.meeting_id).replace(' ', '') }}/registrants"
+    path: '/meetings/{{ If(IsBlank(input.meeting_id), Blank(), Substitute(Text(input.meeting_id), " ", "")) }}/registrants'
     inputs:
       - { name: meeting_id, label: "The meeting's id (its number)", required: true }
       - { name: email, label: "Their email address", required: true }
@@ -136,7 +154,7 @@ actions:
     label: List a meeting's registrants
     description: The people registered for a meeting - approved, waiting, or turned down; every page.
     method: GET
-    path: "/meetings/{{ string(input.meeting_id).replace(' ', '') }}/registrants"
+    path: '/meetings/{{ If(IsBlank(input.meeting_id), Blank(), Substitute(Text(input.meeting_id), " ", "")) }}/registrants'
     inputs:
       - { name: meeting_id, label: "The meeting's id (its number)", required: true }
       - { name: status, label: "approved, pending or denied (approved when empty)" }
@@ -150,7 +168,7 @@ actions:
       Who joined a meeting that has ended, when they joined and left, and for how long; every page. Zoom gives this to
       paid accounts.
     method: GET
-    path: "/past_meetings/{{ string(input.meeting_id).replace(' ', '') }}/participants"
+    path: '/past_meetings/{{ If(IsBlank(input.meeting_id), Blank(), Substitute(Text(input.meeting_id), " ", "")) }}/participants'
     inputs:
       - { name: meeting_id, label: "The meeting's id (its number), or one meeting's UUID", required: true }
     query: { page_size: "300" }
@@ -175,17 +193,31 @@ actions:
     label: Get a meeting's recordings
     description: One meeting's cloud recording files - video, audio, chat, transcript - with their download and play links.
     method: GET
-    path: "/meetings/{{ string(input.meeting_id).replace(' ', '') }}/recordings"
+    path: '/meetings/{{ If(IsBlank(input.meeting_id), Blank(), Substitute(Text(input.meeting_id), " ", "")) }}/recordings'
     inputs:
       - { name: meeting_id, label: "The meeting's id (its number), or one meeting's UUID", required: true }
     output: *recording
+  download_recording:
+    label: Download a recording file
+    description: >-
+      One file of a cloud recording - its transcript, chat, audio or video - by its download link (a recording file's
+      download_url), as a file of the run, with the person's Zoom token. A run's file is at most 10 MB: a meeting's
+      video is usually larger, and is better linked than downloaded.
+    method: GET
+    path: /
+    by:
+      zoom: { url: "{{ input.download_url }}" }
+    inputs:
+      - { name: download_url, label: "The file's download link (download_url, from a recording's files)", required: true }
+    response: file
+    timeout: 120
   get_meeting_summary:
     label: Get a meeting's summary
     description: >-
       The summary Zoom's AI Companion wrote of a meeting that has ended - what was said, and the next steps - when the
       host had meeting summaries turned on.
     method: GET
-    path: "/meetings/{{ string(input.meeting_id).replace(' ', '') }}/meeting_summary"
+    path: '/meetings/{{ If(IsBlank(input.meeting_id), Blank(), Substitute(Text(input.meeting_id), " ", "")) }}/meeting_summary'
     inputs:
       - { name: meeting_id, label: "The meeting's id (its number), or one meeting's UUID", required: true }
     output: { meeting_id: number, meeting_uuid: text, meeting_topic: text, meeting_start_time: text, meeting_end_time: text, summary_content: text, next_steps: list, summary_overview: text, summary_details: list }
@@ -205,8 +237,8 @@ triggers:
       method: GET
       path: /users/me/recordings
       query:
-        from: "{{ string(timestamp(input.now) - duration('168h')).substring(0, 10) }}"
-        to: "{{ string(timestamp(input.now) + duration('24h')).substring(0, 10) }}"
+        from: '{{ If(IsBlank(input.now), Blank(), Mid(Text(DateAdd(DateTimeValue(input.now), -168, "hours")), 1, 10)) }}'
+        to: '{{ If(IsBlank(input.now), Blank(), Mid(Text(DateAdd(DateTimeValue(input.now), 24, "hours")), 1, 10)) }}'
         page_size: "300"
       items: value.meetings
       next: "has(value.next_page_token) && value.next_page_token != '' ? {'next_page_token': value.next_page_token} : null"
@@ -220,7 +252,7 @@ triggers:
       - { name: status, label: "approved or pending (approved when empty)" }
     poll:
       method: GET
-      path: "/meetings/{{ string(input.meeting_id).replace(' ', '') }}/registrants"
+      path: '/meetings/{{ If(IsBlank(input.meeting_id), Blank(), Substitute(Text(input.meeting_id), " ", "")) }}/registrants'
       query: { status: "{{ input.status }}", page_size: "300" }
       items: value.registrants
       next: "has(value.next_page_token) && value.next_page_token != '' ? {'next_page_token': value.next_page_token} : null"

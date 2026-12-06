@@ -1,0 +1,80 @@
+format: 2
+name: Answer LINE messages from your shop's FAQ, and hand over to a person when unsure
+description: >-
+  Each message a customer writes to your LINE Official Account is answered within seconds from your FAQ - a Google
+  Sheet of questions and answers your team keeps - by a model told to use those answers alone. When the FAQ does not
+  cover it, the model is unsure, or the customer asks for a person, the customer is told someone will reply here
+  soon and your team gets the question in Slack, to answer in LINE's chat. Email addresses and phone numbers in the
+  message are hidden before the model reads it. Needs: a LINE credential called line (your Official Account, with
+  its webhook), a Google Sheets sign-in called sheets with a sheet named FAQ (question, answer), an AI credential
+  called model, and a Slack credential called slack.
+category: Support
+trigger:
+  line: { when: message_received, credential: line }
+# What a test runs on: a message as LINE sends it.
+sample:
+  type: message
+  message: { type: text, id: "468789577898262530", text: "Do you ship to Osaka, and how long does it take?" }
+  timestamp: 1796461200000
+  source: { type: user, userId: U8189cf6745fc0d808977bdb0b9f22995 }
+  replyToken: 38ef843bde154d9b91c21320ffd17a0f
+steps:
+  - name: settings
+    set:
+      # Change these to your own.
+      spreadsheet: '{{ "your-spreadsheet-id" }}'
+      # Words that mean "a person, please" - in the languages your customers write in.
+      ask_person: '{{ ["human", "person", "staff", "agent", "担当者", "スタッフ", "人と話"] }}'
+  # The event's message is value.message: a bare "message" is another thing in a formula.
+  - where: '{{ And(value.source.type = "user", value.message.type = "text") }}'
+  - name: faq
+    google_sheets: { action: read_rows, credential: sheets, spreadsheet_id: "{{ steps.settings.spreadsheet }}", range: "FAQ!A2:B300" }
+    retry: { attempts: 2, wait: 5s }
+  - name: masked
+    set:
+      text: >-
+        {{ regex_replace(regex_replace(value.message.text, "[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+[.][A-Za-z]{2,}", "[email]"),
+        "[+]?[0-9][0-9 ()-]{7,}[0-9]", "[phone]") }}
+  - name: answer
+    ai:
+      credential: model
+      system: >-
+        You answer a shop's customers on LINE, in the language they write in, from the FAQ given and nothing else.
+        Short and friendly, at most five sentences. If the FAQ does not answer it, say so in "reply" and set
+        confidence low. confidence: 0 to 1, how sure you are the FAQ answers exactly this.
+      prompt: >-
+        {{ "FAQ:" & Char(10) & Concat(ForAll(Coalesce(steps.faq, []) As r, "Q: " & Index(r, 1) & Char(10) & "A: " & Index(r, 2)), Value, Char(10) & Char(10)) &
+        Char(10) & Char(10) & "Customer: " & steps.masked.text }}
+      schema:
+        type: object
+        properties:
+          reply: { type: string, maxLength: 2000 }
+          confidence: { type: number, minimum: 0, maximum: 1 }
+        required: [reply, confidence]
+      max_tokens: 500
+    retry: { attempts: 2, wait: 5s }
+    on_error: continue
+  - name: decide
+    set:
+      handover: >-
+        {{ Or(Not(IsBlank(steps.answer.error)), Coalesce(steps.answer.json.confidence, 0) < 0.6,
+        CountRows(Filter(steps.settings.ask_person, contains(Lower(value.message.text), Value))) > 0) }}
+  - name: replied
+    line:
+      action: reply
+      credential: line
+      reply_token: "{{ value.replyToken }}"
+      text: >-
+        {{ If(steps.decide.handover, "Thank you - someone from our team will answer you here soon.",
+        Left(steps.answer.json.reply, 2000)) }}
+    retry: { attempts: 2, wait: 2s }
+  - name: team
+    if:
+      when: "{{ steps.decide.handover }}"
+      then:
+        - slack:
+            action: send
+            credential: slack
+            channel: "#support"
+            text: '{{ ":speech_balloon: A LINE customer needs a person - answer them in LINE''s chat:" & Char(10) & "> " & value.message.text }}'
+          retry: { attempts: 3, wait: 15s }

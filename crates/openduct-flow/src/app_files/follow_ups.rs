@@ -24,6 +24,7 @@ pub(super) fn read(
     label: &str,
     write: bool,
     sign_ins: &[String],
+    format: crate::template::Format,
 ) -> Result<Vec<Action>, String> {
     if list.len() > MOST_FOLLOW_UPS {
         return Err(format!("{at}.then: at most {MOST_FOLLOW_UPS} requests"));
@@ -54,9 +55,25 @@ pub(super) fn read(
                 .collect();
             own.insert("by".to_owned(), Json::Object(by));
         }
-        out.push(super::definition::action_of(&Json::Object(own), &here, sign_ins)?);
+        out.push(super::definition::action_of(
+            &Json::Object(own),
+            &here,
+            sign_ins,
+            format,
+        )?);
     }
     Ok(out)
+}
+
+/// Whether a request that waits on a job is done: `until` true of its result. One that does not wait always is.
+pub(crate) fn done(action: &Action, result: &Value) -> Result<bool, String> {
+    match &action.wait {
+        None => Ok(true),
+        Some(wait) => Ok(matches!(
+            wait.until.evaluate(&openduct_expr::Env::of(result))?,
+            Value::Bool(true)
+        )),
+    }
 }
 
 /// The inputs a request that follows reads: the step's own, `previous` (what the request before gave) and `answers`
@@ -74,11 +91,21 @@ pub(crate) fn with_previous(inputs: &Value, answers: &[Value]) -> Value {
     Value::record(record)
 }
 
-/// A raw body that names a run's file, its bytes put in its place (a test run, which keeps no files, sends none).
-pub(crate) async fn load_file_body(effects: &dyn Effects, request: &mut HttpRequest) -> Result<(), String> {
+/// A raw body that names a run's file, its bytes put in its place (a test run, which keeps no files, sends none);
+/// and a multipart body's parts written, its files' bytes among them. `files` is what the run holds.
+pub(crate) async fn load_file_body(
+    effects: &dyn Effects,
+    files: &crate::files::RunFiles,
+    request: &mut HttpRequest,
+) -> Result<(), String> {
     let Some((kind, named)) = &request.body else {
         return Ok(());
     };
+    if kind == super::uploads::MULTIPART_BODY {
+        let fields = Value::from_json(&serde_json::from_slice::<Json>(named).unwrap_or(Json::Null));
+        request.body = Some(super::uploads::multipart(effects, files, &fields).await?);
+        return Ok(());
+    }
     if kind != FILE_BODY {
         return Ok(());
     }
@@ -87,9 +114,7 @@ pub(crate) async fn load_file_body(effects: &dyn Effects, request: &mut HttpRequ
         request.body = Some(("application/octet-stream".to_owned(), Vec::new()));
         return Ok(());
     }
-    let file = crate::files::RunFiles::default()
-        .read(effects, &reference)
-        .await?;
+    let file = files.read(effects, &reference).await?;
     request.body = Some((file.media_type.clone(), file.bytes.to_vec()));
     Ok(())
 }

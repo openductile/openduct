@@ -4,6 +4,7 @@
 # (https://github.com/dropbox/dropbox-api-spec/blob/4876d1a552f34e10a46e293aaf7e344c452af13d/openapi/openapi.yaml,
 # MIT licence), with `openduct app from-openapi` as a guide: Dropbox's lists go on at another address
 # (.../continue) with only the cursor, which the generator does not follow.
+format: 2
 app: dropbox
 name: Dropbox
 category: files
@@ -36,12 +37,12 @@ actions:
     label: "List a folder"
     description: "The files and folders in a folder (and in its folders, if asked), every page."
     method: POST
-    path: "{{ page == null ? '/2/files/list_folder' : '/2/files/list_folder/continue' }}"
+    path: '{{ If((page = Blank()), "/2/files/list_folder", "/2/files/list_folder/continue") }}'
     inputs:
       - &folder { name: path, label: "The folder, such as /Invoices/2026 (the top of Dropbox when empty)" }
       - { name: recursive, label: "Its folders' contents too", kind: boolean }
     # The first page is asked of the folder; the next ones of .../continue with Dropbox's cursor alone.
-    send: "{{ page == null ? {'path': has(input.path) && input.path != null ? input.path : '', 'recursive': has(input.recursive) && input.recursive == true, 'limit': 2000} : {'cursor': page.cursor} }}"
+    send: '{{ If((page = Blank()), { path: If(And(Not(IsMissing(input.path)), (input.path <> Blank())), input.path, ""), recursive: And(Not(IsMissing(input.recursive)), (input.recursive = true)), limit: 2000 }, If(IsBlank(page.cursor), Blank(), { cursor: page.cursor })) }}'
     items: value.entries
     next: &next "value.has_more ? {'cursor': value.cursor} : null"
     page_in: body
@@ -62,16 +63,14 @@ actions:
     label: "Find files"
     description: "Files and folders whose name or content holds some words, in a folder if given; every page."
     method: POST
-    path: "{{ page == null ? '/2/files/search_v2' : '/2/files/search/continue_v2' }}"
+    path: '{{ If((page = Blank()), "/2/files/search_v2", "/2/files/search/continue_v2") }}'
     inputs:
       - { name: query, label: "The words to look for", required: true }
       - { name: path, label: "Only in this folder, such as /Clients" }
       - { name: filename_only, label: "In names only (not in what files hold)", kind: boolean }
       - { name: extensions, label: "Only files ending so: such as pdf,docx" }
     send: >-
-      {{ page == null ? {'query': input.query, 'options': {'path': has(input.path) && input.path != null ? input.path : '',
-         'filename_only': has(input.filename_only) && input.filename_only == true, 'max_results': 1000,
-         'file_extensions': has(input.extensions) && input.extensions != null ? input.extensions.split(',').map(e, e.trim()) : null } } : {'cursor': page.cursor} }}
+      {{ If((page = Blank()), If(IsBlank(input.query), Blank(), { query: input.query, options: { path: If(And(Not(IsMissing(input.path)), (input.path <> Blank())), input.path, ""), filename_only: And(Not(IsMissing(input.filename_only)), (input.filename_only = true)), max_results: 1000, file_extensions: If(And(Not(IsMissing(input.extensions)), (input.extensions <> Blank())), If(IsBlank(input.extensions), Blank(), ForAll(Split(input.extensions, ",") As e, TrimEnds(e))), Blank()) } }), If(IsBlank(page.cursor), Blank(), { cursor: page.cursor })) }}
     items: "value.matches.map(m, m.metadata.metadata)"
     next: *next
     page_in: body
@@ -193,8 +192,8 @@ actions:
     send:
       path: "{{ input.path }}"
       settings:
-        audience: { ".tag": "{{ has(input.audience) && input.audience != null ? input.audience : 'public' }}" }
-        access: { ".tag": "{{ has(input.access) && input.access != null ? input.access : 'viewer' }}" }
+        audience: { ".tag": '{{ If(And(Not(IsMissing(input.audience)), (input.audience <> Blank())), input.audience, "public") }}' }
+        access: { ".tag": '{{ If(And(Not(IsMissing(input.access)), (input.access <> Blank())), input.access, "viewer") }}' }
         allow_download: "{{ input.allow_download }}"
         expires: "{{ input.expires }}"
     output: &link { ".tag": text, url: text, name: text, path_lower: text, id: text, expires: text, link_permissions: record }
@@ -204,7 +203,7 @@ actions:
     method: POST
     path: /2/sharing/list_shared_links
     inputs: [*path]
-    send: "{{ page == null ? {'path': input.path, 'direct_only': true} : {'cursor': page.cursor} }}"
+    send: "{{ If((page = Blank()), If(IsBlank(input.path), Blank(), { path: input.path, direct_only: true }), If(IsBlank(page.cursor), Blank(), { cursor: page.cursor })) }}"
     items: value.links
     next: *next
     page_in: body
@@ -231,8 +230,8 @@ actions:
     label: "List file requests"
     description: "The file requests made, with their links and how many files each has received."
     method: POST
-    path: "{{ page == null ? '/2/file_requests/list_v2' : '/2/file_requests/list/continue' }}"
-    send: "{{ page == null ? {'limit': 1000} : {'cursor': page.cursor} }}"
+    path: '{{ If((page = Blank()), "/2/file_requests/list_v2", "/2/file_requests/list/continue") }}'
+    send: "{{ If((page = Blank()), { limit: 1000 }, If(IsBlank(page.cursor), Blank(), { cursor: page.cursor })) }}"
     items: value.file_requests
     next: *next
     page_in: body
@@ -260,8 +259,8 @@ triggers:
       - { name: recursive, label: "In its folders too", kind: boolean }
     poll:
       method: POST
-      path: "{{ page == null ? '/2/files/list_folder' : '/2/files/list_folder/continue' }}"
-      send: "{{ page == null ? {'path': input.path == null ? '' : input.path, 'recursive': input.recursive == true, 'limit': 2000} : {'cursor': page.cursor} }}"
+      path: '{{ If((page = Blank()), "/2/files/list_folder", "/2/files/list_folder/continue") }}'
+      send: '{{ If((page = Blank()), If(IsMissing(input.recursive), Blank(), { path: If((input.path = Blank()), "", input.path), recursive: (input.recursive = true), limit: 2000 }), If(IsBlank(page.cursor), Blank(), { cursor: page.cursor })) }}'
       items: "value.entries.filter(e, e['.tag'] == 'file')"
       next: *next
       page_in: body
@@ -275,8 +274,8 @@ triggers:
       - { name: recursive, label: "In its folders too", kind: boolean }
     poll:
       method: POST
-      path: "{{ page == null ? '/2/files/list_folder' : '/2/files/list_folder/continue' }}"
-      send: "{{ page == null ? {'path': input.path == null ? '' : input.path, 'recursive': input.recursive == true, 'limit': 2000} : {'cursor': page.cursor} }}"
+      path: '{{ If((page = Blank()), "/2/files/list_folder", "/2/files/list_folder/continue") }}'
+      send: '{{ If((page = Blank()), If(IsMissing(input.recursive), Blank(), { path: If((input.path = Blank()), "", input.path), recursive: (input.recursive = true), limit: 2000 }), If(IsBlank(page.cursor), Blank(), { cursor: page.cursor })) }}'
       items: "value.entries.filter(e, e['.tag'] == 'file')"
       next: *next
       page_in: body

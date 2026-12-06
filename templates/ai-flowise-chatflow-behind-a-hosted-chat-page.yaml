@@ -1,0 +1,57 @@
+format: 2
+name: Put a Flowise chatflow behind a hosted chat page
+description: >-
+  Gives a chatflow you built in Flowise - a help desk that knows your price list, a bot that answers from your
+  handbook - a chat page of its own, at an address you can send people or put on your site as a chat button, without
+  opening Flowise itself to the internet. Each message goes to the flow with the conversation so far, and the flow's
+  answer is shown in the chat; a password and limits on how often one address may write keep it from being misused.
+  Email addresses and phone numbers in what people write are replaced with [email] and [phone] before the flow sees
+  them. Only the messages' text goes to your flow, and from it to the model the flow uses. Needs: a Flowise
+  credential called flowise (your Flowise's address and the flow's API key), and the flow's ID below.
+category: AI
+trigger:
+  chat:
+    texts:
+      title: Ask us
+      welcome: "Hi! Ask about opening times, orders or anything on the menu."
+      placeholder: Your question
+    # The sites that may show it as a chat button; empty for the chat's own page only.
+    origins: []
+    # Set a password of your own, or take this line out for a chat anyone with the address may use.
+    password: change-this-password
+    history: 10
+    limits: { message: 2000, per_session: 20, per_address: 60 }
+    wait: 2m
+# What a test runs on: a message as the chat sends it.
+sample:
+  message: "  Do you bake without gluten? I'm bo@quayside.example  "
+  session: 6f1e2d3c4b5a69788796a5b4c3d2e1f0
+  history:
+    - { role: user, content: Hi }
+    - { role: assistant, content: "Hello! How can I help?" }
+  person: {}
+steps:
+  - name: settings
+    set:
+      # Change this to your own: the flow's ID (in its address in Flowise, and in its API Endpoint window).
+      flow_id: '{{ "9f2c1a7e-3b4d-4e5f-8a6b-7c8d9e0f1a2b" }}'
+  - where: '{{ Len(Trim(Coalesce(value.message, ""))) > 0 }}'
+  # No email addresses or phone numbers to the flow.
+  - name: masked
+    set:
+      question: >-
+        {{ regex_replace(regex_replace(trim(value.message), "[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+([.][A-Za-z0-9-]+)+", "[email]"), "\+?[0-9][0-9 ()./-]{6,}[0-9]", "[phone]") }}
+      history: >-
+        {{ ForAll(Coalesce(value.history, []) As h, { role: If(h.role = "assistant", "apiMessage", "userMessage"),
+          content: regex_replace(regex_replace(h.content, "[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+([.][A-Za-z0-9-]+)+", "[email]"), "\+?[0-9][0-9 ()./-]{6,}[0-9]", "[phone]") }) }}
+  - name: answer
+    flowise:
+      action: ask
+      credential: flowise
+      flow_id: "{{ steps.settings.flow_id }}"
+      question: "{{ steps.masked.question }}"
+      history: "{{ steps.masked.history }}"
+    retry: { attempts: 2, wait: 10s }
+  - respond:
+      status: 200
+      body: { answer: '{{ Coalesce(steps.answer.text, "Sorry, there is no answer to that just now.") }}' }

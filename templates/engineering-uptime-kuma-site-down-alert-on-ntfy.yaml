@@ -1,0 +1,60 @@
+format: 2
+name: Get a phone alert from ntfy when Uptime Kuma sees a site go down
+description: >-
+  When Uptime Kuma finds one of your sites, servers or services down, your phone gets an urgent ntfy notification -
+  "Shop is DOWN: Request failed with status code 503", with a siren, at top priority so it rings through - and when
+  it comes back, a quiet one saying it is back up and since when. Each alert goes down its own path by the
+  monitor's status: down alerts to the topic you watch closely, recoveries to the same topic at low priority, and
+  reminders while a monitor stays down only when you want them. Tapping the notification opens the site. Nothing is
+  sent to a model. Needs: an Uptime Kuma credential called uptime_kuma (its address and webhook token, with a
+  Webhook notification pointed at this workflow and turned on for your monitors), and an ntfy credential called
+  ntfy.
+category: Engineering
+trigger:
+  uptime_kuma: { when: monitor_changed, credential: uptime_kuma }
+# What a test runs on: an alert as Uptime Kuma's webhook notification sends it.
+sample:
+  heartbeat: { monitorID: 1, status: 0, time: "2026-12-04 08:15:02.114", msg: Request failed with status code 503, important: true, localDateTime: "2026-12-04 09:15:02" }
+  monitor: { id: 1, name: Shop, url: "https://shop.example/", type: http, hostname: null }
+  msg: "[Shop] [🔴 Down] Request failed with status code 503"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the ntfy topic your phone subscribes to, and whether reminders while a monitor stays
+      # down are sent too (Uptime Kuma sends them when its "resend" setting is on).
+      topic: '{{ "uptime-alerts-7f3k" }}'
+      reminders: "{{ false }}"
+  # Down (0) or up (1) only. Uptime Kuma marks a change of status as important; a repeat while it stays down is not.
+  - where: '{{ And(Or(value.heartbeat.status = 0, value.heartbeat.status = 1), Or(coalesce(value.heartbeat.important, true), steps.settings.reminders)) }}'
+  - name: alert
+    set:
+      down: "{{ value.heartbeat.status = 0 }}"
+      monitor: '{{ coalesce(value.monitor.name, "A monitor") }}'
+      link: '{{ If(regex_match(coalesce(value.monitor.url, ""), "^https?://[^/]+[.]"), value.monitor.url, Blank()) }}'
+  - name: route
+    if:
+      when: "{{ steps.alert.down }}"
+      then:
+        - name: down_alert
+          ntfy:
+            action: send
+            credential: ntfy
+            topic: "{{ steps.settings.topic }}"
+            title: '{{ steps.alert.monitor & " is DOWN" }}'
+            message: '{{ steps.alert.monitor & " is DOWN: " & coalesce(value.heartbeat.msg, "no answer") & " (since " & coalesce(value.heartbeat.localDateTime, value.heartbeat.time, "") & ")" }}'
+            priority: 5
+            tags: '{{ ["rotating_light"] }}'
+            click: "{{ steps.alert.link }}"
+          retry: { attempts: 3, wait: 30s }
+      else:
+        - name: up_alert
+          ntfy:
+            action: send
+            credential: ntfy
+            topic: "{{ steps.settings.topic }}"
+            title: '{{ steps.alert.monitor & " is back up" }}'
+            message: '{{ steps.alert.monitor & " is back up (since " & coalesce(value.heartbeat.localDateTime, value.heartbeat.time, "") & "): " & coalesce(value.heartbeat.msg, "OK") }}'
+            priority: 2
+            tags: '{{ ["white_check_mark"] }}'
+            click: "{{ steps.alert.link }}"
+          retry: { attempts: 3, wait: 30s }

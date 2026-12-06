@@ -18,18 +18,31 @@ export const FILE_KINDS = ["extract_file", "convert", "file_details"];
 export function freshFile(kind: string, name: string): Record<string, unknown> {
   switch (kind) {
     case "extract_file":
-      return { name, extract_file: { file: "value.upload" } };
+      return { name, extract_file: { file: "{{ value.upload }}" } };
     case "convert":
-      return { name, convert: { format: "csv", rows: "value.items", name: "items.csv" } };
+      return { name, convert: { format: "csv", rows: "{{ value.items }}", name: "items.csv" } };
     default:
-      return { name, file_details: { file: "value.upload" } };
+      return { name, file_details: { file: "{{ value.upload }}" } };
   }
 }
 
-const READ = ["auto", "csv", "json", "xlsx", "xls", "text", "html", "pdf", "base64"];
-const WRITE = ["csv", "json", "xlsx", "text", "html", "base64"];
-/** What each format a file is made in is made of. */
-const MADE_OF: Record<string, string> = { csv: "rows", xlsx: "rows", json: "data", text: "text", html: "text", base64: "base64" };
+const READ = ["auto", "csv", "json", "xlsx", "xls", "ods", "text", "html", "pdf", "docx", "rtf", "ics", "base64"];
+const WRITE = ["csv", "json", "xlsx", "xls", "ods", "text", "html", "rtf", "ics", "base64"];
+/** What each format a file is made in is made of: a calendar is made of rows, each an event. */
+const MADE_OF: Record<string, string> = {
+  csv: "rows",
+  xlsx: "rows",
+  xls: "rows",
+  ods: "rows",
+  ics: "rows",
+  json: "data",
+  text: "text",
+  html: "text",
+  rtf: "text",
+  base64: "base64",
+};
+/** The spreadsheets, whose sheet is named. */
+const SHEETS = ["xlsx", "xls", "ods"];
 
 export function FilesBody(props: { kind: string; fields: Fields; set: Put; setBody: (v: unknown) => void }) {
   const { fields, set } = props;
@@ -49,7 +62,7 @@ export function FilesBody(props: { kind: string; fields: Fields; set: Put; setBo
               ))}
             </select>
           </label>
-          {["auto", "xlsx", "xls"].includes(format) && (
+          {["auto", ...SHEETS].includes(format) && (
             <Text label="Sheet" value={String(fields.sheet ?? "")} onChange={(v) => set("sheet", v || undefined)} placeholder="the first" />
           )}
           {["auto", "csv"].includes(format) && (
@@ -60,9 +73,21 @@ export function FilesBody(props: { kind: string; fields: Fields; set: Put; setBo
           <input type="checkbox" checked={fields.header !== false} onChange={(e) => set("header", e.target.checked ? undefined : false)} />
           The first row names the columns
         </label>
+        {["auto", "pdf"].includes(format) && (
+          <>
+            <label className="check">
+              <input type="checkbox" checked={fields.by_page === true} onChange={(e) => set("by_page", e.target.checked || undefined)} />
+              A PDF's text page by page as well (.page_texts)
+            </label>
+            <label className="check">
+              <input type="checkbox" checked={fields.columns === true} onChange={(e) => set("columns", e.target.checked || undefined)} />
+              A PDF table's cells a tab apart
+            </label>
+          </>
+        )}
         <p className="hint">
-          Rows from CSV and spreadsheets (.rows), a value from JSON (.data), text from text, web pages and PDFs (.text), or
-          Base64. The file is a step's file (steps.download.body) or an upload (value.photo).
+          Rows from CSV and spreadsheets (.rows), a value from JSON (.data), text from text, web pages, PDFs, Word and RTF
+          documents (.text), a calendar's events (.events), or Base64. The file is a step's file (steps.download.body) or an upload (value.photo).
         </p>
       </>
     );
@@ -92,15 +117,21 @@ export function FilesBody(props: { kind: string; fields: Fields; set: Put; setBo
           <Text label="File name" value={String(fields.name ?? "")} onChange={(v) => set("name", v || undefined)} placeholder="orders.csv" />
         </div>
         {from === "text" ? (
-          <Area label="Text" hint="with {{ }} for values" value={String(fields.text ?? "")} onChange={(v) => set("text", v)} />
+          <Area label="Text" hint="text, with formulas in {{ }}" value={String(fields.text ?? "")} onChange={(v) => set("text", v)} />
         ) : (
           <Expr
-            label={from === "rows" ? "Rows" : from === "data" ? "Value" : "Base64 text"}
+            label={format === "ics" ? "Events" : from === "rows" ? "Rows" : from === "data" ? "Value" : "Base64 text"}
             value={String(fields[from] ?? "")}
             onChange={(v) => set(from, v)}
           />
         )}
-        {from === "rows" && (
+        {format === "ics" && (
+          <p className="hint">
+            Each record an event: start (a day, or a time), and its summary, end, location, description, attendees, timezone
+            as it has them.
+          </p>
+        )}
+        {from === "rows" && format !== "ics" && (
           <div className="row">
             <Text
               label="Columns"
@@ -111,7 +142,7 @@ export function FilesBody(props: { kind: string; fields: Fields; set: Put; setBo
               }}
               placeholder="every column"
             />
-            {format === "xlsx" && <Text label="Sheet" value={String(fields.sheet ?? "")} onChange={(v) => set("sheet", v || undefined)} placeholder="Sheet1" />}
+            {SHEETS.includes(format) && <Text label="Sheet" value={String(fields.sheet ?? "")} onChange={(v) => set("sheet", v || undefined)} placeholder="Sheet1" />}
             {format === "csv" && (
               <Text label="Delimiter" value={String(fields.delimiter ?? "")} onChange={(v) => set("delimiter", v || undefined)} placeholder="," />
             )}
@@ -162,7 +193,7 @@ export function HttpFiles(props: { fields: Fields; set: Put; bodyKind: string })
                 <input
                   aria-label={file === null ? "Text" : "File"}
                   className="code"
-                  placeholder={file === null ? "text, with {{ }}" : "steps.report"}
+                  placeholder={file === null ? "text, or a formula" : "{{ steps.report }}"}
                   value={file ?? String(value ?? "")}
                   onChange={(e) => write(rows.map((r, j) => (j === i ? [r[0], file === null ? e.target.value : { file: e.target.value }] : r)))}
                 />

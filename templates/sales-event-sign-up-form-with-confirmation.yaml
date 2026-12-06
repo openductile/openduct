@@ -1,0 +1,47 @@
+format: 2
+name: An event sign-up page, with the list kept and a confirmation sent
+description: >-
+  A sign-up page for your event, served by the studio: name, e-mail, how many seats, anything to tell the organisers.
+  Each sign-up is kept in the event_signups data table - one row a person, a second sign-up from the same address
+  replacing the first - and the person gets a confirmation by Gmail with what they booked. Make the table once, under
+  Tables: event_signups, with the columns email, name and notes (text) and seats (number); every row also says when it was made.
+  Needs: gmail.
+category: Sales
+trigger:
+  form:
+    title: Sign up for the Spring Open Evening
+    description: Thursday 12 March, 6 pm, at our workshop. Seats are free; tell us how many you need.
+    fields:
+      - { name: name, label: Your name, type: text, required: true, max_length: 80 }
+      - { name: email, label: Your e-mail, type: email, required: true }
+      - { name: seats, label: How many seats, type: number, min: 1, max: 6, required: true }
+      - { name: notes, label: "Anything we should know?", type: long_text, max_length: 500 }
+    thanks: Thank you - a confirmation is on its way to your inbox.
+# What a test runs on: an answer as the form gives it.
+sample:
+  name: Jonas Petrov
+  email: Jonas.Petrov@example.com
+  seats: 2
+  notes: One of us uses a wheelchair.
+steps:
+  - name: who
+    set:
+      email: '{{ Lower(TrimEnds(value.email)) }}'
+  - name: keep
+    table:
+      name: event_signups
+      action: upsert
+      key: email
+      row:
+        email: '{{ steps.who.email }}'
+        name: '{{ TrimEnds(value.name) }}'
+        seats: '{{ value.seats }}'
+        notes: '{{ If(And(Not(IsMissing(value.notes)), (value.notes <> Blank())), value.notes, "") }}'
+  - name: confirm
+    gmail:
+      action: send_email
+      credential: gmail
+      to: '{{ steps.who.email }}'
+      subject: "You are signed up: Spring Open Evening, 12 March"
+      text: "Hello {{ TrimEnds(value.name) }},\n\nWe have kept {{ value.seats }} {{ If((value.seats = 1), \"seat\", \"seats\") }} for you at the Spring Open Evening on Thursday 12 March at 6 pm.\n\nIf your plans change, reply to this e-mail and we will free the seats.\n\nSee you there."
+    retry: { attempts: 3, wait: 15s }

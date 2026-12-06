@@ -66,9 +66,10 @@ finished by hand.
 
 ## Tested
 
+Not run against a live account; tested against recorded exchanges.
+
 Recorded exchanges (`tests/`) made from the API descriptions and PagerDuty's documented requests and answers, with
-made-up values; the webhook deliveries are signed as PagerDuty documents, with a tool of our own. Not run against a
-live PagerDuty account.
+made-up values; the webhook deliveries are signed as PagerDuty documents, with a tool of our own.
 
 ```sh
 openduct app check apps/pagerduty --bar 80

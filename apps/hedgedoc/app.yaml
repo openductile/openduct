@@ -1,0 +1,59 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# HedgeDoc: written by hand from its API documentation (https://docs.hedgedoc.org/dev/api/, HedgeDoc 1.12, read
+# 2026-12-04): GET /<NOTE>/info (title, description, viewcount, createtime, updatetime), GET /<NOTE>/download (the
+# raw Markdown) and GET /<NOTE>/revision ({revision: [{time, length}]}), and from its code (lib/web/note/actions.js
+# and lib/errors.js in hedgedoc/hedgedoc, read the same day): a note a guest may not read sends the guest to the home
+# page, and a missing note answers 404 with an HTML page. HedgeDoc 1 has no API tokens: only notes a guest may read
+# (Freely, Editable, Locked or Protected) can be read this way.
+format: 2
+app: hedgedoc
+name: HedgeDoc
+category: documents
+description: "Your own HedgeDoc, the collaborative Markdown editor: a shared note's title and dates, its whole Markdown, and its saved revisions."
+docs: https://docs.hedgedoc.org/dev/api/
+base_url_field: address
+sign_in:
+  - id: hedgedoc
+    label: "Your HedgeDoc's address (only notes guests may read)"
+    fields:
+      - { name: address, label: "Your HedgeDoc's address, such as https://notes.example.com" }
+# HedgeDoc answers a refusal with an HTML page; a note a guest may not read sends the home page instead.
+error: >-
+  status == 404 ? 'No such note' : (status == 403 ? 'This note is not open to guests'
+  : (status >= 400 ? 'HedgeDoc answered ' + string(status) : null))
+actions:
+  get_note:
+    label: Get a note's details
+    description: "A note's title, description, how often it was viewed, and when it was made and last changed - by its id or alias, the part of its address after the server."
+    method: GET
+    path: "/{{ input.note }}/info"
+    inputs:
+      - &note { name: note, label: "The note's id or alias (the part of its address after the server)", required: true }
+    error: &not_map >-
+      status == 404 ? 'No such note' : (status >= 400 ? 'HedgeDoc answered ' + string(status)
+      : (type(value) != map ? 'This note is not open to guests: set its permission so guests may read it' : null))
+    result: "{'title': value.title, 'description': value.description, 'viewcount': value.viewcount, 'createtime': value.createtime, 'updatetime': value.updatetime}"
+    output: { title: text, description: text, viewcount: number, createtime: text, updatetime: text }
+  download_note:
+    label: Read a note's Markdown
+    description: "A note's whole content as Markdown, as HedgeDoc's Download → Markdown gives it."
+    method: GET
+    path: "/{{ input.note }}/download"
+    inputs:
+      - *note
+    error: >-
+      status == 404 ? 'No such note' : (status >= 400 ? 'HedgeDoc answered ' + string(status)
+      : (type(value) == string && value.startsWith('<!DOCTYPE html') ? 'This note is not open to guests: set its permission so guests may read it' : null))
+    result: "{'markdown': type(value) == string ? value : ''}"
+    output: { markdown: text }
+  list_revisions:
+    label: List a note's revisions
+    description: "The revisions HedgeDoc saved of a note, newest first: each one's time (milliseconds since 1970, also its id) and length."
+    method: GET
+    path: "/{{ input.note }}/revision"
+    inputs:
+      - *note
+    error: *not_map
+    result: value.revision
+    output: { time: number, length: number }

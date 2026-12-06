@@ -1,0 +1,268 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Twist: written by hand from Twist's API reference (v3), https://developer.twist.com/v3/ (read 2026-11-28; Twist
+# publishes no API description file).
+format: 2
+app: twist
+name: Twist
+category: messaging
+description: 'Threads, comments and direct messages in Twist: threads started and commented on, messages sent, channels and people found.'
+docs: https://developer.twist.com/v3/
+hosts: [api.twist.com]
+base_url: https://api.twist.com/api/v3
+sign_in:
+- id: twist
+  label: An access token of your own Twist integration
+  fields:
+  - {name: token, label: The test token on the OAuth page of your integration, secret: true}
+  headers: {Authorization: 'Bearer {{ credential.token }}'}
+- id: twist_oauth
+  label: Sign in with Twist
+  oauth2:
+    authorize: https://twist.com/oauth/authorize
+    token: https://twist.com/oauth/access_token
+    scopes: ['user:read,workspaces:read,channels:write,threads:write,comments:write,messages:write']
+  headers: {Authorization: 'Bearer {{ credential.access_token }}'}
+error: 'type(value) == map && has(value.error_string) ? string(value.error_string) : null'
+actions:
+  list_workspaces:
+    label: List workspaces
+    description: The workspaces (teams) you are in, with their ids.
+    method: GET
+    path: /workspaces/get
+    result: value
+    output: {id: number, name: text, created_ts: number, plan: text}
+  list_users:
+    label: List a workspace's users
+    description: A workspace's users, with their ids.
+    method: GET
+    path: /workspaces/get_users
+    inputs:
+    - {name: workspace_id, label: The workspace's id, required: true}
+    query: {id: '{{ input.workspace_id }}'}
+    result: value
+    output: {id: number, name: text, short_name: text, email: text, bot: boolean, removed: boolean, restricted: boolean, timezone: text, user_type: text, profession: text}
+  find_user_by_email:
+    label: Find a user by email
+    description: The user of a workspace with this email.
+    method: GET
+    path: /workspaces/get_user_by_email
+    inputs:
+    - {name: workspace_id, label: The workspace's id, required: true}
+    - {name: email, label: Email, required: true}
+    query: {id: '{{ input.workspace_id }}', email: '{{ input.email }}'}
+    output: {id: number, name: text, short_name: text, email: text, bot: boolean, removed: boolean, restricted: boolean, timezone: text, user_type: text, profession: text}
+  list_channels:
+    label: List channels
+    description: A workspace's channels (or its archived ones), with their ids.
+    method: GET
+    path: /channels/get
+    inputs:
+    - {name: workspace_id, label: The workspace's id, required: true}
+    - {name: archived, label: Only the archived ones, kind: boolean}
+    query: {workspace_id: '{{ input.workspace_id }}', archived: '{{ input.archived }}'}
+    result: value
+    output: {id: number, name: text, description: text, creator: number, user_ids: list, color: number, public: boolean, workspace_id: number, archived: boolean, created_ts: number}
+  get_channel:
+    label: Look up a channel
+    description: One channel, by id.
+    method: GET
+    path: /channels/getone
+    inputs:
+    - {name: channel_id, label: The channel's id, required: true}
+    query: {id: '{{ input.channel_id }}'}
+    output: {id: number, name: text, description: text, creator: number, user_ids: list, color: number, public: boolean, workspace_id: number, archived: boolean, created_ts: number}
+  create_channel:
+    label: Add a channel
+    description: A new channel in a workspace, public if asked, with the users named.
+    write: true
+    method: POST
+    path: /channels/add
+    body: form
+    inputs:
+    - {name: workspace_id, label: The workspace's id, required: true, kind: number}
+    - {name: name, label: Name (up to 80 letters), required: true}
+    - {name: description, label: What it is for}
+    - {name: public, label: Anyone in the workspace may join, kind: boolean}
+    - {name: user_ids, label: The ids of the users in it, kind: list}
+    send: {workspace_id: '{{ input.workspace_id }}', name: '{{ input.name }}', description: '{{ input.description }}', public: '{{ input.public }}', user_ids: '{{ If(And(Not(IsMissing(input.user_ids)), (input.user_ids <> Blank())), If(IsBlank(input.user_ids), Blank(), [input.user_ids]), Blank()) }}'}
+    output: {id: number, name: text, description: text, creator: number, user_ids: list, color: number, public: boolean, workspace_id: number, archived: boolean, created_ts: number}
+  list_threads:
+    label: List threads
+    description: A channel's threads, the last written in first (up to 500).
+    method: GET
+    path: /threads/get
+    inputs:
+    - {name: channel_id, label: The channel's id, required: true}
+    - {name: limit, label: 'How many (100 when empty, 500 at most)', kind: number}
+    - {name: newer_than_ts, label: Only those newer than this time (seconds since 1970), kind: number}
+    - {name: order_by, label: 'desc (the newest first, the default) or asc'}
+    query: {channel_id: '{{ input.channel_id }}', limit: '{{ If(And(Not(IsMissing(input.limit)), (input.limit <> Blank())), If(IsBlank(input.limit), Blank(), Text(Value(input.limit))), "100") }}', newer_than_ts: '{{ input.newer_than_ts }}', order_by: '{{ input.order_by }}'}
+    items: value
+    output: {id: number, title: text, content: text, channel_id: number, creator: number, comment_count: number, last_edited_ts: number, last_obj_index: number, attachments: list, groups: list}
+  get_thread:
+    label: Look up a thread
+    description: One thread, by id.
+    method: GET
+    path: /threads/getone
+    inputs:
+    - {name: thread_id, label: The thread's id, required: true}
+    query: {id: '{{ input.thread_id }}'}
+    output: {id: number, title: text, content: text, channel_id: number, creator: number, comment_count: number, last_edited_ts: number, last_obj_index: number, attachments: list, groups: list}
+  create_thread:
+    label: Start a thread
+    description: A new thread in a channel, with a title and a first post; the people named - or everyone - are
+      told.
+    write: true
+    method: POST
+    path: /threads/add
+    body: form
+    inputs:
+    - {name: channel_id, label: The channel's id, required: true, kind: number}
+    - {name: title, label: Title (up to 300 letters), required: true}
+    - {name: content, label: The post (Markdown), required: true}
+    - {name: recipients, label: 'Whom to tell: users'' ids', kind: list}
+    - {name: everyone, label: Tell everyone in the channel, kind: boolean}
+    send: {channel_id: '{{ input.channel_id }}', title: '{{ input.title }}', content: '{{ input.content }}', recipients: '{{ If(And(Not(IsMissing(input.everyone)), (input.everyone = true)), "EVERYONE", If(And(Not(IsMissing(input.recipients)), (input.recipients <> Blank())), If(IsBlank(input.recipients), Blank(), [input.recipients]), Blank())) }}'}
+    output: {id: number, title: text, content: text, channel_id: number, creator: number, comment_count: number, last_edited_ts: number, last_obj_index: number, attachments: list, groups: list}
+  update_thread:
+    label: Change a thread
+    description: Changes a thread's title or its first post.
+    write: true
+    method: POST
+    path: /threads/update
+    body: form
+    inputs:
+    - {name: thread_id, label: The thread's id, required: true, kind: number}
+    - {name: title, label: A new title}
+    - {name: content, label: A new text (Markdown)}
+    send: {id: '{{ input.thread_id }}', title: '{{ input.title }}', content: '{{ input.content }}'}
+    output: {id: number, title: text, content: text, channel_id: number, creator: number, comment_count: number, last_edited_ts: number, last_obj_index: number, attachments: list, groups: list}
+  list_comments:
+    label: List a thread's comments
+    description: A thread's comments, the newest first unless asked (up to 500).
+    method: GET
+    path: /comments/get
+    inputs:
+    - {name: thread_id, label: The thread's id, required: true}
+    - {name: limit, label: 'How many (100 when empty, 500 at most)', kind: number}
+    - {name: newer_than_ts, label: Only those newer than this time (seconds since 1970), kind: number}
+    - {name: order_by, label: 'desc (the newest first, the default) or asc'}
+    query: {thread_id: '{{ input.thread_id }}', limit: '{{ If(And(Not(IsMissing(input.limit)), (input.limit <> Blank())), If(IsBlank(input.limit), Blank(), Text(Value(input.limit))), "100") }}', newer_than_ts: '{{ input.newer_than_ts }}', order_by: '{{ input.order_by }}'}
+    items: value
+    output: {id: number, content: text, creator: number, thread_id: number, channel_id: number, workspace_id: number, obj_index: number, attachments: list, recipients: list, groups: list, reactions: record, deleted: boolean, posted_ts: number, last_edited_ts: number}
+  add_comment:
+    label: Comment on a thread
+    description: A comment in a thread; it can close the thread or open it again as it is posted.
+    write: true
+    method: POST
+    path: /comments/add
+    body: form
+    inputs:
+    - {name: thread_id, label: The thread's id, required: true, kind: number}
+    - {name: content, label: The comment (Markdown), required: true}
+    - {name: recipients, label: 'Whom to tell: users'' ids', kind: list}
+    - {name: everyone, label: Tell everyone in the thread, kind: boolean}
+    - {name: thread_action, label: 'close to close the thread, reopen to open it again'}
+    send: {thread_id: '{{ input.thread_id }}', content: '{{ input.content }}', recipients: '{{ If(And(Not(IsMissing(input.everyone)), (input.everyone = true)), "EVERYONE", If(And(Not(IsMissing(input.recipients)), (input.recipients <> Blank())), If(IsBlank(input.recipients), Blank(), [input.recipients]), Blank())) }}', thread_action: '{{ input.thread_action }}'}
+    output: {id: number, content: text, creator: number, thread_id: number, channel_id: number, workspace_id: number, obj_index: number, attachments: list, recipients: list, groups: list, reactions: record, deleted: boolean, posted_ts: number, last_edited_ts: number}
+  list_conversations:
+    label: List conversations
+    description: Your conversations (direct messages) in a workspace, up to 500.
+    method: GET
+    path: /conversations/get
+    inputs:
+    - {name: workspace_id, label: The workspace's id, required: true}
+    - {name: limit, label: 'How many (100 when empty, 500 at most)', kind: number}
+    query: {workspace_id: '{{ input.workspace_id }}', limit: '{{ If(And(Not(IsMissing(input.limit)), (input.limit <> Blank())), If(IsBlank(input.limit), Blank(), Text(Value(input.limit))), "100") }}'}
+    result: value
+    output: {id: number, title: text, private: boolean, creator: number, archived: boolean, created_ts: number, last_active_ts: number}
+  get_or_create_conversation:
+    label: Open a conversation
+    description: The conversation (direct messages) with one user or several, made when there is none.
+    write: true
+    method: POST
+    path: /conversations/get_or_create
+    body: form
+    inputs:
+    - {name: workspace_id, label: The workspace's id, required: true, kind: number}
+    - {name: user_ids, label: The users' ids, required: true, kind: list}
+    send: {workspace_id: '{{ input.workspace_id }}', user_ids: '{{ If(IsBlank(input.user_ids), Blank(), [input.user_ids]) }}'}
+    output: {id: number, title: text, private: boolean, creator: number, archived: boolean, created_ts: number, last_active_ts: number}
+  list_messages:
+    label: List a conversation's messages
+    description: A conversation's messages, the newest first unless asked (up to 500).
+    method: GET
+    path: /conversation_messages/get
+    inputs:
+    - {name: conversation_id, label: The conversation's id, required: true}
+    - {name: limit, label: 'How many (100 when empty, 500 at most)', kind: number}
+    - {name: order_by, label: 'desc (the newest first, the default) or asc'}
+    query: {conversation_id: '{{ input.conversation_id }}', limit: '{{ If(And(Not(IsMissing(input.limit)), (input.limit <> Blank())), If(IsBlank(input.limit), Blank(), Text(Value(input.limit))), "100") }}', order_by: '{{ input.order_by }}'}
+    items: value
+    output: {id: number, content: text, creator: number, conversation_id: number, workspace_id: number, obj_index: number, attachments: list, reactions: record, is_deleted: boolean, posted_ts: number, last_edited_ts: number}
+  send_message:
+    label: Send a direct message
+    description: A message in a conversation (see Open a conversation for its id).
+    write: true
+    method: POST
+    path: /conversation_messages/add
+    body: form
+    inputs:
+    - {name: conversation_id, label: The conversation's id, required: true, kind: number}
+    - {name: content, label: The message (Markdown), required: true}
+    send: {conversation_id: '{{ input.conversation_id }}', content: '{{ input.content }}'}
+    output: {id: number, content: text, creator: number, conversation_id: number, workspace_id: number, obj_index: number, attachments: list, reactions: record, is_deleted: boolean, posted_ts: number, last_edited_ts: number}
+  search:
+    label: Search
+    description: Threads and messages of a workspace that hold words, the last written in first.
+    method: GET
+    path: /search
+    inputs:
+    - {name: workspace_id, label: The workspace's id, required: true}
+    - {name: query, label: What to look for, required: true}
+    - {name: type, label: 'threads, messages or all (the default)'}
+    - {name: limit, label: 'How many (20 when empty, 100 at most)', kind: number}
+    query: {workspace_id: '{{ input.workspace_id }}', query: '{{ input.query }}', type: '{{ input.type }}', limit: '{{ input.limit }}'}
+    result: value.items
+    output: {id: text}
+triggers:
+  new_thread:
+    label: A new thread
+    description: Each thread started in a channel, the channel's threads asked for every couple of minutes.
+    inputs:
+    - {name: channel_id, label: The channel's id, required: true}
+    poll:
+      method: GET
+      path: /threads/get
+      query: {channel_id: '{{ input.channel_id }}', limit: '100', order_by: desc}
+      items: value
+      newest_first: true
+      id: string(item.id)
+      every: 2m
+  new_comment:
+    label: A new comment
+    description: Each comment in a thread, its comments asked for every couple of minutes.
+    inputs:
+    - {name: thread_id, label: The thread's id, required: true}
+    poll:
+      method: GET
+      path: /comments/get
+      query: {thread_id: '{{ input.thread_id }}', limit: '100', order_by: desc}
+      items: value
+      newest_first: true
+      id: string(item.id)
+      every: 2m
+  new_message:
+    label: A new direct message
+    description: Each message in a conversation, its messages asked for every couple of minutes.
+    inputs:
+    - {name: conversation_id, label: The conversation's id, required: true}
+    poll:
+      method: GET
+      path: /conversation_messages/get
+      query: {conversation_id: '{{ input.conversation_id }}', limit: '100', order_by: desc}
+      items: value
+      newest_first: true
+      id: string(item.id)
+      every: 2m

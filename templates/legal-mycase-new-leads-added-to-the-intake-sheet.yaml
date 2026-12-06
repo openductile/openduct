@@ -1,0 +1,65 @@
+format: 2
+name: Add each new MyCase lead to the intake sheet
+description: >-
+  Each lead added in MyCase - from the firm's contact form, a call the front desk took, or by hand - becomes a row in
+  your intake sheet in Google Sheets within minutes, tidied on the way: the name written properly ("ana RUIZ" becomes
+  Ana Ruiz), the email address in small letters, the phone number as digits only, what the matter is about, the
+  referral source, and the day it came in, in your time zone. A lead that changes later is not added again, so the
+  sheet holds each lead once and the intake team works from one list. Nothing is sent to a model. Needs: a MyCase
+  sign-in called mycase and a Google Sheets sign-in called google_sheets.
+category: Legal
+trigger:
+  mycase: { when: new_lead, credential: mycase }
+# What a test runs on: a lead as MyCase's API gives it.
+sample:
+  id: 4013
+  first_name: "ana "
+  middle_initial: ""
+  last_name: RUIZ
+  email: " Ana.Ruiz@Mailbox.example"
+  cell_phone_number: "(555) 010-2233"
+  work_phone_number: ""
+  home_phone_number: ""
+  address: { address1: 12 Harbour Rd, city: Springfield, state: IL, zip_code: "62701", country: US }
+  lead_details: "Custody of two children after a separation; the other parent has moved out of state."
+  status: Pending
+  approved: false
+  referral_source_reference: { id: 118 }
+  referred_by: null
+  custom_field_values: []
+  created_at: "2026-12-04T09:10:11Z"
+  updated_at: "2026-12-04T09:10:11Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own.
+      # The intake sheet (the long id in its address) and its tab. Its columns: received, name, email, phone, matter,
+      # referral source, MyCase lead id.
+      spreadsheet_id: '{{ "1AbCdEfGhIjKlMnOpQrStUvWxYz0123456789example" }}'
+      sheet: '{{ "Intake" }}'
+      # Your referral sources in MyCase (their ids) and the names to show; others show as their id.
+      sources: '{{ [{ id: 118, name: "Website" }, { id: 119, name: "Referral from a client" }, { id: 120, name: "Google" }] }}'
+      time_zone: '{{ "America/Chicago" }}'
+  - name: lead
+    set:
+      name: '{{ Proper(Trim(Coalesce(first_name, "") & " " & Coalesce(last_name, ""))) }}'
+      email: '{{ Lower(Trim(Coalesce(email, ""))) }}'
+      phone: '{{ regex_replace(Coalesce(cell_phone_number, work_phone_number, home_phone_number, ""), "[^0-9]", "") }}'
+      matter: '{{ Trim(Coalesce(lead_details, "")) }}'
+      source_id: "{{ referral_source_reference.id }}"
+      received: '{{ format_time(created_at, "%Y-%m-%d %H:%M", steps.settings.time_zone) }}'
+  - name: source
+    set:
+      name: >-
+        {{ Coalesce(First(Filter(steps.settings.sources As s, s.id = steps.lead.source_id)).name,
+        If(IsBlank(steps.lead.source_id), "", "Source " & steps.lead.source_id)) }}
+  - name: row
+    google_sheets:
+      action: add_row
+      credential: google_sheets
+      spreadsheet_id: "{{ steps.settings.spreadsheet_id }}"
+      sheet: "{{ steps.settings.sheet }}"
+      values: >-
+        {{ [steps.lead.received, steps.lead.name, steps.lead.email, steps.lead.phone, steps.lead.matter,
+            steps.source.name, Text(id)] }}
+    retry: { attempts: 3, wait: 30s }

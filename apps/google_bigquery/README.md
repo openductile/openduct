@@ -58,5 +58,6 @@ documentation, CC BY 4.0; the API under the Google APIs Terms of Service), with 
 
 ## Tested
 
-Recorded exchanges from Google's documented requests and answers (`tests/`), with made-up projects and rows. Not run
-against a live BigQuery project.
+Not run against a live account; tested against recorded exchanges.
+
+Recorded exchanges from Google's documented requests and answers (`tests/`), with made-up projects and rows.

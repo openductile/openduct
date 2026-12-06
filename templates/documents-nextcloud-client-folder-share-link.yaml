@@ -1,0 +1,54 @@
+format: 2
+name: Share each new file in a client's Nextcloud folder and email the client its link
+description: >-
+  For accountants, agencies and studios who keep a folder per client in their own Nextcloud. When a file is added
+  under Clients/<client>, a public link to it is made that expires in 14 days, and the client - looked up by the folder's
+  name in the clients data table - gets an email with the file's name and the link. A file in a folder with no client in
+  the table is left unshared. Needs: Nextcloud's webhook listeners sending file-created events to the workflow's address
+  (Nextcloud 30 and later), a Nextcloud credential called nextcloud (its address, a user and an app password), a data
+  table called clients (columns folder, name, email), and a Gmail sign-in called gmail.
+category: Documents
+trigger:
+  webhook: {}
+# What a test runs on: a file-created event as Nextcloud's webhook listeners send it.
+sample:
+  user: { uid: studio, displayName: Studio }
+  time: 1764766800
+  event:
+    class: OCP\Files\Events\Node\NodeCreatedEvent
+    node: { id: 48211, path: /studio/files/Clients/Harbour Bakery/Q4 accounts draft.pdf }
+steps:
+  - name: file
+    set:
+      # The path inside the user's files, and the client's folder: the name after Clients/.
+      path: '{{ regex_replace(event.node.path, "^/[^/]+/files/", "") }}'
+      folder: >-
+        {{ With({ f: regex_replace(event.node.path, "^/[^/]+/files/Clients/([^/]+)/.+$", "$1") },
+           If(f = event.node.path, "", f)) }}
+      name: '{{ regex_extract(event.node.path, "[^/]+$") }}'
+  - where: '{{ And(event.class = "OCP\Files\Events\Node\NodeCreatedEvent", starts_with(steps.file.path, "Clients/"), Not(IsBlank(steps.file.folder))) }}'
+  - name: client
+    table: { name: clients, action: get, where: { folder: "{{ steps.file.folder }}" }, limit: 1 }
+  - where: "{{ CountRows(steps.client) > 0 }}"
+  - name: link
+    nextcloud:
+      action: create_share
+      credential: nextcloud
+      path: "{{ steps.file.path }}"
+      # 3: a public link anyone with it may open; read only.
+      share_type: 3
+      permissions: 1
+      expire_date: '{{ format_time(add_time(Now(), 14, "days"), "%Y-%m-%d") }}'
+    retry: { attempts: 3, wait: 15s }
+  - name: email
+    gmail:
+      action: send_email
+      credential: gmail
+      to: "{{ First(steps.client).email }}"
+      subject: '{{ "New for you: " & steps.file.name }}'
+      text: >-
+        {{ "Hello " & First(steps.client).name & "," & Char(10) & Char(10) & "We have added " & steps.file.name &
+        " to your folder. You can open or download it here until " &
+        format_time(add_time(Now(), 14, "days"), "%d %B %Y") & ":" & Char(10) & steps.link.url & Char(10) & Char(10) &
+        "Best regards" }}
+    retry: { attempts: 3, wait: 30s }

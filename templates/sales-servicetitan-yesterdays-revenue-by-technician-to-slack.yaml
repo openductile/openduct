@@ -1,0 +1,77 @@
+format: 2
+name: Post yesterday's ServiceTitan revenue by technician to Slack
+description: >-
+  Every morning at 7, your team's Slack channel gets yesterday's numbers from ServiceTitan: the jobs completed, what
+  they came to, and each technician's share - "Bo Jensen: 2,140 (5 jobs)" - from the highest down, so the day starts
+  with who did what and nobody has to pull a report. A job worked by two technicians is split evenly between them; a
+  job with nobody assigned is counted as Unassigned. The totals are the jobs' totals in ServiceTitan, before any
+  payment is taken. Nothing is sent to a model. Needs: a ServiceTitan credential called servicetitan and a Slack
+  credential called slack.
+category: Sales
+trigger:
+  schedule: { every: day, at: "07:00", timezone: America/Los_Angeles }
+# What a test runs on: the schedule's run.
+sample:
+  scheduled_at: "2026-12-04T15:00:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the Slack channel, and your time zone (the schedule's too).
+      channel: '{{ "#daily-numbers" }}'
+      timezone: '{{ "America/Los_Angeles" }}'
+  # Yesterday, midnight to midnight on your clock, in UTC as ServiceTitan asks for it.
+  - name: day
+    set:
+      label: '{{ format_time(add_time(Now(), -1, "days"), "%A %d %B", steps.settings.timezone) }}'
+      from: >-
+        {{ format_time(parse_time(format_time(add_time(Now(), -1, "days"), "%Y-%m-%d", steps.settings.timezone), "%Y-%m-%d", steps.settings.timezone), "%Y-%m-%dT%H:%M:%SZ") }}
+      to: >-
+        {{ format_time(parse_time(format_time(Now(), "%Y-%m-%d", steps.settings.timezone), "%Y-%m-%d", steps.settings.timezone), "%Y-%m-%dT%H:%M:%SZ") }}
+  - name: jobs
+    servicetitan:
+      action: list_jobs
+      credential: servicetitan
+      status: Completed
+      completed_since: "{{ steps.day.from }}"
+      completed_before: "{{ steps.day.to }}"
+    retry: { attempts: 3, wait: 30s }
+  - name: crews
+    for_each:
+      items: "{{ Coalesce(steps.jobs, []) }}"
+      steps:
+        - name: assigned
+          servicetitan: { action: list_assignments, credential: servicetitan, job_id: "{{ item.id }}" }
+          retry: { attempts: 3, wait: 30s }
+        - name: job
+          set:
+            total: "{{ Coalesce(item.total, 0) }}"
+            techs: '{{ Distinct(ForAll(Filter(Coalesce(steps.assigned, []) As a, a.active) As a, a.technicianName)) }}'
+  # Each technician's share: a job split evenly between those on it.
+  - name: totals
+    javascript: |
+      const by = {};
+      let total = 0;
+      for (const row of steps.crews) {
+        const job = row.job || {};
+        const amount = Number(job.total) || 0;
+        const techs = (job.techs || []).filter(Boolean);
+        const names = techs.length ? techs : ["Unassigned"];
+        total += amount;
+        for (const name of names) {
+          by[name] = by[name] || { name, revenue: 0, jobs: 0 };
+          by[name].revenue += amount / names.length;
+          by[name].jobs += 1;
+        }
+      }
+      const techs = Object.values(by).sort((a, b) => b.revenue - a.revenue);
+      return { techs, total, jobs: steps.crews.length };
+  - name: posted
+    slack:
+      action: send
+      credential: slack
+      channel: "{{ steps.settings.channel }}"
+      text: >-
+        {{ If(steps.totals.jobs = 0, "No jobs were completed in ServiceTitan on " & steps.day.label & ".",
+          "*" & steps.day.label & ": " & steps.totals.jobs & " jobs completed, " & Text(steps.totals.total, "#,##0") & " in all*" & Char(10) &
+          join(map(steps.totals.techs, t -> concat(t.name, ": ", Text(t.revenue, "#,##0"), " (", t.jobs, If(t.jobs = 1, " job)", " jobs)"))), Char(10))) }}
+    retry: { attempts: 3, wait: 30s }

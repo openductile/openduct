@@ -129,12 +129,12 @@ impl Needs {
     }
 }
 
-/// A name a definition gives literally: an expression (`{{ }}`) is worked out in the run, and not known here.
+/// A name a definition gives literally: a formula is worked out in the run, and not known here.
 fn literal(value: &Value) -> Option<&str> {
     value
         .as_str()
         .map(str::trim)
-        .filter(|s| !s.is_empty() && !s.contains("{{"))
+        .filter(|s| !s.is_empty() && !openduct_flow::is_worked_out(s))
 }
 
 /// What a definition names of its workspace: every `credential` set anywhere in it (steps, a trigger, an agent's

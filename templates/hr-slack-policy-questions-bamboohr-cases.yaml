@@ -1,0 +1,139 @@
+format: 2
+name: Answer staff HR questions in Slack from your handbook, and pass the rest to HR
+description: >-
+  Staff ask HR questions in a direct message to your Slack app (starting one with "HR:" asks for a person). The handbook page you name is read, the passages
+  closest to the question are picked here, and a model answers from those passages only, saying how sure it is.
+  Asked about their holiday, a person also gets their own balance from BambooHR, added here - the model never sees
+  it. Questions on sensitive matters (health, harassment, pay disputes, leaving, legal matters and the like) go
+  straight to a person, as do those the handbook does not answer or the model is unsure of: the question is posted
+  in your private HR channel as a case, and the person is told someone will follow up. The model gets the question
+  with email addresses and phone numbers taken out, never a name. Needs: a Slack credential called slack (the app
+  with direct messages, users:read.email), a BambooHR credential called bamboohr, and an AI credential called model.
+category: HR
+trigger:
+  slack: { when: message, credential: slack }
+# What a test runs on: a direct message as Slack sends it.
+sample:
+  type: message
+  channel: D024BE91L
+  channel_type: im
+  user: U024BE7LH
+  text: How many days of holiday can I carry over into next year?
+  ts: "1796300000.000100"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the handbook (a page anyone with the address can read), the private HR channel,
+      # and how sure an answer must be to be given.
+      handbook: '{{ "https://handbook.harbourworks.example/people" }}'
+      hr_channel: '{{ "C0HRCASES1" }}'
+      sure: "{{ 0.7 }}"
+  # Direct messages from people only.
+  - where: '{{ And(channel_type = "im", IsBlank(bot_id), IsBlank(subtype)) }}'
+  - name: question
+    javascript: |
+      const text = String(value.text || "").replace(/<@[A-Z0-9]+>/g, "").replace(/<mailto:[^|>]+\|[^>]+>/g, "[email]")
+        .replace(/[\w.+-]+@[\w-]+(\.[\w-]+)+/g, "[email]").replace(/\+\d[\d\s().-]{7,}\d|\b0\d{2,4}[\s\/-]\d{3,4}[\s-]?\d{0,5}\b/g, "[phone]").trim().slice(0, 1500);
+      const sensitive = /\b(harass\w*|bull(y|ying|ied)|discriminat\w*|assault|abuse\w*|sick\w*|ill(ness)?|medical|diagnos\w*|pregnan\w*|disabilit\w*|mental health|stress\w*|burn ?out|grievance|complain\w*|whistle\w*|lawyer|legal|tribunal|sue|resign\w*|quit|notice period|dismiss\w*|fired|redundan\w*|salary|pay (rise|raise|cut)|underpaid|visa|immigration)\b/i.test(text);
+      const timeOff = /\b(holiday|vacation|pto|time off|days off|annual leave|leave balance|carry over|urlaub)\b/i.test(text);
+      const asked = /^\s*hr\s*:/i.test(text);
+      return { text: text.replace(/^\s*hr\s*:\s*/i, ""), sensitive, timeOff, asked };
+  - where: "{{ Len(steps.question.text) > 3 }}"
+  - name: answer
+    if:
+      when: "{{ Not(Or(steps.question.sensitive, steps.question.asked)) }}"
+      then:
+        - name: page
+          http: { url: "{{ steps.settings.handbook }}", response: text, timeout: 30s }
+          retry: { attempts: 2, wait: 10s }
+        - name: passages
+          javascript: |
+            const html = String((steps.page && steps.page.body) || "");
+            const text = html.replace(/<(script|style)[\s\S]*?<\/\1>/gi, " ").replace(/<\/(p|div|li|h[1-6]|tr|section)>/gi, "\n\n")
+              .replace(/<br\s*\/?>/gi, "\n").replace(/<[^>]+>/g, " ").replace(/&nbsp;/g, " ").replace(/&amp;/g, "&").replace(/[ \t]+/g, " ");
+            const stop = new Set("a an and are as at be by can do does for from has have how i if in is it its my of on or the to we what when where which who will with you your me".split(" "));
+            const words = (t) => new Set(t.toLowerCase().split(/[^a-z0-9äöüéèà]+/).filter((w) => w.length > 2 && !stop.has(w)));
+            const pieces = [];
+            let cur = "";
+            for (const para of text.split(/\n\s*\n/).map((p) => p.trim()).filter(Boolean)) {
+              if ((cur + "\n" + para).length > 1200 && cur) { pieces.push(cur); cur = para; } else cur = cur ? cur + "\n" + para : para;
+            }
+            if (cur) pieces.push(cur);
+            const q = words(steps.question.text);
+            return pieces.map((p, i) => ({ n: i + 1, text: p.slice(0, 1500), score: [...words(p)].filter((w) => q.has(w)).length }))
+              .filter((p) => p.score > 0).sort((a, b) => b.score - a.score).slice(0, 4);
+        - name: drafted
+          if:
+            when: "{{ CountRows(steps.passages) > 0 }}"
+            then:
+              - name: model_answer
+                ai:
+                  credential: model
+                  system: >-
+                    You answer an employee's question using only the handbook passages given. Answer briefly and
+                    plainly, in the language of the question. Say how sure you are (0 to 1) that the passages answer it.
+                    When they do not, or the question needs a person's judgement, say needs_person.
+                  prompt: '{{ "Question: " & steps.question.text & Char(10) & Char(10) & Concat(steps.passages, "Passage " & n & ":" & Char(10) & text, Char(10) & Char(10)) }}'
+                  schema:
+                    type: object
+                    properties:
+                      answer: { type: string, maxLength: 1200 }
+                      sure: { type: number, minimum: 0, maximum: 1 }
+                      needs_person: { type: boolean }
+                    required: [sure, needs_person]
+                  temperature: 0
+                  max_tokens: 600
+                retry: { attempts: 2, wait: 15s }
+  - name: route
+    set:
+      to: >-
+        {{ If(Or(steps.question.sensitive, steps.question.asked, IsBlank(steps.model_answer.json.answer), Coalesce(steps.model_answer.json.needs_person, true),
+                 Coalesce(steps.model_answer.json.sure, 0) < steps.settings.sure), "open case", "answer") }}
+  - name: balance
+    if:
+      when: '{{ And(steps.route.to = "answer", steps.question.timeOff) }}'
+      then:
+        - name: who
+          slack: { action: get_user, credential: slack, user: "{{ user }}" }
+          on_error: continue
+        - name: staff
+          bamboohr: { action: list_employees, credential: bamboohr }
+          retry: { attempts: 2, wait: 15s }
+        - name: match
+          javascript: |
+            const email = String((((steps.who || {}).profile) || {}).email || "").toLowerCase();
+            const e = email ? (steps.staff || []).find((x) => String(x.workEmail || "").toLowerCase() === email) : null;
+            return { id: e ? e.id : "" };
+        - name: own
+          if:
+            when: "{{ Not(IsBlank(steps.match.id)) }}"
+            then:
+              - name: balances
+                bamboohr: { action: get_time_off_balances, credential: bamboohr, employee_id: "{{ steps.match.id }}" }
+                on_error: continue
+  - name: told
+    if:
+      when: '{{ steps.route.to = "answer" }}'
+      then:
+        - name: reply
+          slack:
+            action: reply
+            credential: slack
+            channel: "{{ channel }}"
+            thread_ts: "{{ ts }}"
+            text: >-
+              {{ steps.model_answer.json.answer &
+                 If(CountRows(Coalesce(steps.balances, [])) = 0, "",
+                    Char(10) & Char(10) & "Your balances in BambooHR today: " & Concat(steps.balances, name & " " & balance & " " & units, "; ") & ".") &
+                 Char(10) & "_From the handbook. To ask a person instead, write HR: and your question._" }}
+      else:
+        - name: case
+          slack:
+            action: send
+            credential: slack
+            channel: "{{ steps.settings.hr_channel }}"
+            text: >-
+              {{ "New HR case from <@" & user & ">" & If(steps.question.sensitive, " (a sensitive matter - not sent to the model)", If(steps.question.asked, " (they asked for a person)", " (the handbook did not answer it)")) & ":" & Char(10) & "> " & Substitute(text, Char(10), Char(10) & "> ") }}
+          retry: { attempts: 3, wait: 15s }
+        - name: passed_on
+          slack: { action: reply, credential: slack, channel: "{{ channel }}", thread_ts: "{{ ts }}", text: "Thanks - I have passed this to the HR team, and someone will get back to you directly." }

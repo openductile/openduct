@@ -1,3 +1,4 @@
+format: 2
 name: Quote replies to price questions, sent once you approve
 description: >-
   Run it by hand when the price questions pile up: an AI agent finds the unanswered quote requests of the last few
@@ -53,11 +54,11 @@ steps:
           required: [replies]
   - name: list
     set:
-      replies: "has(steps.drafts.json.replies) ? steps.drafts.json.replies : []"
+      replies: '{{ If(Not(IsMissing(steps.drafts.json.replies)), steps.drafts.json.replies, []) }}'
   # Nothing to answer: nothing to approve.
   - name: any
     if:
-      when: size(steps.list.replies) == 0
+      when: '{{ Len(steps.list.replies) = 0 }}'
       then:
         - stop: {}
   - name: review
@@ -65,15 +66,15 @@ steps:
       action: send_email
       credential: gmail
       to: "{{ value.owner }}"
-      subject: "{{ size(steps.list.replies) }} quote replies to approve"
+      subject: "{{ Len(steps.list.replies) }} quote replies to approve"
       text: >-
-        {{ steps.list.replies.map(r, 'To: ' + r.to + '\nSubject: ' + r.subject + '\n\n' + r.text).join('\n\n----------\n\n') }}
+        {{ Concat(ForAll(steps.list.replies As r, ((((("To: " & r.to) & Char(10) & "Subject: ") & r.subject) & Char(10) & Char(10)) & r.text)), Value, Char(10) & Char(10) & "----------" & Char(10) & Char(10)) }}
 
         Approve or decline them all here (the link works once): {{ links.decide }}
     retry: { attempts: 3, wait: 30s }
   - name: decide
     approval:
-      title: "Send {{ size(steps.list.replies) }} quote replies?"
+      title: "Send {{ Len(steps.list.replies) }} quote replies?"
       description: The drafts are in the e-mail you were sent.
       comment: true
       approve: Send them
@@ -82,17 +83,17 @@ steps:
       on_timeout: continue
   - name: send_all
     if:
-      when: steps.decide.approved && size(steps.list.replies) > 0
+      when: '{{ And(steps.decide.approved, Len(steps.list.replies) > 0) }}'
       then:
         - name: each
           for_each:
-            items: steps.list.replies
+            items: '{{ steps.list.replies }}'
             steps:
               - name: reply
                 gmail:
                   action: send_email
                   credential: gmail
                   to: "{{ item.to }}"
-                  subject: "{{ item.subject.startsWith('Re:') ? item.subject : 'Re: ' + item.subject }}"
+                  subject: '{{ If(StartsWith(item.subject, "Re:"), item.subject, ("Re: " & item.subject)) }}'
                   text: "{{ item.text }}"
                 retry: { attempts: 3, wait: 30s }

@@ -1,0 +1,134 @@
+format: 2
+name: Answer account managers' questions about a customer from its HubSpot notes, in a chat
+description: >-
+  A chat for your account managers, with a password. Ask "what did Nordfrakt say about pricing?" - starting with
+  the company, or naming it - and the company is found in HubSpot, the notes on its timeline over the past 18 months
+  are read, and those closest to the question picked here (the latest notes when the question is general, as "what
+  is new with Nordfrakt?"). A model answers from those notes only, each point with the note's date, and a link to the
+  company in HubSpot is added. It says so when the notes do not answer it. The model never sees a name, an email
+  address or a phone number: the company's contacts and your HubSpot users become placeholders like [person 2], put
+  back in the answer afterwards. Needs: a HubSpot credential called hubspot (reading companies, contacts, notes and
+  owners), and an AI credential called model.
+category: Sales
+trigger:
+  chat:
+    texts:
+      title: Ask about an account
+      welcome: Name the company and ask - "Nordfrakt - what did they say about pricing?"
+      placeholder: Company - your question
+    origins: []
+    # Set a password of your own: the chat answers from your CRM.
+    password: change-this-password
+    history: 4
+    stream: answer
+    limits: { message: 800, per_session: 30, per_address: 60 }
+# What a test runs on: a message as this trigger gives it.
+sample:
+  message: What did Nordfrakt say about pricing for the renewal?
+  session: 7c1e4b9a20d35f86e1a4c7b2d9f03e15
+  history: []
+  person: {}
+steps:
+  - name: settings
+    set:
+      # Change these to your own: your HubSpot account's number (in its addresses: app.hubspot.com/contacts/<number>),
+      # and how many days back to read notes.
+      portal: '{{ "48120345" }}'
+      days: "{{ 548 }}"
+  # The company: before " - " or ":" when the question starts with it, or else the first name written with capitals.
+  - name: asked
+    javascript: |
+      const text = String(value.message).trim();
+      const lead = text.match(/^([^:?\n]{2,60}?)\s+(-|–|:)\s+(.+)$/s);
+      const skip = new Set("What When Where Which Who Whom Why How Did Does Do Is Are Was Were Can Could Should Would Will Has Have Any Tell Give Show List Summarise Summarize The A An I We Our Their They".split(" "));
+      const caps = [...text.matchAll(/\b(\p{Lu}[\p{L}\d&.'-]*(?:\s+\p{Lu}[\p{L}\d&.'-]*){0,2})/gu)].map((m) => m[1].split(/\s+/).filter((w) => !skip.has(w)).join(" ")).filter((w) => w.length > 1);
+      const company = lead ? lead[1].trim() : (caps[0] || "");
+      return { company, question: lead ? lead[3].trim() : text };
+  - name: found
+    if:
+      when: "{{ Not(IsBlank(steps.asked.company)) }}"
+      then:
+        - name: companies
+          hubspot: { action: search_companies, credential: hubspot, query: "{{ steps.asked.company }}" }
+          retry: { attempts: 2, wait: 10s }
+  - name: company
+    javascript: |
+      const list = steps.companies || [];
+      const want = steps.asked.company.toLowerCase();
+      const c = list.find((x) => String((x.properties || {}).name || "").toLowerCase() === want)
+        || list.find((x) => String((x.properties || {}).name || "").toLowerCase().includes(want)) || list[0];
+      return c ? { id: String(c.id), name: (c.properties || {}).name || steps.asked.company } : { id: "" };
+  - name: known
+    if:
+      when: "{{ IsBlank(steps.company.id) }}"
+      then:
+        - name: which
+          respond:
+            body: { text: "{{ If(IsBlank(steps.asked.company), \"Which company? Start with its name - as: Nordfrakt - what did they say about pricing?\", \"I could not find \" & steps.asked.company & \" in HubSpot. Write its name as HubSpot has it, then your question.\") }}" }
+        - stop: {}
+  - name: notes
+    hubspot: { action: company_notes, credential: hubspot, company_id: "{{ steps.company.id }}", since: '{{ format_time(add_time(Now(), -steps.settings.days, "days"), "%Y-%m-%dT00:00:00Z") }}' }
+    retry: { attempts: 2, wait: 10s }
+  - name: contacts
+    hubspot: { action: search_contacts, credential: hubspot, filters: '{{ [{ propertyName: "associatedcompanyid", operator: "EQ", value: steps.company.id }] }}', properties: "firstname,lastname,email" }
+    retry: { attempts: 2, wait: 10s }
+  - name: owners
+    hubspot: { action: list_owners, credential: hubspot }
+    retry: { attempts: 2, wait: 10s }
+  # Each note as text, its people as [person n], and the eight closest to the question (or the latest eight).
+  - name: passages
+    javascript: |
+      const esc = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const people = [];
+      const add = (first, last) => { const name = [first, last].filter(Boolean).join(" ").trim(); if (name.length > 1 && !people.some((p) => p.name === name)) people.push({ tag: "[person " + (people.length + 1) + "]", name, parts: [first, last].filter((x) => x && x.length > 2) }); };
+      for (const c of steps.contacts || []) add((c.properties || {}).firstname, (c.properties || {}).lastname);
+      for (const o of steps.owners || []) add(o.firstName, o.lastName);
+      const names = people.flatMap((p) => [[p.name, p.tag], ...p.parts.map((x) => [x, p.tag])]).sort((a, b) => b[0].length - a[0].length);
+      const mask = (t) => {
+        let s = String(t || "");
+        for (const [n, tag] of names) s = s.replace(new RegExp("\\b" + esc(n) + "\\b", "gi"), tag);
+        return s.replace(/[\w.+-]+@[\w-]+(\.[\w-]+)+/g, "[email]")
+          .replace(/\+\d[\d\s().\/-]{7,}\d|\(\d{3}\)\s?\d{3}[\s.-]\d{4}|\b0\d{2,4}[\s\/-]\d{3,4}[\s-]?\d{0,5}\b|\b\d{3}[\s.-]\d{3}[\s.-]\d{4}\b/g, "[phone]");
+      };
+      const owner = new Map((steps.owners || []).map((o) => [String(o.id), people.find((p) => p.name === [o.firstName, o.lastName].filter(Boolean).join(" "))]));
+      const stop = new Set("a an and are as at be by can could do does for from has have how i if in is it its my of on or the to we what when where which who will with you your me am our any there this that did said say they them their about new latest".split(" "));
+      // Word stems: price, prices and pricing are one; renewal and renewed another.
+      const stem = (w) => (w.length > 4 ? w.replace(/(ings|ing|ions|ion|ments|ment|ed|es|e|s|ly)$/, "") : w).slice(0, 5);
+      const words = (t) => new Set(String(t).toLowerCase().split(/[^\p{L}\p{N}]+/u).filter((w) => w.length > 2 && !stop.has(w)).map(stem));
+      const companyWords = words(steps.company.name + " " + steps.asked.company);
+      const q = new Set([...words(steps.asked.question)].filter((w) => !companyWords.has(w)));
+      const notes = (steps.notes || []).map((n) => {
+        const p = n.properties || {};
+        const text = String(p.hs_note_body || "").replace(/<br\s*\/?>|<\/(p|div|li)>/gi, "\n").replace(/<[^>]+>/g, " ").replace(/&nbsp;/g, " ").replace(/&amp;/g, "&").replace(/[ \t]+/g, " ").trim();
+        return { date: String(p.hs_timestamp || "").slice(0, 10), by: (owner.get(String(p.hubspot_owner_id)) || {}).tag || "", text: mask(text).slice(0, 2000) };
+      }).filter((n) => n.text.length > 3);
+      const scored = notes.map((n) => ({ ...n, score: [...words(n.text)].filter((w) => q.has(w)).length }));
+      const pick = q.size && scored.some((n) => n.score > 0) ? scored.filter((n) => n.score > 0).sort((a, b) => b.score - a.score || b.date.localeCompare(a.date)) : scored;
+      return {
+        list: pick.slice(0, 8).map((n, i) => ({ n: i + 1, date: n.date, by: n.by, text: n.text })), read: notes.length,
+        names: Object.fromEntries(people.map((p) => [p.tag, p.name])), question: mask(steps.asked.question),
+      };
+  - name: answer
+    ai:
+      credential: model
+      system: >-
+        You help an account manager with a customer, using only the CRM notes given, numbered and dated. Answer
+        briefly and plainly; end each point with the note numbers it rests on in brackets, like [2], and say when
+        it was noted. If notes disagree, give the latest and say it changed. People are written as [person n]: keep
+        those as they are. If the notes do not answer it, say only: The notes do not say. [none]
+      messages: "{{ value.history }}"
+      prompt: '{{ "Company: " & steps.company.name & Char(10) & Char(10) & If(CountRows(steps.passages.list) = 0, "(No notes.)", Concat(steps.passages.list, "Note " & n & ", " & date & If(IsBlank(by), "", " by " & by) & ":" & Char(10) & text, Char(10) & Char(10))) & Char(10) & Char(10) & "Question: " & steps.passages.question }}'
+      temperature: 0
+      max_tokens: 700
+    retry: { attempts: 2, wait: 10s }
+  - name: reply
+    javascript: |
+      const said = String((steps.answer || {}).text || "").trim();
+      const link = "https://app.hubspot.com/contacts/" + steps.settings.portal + "/record/0-2/" + steps.company.id;
+      if (!steps.passages.list.length || /\[none\]/i.test(said))
+        return { text: "The notes on " + steps.company.name + " do not say (" + steps.passages.read + " notes read).\n\n" + link };
+      const back = (s) => String(s).replace(/\[person \d+\]/g, (t) => steps.passages.names[t] || t);
+      return { text: back(said) + ("\n\nFrom " + steps.company.name + "'s notes in HubSpot: " + link) };
+  - name: respond
+    respond:
+      body: { text: "{{ steps.reply.text }}" }

@@ -1,0 +1,57 @@
+format: 2
+name: What is due today in Google Tasks, in one message each morning
+description: >-
+  Every morning one Telegram message lists what is due in your Google Tasks - what is overdue first, with how many
+  days, then what is due today, each under its list's name - and how many open tasks have no date, so the day starts
+  with a plan instead of an app. A morning with nothing due says so in one line. Nothing is sent to a model. Needs: a
+  Google Tasks sign-in called tasks, and a Telegram credential called telegram (a bot you have started a chat with).
+category: Productivity
+trigger:
+  schedule: { every: day, at: "07:00", timezone: Europe/London }
+sample:
+  scheduled_at: "2026-12-04T07:00:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the chat with your bot (its id), and your time zone.
+      chat: '{{ "123456789" }}'
+      timezone: '{{ "Europe/London" }}'
+  - name: today
+    set:
+      day: '{{ format_time(Now(), "%Y-%m-%d", steps.settings.timezone) }}'
+  - name: lists
+    google_tasks: { action: list_task_lists, credential: tasks }
+    retry: { attempts: 3, wait: 30s }
+  - name: open
+    for_each:
+      items: "{{ FirstN(Coalesce(steps.lists, []), 20) }}"
+      steps:
+        - name: tasks
+          google_tasks: { action: list_tasks, credential: tasks, list_id: "{{ item.id }}", only_open: true }
+          retry: { attempts: 3, wait: 30s }
+        # Google Tasks keeps only a due day (its time is always midnight).
+        - name: dated
+          set:
+            list: >-
+              {{ ForAll(Coalesce(steps.tasks, []) As t, { list: item.title, title: t.title, due: If(IsBlank(t.due), "", Left(t.due, 10)) }) }}
+  - name: all
+    set:
+      tasks: "{{ Flatten(ForAll(steps.open As o, o.dated.list)) }}"
+  - name: due
+    set:
+      late: '{{ Sort(Filter(steps.all.tasks, And(Not(IsBlank(due)), due < steps.today.day)), due, SortOrder.Ascending) }}'
+      now: '{{ Filter(steps.all.tasks, due = steps.today.day) }}'
+      undated: '{{ CountRows(Filter(steps.all.tasks, IsBlank(due))) }}'
+  - name: message
+    set:
+      text: >-
+        {{ If(And(CountRows(steps.due.late) = 0, CountRows(steps.due.now) = 0), "Nothing due today." & If(steps.due.undated = 0, "", " "),
+        Concat(Filter([
+          If(CountRows(steps.due.late) = 0, "", "Overdue:" & Char(10) & Concat(steps.due.late, "- " & title & " (" & list & ", " &
+            Text(Int(diff_time(steps.today.day & "T00:00:00Z", due & "T00:00:00Z", "days"))) & " days)", Char(10))),
+          If(CountRows(steps.due.now) = 0, "", "Today:" & Char(10) & Concat(steps.due.now, "- " & title & " (" & list & ")", Char(10)))
+        ], Not(IsBlank(Value))), Value, Char(10) & Char(10)) & If(steps.due.undated = 0, "", Char(10) & Char(10))) &
+        If(steps.due.undated = 0, "", If(steps.due.undated = 1, "1 open task has no date.", Text(steps.due.undated) & " open tasks have no date.")) }}
+  - name: sent
+    telegram: { action: send, credential: telegram, chat_id: "{{ steps.settings.chat }}", text: "{{ steps.message.text }}" }
+    retry: { attempts: 3, wait: 30s }

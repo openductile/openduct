@@ -1,0 +1,90 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Signal, through your own signal-cli REST API server: written by hand from its documentation, read 2026-12-04 - the
+# Swagger reference, https://bbernhard.github.io/signal-cli-rest-api/ (src/docs/swagger.json in
+# github.com/bbernhard/signal-cli-rest-api: POST /v2/send, GET /v1/groups/{number}, GET /v1/receive/{number}, the
+# {error} refusal), its README (execution modes: receive is a plain GET only in normal and native mode) and
+# doc/EXAMPLES.md (one group, or numbers, per send; a group by the id the group list gives). The server has no sign-in
+# of its own. Labels and descriptions are our own words.
+format: 2
+app: signal
+name: Signal
+category: messaging
+description: "Signal messages sent and received through a signal-cli REST API server of your own: to people's numbers or to a group, with pictures, the groups listed, and a run for each message the number gets."
+docs: https://bbernhard.github.io/signal-cli-rest-api/
+base_url_field: address
+sign_in:
+  - id: signal_cli_rest
+    label: "Your signal-cli REST API server's address, and the number registered on it"
+    fields:
+      - { name: address, label: "Your server's address, such as http://signal.home.example:8080" }
+      - { name: number, label: "The Signal number registered or linked on it, with its country code, such as +4915100000000" }
+# The server answers a refusal with {error}; a send refused for too many messages says so with challenge tokens.
+error: "type(value) == map && has(value.error) && status >= 400 ? value.error : null"
+default_action: send
+actions:
+  send:
+    label: Send a message
+    description: "A message from your number to one or more people (their numbers, with the country code) or to one group (its id, group....), with pictures or files as Base64 when given; numbers and a group cannot be mixed in one message."
+    write: true
+    method: POST
+    path: /v2/send
+    inputs:
+      - { name: recipients, label: "Who gets it: a list of numbers (+4915100000000), or one group's id (group....)", kind: list, required: true }
+      - { name: message, label: The message, required: true }
+      - { name: styled, label: "Read *italic*, **bold**, ~strikethrough~ and `monospace` in the message", kind: boolean }
+      - { name: attachments, label: "Pictures or files, each as Base64 (data:image/jpeg;base64,... names its type)", kind: list }
+      - { name: notify_self, label: "Notify your own devices too", kind: boolean }
+    send:
+      number: "{{ credential.number }}"
+      recipients: "{{ input.recipients }}"
+      message: "{{ input.message }}"
+      text_mode: '{{ If(Coalesce(input.styled, false), "styled", Blank()) }}'
+      base64_attachments: "{{ input.attachments }}"
+      notify_self: "{{ input.notify_self }}"
+    # One answer for each group or set of numbers sent to (a single record from older servers).
+    result: >-
+      [type(value) == list ? value : [value]].map(l, {'sent': true,
+      'timestamp': size(l) > 0 && has(l[0].timestamp) ? l[0].timestamp : null, 'answers': l})[0]
+    output: { sent: boolean, timestamp: text, answers: list }
+  list_groups:
+    label: List groups
+    description: "The groups your number is in: each one's id (to send to), name, description, members and admins."
+    method: GET
+    path: "/v1/groups/{{ credential.number }}"
+    items: value
+    output: { id: text, internal_id: text, name: text, description: text, members: list, admins: list, pending_invites: list, blocked: boolean, invite_link: text }
+  receive:
+    label: Receive new messages
+    description: "The messages that came to your number since the last time it was asked - who sent each, when, its text and its group - taken from the server's queue (normal and native mode only)."
+    method: GET
+    path: "/v1/receive/{{ credential.number }}"
+    query: { timeout: "{{ Coalesce(input.wait_seconds, 1) }}", ignore_attachments: "true", ignore_stories: "true" }
+    inputs:
+      - { name: wait_seconds, label: "How long to wait for messages, in seconds (1 when empty)", kind: number }
+    timeout: 120
+    items: value
+    output: { account: text, envelope: record }
+triggers:
+  new_message:
+    label: A new message
+    description: >-
+      Each text message your number gets, from a person or in a group, asked for every minute: who sent it (number,
+      name), when, the text, and the group's id and name. The server must run in normal or native mode, where the
+      queue is read over plain HTTP.
+    poll:
+      method: GET
+      path: "/v1/receive/{{ credential.number }}"
+      query: { timeout: "1", ignore_attachments: "true", ignore_stories: "true" }
+      items: >-
+        value.filter(m, has(m.envelope) && has(m.envelope.dataMessage) && m.envelope.dataMessage != null
+        && has(m.envelope.dataMessage.message) && m.envelope.dataMessage.message != null)
+      id: "string(item.envelope.timestamp) + '-' + (has(item.envelope.sourceUuid) ? item.envelope.sourceUuid : item.envelope.source)"
+      event: >-
+        {'from': has(item.envelope.sourceNumber) ? item.envelope.sourceNumber : item.envelope.source,
+        'from_name': has(item.envelope.sourceName) ? item.envelope.sourceName : null,
+        'timestamp': item.envelope.timestamp,
+        'text': item.envelope.dataMessage.message,
+        'group_id': has(item.envelope.dataMessage.groupInfo) ? item.envelope.dataMessage.groupInfo.groupId : null,
+        'group_name': has(item.envelope.dataMessage.groupInfo) && has(item.envelope.dataMessage.groupInfo.groupName) ? item.envelope.dataMessage.groupInfo.groupName : null}
+      every: 1m

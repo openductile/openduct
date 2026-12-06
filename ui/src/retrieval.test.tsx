@@ -58,6 +58,7 @@ describe("retrieval steps", () => {
     }
     expect(fresh("vector_store", new Set()).vector_store).toMatchObject({ action: "add", pieces: "steps.split.pieces", create: true });
     expect(summaryOf("split_text", { split_text: { by: "markdown", size: 800 } })).toBe("by markdown, 800 characters");
+    expect(summaryOf("split_text", { split_text: { by: "tokens", size: 450 } })).toBe("by tokens, 450 tokens");
     expect(summaryOf("vector_store", { vector_store: { action: "search", table: "doc_pieces" } })).toBe("find in doc_pieces");
     expect(summaryOf("ask_documents", { ask_documents: { table: "doc_pieces" } })).toBe("from doc_pieces");
   });
@@ -124,7 +125,7 @@ describe("retrieval steps", () => {
     expect(summaryOf("vector_store", { vector_store: { action: "add", store: "qdrant", collection: "kb" } })).toBe("add to kb");
   });
 
-  it("an agent's memory: kept by OpenDuct, or in PostgreSQL, Redis or a data table, each with what it needs", () => {
+  it("an agent's memory: kept by OpenDuct, or in PostgreSQL, Redis, MongoDB or a data table, each with what it needs", () => {
     const seen: { memory: Fields } = { memory: { key: "{{ value.chat }}", window: 10 } };
     function Harness() {
       const [memory, setMemory] = useState<Fields>(seen.memory);
@@ -143,6 +144,8 @@ describe("retrieval steps", () => {
     expect(seen.memory).toEqual({ key: "{{ value.chat }}", window: 10, store: "postgres", credential: "", table: "agent_memory", create: true });
     fireEvent.change(select("Database"), { target: { value: "docs-db" } });
     expect(seen.memory.credential).toBe("docs-db");
+    fireEvent.change(select("Kept in"), { target: { value: "mongodb" } });
+    expect(seen.memory).toEqual({ key: "{{ value.chat }}", window: 10, store: "mongodb", credential: "", collection: "", create: true });
     fireEvent.change(select("Kept in"), { target: { value: "table" } });
     expect(seen.memory).toEqual({ key: "{{ value.chat }}", window: 10, store: "table", table: "agent_memory" });
     fireEvent.change(select("Kept in"), { target: { value: "broker" } });

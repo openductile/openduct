@@ -1,0 +1,75 @@
+format: 2
+name: Post PagerDuty incidents to Slack with who is on call
+description: >-
+  Each incident PagerDuty opens is posted to your team's Slack channel with what the alert alone does not say: who is
+  on call for it right now, and until when, and who comes next if they do not answer - looked up in its escalation
+  policy at that moment. The post shows the urgency and priority, the service, the incident number and title, who it
+  is assigned to, and links to the incident and its conference bridge if it has one, so everyone sees at a glance who
+  is on it. Times follow your time zone. Nothing is sent to a model. Needs: a PagerDuty credential called pagerduty
+  (an API key that may read incidents and on-call schedules and subscribe to webhooks), and a Slack credential called
+  slack (a bot in the channel).
+category: Engineering
+trigger:
+  # Only incidents opened (the default); add incident.escalated or incident.reopened, with commas, to post those too.
+  pagerduty: { when: incident_changed, credential: pagerduty }
+# What a test runs on: an incident event as this trigger gives it.
+sample:
+  event_type: incident.triggered
+  occurred_at: "2026-12-03T14:12:00.000Z"
+  agent: { id: PSVC001, type: service_reference, summary: Checkout API }
+  incident:
+    id: Q2ZQ9EXAMPLE
+    type: incident
+    number: 4127
+    status: triggered
+    title: "Checkout API: error rate above 5% for 5 minutes"
+    html_url: https://harbourworks.pagerduty.com/incidents/Q2ZQ9EXAMPLE
+    created_at: "2026-12-03T14:12:00Z"
+    urgency: high
+    priority: { id: P1ID, summary: P1 }
+    service: { id: PSVC001, summary: Checkout API, html_url: "https://harbourworks.pagerduty.com/services/PSVC001" }
+    escalation_policy: { id: PEP0001, summary: Checkout on-call }
+    assignees: [{ id: PUSER01, summary: Lee Park }]
+    conference_bridge: { conference_number: "", conference_url: "https://meet.example.com/checkout-war-room" }
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the channel and your time zone.
+      channel: '{{ "#incidents" }}'
+      zone: '{{ "Europe/London" }}'
+  - name: oncall
+    pagerduty: { action: list_oncalls, credential: pagerduty, escalation_policy_id: "{{ incident.escalation_policy.id }}" }
+    retry: { attempts: 3, wait: 30s }
+  # When each on-call ends, in your time zone (none for someone always on call).
+  - name: ends
+    set:
+      list: '{{ ForAll(Coalesce(steps.oncall, []) As o, If(IsBlank(o.end), "", format_time(o.end, "%a %H:%M", steps.settings.zone))) }}'
+  - name: post
+    javascript: |
+      const i = value.incident || {};
+      // Who is on call at each level now, the first level first; one name once a level.
+      const levels = {};
+      (steps.oncall || []).forEach((o, n) => {
+        const lvl = Number(o.escalation_level) || 1, who = (o.user || {}).summary;
+        if (!who) return;
+        levels[lvl] = levels[lvl] || [];
+        if (!levels[lvl].some((x) => x.who === who)) levels[lvl].push({ who, end: (steps.ends.list || [])[n] || "" });
+      });
+      const order = Object.keys(levels).map(Number).sort((a, b) => a - b);
+      const until = (e) => (e ? " until " + e : "");
+      const first = order.length ? levels[order[0]].map((x) => "*" + x.who + "*" + until(x.end)).join(", ") : "nobody on call - check the escalation policy";
+      const next = order.length > 1 ? levels[order[1]].map((x) => x.who).join(", ") : "";
+      const urgent = String(i.urgency) === "high";
+      const assigned = (i.assignees || []).map((a) => a.summary).filter(Boolean).join(", ");
+      const bridge = (i.conference_bridge || {}).conference_url;
+      const lines = [
+        (urgent ? ":red_circle:" : ":large_yellow_circle:") + " *[" + String(i.urgency || "").toUpperCase() + (i.priority ? " " + i.priority.summary : "") + "]* <" + i.html_url + "|#" + i.number + " " + String(i.title || "").slice(0, 150) + ">",
+        "Service: " + ((i.service || {}).summary || "?") + (value.event_type !== "incident.triggered" ? " - " + value.event_type.replace("incident.", "") : ""),
+        "On call: " + first + (next ? "; next: " + next : ""),
+        assigned ? "Assigned to: " + assigned : null,
+        bridge ? "<" + bridge + "|Join the bridge>" : null,
+      ].filter(Boolean);
+      return { text: lines.join("\n") };
+  - name: posted
+    slack: { action: send, credential: slack, channel: "{{ steps.settings.channel }}", text: "{{ steps.post.text }}" }
+    retry: { attempts: 3, wait: 30s }

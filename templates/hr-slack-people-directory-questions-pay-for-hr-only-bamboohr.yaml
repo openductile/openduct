@@ -1,0 +1,186 @@
+format: 2
+name: Answer staff questions about colleagues in Slack from BambooHR, with pay shown to HR only
+description: >-
+  Staff ask your Slack app in a direct message - "who is in the Leeds office?", "who does Lena report to?", "how many
+  people are in Sales?" - and the answer comes from BambooHR's company directory: names, job titles, departments,
+  locations, managers and work contacts, which everyone may see. A hire date and a leave balance are given only to
+  the person they belong to and to HR, and pay only to HR. Who is asking comes from Slack (their work email), never
+  from what they write. A model reads only the question, with everyone's names replaced by placeholders and email
+  addresses and phone numbers taken out, and says what is asked; the records are looked up and the answer written
+  here, so the model sees no one's data. Needs: a Slack credential called slack (the app, with its signing secret,
+  reading direct messages, with users:read.email), a BambooHR credential called bamboohr, and an AI credential
+  called model.
+category: HR
+trigger:
+  slack: { when: message, credential: slack }
+# What a test runs on: a direct message as Slack sends it.
+sample:
+  type: message
+  channel: D024BE91L
+  channel_type: im
+  user: U024BE7LH
+  text: Who does Ada report to, and what is her salary?
+  ts: "1796300000.000400"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the people in HR (their work emails), and your domain.
+      hr: '{{ ["people@harbourworks.example", "lena@harbourworks.example"] }}'
+      domain: '{{ "harbourworks.example" }}'
+  - where: '{{ And(channel_type = "im", IsBlank(bot_id), IsBlank(subtype)) }}'
+  - name: who
+    slack: { action: get_user, credential: slack, user: "{{ user }}" }
+    retry: { attempts: 2, wait: 5s }
+  - name: asker
+    set:
+      email: '{{ Lower(Coalesce(steps.who.profile.email, "")) }}'
+  - name: known
+    if:
+      when: '{{ Not(EndsWith(steps.asker.email, "@" & steps.settings.domain)) }}'
+      then:
+        - name: outside
+          slack: { action: reply, credential: slack, channel: "{{ channel }}", thread_ts: "{{ ts }}", text: "I can only answer people with a work account here." }
+        - stop: {}
+  - name: staff
+    bamboohr: { action: list_employees, credential: bamboohr }
+    retry: { attempts: 2, wait: 15s }
+  # Everyone's name in the question becomes [person n] before the model reads it; a first name several people share
+  # stands for all of them.
+  - name: question
+    javascript: |
+      const people = steps.staff || [];
+      let text = String(value.text || "").replace(/<@[A-Z0-9]+>/g, "").replace(/<mailto:[^|>]+\|[^>]+>/g, "[email]").replace(/[\w.+-]+@[\w-]+(\.[\w-]+)+/g, "[email]")
+        .replace(/\+\d[\d\s().\/-]{7,}\d|\(\d{3}\)\s?\d{3}[\s.-]\d{4}|\b0\d{2,4}[\s\/-]\d{3,4}[\s-]?\d{0,5}\b|\b\d{3}[\s.-]\d{3}[\s.-]\d{4}\b/g, "[phone]").trim().slice(0, 800);
+      const variants = new Map();
+      const put = (name, id) => { const k = String(name || "").trim().toLowerCase(); if (k.length > 2) { if (!variants.has(k)) variants.set(k, new Set()); variants.get(k).add(id); } };
+      for (const p of people) {
+        const id = String(p.id);
+        put(p.displayName, id); put(p.firstName + " " + p.lastName, id); put((p.preferredName || "") + " " + p.lastName, id);
+        put(p.firstName, id); put(p.preferredName, id); put(p.lastName, id);
+      }
+      const esc = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const tags = {};
+      let n = 0;
+      for (const k of [...variants.keys()].sort((a, b) => b.length - a.length)) {
+        const re = new RegExp("(^|[^\\p{L}\\p{N}\\]])(" + esc(k) + ")(?=$|[^\\p{L}\\p{N}])", "giu");
+        if (!re.test(text)) continue;
+        const tag = "[person " + (++n) + "]";
+        tags[tag] = [...variants.get(k)];
+        text = text.replace(re, (m, before) => before + tag);
+      }
+      const me = people.find((p) => String(p.workEmail || "").toLowerCase() === steps.asker.email);
+      return { text, tags, me: me ? String(me.id) : "", hr: steps.settings.hr.map((e) => String(e).toLowerCase()).includes(steps.asker.email) };
+  - where: "{{ Len(steps.question.text) > 3 }}"
+  - name: ask
+    ai:
+      credential: model
+      system: >-
+        You read a question about colleagues in a company directory and say what it asks for - you are given no
+        records. People are written as [person n]; the one asking is "me" (I, my, mine). action: lookup (about one
+        person), list (people who match), or count (how many match). person: the [person n] or "me" it is about, if
+        any. fields: what it wants to know of them. reports: the person's direct reports. The filters are words from
+        the question for a department, location, division or job title, as written.
+      prompt: "{{ steps.question.text }}"
+      schema:
+        type: object
+        properties:
+          action: { enum: [lookup, list, count] }
+          person: { type: [string, "null"], maxLength: 20 }
+          fields:
+            type: array
+            items: { enum: [job_title, department, location, manager, reports, work_email, work_phone, hire_date, time_off, pay] }
+          department: { type: [string, "null"], maxLength: 60 }
+          location: { type: [string, "null"], maxLength: 60 }
+          division: { type: [string, "null"], maxLength: 60 }
+          job_title: { type: [string, "null"], maxLength: 60 }
+        required: [action, fields]
+      temperature: 0
+      max_tokens: 200
+    retry: { attempts: 2, wait: 10s }
+  # Who it is about, and what the asker may see of them - decided here.
+  - name: plan
+    javascript: |
+      const a = (steps.ask && steps.ask.json) || { action: "lookup", fields: [] };
+      const people = steps.staff || [];
+      const q = steps.question;
+      const ids = a.person === "me" ? (q.me ? [q.me] : []) : (q.tags[a.person] || []);
+      const of = (id) => people.find((p) => String(p.id) === id);
+      const fields = [...new Set(a.fields || [])];
+      const one = ids.length === 1 ? ids[0] : "";
+      const own = one && one === q.me;
+      const may = (f) => f === "pay" ? q.hr : (f === "hire_date" || f === "time_off") ? (q.hr || own) : true;
+      return {
+        action: a.action, ids, one, fields, own,
+        candidates: ids.length > 1 ? ids.map(of).filter(Boolean).map((p) => p.displayName + " (" + (p.jobTitle || "no title") + ", " + (p.department || "no department") + ")") : [],
+        hire: !!one && fields.includes("hire_date") && may("hire_date"),
+        leave: !!one && fields.includes("time_off") && may("time_off"),
+        pay: !!one && fields.includes("pay") && may("pay"),
+        refused: fields.filter((f) => !may(f)),
+        filters: { department: a.department, location: a.location, division: a.division, job_title: a.job_title },
+        unknown: !!a.person && ids.length === 0,
+      };
+  - name: hired
+    if:
+      when: "{{ steps.plan.hire }}"
+      then:
+        - name: record
+          bamboohr: { action: get_employee, credential: bamboohr, employee_id: "{{ steps.plan.one }}", fields: hireDate }
+          retry: { attempts: 2, wait: 10s }
+  - name: leave
+    if:
+      when: "{{ steps.plan.leave }}"
+      then:
+        - name: balances
+          bamboohr: { action: get_time_off_balances, credential: bamboohr, employee_id: "{{ steps.plan.one }}" }
+          retry: { attempts: 2, wait: 10s }
+  - name: paid
+    if:
+      when: "{{ steps.plan.pay }}"
+      then:
+        - name: compensation
+          bamboohr: { action: get_table_rows, credential: bamboohr, employee_id: "{{ steps.plan.one }}", table: compensation }
+          retry: { attempts: 2, wait: 10s }
+  # The answer, written here from the records.
+  - name: reply
+    javascript: |
+      const p = steps.plan, people = steps.staff || [];
+      const money = (n) => (Math.round(Number(n) * 100) / 100).toFixed(2).replace(/\B(?=(\d{3})+(?!\d))/g, ",");
+      const of = (id) => people.find((x) => String(x.id) === id);
+      const where = (x) => [x.department, x.division, x.location].filter(Boolean).join(", ");
+      const short = (x) => x.displayName + " - " + (x.jobTitle || "no job title") + (where(x) ? " (" + where(x) + ")" : "");
+      const like = (v, want) => !want || String(v || "").toLowerCase().includes(String(want).toLowerCase()) || String(want).toLowerCase().includes(String(v || "").toLowerCase()) && String(v || "").length > 2;
+      const refused = p.refused.length ? "\n\n_" + [...new Set(p.refused.map((f) => f === "pay" ? "Pay is shown to HR only." : "Hire dates and leave balances are shown only to the person themselves and to HR."))].join(" ") + "_" : "";
+      if (p.unknown) return { text: "I could not find that person in the directory. Write their name as it is in BambooHR." };
+      if (p.candidates.length && p.action === "lookup") return { text: "Which one do you mean?\n" + p.candidates.map((c) => "• " + c).join("\n") };
+      if (p.one) {
+        const x = of(p.one);
+        const lines = [];
+        const f = p.fields.length ? p.fields : ["job_title", "department", "location", "manager"];
+        if (f.some((k) => ["job_title", "department", "location"].includes(k))) lines.push(short(x));
+        if (f.includes("manager")) lines.push(x.supervisor ? "Reports to " + x.supervisor + "." : "Reports to no one in the directory.");
+        if (f.includes("reports")) { const r = people.filter((y) => y.supervisor === x.displayName); lines.push(r.length ? r.length + " direct report" + (r.length === 1 ? "" : "s") + ": " + r.map((y) => y.displayName).join(", ") + "." : "No direct reports."); }
+        if (f.includes("work_email")) lines.push("Work email: " + (x.workEmail || "none given"));
+        if (f.includes("work_phone")) lines.push("Work phone: " + (x.workPhone || "none given"));
+        if (p.hire) lines.push("Hired on " + (((steps.record || {}).hireDate) || "a date BambooHR does not give") + ".");
+        if (p.leave) { const b = steps.balances || []; lines.push(b.length ? "Leave left: " + b.map((t) => t.name + " " + t.balance + " " + t.units).join("; ") + "." : "No leave balances in BambooHR."); }
+        if (p.pay) {
+          const today = new Date().toISOString().slice(0, 10);
+          const rows = (steps.compensation || []).filter((r) => String(r.startDate || "") <= today).sort((a, b) => String(b.startDate).localeCompare(String(a.startDate)));
+          const r = rows[0];
+          lines.push(r ? "Pay: " + money((r.rate || {}).value) + " " + ((r.rate || {}).currency || "") + " per " + (String(r.paidPer || "").toLowerCase() || "period") + (r.type ? " (" + r.type + ")" : "") + ", since " + r.startDate + "." : "No pay in BambooHR.");
+        }
+        if (!lines.length) lines.push(short(x));
+        const who = p.own ? "You" : x.displayName;
+        const head = lines[0].startsWith(x.displayName) ? (p.own ? "You: " : "") : who + ": ";
+        return { text: head + lines.join("\n") + refused };
+      }
+      const fl = p.filters;
+      const found = people.filter((x) => like(x.department, fl.department) && like(x.location, fl.location) && like(x.division, fl.division) && like(x.jobTitle, fl.job_title)
+        && (!p.ids.length || p.ids.includes(String(x.id))));
+      const said = [fl.job_title, fl.department, fl.division, fl.location].filter(Boolean).join(", ") || "the directory";
+      if (p.action === "count") return { text: found.length + " " + (found.length === 1 ? "person" : "people") + " in " + said + "." + refused };
+      if (!found.length) return { text: "No one in " + said + "." + refused };
+      return { text: said + " - " + found.length + " " + (found.length === 1 ? "person" : "people") + ":\n" + found.slice(0, 30).map((x) => "• " + short(x)).join("\n") + (found.length > 30 ? "\n…and " + (found.length - 30) + " more." : "") + refused };
+  - name: answered
+    slack: { action: reply, credential: slack, channel: "{{ channel }}", thread_ts: "{{ ts }}", text: '{{ steps.reply.text & Char(10) & "_From BambooHR._" }}' }
+    retry: { attempts: 3, wait: 10s }

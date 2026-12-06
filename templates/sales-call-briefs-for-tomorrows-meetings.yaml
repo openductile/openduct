@@ -1,0 +1,141 @@
+format: 2
+name: Email a one-page brief the evening before each external meeting on your Google Calendar
+description: >-
+  From Sunday to Thursday at 17:00 the next day's meetings are read from your Google Calendar. For each one with people from
+  outside your company, an agent reads that company's website and searches for recent news (through Firecrawl), then
+  writes a brief: what the company does, roughly how big it is, what is new, where what you sell could help, and
+  three questions to ask. You get one email a meeting with the brief, the time and who is coming. The agent is given
+  only the company's web address - never the meeting's title, its notes or anyone's name; those are put in the email
+  after. Meetings with only personal addresses (Gmail...) get no research. Needs: a Google Calendar sign-in called
+  calendar, a bearer credential called firecrawl, an AI credential called model, and a Gmail sign-in called gmail.
+category: Sales
+trigger:
+  schedule: { every: week, on: [sunday, monday, tuesday, wednesday, thursday], at: "17:00", timezone: Europe/London }
+# What a test runs on: an event as this trigger gives it.
+sample:
+  scheduled_at: "2026-12-03T17:00:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: your company's email domains, what you sell, and where the briefs go.
+      our_domains: '{{ ["harbourworks.example"] }}'
+      we_sell: '{{ "Route planning software for delivery fleets" }}'
+      me: '{{ "sam@harbourworks.example" }}'
+      zone: '{{ "Europe/London" }}'
+      # The run is at 17:00 (the trigger's time zone, the same as zone), so the next day is 7 to 31 hours after it.
+      from: '{{ format_time(add_time(scheduled_at, 7, "hours"), "%Y-%m-%dT%H:%M:%SZ") }}'
+      to: '{{ format_time(add_time(scheduled_at, 31, "hours"), "%Y-%m-%dT%H:%M:%SZ") }}'
+  - name: events
+    google_calendar:
+      action: list_events
+      credential: calendar
+      calendar_id: primary
+      from: "{{ steps.settings.from }}"
+      to: "{{ steps.settings.to }}"
+    retry: { attempts: 3, wait: 30s }
+  - name: meetings
+    javascript: |
+      const ours = (steps.settings.our_domains || []).map((d) => String(d).toLowerCase());
+      const personal = /^(gmail|googlemail|outlook|hotmail|live|yahoo|icloud|me|aol|proton|protonmail|gmx|web)\./;
+      const out = [];
+      for (const e of steps.events || []) {
+        if (!e.start || !e.start.dateTime || e.status === "cancelled") continue;
+        const people = (e.attendees || []).filter((a) => !a.resource);
+        const me = people.find((a) => a.self);
+        if (me && me.responseStatus === "declined") continue;
+        const outside = people.filter((a) => {
+          const d = String(a.email || "").split("@")[1] || "";
+          return d && !ours.includes(d.toLowerCase());
+        });
+        if (!outside.length) continue;
+        const domains = [...new Set(outside.map((a) => a.email.split("@")[1].toLowerCase()))];
+        const company = domains.find((d) => !personal.test(d)) || "";
+        out.push({
+          title: e.summary || "(no title)",
+          start: e.start.dateTime,
+          link: e.htmlLink || "",
+          company,
+          coming: outside.map((a) => (a.displayName ? a.displayName + " <" + a.email + ">" : a.email)).join(", "),
+        });
+      }
+      return out.slice(0, 8);
+  - name: briefs
+    for_each:
+      items: "{{ steps.meetings }}"
+      steps:
+        - name: research
+          if:
+            when: "{{ Not(IsBlank(item.company)) }}"
+            then:
+              - name: agent
+                agent:
+                  credential: model
+                  instructions: >-
+                    You prepare a salesperson for a meeting with a company. Read its website and search for news of the
+                    last six months. Say only what your sources support, and give the address of each news item. Then
+                    say where what we sell could help them, and three open questions worth asking. Short and plain.
+                  input: '{{ "The company: https://" & item.company & Char(10) & "We sell: " & steps.settings.we_sell }}'
+                  tools:
+                    - name: read_page
+                      description: The text of one web page, by its address.
+                      parameters: { type: object, properties: { url: { type: string } }, required: [url] }
+                      http:
+                        method: POST
+                        url: https://api.firecrawl.dev/v2/scrape
+                        credential: firecrawl
+                        json: { url: "{{ args.url }}", formats: [markdown], onlyMainContent: true }
+                        timeout: 60s
+                        sample:
+                          success: true
+                          data:
+                            markdown: Nordfrakt Logistik - same-day freight across Sweden and Norway, 140 vans, six depots.
+                    - name: search_news
+                      description: Web search results (title, address, a line) for words such as a company's name and "news".
+                      parameters: { type: object, properties: { query: { type: string } }, required: [query] }
+                      http:
+                        method: POST
+                        url: https://api.firecrawl.dev/v2/search
+                        credential: firecrawl
+                        json: { query: "{{ args.query }}", limit: 5, tbs: "qdr:m6" }
+                        timeout: 60s
+                        sample:
+                          success: true
+                          data:
+                            web:
+                              - url: https://news.example.com/nordfrakt-opens-bergen-depot
+                                title: Nordfrakt opens a seventh depot in Bergen
+                                description: The freight company adds 30 vans for next-day delivery in western Norway.
+                  allow: [read_page, search_news]
+                  output:
+                    schema:
+                      type: object
+                      properties:
+                        what_they_do: { type: string, maxLength: 400 }
+                        size: { type: string, maxLength: 120 }
+                        news: { type: array, items: { type: string, maxLength: 300 }, maxItems: 4 }
+                        where_we_help: { type: string, maxLength: 500 }
+                        questions: { type: array, items: { type: string, maxLength: 200 }, maxItems: 3 }
+                      required: [what_they_do, where_we_help, questions]
+                  max_turns: 6
+                retry: { attempts: 2, wait: 30s }
+                on_error: continue
+        - name: b
+          set:
+            j: "{{ steps.agent.json }}"
+        - name: email
+          gmail:
+            action: send_email
+            credential: gmail
+            to: "{{ steps.settings.me }}"
+            subject: '{{ "Brief: " & item.title & ", " & format_time(item.start, "%a %H:%M", steps.settings.zone) }}'
+            text: >-
+              {{ item.title & Char(10) & format_time(item.start, "%A %d %B, %H:%M", steps.settings.zone) & Char(10) &
+                 "Coming: " & item.coming & Char(10) & item.link & Char(10) & Char(10) &
+                 If(IsBlank(item.company), "Only personal addresses: no company to research.",
+                   If(IsBlank(steps.b.j.what_they_do), "The research did not finish this time - see " & "https://" & item.company,
+                     "About " & item.company & " (from its website and the news, by a model - check before you rely on it)" & Char(10) &
+                     steps.b.j.what_they_do & Char(10) & "Size: " & Coalesce(steps.b.j.size, "not said") & Char(10) & Char(10) &
+                     "New:" & Char(10) & If(CountRows(Coalesce(steps.b.j.news, [])) = 0, "- nothing found", Concat(steps.b.j.news, "- " & Value, Char(10))) & Char(10) & Char(10) &
+                     "Where we could help:" & Char(10) & steps.b.j.where_we_help & Char(10) & Char(10) &
+                     "Questions to ask:" & Char(10) & Concat(Coalesce(steps.b.j.questions, []), "- " & Value, Char(10)))) }}
+          retry: { attempts: 3, wait: 30s }

@@ -1,0 +1,54 @@
+format: 2
+name: Alert the shift lead in Microsoft Teams when a sensor goes over its limit
+description: >-
+  For sites whose sensors publish to an MQTT broker (HiveMQ, Mosquitto, EMQX and others): a pipeline brings each
+  reading into the sensor-readings topic, and the first reading over a sensor's limit posts one alert to the shift
+  lead's Teams channel - the value, the limit, and whether it is rising or falling against that sensor's last five
+  minutes. A sensor in alarm is not alerted again until it has come back under its limit. Needs: a pipeline from your
+  MQTT broker into the sensor-readings topic (see the MQTT connector), and a Microsoft Teams credential called teams
+  (a channel's webhook is enough).
+category: Operations
+trigger:
+  # Each reading as the pipeline from the MQTT broker writes it, keyed by sensor so one sensor's readings stay in order.
+  topic: { name: sensor-readings }
+# What a test runs on: a reading as the pipeline writes it.
+sample:
+  sensor: boiler-2-temperature
+  reading: 92.4
+  limit: 90
+  unit: "°C"
+  at: "2026-12-03T09:14:00Z"
+steps:
+  - name: window
+    javascript:
+      # Given the state: the last five minutes of each sensor's readings, and which sensors are in alarm.
+      state: true
+      code: |
+        const recent = (state && state.recent) || {};
+        const alarms = (state && state.alarms) || {};
+        const now = Date.parse(value.at);
+        const before = (recent[value.sensor] || []).filter(r => now - Date.parse(r.at) <= 5 * 60 * 1000);
+        recent[value.sensor] = before.concat([{ v: Number(value.reading), at: value.at }]).slice(-300);
+        const was_alarm = !!alarms[value.sensor];
+        alarms[value.sensor] = Number(value.reading) > Number(value.limit);
+        return { before, was_alarm, recent, alarms };
+  - name: remember
+    state:
+      set:
+        recent: "{{ steps.window.recent }}"
+        alarms: "{{ steps.window.alarms }}"
+  - name: over
+    if:
+      # Over the limit now, and not over it already: one alert a breach.
+      when: "{{ And(reading > limit, Not(steps.window.was_alarm)) }}"
+      then:
+        - name: tell
+          teams:
+            credential: teams
+            text: >-
+              {{ "Over its limit: " & sensor & " reads " & reading & " " & unit & " (limit " & limit & ")" &
+              If(CountRows(steps.window.before) = 0, "",
+                 ", " & If(reading > Average(steps.window.before, v), "rising", "falling") & " against " &
+                 Round(Average(steps.window.before, v), 1) & " " & unit & " over the last five minutes") &
+              ". At " & format_time(at, "%H:%M") & " UTC." }}
+          retry: { attempts: 3, wait: 10s }

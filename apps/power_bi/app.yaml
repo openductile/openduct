@@ -1,0 +1,277 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Power BI, written by hand from Microsoft's own description of the Power BI REST API
+# (https://github.com/microsoft/PowerBI-CSharp at feb3439a39a0, sdk/swaggers/swagger.json; MIT), read 2026-11-28. The
+# sign-in's addresses are those of Microsoft's own samples (github.com/microsoft/PowerBI-Developer-Samples at
+# 7d377d9e9b1f, MIT). The description names each call twice - for "My workspace" and for a workspace given - so each
+# action here takes the workspace's id, and asks My workspace when there is none.
+format: 2
+app: power_bi
+name: Power BI
+category: data
+description: >-
+  Datasets, reports and dashboards of Power BI - listed and looked up, datasets refreshed and queried with DAX, rows
+  pushed to push datasets, reports copied - and a workflow started when a dataset's refresh ends.
+docs: "https://learn.microsoft.com/rest/api/power-bi/"
+hosts: [api.powerbi.com, login.microsoftonline.com]
+base_url: "https://api.powerbi.com/v1.0/myorg"
+sign_in:
+  - id: power_bi
+    label: Sign in with Microsoft
+    oauth2:
+      authorize: https://login.microsoftonline.com/organizations/oauth2/v2.0/authorize
+      token: https://login.microsoftonline.com/organizations/oauth2/v2.0/token
+      scopes: [offline_access, "https://analysis.windows.net/powerbi/api/.default"]
+    headers:
+      Authorization: 'Bearer {{ credential.access_token }}'
+  # The organisation's own app (a service principal) rather than a person: it has no "My workspace", so every step
+  # names a workspace it was added to.
+  - id: power_bi_app
+    label: "An app of the organisation's own (a service principal, no person signed in)"
+    fields:
+      - { name: tenant_id, label: "The directory's tenant id (Microsoft Entra admin center, Overview)" }
+      - { name: client_id, label: "The app's application (client) id" }
+      - { name: client_secret, label: "The app's client secret (its value)", secret: true }
+    oauth2:
+      grant: client_credentials
+      token: 'https://login.microsoftonline.com/{{ credential.tenant_id }}/oauth2/v2.0/token'
+      scopes: ["https://analysis.windows.net/powerbi/api/.default"]
+    headers:
+      Authorization: 'Bearer {{ credential.access_token }}'
+error: value.error.message
+default_action: refresh_dataset
+actions:
+  list_groups:
+    label: "List workspaces"
+    description: "The workspaces the signed-in account may reach, with their ids; only those a filter holds for, if given."
+    method: GET
+    path: "/groups"
+    inputs:
+      - { name: filter, label: "Only those this OData filter holds for, such as contains(name,'marketing')" }
+      - { name: top, label: "Only the first so many", kind: number }
+    query: { $filter: '{{ input.filter }}', $top: '{{ input.top }}' }
+    items: "value.value"
+    output: &group { id: text, name: text, isReadOnly: boolean, isOnDedicatedCapacity: boolean, capacityId: text, defaultDatasetStorageFormat: text }
+  list_group_users:
+    label: "List a workspace's people"
+    description: "Who may reach a workspace, each with their right in it (Admin, Member, Contributor, Viewer)."
+    method: GET
+    path: '/groups/{{ input.group_id }}/users'
+    inputs:
+      - { name: group_id, label: "The workspace's id", required: true }
+    items: "value.value"
+    output: { identifier: text, displayName: text, emailAddress: text, groupUserAccessRight: text, principalType: text }
+  list_datasets:
+    label: "List datasets"
+    description: "The datasets of a workspace (or of My workspace), with their ids."
+    method: GET
+    path: '{{ If(And(And(Not(IsMissing(input.group_id)), (input.group_id <> Blank())), (input.group_id <> "")), If(IsBlank(input.group_id), Blank(), "/groups/" & input.group_id), "") }}/datasets'
+    inputs:
+      - &group_id { name: group_id, label: "The workspace's id (My workspace when empty)" }
+    items: "value.value"
+    output: &dataset { id: text, name: text, configuredBy: text, createdDate: text, description: text, isRefreshable: boolean, addRowsAPIEnabled: boolean, isEffectiveIdentityRequired: boolean, isEffectiveIdentityRolesRequired: boolean, isOnPremGatewayRequired: boolean, webUrl: text }
+  get_dataset:
+    label: "Look up a dataset"
+    description: "One dataset, by its id."
+    method: GET
+    path: '{{ If(And(And(Not(IsMissing(input.group_id)), (input.group_id <> Blank())), (input.group_id <> "")), If(IsBlank(input.group_id), Blank(), "/groups/" & input.group_id), "") }}/datasets/{{ input.dataset_id }}'
+    inputs:
+      - &dataset_id { name: dataset_id, label: "The dataset's id", required: true }
+      - *group_id
+    output: *dataset
+  refresh_dataset:
+    label: "Refresh a dataset"
+    description: "Starts a refresh of a dataset; Power BI takes it and works on it afterwards. On shared capacity at most eight a day, counting the scheduled ones."
+    write: true
+    method: POST
+    path: '{{ If(And(And(Not(IsMissing(input.group_id)), (input.group_id <> Blank())), (input.group_id <> "")), If(IsBlank(input.group_id), Blank(), "/groups/" & input.group_id), "") }}/datasets/{{ input.dataset_id }}/refreshes'
+    inputs:
+      - *dataset_id
+      - *group_id
+      - { name: notify_option, label: "Mail when it ends: NoNotification (when empty), MailOnFailure or MailOnCompletion" }
+    send: { notifyOption: '{{ If(And(And(Not(IsMissing(input.notify_option)), (input.notify_option <> Blank())), (input.notify_option <> "")), input.notify_option, "NoNotification") }}' }
+    result: "{'accepted': true}"
+    output: { accepted: boolean }
+  list_refreshes:
+    label: "List a dataset's refreshes"
+    description: "The latest refreshes of a dataset: how each was started, when, and how it ended (Completed, Failed, Disabled, or Unknown while it runs)."
+    method: GET
+    path: '{{ If(And(And(Not(IsMissing(input.group_id)), (input.group_id <> Blank())), (input.group_id <> "")), If(IsBlank(input.group_id), Blank(), "/groups/" & input.group_id), "") }}/datasets/{{ input.dataset_id }}/refreshes'
+    inputs:
+      - *dataset_id
+      - *group_id
+      - { name: top, label: "Only the latest so many (60 when empty)", kind: number }
+    query: { $top: '{{ input.top }}' }
+    items: "value.value"
+    output: &refresh { requestId: text, refreshType: text, status: text, startTime: text, endTime: text, serviceExceptionJson: text }
+  execute_query:
+    label: "Query a dataset"
+    description: "The rows a DAX query gives from a dataset, such as EVALUATE VALUES(Sales): one table, at most 100,000 rows. Each row's columns are named as the query names them (Sales[Year])."
+    method: POST
+    path: '{{ If(And(And(Not(IsMissing(input.group_id)), (input.group_id <> Blank())), (input.group_id <> "")), If(IsBlank(input.group_id), Blank(), "/groups/" & input.group_id), "") }}/datasets/{{ input.dataset_id }}/executeQueries'
+    inputs:
+      - *dataset_id
+      - *group_id
+      - { name: query, label: "The DAX query, such as EVALUATE TOPN(10, Sales)", required: true }
+      - { name: include_nulls, label: "Keep columns that are empty in a row", kind: boolean }
+      - { name: impersonated_user_name, label: "Run it as this user (their user principal name), for datasets with row-level security" }
+    send: { queries: [{ query: '{{ input.query }}' }], serializerSettings: { includeNulls: '{{ input.include_nulls }}' }, impersonatedUserName: '{{ input.impersonated_user_name }}' }
+    items: "value.results[0].tables[0].rows"
+  list_tables:
+    label: "List a push dataset's tables"
+    description: "The tables of a push dataset, with their columns."
+    method: GET
+    path: '{{ If(And(And(Not(IsMissing(input.group_id)), (input.group_id <> Blank())), (input.group_id <> "")), If(IsBlank(input.group_id), Blank(), "/groups/" & input.group_id), "") }}/datasets/{{ input.dataset_id }}/tables'
+    inputs:
+      - *dataset_id
+      - *group_id
+    items: "value.value"
+    output: { name: text, columns: list, measures: list, isHidden: boolean, description: text }
+  add_rows:
+    label: "Add rows to a push dataset"
+    description: "New rows added to a table of a push dataset, each a record of the table's columns."
+    write: true
+    method: POST
+    path: '{{ If(And(And(Not(IsMissing(input.group_id)), (input.group_id <> Blank())), (input.group_id <> "")), If(IsBlank(input.group_id), Blank(), "/groups/" & input.group_id), "") }}/datasets/{{ input.dataset_id }}/tables/{{ input.table }}/rows'
+    inputs:
+      - *dataset_id
+      - &table { name: table, label: "The table's name", required: true }
+      - { name: rows, label: "The rows: a list of records, such as [{ProductID: 1, Name: Race}]", required: true, kind: list }
+      - *group_id
+    send: { rows: '{{ input.rows }}' }
+    result: "{'added': true}"
+    output: { added: boolean }
+  delete_rows:
+    label: "Empty a push dataset's table"
+    description: "Every row of a table of a push dataset removed."
+    write: true
+    method: DELETE
+    path: '{{ If(And(And(Not(IsMissing(input.group_id)), (input.group_id <> Blank())), (input.group_id <> "")), If(IsBlank(input.group_id), Blank(), "/groups/" & input.group_id), "") }}/datasets/{{ input.dataset_id }}/tables/{{ input.table }}/rows'
+    inputs:
+      - *dataset_id
+      - *table
+      - *group_id
+    result: "{'deleted': true}"
+    output: &deleted { deleted: boolean }
+  create_dataset:
+    label: "Add a push dataset"
+    description: "A new push dataset with its tables and their columns; rows are then added to it."
+    write: true
+    method: POST
+    path: '{{ If(And(And(Not(IsMissing(input.group_id)), (input.group_id <> Blank())), (input.group_id <> "")), If(IsBlank(input.group_id), Blank(), "/groups/" & input.group_id), "") }}/datasets'
+    inputs:
+      - { name: name, label: "The dataset's name", required: true }
+      - { name: tables, label: "Its tables: a list of records, such as [{name: Product, columns: [{name: ProductID, dataType: Int64}, {name: Name, dataType: string}]}]", required: true, kind: list }
+      - { name: retention_policy, label: "What happens to old rows: None or basicFIFO" }
+      - *group_id
+    query: { defaultRetentionPolicy: '{{ input.retention_policy }}' }
+    send: { name: '{{ input.name }}', defaultMode: Push, tables: '{{ input.tables }}' }
+    output: { id: text, name: text, defaultRetentionPolicy: text }
+  delete_dataset:
+    label: "Delete a dataset"
+    description: "A dataset removed from its workspace."
+    write: true
+    method: DELETE
+    path: '{{ If(And(And(Not(IsMissing(input.group_id)), (input.group_id <> Blank())), (input.group_id <> "")), If(IsBlank(input.group_id), Blank(), "/groups/" & input.group_id), "") }}/datasets/{{ input.dataset_id }}'
+    inputs:
+      - *dataset_id
+      - *group_id
+    result: "{'deleted': true}"
+    output: *deleted
+  list_reports:
+    label: "List reports"
+    description: "The reports of a workspace (or of My workspace), with their ids and addresses."
+    method: GET
+    path: '{{ If(And(And(Not(IsMissing(input.group_id)), (input.group_id <> Blank())), (input.group_id <> "")), If(IsBlank(input.group_id), Blank(), "/groups/" & input.group_id), "") }}/reports'
+    inputs:
+      - *group_id
+    items: "value.value"
+    output: &report { id: text, name: text, datasetId: text, reportType: text, description: text, webUrl: text, embedUrl: text, isOwnedByMe: boolean, format: text }
+  get_report:
+    label: "Look up a report"
+    description: "One report, by its id."
+    method: GET
+    path: '{{ If(And(And(Not(IsMissing(input.group_id)), (input.group_id <> Blank())), (input.group_id <> "")), If(IsBlank(input.group_id), Blank(), "/groups/" & input.group_id), "") }}/reports/{{ input.report_id }}'
+    inputs:
+      - &report_id { name: report_id, label: "The report's id", required: true }
+      - *group_id
+    output: *report
+  list_report_pages:
+    label: "List a report's pages"
+    description: "The pages of a report, in their order."
+    method: GET
+    path: '{{ If(And(And(Not(IsMissing(input.group_id)), (input.group_id <> Blank())), (input.group_id <> "")), If(IsBlank(input.group_id), Blank(), "/groups/" & input.group_id), "") }}/reports/{{ input.report_id }}/pages'
+    inputs:
+      - *report_id
+      - *group_id
+    items: "value.value"
+    output: { name: text, displayName: text, order: number }
+  clone_report:
+    label: "Copy a report"
+    description: "A copy of a report under a new name, in the same workspace or another, on the same dataset or another."
+    write: true
+    method: POST
+    path: '{{ If(And(And(Not(IsMissing(input.group_id)), (input.group_id <> Blank())), (input.group_id <> "")), If(IsBlank(input.group_id), Blank(), "/groups/" & input.group_id), "") }}/reports/{{ input.report_id }}/Clone'
+    inputs:
+      - *report_id
+      - { name: name, label: "The copy's name", required: true }
+      - { name: target_workspace_id, label: "The workspace the copy goes in (the same one when empty)" }
+      - { name: target_model_id, label: "The dataset the copy reads (the same one when empty)" }
+      - *group_id
+    send: { name: '{{ input.name }}', targetWorkspaceId: '{{ input.target_workspace_id }}', targetModelId: '{{ input.target_model_id }}' }
+    output: *report
+  delete_report:
+    label: "Delete a report"
+    description: "A report removed from its workspace."
+    write: true
+    method: DELETE
+    path: '{{ If(And(And(Not(IsMissing(input.group_id)), (input.group_id <> Blank())), (input.group_id <> "")), If(IsBlank(input.group_id), Blank(), "/groups/" & input.group_id), "") }}/reports/{{ input.report_id }}'
+    inputs:
+      - *report_id
+      - *group_id
+    result: "{'deleted': true}"
+    output: *deleted
+  list_dashboards:
+    label: "List dashboards"
+    description: "The dashboards of a workspace (or of My workspace), with their ids."
+    method: GET
+    path: '{{ If(And(And(Not(IsMissing(input.group_id)), (input.group_id <> Blank())), (input.group_id <> "")), If(IsBlank(input.group_id), Blank(), "/groups/" & input.group_id), "") }}/dashboards'
+    inputs:
+      - *group_id
+    items: "value.value"
+    output: { id: text, displayName: text, isReadOnly: boolean, webUrl: text, embedUrl: text }
+  list_dashboard_tiles:
+    label: "List a dashboard's tiles"
+    description: "The tiles of a dashboard, each with the report and dataset it shows."
+    method: GET
+    path: '{{ If(And(And(Not(IsMissing(input.group_id)), (input.group_id <> Blank())), (input.group_id <> "")), If(IsBlank(input.group_id), Blank(), "/groups/" & input.group_id), "") }}/dashboards/{{ input.dashboard_id }}/tiles'
+    inputs:
+      - { name: dashboard_id, label: "The dashboard's id", required: true }
+      - *group_id
+    items: "value.value"
+    output: { id: text, title: text, reportId: text, datasetId: text, rowSpan: number, colSpan: number, embedUrl: text }
+triggers:
+  refresh_finished:
+    label: "A dataset's refresh ended"
+    description: "Each refresh of a dataset that has ended - completed, failed or disabled - asked for every few minutes."
+    inputs: &refresh_inputs
+      - { name: dataset_id, label: "The dataset's id", required: true }
+      - { name: group_id, label: "The workspace's id (My workspace when empty)" }
+    poll:
+      method: GET
+      path: '{{ If(And(And(Not(IsMissing(input.group_id)), (input.group_id <> Blank())), (input.group_id <> "")), If(IsBlank(input.group_id), Blank(), "/groups/" & input.group_id), "") }}/datasets/{{ input.dataset_id }}/refreshes'
+      query: { $top: "20" }
+      items: "value.value.filter(r, has(r.requestId) && r.status != 'Unknown')"
+      id: item.requestId
+      every: 5m
+  refresh_failed:
+    label: "A dataset's refresh failed"
+    description: "Each refresh of a dataset that ended as failed, asked for every few minutes."
+    inputs: *refresh_inputs
+    poll:
+      method: GET
+      path: '{{ If(And(And(Not(IsMissing(input.group_id)), (input.group_id <> Blank())), (input.group_id <> "")), If(IsBlank(input.group_id), Blank(), "/groups/" & input.group_id), "") }}/datasets/{{ input.dataset_id }}/refreshes'
+      query: { $top: "20" }
+      items: "value.value.filter(r, has(r.requestId) && r.status == 'Failed')"
+      id: item.requestId
+      every: 5m

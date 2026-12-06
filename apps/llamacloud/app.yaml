@@ -1,0 +1,357 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+#
+# Written from LlamaCloud's own API description (https://api.cloud.llamaindex.ai/api/openapi.json, "Llama Platform"
+# 0.1.0, OpenAPI 3.1, fetched 2026-11-28) and its pages on webhooks and regions, after `openduct app from-openapi`
+# showed the operations.
+format: 2
+app: llamacloud
+name: LlamaCloud
+category: documents
+description: Read documents into text with LlamaParse, take fields out of them, sort them, and search your indexes.
+docs: https://developers.llamaindex.ai/python/cloud/
+hosts: [api.cloud.llamaindex.ai, api.cloud.eu.llamaindex.ai]
+base_url: https://api.cloud.llamaindex.ai
+base_url_field: base_url
+sign_in:
+  - id: llamacloud
+    label: An API key
+    fields:
+      - { name: api_key, label: "The API key (API Keys, at cloud.llamaindex.ai)", secret: true }
+      - { name: base_url, label: "Another address, for an account in Europe (https://api.cloud.eu.llamaindex.ai)", optional: true }
+      - { name: webhook_secret, label: "A webhook's signing secret, for the trigger", secret: true, optional: true }
+    headers: { Authorization: 'Bearer {{ credential.api_key }}' }
+error: "status >= 400 && has(value.detail) ? (type(value.detail) == list ? value.detail.map(d, d.msg).join('; ') : (type(value.detail) == string ? value.detail : value.detail.message)) : null"
+actions:
+  parse_document:
+    label: Read a document
+    description: >-
+      Sends a document (a web address, or a file of the project) to LlamaParse; the answer is the job, and its text
+      is ready a little later (Get a parse job, then Get a document's text), or told to a webhook.
+    write: true
+    method: POST
+    path: /api/v2/parse
+    inputs:
+      - { name: source_url, label: "The document's web address (public)" }
+      - { name: file_id, label: "Or a file of the project (its id, from List files)" }
+      - { name: tier, label: "How it is read: fast (no AI, cheapest), cost_effective, agentic or agentic_plus", required: true }
+      - { name: version, label: "The tier's version (latest by default, or a date such as 2026-11-22)" }
+      - { name: target_pages, label: "Only these pages, from 1 (1,3,5-8)" }
+      - { name: max_pages, label: "At most this many pages", kind: number }
+      - { name: custom_prompt, label: "What to pay attention to, in your words (the agentic tiers)" }
+      - { name: webhook_ids, label: "Tell these webhooks of the project (ids, separated by commas)" }
+      - { name: project_id, label: "The project, when the key is not one project's" }
+    query: { project_id: '{{ input.project_id }}' }
+    send:
+      source_url: '{{ input.source_url }}'
+      file_id: '{{ input.file_id }}'
+      tier: '{{ input.tier }}'
+      version: '{{ If(And(Not(IsMissing(input.version)), (input.version <> Blank())), input.version, "latest") }}'
+      page_ranges: { target_pages: '{{ input.target_pages }}', max_pages: '{{ input.max_pages }}' }
+      agentic_options: { custom_prompt: '{{ input.custom_prompt }}' }
+      webhook_configuration_ids: '{{ If(And(Not(IsMissing(input.webhook_ids)), (input.webhook_ids <> Blank())), If(IsBlank(input.webhook_ids), Blank(), ForAll(Split(input.webhook_ids, ",") As w, TrimEnds(w))), Blank()) }}'
+    output: &parse_job { id: text, project_id: text, status: text, error_message: text, name: text, tier: text, created_at: text, updated_at: text, user_metadata: record, usage: record }
+  get_parse_job:
+    label: Get a parse job
+    description: A document's reading job, PENDING, RUNNING, COMPLETED, FAILED or CANCELLED, and why it failed.
+    method: GET
+    path: '/api/v2/parse/{{ input.job_id }}'
+    inputs:
+      - { name: job_id, label: "The job's id (from Read a document)", required: true }
+    result: value.job
+    output: *parse_job
+  get_parse_result:
+    label: Get a document's text
+    description: >-
+      What LlamaParse read, page by page: as Markdown (by default), as plain text, or as items (headings, tables,
+      text) - with the job beside it.
+    method: GET
+    path: '/api/v2/parse/{{ input.job_id }}'
+    inputs:
+      - { name: job_id, label: "The job's id (from Read a document)", required: true }
+      - { name: as, label: "markdown (by default), text or items" }
+    query: { expand: '{{ If(And(Not(IsMissing(input.as)), (input.as <> Blank())), input.as, "markdown") }}' }
+    output: { job: record, markdown: record, text: record, items: record, markdown_full: text, text_full: text }
+  list_parse_jobs:
+    label: List parse jobs
+    description: The project's reading jobs, by status and by when they were made; every page.
+    method: GET
+    path: /api/v2/parse
+    inputs:
+      - { name: status, label: "Only PENDING, RUNNING, COMPLETED, FAILED or CANCELLED" }
+      - { name: created_after, label: "Made at or after this time (2026-11-27T00:00:00Z)" }
+      - { name: created_before, label: "Made at or before this time" }
+      - { name: project_id, label: "The project, when the key is not one project's" }
+    query: { status: '{{ input.status }}', created_at_on_or_after: '{{ input.created_after }}', created_at_on_or_before: '{{ input.created_before }}', project_id: '{{ input.project_id }}', page_size: "100" }
+    items: value.items
+    next: &next "has(value.next_page_token) && value.next_page_token != null && value.next_page_token != '' ? {'page_token': value.next_page_token} : null"
+    output: *parse_job
+  cancel_parse_job:
+    label: Stop a parse job
+    description: Stops a reading job that has not ended; the answer is the job, CANCELLED.
+    write: true
+    method: POST
+    path: '/api/v2/parse/{{ input.job_id }}/cancel'
+    body: none
+    inputs:
+      - { name: job_id, label: "The job's id", required: true }
+    output: *parse_job
+  delete_parse_job:
+    label: Delete a parse job
+    description: Removes a reading job and what it read. A job still running is refused - stop it first.
+    write: true
+    method: DELETE
+    path: '/api/v2/parse/{{ input.job_id }}'
+    inputs:
+      - { name: job_id, label: "The job's id", required: true }
+    output: { id: text, project_id: text }
+  extract_data:
+    label: Take fields out of a document
+    description: >-
+      Starts a job that reads the fields you describe (a JSON Schema), or those of a saved configuration, out of a
+      file of the project or a finished parse job; the answer is the job, and Get an extract job gives the fields.
+    write: true
+    method: POST
+    path: /api/v2/extract
+    inputs:
+      - { name: file_input, label: "A file's id (dfl-...) or a finished parse job's id (pjb-...)", required: true }
+      - { name: data_schema, label: "The fields to read, as a JSON Schema", kind: record }
+      - { name: configuration_id, label: "Or a saved extraction configuration's id" }
+      - { name: tier, label: "How carefully: cost_effective, agentic, agentic_plus or turbo" }
+      - { name: target, label: "One answer per_doc (by default), per_page or per_table_row" }
+      - { name: system_prompt, label: "What to pay attention to, in your words" }
+      - { name: cite_sources, label: "With where in the document each field was read", kind: boolean }
+      - { name: confidence_scores, label: "With how sure it is of each field", kind: boolean }
+      - { name: webhook_ids, label: "Tell these webhooks of the project (ids, separated by commas)" }
+      - { name: project_id, label: "The project, when the key is not one project's" }
+    query: { project_id: '{{ input.project_id }}' }
+    send:
+      file_input: '{{ input.file_input }}'
+      configuration_id: '{{ input.configuration_id }}'
+      configuration:
+        data_schema: '{{ input.data_schema }}'
+        tier: '{{ input.tier }}'
+        extraction_target: '{{ input.target }}'
+        system_prompt: '{{ input.system_prompt }}'
+        cite_sources: '{{ input.cite_sources }}'
+        confidence_scores: '{{ input.confidence_scores }}'
+      webhook_configuration_ids: '{{ If(And(Not(IsMissing(input.webhook_ids)), (input.webhook_ids <> Blank())), If(IsBlank(input.webhook_ids), Blank(), ForAll(Split(input.webhook_ids, ",") As w, TrimEnds(w))), Blank()) }}'
+    output: &extract_job { id: text, file_input: text, project_id: text, configuration_id: text, status: text, error_message: text, extract_result: record, extract_metadata: record, usage: record, created_at: text, updated_at: text }
+  get_extract_job:
+    label: Get an extract job
+    description: An extraction job's status and, once COMPLETED, the fields read (extract_result).
+    method: GET
+    path: '/api/v2/extract/{{ input.job_id }}'
+    inputs:
+      - { name: job_id, label: "The job's id (from Take fields out of a document)", required: true }
+      - { name: with, label: "Also give: configuration, extract_metadata (where each field was read) or usage" }
+    query: { expand: '{{ input.with }}' }
+    output: *extract_job
+  list_extract_jobs:
+    label: List extract jobs
+    description: The project's extraction jobs, newest first; every page.
+    method: GET
+    path: /api/v2/extract
+    inputs:
+      - { name: status, label: "Only PENDING, THROTTLED, RUNNING, COMPLETED, FAILED or CANCELLED" }
+      - { name: file_input, label: "Only those of this file or parse job" }
+      - { name: configuration_id, label: "Only those of this saved configuration" }
+      - { name: created_after, label: "Made at or after this time (2026-11-27T00:00:00Z)" }
+      - { name: project_id, label: "The project, when the key is not one project's" }
+    query: { status: '{{ input.status }}', file_input: '{{ input.file_input }}', configuration_id: '{{ input.configuration_id }}', created_at_on_or_after: '{{ input.created_after }}', project_id: '{{ input.project_id }}', page_size: "100" }
+    items: value.items
+    next: *next
+    output: *extract_job
+  cancel_extract_job:
+    label: Stop an extract job
+    description: Stops an extraction job that has not ended.
+    write: true
+    method: POST
+    path: '/api/v2/extract/{{ input.job_id }}/cancel'
+    body: none
+    inputs:
+      - { name: job_id, label: "The job's id", required: true }
+    output: *extract_job
+  generate_schema:
+    label: Draft the fields to read
+    description: Writes a JSON Schema for an extraction from your words, or from an example file of the project.
+    write: true
+    method: POST
+    path: /api/v2/extract/schema/generate
+    inputs:
+      - { name: prompt, label: "What you want to read, in your words" }
+      - { name: file_id, label: "An example file's id" }
+      - { name: name, label: "A name for the configuration" }
+      - { name: project_id, label: "The project, when the key is not one project's" }
+    query: { project_id: '{{ input.project_id }}' }
+    send: { prompt: '{{ input.prompt }}', file_id: '{{ input.file_id }}', name: '{{ input.name }}' }
+    output: { name: text, parameters: record }
+  classify_document:
+    label: Sort a document
+    description: >-
+      Starts a job that says which of your kinds a document is: each rule is a kind and what it looks like, in your
+      words. The answer is the job; Get a classify job gives the kind, how sure, and why.
+    write: true
+    method: POST
+    path: /api/v2/classify
+    inputs:
+      - { name: file_input, label: "A file's id (dfl-...) or a finished parse job's id (pjb-...)", required: true }
+      - { name: rules, label: "The kinds: a list of {type, description}", kind: list }
+      - { name: configuration_id, label: "Or a saved classify configuration's id" }
+      - { name: webhook_ids, label: "Tell these webhooks of the project (ids, separated by commas)" }
+      - { name: project_id, label: "The project, when the key is not one project's" }
+    query: { project_id: '{{ input.project_id }}' }
+    send:
+      file_input: '{{ input.file_input }}'
+      configuration_id: '{{ input.configuration_id }}'
+      configuration: { rules: '{{ input.rules }}' }
+      webhook_configuration_ids: '{{ If(And(Not(IsMissing(input.webhook_ids)), (input.webhook_ids <> Blank())), If(IsBlank(input.webhook_ids), Blank(), ForAll(Split(input.webhook_ids, ",") As w, TrimEnds(w))), Blank()) }}'
+    output: &classify_job { id: text, file_input: text, project_id: text, user_id: text, status: text, document_input_type: text, configuration: record, result: record, error_message: text, configuration_id: text, parse_job_id: text, usage: record, created_at: text, updated_at: text }
+  get_classify_job:
+    label: Get a classify job
+    description: A sorting job's status and, once COMPLETED, its result - the kind (type), how sure (confidence) and why (reasoning).
+    method: GET
+    path: '/api/v2/classify/{{ input.job_id }}'
+    inputs:
+      - { name: job_id, label: "The job's id (from Sort a document)", required: true }
+    output: *classify_job
+  list_classify_jobs:
+    label: List classify jobs
+    description: The project's sorting jobs; every page.
+    method: GET
+    path: /api/v2/classify
+    inputs:
+      - { name: status, label: "Only PENDING, RUNNING, COMPLETED, FAILED or CANCELLED" }
+      - { name: created_after, label: "Made at or after this time (2026-11-27T00:00:00Z)" }
+      - { name: project_id, label: "The project, when the key is not one project's" }
+    query: { status: '{{ input.status }}', created_at_on_or_after: '{{ input.created_after }}', project_id: '{{ input.project_id }}', page_size: "100" }
+    items: value.items
+    next: *next
+    output: *classify_job
+  list_files:
+    label: List files
+    description: The files kept in the project, with their ids; every page.
+    method: GET
+    path: /api/v1/beta/files
+    inputs:
+      - { name: file_name, label: "Only files of this name" }
+      - { name: project_id, label: "The project, when the key is not one project's" }
+    query: { file_name: '{{ input.file_name }}', project_id: '{{ input.project_id }}', page_size: "100" }
+    items: value.items
+    next: *next
+    output: &file { id: text, name: text, external_file_id: text, file_size: number, file_type: text, project_id: text, last_modified_at: text, expires_at: text, purpose: text, download_url: text }
+  get_file:
+    label: Get a file
+    description: A file's name, size, kind and when it runs out.
+    method: GET
+    path: '/api/v1/beta/files/{{ input.file_id }}'
+    inputs:
+      - { name: file_id, label: "The file's id", required: true }
+    output: *file
+  get_file_download:
+    label: Get an address to download a file
+    description: An address the file can be downloaded from for a while, with no key.
+    method: GET
+    path: '/api/v1/beta/files/{{ input.file_id }}/content'
+    inputs:
+      - { name: file_id, label: "The file's id", required: true }
+      - { name: expires_in, label: "How many seconds the address lasts", kind: number }
+    query: { expires_at_seconds: '{{ input.expires_in }}' }
+    output: { url: text, expires_at: text, form_fields: record }
+  delete_file:
+    label: Delete a file
+    description: Removes a file from the project.
+    write: true
+    method: DELETE
+    path: '/api/v1/beta/files/{{ input.file_id }}'
+    inputs:
+      - { name: file_id, label: "The file's id", required: true }
+    result: "{'deleted': status < 300}"
+    output: { deleted: boolean }
+  list_indexes:
+    label: List indexes
+    description: The project's indexes (the document collections that can be searched), with when each was last synced; every page.
+    method: GET
+    path: /api/v1/indexes
+    inputs:
+      - { name: project_id, label: "The project, when the key is not one project's" }
+    query: { project_id: '{{ input.project_id }}', page_size: "100" }
+    items: value.items
+    next: *next
+    output: &index { id: text, name: text, description: text, project_id: text, source_directory_id: text, output_directory_id: text, last_synced_at: text, last_exported_at: text, sync_in_progress: boolean, metadata: record, created_at: text, updated_at: text }
+  get_index:
+    label: Get an index
+    description: An index's name, folders, and whether it is being synced now.
+    method: GET
+    path: '/api/v1/indexes/{{ input.index_id }}'
+    inputs:
+      - { name: index_id, label: "The index's id", required: true }
+    output: *index
+  sync_index:
+    label: Sync an index
+    description: Reads the files of an index that changed again, and makes their pieces searchable.
+    write: true
+    method: POST
+    path: '/api/v1/indexes/{{ input.index_id }}/sync'
+    body: none
+    inputs:
+      - { name: index_id, label: "The index's id", required: true }
+    result: "{'syncing': status < 300}"
+    output: { syncing: boolean }
+  search_index:
+    label: Search an index
+    description: Finds the pieces of an index's documents that best answer a question, by meaning and by words, each with its score.
+    method: POST
+    path: /api/v1/retrieval/retrieve
+    inputs:
+      - { name: index_id, label: "The index's id (from List indexes)", required: true }
+      - { name: query, label: "The question, or what to look for", required: true }
+      - { name: top_k, label: "How many pieces at most (up to 500)", kind: number }
+      - { name: score_threshold, label: "Only pieces scoring at least this", kind: number }
+      - { name: project_id, label: "The project, when the key is not one project's" }
+    query: { project_id: '{{ input.project_id }}' }
+    send: { index_id: '{{ input.index_id }}', query: '{{ input.query }}', top_k: '{{ input.top_k }}', score_threshold: '{{ input.score_threshold }}' }
+    result: value.results
+    output: { content: text, score: number, rerank_score: number, metadata: record, static_fields: record }
+  list_projects:
+    label: List projects
+    description: The projects the key can reach, with their ids; every page.
+    method: GET
+    path: /api/v2/projects
+    inputs:
+      - { name: organization_id, label: "The organization, when the key is not one project's" }
+      - { name: name, label: "Only projects of this name" }
+    query: { organization_id: '{{ input.organization_id }}', name: '{{ input.name }}', page_size: "100" }
+    items: value.items
+    next: *next
+    output: { id: text, name: text, organization_id: text, is_default: boolean, created_at: text, updated_at: text }
+  list_webhooks:
+    label: List webhooks
+    description: The project's saved webhooks, with their ids (to name in a job) and the events each is told; every page.
+    method: GET
+    path: /api/v2/webhook-configs
+    inputs:
+      - { name: project_id, label: "The project, when the key is not one project's" }
+    query: { project_id: '{{ input.project_id }}', page_size: "100" }
+    items: value.items
+    next: *next
+    output: { id: text, webhook_url: text, has_secret: boolean, webhook_events: list, webhook_headers: record, tenant_type: text, tenant_id: text, created_at: text, updated_at: text }
+triggers:
+  job_event:
+    label: A job changed (read, extracted, sorted)
+    description: >-
+      Each event a webhook of the project sends - a document read (parse.success), fields taken out
+      (extract.success), a document sorted (classify.success), a failure (parse.error ...) - signed with the
+      webhook's secret. The run gets the event: its kind, and the job's id under data.
+    inputs:
+      - { name: events, label: "Only these events, separated by commas (parse.success,extract.success); all when left out" }
+    webhook:
+      signature: { header: lc-signature, prefix: "sha256=", signed: "{body}", encoding: hex }
+      secret: webhook_secret
+      id: value.event_id
+      only: "!has(input.events) || input.events == null || input.events == '' || value.event_type in input.events.split(',').map(e, e.trim())"
+      event: value
+      setup: >-
+        In LlamaCloud, add a webhook to the project with this address and a signing secret of your own; copy the
+        secret into the credential, and give the webhook's id (List webhooks) to the jobs it should tell
+        (webhook_ids).

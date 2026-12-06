@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # monday.com: written by hand from monday.com's API reference (https://developer.monday.com/api-reference, API
 # version 2026-10, read 2026-11-27). The API is GraphQL: every action posts a query, with its values as variables.
+format: 2
 app: monday
 name: monday.com
 category: productivity
@@ -47,7 +48,7 @@ actions:
         name: "{{ input.name }}"
         # Its columns as the JSON text monday.com asks for.
         values: &values >-
-          {{ '{' + input.column_values.map(k, '"' + k + '":"' + string(input.column_values[k]).replace('\\', '\\\\').replace('"', '\\"').replace('\n', '\\n') + '"').join(',') + '}' }}
+          {{ If(IsBlank(input.column_values), Blank(), "{" & Concat(ForAll(input.column_values As k, JSON(k) & ":" & JSON(Text(input.column_values[k]))), Value, ",") & "}") }}
         labels: "{{ input.create_labels }}"
     result: value.data.create_item
     output: &item
@@ -248,7 +249,7 @@ actions:
       query: "query ($board: ID!, $columns: [ItemsPageByColumnValuesQuery!]) { items_page_by_column_values(board_id: $board, columns: $columns, limit: 500) { cursor items { id name state created_at updated_at url creator_id group { id title } board { id name } column_values { id type text value } } } }"
       variables:
         board: "{{ input.board_id }}"
-        columns: [{ column_id: "{{ input.column_id }}", column_values: "{{ input.values.split(',').map(v, v.trim()) }}" }]
+        columns: [{ column_id: "{{ input.column_id }}", column_values: '{{ If(IsBlank(input.values), Blank(), ForAll(Split(input.values, ",") As v, TrimEnds(v))) }}' }]
     items: value.data.items_page_by_column_values.items
     output: *item
   list_boards:
@@ -261,7 +262,7 @@ actions:
       - { name: page, label: "Which page of 100 (1 when empty)", kind: number }
     send:
       query: "query ($workspaces: [ID], $page: Int) { boards(workspace_ids: $workspaces, limit: 100, page: $page, order_by: created_at) { id name description state board_kind workspace_id url items_count updated_at } }"
-      variables: { workspaces: "{{ [input.workspace_id] }}", page: "{{ input.page }}" }
+      variables: { workspaces: "{{ If(IsBlank(input.workspace_id), Blank(), [input.workspace_id]) }}", page: "{{ input.page }}" }
     items: value.data.boards
     output: &board { id: text, name: text, description: text, state: text, board_kind: text, workspace_id: text, url: text, items_count: number, updated_at: text }
   get_board:
@@ -290,7 +291,7 @@ actions:
       query: "mutation ($name: String!, $kind: BoardKind!, $workspace: ID, $description: String) { create_board(board_name: $name, board_kind: $kind, workspace_id: $workspace, description: $description) { id name description state board_kind workspace_id url items_count updated_at } }"
       variables:
         name: "{{ input.name }}"
-        kind: "{{ has(input.kind) && input.kind != null ? input.kind : 'public' }}"
+        kind: '{{ If(And(Not(IsMissing(input.kind)), (input.kind <> Blank())), input.kind, "public") }}'
         workspace: "{{ input.workspace_id }}"
         description: "{{ input.description }}"
     result: value.data.create_board
@@ -319,7 +320,7 @@ actions:
       - { name: emails, label: "Only these email addresses, separated by commas" }
     send:
       query: "query ($emails: [String]) { users(emails: $emails, limit: 1000) { id name email enabled is_guest } }"
-      variables: { emails: "{{ input.emails.split(',').map(e, e.trim()) }}" }
+      variables: { emails: '{{ If(IsBlank(input.emails), Blank(), ForAll(Split(input.emails, ",") As e, TrimEnds(e))) }}' }
     items: value.data.users
     output: { id: text, name: text, email: text, enabled: boolean, is_guest: boolean }
 triggers:

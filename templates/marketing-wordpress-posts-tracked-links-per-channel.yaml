@@ -1,0 +1,48 @@
+format: 2
+name: Build tracked campaign links for every new WordPress post
+description: >-
+  Each new post on your WordPress site gets one short, tracked link per channel you share on - newsletter, LinkedIn,
+  Facebook, X - each with its UTM source, medium and campaign (the post's slug) added, shortened with Bitly so the
+  clicks are counted per channel too. The links go to Slack for whoever shares the post, so nobody pastes the bare
+  address and your analytics can tell which channel brought the readers. Nothing is sent to a model. Needs: a Bitly
+  credential called bitly, and a Slack credential called slack.
+category: Marketing
+trigger:
+  wordpress: { when: new_post, credential: wordpress }
+# What a test runs on: a post as this trigger gives it.
+sample:
+  id: 318
+  title: "Winter lamps that don&#8217;t dazzle"
+  url: https://blog.harbourhome.example/2026/12/winter-lamps/
+  published_at: "2026-12-03T09:30:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: each channel you share on and its UTM medium.
+      channels: '{{ [{ name: "newsletter", medium: "email" }, { name: "linkedin", medium: "social" }, { name: "facebook", medium: "social" }, { name: "x", medium: "social" }] }}'
+      slack_channel: '{{ "#marketing" }}'
+  - name: post
+    set:
+      slug: '{{ Coalesce(regex_extract(url, "/([^/]+)/?$", 1), Text(id)) }}'
+      title: '{{ Substitute(Substitute(Substitute(title, "&#8217;", "''"), "&#8211;", "-"), "&amp;", "&") }}'
+  - name: links
+    for_each:
+      items: "{{ steps.settings.channels }}"
+      steps:
+        - name: tracked
+          set:
+            long: >-
+              {{ url & If(contains(url, "?"), "&", "?") & "utm_source=" & url_encode(Lower(item.name)) & "&utm_medium=" &
+              url_encode(item.medium) & "&utm_campaign=" & url_encode(steps.post.slug) }}
+        - name: short
+          bitly: { action: shorten_link, credential: bitly, long_url: "{{ steps.tracked.long }}" }
+          retry: { attempts: 3, wait: 10s }
+  - name: posted
+    slack:
+      action: send
+      credential: slack
+      channel: "{{ steps.settings.slack_channel }}"
+      text: >-
+        {{ ":link: Links for *" & steps.post.title & "*" & Char(10) &
+        Concat(ForAll(steps.links As l, l.short.link), Value, Char(10)) & Char(10) & "_(newsletter, LinkedIn, Facebook, X - in that order)_" }}
+    retry: { attempts: 3, wait: 10s }

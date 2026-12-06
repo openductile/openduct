@@ -1,0 +1,55 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Letta: written by hand from Letta's API reference (the Markdown pages of github.com/letta-ai/letta-docs-md, read
+# 2026-12-04): List Agents (GET /v1/agents/ with tags, match_all_tags, limit, after) and Update Block For Agent
+# (PATCH /v1/agents/{agent_id}/core-memory/blocks/{block_label} with value), "Authorization: Bearer" with an API key,
+# https://api.letta.com or your own server.
+format: 2
+app: letta
+name: Letta
+category: ai
+description: "Stateful agents in Letta - Letta Cloud or your own server: agents found by their tags, and a block of their core memory rewritten."
+docs: "https://docs.letta.com/api-reference"
+hosts: [api.letta.com]
+base_url: "https://api.letta.com"
+base_url_field: address
+sign_in:
+  - id: letta
+    label: "An API key"
+    fields:
+      - { name: api_key, label: "An API key (Letta Cloud: Settings → API keys)", secret: true }
+      - { name: address, label: "Your own Letta server's address, such as https://letta.example.com (Letta Cloud when empty)", optional: true }
+    headers: { Authorization: "Bearer {{ credential.api_key }}" }
+# Letta's refusals: {detail}.
+error: "status < 400 ? null : (type(value) == map && has(value.detail) ? string(value.detail) : null)"
+actions:
+  find_agents:
+    label: "Find agents by tag"
+    description: "The agents that carry a tag (such as hubspot-account), with their id, name, tags and memory blocks; every page, up to 500."
+    method: GET
+    path: /v1/agents/
+    inputs:
+      - { name: tag, label: "The tag", required: true }
+      - { name: name, label: "Only the agent of this name" }
+    query:
+      tags: "{{ input.tag }}"
+      name: "{{ input.name }}"
+      limit: "100"
+      after: "{{ input.after }}"
+    items: value
+    next: "size(value) == 100 ? {'after': value[99].id} : null"
+    max_pages: 5
+    output: { id: text, name: text, tags: list, description: text, created_at: text }
+  update_memory_block:
+    label: "Rewrite a memory block"
+    description: "One block of an agent's core memory (by its label, such as crm_deals) given a new value: what the agent knows from then on."
+    write: true
+    method: PATCH
+    path: "/v1/agents/{{ input.agent_id }}/core-memory/blocks/{{ input.label }}"
+    inputs:
+      - { name: agent_id, label: "The agent's id (agent-...)", required: true }
+      - { name: label, label: "The block's label (human, persona, or one of your own)", required: true }
+      - { name: value, label: "Its new value - the whole of it, within the block's limit", required: true }
+    send:
+      value: "{{ input.value }}"
+    output: { id: text, label: text, value: text, limit: number }

@@ -1,3 +1,4 @@
+format: 2
 name: New releases of the tools you depend on, summed up each morning
 description: >-
   For development teams: list the GitHub repositories you depend on (owner/name, one a row in column A of a Dependencies
@@ -16,8 +17,8 @@ steps:
   - name: settings
     set:
       # Change these to your own.
-      spreadsheet: "'your-spreadsheet-id'"
-      send_to: "'dev-team@example.com'"
+      spreadsheet: '{{ "your-spreadsheet-id" }}'
+      send_to: '{{ "dev-team@example.com" }}'
   - name: repositories
     google_sheets:
       credential: sheets
@@ -28,10 +29,12 @@ steps:
   - name: each_repository
     for_each:
       # Each row's first cell, as owner/name; blank rows are passed over.
-      items: steps.repositories.filter(r, size(r) > 0 && string(r[0]).trim() != '').map(r, string(r[0]).trim())
+      items: >-
+        {{ ForAll(Filter(steps.repositories As r, And(Len(r) > 0, TrimEnds(Text(r[0])) <> "")) As r,
+        TrimEnds(Text(r[0]))) }}
       steps:
         - name: repository
-          set: { name: item }
+          set: { name: '{{ item }}' }
         - name: latest
           http:
             method: GET
@@ -65,10 +68,10 @@ steps:
         .map(r => ({ repository: r.repository.name, tag: r.latest.body.tag_name, link: r.latest.body.html_url,
                      notes: (r.latest.body.body || "").slice(0, 6000) }));
       return { releases: fresh, count: fresh.length, since: since.toISOString() };
-  - where: steps.since_last_working_day.count > 0
+  - where: '{{ steps.since_last_working_day.count > 0 }}'
   - name: each_release
     for_each:
-      items: steps.since_last_working_day.releases
+      items: '{{ steps.since_last_working_day.releases }}'
       steps:
         - name: gist
           summarise:
@@ -83,8 +86,8 @@ steps:
       to: "{{ steps.settings.send_to }}"
       subject: "{{ steps.since_last_working_day.count }} new releases of our dependencies"
       text: >-
-        {{ steps.since_last_working_day.releases.map(r, r.repository + ' ' + r.tag + ' - ' + r.link).join('\n') }}
+        {{ Concat(ForAll(steps.since_last_working_day.releases As r, ((((r.repository & " ") & r.tag) & " - ") & r.link)), Value, Char(10)) }}
 
 
-        {{ steps.each_release.map(r, r.gist.summary).join('\n\n') }}
+        {{ Concat(ForAll(steps.each_release As r, r.gist.summary), Value, Char(10) & Char(10)) }}
     retry: { attempts: 3, wait: 30s }

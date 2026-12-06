@@ -1,0 +1,260 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Vero: hosts, paths and fields from Vero's own API reference, https://help.getvero.com/api-reference/overview - the
+# Track REST API 2.0.0 as its pages give it, and the Campaigns API's description
+# https://help.getvero.com/api-reference/campaigns-v2/campaigns-v2.yaml (Vero Open API v2 2.0.0); read 2026-11-28.
+# Neither states a licence, so the labels and descriptions here are our own words. Written by hand.
+format: 2
+app: vero
+name: Vero
+category: marketing
+description: Customer messaging in Vero - telling it who your users are and what they did, so its campaigns can write to them, and reading its broadcasts, journeys and topics.
+docs: https://help.getvero.com/api-reference/overview
+hosts: [api.getvero.com]
+base_url: https://api.getvero.com/api/v2
+sign_in:
+  - id: vero
+    label: A tracking API key
+    fields:
+      - { name: tracking_api_key, label: "The tracking API key, once called an auth token (Vero: Settings, Project, API Keys, Tracking Keys)", secret: true }
+    # Vero takes this key as the auth_token of each request's body, so the actions that use it send it there.
+  - id: vero_campaigns
+    label: A Campaigns API key
+    fields:
+      - { name: campaigns_api_key, label: "The Campaigns API key (Vero: Settings, Project, API Keys, Campaign API)", secret: true }
+    headers: { Authorization: 'Bearer {{ credential.campaigns_api_key }}' }
+# The Track API refuses with {status, message}, the Campaigns API with {errors: [{message}]}.
+error: "status < 400 ? null : (type(value) != map ? null : (has(value.errors) && type(value.errors) == list && size(value.errors) > 0 ? value.errors.map(e, string(e.message)).join('; ') : (has(value.message) ? string(value.message) : null)))"
+actions:
+  identify_user:
+    label: Add or update a user
+    description: A user's profile made, or changed when Vero knows the id - their email and whatever else you keep about them. Needs the tracking key.
+    write: true
+    method: POST
+    path: /users/track
+    inputs:
+      - { name: id, label: "Your own id for the user", required: true }
+      - { name: email, label: Email }
+      - { name: data, label: "What you know of them, by name, such as {first_name: Ann, plan: team}", kind: record }
+      - { name: channels, label: "Their devices for push, each {type, address, platform}", kind: list }
+      - { name: update_only, label: "Only change a user Vero has already; make none", kind: boolean }
+    send:
+      auth_token: '{{ credential.tracking_api_key }}'
+      id: '{{ input.id }}'
+      email: '{{ input.email }}'
+      data: '{{ input.data }}'
+      channels: '{{ input.channels }}'
+      extras: { update_only: '{{ If(And(Not(IsMissing(input.update_only)), (input.update_only = true)), "true", Blank()) }}' }
+    output: { status: number, message: text }
+  track_event:
+    label: Track an event
+    description: Something a user did - signed up, bought, viewed - with its details; Vero's campaigns can start from it. A user Vero has not seen is made. Needs the tracking key.
+    write: true
+    method: POST
+    path: /events/track
+    inputs:
+      - { name: id, label: "Your own id for the user", required: true }
+      - { name: email, label: "Their email" }
+      - { name: event_name, label: "The event's name, such as Purchased item", required: true }
+      - { name: data, label: "The event's details, by name, such as {product_name: Sourdough, price: 7}", kind: record }
+      - { name: created_at, label: "When it happened, when not now" }
+    send:
+      auth_token: '{{ credential.tracking_api_key }}'
+      identity: { id: '{{ input.id }}', email: '{{ input.email }}' }
+      event_name: '{{ input.event_name }}'
+      data: '{{ input.data }}'
+      extras: { created_at: '{{ input.created_at }}' }
+    output: { status: number, message: text }
+  edit_tags:
+    label: Add or remove a user's tags
+    description: Tags put on a user's profile, taken off it, or both. Needs the tracking key.
+    write: true
+    method: PUT
+    path: /users/tags/edit
+    inputs:
+      - { name: id, label: "Your own id for the user", required: true }
+      - { name: add, label: "Tags to add", kind: list }
+      - { name: remove, label: "Tags to remove", kind: list }
+    send:
+      auth_token: '{{ credential.tracking_api_key }}'
+      id: '{{ input.id }}'
+      add: '{{ input.add }}'
+      remove: '{{ input.remove }}'
+    output: { status: number, message: text }
+  unsubscribe_user:
+    label: Unsubscribe a user
+    description: A user unsubscribed from everything Vero sends. Needs the tracking key.
+    write: true
+    method: POST
+    path: /users/unsubscribe
+    inputs: [{ name: id, label: "Your own id for the user", required: true }]
+    send:
+      auth_token: '{{ credential.tracking_api_key }}'
+      id: '{{ input.id }}'
+    output: { status: number, message: text }
+  resubscribe_user:
+    label: Resubscribe a user
+    description: A user who had unsubscribed from everything subscribed again. Needs the tracking key.
+    write: true
+    method: POST
+    path: /users/resubscribe
+    inputs: [{ name: id, label: "Your own id for the user", required: true }]
+    send:
+      auth_token: '{{ credential.tracking_api_key }}'
+      id: '{{ input.id }}'
+    output: { status: number, message: text }
+  change_user_id:
+    label: Change a user's id
+    description: A user known by one id from now on known by another. Needs the tracking key.
+    write: true
+    method: PUT
+    path: /users/reidentify
+    inputs:
+      - { name: id, label: "The id they have now", required: true }
+      - { name: new_id, label: "The new id", required: true }
+    send:
+      auth_token: '{{ credential.tracking_api_key }}'
+      id: '{{ input.id }}'
+      new_id: '{{ input.new_id }}'
+    output: { status: number, message: text }
+  delete_user:
+    label: Delete a user
+    description: A user's profile deleted from Vero. Needs the tracking key.
+    write: true
+    method: POST
+    path: /users/delete
+    inputs: [{ name: id, label: "Your own id for the user", required: true }]
+    send:
+      auth_token: '{{ credential.tracking_api_key }}'
+      id: '{{ input.id }}'
+    output: { status: number, message: text }
+  list_broadcasts:
+    label: List broadcasts
+    description: The project's broadcasts, the latest changed first - or those of some statuses. Needs the Campaigns key.
+    method: GET
+    path: /broadcasts
+    inputs:
+      - { name: status, label: "Only these, separated by commas: draft, scheduled, sending, sent, cancelled, active, paused, archived" }
+    query: { status: '{{ input.status }}', limit: "100" }
+    items: value.data
+    next: "has(value.has_more) && value.has_more == true && value.next_cursor != null ? {'cursor': value.next_cursor} : null"
+    output: { id: number, name: text, channel: text, schedule: record, status: text, labels: list, created_at: text, updated_at: text }
+  get_broadcast:
+    label: Look up a broadcast
+    description: One broadcast - its name, channel, schedule and status. Needs the Campaigns key.
+    method: GET
+    path: '/broadcasts/{{ input.broadcast_id }}'
+    inputs: [{ name: broadcast_id, label: "The broadcast's id", required: true, kind: number }]
+    output: { id: number, name: text, channel: text, schedule: record, status: text, labels: list, created_at: text, updated_at: text }
+  create_broadcast:
+    label: Create a broadcast draft
+    description: A new broadcast kept as a draft, with a first message if given; its audience and time are set in Vero. Needs the Campaigns key.
+    write: true
+    method: POST
+    path: /broadcasts
+    inputs:
+      - { name: name, label: Name, required: true }
+      - { name: channel, label: "email (the default), sms or push" }
+      - { name: subject, label: "The message's subject" }
+      - { name: html, label: "The message's body, as HTML" }
+      - { name: text, label: "Or its body as plain text" }
+      - { name: from, label: "For email: the address it is from" }
+      - { name: reply_to, label: "For email: the address replies go to" }
+      - { name: labels, label: Labels, kind: list }
+    send:
+      name: '{{ input.name }}'
+      channel: '{{ input.channel }}'
+      message:
+        from: '{{ input.from }}'
+        reply_to: '{{ input.reply_to }}'
+        content:
+          subject: '{{ input.subject }}'
+          body: { html: '{{ input.html }}', text: '{{ input.text }}' }
+      labels: '{{ input.labels }}'
+    output: { id: number, name: text, channel: text, schedule: record, status: text, labels: list, created_at: text, updated_at: text }
+  update_broadcast:
+    label: Rename or relabel a broadcast
+    description: A broadcast's name or labels changed. Needs the Campaigns key.
+    write: true
+    method: PATCH
+    path: '/broadcasts/{{ input.broadcast_id }}'
+    inputs:
+      - { name: broadcast_id, label: "The broadcast's id", required: true, kind: number }
+      - { name: name, label: Name }
+      - { name: labels, label: Labels, kind: list }
+    send: { name: '{{ input.name }}', labels: '{{ input.labels }}' }
+    output: { id: number, name: text, channel: text, schedule: record, status: text, labels: list, created_at: text, updated_at: text }
+  list_broadcast_messages:
+    label: List a broadcast's messages
+    description: The messages of a broadcast - one, or several when versions are tested against each other. Needs the Campaigns key.
+    method: GET
+    path: '/broadcasts/{{ input.broadcast_id }}/messages'
+    inputs: [{ name: broadcast_id, label: "The broadcast's id", required: true, kind: number }]
+    items: value
+    output: { id: number, broadcast_id: number, position: number, name: text, active: boolean, from: text, reply_to: text, created_at: text, updated_at: text }
+  list_journeys:
+    label: List journeys
+    description: The project's journeys, the latest changed first - or those of some statuses. Needs the Campaigns key.
+    method: GET
+    path: /journeys
+    inputs:
+      - { name: status, label: "Only these, separated by commas: draft, active, paused, cancelled, archived" }
+    query: { status: '{{ input.status }}', limit: "100" }
+    items: value.data
+    next: "has(value.has_more) && value.has_more == true && value.next_cursor != null ? {'cursor': value.next_cursor} : null"
+    output: { id: number, name: text, description: text, status: text, created_at: text, updated_at: text }
+  get_journey:
+    label: Look up a journey
+    description: One journey with the event that starts it and its steps. Needs the Campaigns key.
+    method: GET
+    path: '/journeys/{{ input.journey_id }}'
+    inputs: [{ name: journey_id, label: "The journey's id", required: true, kind: number }]
+    output: { id: number, name: text, description: text, status: text, trigger: record, nodes: list, edges: list, created_at: text, updated_at: text }
+  list_topics:
+    label: List subscription topics
+    description: The topics users choose between on the preference center. Needs the Campaigns key.
+    method: GET
+    path: /topics
+    query: { limit: "100" }
+    items: value.data
+    next: "has(value.has_more) && value.has_more == true && value.next_cursor != null ? {'cursor': value.next_cursor} : null"
+    output: { id: number, name: text, description: text, default_status: text, created_at: text, updated_at: text }
+  get_topic:
+    label: Look up a subscription topic
+    description: One topic of the preference center. Needs the Campaigns key.
+    method: GET
+    path: '/topics/{{ input.topic_id }}'
+    inputs: [{ name: topic_id, label: "The topic's id", required: true, kind: number }]
+    output: { id: number, name: text, description: text, default_status: text, created_at: text, updated_at: text }
+  create_topic:
+    label: Create a subscription topic
+    description: A new topic for the preference center; its name is one of a kind in the project, and a topic cannot be deleted. Needs the Campaigns key.
+    write: true
+    method: POST
+    path: /topics
+    inputs:
+      - { name: name, label: Name, required: true }
+      - { name: description, label: Description }
+      - { name: default_status, label: "For users who have not chosen: subscribed (the default) or unsubscribed" }
+    send: { name: '{{ input.name }}', description: '{{ input.description }}', default_status: '{{ input.default_status }}' }
+    output: { id: number, name: text, description: text, default_status: text, created_at: text, updated_at: text }
+  update_topic:
+    label: Change a subscription topic
+    description: A topic's name, description or what users who have not chosen are taken to want. Needs the Campaigns key.
+    write: true
+    method: PATCH
+    path: '/topics/{{ input.topic_id }}'
+    inputs:
+      - { name: topic_id, label: "The topic's id", required: true, kind: number }
+      - { name: name, label: Name }
+      - { name: description, label: Description }
+      - { name: default_status, label: "subscribed or unsubscribed" }
+    send: { name: '{{ input.name }}', description: '{{ input.description }}', default_status: '{{ input.default_status }}' }
+    output: { id: number, name: text, description: text, default_status: text, created_at: text, updated_at: text }
+  get_preference_center_url:
+    label: Get a user's preference center link
+    description: The link to the page where one user chooses what they receive. Needs the Campaigns key.
+    method: GET
+    path: '/profiles/{{ input.id }}/preference_center/url'
+    inputs: [{ name: id, label: "Your own id for the user", required: true }]
+    output: { url: text }

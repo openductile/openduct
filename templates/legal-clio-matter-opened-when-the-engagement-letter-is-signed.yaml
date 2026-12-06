@@ -1,0 +1,185 @@
+format: 2
+name: Open the Clio matter the moment the engagement letter is signed in DocuSign
+description: >-
+  When a client signs your engagement letter in DocuSign, the matter is opened in Clio without anyone retyping it:
+  the client is found by email address or added as a contact (name and phone from the letter's fields), the
+  matter is opened with its description, practice area, responsible attorney and today's date - numbered like
+  VOGT-2612-03 when your firm numbers matters by hand - and the first steps you list (conflict check, welcome call,
+  retainer invoice) become Clio tasks for the attorney, each with its due date. Three days later the tasks are
+  looked at: anything still open is sent to the attorney as a reminder, and what is open three days after that
+  goes to the supervising partner; once all are done, nobody hears more. A letter signed twice never opens two matters. Nothing is sent to a
+  model. Needs: a DocuSign sign-in called docusign, a DocuSign Connect credential called docusign_connect (its HMAC
+  key, with Connect sending envelope-completed to this workflow), a Clio sign-in called clio, a Gmail credential
+  called gmail, and a data table called matters_opened (envelope_id, matter_id, number, month, client, status).
+category: Legal
+trigger:
+  docusign: { when: envelope_event, credential: docusign_connect, events: envelope-completed }
+# What a test runs on: an event as DocuSign Connect sends it.
+sample:
+  event: envelope-completed
+  apiVersion: v2.1
+  uri: /restapi/v2.1/accounts/7d3b1e52-8c4a-4f6e-9a21-5c0b7e8f9d14/envelopes/4f8a2c61-93be-4d07-b5e2-1a6c9d0e7f38
+  retryCount: 0
+  configurationId: 10418273
+  generatedDateTime: "2026-12-03T09:12:46.1180000Z"
+  data:
+    accountId: 7d3b1e52-8c4a-4f6e-9a21-5c0b7e8f9d14
+    userId: 2b6e9f40-1d3c-4a8b-9e57-6c0f1a2b3d4e
+    envelopeId: 4f8a2c61-93be-4d07-b5e2-1a6c9d0e7f38
+steps:
+  - name: settings
+    set:
+      # Change these to your own.
+      # Which envelopes are engagement letters, by words in their subject.
+      letters: '{{ "engagement letter|letter of engagement|engagement agreement|retainer agreement" }}'
+      # The practice area and responsible attorney in Clio (their ids), and who hears about tasks left open.
+      practice_area_id: '{{ "61003" }}'
+      attorney_id: '{{ "345001" }}'
+      attorney_email: '{{ "sam@harbourlaw.example" }}'
+      partner_email: '{{ "ana@harbourlaw.example" }}'
+      # true when Clio's matter numbering is set to manual: numbers like VOGT-2612-03 are made here.
+      own_numbers: "{{ false }}"
+      # The first steps of every new matter, and how many days each is given.
+      first_steps: >-
+        {{ [{ name: "Conflict check recorded", days: 1, about: "Record the conflict check on the matter." },
+            { name: "Welcome call with the client", days: 2, about: "Call the client: introduce the team, confirm the next steps and how to reach us." },
+            { name: "Retainer invoice sent", days: 3, about: "Send the retainer invoice as the engagement letter sets out." }] }}
+      time_zone: '{{ "Europe/London" }}'
+  - name: envelope
+    docusign: { action: get_envelope, credential: docusign, envelope_id: "{{ data.envelopeId }}" }
+    retry: { attempts: 3, wait: 30s }
+  - where: '{{ And(steps.envelope.status = "completed", regex_match(Lower(Coalesce(steps.envelope.emailSubject, "")), steps.settings.letters)) }}'
+  # A letter already handled (Connect sending it again) opens nothing new.
+  - name: handled
+    table: { name: matters_opened, action: get, where: { envelope_id: "{{ data.envelopeId }}" }, limit: 1 }
+  - where: "{{ CountRows(steps.handled) = 0 }}"
+  # The letter's fields, when the account lets senders download them; the signer's name otherwise.
+  - name: fields
+    docusign: { action: get_form_data, credential: docusign, envelope_id: "{{ data.envelopeId }}" }
+    retry: { attempts: 3, wait: 30s }
+    on_error: continue
+  - name: client
+    set:
+      signer: "{{ First(Coalesce(steps.envelope.recipients.signers, [])) }}"
+      first_field: '{{ First(Filter(Coalesce(steps.fields.formData, []) As f, f.name = "client_first_name")).value }}'
+      last_field: '{{ First(Filter(Coalesce(steps.fields.formData, []) As f, f.name = "client_last_name")).value }}'
+      phone: '{{ First(Filter(Coalesce(steps.fields.formData, []) As f, f.name = "client_phone")).value }}'
+      about: '{{ First(Filter(Coalesce(steps.fields.formData, []) As f, f.name = "matter_description")).value }}'
+  - name: who
+    set:
+      email: "{{ Lower(Trim(steps.client.signer.email)) }}"
+      first_name: '{{ Coalesce(steps.client.first_field, regex_replace(Trim(steps.client.signer.name), " .*$", "")) }}'
+      last_name: '{{ Coalesce(steps.client.last_field, If(regex_match(Trim(steps.client.signer.name), " "), regex_replace(Trim(steps.client.signer.name), "^.* ", ""), Blank())) }}'
+      matter: >-
+        {{ Coalesce(steps.client.about,
+        Trim(regex_replace(steps.envelope.emailSubject, "(?i)^(engagement letter|letter of engagement|engagement agreement|retainer agreement)[ :-]*", "")),
+        steps.envelope.emailSubject) }}
+  - name: existing
+    clio: { action: find_contacts, credential: clio, query: "{{ steps.who.email }}", type: Person }
+    retry: { attempts: 3, wait: 30s }
+  - name: known
+    set:
+      contact: '{{ First(Filter(steps.existing As c, Lower(c.primary_email_address) = steps.who.email)) }}'
+  - name: add
+    if:
+      when: "{{ IsBlank(steps.known.contact) }}"
+      then:
+        - name: added
+          clio:
+            action: create_contact
+            credential: clio
+            first_name: "{{ steps.who.first_name }}"
+            last_name: "{{ steps.who.last_name }}"
+            email: "{{ steps.who.email }}"
+            phone: "{{ steps.client.phone }}"
+          retry: { attempts: 3, wait: 30s }
+  # This month's matters opened here, for the number: VOGT-2612-03.
+  - name: month
+    table: { name: matters_opened, action: get, where: { month: '{{ format_time(Now(), "%y%m", steps.settings.time_zone) }}' } }
+  - name: number
+    set:
+      text: >-
+        {{ Upper(Left(regex_replace(Coalesce(steps.who.last_name, "CLNT"), "[^A-Za-z]", ""), 4)) & "-" &
+        format_time(Now(), "%y%m", steps.settings.time_zone) & "-" & Right("0" & (CountRows(steps.month) + 1), 2) }}
+  - name: matter
+    clio:
+      action: create_matter
+      credential: clio
+      client_id: "{{ Coalesce(steps.known.contact.id, steps.added.id) }}"
+      description: "{{ steps.who.matter }}"
+      display_number: "{{ If(steps.settings.own_numbers, steps.number.text, Blank()) }}"
+      open_date: '{{ format_time(Now(), "%Y-%m-%d", steps.settings.time_zone) }}'
+      practice_area_id: "{{ steps.settings.practice_area_id }}"
+      responsible_attorney_id: "{{ steps.settings.attorney_id }}"
+      client_reference: "{{ data.envelopeId }}"
+    retry: { attempts: 3, wait: 30s }
+  - name: opened
+    table:
+      name: matters_opened
+      action: insert
+      row:
+        envelope_id: "{{ data.envelopeId }}"
+        matter_id: "{{ steps.matter.id }}"
+        number: "{{ Coalesce(steps.matter.display_number, steps.number.text) }}"
+        month: '{{ format_time(Now(), "%y%m", steps.settings.time_zone) }}'
+        client: "{{ steps.who.first_name & \" \" & steps.who.last_name }}"
+        status: opened
+  - name: first_steps
+    for_each:
+      items: "{{ steps.settings.first_steps }}"
+      steps:
+        - name: task
+          clio:
+            action: create_task
+            credential: clio
+            name: "{{ item.name }}"
+            description: '{{ item.about & " Matter " & Coalesce(steps.matter.display_number, steps.number.text) & ": " & steps.who.matter & "." }}'
+            matter_id: "{{ steps.matter.id }}"
+            assignee_id: "{{ steps.settings.attorney_id }}"
+            due_at: '{{ format_time(add_time(Now(), item.days, "days"), "%Y-%m-%dT%H:%M:%SZ") }}'
+            priority: Normal
+          retry: { attempts: 3, wait: 30s }
+  # Three days on, then three more: what is still open goes to the attorney, then to the partner.
+  - name: follow_ups
+    for_each:
+      items: '{{ ["attorney", "partner"] }}'
+      steps:
+        - name: pause
+          wait: 3d
+        - name: looked
+          for_each:
+            items: "{{ ForAll(steps.first_steps As s, s.task.id) }}"
+            steps:
+              - name: now
+                clio: { action: get_task, credential: clio, task_id: "{{ item }}" }
+                retry: { attempts: 3, wait: 30s }
+                on_error: continue
+        - name: still
+          set:
+            open: '{{ Filter(ForAll(steps.looked As l, l.now) As t, And(Not(IsBlank(t.id)), t.status <> "complete")) }}'
+        - name: next
+          set:
+            # What to do next: nothing left open ends it; otherwise who hears about it.
+            do: '{{ If(CountRows(steps.still.open) = 0, "done", item) }}'
+        - name: act
+          switch:
+            cases:
+              - label: done
+                when: '{{ steps.next.do = "done" }}'
+                steps:
+                  - table: { name: matters_opened, action: update, where: { envelope_id: "{{ data.envelopeId }}" }, set: { status: set up } }
+                  - stop: {}
+            default:
+              - name: told
+                gmail:
+                  action: send_email
+                  credential: gmail
+                  to: '{{ If(steps.next.do = "partner", steps.settings.partner_email, steps.settings.attorney_email) }}'
+                  subject: '{{ "Still open on matter " & Coalesce(steps.matter.display_number, steps.number.text) & ": " & CountRows(steps.still.open) & " first step" & If(CountRows(steps.still.open) = 1, "", "s") }}'
+                  text: >-
+                    {{ "The engagement letter for " & steps.who.matter & " was signed on " &
+                    format_time(Coalesce(steps.envelope.completedDateTime, Now()), "%d %b %Y", steps.settings.time_zone) &
+                    ". These first steps are not done yet:" & Char(10) & Char(10) &
+                    Concat(steps.still.open As t, "- " & t.name & " (due " & format_time(t.due_at, "%d %b", steps.settings.time_zone) & ")", Char(10)) &
+                    Char(10) & Char(10) & "They are tasks on the matter in Clio." }}
+                retry: { attempts: 3, wait: 30s }

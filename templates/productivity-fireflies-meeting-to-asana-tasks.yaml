@@ -1,0 +1,111 @@
+format: 2
+name: Turn each Fireflies meeting's action items into Asana tasks and a follow-up email draft
+description: >-
+  When Fireflies has transcribed a meeting, its notes are read: the action items become Asana tasks in your project,
+  each given to the attendee it names (by their email) with a due date when one was said, and a follow-up email - what
+  was decided and who does what - is left in the organiser's Gmail Drafts to check and send. Needs: a Fireflies
+  webhook (V2, event meeting.transcribed) to the workflow's address with its token (?token=...), a bearer credential
+  called fireflies (a Fireflies API key), an AI credential called model, an Asana credential called asana, and a
+  Gmail sign-in called gmail for the organiser.
+category: Productivity
+trigger:
+  webhook: { token: "" }
+# What a test runs on: a delivery as Fireflies' webhooks (V2) send it.
+sample:
+  event: meeting.transcribed
+  timestamp: 1764784800000
+  meeting_id: ASxwZxCstx
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the Asana project's id (from its address).
+      project: '{{ "1209876543210987" }}'
+  - where: '{{ event = "meeting.transcribed" }}'
+  - name: meeting
+    http:
+      method: POST
+      url: https://api.fireflies.ai/graphql
+      credential: fireflies
+      json:
+        query: >-
+          query Transcript($id: String!) { transcript(id: $id) { title dateString organizer_email
+          meeting_attendees { email name } summary { overview action_items } } }
+        variables: { id: "{{ meeting_id }}" }
+      fail_on_status: true
+      sample:
+        data:
+          transcript:
+            title: Spring catalogue planning
+            dateString: "2026-12-03T14:00:00.000Z"
+            organizer_email: ines@harbourhome.example
+            meeting_attendees:
+              - { email: ines@harbourhome.example, name: Ines Duarte }
+              - { email: tom@harbourhome.example, name: Tom Reyes }
+              - { email: mia@harbourhome.example, name: Mia Chen }
+            summary:
+              overview: >-
+                The team agreed to cut the spring catalogue to 48 pages, shoot the new linen range in January, and move
+                the print deadline to 20 February.
+              action_items: |-
+                **Tom Reyes**
+                Book the photographer for the linen shoot before Friday (12:40)
+                **Mia Chen**
+                Send the printer the new page count and ask for a revised quote by 10 December (25:10)
+                **Ines Duarte**
+                Update the catalogue plan in the shared drive (31:02)
+    retry: { attempts: 3, wait: 1m }
+  - name: notes
+    set:
+      t: "{{ steps.meeting.body.data.transcript }}"
+  - name: tasks
+    ai:
+      credential: model
+      system: >-
+        You turn a meeting's action items into tasks. One task an action, its name short and starting with a verb.
+        The owner is the attendee it names, by their email from the list; none when it names nobody. A due date only
+        when one was said, as YYYY-MM-DD, worked out from the meeting's date.
+      prompt: >-
+        {{ "Meeting: " & steps.notes.t.title & ", " & steps.notes.t.dateString & Char(10) & "Attendees: " &
+        Concat(steps.notes.t.meeting_attendees, name & " <" & email & ">", ", ") & Char(10) & "Action items:" & Char(10) &
+        Coalesce(steps.notes.t.summary.action_items, "") }}
+      schema:
+        type: object
+        properties:
+          tasks:
+            type: array
+            items:
+              type: object
+              properties:
+                name: { type: string, maxLength: 200 }
+                owner: { type: [string, "null"] }
+                due_on: { type: [string, "null"], format: date }
+              required: [name]
+        required: [tasks]
+      max_tokens: 800
+    retry: { attempts: 2, wait: 30s }
+  - name: made
+    for_each:
+      items: "{{ Coalesce(steps.tasks.json.tasks, []) }}"
+      steps:
+        - name: task
+          asana:
+            action: create_task
+            credential: asana
+            project: "{{ steps.settings.project }}"
+            name: "{{ item.name }}"
+            assignee: "{{ item.owner }}"
+            due_on: "{{ item.due_on }}"
+            notes: '{{ "From the meeting " & steps.notes.t.title & " (" & Left(steps.notes.t.dateString, 10) & ")." }}'
+          retry: { attempts: 3, wait: 30s }
+  - name: follow_up
+    gmail:
+      action: create_draft
+      credential: gmail
+      to: '{{ Concat(Filter(steps.notes.t.meeting_attendees, email <> steps.notes.t.organizer_email), email, ", ") }}'
+      subject: '{{ "Follow-up: " & steps.notes.t.title }}'
+      text: >-
+        {{ "Hello all," & Char(10) & Char(10) & "Thanks for today. What we decided:" & Char(10) &
+        Coalesce(steps.notes.t.summary.overview, "") & Char(10) & Char(10) & "Who does what:" & Char(10) &
+        Concat(Coalesce(steps.tasks.json.tasks, []), "- " & name & If(IsBlank(owner), "", " - " & owner) & If(IsBlank(due_on), "", ", by " & due_on), Char(10)) &
+        Char(10) & Char(10) & "The tasks are in Asana." }}
+    retry: { attempts: 3, wait: 30s }

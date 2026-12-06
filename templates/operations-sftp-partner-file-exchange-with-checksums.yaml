@@ -1,0 +1,68 @@
+format: 2
+name: Exchange files with a partner over SFTP, each with a checksum
+description: >-
+  Every 15 minutes on weekdays, files you leave in your outbox folder are sent to your partner's SFTP server with a
+  SHA-256 checksum file beside each, and moved to sent/ once both are there; and the partner's new files are fetched
+  into your inbox folder, but only when their own checksum file is there and matches - a file still being written,
+  or one damaged on the way, is left for the next time and, if it still does not match after an hour, reported. A
+  file is never fetched twice: each one taken is moved to done/ on their side. Nothing is sent to a model. Needs: an
+  SFTP credential called partner_sftp (with the server's host key), and two folders of this machine the admin allows,
+  outbox and inbox.
+category: Operations
+trigger:
+  schedule: { cron: "0 */15 7-19 * * 1-5", timezone: Europe/London }
+sample:
+  scheduled_at: "2026-12-03T09:15:00Z"
+steps:
+  # 1. Ours to theirs.
+  - name: ours
+    storage: { action: list, root: outbox, path: ".", pattern: "*.csv, *.xml, *.txt, *.edi" }
+  - name: sent
+    for_each:
+      items: "{{ Filter(steps.ours.files, kind = \"file\") }}"
+      steps:
+        - name: our_file
+          storage: { action: read, root: outbox, path: "{{ item.path }}" }
+        - name: our_sum
+          file_details: { file: "{{ steps.our_file }}" }
+        - name: put
+          storage: { action: write, credential: partner_sftp, path: '{{ "incoming/" & item.name }}', file: "{{ steps.our_file }}", overwrite: true }
+          retry: { attempts: 3, wait: 1m }
+        # Written after the file, so their side knows the file is whole once this is there.
+        - name: put_sum
+          storage: { action: write, credential: partner_sftp, path: '{{ "incoming/" & item.name & ".sha256" }}', file: '{{ steps.our_sum.sha256 & "  " & item.name & Char(10) }}', overwrite: true }
+          retry: { attempts: 3, wait: 1m }
+        - name: filed
+          storage: { action: move, root: outbox, path: "{{ item.path }}", to: '{{ "sent/" & item.name }}' }
+  # 2. Theirs to ours.
+  - name: theirs
+    storage: { action: list, credential: partner_sftp, path: outgoing }
+    retry: { attempts: 3, wait: 1m }
+  - name: fetched
+    for_each:
+      items: '{{ Filter(steps.theirs.files, And(kind = "file", Not(ends_with(name, ".sha256")))) }}'
+      steps:
+        - name: their_file
+          storage: { action: read, credential: partner_sftp, path: "{{ item.path }}" }
+        - name: their_sum
+          storage: { action: read, credential: partner_sftp, path: '{{ item.path & ".sha256" }}' }
+          on_error: continue
+        - name: got_sum
+          file_details: { file: "{{ steps.their_file }}" }
+        - name: matches
+          if:
+            when: '{{ And(IsBlank(steps.their_sum.error), starts_with(Lower(Trim(Text(steps.their_sum))), steps.got_sum.sha256)) }}'
+            then:
+              - name: kept
+                storage: { action: write, root: inbox, path: "{{ item.name }}", file: "{{ steps.their_file }}", overwrite: true }
+              - name: done
+                storage: { action: move, credential: partner_sftp, path: "{{ item.path }}", to: '{{ "done/" & item.name }}' }
+              - name: done_sum
+                storage: { action: move, credential: partner_sftp, path: '{{ item.path & ".sha256" }}', to: '{{ "done/" & item.name & ".sha256" }}' }
+                on_error: continue
+            else:
+              - name: still_wrong
+                if:
+                  when: '{{ diff_time(Now(), DateTimeValue(item.modified), "minutes") > 60 }}'
+                  then:
+                    - stop: { error: '{{ "The partner''s file " & item.name & " has had no matching checksum for an hour: ask them to send it again." }}' }

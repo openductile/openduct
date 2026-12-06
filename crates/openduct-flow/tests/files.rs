@@ -187,6 +187,8 @@ fn downloads_become_files_and_read_as_rows_and_text() {
         "name: read\nsteps:\n\
          - name: pdf\n  http: {{ url: '{at}/invoice.pdf' }}\n\
          - name: invoice\n  extract_file: {{ file: steps.pdf.body }}\n\
+         - name: by_page\n  extract_file: {{ file: steps.pdf.body, by_page: true }}\n\
+         - name: columns\n  extract_file: {{ file: steps.pdf.body, columns: true }}\n\
          - name: xls\n  http: {{ url: '{at}/orders.xls' }}\n\
          - name: old\n  extract_file: {{ file: steps.xls.body, sheet: Orders }}\n\
          - name: export\n  http: {{ url: '{at}/export' }}\n\
@@ -211,6 +213,19 @@ fn downloads_become_files_and_read_as_rows_and_text() {
         "Invoice 2041\nTotal due: 1,250.00 EUR\nThank you for your order."
     );
     assert_eq!(result(&record, "invoice")["pages"], 1);
+    assert!(
+        result(&record, "invoice").get("page_texts").is_none(),
+        "only when asked"
+    );
+    assert_eq!(
+        result(&record, "by_page")["page_texts"],
+        json!(["Invoice 2041\nTotal due: 1,250.00 EUR\nThank you for your order."])
+    );
+    // A printed invoice has no table: its text is the same with columns asked for.
+    assert_eq!(
+        result(&record, "columns")["text"],
+        result(&record, "invoice")["text"]
+    );
 
     let old = result(&record, "old");
     assert_eq!(
@@ -501,7 +516,7 @@ fn limits_and_mistakes_are_said_plainly() {
     let wrong = |text: &str| Workflow::parse(text).unwrap_err();
     assert!(wrong("name: x\nsteps:\n  - extract_file: { format: csv }\n").contains("extract_file.file"));
     assert!(
-        wrong("name: x\nsteps:\n  - extract_file: { file: value.f, format: docx }\n")
+        wrong("name: x\nsteps:\n  - extract_file: { file: value.f, format: doc }\n")
             .contains("format: auto, csv")
     );
     assert!(wrong("name: x\nsteps:\n  - convert: { format: pdf, text: x }\n").contains("csv, json, xlsx"));
@@ -607,6 +622,54 @@ fn an_email_carries_its_attachments() {
     assert_eq!(
         result(&shown, "send")["email"]["attachments"],
         json!([{ "name": "orders.csv", "type": "text/csv", "size": 9 }, { "name": "note.txt", "type": "text/plain", "size": 5 }])
+    );
+}
+
+#[test]
+fn an_app_action_whose_answer_is_a_file_keeps_it_for_the_steps_after() {
+    let (address, sent) = server();
+    let bot = Credential {
+        kind: "telegram".to_owned(),
+        fields: [("bot_token", "123:ABC".to_owned()), ("base_url", address)]
+            .into_iter()
+            .map(|(k, v)| (k.to_owned(), v))
+            .collect(),
+    };
+    let store = Arc::new(Memory::default());
+    let effects = live(&store).with_secrets(Arc::new(Kept([("bot".to_owned(), bot)].into())));
+    let workflow = "name: voice\nsteps:\n\
+         - name: note\n  telegram: { action: download_file, credential: bot, file_path: '{{ value.path }}' }\n\
+         - name: lines\n  extract_file: { file: steps.note, format: text }\n";
+    let record = go(workflow, json!({ "path": "orders.csv" }), &effects);
+    done(&record);
+    // Kept as a file even though it is JSON: the action says its answer is one.
+    let note = result(&record, "note");
+    assert_eq!(
+        (&note["name"], &note["type"], &note["size"]),
+        (&json!("orders.csv"), &json!("application/json"), &json!(12))
+    );
+    assert!(
+        result(&record, "lines").to_string().contains("ok"),
+        "{}",
+        record.to_json()
+    );
+    let line = sent.lock().unwrap().last().unwrap().line.clone();
+    assert!(line.starts_with("GET /file/bot123:ABC/orders.csv"), "{line}");
+    // A test run shows the request and sends nothing: a small stand-in file, as the app's recording names it, is
+    // what the steps after it read.
+    let shown = go(workflow, json!({ "path": "orders.csv" }), &DryRun::default());
+    done(&shown);
+    assert!(
+        shown.to_json().to_string().contains("/file/bot•••/orders.csv"),
+        "{}",
+        shown.to_json()
+    );
+    assert_eq!(result(&shown, "note")["name"], "file_7.oga");
+    assert!(
+        result(&shown, "lines")["text"]
+            .as_str()
+            .unwrap()
+            .contains("sample")
     );
 }
 

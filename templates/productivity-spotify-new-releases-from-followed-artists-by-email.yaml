@@ -1,0 +1,65 @@
+format: 2
+name: Email new releases from the artists you follow on Spotify
+description: >-
+  Every Friday morning - new music comes out on Fridays - the artists you follow on Spotify are looked at, and you get
+  one email listing what each released in the past week: albums first, then singles and EPs, each with its artist,
+  title, day, number of tracks and a link that opens it in Spotify. A week with nothing new sends nothing. Nothing is
+  sent to a model. Needs: a Spotify credential called spotify (connected with permission to read the artists you
+  follow), and a Gmail credential called gmail (it sends from your own address).
+category: Productivity
+trigger:
+  schedule: { cron: "0 8 * * 5", timezone: Europe/London }
+# What a test runs on: the time the run was due.
+sample:
+  scheduled_at: "2026-12-04T08:00:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: who gets the email, how many days back count, and your country (two letters, so
+      # only what you can play there is listed; every country when empty).
+      to: '{{ "ana.berg@example.com" }}'
+      days: "{{ 7 }}"
+      market: '{{ "GB" }}'
+  - name: artists
+    spotify: { action: list_followed_artists, credential: spotify }
+    retry: { attempts: 3, wait: 1m }
+  - name: since
+    set:
+      day: '{{ format_time(add_time(scheduled_at, -steps.settings.days, "days"), "%Y-%m-%d") }}'
+  - name: releases
+    for_each:
+      items: "{{ Coalesce(steps.artists, []) }}"
+      steps:
+        - name: albums
+          spotify: { action: list_artist_latest, credential: spotify, artist: "{{ item.id }}", kind: album, market: "{{ steps.settings.market }}" }
+          retry: { attempts: 3, wait: 1m }
+        - name: singles
+          spotify: { action: list_artist_latest, credential: spotify, artist: "{{ item.id }}", kind: single, market: "{{ steps.settings.market }}" }
+          retry: { attempts: 3, wait: 1m }
+  - name: email
+    javascript: |
+      // Only releases dated to the day, from the day given on; one artist's release found twice is listed once.
+      const since = steps.since.day, seen = new Set(), albums = [], singles = [];
+      for (const r of steps.releases || []) {
+        for (const a of [...(r.albums || []), ...(r.singles || [])]) {
+          if (a.release_date_precision !== "day" || String(a.release_date) < since || seen.has(a.id)) continue;
+          seen.add(a.id);
+          const who = (a.artists || []).map((x) => x.name).filter(Boolean).join(", ");
+          const line = who + " - " + a.name + " (" + a.release_date + ", " + a.total_tracks + " track" + (a.total_tracks === 1 ? "" : "s") + ")\n  " + ((a.external_urls || {}).spotify || "https://open.spotify.com/album/" + a.id);
+          (a.album_type === "album" ? albums : singles).push({ date: a.release_date, line });
+        }
+      }
+      const sorted = (l) => l.sort((x, y) => (x.date < y.date ? 1 : -1)).map((x) => x.line);
+      const parts = [];
+      if (albums.length) parts.push("Albums\n\n" + sorted(albums).join("\n\n"));
+      if (singles.length) parts.push("Singles and EPs\n\n" + sorted(singles).join("\n\n"));
+      const n = albums.length + singles.length;
+      return {
+        any: n > 0,
+        subject: n + " new release" + (n === 1 ? "" : "s") + " from artists you follow",
+        text: "New on Spotify since " + since + ", from the " + (steps.artists || []).length + " artists you follow:\n\n" + parts.join("\n\n\n") + "\n",
+      };
+  - where: "{{ steps.email.any }}"
+  - name: sent
+    gmail: { action: send_email, credential: gmail, to: "{{ steps.settings.to }}", subject: "{{ steps.email.subject }}", text: "{{ steps.email.text }}" }
+    retry: { attempts: 3, wait: 1m }

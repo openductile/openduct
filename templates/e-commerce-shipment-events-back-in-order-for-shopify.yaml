@@ -1,0 +1,68 @@
+format: 2
+name: Put a carrier's shipment events back in order before updating Shopify
+description: >-
+  Carrier and warehouse events reach Kafka out of order - "delivered" can arrive before "out for delivery". Each
+  event carries its shipment's sequence number; this workflow holds any that come early, and only when the events
+  before them have arrived applies them in order: the Shopify order gets a tag for each status it reaches and a line
+  in its note for each step, so the timeline customer service sees is never back to front. An event seen before is
+  passed over; when one stays missing for longer than you allow, the held ones are applied anyway and the note says
+  which number never came. Needs: a pipeline from your Kafka cluster into the shipments topic (see the Kafka
+  connector), and a Shopify credential called shopify (write_orders).
+category: E-commerce
+trigger:
+  topic: { name: shipments }
+# What a test runs on: the first event of a shipment, as the pipeline writes it.
+sample:
+  shipment: DHL-00340434161094015902
+  order_id: "5532104221"
+  sequence: 1
+  status: picked_up
+  text: Picked up by the carrier in Hamburg
+  at: "2026-12-03T08:10:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: how long to wait for a missing event before going on without it, in minutes.
+      wait_minutes: "{{ 120 }}"
+  - name: order_of_events
+    javascript:
+      state: true
+      code: |
+        // Per shipment: the next sequence number expected, the early ones held, and when the first was held.
+        const all = (state && state.shipments) || {};
+        const s = all[value.shipment] || { next: 1, held: {}, since: null };
+        const seq = Number(value.sequence);
+        const ready = [];
+        let skipped = null;
+        if (seq >= s.next && !s.held[seq]) s.held[seq] = value;
+        // Waited too long for the next one: go on from the lowest held.
+        const keys = Object.keys(s.held).map(Number).sort((a, b) => a - b);
+        if (keys.length && keys[0] > s.next && s.since &&
+            Date.parse(value.at) - Date.parse(s.since) > Number(steps.settings.wait_minutes) * 60000) {
+          skipped = s.next;
+          s.next = keys[0];
+        }
+        while (s.held[s.next]) { ready.push(s.held[s.next]); delete s.held[s.next]; s.next += 1; }
+        s.since = Object.keys(s.held).length ? (s.since || value.at) : null;
+        all[value.shipment] = s;
+        // A delivered shipment with nothing held is finished: forget it.
+        if (ready.some((e) => e.status === "delivered") && !Object.keys(s.held).length) delete all[value.shipment];
+        state.shipments = all;
+        return { ready, skipped, held: Object.keys(s.held).length };
+  - name: apply
+    for_each:
+      items: "{{ steps.order_of_events.ready }}"
+      steps:
+        - name: tagged
+          shopify: { action: add_tags, credential: shopify, id: '{{ "gid://shopify/Order/" & item.order_id }}', tags: '{{ ["Shipment: " & Proper(Substitute(item.status, "_", " "))] }}' }
+          retry: { attempts: 3, wait: 30s }
+        - name: noted
+          shopify:
+            action: add_order_note
+            credential: shopify
+            order_id: "{{ item.order_id }}"
+            text: >-
+              {{ format_time(item.at, "%Y-%m-%d %H:%M") & " UTC - " & item.text & " (" & item.shipment & ", event " &
+              item.sequence & If(IsBlank(steps.order_of_events.skipped), "", "; event " & steps.order_of_events.skipped &
+              " never came") & ")" }}
+          retry: { attempts: 3, wait: 30s }

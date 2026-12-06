@@ -1,0 +1,73 @@
+format: 2
+name: Summarise each page change changedetection.io finds with a local model
+description: >-
+  changedetection.io watches web pages - a rival's prices, a supplier's terms, a council's planning notices - and
+  keeps every change as lines added and removed, which are hard to read on a phone. Every hour this workflow takes the
+  pages that changed in that hour, has a model running in Ollama on your own server say in two or three sentences what
+  changed (a price that went from 49 to 39, a new clause, a date that moved), and sends that as a push notification on
+  ntfy that opens the page when tapped. Pages that changed and changed back are skipped. Only the changed lines of each
+  page go to the model, with e-mail addresses and phone numbers in them masked, and the model is your own. Needs: a
+  changedetection.io credential called changedetection (its address ending in /api/v1 and its API key), an AI
+  credential called local_model with Ollama's address (http://<server>:11434/v1), and an ntfy credential called ntfy.
+category: AI
+trigger:
+  schedule: { every: hour }
+# What a test runs on: the time the schedule was due.
+sample:
+  scheduled_at: "2026-12-04T08:00:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the ntfy topic, a changedetection.io tag to keep to (blank for every page), and the
+      # Ollama model.
+      topic: '{{ "page-changes" }}'
+      tag: '{{ "competitors" }}'
+      model: '{{ "llama3.1:8b" }}'
+  - name: window
+    set:
+      from: '{{ format_time(add_time(Now(), -1, "hours"), "%Y-%m-%dT%H:%M:%SZ") }}'
+  - name: changes
+    changedetection:
+      action: list_changes
+      credential: changedetection
+      from: "{{ steps.window.from }}"
+      tag: "{{ steps.settings.tag }}"
+      max_lines: 200
+    retry: { attempts: 3, wait: 30s }
+  - name: changed
+    set:
+      list: '{{ Filter(Coalesce(steps.changes, []), And(Not(Coalesce(no_net_difference, false)), Len(Trim(Coalesce(diff, ""))) > 0)) }}'
+  - where: '{{ CountRows(steps.changed.list) > 0 }}'
+  - name: each
+    for_each:
+      items: '{{ steps.changed.list }}'
+      steps:
+        # The added and removed lines only, without the diff's headers, and no e-mail addresses or phone numbers.
+        - name: lines
+          set:
+            text: >-
+              {{ Left(regex_replace(regex_replace(regex_replace(item.diff, "(?m)^(---|[+][+][+]|@@).*(\n|$)", ""),
+              "[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+[.][A-Za-z]{2,}", "[e-mail]"),
+              "[+]?[(]?[0-9]{2,4}[)]?([ -]?[0-9]{3,5}){2,3}", "[phone]"), 3000) }}
+        - name: summary
+          summarise:
+            credential: local_model
+            model: "{{ steps.settings.model }}"
+            text: "{{ steps.lines.text }}"
+            length: 2 or 3 sentences
+            style: plain prose, figures quoted exactly
+            instructions: >-
+              The text is the lines of a web page that changed: lines starting with - were removed and lines starting
+              with + were added. Say what changed on the page - a price, a figure, a date, a clause - quoting them
+              exactly.
+          retry: { attempts: 2, wait: 30s }
+        - name: tell
+          ntfy:
+            action: send
+            credential: ntfy
+            topic: "{{ steps.settings.topic }}"
+            title: '{{ "Changed: " & Coalesce(item.title, item.url) }}'
+            message: '{{ steps.summary.summary & If(Coalesce(item.truncated, false), " (A long change: only its first lines were read.)", "") }}'
+            click: "{{ item.url }}"
+            tags: [mag]
+          retry: { attempts: 3, wait: 30s }

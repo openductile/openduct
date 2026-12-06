@@ -32,7 +32,7 @@ pub(crate) enum Session<'a> {
     Sftp(Box<sftp::Session>),
     Ftp(Box<ftp::Session>),
     S3(Box<s3::Session<'a>>),
-    /// Azure, Google Cloud Storage, Dropbox, Box, OneDrive, Google Drive. // storage places
+    /// Azure, Google Cloud Storage, Dropbox, Box, OneDrive, Google Drive.
     Cloud(Box<cloud::Session<'a>>),
 }
 
@@ -95,7 +95,7 @@ impl Session<'_> {
     }
 
     /// A file read, and the name it is read as: its own, or another a place gives it (a Google Doc exported as
-    /// `Report.docx`). // storage places
+    /// `Report.docx`).
     async fn read_named(&mut self, path: &Rel) -> Result<(Vec<u8>, Option<i64>, String), String> {
         let own = path.name().unwrap_or("file").to_owned();
         match self {

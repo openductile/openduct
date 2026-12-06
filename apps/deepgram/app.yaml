@@ -1,0 +1,75 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Deepgram: written by hand from its pre-recorded audio API reference, https://developers.deepgram.com/reference/speech-to-text/listen-pre-recorded
+# (read 2026-12-03): POST /v1/listen with the audio's bytes, or JSON naming an address it fetches.
+format: 2
+app: deepgram
+name: Deepgram
+category: ai
+description: Speech turned into text by Deepgram - a voice note, a call or a meeting's recording, in many languages.
+docs: "https://developers.deepgram.com/reference/speech-to-text/listen-pre-recorded"
+hosts: [api.deepgram.com, api.eu.deepgram.com]
+base_url: 'https://{{ If(And(Not(IsMissing(credential.region)), (credential.region = "eu")), "api.eu", "api") }}.deepgram.com/v1'
+sign_in:
+  - id: deepgram
+    label: An API key
+    fields:
+      - { name: api_key, label: "An API key (Deepgram console, API Keys)", secret: true }
+      - { name: region, label: "eu to keep the audio in the EU (Deepgram's EU endpoint); empty for the US", optional: true }
+    headers:
+      Authorization: "Token {{ credential.api_key }}"
+# Deepgram says what was wrong as err_msg (older answers) or message.
+error: "status >= 400 ? (has(value.err_msg) ? value.err_msg : (has(value.message) ? value.message : null)) : null"
+default_action: transcribe_file
+actions:
+  transcribe_file:
+    label: Turn a recording into text
+    description: >-
+      A run's audio file - a voice note, a call, a meeting - written out as text, with punctuation and paragraphs, in
+      the language given or the one Deepgram hears; who spoke when, if asked. Gives the text, the language, how long
+      the recording is (seconds) and how sure Deepgram is (0 to 1).
+    method: POST
+    path: /listen
+    body: raw
+    inputs:
+      - { name: file, label: "The recording (a run's file, from an earlier step)", required: true, kind: record }
+      - { name: type, label: "Its type, such as audio/ogg, when the file's own is not an audio one" }
+      - { name: language, label: "Its language, such as en or de (Deepgram tells it when empty)" }
+      - { name: model, label: "Deepgram's model (nova-3 when empty)" }
+      - { name: speakers, label: "Say who spoke when (Speaker 0:, Speaker 1:)", kind: boolean }
+    query: &listen
+      model: '{{ If(IsBlank(input.model), "nova-3", input.model) }}'
+      language: "{{ input.language }}"
+      detect_language: '{{ If(IsBlank(input.language), "true", Blank()) }}'
+      smart_format: "true"
+      paragraphs: "true"
+      diarize: '{{ If(input.speakers = true, "true", Blank()) }}'
+    send: '{{ If(IsBlank(input.type), input.file, { file: input.file.file, name: input.file.name, type: input.type, size: input.file.size }) }}'
+    result: &heard >-
+      {'text': size(value.results.channels) > 0 && size(value.results.channels[0].alternatives) > 0
+         ? (has(value.results.channels[0].alternatives[0].paragraphs)
+            ? value.results.channels[0].alternatives[0].paragraphs.transcript.trim()
+            : value.results.channels[0].alternatives[0].transcript) : '',
+       'language': size(value.results.channels) > 0 && has(value.results.channels[0].detected_language)
+         ? value.results.channels[0].detected_language : null,
+       'seconds': has(value.metadata.duration) ? value.metadata.duration : null,
+       'confidence': size(value.results.channels) > 0 && size(value.results.channels[0].alternatives) > 0
+         ? value.results.channels[0].alternatives[0].confidence : null,
+       'request_id': has(value.metadata.request_id) ? value.metadata.request_id : null}
+    output: &said { text: text, language: text, seconds: number, confidence: number, request_id: text }
+  transcribe_url:
+    label: Turn a recording at an address into text
+    description: >-
+      A recording Deepgram fetches itself from an address (a link that works for a while is enough), written out as
+      text as Turn a recording into text does.
+    method: POST
+    path: /listen
+    inputs:
+      - { name: url, label: "The recording's address", required: true }
+      - { name: language, label: "Its language, such as en or de (Deepgram tells it when empty)" }
+      - { name: model, label: "Deepgram's model (nova-3 when empty)" }
+      - { name: speakers, label: "Say who spoke when (Speaker 0:, Speaker 1:)", kind: boolean }
+    query: *listen
+    send: { url: "{{ input.url }}" }
+    result: *heard
+    output: *said

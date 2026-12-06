@@ -1,3 +1,4 @@
+format: 2
 name: Keep your Confluence policies ready for answers
 description: >-
   Every night at 2:00, read the pages of your policies space in Confluence that changed since the night before (all of
@@ -21,7 +22,7 @@ steps:
       url: https://your-site.atlassian.net/wiki/rest/api/content/search
       credential: confluence
       query:
-        cql: "space = HR AND type = page{{ steps.kept.indexed_once == true ? ' AND lastmodified >= now(\"-1d\")' : '' }}"
+        cql: 'space = HR AND type = page{{ If((steps.kept.indexed_once = true), " AND lastmodified >= now(""-1d"")", "") }}'
         expand: body.storage,version
         limit: "100"
       timeout: 60s
@@ -38,7 +39,7 @@ steps:
     retry: { attempts: 3, wait: 1m }
   - name: each
     for_each:
-      items: "has(steps.pages.body.results) ? steps.pages.body.results : []"
+      items: '{{ If(Not(IsMissing(steps.pages.body.results)), steps.pages.body.results, []) }}'
       steps:
         - name: split
           split_text:
@@ -57,15 +58,15 @@ steps:
             table: policy_pieces
             create: true
             embed_with: model
-            pieces: steps.split.pieces
+            pieces: '{{ steps.split.pieces }}'
   - name: remember
     state: { set: { indexed_once: true } }
-  - where: size(steps.each) > 0
+  - where: '{{ Len(steps.each) > 0 }}'
   - name: tell
     email:
       credential: mail
       to: people@example.com
-      subject: "{{ size(steps.each) }} policy pages updated for answers"
+      subject: "{{ Len(steps.each) }} policy pages updated for answers"
       text: >-
         These pages were read again last night, and the chat answers from them as they are now:
-        {{ steps.pages.body.results.map(p, '\n- ' + p.title).join('') }}
+        {{ Concat(ForAll(steps.pages.body.results As p, (Char(10) & "- " & p.title)), Value, "") }}

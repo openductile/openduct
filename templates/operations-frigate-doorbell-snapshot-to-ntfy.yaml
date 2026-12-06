@@ -1,0 +1,107 @@
+format: 2
+name: Someone at the door - Frigate's doorbell snapshot sent to your phone with ntfy
+description: >-
+  When your Frigate NVR sees a person on the doorbell camera, your phone gets a notification within seconds with the
+  snapshot as its picture: "Someone at the front door at 18:42" - or the person's name when Frigate's face
+  recognition knows them - tapped to open Frigate. The camera's plain name and the time on your clock are added to
+  what Frigate sends, and a second person within two minutes of the first does not ring again. The picture goes
+  from your NVR to your ntfy server, never through a third party unless you use ntfy.sh. Nothing is sent to a model.
+  Needs: a pipeline from your MQTT broker's frigate/events topic into the frigate.events topic (see the MQTT
+  connector), OpenDuct allowed to reach Frigate on your network (--allow-private-network; its port 5000 is the one
+  without a sign-in), and an ntfy credential called ntfy (ntfy.sh or your own server).
+category: Operations
+trigger:
+  # Each message Frigate publishes on frigate/events, as the pipeline from the broker writes it.
+  topic: { name: frigate.events }
+# What a test runs on: a new tracked object, as Frigate publishes it.
+sample:
+  type: new
+  before: { id: 1796496121.204-q8n2ka, camera: front_door, label: person, top_score: 0.77 }
+  after:
+    id: 1796496121.204-q8n2ka
+    camera: front_door
+    frame_time: 1796496121.871
+    label: person
+    sub_label: null
+    score: 0.78
+    top_score: 0.78
+    false_positive: false
+    start_time: 1796496121.204
+    end_time: null
+    current_zones: [porch]
+    entered_zones: [porch]
+    has_snapshot: true
+    has_clip: true
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the doorbell cameras and what to call each.
+      cameras: '{{ [{ id: "front_door", name: "front door" }, { id: "side_gate", name: "side gate" }] }}'
+      frigate: '{{ "http://192.168.1.20:5000" }}'
+      # Where tapping the notification goes: Frigate as you reach it from your phone.
+      frigate_for_phone: '{{ "https://frigate.home.example" }}'
+      topic: '{{ "doorbell" }}'
+      time_zone: '{{ "Europe/Amsterdam" }}'
+      quiet_minutes: "{{ 2 }}"
+  - name: camera
+    set:
+      is: "{{ First(Filter(steps.settings.cameras As c, c.id = after.camera)) }}"
+  - where: '{{ And(value.type = "new", after.label = "person", Not(IsBlank(steps.camera.is))) }}'
+  - name: quiet
+    javascript:
+      state: true
+      code: |
+        // When each camera last rang, kept between runs.
+        const last = (state && state.rang) || {};
+        const at = Math.round(value.after.start_time * 1000);
+        const ring = !last[value.after.camera] || at - last[value.after.camera] >= steps.settings.quiet_minutes * 60000;
+        if (ring) last[value.after.camera] = at;
+        state.rang = last;
+        return { ring };
+  - where: "{{ steps.quiet.ring }}"
+  - name: snapshot
+    http:
+      url: '{{ steps.settings.frigate & "/api/events/" & after.id & "/snapshot.jpg" }}'
+      query: { quality: "80" }
+      response: file
+      timeout: 20s
+      fail_on_status: true
+      # What a test reads instead of the picture.
+      sample: "(the snapshot, a JPEG)"
+    retry: { attempts: 3, wait: 3s }
+    on_error: continue
+  - name: words
+    set:
+      text: >-
+        {{ If(IsBlank(after.sub_label), "Someone", First(Flatten([after.sub_label]))) & " at the " & steps.camera.is.name & " at " &
+        format_time(from_unix(Int(after.start_time)), "%H:%M", steps.settings.time_zone) }}
+  - name: rang
+    if:
+      when: "{{ IsBlank(steps.snapshot.error) }}"
+      then:
+        - name: with_picture
+          ntfy:
+            action: send_file
+            credential: ntfy
+            topic: "{{ steps.settings.topic }}"
+            file: "{{ steps.snapshot.body }}"
+            filename: '{{ after.camera & ".jpg" }}'
+            title: Doorbell
+            message: "{{ steps.words.text }}"
+            tags: door
+            priority: 4
+            click: '{{ steps.settings.frigate_for_phone & "/review" }}'
+          retry: { attempts: 3, wait: 5s }
+      else:
+        # No snapshot to be had: the notification goes without it.
+        - name: without_picture
+          ntfy:
+            action: send
+            credential: ntfy
+            topic: "{{ steps.settings.topic }}"
+            title: Doorbell
+            message: "{{ steps.words.text }}"
+            tags: [door]
+            priority: 4
+            click: '{{ steps.settings.frigate_for_phone & "/review" }}'
+          retry: { attempts: 3, wait: 5s }

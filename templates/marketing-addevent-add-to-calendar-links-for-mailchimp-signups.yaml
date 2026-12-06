@@ -1,0 +1,66 @@
+format: 2
+name: Add-to-calendar links with AddEvent for everyone who signs up for your event
+description: >-
+  Everyone who joins your event's Mailchimp audience gets the event's AddEvent add-to-calendar link - one click puts
+  it in Google, Outlook, Apple or Yahoo calendars - put on their Mailchimp contact as a merge field (CALLINK, with the
+  start time in EVENTWHEN), and is tagged "calendar link ready". A Mailchimp customer journey that starts on that
+  tag sends your confirmation email with *|CALLINK|* in it, so the link is always there when the email goes. When the
+  AddEvent event takes RSVPs, the person is also added to its RSVP list as going, so AddEvent's attendee count is
+  right. Nothing is sent to a model. Needs: a Mailchimp credential called mailchimp (with the merge fields CALLINK and
+  EVENTWHEN made in the audience), and an AddEvent credential called addevent (an API token).
+category: Marketing
+trigger:
+  mailchimp: { when: new_subscriber, credential: mailchimp, list_id: 57afe96172, every: 5m }
+# What a test runs on: a new subscriber as the trigger gives it.
+sample:
+  id: 852aaa9532cb36adfb5e9fef7a4206a9
+  email_address: ana@shop.example
+  status: subscribed
+  merge_fields: { FNAME: Ana, LNAME: Weber }
+  timestamp_opt: "2026-12-04T09:12:00+00:00"
+  list_id: 57afe96172
+steps:
+  - name: settings
+    set:
+      # Change these to your own.
+      # The audience people sign up to (the same as the trigger's), the AddEvent event's id, and the tag your
+      # Mailchimp journey starts on.
+      list_id: '{{ "57afe96172" }}'
+      event_id: '{{ "ev_8Kq2mT" }}'
+      tag: '{{ "calendar link ready" }}'
+  - name: event
+    addevent: { action: get_event, credential: addevent, event_id: "{{ steps.settings.event_id }}" }
+    retry: { attempts: 3, wait: 30s }
+  # The envelope each signup gets: the link, and when the event starts, in the event's own time zone.
+  - name: envelope
+    set:
+      link: "{{ Coalesce(steps.event.link_short, steps.event.link_long) }}"
+      when: >-
+        {{ format_time(parse_time(steps.event.datetime_start, "%Y-%m-%d %H:%M:%S", steps.event.timezone), "%A %d %B, %H:%M", steps.event.timezone) &
+           " (" & steps.event.timezone & ")" }}
+  - name: contact
+    mailchimp:
+      action: upsert_contact
+      credential: mailchimp
+      list_id: "{{ steps.settings.list_id }}"
+      email: "{{ email_address }}"
+      merge_fields: "{{ { CALLINK: steps.envelope.link, EVENTWHEN: steps.envelope.when } }}"
+    retry: { attempts: 3, wait: 30s }
+  # Tagged only once the link is on the contact: the journey's email always has it.
+  - name: tagged
+    mailchimp: { action: tag_contact, credential: mailchimp, list_id: "{{ steps.settings.list_id }}", member_id: "{{ Coalesce(steps.contact.id, id) }}", add: "{{ [steps.settings.tag] }}" }
+    retry: { attempts: 3, wait: 30s }
+  - name: rsvp
+    if:
+      when: "{{ steps.event.rsvp_enabled = true }}"
+      then:
+        - name: going
+          addevent:
+            action: add_rsvp_attendee
+            credential: addevent
+            event_id: "{{ steps.settings.event_id }}"
+            email: "{{ email_address }}"
+            name: '{{ Trim(Coalesce(merge_fields.FNAME, "") & " " & Coalesce(merge_fields.LNAME, "")) }}'
+            attending: going
+          retry: { attempts: 3, wait: 30s }
+          on_error: continue

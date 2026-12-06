@@ -1,0 +1,128 @@
+format: 2
+name: Answer buyers' questions about your property listings in a website chat, from Airtable
+description: >-
+  A chat for your website. A buyer asks "any 3-bed houses under 450,000 with a garden near the station?" or "does
+  14 Harbour Road have parking?" and your available listings are read from Airtable. The price and bedrooms the
+  question asks for are applied here, the listings closest to it are picked, and for the closest two their brochure
+  (a PDF attached to the listing) is read too. A model answers from those listings and brochures only - never
+  guessing a detail they do not give - and each listing it names is added below with its price, bedrooms and
+  link. When the listings do not answer it, the buyer is asked to contact you. Needs: an Airtable credential called
+  airtable (a token that may read the base), and an AI credential called model.
+category: Sales
+trigger:
+  chat:
+    texts:
+      title: Ask about our homes
+      welcome: Ask about any home we have for sale - price, rooms, garden, parking, schools nearby.
+      placeholder: Any 3-bed houses with a garden?
+    # Change this to your own website's address: only its pages may use the chat.
+    origins: ["https://www.harbourhomes.example"]
+    history: 6
+    stream: answer
+    limits: { message: 600, per_session: 20, per_address: 60 }
+# What a test runs on: a message as this trigger gives it.
+sample:
+  message: Any 3-bed houses under 450,000 with a garden, near the station?
+  session: e4da3b7fbbce2345d7772b0674a318d5
+  history: []
+  person: {}
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the base and table of listings - Address, Price, Bedrooms, Bathrooms, Type,
+      # Area, Description, Features, Status, Link and Brochure (an attachment) - how buyers reach you, and the currency.
+      base: '{{ "appHarbourHomes01" }}'
+      table: '{{ "Listings" }}'
+      contact: '{{ "call us on 0113 496 0000 or write to homes@harbourhomes.example" }}'
+      currency: '{{ "GBP" }}'
+  - name: listings
+    airtable: { action: list_records, credential: airtable, base_id: "{{ steps.settings.base }}", table: "{{ steps.settings.table }}", formula: "{Status} = 'Available'" }
+    retry: { attempts: 2, wait: 10s }
+  # The price and bedrooms asked for applied here; the five listings sharing most words with the question kept.
+  - name: matched
+    javascript: |
+      const q = String(value.message).toLowerCase();
+      const num = (s) => { const m = String(s).replace(/,/g, "").match(/(\d+(?:\.\d+)?)\s*(k|m|thousand|million)?/i); if (!m) return 0; const n = Number(m[1]); const u = (m[2] || "").toLowerCase(); return u === "k" || u === "thousand" ? n * 1000 : u === "m" || u === "million" ? n * 1e6 : n; };
+      const most = (q.match(/(?:under|below|less than|up to|max(?:imum)?|no more than|within)\s*[£$€]?\s*[\d,.]+\s*(?:k|m|thousand|million)?/) || [])[0];
+      const beds = (q.match(/(\d+)\s*(?:-|\s)?\s*(?:bed|bedroom|br)\b/) || [])[1];
+      const atLeast = /at least|or more|\+/.test(q);
+      const stop = new Set("a an and are as at be by can could do does for from has have how i if in is it its my of on or the to we what when where which who will with you your me am our any there this that house houses home homes flat flats property properties bed beds bedroom bedrooms under below near".split(" "));
+      const stem = (w) => (w.length > 4 ? w.replace(/(ings|ing|ions|ion|ments|ment|ed|es|e|s|ly)$/, "") : w).slice(0, 5);
+      const words = (t) => new Set(String(t).toLowerCase().split(/[^\p{L}\p{N}]+/u).filter((w) => w.length > 2 && !stop.has(w) && !/^\d+$/.test(w)).map(stem));
+      const qw = words(q);
+      const list = (steps.listings || []).map((r) => {
+        const f = r.fields || {};
+        const brochure = (Array.isArray(f.Brochure) ? f.Brochure : []).find((a) => /pdf/i.test(a.type || a.filename || ""));
+        return { id: r.id, address: String(f.Address || ""), price: Number(f.Price || 0), bedrooms: Number(f.Bedrooms || 0), bathrooms: f.Bathrooms, type: f.Type || "",
+          area: f.Area || "", text: [f.Description, Array.isArray(f.Features) ? f.Features.join(", ") : f.Features].filter(Boolean).join("\n").slice(0, 2000),
+          link: f.Link || "", brochure: brochure ? brochure.url : "" };
+      }).filter((l) => l.address);
+      // A listing named by its address comes first, whatever else the question says.
+      const named = list.filter((l) => l.address.length > 4 && q.includes(l.address.toLowerCase().split(",")[0]));
+      const fits = list.filter((l) => (!most || !l.price || l.price <= num(most.replace(/^\D+/, ""))) && (!beds || (atLeast ? l.bedrooms >= Number(beds) : l.bedrooms === Number(beds))));
+      const scored = fits.map((l) => ({ ...l, score: [...words([l.address, l.type, l.area, l.text].join(" "))].filter((w) => qw.has(w)).length }))
+        .sort((a, b) => b.score - a.score || a.price - b.price);
+      const picked = [...named, ...scored.filter((l) => !named.some((n) => n.id === l.id))].slice(0, 5).map((l, i) => ({ n: i + 1, ...l }));
+      return { picked, available: list.length, asked: { most: most ? num(most.replace(/^\D+/, "")) : null, beds: beds ? Number(beds) : null } };
+  - name: brochures
+    for_each:
+      items: '{{ FirstN(Filter(steps.matched.picked, Not(IsBlank(brochure))), 2) }}'
+      steps:
+        - name: pdf
+          http: { url: "{{ item.brochure }}", response: file, timeout: 1m, fail_on_status: true }
+          on_error: continue
+        - name: text
+          extract_file: { file: "{{ steps.pdf.body }}" }
+          on_error: continue
+        - name: listing
+          set: { n: "{{ item.n }}" }
+  # The brochures' paragraphs sharing most words with the question, three a listing.
+  - name: extra
+    javascript: |
+      const stop = new Set("a an and are as at be by can could do does for from has have how i if in is it its my of on or the to we what when where which who will with you your me am our any there this that".split(" "));
+      const stem = (w) => (w.length > 4 ? w.replace(/(ings|ing|ions|ion|ments|ment|ed|es|e|s|ly)$/, "") : w).slice(0, 5);
+      const words = (t) => new Set(String(t).toLowerCase().split(/[^\p{L}\p{N}]+/u).filter((w) => w.length > 2 && !stop.has(w)).map(stem));
+      const q = words(value.message);
+      const out = {};
+      for (const b of steps.brochures || []) {
+        const t = String(((b.text || {}).text) || "");
+        if (!t) continue;
+        const paras = t.split(/\n\s*\n/).map((p) => p.replace(/\s+/g, " ").trim()).filter((p) => p.length > 30);
+        out[b.listing.n] = paras.map((p) => ({ p, s: [...words(p)].filter((w) => q.has(w)).length })).filter((x) => x.s > 0)
+          .sort((a, b) => b.s - a.s).slice(0, 3).map((x) => x.p.slice(0, 700)).join("\n");
+      }
+      const money = (n) => String(Math.round(n)).replace(/\B(?=(\d{3})+(?!\d))/g, ",");
+      return steps.matched.picked.map((l) => ({ n: l.n, text: "Listing " + l.n + ": " + l.address + (l.area ? " (" + l.area + ")" : "") + ". " + l.type + ". " + l.bedrooms + " bedrooms, " + (l.bathrooms || "?") + " bathrooms. Price " + money(l.price) + " " + steps.settings.currency + ".\n" + l.text + (out[l.n] ? "\nFrom its brochure: " + out[l.n] : "") }));
+  - name: answer
+    ai:
+      credential: model
+      system: >-
+        You answer home buyers' questions for an estate agent, using only the listings given, numbered. Be warm and
+        brief. Name each listing you mean by its address and end that point with its number in brackets, like [2].
+        Never guess a detail the listing does not give (parking, schools, distances, condition): say the agent can
+        tell them. If no listing fits, say so with [none].
+      messages: "{{ value.history }}"
+      prompt: >-
+        {{ If(CountRows(steps.extra) = 0, "(No available listing fits what was asked.)", Concat(steps.extra, text, Char(10) & Char(10))) & Char(10) & Char(10) &
+           "Question: " & value.message }}
+      temperature: 0.2
+      max_tokens: 600
+    retry: { attempts: 2, wait: 10s }
+  - name: reply
+    javascript: |
+      const said = String((steps.answer || {}).text || "").trim();
+      const c = steps.settings.contact;
+      const money = (n) => String(Math.round(n)).replace(/\B(?=(\d{3})+(?!\d))/g, ",");
+      if (!steps.matched.available) return { text: "There are no homes for sale with us right now. To hear first when there are, " + c + "." };
+      if (!steps.matched.picked.length || /\[none\]/i.test(said)) {
+        const asked = steps.matched.asked;
+        const what = [asked.beds ? asked.beds + " bedrooms" : "", asked.most ? "up to " + money(asked.most) + " " + steps.settings.currency : ""].filter(Boolean).join(", ");
+        return { text: "None of our " + steps.matched.available + " available homes fits that" + (what ? " (" + what + ")" : "") + " right now. To hear first when one does, " + c + "." };
+      }
+      const used = [...new Set([...said.matchAll(/\[(\d+)\]/g)].map((x) => Number(x[1])))];
+      const lines = steps.matched.picked.filter((l) => used.includes(l.n))
+        .map((l) => "[" + l.n + "] " + l.address + " - " + money(l.price) + " " + steps.settings.currency + " - " + l.bedrooms + " bed" + (l.link ? ": " + l.link : ""));
+      return { text: said + (lines.length ? "\n\n" + lines.join("\n") : "") + ("\n\nTo view a home or ask anything else, " + c + ".") };
+  - name: respond
+    respond:
+      body: { text: "{{ steps.reply.text }}" }

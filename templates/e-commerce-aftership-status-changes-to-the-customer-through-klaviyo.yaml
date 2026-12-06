@@ -1,0 +1,73 @@
+format: 2
+name: Tracking updates from AfterShip sent to the customer only when the status changes
+description: >-
+  When AfterShip reports that a parcel's status has changed - out for delivery, delivered, a failed delivery
+  attempt, waiting at a pickup point, a problem on the way - the buyer gets one update through Klaviyo: the change is
+  recorded on their Klaviyo profile as a "Parcel status changed" event with the parcel's details, and the Klaviyo flow
+  you start on that event sends the email or text in your brand. Each parcel's status is told once: AfterShip sending
+  the same update again, or a second checkpoint with the same status, sends nothing more. Statuses you leave out (in
+  transit, info received) are not sent at all. Nothing is sent to a model. Needs: an AfterShip credential called
+  aftership (its API key and webhook secret, the webhook set up as the trigger says), a Klaviyo credential called
+  klaviyo (a private key with events:write and profiles:write), a Klaviyo flow triggered by the metric "Parcel status
+  changed", and a data table called parcel_updates (key, tracking_number, status, at).
+category: E-commerce
+trigger:
+  aftership: { when: tracking_update, credential: aftership, tags: "OutForDelivery, AttemptFail, Delivered, AvailableForPickup, Exception" }
+# What a test runs on: a status update as the trigger gives it.
+sample:
+  event: tracking_update
+  event_id: 94dadd60-ed26-46d0-aa52-3ced925a50ff
+  first_of_its_status: true
+  at: 1796374800
+  tracking:
+    id: 5b7a1e2c9f8d4c1a8e6b3d2f0a9c7e15
+    tracking_number: "1Z999AA10123456784"
+    slug: ups
+    tag: OutForDelivery
+    subtag: OutForDelivery_001
+    subtag_message: Out for delivery
+    title: Linen throw
+    order_id: "5521"
+    order_number: "#1043"
+    expected_delivery: "2026-12-04"
+    customers: [{ role: buyer, name: Ana Weber, email: Ana@Shop.example }]
+    aftership_tracking_url: "https://shop.aftership.com/1Z999AA10123456784"
+steps:
+  - name: settings
+    set:
+      # Change these to your own.
+      # The Klaviyo metric your flow starts on, and the words each status is told in.
+      metric: '{{ "Parcel status changed" }}'
+      words: >-
+        {{ { OutForDelivery: "Your parcel is out for delivery today", AttemptFail: "The carrier tried to deliver your parcel",
+             Delivered: "Your parcel has been delivered", AvailableForPickup: "Your parcel is waiting for you to pick it up",
+             Exception: "There is a problem with your parcel's delivery" } }}
+  # The key that spots repeats: the same parcel with the same status.
+  - name: key
+    set:
+      text: '{{ tracking.tracking_number & "-" & tracking.tag }}'
+  - name: told
+    table: { name: parcel_updates, action: get, where: { key: "{{ steps.key.text }}" }, limit: 1 }
+  - where: "{{ CountRows(steps.told) = 0 }}"
+  - name: buyer
+    set:
+      email: '{{ Lower(Trim(Coalesce(First(Filter(Coalesce(tracking.customers, []) As c, c.role = "buyer")).email, First(Coalesce(tracking.customers, [])).email))) }}'
+  - where: "{{ Not(IsBlank(steps.buyer.email)) }}"
+  - name: event
+    klaviyo:
+      action: create_event
+      credential: klaviyo
+      metric: "{{ steps.settings.metric }}"
+      email: "{{ steps.buyer.email }}"
+      unique_id: "{{ steps.key.text }}"
+      properties: >-
+        {{ { tracking_number: tracking.tracking_number, carrier: tracking.slug, status: tracking.tag,
+             status_text: Coalesce(get(steps.settings.words, tracking.tag), tracking.subtag_message, tracking.tag),
+             order_number: tracking.order_number, product: tracking.title, expected_delivery: tracking.expected_delivery,
+             tracking_url: tracking.aftership_tracking_url } }}
+    retry: { attempts: 3, wait: 30s }
+  - name: noted
+    table:
+      name: parcel_updates
+      action: insert
+      row: { key: "{{ steps.key.text }}", tracking_number: "{{ tracking.tracking_number }}", status: "{{ tracking.tag }}", at: "{{ Text(Now()) }}" }

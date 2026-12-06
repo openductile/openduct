@@ -3,6 +3,7 @@
 # Hacker News, written by hand from its official API (https://github.com/HackerNews/API at 8a0528f538bc, MIT licence)
 # and from the API of Hacker News Search by Algolia, the search Hacker News links to (https://hn.algolia.com/api, read
 # 2026-11-27; its source, algolia/hn-search, is MIT licence).
+format: 2
 app: hacker_news
 name: Hacker News
 category: news
@@ -10,10 +11,7 @@ description: Stories, comments and people of Hacker News, its front page and lis
 docs: "https://github.com/HackerNews/API"
 hosts: [hacker-news.firebaseio.com, hn.algolia.com]
 base_url: "https://hacker-news.firebaseio.com/v0"
-sign_in:
-  # Hacker News's data is open: a credential of this kind holds nothing.
-  - id: hacker_news
-    label: "No sign-in: Hacker News's data is open to all"
+# No sign-in: Hacker News's data is open to all, and a step names no credential.
 default_action: search
 actions:
   get_item:
@@ -51,7 +49,7 @@ actions:
       The ids of the stories on one of Hacker News's lists, in its order: top (the front page, up to 500), new, best,
       ask, show or job (up to 200 each).
     method: GET
-    path: "/{{ has(input.list) && input.list != null && input.list != '' ? input.list : 'top' }}stories.json"
+    path: '/{{ If(And(And(Not(IsMissing(input.list)), (input.list <> Blank())), (input.list <> "")), input.list, "top") }}stories.json'
     inputs:
       - { name: list, label: "Which list: top (by default), new, best, ask, show or job" }
     items: value
@@ -59,10 +57,9 @@ actions:
     label: "Get the front page"
     description: "The stories on the front page now, each with its title, address, author, points and number of comments."
     method: GET
-    path: /
+    base_url: https://hn.algolia.com/api/v1
+    path: /search
     query: { tags: front_page, hitsPerPage: "50" }
-    by:
-      hacker_news: { url: "https://hn.algolia.com/api/v1/search" }
     items: value.hits
     output:
       objectID: text
@@ -80,7 +77,8 @@ actions:
       Finds stories (or comments) that match the words given, the most relevant first, or the newest first if asked;
       with at least so many points, or since a time.
     method: GET
-    path: /
+    base_url: https://hn.algolia.com/api/v1
+    path: '/{{ If(And(Not(IsMissing(input.newest_first)), (input.newest_first = true)), "search_by_date", "search") }}'
     inputs:
       - { name: query, label: "The words to look for" }
       - { name: tags, label: "What to look in: story (by default), comment, ask_hn, show_hn, poll, author_<name>, story_<id>" }
@@ -91,16 +89,11 @@ actions:
       - { name: page, label: "Which page of them (0 is the first)", kind: number }
     query:
       query: "{{ input.query }}"
-      tags: "{{ has(input.tags) && input.tags != null && input.tags != '' ? input.tags : 'story' }}"
+      tags: '{{ If(And(And(Not(IsMissing(input.tags)), (input.tags <> Blank())), (input.tags <> "")), input.tags, "story") }}'
       numericFilters: >-
-        {{ [has(input.min_points) && input.min_points != null ? 'points>=' + string(int(input.min_points)) : '',
-            has(input.since) && input.since != null ? 'created_at_i>' + string(int(input.since)) : '']
-           .filter(f, f != '').join(',') }}
+        {{ Concat(Filter([If(And(Not(IsMissing(input.min_points)), (input.min_points <> Blank())), If(IsBlank(input.min_points), Blank(), "points>=" & Text(Value(input.min_points))), ""), If(And(Not(IsMissing(input.since)), (input.since <> Blank())), If(IsBlank(input.since), Blank(), "created_at_i>" & Text(Value(input.since))), "")] As f, (f <> "")), Value, ",") }}
       hitsPerPage: "{{ input.hits_per_page }}"
       page: "{{ input.page }}"
-    by:
-      hacker_news:
-        url: "https://hn.algolia.com/api/v1/{{ has(input.newest_first) && input.newest_first == true ? 'search_by_date' : 'search' }}"
     items: value.hits
     output:
       objectID: text
@@ -120,11 +113,10 @@ actions:
     label: "Get a story with its comments"
     description: "A story and every comment under it, as a tree: each with its author, text, time and the replies to it."
     method: GET
-    path: /
+    base_url: https://hn.algolia.com/api/v1
+    path: '/items/{{ input.id }}'
     inputs:
       - { name: id, label: "The story's id", required: true }
-    by:
-      hacker_news: { url: "https://hn.algolia.com/api/v1/items/{{ input.id }}" }
     output:
       id: number
       type: text

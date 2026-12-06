@@ -1,0 +1,105 @@
+format: 2
+name: Index every document added to Nextcloud by meaning, with its folder and owner - on your own servers
+description: >-
+  Each PDF, Word or text file added or changed in your Nextcloud - in every folder, or only those you list - is
+  read page by page, cut into passages, and kept in a Qdrant collection as vectors made by an embedding model in
+  Ollama on your own server, each passage with its folder, the person who added or last changed it, its file and page, so a search can be narrowed to a
+  folder or the person who added it. A file deleted is taken out; one renamed or moved is kept under its new path. Nothing
+  leaves your network. Search it with "Answer from documents kept in Qdrant" (collection nextcloud). Needs:
+  Nextcloud's webhook listeners sending file-created, file-written, file-renamed and file-deleted events to the
+  workflow's address, the files in Team folders, a basic credential called nextcloud_files (a Nextcloud user who is a
+  member of them, and an app password), a Qdrant credential called vectors, an AI credential called local_model with Ollama's address
+  (http://<server>:11434/v1) and an embedding model (nomic-embed-text), and OpenDuct started with
+  --allow-private-network.
+category: Documents
+trigger:
+  webhook: {}
+# What a test runs on: a file event as Nextcloud's webhook listeners send it.
+sample:
+  user: { uid: anna, displayName: Anna }
+  time: 1764770400
+  event:
+    class: OCP\Files\Events\Node\NodeWrittenEvent
+    node: { id: 61204, path: /anna/files/Projects/Quay Street/site-survey.pdf }
+steps:
+  - name: settings
+    set:
+      # Change these to your own: Nextcloud's address, and the folders to index (all when the list is empty).
+      nextcloud: '{{ "https://cloud.example.internal" }}'
+      # The Nextcloud user of the credential nextcloud_files: files are read (and written) at the same path in its
+      # own files, so keep them in a Team folder it is a member of - a Team folder has the same path for everyone.
+      account: '{{ "openduct" }}'
+      folders: '{{ ["Projects/", "Policies/"] }}'
+  # The file's owner, folder and path - for a rename, its old path too.
+  - name: file
+    javascript: |
+      const e = value.event || {};
+      const kind = String(e.class || "").split("\\").pop();
+      const split = (full) => {
+        const m = String(full || "").match(/^\/([^/]+)\/files\/(.+)$/);
+        return m ? { owner: m[1], path: m[2] } : { owner: "", path: "" };
+      };
+      const now = split(kind === "NodeRenamedEvent" ? (e.target || {}).path : (e.node || {}).path);
+      const before = kind === "NodeRenamedEvent" ? split((e.source || {}).path) : { path: "" };
+      const keep = (p) => p && /\.(pdf|docx|txt|md)$/i.test(p) && (!steps.settings.folders.length || steps.settings.folders.some((f) => p.startsWith(f)));
+      return { kind, owner: now.owner, path: now.path, old: before.path, name: now.path.split("/").pop(), folder: now.path.includes("/") ? now.path.slice(0, now.path.lastIndexOf("/")) : "",
+        index: kind !== "NodeDeletedEvent" && keep(now.path), forget: kind === "NodeDeletedEvent" ? keep(now.path) : (kind === "NodeRenamedEvent" && keep(before.path)) };
+  - where: "{{ Or(steps.file.index, steps.file.forget) }}"
+  # A deleted file's passages go, and so do a renamed one's under its old path. Passages are kept by path.
+  - name: gone
+    if:
+      when: "{{ steps.file.forget }}"
+      then:
+        - name: forgot
+          vector_store: { action: delete, store: qdrant, credential: vectors, collection: nextcloud, source: '{{ If(steps.file.kind = "NodeRenamedEvent", steps.file.old, steps.file.path) }}' }
+          retry: { attempts: 3, wait: 15s }
+  - where: "{{ steps.file.index }}"
+  - name: download
+    http:
+      url: '{{ steps.settings.nextcloud & "/remote.php/dav/files/" & steps.settings.account & "/" & Substitute(EncodeUrl(steps.file.path), "%2F", "/") }}'
+      credential: nextcloud_files
+      response: file
+      fail_on_status: true
+      # What a test reads instead: a document's text.
+      sample: |-
+        SITE SURVEY - 4 QUAY STREET. Surveyed on 18 November 2026.
+
+        The east wall shows rising damp to 60 cm. The roof covering is sound; two slates on the north slope are
+        cracked and should be replaced before winter.
+
+        Recommended: a damp-proof course on the east wall within three months.
+    retry: { attempts: 3, wait: 15s }
+  - name: read
+    extract_file: { file: "{{ steps.download.body }}", by_page: true }
+    on_error: continue
+  - name: pieces
+    javascript: |
+      const r = steps.read || {};
+      if (r.error) return [];
+      const paged = Array.isArray(r.page_texts);
+      const f = steps.file;
+      const meta = (p) => ({ folder: f.folder, owner: f.owner, file: f.name, page: paged ? p + 1 : null });
+      const out = [];
+      (paged ? r.page_texts : [String(r.text || "")]).forEach((page, p) => {
+        let cur = "";
+        const flush = () => { if (cur.trim().length > 40) out.push({ source: f.path, position: out.length, text: cur.trim(), metadata: meta(p) }); cur = ""; };
+        for (const para of String(page).split(/\n\s*\n/)) {
+          if (cur && (cur + "\n\n" + para).length > 1200) flush();
+          cur = cur ? cur + "\n\n" + para : para;
+          while (cur.length > 2400) { out.push({ source: f.path, position: out.length, text: cur.slice(0, 1200), metadata: meta(p) }); cur = cur.slice(1200); }
+        }
+        flush();
+      });
+      return out.slice(0, 4000);
+  # A file with no text (a scan) keeps no passages: its old ones go.
+  - name: keep
+    if:
+      when: "{{ CountRows(steps.pieces) > 0 }}"
+      then:
+        - name: kept
+          vector_store: { action: add, store: qdrant, credential: vectors, collection: nextcloud, create: true, embed_with: local_model, pieces: "{{ steps.pieces }}" }
+          retry: { attempts: 3, wait: 30s }
+      else:
+        - name: emptied
+          vector_store: { action: delete, store: qdrant, credential: vectors, collection: nextcloud, source: "{{ steps.file.path }}" }
+          retry: { attempts: 3, wait: 15s }

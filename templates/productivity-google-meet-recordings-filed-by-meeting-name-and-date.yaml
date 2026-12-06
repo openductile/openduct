@@ -1,0 +1,89 @@
+format: 2
+name: Meeting recordings from Google Meet filed by meeting name and date
+description: >-
+  Every hour, the Google Meet meetings that ended in the last day are looked at, and each recording whose video file
+  is ready is moved out of the Meet Recordings folder into your recordings folder in Google Drive, in a folder for its
+  month, and renamed by its date and the meeting's name - such as 2026-12 / 2026-12-04 weekly-sales-sync.mp4 - so a
+  team finds last month's calls without scrolling through one long folder. Each recording is filed once; the month's
+  folder is made the first time it is needed. Run it signed in as the person who records the meetings: Meet saves a
+  recording in its organiser's Drive. Nothing is sent to a model. Needs: a Google Meet sign-in called google_meet and
+  a Google Drive credential called google_drive, both for that person.
+category: Productivity
+trigger:
+  schedule: { every: hour }
+# What a test runs on: a scheduled run.
+sample:
+  scheduled_at: "2026-12-04T11:00:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the Drive folder recordings are filed in (its id, the end of its address), and your
+      # time zone, for the dates in names.
+      recordings_folder_id: '{{ "1Rec0rdingsF0lderIdFromItsAddress" }}'
+      time_zone: '{{ "Europe/Berlin" }}'
+  - name: since
+    set:
+      time: '{{ format_time(add_time(Now(), -1, "days"), "%Y-%m-%dT%H:%M:%SZ") }}'
+  - name: meetings
+    google_meet: { action: list_conferences, credential: google_meet, ended_after: "{{ steps.since.time }}" }
+    retry: { attempts: 3, wait: 30s }
+  - name: collect
+    for_each:
+      items: "{{ Coalesce(steps.meetings, []) }}"
+      steps:
+        - name: recs
+          google_meet: { action: list_recordings, credential: google_meet, conference: "{{ item.name }}" }
+          retry: { attempts: 3, wait: 30s }
+          on_error: continue
+  - name: filed
+    table: { name: meet_recordings_filed, action: get, sort: -created_at, limit: 2000 }
+  - name: todo
+    set:
+      list: >-
+        {{ With({ seen: ForAll(Coalesce(steps.filed, []) As f, f.recording) },
+        Filter(Flatten(ForAll(steps.collect As m, Filter(Coalesce(m.recs, []) As r, And(r.state = "FILE_GENERATED",
+        Not(IsBlank(r.driveDestination.file)))))) As x, Not(x.name in seen))) }}
+  - where: "{{ CountRows(steps.todo.list) > 0 }}"
+  - name: file_each
+    for_each:
+      items: "{{ steps.todo.list }}"
+      steps:
+        - name: file
+          google_drive: { action: get_file, credential: google_drive, file_id: "{{ item.driveDestination.file }}" }
+          retry: { attempts: 3, wait: 30s }
+        # Meet names a recording after its meeting, with the time after it in brackets: that part is left out here.
+        - name: title
+          set:
+            text: >-
+              {{ Trim(regex_replace(regex_replace(regex_replace(Coalesce(steps.file.name, ""), "[.]mp4$", ""),
+              " *- *Recording$", ""), " *[(][^)]*[)] *$", "")) }}
+        - name: named
+          set:
+            month: '{{ format_time(parse_time(item.startTime), "%Y-%m", steps.settings.time_zone) }}'
+            name: >-
+              {{ format_time(parse_time(item.startTime), "%Y-%m-%d", steps.settings.time_zone) & " " &
+              If(IsBlank(regex_replace(Lower(steps.title.text), "[^a-z0-9]+", "")), "meeting",
+              regex_replace(regex_replace(Lower(steps.title.text), "[^a-z0-9]+", "-"), "^-+|-+$", "")) & ".mp4" }}
+        - name: month_found
+          google_drive:
+            action: find_files
+            credential: google_drive
+            q: >-
+              {{ "name = '" & steps.named.month & "' and mimeType = 'application/vnd.google-apps.folder' and '" &
+              steps.settings.recordings_folder_id & "' in parents and trashed = false" }}
+          retry: { attempts: 3, wait: 30s }
+        - name: month_new
+          if:
+            when: "{{ CountRows(Coalesce(steps.month_found, [])) = 0 }}"
+            then:
+              - name: make_month
+                google_drive: { action: make_folder, credential: google_drive, name: "{{ steps.named.month }}", parent_id: "{{ steps.settings.recordings_folder_id }}" }
+                retry: { attempts: 3, wait: 30s }
+        - name: month_folder
+          set:
+            id: "{{ If(CountRows(Coalesce(steps.month_found, [])) > 0, First(steps.month_found).id, steps.make_month.id) }}"
+        - name: moved
+          google_drive: { action: move_file, credential: google_drive, file_id: "{{ item.driveDestination.file }}", folder_id: "{{ steps.month_folder.id }}", name: "{{ steps.named.name }}" }
+          retry: { attempts: 3, wait: 30s }
+        - name: remember
+          table: { name: meet_recordings_filed, action: insert, row: { recording: "{{ item.name }}", file: "{{ item.driveDestination.file }}", name: "{{ steps.named.name }}", at: "{{ Now() }}" } }

@@ -1,0 +1,559 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# DataForSEO, written by hand from its own API description (github.com/dataforseo/OpenApiDocumentation at
+# f80d358027ae, openapi_specification.yaml; no licence named) and its errors page
+# (https://docs.dataforseo.com/v3/appendix/errors/, read 2026-11-28).
+app: dataforseo
+name: DataForSEO
+category: marketing
+description: Search-marketing data from DataForSEO - Google's results for a search, how often keywords are searched and how hard they are, what a site ranks for and who competes with it, the links that point to it, and a check of one page.
+docs: "https://docs.dataforseo.com/v3/"
+hosts: [api.dataforseo.com, sandbox.dataforseo.com]
+base_url: "https://api.dataforseo.com"
+sign_in:
+  - id: dataforseo
+    label: "The API login and password"
+    fields:
+      - { name: login, label: "The API login (app.dataforseo.com, API Access)" }
+      - { name: password, label: "The API password (made for you there; not the password you sign in to the site with)", secret: true }
+    basic: { username: "{{ credential.login }}", password: "{{ credential.password }}" }
+  - id: dataforseo_sandbox
+    label: "The API login and password, on the Sandbox (made-up data, free)"
+    base_url: "https://sandbox.dataforseo.com"
+    fields:
+      - { name: login, label: "The API login (app.dataforseo.com, API Access)" }
+      - { name: password, label: "The API password", secret: true }
+    basic: { username: "{{ credential.login }}", password: "{{ credential.password }}" }
+# DataForSEO answers 200 almost always, and says what went wrong in status_code (40000 and up) and status_message, of
+# the answer or of its one task. "No search results" (40102) is not a failure: the step gives none.
+error: >-
+  type(value) == map && has(value.status_code) && value.status_code >= 40000 ? value.status_message
+  : (type(value) == map && has(value.tasks) && value.tasks != null && size(value.tasks) > 0
+     && has(value.tasks[0].status_code) && value.tasks[0].status_code >= 40000 && value.tasks[0].status_code != 40102
+     ? value.tasks[0].status_message : null)
+default_action: google_search
+actions:
+  google_search:
+    label: "Search Google"
+    description: "Google's results page for a search, read now, from a place and in a language: each result with its place on the page, title, address and description - and the page's other parts (ads, questions, maps, an AI overview) as records of their own type."
+    method: POST
+    path: /v3/serp/google/organic/live/advanced
+    timeout: 120
+    inputs:
+      - { name: keyword, label: "What to search for (up to 700 characters)", required: true }
+      - { name: location_name, label: "The place searched from, by its full name, such as United States or London,England,United Kingdom" }
+      - { name: location_code, label: "Or the place by its code, such as 2840 (the United States)", kind: number }
+      - { name: language_code, label: "The language's code, such as en" }
+      - { name: device, label: "As searched on: desktop (when empty) or mobile" }
+      - { name: os, label: "The device's system: windows (when empty) or macos on desktop" }
+      - { name: depth, label: "How many results, up to 200 (10 when empty; each 10 are billed)", kind: number }
+      - { name: se_domain, label: "Google's site to search, such as google.co.uk (by the place when empty)" }
+      - { name: target, label: "Only results of this domain or page, such as example.com" }
+    send:
+      - keyword: "{{ input.keyword }}"
+        location_name: "{{ input.location_name }}"
+        location_code: "{{ input.location_code }}"
+        language_code: "{{ input.language_code }}"
+        device: "{{ input.device }}"
+        os: "{{ input.os }}"
+        depth: "{{ input.depth }}"
+        se_domain: "{{ input.se_domain }}"
+        target: "{{ input.target }}"
+    items: "type(value) == map && has(value.tasks) && value.tasks != null && size(value.tasks) > 0 && has(value.tasks[0].result) && value.tasks[0].result != null && size(value.tasks[0].result) > 0 && has(value.tasks[0].result[0].items) && value.tasks[0].result[0].items != null ? value.tasks[0].result[0].items : []"
+    output:
+      type: text
+      rank_group: number
+      rank_absolute: number
+      page: number
+      position: text
+      domain: text
+      title: text
+      url: text
+      description: text
+      breadcrumb: text
+      website_name: text
+      is_featured_snippet: boolean
+      highlighted: list
+      links: list
+      rating: record
+      price: record
+      faq: record
+      timestamp: text
+  google_news_search:
+    label: "Search Google News"
+    description: "Google News's results for a search, read now: each article with its title, address, source, a piece of its text and when it was published."
+    method: POST
+    path: /v3/serp/google/news/live/advanced
+    timeout: 120
+    inputs:
+      - { name: keyword, label: "What to search for", required: true }
+      - { name: location_name, label: "The place searched from, by its full name, such as United States or London,England,United Kingdom" }
+      - { name: location_code, label: "Or the place by its code, such as 2840 (the United States)", kind: number }
+      - { name: language_code, label: "The language's code, such as en" }
+      - { name: depth, label: "How many results, up to 200 (10 when empty; each 10 are billed)", kind: number }
+      - { name: os, label: "On which system: windows (when empty) or macos" }
+    send:
+      - keyword: "{{ input.keyword }}"
+        location_name: "{{ input.location_name }}"
+        location_code: "{{ input.location_code }}"
+        language_code: "{{ input.language_code }}"
+        depth: "{{ input.depth }}"
+        os: "{{ input.os }}"
+    items: "type(value) == map && has(value.tasks) && value.tasks != null && size(value.tasks) > 0 && has(value.tasks[0].result) && value.tasks[0].result != null && size(value.tasks[0].result) > 0 && has(value.tasks[0].result[0].items) && value.tasks[0].result[0].items != null ? value.tasks[0].result[0].items : []"
+    output:
+      type: text
+      rank_group: number
+      rank_absolute: number
+      title: text
+      domain: text
+      url: text
+      image_url: text
+      snippet: text
+      time_published: text
+      timestamp: text
+  google_maps_search:
+    label: "Search Google Maps"
+    description: "Places on Google Maps for a search, read now: each with its address, phone, website, category, rating, hours and where it is."
+    method: POST
+    path: /v3/serp/google/maps/live/advanced
+    timeout: 120
+    inputs:
+      - { name: keyword, label: "What to look for, such as coffee shops", required: true }
+      - { name: location_name, label: "The place searched from, by its full name, such as United States or London,England,United Kingdom" }
+      - { name: location_code, label: "Or the place by its code, such as 2840 (the United States)", kind: number }
+      - { name: language_code, label: "The language's code, such as en" }
+      - { name: location_coordinate, label: "Or around this point: latitude,longitude,zoom, such as 30.2672,-97.7431,14z" }
+      - { name: depth, label: "How many places, up to 700 (100 when empty)", kind: number }
+      - { name: search_this_area, label: "Only places inside the map shown (yes when empty)", kind: boolean }
+    send:
+      - keyword: "{{ input.keyword }}"
+        location_name: "{{ input.location_name }}"
+        location_code: "{{ input.location_code }}"
+        language_code: "{{ input.language_code }}"
+        location_coordinate: "{{ input.location_coordinate }}"
+        depth: "{{ input.depth }}"
+        search_this_area: "{{ input.search_this_area }}"
+    items: "type(value) == map && has(value.tasks) && value.tasks != null && size(value.tasks) > 0 && has(value.tasks[0].result) && value.tasks[0].result != null && size(value.tasks[0].result) > 0 && has(value.tasks[0].result[0].items) && value.tasks[0].result[0].items != null ? value.tasks[0].result[0].items : []"
+    output:
+      type: text
+      rank_group: number
+      rank_absolute: number
+      title: text
+      domain: text
+      url: text
+      address: text
+      address_info: record
+      phone: text
+      category: text
+      additional_categories: list
+      rating: record
+      price_level: text
+      work_hours: record
+      place_id: text
+      cid: text
+      latitude: number
+      longitude: number
+      is_claimed: boolean
+      main_image: text
+      total_photos: number
+      snippet: text
+  keyword_search_volume:
+    label: "Get keywords' search volume"
+    description: "How often each keyword is searched on Google in a month, from Google Ads: its average, each of the last months, how contested its ads are and what a click costs. Up to 1,000 keywords at once."
+    method: POST
+    path: /v3/keywords_data/google_ads/search_volume/live
+    timeout: 120
+    inputs:
+      - { name: keywords, label: "The keywords, as a list", required: true, kind: list }
+      - { name: location_name, label: "The place searched from, by its full name, such as United States or London,England,United Kingdom" }
+      - { name: location_code, label: "Or the place by its code, such as 2840 (the United States)", kind: number }
+      - { name: language_code, label: "The language's code, such as en" }
+      - { name: search_partners, label: "Count Google's search partners too", kind: boolean }
+      - { name: date_from, label: "From this month, as yyyy-mm-dd (the past 12 months when empty)" }
+      - { name: date_to, label: "To this month, as yyyy-mm-dd" }
+      - { name: sort_by, label: "In what order: relevance (when empty), search_volume, competition_index, low_top_of_page_bid or high_top_of_page_bid" }
+    send:
+      - keywords: "{{ input.keywords }}"
+        location_name: "{{ input.location_name }}"
+        location_code: "{{ input.location_code }}"
+        language_code: "{{ input.language_code }}"
+        search_partners: "{{ input.search_partners }}"
+        date_from: "{{ input.date_from }}"
+        date_to: "{{ input.date_to }}"
+        sort_by: "{{ input.sort_by }}"
+    items: "type(value) == map && has(value.tasks) && value.tasks != null && size(value.tasks) > 0 && has(value.tasks[0].result) && value.tasks[0].result != null ? value.tasks[0].result : []"
+    output:
+      keyword: text
+      spell: text
+      location_code: number
+      language_code: text
+      search_partners: boolean
+      competition: text
+      competition_index: number
+      search_volume: number
+      low_top_of_page_bid: number
+      high_top_of_page_bid: number
+      cpc: number
+      monthly_searches: list
+  keyword_suggestions:
+    label: "Suggest keywords"
+    description: "Searches people make that hold a seed keyword, the most searched first: each with its monthly searches, cost per click, how hard it is to rank for and what the searcher wants."
+    method: POST
+    path: /v3/dataforseo_labs/google/keyword_suggestions/live
+    timeout: 120
+    inputs:
+      - { name: keyword, label: "The seed keyword", required: true }
+      - { name: location_name, label: "The place searched from, by its full name, such as United States or London,England,United Kingdom" }
+      - { name: location_code, label: "Or the place by its code, such as 2840 (the United States)", kind: number }
+      - { name: language_code, label: "The language's code, such as en" }
+      - { name: include_seed_keyword, label: "Also the figures of the seed keyword itself", kind: boolean }
+      - { name: include_serp_info, label: "Also what Google's results page shows for each", kind: boolean }
+      - { name: exact_match, label: "Only searches that hold the exact phrase", kind: boolean }
+      - { name: limit, label: "At most this many, up to 1,000 (100 when empty)", kind: number }
+      - { name: offset, label: "Skip this many", kind: number }
+    send:
+      - keyword: "{{ input.keyword }}"
+        location_name: "{{ input.location_name }}"
+        location_code: "{{ input.location_code }}"
+        language_code: "{{ input.language_code }}"
+        include_seed_keyword: "{{ input.include_seed_keyword }}"
+        include_serp_info: "{{ input.include_serp_info }}"
+        exact_match: "{{ input.exact_match }}"
+        limit: "{{ input.limit }}"
+        offset: "{{ input.offset }}"
+    items: "type(value) == map && has(value.tasks) && value.tasks != null && size(value.tasks) > 0 && has(value.tasks[0].result) && value.tasks[0].result != null && size(value.tasks[0].result) > 0 && has(value.tasks[0].result[0].items) && value.tasks[0].result[0].items != null ? value.tasks[0].result[0].items : []"
+    output:
+      se_type: text
+      keyword: text
+      location_code: number
+      language_code: text
+      keyword_info: record
+      keyword_properties: record
+      serp_info: record
+      avg_backlinks_info: record
+      search_intent_info: record
+  related_keywords:
+    label: "Find related keywords"
+    description: "The searches Google shows as related to a keyword, and those related to them, as deep as asked: each with its figures."
+    method: POST
+    path: /v3/dataforseo_labs/google/related_keywords/live
+    timeout: 120
+    inputs:
+      - { name: keyword, label: "The keyword", required: true }
+      - { name: location_name, label: "The place searched from, by its full name, such as United States or London,England,United Kingdom" }
+      - { name: location_code, label: "Or the place by its code, such as 2840 (the United States)", kind: number }
+      - { name: language_code, label: "The language's code, such as en" }
+      - { name: depth, label: "How deep to follow related searches, 0 to 4 (1 when empty)", kind: number }
+      - { name: include_seed_keyword, label: "Also the figures of the keyword itself", kind: boolean }
+      - { name: limit, label: "At most this many, up to 1,000 (100 when empty)", kind: number }
+      - { name: offset, label: "Skip this many", kind: number }
+    send:
+      - keyword: "{{ input.keyword }}"
+        location_name: "{{ input.location_name }}"
+        location_code: "{{ input.location_code }}"
+        language_code: "{{ input.language_code }}"
+        depth: "{{ input.depth }}"
+        include_seed_keyword: "{{ input.include_seed_keyword }}"
+        limit: "{{ input.limit }}"
+        offset: "{{ input.offset }}"
+    items: "type(value) == map && has(value.tasks) && value.tasks != null && size(value.tasks) > 0 && has(value.tasks[0].result) && value.tasks[0].result != null && size(value.tasks[0].result) > 0 && has(value.tasks[0].result[0].items) && value.tasks[0].result[0].items != null ? value.tasks[0].result[0].items : []"
+    output:
+      se_type: text
+      keyword_data: record
+      depth: number
+      related_keywords: list
+  keyword_overview:
+    label: "Get keywords' figures"
+    description: "For each keyword: its monthly searches and their trend, cost per click, competition, how hard it is to rank for and what the searcher wants. Up to 700 keywords at once."
+    method: POST
+    path: /v3/dataforseo_labs/google/keyword_overview/live
+    timeout: 120
+    inputs:
+      - { name: keywords, label: "The keywords, as a list", required: true, kind: list }
+      - { name: location_name, label: "The place searched from, by its full name, such as United States or London,England,United Kingdom" }
+      - { name: location_code, label: "Or the place by its code, such as 2840 (the United States)", kind: number }
+      - { name: language_code, label: "The language's code, such as en" }
+      - { name: include_serp_info, label: "Also what Google's results page shows for each", kind: boolean }
+    send:
+      - keywords: "{{ input.keywords }}"
+        location_name: "{{ input.location_name }}"
+        location_code: "{{ input.location_code }}"
+        language_code: "{{ input.language_code }}"
+        include_serp_info: "{{ input.include_serp_info }}"
+    items: "type(value) == map && has(value.tasks) && value.tasks != null && size(value.tasks) > 0 && has(value.tasks[0].result) && value.tasks[0].result != null && size(value.tasks[0].result) > 0 && has(value.tasks[0].result[0].items) && value.tasks[0].result[0].items != null ? value.tasks[0].result[0].items : []"
+    output:
+      se_type: text
+      keyword: text
+      location_code: number
+      language_code: text
+      keyword_info: record
+      keyword_properties: record
+      serp_info: record
+      avg_backlinks_info: record
+      search_intent_info: record
+  keyword_difficulty:
+    label: "Get keywords' difficulty"
+    description: "How hard it is to rank in Google's first ten results for each keyword, from 0 to 100. Up to 1,000 keywords at once."
+    method: POST
+    path: /v3/dataforseo_labs/google/bulk_keyword_difficulty/live
+    timeout: 120
+    inputs:
+      - { name: keywords, label: "The keywords, as a list", required: true, kind: list }
+      - { name: location_name, label: "The place searched from, by its full name, such as United States or London,England,United Kingdom" }
+      - { name: location_code, label: "Or the place by its code, such as 2840 (the United States)", kind: number }
+      - { name: language_code, label: "The language's code, such as en" }
+    send:
+      - keywords: "{{ input.keywords }}"
+        location_name: "{{ input.location_name }}"
+        location_code: "{{ input.location_code }}"
+        language_code: "{{ input.language_code }}"
+    items: "type(value) == map && has(value.tasks) && value.tasks != null && size(value.tasks) > 0 && has(value.tasks[0].result) && value.tasks[0].result != null && size(value.tasks[0].result) > 0 && has(value.tasks[0].result[0].items) && value.tasks[0].result[0].items != null ? value.tasks[0].result[0].items : []"
+    output:
+      se_type: text
+      keyword: text
+      keyword_difficulty: number
+  ranked_keywords:
+    label: "List the keywords a site ranks for"
+    description: "The keywords a domain or page is found for on Google, each with the keyword's figures and where the site stands for it."
+    method: POST
+    path: /v3/dataforseo_labs/google/ranked_keywords/live
+    timeout: 120
+    inputs:
+      - { name: target, label: "The domain, without https:// and www. - or a page's full address", required: true }
+      - { name: location_name, label: "The place searched from, by its full name, such as United States or London,England,United Kingdom" }
+      - { name: location_code, label: "Or the place by its code, such as 2840 (the United States)", kind: number }
+      - { name: language_code, label: "The language's code, such as en" }
+      - { name: limit, label: "At most this many, up to 1,000 (100 when empty)", kind: number }
+      - { name: offset, label: "Skip this many", kind: number }
+      - { name: load_rank_absolute, label: "Also how its places are spread when counted among everything on the page", kind: boolean }
+    send:
+      - target: "{{ input.target }}"
+        location_name: "{{ input.location_name }}"
+        location_code: "{{ input.location_code }}"
+        language_code: "{{ input.language_code }}"
+        limit: "{{ input.limit }}"
+        offset: "{{ input.offset }}"
+        load_rank_absolute: "{{ input.load_rank_absolute }}"
+    items: "type(value) == map && has(value.tasks) && value.tasks != null && size(value.tasks) > 0 && has(value.tasks[0].result) && value.tasks[0].result != null && size(value.tasks[0].result) > 0 && has(value.tasks[0].result[0].items) && value.tasks[0].result[0].items != null ? value.tasks[0].result[0].items : []"
+    output:
+      se_type: text
+      keyword_data: record
+      ranked_serp_element: record
+  domain_rank_overview:
+    label: "Get a site's search standing"
+    description: "For a domain: how many keywords it ranks for on Google and in which places, the visits that is estimated to bring and what they would cost as ads - for free results and for paid ones."
+    method: POST
+    path: /v3/dataforseo_labs/google/domain_rank_overview/live
+    timeout: 120
+    inputs:
+      - { name: target, label: "The domain, without https:// and www.", required: true }
+      - { name: location_name, label: "The place searched from, by its full name, such as United States or London,England,United Kingdom" }
+      - { name: location_code, label: "Or the place by its code, such as 2840 (the United States)", kind: number }
+      - { name: language_code, label: "The language's code, such as en" }
+    send:
+      - target: "{{ input.target }}"
+        location_name: "{{ input.location_name }}"
+        location_code: "{{ input.location_code }}"
+        language_code: "{{ input.language_code }}"
+    items: "type(value) == map && has(value.tasks) && value.tasks != null && size(value.tasks) > 0 && has(value.tasks[0].result) && value.tasks[0].result != null && size(value.tasks[0].result) > 0 && has(value.tasks[0].result[0].items) && value.tasks[0].result[0].items != null ? value.tasks[0].result[0].items : []"
+    output:
+      se_type: text
+      location_code: number
+      language_code: text
+      metrics: record
+  competitor_domains:
+    label: "Find a site's search competitors"
+    description: "The domains that rank on Google for the same keywords as a domain, those sharing the most first: each with how many keywords they share, its average place and its estimated visits."
+    method: POST
+    path: /v3/dataforseo_labs/google/competitors_domain/live
+    timeout: 120
+    inputs:
+      - { name: target, label: "The domain, without https:// and www.", required: true }
+      - { name: location_name, label: "The place searched from, by its full name, such as United States or London,England,United Kingdom" }
+      - { name: location_code, label: "Or the place by its code, such as 2840 (the United States)", kind: number }
+      - { name: language_code, label: "The language's code, such as en" }
+      - { name: limit, label: "At most this many, up to 1,000 (100 when empty)", kind: number }
+      - { name: offset, label: "Skip this many", kind: number }
+      - { name: exclude_top_domains, label: "Leave out the very large sites that rank for everything", kind: boolean }
+    send:
+      - target: "{{ input.target }}"
+        location_name: "{{ input.location_name }}"
+        location_code: "{{ input.location_code }}"
+        language_code: "{{ input.language_code }}"
+        limit: "{{ input.limit }}"
+        offset: "{{ input.offset }}"
+        exclude_top_domains: "{{ input.exclude_top_domains }}"
+    items: "type(value) == map && has(value.tasks) && value.tasks != null && size(value.tasks) > 0 && has(value.tasks[0].result) && value.tasks[0].result != null && size(value.tasks[0].result) > 0 && has(value.tasks[0].result[0].items) && value.tasks[0].result[0].items != null ? value.tasks[0].result[0].items : []"
+    output:
+      se_type: text
+      domain: text
+      avg_position: number
+      sum_position: number
+      intersections: number
+      full_domain_metrics: record
+      metrics: record
+      competitor_metrics: record
+  backlinks_summary:
+    label: "Get a site's backlink summary"
+    description: "For a domain or page: how many links point to it and from how many sites, its rank and spam score, broken links, and the linking sites by country, kind and top-level domain."
+    method: POST
+    path: /v3/backlinks/summary/live
+    timeout: 120
+    inputs:
+      - { name: target, label: "The domain (without https:// and www.) or a page's full address", required: true }
+      - { name: include_subdomains, label: "Count links to its subdomains too (yes when empty)", kind: boolean }
+      - { name: exclude_internal_backlinks, label: "Leave out links from the site's own subdomains", kind: boolean }
+      - { name: backlinks_status_type, label: "Which links: live, lost or all" }
+    send:
+      - target: "{{ input.target }}"
+        include_subdomains: "{{ input.include_subdomains }}"
+        exclude_internal_backlinks: "{{ input.exclude_internal_backlinks }}"
+        backlinks_status_type: "{{ input.backlinks_status_type }}"
+    result: "type(value) == map && has(value.tasks) && value.tasks != null && size(value.tasks) > 0 && has(value.tasks[0].result) && value.tasks[0].result != null && size(value.tasks[0].result) > 0 ? value.tasks[0].result[0] : null"
+    output:
+      target: text
+      first_seen: text
+      rank: number
+      backlinks: number
+      backlinks_spam_score: number
+      crawled_pages: number
+      broken_backlinks: number
+      broken_pages: number
+      referring_domains: number
+      referring_domains_nofollow: number
+      referring_main_domains: number
+      referring_ips: number
+      referring_subnets: number
+      referring_pages: number
+      referring_links_tld: record
+      referring_links_types: record
+      referring_links_attributes: record
+      referring_links_countries: record
+      info: record
+  list_backlinks:
+    label: "List a site's backlinks"
+    description: "The links that point to a domain or page: for each, the page it is on, the page it goes to, its words, whether it passes rank, and when it was first and last seen."
+    method: POST
+    path: /v3/backlinks/backlinks/live
+    timeout: 120
+    inputs:
+      - { name: target, label: "The domain (without https:// and www.) or a page's full address", required: true }
+      - { name: mode, label: "as_is (every link, when empty), one_per_domain or one_per_anchor" }
+      - { name: backlinks_status_type, label: "Which links: live, lost or all" }
+      - { name: include_subdomains, label: "Links to its subdomains too (yes when empty)", kind: boolean }
+      - { name: limit, label: "At most this many, up to 1,000 (100 when empty)", kind: number }
+      - { name: offset, label: "Skip this many", kind: number }
+    send:
+      - target: "{{ input.target }}"
+        mode: "{{ input.mode }}"
+        backlinks_status_type: "{{ input.backlinks_status_type }}"
+        include_subdomains: "{{ input.include_subdomains }}"
+        limit: "{{ input.limit }}"
+        offset: "{{ input.offset }}"
+    items: "type(value) == map && has(value.tasks) && value.tasks != null && size(value.tasks) > 0 && has(value.tasks[0].result) && value.tasks[0].result != null && size(value.tasks[0].result) > 0 && has(value.tasks[0].result[0].items) && value.tasks[0].result[0].items != null ? value.tasks[0].result[0].items : []"
+    output:
+      type: text
+      domain_from: text
+      url_from: text
+      domain_to: text
+      url_to: text
+      anchor: text
+      dofollow: boolean
+      is_new: boolean
+      is_lost: boolean
+      is_broken: boolean
+      backlink_spam_score: number
+      rank: number
+      page_from_rank: number
+      domain_from_rank: number
+      domain_from_country: text
+      page_from_title: text
+      item_type: text
+      first_seen: text
+      last_seen: text
+  list_referring_domains:
+    label: "List the sites that link to a site"
+    description: "Each domain with links to a domain or page: how many links, its rank, when it first linked and its spam score."
+    method: POST
+    path: /v3/backlinks/referring_domains/live
+    timeout: 120
+    inputs:
+      - { name: target, label: "The domain (without https:// and www.) or a page's full address", required: true }
+      - { name: backlinks_status_type, label: "Which links: live, lost or all" }
+      - { name: include_subdomains, label: "Links to its subdomains too (yes when empty)", kind: boolean }
+      - { name: limit, label: "At most this many, up to 1,000 (100 when empty)", kind: number }
+      - { name: offset, label: "Skip this many", kind: number }
+    send:
+      - target: "{{ input.target }}"
+        backlinks_status_type: "{{ input.backlinks_status_type }}"
+        include_subdomains: "{{ input.include_subdomains }}"
+        limit: "{{ input.limit }}"
+        offset: "{{ input.offset }}"
+    items: "type(value) == map && has(value.tasks) && value.tasks != null && size(value.tasks) > 0 && has(value.tasks[0].result) && value.tasks[0].result != null && size(value.tasks[0].result) > 0 && has(value.tasks[0].result[0].items) && value.tasks[0].result[0].items != null ? value.tasks[0].result[0].items : []"
+    output:
+      type: text
+      domain: text
+      rank: number
+      backlinks: number
+      first_seen: text
+      lost_date: text
+      backlinks_spam_score: number
+      broken_backlinks: number
+      broken_pages: number
+      referring_domains: number
+      referring_pages: number
+      referring_links_countries: record
+  check_page:
+    label: "Check a page for search engines"
+    description: "One page read now and checked: its title, description and headings, its score out of 100, how fast it loads, its size, and each check it passes or fails (no title, slow, broken links ...)."
+    method: POST
+    path: /v3/on_page/instant_pages
+    timeout: 120
+    inputs:
+      - { name: url, label: "The page's full address", required: true }
+      - { name: enable_javascript, label: "Run the page's scripts first", kind: boolean }
+      - { name: enable_browser_rendering, label: "Open it as a browser does, for its display timings (needs scripts and resources on)", kind: boolean }
+      - { name: load_resources, label: "Load its pictures, styles and scripts too", kind: boolean }
+      - { name: custom_user_agent, label: "Read it as this browser (User-Agent)" }
+      - { name: accept_language, label: "Ask for this language, such as en-US" }
+    send:
+      - url: "{{ input.url }}"
+        enable_javascript: "{{ input.enable_javascript }}"
+        enable_browser_rendering: "{{ input.enable_browser_rendering }}"
+        load_resources: "{{ input.load_resources }}"
+        custom_user_agent: "{{ input.custom_user_agent }}"
+        accept_language: "{{ input.accept_language }}"
+    result: "type(value) == map && has(value.tasks) && value.tasks != null && size(value.tasks) > 0 && has(value.tasks[0].result) && value.tasks[0].result != null && size(value.tasks[0].result) > 0 && has(value.tasks[0].result[0].items) && value.tasks[0].result[0].items != null && size(value.tasks[0].result[0].items) > 0 ? value.tasks[0].result[0].items[0] : null"
+    output:
+      resource_type: text
+      status_code: number
+      url: text
+      location: text
+      size: number
+      encoded_size: number
+      total_transfer_size: number
+      fetch_time: text
+      onpage_score: number
+      total_dom_size: number
+      meta: record
+      page_timing: record
+      checks: record
+      broken_resources: boolean
+      broken_links: boolean
+      duplicate_title: boolean
+      duplicate_description: boolean
+      duplicate_content: boolean
+      click_depth: number
+      media_type: text
+      server: text
+  get_account:
+    label: "Check the account"
+    description: "The account's balance and what it has paid in all, its time zone, and its limits and use for each API."
+    method: GET
+    path: /v3/appendix/user_data
+    result: "{'balance': type(value) == map && has(value.tasks) && value.tasks != null && size(value.tasks) > 0 && has(value.tasks[0].result) && value.tasks[0].result != null && size(value.tasks[0].result) > 0 && has(value.tasks[0].result[0].money) ? value.tasks[0].result[0].money.balance : null, 'total_deposited': type(value) == map && has(value.tasks) && value.tasks != null && size(value.tasks) > 0 && has(value.tasks[0].result) && value.tasks[0].result != null && size(value.tasks[0].result) > 0 && has(value.tasks[0].result[0].money) ? value.tasks[0].result[0].money.total : null, 'timezone': type(value) == map && has(value.tasks) && value.tasks != null && size(value.tasks) > 0 && has(value.tasks[0].result) && value.tasks[0].result != null && size(value.tasks[0].result) > 0 && has(value.tasks[0].result[0].timezone) ? value.tasks[0].result[0].timezone : null, 'rates': type(value) == map && has(value.tasks) && value.tasks != null && size(value.tasks) > 0 && has(value.tasks[0].result) && value.tasks[0].result != null && size(value.tasks[0].result) > 0 && has(value.tasks[0].result[0].rates) ? value.tasks[0].result[0].rates : null}"
+    output:
+      balance: number
+      total_deposited: number
+      timezone: text
+      rates: record

@@ -1,6 +1,7 @@
 # Copyright 2026 Ductile AI, Inc
 # SPDX-License-Identifier: Apache-2.0
 # Written by hand from Reddit's API reference (reddit.com/dev/api) and its OAuth2 guide.
+format: 2
 app: reddit
 name: Reddit
 category: social
@@ -52,7 +53,7 @@ actions:
       - { name: replies_to_inbox, label: "Send replies to the inbox (yes unless said)", kind: boolean }
     send:
       sr: "{{ input.subreddit }}"
-      kind: "{{ has(input.url) && input.url != null ? 'link' : 'self' }}"
+      kind: '{{ If(And(Not(IsMissing(input.url)), (input.url <> Blank())), "link", "self") }}'
       title: "{{ input.title }}"
       text: "{{ input.text }}"
       url: "{{ input.url }}"
@@ -154,7 +155,7 @@ actions:
     label: Search posts
     description: Posts that hold the words, in one community or all of Reddit; every page, up to 1,000.
     method: GET
-    path: "{{ has(input.subreddit) && input.subreddit != null ? '/r/' + input.subreddit : '' }}/search"
+    path: '{{ If(And(Not(IsMissing(input.subreddit)), (input.subreddit <> Blank())), If(IsBlank(input.subreddit), Blank(), "/r/" & input.subreddit), "") }}/search'
     inputs:
       - { name: q, label: "The words to look for (up to 512 characters)", required: true }
       - { name: subreddit, label: "Only in this community, without r/" }
@@ -162,7 +163,7 @@ actions:
       - { name: period, label: "Over: hour, day, week, month, year or all" }
     query:
       q: "{{ input.q }}"
-      restrict_sr: "{{ has(input.subreddit) && input.subreddit != null ? 'true' : null }}"
+      restrict_sr: '{{ If(And(Not(IsMissing(input.subreddit)), (input.subreddit <> Blank())), "true", Blank()) }}'
       sort: "{{ input.sort }}"
       t: "{{ input.period }}"
       type: link
@@ -212,7 +213,7 @@ actions:
     label: List messages and replies
     description: The inbox (private messages, and replies to the person's posts and comments), or only its unread; newest first, every page.
     method: GET
-    path: "/message/{{ has(input.unread_only) && input.unread_only == true ? 'unread' : 'inbox' }}"
+    path: '/message/{{ If(And(Not(IsMissing(input.unread_only)), (input.unread_only = true)), "unread", "inbox") }}'
     inputs:
       - { name: unread_only, label: Only those not read yet, kind: boolean }
     query: { limit: "100", mark: "false" }
@@ -255,6 +256,20 @@ triggers:
       newest_first: true
       id: item.name
       every: 5m
+  new_search_post:
+    label: A new post a search finds
+    description: >-
+      Each new post a Reddit search finds - words, or a "quoted phrase" - in all of Reddit or one community, the newest
+      asked for every few minutes.
+    inputs:
+      - { name: q, label: "The search, as Reddit's: such as \"Lumen Lamps\" (up to 512 characters)", required: true }
+      - { name: subreddit, label: "Only in this community, without r/" }
+    poll:
+      action: search_posts
+      input: { q: "{{ input.q }}", subreddit: "{{ input.subreddit }}", sort: new, period: week }
+      newest_first: true
+      id: item.name
+      every: 15m
   new_message:
     label: A new message or reply
     description: Each private message, and each reply to the person's posts and comments, the newest asked for every few minutes.

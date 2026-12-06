@@ -1,0 +1,108 @@
+format: 2
+name: Bookings from Cal.com on your calendar and in your CRM
+description: >-
+  When someone books a meeting with you on Cal.com, the person is added to HubSpot (or found there by email) with
+  their name and phone, a note on their timeline says what was booked, when and where (the video link when there is
+  one), and the meeting is put on a shared Google Calendar - the team's, say - so everyone sees it, not only the host.
+  When they move the meeting, the same calendar entry moves and the note says so; when they cancel, the entry is
+  marked cancelled (in red) and the note gives their reason. Cal.com still puts the meeting on the host's own calendar
+  as it always does. Nothing is sent to a model. Needs: a Cal.com credential called cal_com (an API key), a HubSpot
+  credential called hubspot (may write contacts and notes), a Google Calendar credential called google_calendar, and
+  a data table called bookings_synced (uid, event_id, contact_id).
+category: Productivity
+trigger:
+  cal_com: { when: booking_event, credential: cal_com, events: "BOOKING_CREATED, BOOKING_RESCHEDULED, BOOKING_CANCELLED" }
+# What a test runs on: a booking event as the trigger gives it.
+sample:
+  event: BOOKING_CREATED
+  at: "2026-12-04T09:30:00.538Z"
+  booking:
+    title: Intro call between Bo Lindqvist and Ana Weber
+    type: intro-call
+    startTime: "2026-12-08T14:00:00Z"
+    endTime: "2026-12-08T14:30:00Z"
+    organizer: { name: Bo Lindqvist, email: bo@studio.example, timeZone: Europe/Berlin }
+    attendees: [{ name: Ana Weber, email: Ana@Shop.example, timeZone: Europe/Berlin }]
+    responses:
+      name: { label: your_name, value: Ana Weber }
+      email: { label: email_address, value: Ana@Shop.example }
+      attendeePhoneNumber: { label: phone_number, value: "+4915100000000" }
+      notes: { label: additional_notes, value: About the spring catalogue }
+    location: "integrations:daily"
+    metadata: { videoCallUrl: "https://app.cal.com/video/bFJeNb2uX8ANpT3JL5EfXw" }
+    uid: bFJeNb2uX8ANpT3JL5EfXw
+    rescheduleUid: null
+    cancellationReason: null
+    status: ACCEPTED
+steps:
+  - name: settings
+    set:
+      # Change these to your own.
+      # The shared calendar's id (Google Calendar's settings show it), and the time zone notes are written in.
+      calendar_id: '{{ "team@studio.example" }}'
+      time_zone: '{{ "Europe/Berlin" }}'
+  - name: who
+    set:
+      email: "{{ Lower(Trim(Coalesce(booking.responses.email.value, First(Coalesce(booking.attendees, [])).email, \"\"))) }}"
+      name: "{{ Trim(Coalesce(booking.responses.name.value, First(Coalesce(booking.attendees, [])).name, \"\")) }}"
+      phone: "{{ booking.responses.attendeePhoneNumber.value }}"
+      when: '{{ format_time(parse_time(booking.startTime), "%A %d %B %Y, %H:%M", steps.settings.time_zone) & " to " & format_time(parse_time(booking.endTime), "%H:%M", steps.settings.time_zone) }}'
+      where: '{{ Coalesce(booking.metadata.videoCallUrl, If(StartsWith(Coalesce(booking.location, ""), "integrations:"), Blank(), booking.location), "the meeting link Cal.com sent") }}'
+  - where: "{{ Not(IsBlank(steps.who.email)) }}"
+  - name: contact
+    hubspot:
+      action: upsert_contact
+      credential: hubspot
+      email: "{{ steps.who.email }}"
+      firstname: '{{ If(regex_match(steps.who.name, " "), regex_replace(steps.who.name, " [^ ]+$", ""), steps.who.name) }}'
+      lastname: '{{ If(regex_match(steps.who.name, " "), regex_replace(steps.who.name, "^.* ", ""), Blank()) }}'
+      phone: "{{ steps.who.phone }}"
+    retry: { attempts: 3, wait: 30s }
+  # The calendar entry made for this booking before (a moved booking is found by its earlier id).
+  - name: synced
+    table: { name: bookings_synced, action: get, where: { uid: "{{ Coalesce(booking.rescheduleUid, booking.uid) }}" }, limit: 1 }
+  - name: calendar
+    if:
+      when: "{{ CountRows(steps.synced) = 0 }}"
+      then:
+        - name: added
+          if:
+            when: '{{ event <> "BOOKING_CANCELLED" }}'
+            then:
+              - name: entry
+                google_calendar:
+                  action: add_event
+                  credential: google_calendar
+                  calendar_id: "{{ steps.settings.calendar_id }}"
+                  title: "{{ booking.title }}"
+                  start: "{{ booking.startTime }}"
+                  end: "{{ booking.endTime }}"
+                  description: '{{ "Booked on Cal.com by " & steps.who.name & "." & Char(10) & "Where: " & steps.who.where & Char(10) & Coalesce(booking.responses.notes.value, "") }}'
+                retry: { attempts: 3, wait: 30s }
+              - name: kept
+                table: { name: bookings_synced, action: insert, row: { uid: "{{ booking.uid }}", event_id: "{{ steps.entry.id }}", contact_id: "{{ steps.contact.id }}" } }
+      else:
+        - name: changed
+          google_calendar:
+            action: update_event
+            credential: google_calendar
+            calendar_id: "{{ steps.settings.calendar_id }}"
+            event_id: "{{ First(steps.synced).event_id }}"
+            title: '{{ If(event = "BOOKING_CANCELLED", "Cancelled: " & booking.title, booking.title) }}'
+            start: "{{ booking.startTime }}"
+            end: "{{ booking.endTime }}"
+            color_id: '{{ If(event = "BOOKING_CANCELLED", "11", Blank()) }}'
+          retry: { attempts: 3, wait: 30s }
+        - name: moved_on
+          table: { name: bookings_synced, action: upsert, key: uid, row: { uid: "{{ booking.uid }}", event_id: "{{ First(steps.synced).event_id }}", contact_id: "{{ steps.contact.id }}" } }
+  - name: note
+    hubspot:
+      action: add_contact_note
+      credential: hubspot
+      contact_id: "{{ steps.contact.id }}"
+      body: >-
+        {{ Switch(event, "BOOKING_RESCHEDULED", "Meeting moved: ", "BOOKING_CANCELLED", "Meeting cancelled: ", "Meeting booked: ") &
+           booking.title & ", " & steps.who.when & ". Where: " & steps.who.where & "." &
+           If(IsBlank(booking.responses.notes.value), "", " Their note: " & booking.responses.notes.value & ".") &
+           If(IsBlank(booking.cancellationReason), "", " Reason: " & booking.cancellationReason) }}
+    retry: { attempts: 3, wait: 30s }

@@ -1,9 +1,10 @@
 # Copyright 2026 Ductile AI, Inc
 # SPDX-License-Identifier: Apache-2.0
+format: 2
 app: woocommerce
 name: WooCommerce
 category: commerce
-description: Orders of a WooCommerce store, on your own site.
+description: Orders and customers of a WooCommerce store, on your own site.
 docs: https://woocommerce.github.io/woocommerce-rest-api-docs/
 base_url_field: store_url
 sign_in:
@@ -19,6 +20,7 @@ error: value.message
 actions:
   list_orders:
     label: List orders
+    description: The store's orders, of a status or made since a time when given, every page.
     method: GET
     path: /wp-json/wc/v3/orders
     inputs:
@@ -28,14 +30,33 @@ actions:
     items: value
     # WooCommerce says nothing of a next page in its answer: a full page means there may be one.
     next: "size(value) < 100 ? null : {'page': (page == null ? 1 : int(page.page)) + 1}"
+    output: &order
+      id: number
+      number: text
+      status: text
+      currency: text
+      date_created: text
+      date_modified: text
+      date_paid: text
+      total: text
+      total_tax: text
+      customer_id: number
+      customer_note: text
+      billing: record
+      shipping: record
+      payment_method_title: text
+      line_items: list
   get_order:
     label: Look up an order
+    description: One order by its number, with its lines and addresses.
     method: GET
     path: "/wp-json/wc/v3/orders/{{ input.order_id }}"
     inputs:
       - { name: order_id, label: "The order's number", required: true }
+    output: *order
   set_order_status:
     label: Change an order's status
+    description: An order moved to another status, such as completed or cancelled.
     write: true
     method: PUT
     path: "/wp-json/wc/v3/orders/{{ input.order_id }}"
@@ -43,6 +64,40 @@ actions:
       - { name: order_id, label: "The order's number", required: true }
       - { name: status, label: "Its new status, such as completed", required: true }
     send: { status: "{{ input.status }}" }
+    output: *order
+  list_customers:
+    label: List customers
+    description: >-
+      The store's customers - those matching some text, with an email, or of a role, when given - every page.
+    method: GET
+    path: /wp-json/wc/v3/customers
+    inputs:
+      - { name: search, label: "Only those matching this text (a name, an email)" }
+      - { name: email, label: "Only the one with this email" }
+      - { name: role, label: "Which: customer (the default), subscriber, shop_manager, administrator ... or all" }
+    query: { search: "{{ input.search }}", email: "{{ input.email }}", role: "{{ input.role }}", per_page: "100" }
+    items: value
+    next: "size(value) < 100 ? null : {'page': (page == null ? 1 : int(page.page)) + 1}"
+    output: &customer
+      id: number
+      email: text
+      first_name: text
+      last_name: text
+      username: text
+      role: text
+      date_created: text
+      date_modified: text
+      is_paying_customer: boolean
+      billing: record
+      shipping: record
+  get_customer:
+    label: Look up a customer
+    description: One customer by their id, with their billing and shipping addresses.
+    method: GET
+    path: "/wp-json/wc/v3/customers/{{ input.customer_id }}"
+    inputs:
+      - { name: customer_id, label: "The customer's id", required: true }
+    output: *customer
 triggers:
   new_order:
     label: A new order

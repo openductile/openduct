@@ -1,0 +1,61 @@
+format: 2
+name: The work email for a new lead found with Hunter
+description: >-
+  A short form - a person's first and last name and their company's website or name - finds their work email with
+  Hunter, with how sure Hunter is and whether the address was checked, and adds the lead to your sheet with the job
+  title and the pages it was found on. Addresses Hunter is less sure of (a score under 70, or a domain that accepts
+  any address) are marked to check before writing to them; when none is found the row says so. Nothing is sent to a
+  model. Needs: a Hunter credential called hunter, and a Google Sheets sign-in called sheets with a sheet named Leads.
+category: Sales
+trigger:
+  form:
+    title: Find a lead's work email
+    fields:
+      - { name: first_name, label: First name, type: text, required: true, max_length: 60 }
+      - { name: last_name, label: Last name, type: text, required: true, max_length: 60 }
+      - { name: company, label: "Their company's website (or its name)", type: text, required: true, max_length: 120, placeholder: harbourworks.example }
+      - { name: note, label: "Where you met them, or why", type: text, max_length: 200 }
+    thanks: Thanks - the lead is being looked up and will be in the sheet in a moment.
+# What a test runs on: an answer as the form gives it.
+sample:
+  first_name: Ann
+  last_name: Example
+  company: https://www.example.com/
+  note: Met at the trade fair in Hamburg
+steps:
+  - name: settings
+    set:
+      # Change this to your own: the spreadsheet's id (in its address).
+      spreadsheet: '{{ "your-spreadsheet-id" }}'
+  # A website gives its domain; anything else is taken as the company's name.
+  - name: company
+    set:
+      domain: '{{ If(contains(company, "."), Lower(regex_replace(regex_replace(Trim(company), "^(https?://)?(www[.])?", ""), "/.*$", "")), "") }}'
+      name: '{{ If(contains(company, "."), "", Trim(company)) }}'
+  - name: found
+    hunter:
+      action: find_email
+      credential: hunter
+      domain: "{{ steps.company.domain }}"
+      company: "{{ steps.company.name }}"
+      first_name: "{{ Trim(first_name) }}"
+      last_name: "{{ Trim(last_name) }}"
+    retry: { attempts: 3, wait: 30s }
+    on_error: continue
+  - name: verdict
+    set:
+      text: >-
+        {{ If(IsBlank(steps.found.email), "not found",
+        If(Or(Coalesce(steps.found.score, 0) < 70, Coalesce(steps.found.accept_all, false)), "check before writing",
+        If(steps.found.verification.status = "valid", "checked", "likely"))) }}
+  - name: row
+    google_sheets:
+      action: add_rows
+      credential: sheets
+      spreadsheet_id: "{{ steps.settings.spreadsheet }}"
+      sheet: Leads
+      rows: >-
+        {{ [[format_time(Now(), "%Y-%m-%d"), Trim(first_name) & " " & Trim(last_name), Coalesce(steps.found.company, steps.company.name, steps.company.domain),
+        Coalesce(steps.found.email, ""), Coalesce(steps.found.score, ""), steps.verdict.text, Coalesce(steps.found.position, ""),
+        Concat(FirstN(Coalesce(steps.found.sources, []), 2), uri, " "), Coalesce(note, "")]] }}
+    retry: { attempts: 3, wait: 30s }

@@ -1,0 +1,173 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# ServiceM8: written by hand from ServiceM8's developer pages, read 2026-12-04: https://developer.servicem8.com/llms.txt
+# and its pages docs/authentication (the X-Api-Key header for a key made under Settings → API Keys; OAuth 2.0 at
+# https://go.servicem8.com/oauth/authorize and /oauth/access_token for registered development partners),
+# docs/filtering ($filter with eq, ne, gt and lt joined by and, text in single quotes), docs/pagination (cursor=-1,
+# then the x-next-cursor header; $top 1 to 999), and the reference pages listjobs, getjobs, createjobs (the new
+# record's uuid in the x-record-uuid header), updatejobs (POST /job/{uuid}.json, status required), listjobmaterials,
+# listjobcontacts, getclients (GET /company/{uuid}.json) and createnotes (POST /note.json), each naming its OAuth
+# scope; refusals as {errorCode, message}.
+format: 2
+app: servicem8
+name: ServiceM8
+category: field service
+description: "Jobs in ServiceM8, the field service app: listed, read, created and updated, with their materials, contacts, client and notes, and jobs as they are completed."
+docs: https://developer.servicem8.com/docs/rest-overview
+hosts: [api.servicem8.com]
+base_url: https://api.servicem8.com/api_1.0
+sign_in:
+  - id: servicem8
+    label: An API key
+    fields:
+      - { name: api_key, label: "The API key (ServiceM8 → Settings → API Keys)", secret: true }
+    headers:
+      X-Api-Key: "{{ credential.api_key }}"
+  - id: servicem8_oauth
+    label: Sign in with ServiceM8
+    oauth2:
+      authorize: https://go.servicem8.com/oauth/authorize
+      token: https://go.servicem8.com/oauth/access_token
+      scopes: [read_jobs, create_jobs, manage_jobs, read_job_materials, read_job_contacts, read_customers, publish_job_notes]
+    headers:
+      Authorization: "Bearer {{ credential.access_token }}"
+actions:
+  list_jobs:
+    label: List jobs
+    description: >-
+      Jobs that are not deleted, of a status (Quote, Work Order, Unsuccessful or Completed), for a client, changed or
+      completed since a time, or matching a filter of your own in ServiceM8's words.
+    method: GET
+    path: /job.json
+    inputs:
+      - { name: status, label: "Quote, Work Order, Unsuccessful or Completed" }
+      - { name: client_uuid, label: "Only this client's jobs (the client's uuid)" }
+      - { name: changed_since, label: "Changed after (YYYY-MM-DD or YYYY-MM-DD HH:MM:SS, the account's time)" }
+      - { name: completed_since, label: "Completed after (YYYY-MM-DD or YYYY-MM-DD HH:MM:SS, the account's time)" }
+      - { name: filter, label: "And this filter, as ServiceM8 writes one: total_invoice_amount gt 500" }
+    query:
+      $filter: >-
+        {{ Concat(Filter(["active eq 1",
+          If(IsBlank(input.status), "", "status eq " & Char(39) & input.status & Char(39)),
+          If(IsBlank(input.client_uuid), "", "company_uuid eq " & Char(39) & input.client_uuid & Char(39)),
+          If(IsBlank(input.changed_since), "", "edit_date gt " & Char(39) & input.changed_since & Char(39)),
+          If(IsBlank(input.completed_since), "", "completion_date gt " & Char(39) & input.completed_since & Char(39)),
+          Coalesce(input.filter, "")] As c, c <> ""), Value, " and ") }}
+      cursor: "-1"
+    items: value
+    next: "'x-next-cursor' in headers && headers['x-next-cursor'] != '' ? {'cursor': headers['x-next-cursor']} : null"
+    max_pages: 10
+    output: &job { uuid: text, generated_job_id: text, status: text, date: text, company_uuid: text, job_address: text, billing_address: text, job_description: text, work_done_description: text, total_invoice_amount: text, completion_date: text, purchase_order_number: text, lat: number, lng: number, edit_date: text }
+  get_job:
+    label: Get a job
+    description: "One job by its uuid: status, client, address, what to do and what was done, the total to invoice and its dates."
+    method: GET
+    path: "/job/{{ input.job_uuid }}.json"
+    inputs:
+      - { name: job_uuid, label: "The job's uuid", required: true }
+    output: *job
+  create_job:
+    label: Create a job
+    description: "A new job (or quote) for a client, at an address, with what to do; gives the new job's uuid."
+    write: true
+    method: POST
+    path: /job.json
+    inputs:
+      - { name: status, label: "Quote, Work Order (when empty), Unsuccessful or Completed" }
+      - { name: client_uuid, label: "The client's uuid" }
+      - { name: job_address, label: "Where the work is" }
+      - { name: job_description, label: "What to do" }
+      - { name: date, label: "The job's date (YYYY-MM-DD)" }
+      - { name: purchase_order_number, label: "Purchase order number" }
+    send:
+      status: '{{ Coalesce(input.status, "Work Order") }}'
+      company_uuid: "{{ input.client_uuid }}"
+      job_address: "{{ input.job_address }}"
+      job_description: "{{ input.job_description }}"
+      date: "{{ input.date }}"
+      purchase_order_number: "{{ input.purchase_order_number }}"
+    result: "{'uuid': 'x-record-uuid' in headers ? headers['x-record-uuid'] : '', 'message': value.message}"
+    output: { uuid: text, message: text }
+  update_job:
+    label: Update a job
+    description: "A job's status (ServiceM8 asks for it on every change), address, what to do, what was done, date or purchase order number."
+    write: true
+    method: POST
+    path: "/job/{{ input.job_uuid }}.json"
+    inputs:
+      - { name: job_uuid, label: "The job's uuid", required: true }
+      - { name: status, label: "Quote, Work Order, Unsuccessful or Completed", required: true }
+      - { name: job_address, label: "Where the work is" }
+      - { name: job_description, label: "What to do" }
+      - { name: work_done_description, label: "What was done" }
+      - { name: date, label: "The job's date (YYYY-MM-DD)" }
+      - { name: purchase_order_number, label: "Purchase order number" }
+    send:
+      status: "{{ input.status }}"
+      job_address: "{{ input.job_address }}"
+      job_description: "{{ input.job_description }}"
+      work_done_description: "{{ input.work_done_description }}"
+      date: "{{ input.date }}"
+      purchase_order_number: "{{ input.purchase_order_number }}"
+    output: { errorCode: number, message: text }
+  list_job_materials:
+    label: List a job's materials
+    description: "The materials and labour items on a job: name, quantity, unit price without tax, the amount shown and the cost."
+    method: GET
+    path: /jobmaterial.json
+    inputs:
+      - { name: job_uuid, label: "The job's uuid", required: true }
+    query:
+      $filter: '{{ "active eq 1 and job_uuid eq " & Char(39) & input.job_uuid & Char(39) }}'
+    items: value
+    output: { uuid: text, job_uuid: text, material_uuid: text, name: text, quantity: text, price: text, displayed_amount: text, displayed_amount_is_tax_inclusive: text, cost: text, tax_rate_uuid: text }
+  list_job_contacts:
+    label: List a job's contacts
+    description: "The people on a job - the job contact, the billing contact, a property manager - with their phones and emails."
+    method: GET
+    path: /jobcontact.json
+    inputs:
+      - { name: job_uuid, label: "The job's uuid", required: true }
+    query:
+      $filter: '{{ "active eq 1 and job_uuid eq " & Char(39) & input.job_uuid & Char(39) }}'
+    items: value
+    output: { uuid: text, job_uuid: text, first: text, last: text, phone: text, mobile: text, email: text, type: text, is_primary_contact: text }
+  get_client:
+    label: Get a client
+    description: "A client (ServiceM8 calls them companies) by uuid: name, address, billing address, whether a person, website and payment terms."
+    method: GET
+    path: "/company/{{ input.client_uuid }}.json"
+    inputs:
+      - { name: client_uuid, label: "The client's uuid", required: true }
+    output: { uuid: text, name: text, is_individual: text, address: text, billing_address: text, billing_attention: text, website: text, payment_terms: text, edit_date: text }
+  add_note:
+    label: Add a note to a job
+    description: "A note on a job's diary."
+    write: true
+    method: POST
+    path: /note.json
+    inputs:
+      - { name: job_uuid, label: "The job's uuid", required: true }
+      - { name: note, label: "The note", required: true }
+    send:
+      related_object: job
+      related_object_uuid: "{{ input.job_uuid }}"
+      note: "{{ input.note }}"
+    output: { errorCode: number, message: text }
+triggers:
+  job_completed:
+    label: A job completed
+    description: "Each job that moves to Completed, found by asking ServiceM8 every few minutes for jobs completed in the last three days."
+    poll:
+      method: GET
+      path: /job.json
+      query:
+        $filter: >-
+          {{ "active eq 1 and status eq 'Completed'" & If(IsBlank(input.now), "", " and completion_date gt " & Char(39)
+            & format_time(add_time(DateTimeValue(input.now), -3, "days"), "%Y-%m-%d") & Char(39)) }}
+        cursor: "-1"
+      items: value
+      next: "'x-next-cursor' in headers && headers['x-next-cursor'] != '' ? {'cursor': headers['x-next-cursor']} : null"
+      max_pages: 5
+      id: item.uuid
+      every: 5m

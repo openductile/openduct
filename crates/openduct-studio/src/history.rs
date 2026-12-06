@@ -26,6 +26,27 @@ const SHOWN_ALL: usize = 300;
 const MEASURED_RUNS: i64 = 500;
 /// The most set-aside events shown and run again at once.
 const SHOWN_FAILED: i64 = 500;
+/// The runs of a workflow looked through for those a search wants (by how they ended, by their own data).
+const SEARCHED: i64 = 5_000;
+
+/// The runs of `topic` the Runs page shows: the newest `limit`, or the newest `limit` of those `wanted` among the
+/// last [`SEARCHED`]; without their values when the workflow hides them.
+async fn wanted_runs(
+    state: &State,
+    w: &crate::model::WorkflowRecord,
+    wanted: &crate::run_views::Wanted,
+    limit: i64,
+) -> Result<Vec<Value>, String> {
+    let n = if wanted.any() { SEARCHED.max(limit) } else { limit };
+    let found = last(state, &w.id, Topics::of(&w.id).runs, n, 0).await?;
+    let hidden = crate::run_views::hides(&crate::workflows::definition_of(state, w).await);
+    Ok(runs_of(&found)
+        .into_iter()
+        .filter(|r| wanted.keeps(r))
+        .take(usize::try_from(limit).unwrap_or(50))
+        .map(|r| crate::run_views::shown(r, hidden))
+        .collect())
+}
 
 /// The last `n` messages of `topic` (one partition) from `from` on, oldest first.
 /// Where a topic's partition 0 ends: the offset its next record will have.
@@ -57,6 +78,40 @@ pub(crate) async fn tail(client: &mut Routed, topic: &str, n: i64, from: i64) ->
         }
         let before = next;
         out.extend(records_from(answer.batches, &mut next));
+        if next == before {
+            break;
+        }
+    }
+    Ok(out)
+}
+
+/// The records of `topic` (one partition) from offset `start` up to, not including, `end`, each with its offset.
+pub(crate) async fn between(
+    client: &mut Routed,
+    topic: &str,
+    start: i64,
+    end: i64,
+) -> Result<Vec<(i64, Record)>, String> {
+    let mut next = start.max(0);
+    let mut out = Vec::new();
+    while next < end {
+        let fetched = client
+            .fetch(topic, &[(0, next)], 0, 4 * 1024 * 1024)
+            .await
+            .map_err(|e| e.to_string())?;
+        let Some(answer) = fetched.into_iter().next() else {
+            break;
+        };
+        if answer.error_code == 1 && next < answer.log_start {
+            next = answer.log_start;
+            continue;
+        }
+        let before = next;
+        for record in records_from(answer.batches, &mut next) {
+            if record.offset < end {
+                out.push((record.offset, record));
+            }
+        }
         if next == before {
             break;
         }
@@ -139,6 +194,10 @@ pub(crate) async fn all_runs(state: &State, call: &Call) -> Answer {
         Ok(a) => a,
         Err(answer) => return answer,
     };
+    let wanted = match crate::run_views::Wanted::from_query(&call.query) {
+        Ok(w) => w,
+        Err(e) => return problem(StatusCode::BAD_REQUEST, &e),
+    };
     let _ = state.model.workflows.refresh().await;
     let mine: Vec<_> = state
         .model
@@ -151,13 +210,11 @@ pub(crate) async fn all_runs(state: &State, call: &Call) -> Answer {
         .collect();
     let mut all: Vec<Value> = Vec::new();
     for w in &mine {
-        let topic = Topics::of(&w.id).runs;
         // A workflow that never ran has no history yet: nothing to show, not a failure.
-        let found = state
-            .with_client(|client| Box::pin(async move { tail(client, &topic, SHOWN_RUNS, 0).await }))
+        let found = wanted_runs(state, w, &wanted, SHOWN_RUNS)
             .await
             .unwrap_or_default();
-        for mut run in runs_of(&found) {
+        for mut run in found {
             if let Some(fields) = run.as_object_mut() {
                 fields.insert("workflow".to_owned(), json!({ "id": w.id, "name": w.name }));
             }
@@ -174,11 +231,22 @@ pub(crate) async fn runs(state: &State, call: &Call, id: &str) -> Answer {
         Ok(a) => a,
         Err(answer) => return answer,
     };
-    if let Err(answer) = workflow_in(state, &access, id).await {
-        return answer;
-    }
-    match last(state, id, Topics::of(id).runs, SHOWN_RUNS, 0).await {
-        Ok(found) => json(StatusCode::OK, &json!({ "runs": runs_of(&found) })),
+    let w = match workflow_in(state, &access, id).await {
+        Ok(w) => w,
+        Err(answer) => return answer,
+    };
+    let wanted = match crate::run_views::Wanted::from_query(&call.query) {
+        Ok(w) => w,
+        Err(e) => return problem(StatusCode::BAD_REQUEST, &e),
+    };
+    // `?limit=`: more of them, as many as metrics are worked out from, at most.
+    let limit = crate::hooks::form(&call.query)
+        .get("limit")
+        .and_then(Value::as_str)
+        .and_then(|l| l.parse::<i64>().ok())
+        .map_or(SHOWN_RUNS, |l| l.clamp(1, MEASURED_RUNS));
+    match wanted_runs(state, &w, &wanted, limit).await {
+        Ok(found) => json(StatusCode::OK, &json!({ "runs": found })),
         Err(e) => problem(StatusCode::SERVICE_UNAVAILABLE, &e),
     }
 }
@@ -237,7 +305,8 @@ pub(crate) fn measure(runs: &[Value]) -> Value {
         }
     }
     durations.sort_unstable();
-    let total = runs.len() as u64;
+    // installation: a scheduled time not run while runs were held is shown, and is no run.
+    let total = runs.len() as u64 - by_status.get("held").copied().unwrap_or(0);
     let done = by_status.get("done").copied().unwrap_or(0) + by_status.get("skipped").copied().unwrap_or(0);
     #[allow(clippy::cast_precision_loss)] // run counts
     let success = if total == 0 {
@@ -297,6 +366,15 @@ pub(crate) async fn failed(state: &State, call: &Call, id: &str) -> Answer {
         Ok(w) => w,
         Err(answer) => return answer,
     };
+    // Keep nothing: no failed record is set aside; its run's outline says it failed, where and of what kind.
+    if !openduct_flow::keep_values::keeps() {
+        return json(
+            StatusCode::OK,
+            &json!({ "failed": [], "kept": false, "why": "this installation keeps no record values: a failed record is not set aside, and its run shows how it failed" }),
+        );
+    }
+    // A workflow that hides its runs' values shows its set-aside records' runs, not what they hold.
+    let hidden = crate::run_views::hides(&crate::workflows::definition_of(state, &record).await);
     match last(state, id, Topics::of(id).failed, SHOWN_FAILED, record.failed_from).await {
         Ok(found) => {
             let events: Vec<Value> = found
@@ -309,6 +387,9 @@ pub(crate) async fn failed(state: &State, call: &Call, id: &str) -> Answer {
                             .and_then(|(_, v)| v.as_ref())
                             .map(|v| String::from_utf8_lossy(v).into_owned())
                     };
+                    if hidden {
+                        return json!({ "run": header("openduct-run"), "error": "hidden: this workflow does not show its runs' values", "event": null, "hidden": true });
+                    }
                     let envelope: Value = r.value.as_ref().and_then(|v| serde_json::from_slice(v).ok()).unwrap_or(Value::Null);
                     json!({ "run": header("openduct-run"), "error": header("openduct-error"), "event": envelope.get("value") })
                 })
@@ -325,6 +406,9 @@ pub(crate) async fn run_failed(state: &State, call: &Call, id: &str) -> Answer {
         Ok(a) => a,
         Err(answer) => return answer,
     };
+    if let Err(e) = openduct_flow::keep_values::needed_for("Run again") {
+        return problem(StatusCode::CONFLICT, &e);
+    }
     let mut record = match workflow_in(state, &access, id).await {
         Ok(w) => w,
         Err(answer) => return answer,

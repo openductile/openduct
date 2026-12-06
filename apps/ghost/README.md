@@ -9,6 +9,10 @@ it sends (a post published, a member added); on Ghost(Pro) (`*.ghost.io`) or you
   Content API key.
 - **A Content API key (your own Ghost)** (`ghost_self_hosted`): your Ghost's Content API address (your admin
   address followed by `/ghost/api/content`) and its key.
+- **An Admin API key** (`ghost_admin` for Ghost(Pro), `ghost_admin_self_hosted` for your own Ghost, with its
+  Admin API address: your admin address followed by `/ghost/api/admin`): to write as well as read. The key is
+  `id:secret`; each request carries a token made from it - a JWT signed with the secret (HS256), five minutes
+  long, for `/admin/`, as Ghost's Admin API asks - in `Authorization: Ghost <token>`. The key itself is never sent.
 
 In Ghost Admin, **Settings → Integrations → Add custom integration**: it shows the Content API key (and the API URL).
 The key is sent in the address (`?key=`), as Ghost's Content API takes it, with `Accept-Version: v6.0`. It reads
@@ -23,6 +27,8 @@ webhooks.
 - **List tags** (`list_tags`), **Get a tag** (`get_tag`), **List authors** (`list_authors`), **Get an author**
   (`get_author`).
 - **List membership tiers** (`list_tiers`), **The site's settings** (`get_settings`).
+- **Create a post** (`create_post`, with an Admin API key): its title and HTML, a draft unless `status` says
+  `published`.
 
 ## Triggers
 
@@ -44,17 +50,18 @@ MIT licence). Ghost publishes no OpenAPI description.
 
 ## Not done
 
-- **Writing (the Admin API: posts, pages, members, newsletters, images, webhooks).** The Admin API signs each request
-  with a short-lived token (a JWT, HS256, made from the Admin API key's id and secret, five minutes long, audience
-  `/admin/`). The app kit has no sign-in that makes such a token, so the app cannot yet create a post or a member:
-  that needs a JWT sign-in in the engine. The trigger's webhooks are therefore set up in Ghost Admin, not registered
+- **The rest of the Admin API** (changing and deleting posts, pages, members, newsletters, images, webhooks): the
+  Admin API sign-in is there, and one action so far (`create_post`); the others can be reached with an `http` step
+  that names an Admin API credential. The trigger's webhooks are still set up in Ghost Admin, not registered
   through the API.
 - Members' own (private) content, and posts not yet published: the Content API gives published content only.
 
 ## Tested
 
-Recorded exchanges (`tests/`) made from the documented requests and answers, with made-up values; the webhook
-deliveries are signed as Ghost's source signs them, with a tool of our own. Not run against a live Ghost site.
+Not run against a live account; tested against recorded exchanges.
+
+Recorded exchanges (`tests/`) made from the documented requests and answers, with made-up values; the webhook deliveries
+are signed as Ghost's source signs them, with a tool of our own.
 
 ```sh
 openduct app check apps/ghost --bar 80

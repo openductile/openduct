@@ -1,0 +1,103 @@
+format: 2
+name: Explain where QuickBooks bills differ from their purchase orders before month end
+description: >-
+  On the 25th of each month, this month's supplier bills in QuickBooks Online are checked against the purchase orders
+  they were made from: a bill with no purchase order, a total that differs, or a line whose quantity or price is not
+  the order's. The differences are worked out exactly here; a model then explains each in plain words and suggests the
+  correction (a credit note to ask for, a line to fix, a purchase order to raise), and the bookkeeper gets one email
+  with the list. Nothing in QuickBooks is changed. Needs: a QuickBooks credential called quickbooks, an AI credential
+  called model, and a Gmail sign-in called gmail.
+category: Finance
+trigger:
+  schedule: { every: month, on: [25], at: "08:00", timezone: Europe/London }
+# What a test runs on: an event as this trigger gives it.
+sample:
+  scheduled_at: "2026-11-25T08:00:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: who reads it, and how big a difference counts (in your currency).
+      bookkeeper: '{{ "books@example.com" }}'
+      tolerance: "{{ 1 }}"
+      month_start: '{{ format_time(scheduled_at, "%Y-%m-01") }}'
+      orders_from: '{{ format_time(add_time(scheduled_at, -120, "days"), "%Y-%m-%d") }}'
+  - name: bills
+    quickbooks:
+      action: find
+      credential: quickbooks
+      query: '{{ "select * from Bill where TxnDate >= ''" & steps.settings.month_start & "'' MAXRESULTS 1000" }}'
+    retry: { attempts: 3, wait: 1m }
+  - name: orders
+    quickbooks:
+      action: find
+      credential: quickbooks
+      query: '{{ "select * from PurchaseOrder where TxnDate >= ''" & steps.settings.orders_from & "'' MAXRESULTS 1000" }}'
+    retry: { attempts: 3, wait: 1m }
+  # The differences, worked out exactly: the model only explains them.
+  - name: differences
+    javascript: |
+      const tol = Number(steps.settings.tolerance) || 0;
+      const orders = {};
+      for (const po of (steps.orders.PurchaseOrder || [])) orders[po.Id] = po;
+      const lines = (t) => (t.Line || []).filter((l) => l.ItemBasedExpenseLineDetail).map((l) => ({
+        item: (l.ItemBasedExpenseLineDetail.ItemRef || {}).name || l.Description || "",
+        qty: Number(l.ItemBasedExpenseLineDetail.Qty) || 0,
+        price: Number(l.ItemBasedExpenseLineDetail.UnitPrice) || 0,
+      }));
+      const out = [];
+      for (const bill of (steps.bills.Bill || [])) {
+        const link = (bill.LinkedTxn || []).find((t) => t.TxnType === "PurchaseOrder");
+        const base = { bill: bill.DocNumber || bill.Id, supplier: (bill.VendorRef || {}).name || "", date: bill.TxnDate, bill_total: Number(bill.TotalAmt) || 0 };
+        if (!link || !orders[link.TxnId]) { out.push({ ...base, kind: "no purchase order", details: [] }); continue; }
+        const po = orders[link.TxnId];
+        const details = [];
+        const poLines = lines(po);
+        for (const l of lines(bill)) {
+          const p = poLines.find((x) => x.item === l.item);
+          if (!p) details.push(l.item + ": billed " + l.qty + " at " + l.price + ", not on the order");
+          else if (l.qty !== p.qty || Math.abs(l.price - p.price) > 0.005)
+            details.push(l.item + ": billed " + l.qty + " at " + l.price + ", ordered " + p.qty + " at " + p.price);
+        }
+        const diff = base.bill_total - (Number(po.TotalAmt) || 0);
+        if (Math.abs(diff) > tol || details.length)
+          out.push({ ...base, kind: "differs from its order", order: po.DocNumber || po.Id, order_total: Number(po.TotalAmt) || 0, difference: Math.round(diff * 100) / 100, details });
+      }
+      return out;
+  - where: "{{ CountRows(steps.differences) > 0 }}"
+  - name: explain
+    ai:
+      credential: model
+      system: >-
+        You help a bookkeeper. For each difference between a supplier's bill and its purchase order, write two lines:
+        what happened, in plain words, and the correction to make - ask the supplier for a credit note, fix a line, or
+        raise a missing purchase order. Use only the figures given; never invent one.
+      prompt: '{{ "Differences found on bills dated from " & steps.settings.month_start & ":" & Char(10) & JSON(steps.differences) }}'
+      schema:
+        type: object
+        properties:
+          items:
+            type: array
+            items:
+              type: object
+              properties: { bill: { type: string }, what: { type: string }, correction: { type: string } }
+              required: [bill, what, correction]
+        required: [items]
+      max_tokens: 1500
+    retry: { attempts: 2, wait: 30s }
+  - name: email
+    gmail:
+      action: send_email
+      credential: gmail
+      to: "{{ steps.settings.bookkeeper }}"
+      subject: '{{ CountRows(steps.differences) & " bills to look at before month end" }}'
+      text: >-
+        {{ "Bills dated from " & steps.settings.month_start & " that differ from their purchase orders:" & Char(10) & Char(10) &
+        Concat(steps.differences As d,
+          "Bill " & d.bill & " from " & d.supplier & " (" & d.date & "), " & fixed(d.bill_total, 2) &
+          If(d.kind = "no purchase order", ": no purchase order.",
+             " against order " & d.order & " (" & fixed(d.order_total, 2) & "), a difference of " & fixed(d.difference, 2) & ".") &
+          If(CountRows(d.details) = 0, "", Char(10) & "  " & Concat(d.details, Value, Char(10) & "  ")) &
+          With({ e: LookUp(Coalesce(steps.explain.json.items, []), bill = d.bill) },
+            If(IsBlank(e), "", Char(10) & "  " & e.what & Char(10) & "  Correction: " & e.correction)),
+          Char(10) & Char(10)) }}
+    retry: { attempts: 3, wait: 30s }

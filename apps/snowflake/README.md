@@ -43,9 +43,11 @@ defaults).
 
 ## Tested
 
+Not run against a live account; tested against recorded exchanges.
+
 Recorded exchanges (`tests/`): a query with bound values, an insert, a statement still running, a later partition, a
 cancel, and a compilation error refused in Snowflake's words - made-up values, shaped as the SQL API description and
-guide say. Not run against a live Snowflake account.
+guide say.
 
 ```sh
 openduct app check apps/snowflake --bar 80

@@ -1,0 +1,53 @@
+format: 2
+name: Tell sales in Slack when a trial user reaches a key step in PostHog
+description: >-
+  PostHog sends each event of the kinds you choose to this address; of those, only the ones that matter to sales go
+  on: a person on a trial doing one of your key steps - exporting a first report, inviting a colleague, connecting
+  their own data - for the first time. Sales gets one Slack message with what they did, their company and plan, how
+  many days into the trial they are, and a link to the person in PostHog, so the call happens while the product is
+  fresh in their mind. Paying customers, repeat events and the rest of the traffic are passed over. Nothing is sent
+  to a model. Needs: in PostHog, a webhook destination (Data pipelines) for these events to this workflow's address
+  with its token, and a Slack credential called slack.
+category: Sales
+trigger:
+  webhook: { token: "" }
+# What a test runs on: an event as PostHog's webhook destination sends it.
+sample:
+  event:
+    uuid: 0193a2f4-8c1e-7d55-a6c2-4f1e2d3c4b5a
+    event: report_exported
+    distinct_id: user_8KQ2M4
+    timestamp: "2026-12-04T10:14:03Z"
+    properties: { plan: trial, format: pdf }
+    url: https://eu.posthog.com/project/12345/events/0193a2f4-8c1e-7d55-a6c2-4f1e2d3c4b5a
+  person:
+    id: 0193a2f0-1111-7aaa-8bbb-9ccc0ddd1eee
+    properties: { company: Harbour Works, plan: trial, trial_started_at: "2026-11-27T08:00:00Z" }
+    url: https://eu.posthog.com/project/12345/person/user_8KQ2M4
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the events that tell sales someone is getting value.
+      key_steps: '{{ ["report_exported", "teammate_invited", "data_source_connected"] }}'
+      channel: '{{ "#sales-trials" }}'
+  - name: plan
+    set:
+      name: '{{ Lower(Coalesce(event.properties.plan, person.properties.plan, "")) }}'
+  - where: '{{ And(event.event in steps.settings.key_steps, steps.plan.name = "trial") }}'
+  # The first time each person does each step.
+  - name: seen
+    table: { name: trial_steps_told, action: get, where: { person: "{{ event.distinct_id }}", step: "{{ event.event }}" }, limit: 1 }
+  - where: "{{ CountRows(steps.seen) = 0 }}"
+  - table: { name: trial_steps_told, action: insert, row: { person: "{{ event.distinct_id }}", step: "{{ event.event }}", at: "{{ event.timestamp }}" } }
+  - name: told
+    slack:
+      action: send
+      credential: slack
+      channel: "{{ steps.settings.channel }}"
+      text: >-
+        {{ ":dart: A trial user at *" & Coalesce(person.properties.company, "an unnamed company") & "* just did *" &
+        Proper(Substitute(event.event, "_", " ")) & "* for the first time" &
+        If(IsBlank(person.properties.trial_started_at), "", ", day " & Text(diff_time(event.timestamp, person.properties.trial_started_at, "days") + 1) & " of their trial") &
+        "." & Char(10) & Coalesce(person.url, "") }}
+    retry: { attempts: 3, wait: 15s }
+  - respond: { status: 200, body: { ok: true } }

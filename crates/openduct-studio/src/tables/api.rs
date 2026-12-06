@@ -33,6 +33,20 @@ const FILTER_TIME: std::time::Duration = std::time::Duration::from_secs(3);
 
 pub(crate) async fn route(state: &State, call: &Call) -> Option<Answer> {
     let segments: Vec<&str> = call.path.trim_matches('/').split('/').collect();
+    // Keep nothing: no table is made or altered, no row added, changed or imported. Reading and deleting stay.
+    let keeps_rows = matches!(
+        (&call.method, segments.as_slice()),
+        (
+            &Method::POST,
+            ["api", "tables"] | ["api", "tables", _, "rows" | "import"]
+        ) | (
+            &Method::PUT,
+            ["api", "tables", _] | ["api", "tables", _, "rows", _]
+        )
+    );
+    if keeps_rows && let Err(e) = openduct_flow::keep_values::needed_for("A data table") {
+        return Some(problem(StatusCode::UNPROCESSABLE_ENTITY, &e));
+    }
     Some(match (&call.method, segments.as_slice()) {
         (&Method::GET, ["api", "tables"]) => list(state, call).await,
         (&Method::POST, ["api", "tables"]) => create(state, call).await,

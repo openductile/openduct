@@ -1,0 +1,101 @@
+format: 2
+name: Turn Coda table rows into Google Calendar events
+description: >-
+  Plan in a Coda table - shoots, visits, launches, classes - and each row with a start becomes an event in your
+  Google Calendar a few minutes later: its title, start and end (or a length you choose), notes, and the people to
+  invite. Change the row's title, times or notes and the event follows; the workflow remembers which event is whose,
+  so no row ever makes two. Rows without a start wait until they have one. Nothing is sent to a model. Needs: a Coda
+  credential called coda (an API token that may read the doc), and a Google Calendar credential called
+  google_calendar.
+category: Productivity
+trigger:
+  # The doc (its id, after _d in its address) and the table (its name or id).
+  coda: { when: changed_row, credential: coda, doc_id: AbCDeFGH12, table_id_or_name: Shoot plan }
+# What a test runs on: a row as this trigger gives it.
+sample:
+  id: i-tuVwxYz123
+  name: Spring catalogue shoot
+  index: 4
+  browserLink: https://coda.io/d/_dAbCDeFGH12#Shoot-plan_tuVwx/r4
+  createdAt: "2026-12-02T16:20:00.000Z"
+  updatedAt: "2026-12-03T09:41:12.000Z"
+  values:
+    Title: Spring catalogue shoot
+    Start: "2026-12-10T09:00:00.000+00:00"
+    End: ""
+    Notes: "Studio 2. Bring the linen range and the oak lamps."
+    People: "lee@harbourhome.example, mira@studio.example"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the calendar (primary for your own, or its id), the columns that hold the title,
+      # start, end, notes and people (emails, with commas), and how long an event lasts when its row has no end
+      # (minutes).
+      calendar: '{{ "primary" }}'
+      columns: '{{ { title: "Title", start: "Start", end: "End", notes: "Notes", people: "People" } }}'
+      minutes: "{{ 60 }}"
+  - name: event
+    javascript:
+      # Given the state to find this row's event; nothing is kept here.
+      state: true
+      code: |
+        const c = steps.settings.columns, v = value.values || {};
+        const text = (x) => (Array.isArray(x) ? x.join(", ") : String(x ?? "")).trim();
+        const when = (x) => { const t = Date.parse(text(x)); return isNaN(t) ? null : t; };
+        const start = when(v[c.start]);
+        let end = when(v[c.end]);
+        if (start !== null && (end === null || end <= start)) end = start + Number(steps.settings.minutes) * 60000;
+        // The row's own offset kept where it gave one; otherwise UTC.
+        const iso = (t, raw) => {
+          const m = text(raw).match(/([+-]\d{2}:?\d{2}|Z)$/);
+          if (!m || m[1] === "Z") return new Date(t).toISOString().replace(/\.\d{3}Z$/, "Z");
+          const off = m[1].replace(/^([+-]\d{2})(\d{2})$/, "$1:$2"), sign = off[0] === "-" ? -1 : 1;
+          const mins = sign * (Number(off.slice(1, 3)) * 60 + Number(off.slice(4, 6)));
+          return new Date(t + mins * 60000).toISOString().replace(/\.\d{3}Z$/, off);
+        };
+        const people = text(v[c.people]).split(/[,;\s]+/).filter((e) => /^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(e));
+        return {
+          ready: start !== null,
+          title: (text(v[c.title]) || value.name || "Untitled").slice(0, 1000),
+          start: start === null ? null : iso(start, v[c.start]),
+          end: start === null ? null : iso(end, text(v[c.end]) ? v[c.end] : v[c.start]),
+          description: [text(v[c.notes]), value.browserLink ? "From Coda: " + value.browserLink : ""].filter(Boolean).join("\n\n"),
+          people,
+          known: ((state && state.events) || {})[value.id] || null,
+        };
+  - where: "{{ steps.event.ready }}"
+  - name: put
+    if:
+      when: "{{ Not(IsBlank(steps.event.known)) }}"
+      then:
+        - name: changed
+          google_calendar:
+            action: update_event
+            credential: google_calendar
+            calendar_id: "{{ steps.settings.calendar }}"
+            event_id: "{{ steps.event.known }}"
+            title: "{{ steps.event.title }}"
+            start: "{{ steps.event.start }}"
+            end: "{{ steps.event.end }}"
+            description: "{{ steps.event.description }}"
+          retry: { attempts: 3, wait: 1m }
+      else:
+        - name: added
+          google_calendar:
+            action: add_event
+            credential: google_calendar
+            calendar_id: "{{ steps.settings.calendar }}"
+            title: "{{ steps.event.title }}"
+            start: "{{ steps.event.start }}"
+            end: "{{ steps.event.end }}"
+            description: "{{ steps.event.description }}"
+            attendees: '{{ If(CountRows(steps.event.people) = 0, Blank(), steps.event.people) }}'
+          retry: { attempts: 3, wait: 1m }
+        # Which event is this row's, kept once it exists; two rows added at once are both kept.
+        - name: remembered
+          javascript:
+            state: true
+            code: |
+              state.events = state.events || {};
+              state.events[value.id] = steps.added.id;
+              return { row: value.id, event: steps.added.id };

@@ -52,9 +52,9 @@ pub struct FilesWatch {
     pub existing: bool,
     pub max_items: usize,
     pub bucket: Option<String>,
-    /// The folder paths are inside, by its id (Dropbox, Box, OneDrive, Google Drive). // storage places
+    /// The folder paths are inside, by its id (Dropbox, Box, OneDrive, Google Drive).
     pub folder_id: Option<String>,
-    /// Which drive (OneDrive and SharePoint). // storage places
+    /// Which drive (OneDrive and SharePoint).
     pub drive: Option<String>,
 }
 

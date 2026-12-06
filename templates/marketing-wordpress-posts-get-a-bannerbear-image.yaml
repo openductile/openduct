@@ -1,0 +1,59 @@
+format: 2
+name: A branded image for each new blog post, made from your Bannerbear template
+description: >-
+  Each post published on your WordPress site without a featured image gets one in your brand: your Bannerbear
+  template is filled with the post's title (cut to fit) and its date, the image is added to the site's media library
+  with the title as its alt text, and set as the post's featured image - the picture social networks, your blog's
+  list and search results show. Posts that already have a featured image are left as they are. Nothing is sent to
+  a model. Needs: a WordPress credential called wordpress (a user who can upload and edit posts), and a Bannerbear
+  credential called bannerbear with a template that has a title and a date layer.
+category: Marketing
+trigger:
+  wordpress: { when: new_post, credential: wordpress }
+# What a test runs on: a post as this trigger gives it.
+sample:
+  id: 318
+  title: "Winter lamps that don&#8217;t dazzle"
+  excerpt: "<p>Five warm lamps for short, dark days.</p>\n"
+  url: https://blog.harbourhome.example/2026/12/winter-lamps/
+  published_at: "2026-12-03T09:30:00Z"
+  categories: [4]
+  tags: [12, 19]
+  image: ""
+steps:
+  - name: settings
+    set:
+      # Change this to your own: the template's id (in Bannerbear, the template's API settings).
+      template: '{{ "tpl_A1b2" }}'
+  - where: "{{ IsBlank(image) }}"
+  - name: post
+    set:
+      title: '{{ Substitute(Substitute(Substitute(Substitute(title, "&#8217;", "''"), "&#8211;", "-"), "&amp;", "&"), "&#8220;", """") }}'
+  - name: made
+    bannerbear:
+      action: create_image_and_wait
+      credential: bannerbear
+      template: "{{ steps.settings.template }}"
+      objects: >-
+        {{ [{ name: "title", text: If(Len(steps.post.title) > 70, Left(steps.post.title, 67) & "...", steps.post.title) },
+        { name: "date", text: format_time(published_at, "%d %b %Y") }] }}
+      metadata: "{{ Text(id) }}"
+    retry: { attempts: 2, wait: 30s }
+  - name: download
+    http:
+      url: "{{ steps.made.files.png }}"
+      response: file
+      # What a test run gives in place of the image.
+      sample: "(the image's bytes)"
+    retry: { attempts: 3, wait: 10s }
+  - name: uploaded
+    wordpress:
+      action: upload_media
+      credential: wordpress
+      file: "{{ steps.download.body }}"
+      name: '{{ Lower(regex_replace(steps.post.title, "[^A-Za-z0-9]+", "-")) & ".png" }}'
+      alt_text: "{{ steps.post.title }}"
+    retry: { attempts: 3, wait: 30s }
+  - name: featured
+    wordpress: { action: update_post, credential: wordpress, post_id: "{{ id }}", featured_media: "{{ steps.uploaded.id }}" }
+    retry: { attempts: 3, wait: 30s }

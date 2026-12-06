@@ -1,0 +1,46 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# LiteLLM: written by hand from LiteLLM's documentation (read 2026-12-04): Virtual Keys - spend tracking with
+# /key/info and /team/info (https://docs.litellm.ai/docs/proxy/virtual_keys) - and Team Budgets - spend, max_budget,
+# budget_duration and budget_reset_at under team_info, and the budget_exceeded error
+# (https://docs.litellm.ai/docs/proxy/team_budgets).
+format: 2
+app: litellm
+name: LiteLLM
+category: ai
+description: "Your LiteLLM proxy, the gateway to many models: what a team or a key has spent against its budget, and when the budget starts again."
+docs: "https://docs.litellm.ai/docs/proxy/virtual_keys"
+base_url_field: address
+sign_in:
+  - id: litellm
+    label: "A key that may read spend"
+    fields:
+      - { name: address, label: "Your LiteLLM proxy's address, such as https://llm.example.com" }
+      - { name: key, label: "A key that may read spend: the master key, or an admin's key (sk-...)", secret: true }
+    headers: { Authorization: "Bearer {{ credential.key }}" }
+# LiteLLM's refusals: {error: {message, type, code}} (FastAPI's {detail} for a few).
+error: >-
+  status < 400 ? null
+  : (type(value) == map && has(value.error) && type(value.error) == map && has(value.error.message) ? string(value.error.message)
+    : (type(value) == map && has(value.detail) ? string(value.detail) : null))
+actions:
+  team_info:
+    label: "A team's spend and budget"
+    description: "A team's spend so far (USD), its budget, how often the budget starts again and when it next does, its name and models."
+    method: GET
+    path: /team/info
+    inputs:
+      - { name: team_id, label: "The team's id", required: true }
+    query: { team_id: "{{ input.team_id }}" }
+    result: value.team_info
+    output: { team_id: text, team_alias: text, spend: number, max_budget: number, budget_duration: text, budget_reset_at: text, models: list }
+  key_info:
+    label: "A key's spend and budget"
+    description: "A virtual key's spend so far (USD), its budget and when it starts again, its team and the models it may use."
+    method: GET
+    path: /key/info
+    inputs:
+      - { name: key, label: "The key (sk-...)", required: true }
+    query: { key: "{{ input.key }}" }
+    result: value.info
+    output: { spend: number, max_budget: number, budget_duration: text, budget_reset_at: text, team_id: text, models: list, expires: text }

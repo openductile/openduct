@@ -26,8 +26,11 @@ use std::sync::{Arc, RwLock};
 
 pub use openduct_value::{Record, Value};
 
+mod absent;
 pub mod cel;
 mod convert;
+mod encode;
+pub mod formula;
 mod functions;
 mod guard;
 mod patterns;
@@ -76,6 +79,13 @@ pub trait Expression: Send + Sync + std::fmt::Debug {
     fn source(&self) -> &str;
     /// Works it out for one message. The error says why, in words a person can act on.
     fn evaluate(&self, env: &Env<'_>) -> Result<Value, String>;
+    /// The names it reads from what it is given (`input` in `input.status == 'paid'`): not those it binds itself
+    /// (the `l` of `lines.map(l, ...)`), nor a function's or a type's. So what uses an expression where only some
+    /// names mean anything can refuse another when it is read, rather than answer null for every message. A
+    /// language that cannot tell gives none.
+    fn names(&self) -> Vec<String> {
+        Vec::new()
+    }
 }
 
 /// A compiled expression, shared by every worker that uses it.
@@ -127,7 +137,21 @@ pub fn language(name: &str) -> Result<Arc<dyn Language>, String> {
     })
 }
 
-/// Compiles `source` in the language called `name`.
+/// Compiles `source` in the language called `name`. One `{{ }}` and nothing else is a formula: CEL works it out as
+/// the CEL it is written into, and a language that is formulas reads it as its own. Anything else is the language's.
 pub fn compile(name: &str, source: &str) -> Result<Compiled, String> {
-    language(name)?.compile(source)
+    let language = language(name)?;
+    match formula::braces::whole(source) {
+        Some(formula) if name == DEFAULT => compile_formula(formula),
+        Some(formula) => language.compile(formula),
+        None => language.compile(source),
+    }
+}
+
+/// Compiles a formula, written without its `{{ }}`: `If(total > 500, "big", "small")`.
+pub fn compile_formula(source: &str) -> Result<Compiled, String> {
+    if source.trim().is_empty() {
+        return Err("{{ }} with nothing in it".to_owned());
+    }
+    cel::formula(source)
 }

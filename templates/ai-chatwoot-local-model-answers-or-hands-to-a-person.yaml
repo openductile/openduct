@@ -1,0 +1,106 @@
+format: 2
+name: Answer Chatwoot chats with a local model and hand them to a person when it is unsure
+description: >-
+  When a customer writes in one of your Chatwoot inboxes, a model running on your own machine through Ollama reads
+  the message beside the facts you give it - opening hours, delivery, returns - and says how sure it is of its
+  answer. When it is sure (0.6 or more), the answer goes to the customer as a reply. When it is unsure, nothing is
+  sent: the conversation is opened for the team and given to the team you name, with a private note holding the
+  model's suggested answer and how sure it was, so a person replies. Conversations a person already has, or that
+  were handed over once, are left to the team. Only the message's text goes to the model, with email addresses and
+  phone numbers masked; the model runs on your machine. Needs: a Chatwoot credential called chatwoot (the account's
+  id and an access token, and your Chatwoot's address when it is your own), an AI credential called local_model
+  (your Ollama's address, such as http://localhost:11434/v1, and a model such as llama3.1), and a data table called
+  chatwoot_handed (conversation_id, at).
+category: AI
+trigger:
+  chatwoot: { when: event, credential: chatwoot }
+# What a test runs on: a message as Chatwoot's webhook sends it.
+sample:
+  event: message_created
+  id: 9002
+  content: "Do you deliver on Saturdays? I am at ana@mail.example or +4915100000000."
+  created_at: "2026-12-04T10:15:00.000Z"
+  message_type: incoming
+  content_type: text
+  private: false
+  sender: { id: 311, name: Ana Lima, type: contact }
+  inbox: { id: 3, name: Website chat }
+  conversation: { id: 58, inbox_id: 3, status: pending, channel: "Channel::WebWidget", meta: { assignee: null } }
+  account: { id: 7, name: Corner Shop }
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the inboxes answered (their ids), the team unsure chats go to (its id), how sure
+      # the model must be, and the facts it answers from.
+      inbox_ids: "{{ [3] }}"
+      team_id: "{{ 2 }}"
+      sure_enough: "{{ 0.6 }}"
+      facts: >-
+        {{ "Corner Shop, Hauptstrasse 5. Open Monday to Friday 8:00-18:00, Saturday 9:00-14:00, closed Sunday.
+        Delivery Monday to Saturday within 10 km, free over 40 euros, otherwise 4.90 euros; orders before 11:00 arrive
+        the same day. Returns within 14 days with the receipt, food excepted. Payment by card, cash or invoice for
+        business customers." }}
+  # A customer's own message, in an inbox answered here, in a conversation no person has taken.
+  - where: >-
+      {{ And(value.message_type = "incoming", Not(Coalesce(value.private, false)), value.inbox.id in steps.settings.inbox_ids,
+      IsBlank(value.conversation.meta.assignee), Not(IsBlank(value.content))) }}
+  # A conversation handed to a person once stays theirs.
+  - name: handed_before
+    table: { name: chatwoot_handed, action: get, where: { conversation_id: "{{ value.conversation.id }}" }, limit: 1 }
+  - where: "{{ CountRows(Coalesce(steps.handed_before, [])) = 0 }}"
+  - name: masked
+    set:
+      text: '{{ regex_replace(regex_replace(value.content, "[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+[.][A-Za-z]+", "[email]"), "[+]?[0-9][0-9 ()/-]{6,}[0-9]", "[phone]") }}'
+  - name: draft
+    ai:
+      credential: local_model
+      system: >-
+        {{ "You answer customers of a shop in a chat, in their language, in one to three short sentences, from these
+        facts only: " & steps.settings.facts & " Say how sure you are that your answer is right and complete, from 0
+        to 1: below 0.6 when the facts do not answer the question, when the customer is upset or complains, asks
+        about their own order, a payment or a refund, or asks for a person." }}
+      prompt: "{{ steps.masked.text }}"
+      temperature: 0.2
+      schema:
+        type: object
+        properties:
+          answer: { type: string, maxLength: 800 }
+          confidence: { type: number, minimum: 0, maximum: 1 }
+        required: [answer, confidence]
+    retry: { attempts: 2, wait: 30s }
+  - name: route
+    if:
+      when: "{{ steps.draft.json.confidence >= steps.settings.sure_enough }}"
+      then:
+        - name: replied
+          chatwoot:
+            action: create_message
+            credential: chatwoot
+            conversation_id: "{{ value.conversation.id }}"
+            content: "{{ steps.draft.json.answer }}"
+            message_type: outgoing
+          retry: { attempts: 3, wait: 30s }
+      else:
+        # The detour: a person takes it, with the model's suggestion beside it.
+        - name: noted
+          chatwoot:
+            action: create_message
+            credential: chatwoot
+            conversation_id: "{{ value.conversation.id }}"
+            private: true
+            content: >-
+              {{ "The assistant was unsure (" & Text(steps.draft.json.confidence, "0.00") & ") and sent nothing. Its suggestion:" &
+              Char(10) & Char(10) & steps.draft.json.answer }}
+          retry: { attempts: 3, wait: 30s }
+        - name: opened
+          if:
+            when: '{{ value.conversation.status <> "open" }}'
+            then:
+              - name: reopened
+                chatwoot: { action: set_status, credential: chatwoot, conversation_id: "{{ value.conversation.id }}", status: open }
+                retry: { attempts: 3, wait: 30s }
+        - name: handed
+          chatwoot: { action: assign_conversation, credential: chatwoot, conversation_id: "{{ value.conversation.id }}", team_id: "{{ steps.settings.team_id }}" }
+          retry: { attempts: 3, wait: 30s }
+        - name: remembered
+          table: { name: chatwoot_handed, action: insert, row: { conversation_id: "{{ value.conversation.id }}", at: "{{ Now() }}" } }

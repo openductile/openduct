@@ -3,6 +3,7 @@
 # Odoo: written by hand from Odoo's External JSON-2 API reference (Odoo 19.0,
 # https://github.com/odoo/documentation/blob/25dbca91214799bfdae08bef901dae76cba35dc7/content/developer/reference/external_api.rst,
 # CC BY-SA 4.0) and the ORM methods it calls (odoo/odoo 19.0 at e74fd9959692, LGPL-3.0), read 2026-11-27.
+format: 2
 app: odoo
 name: Odoo
 category: business
@@ -34,8 +35,8 @@ actions:
       - &fields { name: fields, label: "Which fields: their names, separated by commas (all when empty)" }
       - { name: order, label: "In what order, such as create_date desc" }
     send:
-      domain: "{{ has(input.domain) && input.domain != null ? input.domain : [] }}"
-      fields: &fields_send "{{ input.fields.split(',').map(f, f.trim()) }}"
+      domain: "{{ If(And(Not(IsMissing(input.domain)), (input.domain <> Blank())), input.domain, []) }}"
+      fields: &fields_send '{{ If(IsBlank(input.fields), Blank(), ForAll(Split(input.fields, ",") As f, TrimEnds(f))) }}'
       order: "{{ input.order }}"
       limit: 100
     items: value
@@ -53,7 +54,7 @@ actions:
       - &ids { name: ids, label: "Their ids, separated by commas", required: true }
       - *fields
     send:
-      ids: &ids_send "{{ input.ids.split(',').map(i, int(i.trim())) }}"
+      ids: &ids_send '{{ If(IsBlank(input.ids), Blank(), ForAll(Split(input.ids, ",") As i, Value(TrimEnds(i)))) }}'
       fields: *fields_send
     items: value
     output: *record
@@ -65,7 +66,7 @@ actions:
     inputs:
       - *model
       - { name: domain, label: "Which: an Odoo filter (all when empty)", kind: list }
-    send: { domain: "{{ has(input.domain) && input.domain != null ? input.domain : [] }}" }
+    send: { domain: "{{ If(And(Not(IsMissing(input.domain)), (input.domain <> Blank())), input.domain, []) }}" }
     result: "{'count': value}"
     output: { count: number }
   create_record:
@@ -120,7 +121,7 @@ actions:
       ids: ["{{ input.id }}"]
       body: "{{ input.text }}"
       message_type: comment
-      subtype_xmlid: "{{ has(input.send_to_followers) && input.send_to_followers == true ? 'mail.mt_comment' : 'mail.mt_note' }}"
+      subtype_xmlid: '{{ If(And(Not(IsMissing(input.send_to_followers)), (input.send_to_followers = true)), "mail.mt_comment", "mail.mt_note") }}'
     result: "{'message_id': value[0]}"
     output: { message_id: number }
   find_contacts:
@@ -216,7 +217,7 @@ actions:
     inputs:
       - { name: search, label: "Words in its name, contact or email" }
     send:
-      domain: "{{ has(input.search) && input.search != null ? ['|', '|', ['name', 'ilike', input.search], ['contact_name', 'ilike', input.search], ['email_from', 'ilike', input.search]] : [] }}"
+      domain: '{{ If(And(Not(IsMissing(input.search)), (input.search <> Blank())), If(IsBlank(input.search), Blank(), ["|", "|", ["name", "ilike", input.search], ["contact_name", "ilike", input.search], ["email_from", "ilike", input.search]]), []) }}'
       fields: [name, type, contact_name, partner_name, email_from, phone, expected_revenue, probability, stage_id, user_id, partner_id, create_date, write_date]
       order: create_date desc
       limit: 100
@@ -246,7 +247,7 @@ actions:
     inputs:
       - { name: state, label: "Which: draft (a quotation), sent, sale (confirmed) or cancel" }
     send:
-      domain: "{{ has(input.state) && input.state != null ? [['state', '=', input.state]] : [] }}"
+      domain: '{{ If(And(Not(IsMissing(input.state)), (input.state <> Blank())), If(IsBlank(input.state), Blank(), [["state", "=", input.state]]), []) }}'
       fields: &order_fields [name, partner_id, date_order, state, amount_untaxed, amount_tax, amount_total, currency_id, user_id, invoice_status, create_date, write_date]
       order: date_order desc
       limit: 100
@@ -286,7 +287,7 @@ actions:
     inputs:
       - { name: payment_state, label: "Which: not_paid, in_payment, paid, partial or reversed" }
     send:
-      domain: "{{ has(input.payment_state) && input.payment_state != null ? [['move_type', '=', 'out_invoice'], ['payment_state', '=', input.payment_state]] : [['move_type', '=', 'out_invoice']] }}"
+      domain: '{{ If(And(Not(IsMissing(input.payment_state)), (input.payment_state <> Blank())), If(IsBlank(input.payment_state), Blank(), [["move_type", "=", "out_invoice"], ["payment_state", "=", input.payment_state]]), [["move_type", "=", "out_invoice"]]) }}'
       fields: [name, partner_id, invoice_date, invoice_date_due, state, payment_state, amount_untaxed, amount_tax, amount_total, amount_residual, currency_id, create_date, write_date]
       order: invoice_date desc
       limit: 100
@@ -320,7 +321,7 @@ triggers:
       path: "/json/2/{{ input.model }}/search_read"
       send:
         domain: []
-        fields: "{{ input.fields == null ? null : input.fields.split(',').map(f, f.trim()) }}"
+        fields: '{{ If((input.fields = Blank()), Blank(), If(IsBlank(input.fields), Blank(), ForAll(Split(input.fields, ",") As f, TrimEnds(f)))) }}'
         order: id desc
         limit: 100
       items: value
@@ -340,7 +341,7 @@ triggers:
       path: "/json/2/{{ input.model }}/search_read"
       send:
         domain: []
-        fields: "{{ input.fields == null ? null : (input.fields + ',write_date').split(',').map(f, f.trim()) }}"
+        fields: '{{ If((input.fields = Blank()), Blank(), If(IsBlank(input.fields), Blank(), ForAll(Split((input.fields & ",write_date"), ",") As f, TrimEnds(f)))) }}'
         order: write_date desc
         limit: 100
       items: value

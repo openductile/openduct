@@ -1,0 +1,70 @@
+format: 2
+name: Log each day's energy use from Home Assistant to Google Sheets
+description: >-
+  Every night just after midnight, the day's readings of your energy meters in Home Assistant - the whole house, the
+  heat pump, the car charger, whichever you list - are read, and a row goes into a Google Sheet: the date, the kWh
+  each one used and the total. A meter's use is worked out from every reading through the day, so a meter that goes
+  back to zero part way (a reset, a new device) is still counted right; a meter that reads in Wh is turned into kWh,
+  and one that was unavailable all day is left empty rather than counted as nothing. Needs: a Home Assistant
+  credential called home (its address and a long-lived access token), and a Google Sheets credential called sheets.
+category: Operations
+trigger:
+  # Set the time zone to yours: the day logged runs from midnight to midnight there.
+  schedule: { every: day, at: "00:05", timezone: Europe/London }
+# What a test runs on: the time the schedule fired.
+sample:
+  scheduled_at: "2026-12-04T00:05:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: your time zone (as in the trigger), the meters - energy sensors that count up,
+      # in kWh or Wh - in the order of the sheet's columns, and the spreadsheet (its id is in its address) and sheet.
+      timezone: '{{ "Europe/London" }}'
+      meters: '{{ ["sensor.house_energy", "sensor.heat_pump_energy", "sensor.car_charger_energy"] }}'
+      spreadsheet: '{{ "1BxiMVs0XRA5nFMdKvBdBZjgmUUqptlbs74OgvE2upms" }}'
+      sheet: '{{ "Energy" }}'
+  # Yesterday where the meters are: its date, and from its midnight to this one.
+  - name: day
+    set:
+      date: '{{ format_time(add_time(trunc_time(ConvertTimeZone(scheduled_at, steps.settings.timezone), "day"), -1, "days"), "%Y-%m-%d") }}'
+      from: '{{ Text(DateAdd(DateTimeValue(scheduled_at), -1445, "minutes")) }}'
+      to: '{{ Text(DateAdd(DateTimeValue(scheduled_at), -5, "minutes")) }}'
+  - name: readings
+    home_assistant:
+      action: history
+      credential: home
+      entity_id: '{{ Concat(steps.settings.meters, Value, ",") }}'
+      start: "{{ steps.day.from }}"
+      end: "{{ steps.day.to }}"
+    retry: { attempts: 3, wait: 1m }
+  # Each meter's use: every rise added up, a fall to a lower reading (a reset) counting from zero again.
+  - name: used
+    javascript: |
+      const lists = Array.isArray(steps.readings) ? steps.readings : [];
+      const byMeter = {};
+      for (const list of lists) {
+        if (!Array.isArray(list) || !list.length) continue;
+        const first = list[0] || {};
+        byMeter[first.entity_id] = { unit: String((first.attributes || {}).unit_of_measurement || "kWh"), list };
+      }
+      const kwh = steps.settings.meters.map((id) => {
+        const m = byMeter[id];
+        if (!m) return null;
+        const values = m.list.map((r) => Number(r.state)).filter((n) => Number.isFinite(n));
+        if (!values.length) return null;
+        let total = 0;
+        for (let i = 1; i < values.length; i++) total += values[i] >= values[i - 1] ? values[i] - values[i - 1] : values[i];
+        const scale = /^wh$/i.test(m.unit) ? 1 / 1000 : /^mwh$/i.test(m.unit) ? 1000 : 1;
+        return Math.round(total * scale * 100) / 100;
+      });
+      const known = kwh.filter((n) => n !== null);
+      const total = known.length ? Math.round(known.reduce((a, b) => a + b, 0) * 100) / 100 : null;
+      return { kwh, total, row: [steps.day.date, ...kwh.map((n) => (n === null ? "" : n)), total === null ? "" : total] };
+  - name: logged
+    google_sheets:
+      action: add_row
+      credential: sheets
+      spreadsheet_id: "{{ steps.settings.spreadsheet }}"
+      sheet: "{{ steps.settings.sheet }}"
+      values: "{{ steps.used.row }}"
+    retry: { attempts: 3, wait: 1m }

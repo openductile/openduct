@@ -30,13 +30,18 @@ pub mod child;
 mod isolated;
 #[cfg(feature = "javascript")]
 mod javascript;
+#[cfg(any(feature = "javascript", feature = "python"))]
+mod launch;
 #[cfg(feature = "python")]
 mod python;
+pub mod runtimes;
 
 pub use isolated::{Isolated, PYTHON_PROGRAM};
 
 /// The argument that makes `openduct` the process a script runs in.
 pub const CHILD_ARG: &str = "__script";
+/// The argument that makes `openduct` start a step's own interpreter, confined (see [`runtimes`]).
+pub const RUNTIME_ARG: &str = "__runtime";
 /// The longest script.
 pub const MAX_CODE: usize = 256 * 1024;
 /// The largest answer, as JSON.
@@ -90,11 +95,11 @@ pub struct Script {
 pub struct Answer {
     pub result: Json,
     pub logs: Vec<String>,
-    /// What it left in `state`, when it was given one: the workflow's state, kept by the step. // data tables
+    /// What it left in `state`, when it was given one: the workflow's state, kept by the step.
     pub state: Option<Json>,
 }
 
-/// The name a script is given its workflow's state by, and leaves it in. // data tables
+/// The name a script is given its workflow's state by, and leaves it in.
 pub const STATE: &str = "state";
 
 /// Why a script gave no answer, with what it logged before.
@@ -194,7 +199,6 @@ where
 }
 
 /// Logs kept to [`MAX_LOGS`], with a last line saying what was left out.
-#[cfg(any(feature = "javascript", feature = "python"))]
 pub(crate) fn kept_logs(lines: Vec<String>) -> Vec<String> {
     let mut kept = Vec::new();
     let mut size = 0;

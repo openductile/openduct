@@ -1,0 +1,62 @@
+format: 2
+name: Log paid Stripe invoices to a sheet, whatever API version sent them
+description: >-
+  Each paid Stripe invoice becomes a row in your payments sheet - date, number, customer, subscription, amount, tax
+  and the payment - whichever API version your webhook endpoint uses. Stripe moved fields between versions: the
+  subscription and the payment used to sit on the invoice itself, and from 2025-03-31 they live under parent and
+  payments. The formula tells the two formats apart by the event's api_version and reads each where it is, so
+  upgrading the endpoint does not break the sheet; the row says which format it came in. Nothing is sent to a model.
+  Needs: a Stripe credential called stripe, and a Google Sheets sign-in called sheets with a sheet named Payments.
+category: Finance
+trigger:
+  stripe: { when: event, credential: stripe, events: invoice.paid }
+# What a test runs on: an invoice.paid event in the newer format.
+sample:
+  id: evt_1QhX9k2eZvKYlo2C
+  type: invoice.paid
+  api_version: "2025-03-31.basil"
+  data:
+    object:
+      id: in_1QhX9j2eZvKYlo2C
+      number: HARB-0042
+      customer: cus_RkP3q9Lm2
+      customer_email: ann.berg@example.com
+      customer_name: Ann Berg
+      currency: eur
+      amount_paid: 11900
+      total_taxes: [{ amount: 1900 }]
+      status_transitions: { paid_at: 1796461200 }
+      parent: { type: subscription_details, subscription_details: { subscription: sub_1QhX0a2eZvKYlo2C } }
+      payments: { data: [{ payment: { type: payment_intent, payment_intent: pi_3QhX9k2eZvKYlo2C } }] }
+steps:
+  - name: settings
+    set:
+      # Change these to your own.
+      spreadsheet: '{{ "your-spreadsheet-id" }}'
+  - name: invoice
+    set:
+      # Before 2025-03-31 (or with no version given) the invoice is in the old format.
+      format: '{{ If(Or(IsBlank(api_version), Left(api_version, 10) < "2025-03-31"), "v1", "v2") }}'
+      subscription: >-
+        {{ If(Or(IsBlank(api_version), Left(api_version, 10) < "2025-03-31"),
+        Coalesce(data.object.subscription, ""),
+        Coalesce(data.object.parent.subscription_details.subscription, "")) }}
+      payment: >-
+        {{ If(Or(IsBlank(api_version), Left(api_version, 10) < "2025-03-31"),
+        Coalesce(data.object.payment_intent, data.object.charge, ""),
+        Coalesce(First(Coalesce(data.object.payments.data, [])).payment.payment_intent, "")) }}
+      tax: >-
+        {{ If(Or(IsBlank(api_version), Left(api_version, 10) < "2025-03-31"), Coalesce(data.object.tax, 0),
+        Sum(ForAll(Coalesce(data.object.total_taxes, []) As t, t.amount))) }}
+  - name: logged
+    google_sheets:
+      action: add_row
+      credential: sheets
+      spreadsheet_id: "{{ steps.settings.spreadsheet }}"
+      sheet: Payments
+      values: >-
+        {{ [format_time(from_unix(Coalesce(data.object.status_transitions.paid_at, data.object.created)), "%Y-%m-%d"),
+        Coalesce(data.object.number, data.object.id), Coalesce(data.object.customer_name, ""),
+        Coalesce(data.object.customer_email, ""), steps.invoice.subscription, Upper(data.object.currency),
+        data.object.amount_paid / 100, steps.invoice.tax / 100, steps.invoice.payment, steps.invoice.format] }}
+    retry: { attempts: 3, wait: 30s }

@@ -1,0 +1,70 @@
+format: 2
+name: Action items from Fathom meeting notes into Asana, one task each
+description: >-
+  When Fathom has written up a meeting you recorded, each of its action items becomes a task in your Asana project:
+  named after the action, given to the colleague Fathom says it is for - or to whoever recorded the meeting when it
+  is for someone outside your company, or for nobody - due in a week, with the meeting's name and a link to the moment
+  in the recording where it was said. Items already ticked off in Fathom are left out, and a meeting with no action
+  items adds nothing. Nothing is sent to a model. Needs: a Fathom credential called fathom, and an Asana credential
+  called asana (the people tasks go to must be in the Asana workspace).
+category: Productivity
+trigger:
+  fathom: { when: new_meeting, credential: fathom, with: action_items }
+# What a test runs on: a meeting as the trigger gives it.
+sample:
+  recording_id: 123456789
+  title: Spring catalogue planning
+  meeting_title: Catalogue planning
+  url: https://fathom.video/calls/123456789
+  share_url: https://fathom.video/share/xyz123
+  created_at: "2026-12-03T15:01:30Z"
+  recorded_by: { name: Ines Example, email: ines@harbourhome.example, team: Marketing, email_domain: harbourhome.example }
+  action_items:
+    - description: Book the photographer for the linen shoot before Friday
+      user_generated: false
+      completed: false
+      recording_timestamp: "00:12:40"
+      recording_playback_url: "https://fathom.video/calls/123456789?timestamp=760"
+      assignee: { name: Tom Example, email: tom@harbourhome.example, team: Marketing }
+    - description: Send the new page count to the printer and ask for a revised quote
+      user_generated: false
+      completed: false
+      recording_timestamp: "00:25:10"
+      recording_playback_url: "https://fathom.video/calls/123456789?timestamp=1510"
+      assignee: { name: Mia Example, email: mia@printworks.example, team: null }
+    - description: Update the catalogue plan in the shared drive
+      user_generated: false
+      completed: true
+      recording_timestamp: "00:31:02"
+      recording_playback_url: "https://fathom.video/calls/123456789?timestamp=1862"
+      assignee: { name: null, email: null, team: null }
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the Asana project's id (from its address) and how many days each task gets.
+      project: '{{ "1209876543210987" }}'
+      days: '{{ 7 }}'
+  - name: open
+    set:
+      items: '{{ Filter(Coalesce(value.action_items, []), completed <> true) }}'
+      own_domain: '{{ Lower(Coalesce(value.recorded_by.email_domain, regex_extract(Coalesce(value.recorded_by.email, ""), "@(.+)$", 1), "")) }}'
+  - where: '{{ CountRows(steps.open.items) > 0 }}'
+  - name: tasks
+    for_each:
+      items: "{{ steps.open.items }}"
+      steps:
+        - name: task
+          asana:
+            action: create_task
+            credential: asana
+            project: "{{ steps.settings.project }}"
+            name: '{{ Left(item.description, 200) }}'
+            assignee: >-
+              {{ If(And(Not(IsBlank(item.assignee.email)), EndsWith(Lower(Coalesce(item.assignee.email, "")), "@" & steps.open.own_domain)),
+              item.assignee.email, value.recorded_by.email) }}
+            due_on: '{{ format_time(add_time(Now(), steps.settings.days, "days"), "%Y-%m-%d") }}'
+            notes: >-
+              {{ "From the meeting " & Coalesce(value.title, value.meeting_title, "recorded in Fathom") & " (" & Left(value.created_at, 10) & ")" &
+              If(IsBlank(item.assignee.name), "", ", for " & item.assignee.name) & "." & Char(10) &
+              "Where it was said (" & item.recording_timestamp & "): " & item.recording_playback_url }}
+          retry: { attempts: 3, wait: 30s }

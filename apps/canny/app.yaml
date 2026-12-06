@@ -1,0 +1,189 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Canny: written by hand from Canny's API reference, https://developers.canny.io/api-reference (read 2026-12-04):
+# every request a POST with a JSON body holding the secret apiKey; v1 boards/list, posts/list (skip and limit, hasMore),
+# posts/retrieve, posts/create, posts/change_status, comments/create, users/retrieve, and v2 votes/list (cursor,
+# hasNextPage, items; limit 1 to 100); refusals as {error}. Its webhooks (Settings → API) send {created, object,
+# objectType, type}, signed with Standard Webhooks (webhook-id in the signed text, a whsec_ key), which is not checked
+# here: the webhook's address carries a token of the credential's (?token=), and a template reads the record back.
+format: 2
+app: canny
+name: Canny
+category: support
+description: "Feedback boards in Canny: posts (feature requests) found, read, created, moved to another status and commented on, the votes on them and who asked, and a run for each new post, vote, comment or status change."
+docs: https://developers.canny.io/api-reference
+hosts: [canny.io]
+base_url: https://canny.io/api
+sign_in:
+  - id: canny
+    label: A secret API key
+    fields:
+      - { name: api_key, label: "The secret API key (your Canny → Settings → API)", secret: true }
+      - { name: webhook_token, label: "A token of your choice for webhooks, put after the webhook's address as ?token=...", secret: true, optional: true }
+# Canny refuses with {error}.
+error: "status >= 400 && type(value) == map && has(value.error) ? string(value.error) : null"
+actions:
+  list_boards:
+    label: List boards
+    description: "The company's boards, each with its id, name, how many posts it holds and its address."
+    method: POST
+    path: /v1/boards/list
+    send: { apiKey: "{{ credential.api_key }}" }
+    items: value.boards
+    output: { id: text, name: text, postCount: number, isPrivate: boolean, url: text, created: text }
+  find_posts:
+    label: Find posts
+    description: >-
+      Posts (feature requests, bug reports) of a board or all boards: by words, status (open, under review, planned,
+      in progress, complete, closed), author or tags, newest first or by score, trend or status change; each with
+      its title, details, author, status, score, votes' count, tags and address; up to 1,000.
+    method: POST
+    path: /v1/posts/list
+    inputs:
+      - { name: board_id, label: "Only this board's (its id)" }
+      - { name: search, label: "Only posts matching these words" }
+      - { name: status, label: "Only these statuses, with commas: open, under review, planned, in progress, complete, closed" }
+      - { name: author_id, label: "Only this author's (their Canny id)" }
+      - { name: tag_ids, label: "Only posts with one of these tags (their ids)", kind: list }
+      - { name: sort, label: "newest (the default), oldest, relevance (with words), score, statusChanged or trending" }
+    send:
+      apiKey: "{{ credential.api_key }}"
+      boardID: "{{ input.board_id }}"
+      search: "{{ input.search }}"
+      status: "{{ input.status }}"
+      authorID: "{{ input.author_id }}"
+      tagIDs: "{{ input.tag_ids }}"
+      sort: "{{ input.sort }}"
+      limit: 100
+    items: value.posts
+    page_in: body
+    next: "value.hasMore == true ? {'skip': (page == null ? 0 : int(page.skip)) + 100} : null"
+    max_pages: 10
+    output: &post { id: text, title: text, details: text, status: text, score: number, commentCount: number, author: record, by: record, board: record, category: record, tags: list, owner: record, eta: text, url: text, created: text, statusChangedAt: text }
+  get_post:
+    label: Get a post
+    description: "One post by its id: title, details, author (with their email), board, category, status, score, tags, owner and address."
+    method: POST
+    path: /v1/posts/retrieve
+    inputs:
+      - &post_id { name: post_id, label: "The post's id", required: true }
+    send: { apiKey: "{{ credential.api_key }}", id: "{{ input.post_id }}" }
+    output: *post
+  create_post:
+    label: Create a post
+    description: "A new post on a board, by an author (a Canny user's id), with its title and details, and optionally a category, owner, ETA and custom fields; gives its id and address."
+    write: true
+    method: POST
+    path: /v1/posts/create
+    inputs:
+      - { name: board_id, label: "The board (its id)", required: true }
+      - { name: author_id, label: "The author (a Canny user's id)", required: true }
+      - { name: title, label: "Title (up to 400 characters)", required: true }
+      - { name: details, label: "Details (up to 10,000 characters)", required: true }
+      - { name: category_id, label: "The category (its id)" }
+      - { name: by_id, label: "The admin who posts it for the author (their id)" }
+      - { name: owner_id, label: "Who is responsible for it (a user's id)" }
+      - { name: eta, label: "When it should be done, as MM/YYYY (such as 06/2027)" }
+      - { name: custom_fields, label: "Custom fields by name, such as {plan: Pro}", kind: record }
+    send:
+      apiKey: "{{ credential.api_key }}"
+      boardID: "{{ input.board_id }}"
+      authorID: "{{ input.author_id }}"
+      title: "{{ input.title }}"
+      details: "{{ input.details }}"
+      categoryID: "{{ input.category_id }}"
+      byID: "{{ input.by_id }}"
+      ownerID: "{{ input.owner_id }}"
+      eta: "{{ input.eta }}"
+      customFields: "{{ input.custom_fields }}"
+    output: { id: text, url: text }
+  change_status:
+    label: Change a post's status
+    description: "Moves a post to open, under review, planned, in progress, complete or closed, as an admin, with a comment and an email to its voters when asked; gives the post."
+    write: true
+    method: POST
+    path: /v1/posts/change_status
+    inputs:
+      - *post_id
+      - { name: status, label: "open, under review, planned, in progress, complete or closed", required: true }
+      - { name: changer_id, label: "The admin changing it (their Canny id)", required: true }
+      - { name: notify_voters, label: "Tell the voters by email", kind: boolean }
+      - { name: comment, label: "A comment shown with the change" }
+    send:
+      apiKey: "{{ credential.api_key }}"
+      postID: "{{ input.post_id }}"
+      status: "{{ input.status }}"
+      changerID: "{{ input.changer_id }}"
+      shouldNotifyVoters: "{{ Coalesce(input.notify_voters, false) }}"
+      commentValue: "{{ input.comment }}"
+    output: *post
+  add_comment:
+    label: Comment on a post
+    description: "A comment on a post by a user (an admin, for an internal note), or a reply to another comment; gives its id."
+    write: true
+    method: POST
+    path: /v1/comments/create
+    inputs:
+      - *post_id
+      - { name: author_id, label: "The comment's author (a Canny user's id)", required: true }
+      - { name: value, label: "The comment (under 2,500 characters)", required: true }
+      - { name: internal, label: "Only for your team (the author must be an admin)", kind: boolean }
+      - { name: parent_id, label: "The comment it answers (its id)" }
+      - { name: notify_voters, label: "Let it send email notifications", kind: boolean }
+    send:
+      apiKey: "{{ credential.api_key }}"
+      postID: "{{ input.post_id }}"
+      authorID: "{{ input.author_id }}"
+      value: "{{ input.value }}"
+      internal: "{{ input.internal }}"
+      parentID: "{{ input.parent_id }}"
+      shouldNotifyVoters: "{{ input.notify_voters }}"
+    output: { id: text }
+  list_votes:
+    label: List a post's votes
+    description: "The votes on a post (or a board, or by a user), newest first, each with the voter (name, email, their id in your product), when, and its priority; up to 1,000."
+    method: POST
+    path: /v2/votes/list
+    inputs:
+      - { name: post_id, label: "Only this post's (its id)" }
+      - { name: board_id, label: "Only this board's (its id)" }
+      - { name: user_id, label: "Only this user's (their Canny id)" }
+    send:
+      apiKey: "{{ credential.api_key }}"
+      postID: "{{ input.post_id }}"
+      boardID: "{{ input.board_id }}"
+      userID: "{{ input.user_id }}"
+      limit: 100
+    items: value.items
+    page_in: body
+    next: "value.hasNextPage == true && has(value.cursor) ? {'cursor': value.cursor} : null"
+    max_pages: 10
+    output: { id: text, voter: record, by: record, board: record, post: record, created: text, votePriority: text }
+  get_user:
+    label: Get a user
+    description: "One Canny user by their Canny id, their id in your product, or their email: name, email, companies, whether they are an admin, and custom fields."
+    method: POST
+    path: /v1/users/retrieve
+    inputs:
+      - { name: id, label: "Their Canny id" }
+      - { name: user_id, label: "Their id in your product" }
+      - { name: email, label: "Their email address" }
+    send: { apiKey: "{{ credential.api_key }}", id: "{{ input.id }}", userID: "{{ input.user_id }}", email: "{{ input.email }}" }
+    output: { id: text, name: text, email: text, userID: text, isAdmin: boolean, companies: list, customFields: record, created: text, url: text }
+triggers:
+  event:
+    label: A post, vote, comment or status change
+    description: >-
+      Each event Canny's webhook sends - by default a new post (post.created) and a new vote (vote.created); others
+      when named. A run gets type, objectType, created and object: the post, vote or comment (a vote's voter and post,
+      a comment's author and post).
+    inputs:
+      - { name: events, label: "Which, separated by commas: post.created, vote.created, post.status_changed, comment.created, post.tag_added...", description: "post.created,vote.created when empty" }
+    webhook:
+      signature: { algorithm: body_token, token: "has(query.token) ? query.token : ''" }
+      secret: webhook_token
+      id: "value.type + ':' + (has(value.object) && has(value.object.id) ? value.object.id : '') + ':' + value.created"
+      only: "has(value.type) && value.type in (input.events == null ? ['post.created', 'vote.created'] : input.events.split(',').map(e, e.trim()))"
+      setup: >-
+        In Canny, Settings → API → Webhooks: add this address followed by ?token= and the credential's webhook token.
+        Canny sends every event type there; the trigger runs only for those named.

@@ -1,9 +1,103 @@
 # Security
 
-OpenDuct trusts no connection for where it comes from. Every client proves who it is on every connection, may do
-only what the access rules allow it, and is checked again when its session ends. A broker refuses to listen beyond
-the loopback address without TLS, sign-in and access rules, unless it is told in so many words to run insecurely
-(`OPENDUCT_ALLOW_INSECURE=true` - for a laptop, never for a deployment).
+OpenDuct has two doors, and each is guarded in its own way.
+
+- **The broker** (the Kafka port, `9092`) trusts no connection for where it comes from. Every client proves who it
+  is on every connection, may do only what the access rules allow it, and is checked again when its session ends. A
+  broker refuses to listen beyond the loopback address without TLS, sign-in and access rules, unless it is told in
+  so many words to run insecurely (`OPENDUCT_ALLOW_INSECURE=true`). That setting is for a laptop, and for a broker
+  whose port only its own nodes can reach: the container examples, the Helm chart and the Kubernetes manifest set
+  it, and [say what that leaves open](#the-insecure-setting-in-the-chart-and-the-manifest).
+- **The studio** (the page and its API, `5480`) is HTTP with accounts, sessions and roles. It has no TLS of its own
+  and listens on this machine alone unless it is told otherwise: [the studio](#the-studio) says what it protects
+  and what must be put in front of it.
+
+## The studio
+
+The studio is the page where workflows are built, its API, and the address webhooks, forms and chats are reached
+by. By default it listens on `127.0.0.1:5480`: this machine only.
+
+**What it does itself**
+
+| Guard | Protects against | Does not protect against |
+|---|---|---|
+| Accounts: passwords of 10 characters or more, kept as PBKDF2-HMAC-SHA256 hashes (600,000 rounds, a salt each); 10 failed sign-ins a minute from one address, then that address waits | a stolen data folder giving passwords away quickly; guessing from one address | guessing spread over many addresses; a weak password that is long enough. There is no single sign-on and no second factor yet |
+| Sessions: a signed cookie, `HttpOnly` and `SameSite=Strict`, good for 7 days; `Secure` with `--studio-secure-cookies` | a script on the page reading the cookie; another site sending it along | a cookie sent over plain HTTP, when the studio is reached without TLS |
+| A token with every change (`x-openduct-csrf`), and changes taken only as JSON | another site a signed-in person has open acting for them | - |
+| The `Host` of every request must be `localhost`, the listen address or a `--studio-host` | a site that points a name of its own at this machine (DNS rebinding) | - |
+| Roles per workspace (admin, editor, viewer), and the installation's admin | a member reading or changing another workspace, or more than their role | what an editor's workflow does with the credentials of its workspace: an editor can use them, never read them |
+| Credentials sealed with AES-256-GCM under a key in the data folder, never shown again by the API | a copy of the broker's records without the key | whoever reads the data folder: the key is there |
+| A setup token for the first account, when the studio listens beyond this machine ([below](#the-first-account)) | someone else reaching a new studio first and making themselves its admin | - |
+| Answers carry a `Content-Security-Policy` (scripts from the studio itself only, no framing; a chat's page names the sites that may frame it), `X-Content-Type-Options: nosniff` and `Referrer-Policy: no-referrer` | the page framed by another site, or made to run a script from elsewhere | - |
+
+**What it does not do**
+
+- **No TLS.** The studio speaks plain HTTP. Reached from another machine, everything - passwords, sessions,
+  credentials as they are typed, webhook bodies - crosses the network readable unless a proxy or a load balancer
+  ends TLS in front of it. Put one there, name the studio's host with `--studio-host`, and turn on
+  `--studio-secure-cookies`.
+- **No sign-on through an identity provider** (SAML, OIDC), no second factor, no SCIM: not yet.
+- **No limit on requests** beyond failed sign-ins and each webhook's own guards: a proxy in front is where to put
+  one.
+
+### The first account
+
+A studio with no account gives its admin's account to the first visit. On `127.0.0.1` that is whoever started it.
+A studio that listens on any other address - `--studio-listen 0.0.0.0:5480`, which the container image sets - can
+be reached by someone else first, so there the first account also needs a **setup token**:
+
+- OpenDuct makes one at its start and writes it to its output - the line that begins `Setup token:` (with Docker,
+  `docker logs <container>`; on Kubernetes, `kubectl logs <pod>`). It is 160 random bits, is kept in memory only,
+  and a new one is made at each start until an account exists. It is never written to the log file.
+- The first visit asks for it beside the name, the address and the password (`"setup_token"` in
+  `POST /api/setup`). Without it, or with another, the answer is 403 and no account is made; an address that keeps
+  trying waits, as for failed sign-ins.
+- Once an account exists, setup is refused whatever is sent, and no token is made or asked for again.
+- `--studio-setup-token-file <file>` (`OPENDUCT_STUDIO_SETUP_TOKEN_FILE`) gives a token of your own instead: one
+  line of 16 characters or more. It is then asked for on any address - use it for a studio on `127.0.0.1` behind a
+  proxy on the same machine, which is as reachable as one on `0.0.0.0` - and it is not written to the output.
+- The nodes of a cluster serve one studio, so each makes the same token, from the secret they share: whichever node
+  the first visit reaches takes the one any of them wrote.
+
+**Before a studio is opened to a network:** TLS in front of it; `--studio-host` and `--studio-secure-cookies` set;
+the first account made (with the setup token); and the broker's port not reachable by anyone but the nodes, or
+secured as the sections above say.
+
+### Tokens
+
+- **A workspace's API tokens** (Settings, *API tokens*): for pipelines that push, pull and promote workflows. Each
+  has a role, an end date and, if wanted, the workflows it may touch; it is shown once and kept as a hash.
+- **The installation's token** (`--installation-token-file`): lets a program of whoever runs the installation hold
+  and release runs and read usage counts ([the installation's API](studio/installation.md)). It is read from a
+  file, kept as its SHA-256, and nothing else can be done with it.
+- **A webhook's own guards** are the workflow's: [webhooks](#webhooks), below.
+
+### The insecure setting in the chart and the manifest
+
+`deploy/helm/openduct`, `deploy/kubernetes/openduct.yaml`, `deploy/compose/compose.yaml` and the `docker run` line
+in the Dockerfile start the broker with `OPENDUCT_ALLOW_INSECURE=true`. This is what that means, exactly:
+
+- The Kafka port (`9092`) takes any connection that reaches it, with no TLS, no sign-in and no access rules. (The
+  replication port, `9093`, asks every node for the cluster secret, with or without this setting.)
+- Whoever can connect to `9092` can read and write every topic - the studio's own records among them: workflows,
+  runs and their values, accounts (password hashes), and credentials (sealed; the key is in the data folder, not in
+  a topic).
+- The chart and the manifest therefore come with a `NetworkPolicy` that lets only OpenDuct's own pods reach `9092`
+  and `9093`, and anyone reach the studio's port. It holds where the cluster's network plugin enforces network
+  policies; where it does not, every pod in the cluster can reach the broker. The Compose file and the `docker
+  run` line publish `9092` on the machine's own loopback address only: for a laptop.
+
+For anything other than a laptop or a closed network, in order:
+
+1. Do not publish `9092` beyond the nodes, or secure it: TLS, sign-in and access rules as the sections below say,
+   then set `allowInsecure: false` (or drop `OPENDUCT_ALLOW_INSECURE`).
+2. Check that the cluster enforces network policies (`kubectl get networkpolicy` shows it; the plugin's own
+   documents say whether it is enforced).
+3. TLS in front of the studio, `studio.hosts` set to its real name, secure cookies on (the chart's default).
+4. Make the first account with the setup token straight after the install.
+5. Keep the data volume private: the keys that open credentials and sign sessions are in it. A data folder OpenDuct
+   makes itself is its owner's alone (mode 0700); one that was there already is left as it is, so check an older
+   one (`chmod 700`).
 
 ## TLS on the client port
 
@@ -103,6 +197,51 @@ is allowed), so a loud tenant slows itself and no one else. `throttle_time_ms` s
 again when an answer carries one. One address holds at most 1,000 connections at once.
 
 
+## Webhooks
+
+A workflow's webhook is reached by anyone who has its address, which is random. What else guards it is the
+workflow's own (see [triggers](studio/triggers.md)):
+
+| Guard | Protects against | Does not protect against |
+|---|---|---|
+| A token, or a credential (`basic`, `bearer`, `header`, `jwt`) | a caller who knows the address and not the secret | a secret that leaked: replace it |
+| `allow_from:` addresses and ranges | calls from anywhere else, whatever they hold | others behind the same address (one office's NAT, a shared cloud range); a forged address behind a proxy the installation trusts but does not control |
+| Failed sign-ins limited (10 a minute from one address, then a cool-off that doubles, up to an hour) | guessing a token or a password from one address | guessing spread over many addresses, or over the nodes of a cluster (each counts its own); a sender shut out by someone sharing its address |
+
+**The caller's address** is the connection's. Only when the connection comes from a proxy named with
+`--trusted-proxy` is a forwarded address believed (`X-Forwarded-For`, else `Forwarded`): the right-most one that is
+not a named proxy. Without that setting, a forwarded header changes nothing - so behind a load balancer, name it, or
+every call is from the load balancer's address: one list entry lets everyone in, and one guesser shuts everyone out.
+Name only proxies you run: one that passes on a header its caller wrote would let that caller claim any address.
+
+## What a workflow may reach
+
+A workflow or a pipeline reaches the internet, and nothing on the machine's own network - loopback, the private and
+shared ranges, link-local (a cloud's metadata service among them), the ranges kept for protocols and documents, and
+IPv6 addresses that carry one of those (mapped, NAT64, 6to4) - unless OpenDuct is started with
+`--allow-private-network`.
+
+| Guard | Protects against | Does not protect against |
+|---|---|---|
+| HTTP steps, apps, web pages and pipelines' web connectors: every name is resolved by OpenDuct, only its public addresses are used, and the connection goes to an address that was checked; an address in a URL and every redirect are checked too | a workflow reading what sits beside OpenDuct; a name that answers with a public address once and a private one the next time (DNS rebinding) | a service on the internet that itself forwards to your network |
+| A workflow's other steps (SQL databases, mail, SFTP and FTP, Redis and the other stores): the host is resolved, every address it has is checked, and the connection goes to one of those | the same | the same |
+| A pipeline's other connectors (PostgreSQL and MySQL changes, MQTT, Modbus, OPC UA, Kafka): the host is resolved and checked when the pipeline is started | a host that is, or names, an address on the machine's network | **DNS rebinding**: the connector resolves the name again each time it connects, so a name whose owner answers differently later can lead inside. Only a workspace's editors write pipelines. Where that matters, keep OpenDuct in a network segment that cannot reach what it must not, or give such connectors addresses, not names |
+
+## What a model is sent
+
+A request to a model leaves with the values in it that have a recognisable shape replaced by numbered placeholders -
+`[email 1]`, `[card 1]`, `[secret 1]` - and the values are put back in the answer: every AI step, agent turn, chat
+answer, retrieval and computer use, with nothing to set. It is not a promise that no personal data reaches a model:
+a person's name, a postal address, free text about someone and the contents of a file have no such shape, and go as
+they are. The values are held in memory for that one call; a step's record
+counts what was masked, by kind, and never holds a value. What is found, and what is not (names, addresses, the bytes
+of a file), is in [AI steps](ai-steps.md#what-is-masked-before-a-model-is-asked), with how to keep the rest out. An installation whose models are its own turns
+it off for every workflow with `openduct start --model-calls-unmasked`.
+
+| Guard | Protects against | Does not protect against |
+|---|---|---|
+| Placeholders for what has a shape: e-mail addresses, phone numbers, cards (Luhn), IBANs (mod 97), IP addresses, national id numbers (their checks), keys, tokens, private keys, passwords in links or beside their names | a model's service, or its logs, keeping the people and the keys a workflow handles | a name, an address, a value with no shape it knows (a password in plain words, a key of a shape not listed); what is in a file's bytes; a model told the values some other way (a tool that fetches them is answered with placeholders too, but a step that sends them anywhere else does) |
+
 ## Checking a release
 
 Every release's packages and image carry signed records, kept by GitHub: how each was built (from which commit, by
@@ -110,8 +249,8 @@ which workflow) and what is in it (bills of materials for `openduct`, `openduct-
 the [GitHub CLI](https://cli.github.com):
 
 ```sh
-gh attestation verify openduct-v0.1.0-x86_64-unknown-linux-gnu.tar.gz --repo openductile/openduct
-gh attestation verify oci://ghcr.io/openductile/openduct:v0.1.0 --repo openductile/openduct
+gh attestation verify openduct-v0.2.0-x86_64-unknown-linux-gnu.tar.gz --repo openductile/openduct
+gh attestation verify oci://ghcr.io/openductile/openduct:v0.2.0 --repo openductile/openduct
 ```
 
 A package that was changed after it was built, or built anywhere else, fails the check. The bills of materials are

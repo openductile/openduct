@@ -1,0 +1,132 @@
+format: 2
+name: Check new hires' documents in BambooHR before day one and remind them of what is missing
+description: >-
+  Every weekday morning, each person whose start date is coming up in BambooHR is checked against your list of
+  documents a new hire must upload - signed contract, ID, bank details, tax form - by the names of the files in
+  their BambooHR folders. Anyone missing something gets a short email at their personal address listing what is
+  still needed and where to upload it, at most every few days. Two working days before someone starts, HR gets one
+  email with who is still missing what. The files are matched here by your own words for each document; nothing is
+  sent to a model. Needs: a BambooHR credential called bamboohr (an API key of a user who may see employees' files
+  and home email), and a Gmail credential called gmail (the HR mailbox).
+category: HR
+trigger:
+  schedule: { every: week, on: [monday, tuesday, wednesday, thursday, friday], at: "08:00", timezone: Europe/London }
+# What a test runs on: an event as this trigger gives it.
+sample:
+  scheduled_at: "2026-12-03T08:00:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: each document a new hire must upload, with the words its file's name holds
+      # (any of them, case ignored); how often a reminder may go; where hires upload; and HR's address.
+      required: >-
+        {{ [ { doc: "Signed employment contract", words: ["contract", "offer letter"] },
+             { doc: "Passport or national ID", words: ["passport", "id card", "identity", "national id", "driving licence"] },
+             { doc: "Bank details form", words: ["bank", "direct deposit", "payroll details"] },
+             { doc: "Tax form", words: ["tax", "p45", "p46", "w-4", "starter checklist"] } ] }}
+      every_days: "{{ 3 }}"
+      upload_at: '{{ "https://harbourworks.bamboohr.com/home" }}'
+      hr: '{{ "people@harbourworks.example" }}'
+  # People whose start date is still to come are in the whole directory but not among current employees.
+  - name: everyone
+    bamboohr: { action: list_employees, credential: bamboohr, only_current: false }
+    retry: { attempts: 3, wait: 30s }
+  - name: current
+    bamboohr: { action: list_employees, credential: bamboohr, only_current: true }
+    retry: { attempts: 3, wait: 30s }
+  - name: upcoming
+    javascript:
+      state: true
+      code: |
+        const now = new Set((steps.current || []).map((e) => String(e.id)));
+        const ids = (steps.everyone || []).map((e) => String(e.id)).filter((id) => !now.has(id)).slice(0, 50);
+        return { ids, today: value.scheduled_at.slice(0, 10), reminded: (state && state.reminded) || {}, told_hr: (state && state.told_hr) || [] };
+  - where: "{{ CountRows(steps.upcoming.ids) > 0 }}"
+  - name: hires
+    for_each:
+      items: "{{ steps.upcoming.ids }}"
+      steps:
+        - name: person
+          bamboohr: { action: get_employee, credential: bamboohr, employee_id: "{{ item }}", fields: "firstName,preferredName,hireDate,homeEmail,status" }
+          retry: { attempts: 3, wait: 30s }
+        - name: folders
+          bamboohr: { action: list_employee_files, credential: bamboohr, employee_id: "{{ item }}" }
+          retry: { attempts: 3, wait: 30s }
+        - name: check
+          javascript: |
+            const p = steps.person || {};
+            const names = (steps.folders || []).flatMap((c) => (c.files || []).map((f) => ((f.name || "") + " " + (f.originalFileName || "")).toLowerCase()));
+            const missing = steps.settings.required.filter((r) => !names.some((n) => r.words.some((w) => n.includes(String(w).toLowerCase())))).map((r) => r.doc);
+            const start = String(p.hireDate || "").slice(0, 10);
+            const today = steps.upcoming.today;
+            // Working days from today to the start date.
+            let days = 0;
+            if (/^\d{4}-\d{2}-\d{2}$/.test(start)) {
+              for (let t = Date.parse(today) + 86400000; t <= Date.parse(start); t += 86400000) {
+                const d = new Date(t).getUTCDay();
+                if (d !== 0 && d !== 6) days++;
+              }
+            }
+            const last = steps.upcoming.reminded[item] || "";
+            const gap = last ? (Date.parse(today) - Date.parse(last)) / 86400000 : 999;
+            const email = String(p.homeEmail || "").trim();
+            return {
+              id: item, first: p.preferredName || p.firstName || "", start, days, missing, email,
+              remind: missing.length > 0 && start > today && /^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email) && gap >= Number(steps.settings.every_days),
+              tell_hr: missing.length > 0 && start >= today && days <= 2 && !steps.upcoming.told_hr.includes(item + "|" + start),
+            };
+        - name: chase
+          if:
+            when: "{{ steps.check.remind }}"
+            then:
+              - name: reminder
+                gmail:
+                  action: send_email
+                  credential: gmail
+                  to: "{{ steps.check.email }}"
+                  subject: '{{ "Before your first day on " & steps.check.start & ": " & CountRows(steps.check.missing) & If(CountRows(steps.check.missing) = 1, " document", " documents") & " still needed" }}'
+                  text: >-
+                    {{ "Hi " & steps.check.first & "," & Char(10) & Char(10) &
+                       "We are looking forward to your first day on " & steps.check.start & ". Before then, please upload:" & Char(10) &
+                       Concat(steps.check.missing, "- " & Value, Char(10)) & Char(10) & Char(10) &
+                       "You can upload them in BambooHR: " & steps.settings.upload_at & Char(10) &
+                       "If you have already sent them another way, or have a question, just reply to this email." & Char(10) & Char(10) &
+                       "The People team" }}
+                retry: { attempts: 3, wait: 30s }
+        # Kept beside the item: who was reminded today.
+        - name: reminded_now
+          set: { id: '{{ If(steps.check.remind, item, "") }}' }
+  - name: still_missing
+    javascript: |
+      const due = (steps.hires || []).map((h) => h.check).filter((c) => c && c.tell_hr);
+      const reminded = { ...steps.upcoming.reminded };
+      for (const h of steps.hires || []) if (h.reminded_now && h.reminded_now.id) reminded[h.reminded_now.id] = steps.upcoming.today;
+      // Forget people who have started.
+      const keep = new Set(steps.upcoming.ids);
+      for (const id of Object.keys(reminded)) if (!keep.has(id)) delete reminded[id];
+      return {
+        due: due.map((c) => ({
+          id: c.id,
+          line: c.first + " (starts " + c.start + ", BambooHR id " + c.id + "): " + c.missing.join(", ") +
+            (/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(c.email) ? " - reminded at their personal email" : " - no personal email in BambooHR, so not reminded"),
+        })),
+        reminded,
+        told_hr: [...steps.upcoming.told_hr, ...due.map((c) => c.id + "|" + c.start)].slice(-500),
+      };
+  - name: tell_hr
+    if:
+      when: "{{ CountRows(steps.still_missing.due) > 0 }}"
+      then:
+        - name: summary
+          gmail:
+            action: send_email
+            credential: gmail
+            to: "{{ steps.settings.hr }}"
+            subject: '{{ CountRows(steps.still_missing.due) & If(CountRows(steps.still_missing.due) = 1, " new hire starts", " new hires start") & " soon with documents missing" }}'
+            text: >-
+              {{ "Starting within two working days, still missing documents in BambooHR:" & Char(10) & Char(10) &
+                 Concat(steps.still_missing.due, "- " & line, Char(10)) }}
+          retry: { attempts: 3, wait: 30s }
+  - name: remember
+    state:
+      set: { reminded: "{{ steps.still_missing.reminded }}", told_hr: "{{ steps.still_missing.told_hr }}" }

@@ -1,0 +1,65 @@
+format: 2
+name: Post tomorrow's Cloudbeds arrivals to the front desk in Slack
+description: >-
+  Every afternoon, the front desk's Slack channel gets tomorrow's arrivals from Cloudbeds in one message: how many
+  reservations arrive, how many rooms and guests that is, and one line for each - the guest's name, the room (or the
+  room type when no room is assigned yet), adults and children, how many nights, where the booking came from and any
+  balance still owed. Canceled reservations and no-shows are left out. The desk can see the next day at a glance and
+  chase unpaid balances before the guests walk in. Nothing is sent to a model. Needs: a Cloudbeds credential called
+  cloudbeds (a property API key with read:reservation) and a Slack credential called slack.
+category: Operations
+trigger:
+  schedule: { every: day, at: "16:00", timezone: UTC }
+# What a test runs on: an event as this trigger gives it.
+sample:
+  scheduled_at: "2026-12-04T16:00:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the channel, the currency (with a space after it) for balances, and the property's id when the key
+      # reaches several (empty for the key's own).
+      channel: '{{ "#front-desk" }}'
+      currency: '{{ "USD " }}'
+      property_id: '{{ "" }}'
+      tomorrow: '{{ format_time(add_time(scheduled_at, 1, "days"), "%Y-%m-%d") }}'
+  - name: reservations
+    cloudbeds:
+      action: list_reservations
+      credential: cloudbeds
+      check_in_from: "{{ steps.settings.tomorrow }}"
+      check_in_to: "{{ steps.settings.tomorrow }}"
+      property_id: '{{ If(IsBlank(steps.settings.property_id), Blank(), steps.settings.property_id) }}'
+    retry: { attempts: 3, wait: 30s }
+  - name: arriving
+    set:
+      list: >-
+        {{ Sort(Filter(Coalesce(steps.reservations, []) As r, Not(r.status in ["canceled", "no_show"])) As r, Lower(Coalesce(r.guestName, ""))) }}
+  - name: counts
+    set:
+      reservations: "{{ CountRows(steps.arriving.list) }}"
+      rooms: "{{ Sum(ForAll(steps.arriving.list As r, Max(CountRows(Coalesce(r.rooms, [])), 1))) }}"
+      guests: "{{ Sum(ForAll(steps.arriving.list As r, Coalesce(Value(r.adults), 0) + Coalesce(Value(r.children), 0))) }}"
+      owed: "{{ Sum(ForAll(steps.arriving.list As r, Max(Coalesce(r.balance, 0), 0))) }}"
+      lines: >-
+        {{ Concat(steps.arriving.list As r,
+          "• " & Coalesce(r.guestName, "A guest") & " - " &
+          If(CountRows(Coalesce(r.rooms, [])) = 0, "room not chosen",
+            Concat(r.rooms As m, If(IsBlank(m.roomName), Coalesce(m.roomTypeName, "room") & " (not assigned)", Coalesce(m.roomTypeName, "") & " " & m.roomName), ", ")) &
+          " - " & Coalesce(r.adults, "0") & " adults" & If(Coalesce(Value(r.children), 0) > 0, ", " & r.children & " children", "") &
+          " - " & diff_time(parse_time(r.endDate & "T12:00:00Z"), parse_time(r.startDate & "T12:00:00Z"), "days") & " nights" &
+          If(IsBlank(r.sourceName), "", " - " & r.sourceName) &
+          If(Coalesce(r.balance, 0) > 0, " - owes " & steps.settings.currency & fixed(r.balance, 2), ""),
+          Char(10)) }}
+  - name: post
+    slack:
+      action: send
+      credential: slack
+      channel: "{{ steps.settings.channel }}"
+      text: >-
+        {{ If(steps.counts.reservations = 0,
+          "No arrivals tomorrow (" & format_time(parse_time(steps.settings.tomorrow & "T12:00:00Z"), "%A %d %B") & ").",
+          "Arrivals tomorrow, " & format_time(parse_time(steps.settings.tomorrow & "T12:00:00Z"), "%A %d %B") & ": " &
+          steps.counts.reservations & " reservations, " & steps.counts.rooms & " rooms, " & steps.counts.guests & " guests" &
+          If(steps.counts.owed > 0, " - " & steps.settings.currency & fixed(steps.counts.owed, 2) & " still owed", "") &
+          Char(10) & steps.counts.lines) }}
+    retry: { attempts: 3, wait: 30s }

@@ -1,0 +1,83 @@
+format: 2
+app: qdrant
+name: Qdrant
+category: data
+description: "The collections of your own Qdrant or Qdrant Cloud: listed, looked up and removed; every point of one read with its payload; aliases listed and moved from one collection to another."
+docs: https://api.qdrant.tech/api-reference
+base_url_field: url
+sign_in:
+  # The same credential a Qdrant vector store step signs in with.
+  - id: qdrant
+    label: Qdrant's address and an API key
+    fields:
+      - { name: url, label: "Its address, such as https://qdrant.example.com:6333" }
+      - { name: api_key, label: "An API key (none for a Qdrant that asks for none)", secret: true, optional: true }
+    headers: { api-key: "{{ credential.api_key }}" }
+error: "type(value) == map && type(value.status) == map && has(value.status.error) ? value.status.error : null"
+actions:
+  list_collections:
+    label: List collections
+    description: Every collection's name.
+    method: GET
+    path: /collections
+    items: value.result.collections
+    output: { name: text }
+  get_collection:
+    label: Look up a collection
+    description: "A collection's status, how many points it holds (about), and its vectors' size and distance (result.config.params.vectors)."
+    method: GET
+    path: "/collections/{{ input.collection }}"
+    inputs:
+      - { name: collection, label: "The collection (or an alias)", required: true }
+    result: value.result
+    output: { status: text, points_count: number, indexed_vectors_count: number, config: record, payload_schema: record }
+  read_points:
+    label: Read every point of a collection
+    description: "Each point's id and payload - without its vector unless asked - 500 a page, up to 50,000; only those a filter keeps, when given."
+    method: POST
+    path: "/collections/{{ input.collection }}/points/scroll"
+    page_in: body
+    inputs:
+      - { name: collection, label: "The collection (or an alias)", required: true }
+      - { name: filter, label: "Only the points this filter keeps (as JSON), such as {\"must\": [{\"key\": \"source\", \"match\": {\"value\": \"a.pdf\"}}]}", kind: record }
+      - { name: with_vector, label: "With each point's vector", kind: boolean }
+    send:
+      limit: 500
+      filter: "{{ input.filter }}"
+      with_payload: true
+      with_vector: '{{ If(IsBlank(input.with_vector), false, input.with_vector) }}'
+      offset: "{{ page.offset }}"
+    items: value.result.points
+    next: "value.result.next_page_offset == null ? null : {'offset': value.result.next_page_offset}"
+    max_pages: 100
+    output: { id: text, payload: record, vector: list }
+  delete_collection:
+    label: Delete a collection
+    description: Removes a collection and every point in it; result is false when there was none.
+    write: true
+    method: DELETE
+    path: "/collections/{{ input.collection }}"
+    inputs:
+      - { name: collection, label: The collection, required: true }
+    result: value.result
+  list_aliases:
+    label: List aliases
+    description: Every alias, with the collection it names.
+    method: GET
+    path: /aliases
+    items: value.result.aliases
+    output: { alias_name: text, collection_name: text }
+  move_alias:
+    label: Point an alias at a collection
+    description: "Makes an alias name the collection given, in one request: the alias is taken off the collection it named before, if any, and put on this one. Searches that use the alias go to the new collection."
+    write: true
+    method: POST
+    path: /collections/aliases
+    inputs:
+      - { name: alias, label: The alias, required: true }
+      - { name: collection, label: The collection it is to name, required: true }
+    send:
+      actions:
+        - delete_alias: { alias_name: "{{ input.alias }}" }
+        - create_alias: { collection_name: "{{ input.collection }}", alias_name: "{{ input.alias }}" }
+    result: value.result

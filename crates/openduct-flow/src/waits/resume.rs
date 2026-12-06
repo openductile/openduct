@@ -19,7 +19,7 @@ use super::{OnTimeout, Waiting, Waits, pauses};
 use crate::model::Workflow;
 use crate::run::pause::{Answer, Segment, kept_json};
 use crate::run::{Effects, Event, Outcome, RunRecord, run_with};
-use crate::runner::{Topics, iso, keep};
+use crate::runner::{iso, keep};
 
 /// A record a workflow's runner took in, as a run of it is started with.
 #[derive(Debug)]
@@ -64,7 +64,6 @@ fn meter(record: &RunRecord) {
 pub(crate) async fn launch(
     workflow: &Workflow,
     shared: &Shared,
-    topics: &Topics,
     effects: &dyn Effects,
     taken: Taken<'_>,
 ) -> Result<(), String> {
@@ -74,7 +73,7 @@ pub(crate) async fn launch(
         meter(&record);
         return keep(
             shared,
-            topics,
+            workflow,
             &taken.id,
             taken.event,
             &record,
@@ -84,7 +83,7 @@ pub(crate) async fn launch(
         .await;
     };
     if let Some(token) = resume_token(taken.event) {
-        return go_on(workflow, shared, topics, effects, &waits, &token, &taken.id).await;
+        return go_on(workflow, shared, effects, &waits, &token, &taken.id).await;
     }
     let tokens = waits.tokens(workflow, &taken.id, &BTreeMap::new(), "").await?;
     let segment = Segment::live(tokens.clone(), |t| waits.address(t), &[], None)?;
@@ -97,7 +96,7 @@ pub(crate) async fn launch(
         ms_before: 0,
         tokens,
     };
-    finish(workflow, shared, topics, &waits, part, record).await
+    finish(workflow, shared, &waits, part, record).await
 }
 
 /// What a part of a run carries over from the parts before it.
@@ -114,7 +113,6 @@ struct Part<'a> {
 async fn finish(
     workflow: &Workflow,
     shared: &Shared,
-    topics: &Topics,
     waits: &Waits,
     part: Part<'_>,
     mut record: RunRecord,
@@ -148,7 +146,7 @@ async fn finish(
     meter(&record);
     keep(
         shared,
-        topics,
+        workflow,
         &part.run,
         part.event,
         &record,
@@ -163,7 +161,6 @@ async fn finish(
 async fn go_on(
     workflow: &Workflow,
     shared: &Shared,
-    topics: &Topics,
     effects: &dyn Effects,
     waits: &Waits,
     token: &str,
@@ -200,6 +197,8 @@ async fn go_on(
             },
             steps: Vec::new(),
             ms: 0,
+            trace: None,
+            lineage: crate::lineage::Lineage::default(),
         },
     };
     let part = Part {
@@ -210,7 +209,7 @@ async fn go_on(
         ms_before: paused.ms,
         tokens,
     };
-    finish(workflow, shared, topics, waits, part, record).await?;
+    finish(workflow, shared, waits, part, record).await?;
     waits.done(token).await
 }
 
@@ -241,7 +240,7 @@ pub(crate) fn answer_of(waiting: &Waiting, claim: &Claim) -> Answer {
             }
             match waiting.kind.as_str() {
                 "approval" => {
-                    json!({ "approved": false, "decision": "timed_out", "comment": "", "timed_out": true })
+                    json!({ "approved": false, "decision": "timed_out", "comment": "", "answered_by": null, "timed_out": true })
                 }
                 _ => json!({ "timed_out": true }),
             }
@@ -256,6 +255,11 @@ pub(crate) fn answer_of(waiting: &Waiting, claim: &Claim) -> Answer {
             Json::Object(answer)
         }
     };
+    // send and wait in a messenger: what the messenger answered when the question was sent.
+    let mut result = result;
+    if let (Some(sent), Some(fields)) = (&waiting.sent, result.as_object_mut()) {
+        fields.insert("sent".to_owned(), sent.clone());
+    }
     Answer {
         step: waiting.step.clone(),
         result: Value::from_json(&result),
@@ -289,6 +293,7 @@ mod tests {
             until: 3 * 86_400_000,
             on_timeout,
             since: 0,
+            sent: None,
         }
     }
 
@@ -315,6 +320,23 @@ mod tests {
             (r["approved"].as_bool(), r["decision"].as_str()),
             (Some(false), Some("timed_out"))
         );
+    }
+
+    #[test]
+    fn what_a_messenger_answered_when_asked_is_kept_with_the_answer_and_the_timeout() {
+        let mut asked = waiting("approval", OnTimeout::Continue);
+        asked.sent = Some(json!({ "sent": true, "answer": { "ts": "1.2" } }));
+        for claim in [
+            claim_now("answer", json!({ "approved": true })),
+            Claim {
+                by: "timeout".to_owned(),
+                at: 3 * 86_400_000,
+                answer: Json::Null,
+            },
+        ] {
+            let r: Json = serde_json::from_str(&answer_of(&asked, &claim).result.to_json()).unwrap();
+            assert_eq!(r["sent"]["answer"]["ts"], "1.2");
+        }
     }
 
     #[test]

@@ -261,6 +261,8 @@ pub fn from_mcp(tools: &[ToolInfo], options: &McpOptions) -> Result<Generated, S
     }
     let docs = options.docs.clone().filter(|d| d.starts_with("https://"));
     let mut app = Map::new();
+    // Its fields are written with formulas in their braces (emit.rs).
+    app.insert("format".to_owned(), json!(2));
     app.insert("app".to_owned(), json!(options.id));
     app.insert("name".to_owned(), json!(name));
     app.insert(
@@ -320,7 +322,8 @@ pub fn from_mcp(tools: &[ToolInfo], options: &McpOptions) -> Result<Generated, S
         readme.push_str(&format!("- {n}\n"));
     }
     readme.push_str(&format!(
-        "\n## Tested\n\nRecorded calls made from the tools' schemas (`tests/`). Not run against the live server.\n\n```sh\n\
+        "\n## Tested\n\nNot run against a live account; tested against recorded exchanges.\n\nRecorded calls made from \
+         the tools' schemas (`tests/`).\n\n```sh\n\
          openduct app check apps/{id}\nopenduct app test apps/{id}\n```\n",
         id = options.id
     ));

@@ -32,10 +32,19 @@ pub(super) fn text(t: &str) -> String {
         .replace('\u{85}', "\\u0085")
 }
 
+/// A field's text as an app's definition holds it (`format: 2`): what is put in its `{{ }}` while the app is being
+/// made is written as the formula it means, blank exactly when it would have been.
+fn as_formula(field: &str) -> String {
+    match openduct_expr::formula::from_cel::field_as(field, true) {
+        Ok(Some(converted)) => converted.field,
+        _ => field.to_owned(),
+    }
+}
+
 /// A value on one line.
 pub(super) fn flow(v: &Json) -> String {
     match v {
-        Json::String(s) => text(s),
+        Json::String(s) => text(&as_formula(s)),
         Json::Array(items) => format!("[{}]", items.iter().map(flow).collect::<Vec<_>>().join(", ")),
         Json::Object(fields) if fields.is_empty() => "{}".to_owned(),
         Json::Object(fields) => format!(
@@ -125,5 +134,27 @@ mod tests {
         assert!(yaml.contains("\"yes\": \"no\""), "{yaml}");
         let back = crate::yaml::to_json(&yaml).unwrap();
         assert_eq!(back, v, "{yaml}");
+    }
+
+    #[test]
+    fn what_is_put_in_a_fields_braces_is_written_as_its_formula() {
+        let v = json!({ "actions": { "get": {
+            "path": "/orders/{{ input.id }}",
+            "headers": { "Authorization": "Bearer {{ credential.token }}" },
+            "send": { "note": "{{ input.note }}", "tags": "{{ input.tags.split(',') }}" },
+        } } });
+        let back = crate::yaml::to_json(&file(&v, &[])).unwrap();
+        let action = &back["actions"]["get"];
+        assert_eq!(action["path"], "/orders/{{ input.id }}");
+        assert_eq!(
+            action["headers"]["Authorization"],
+            "Bearer {{ credential.token }}"
+        );
+        assert_eq!(action["send"]["note"], "{{ input.note }}");
+        // Worked out from a value: blank exactly when the value is.
+        assert_eq!(
+            action["send"]["tags"],
+            r#"{{ If(IsBlank(input.tags), Blank(), Split(input.tags, ",")) }}"#
+        );
     }
 }

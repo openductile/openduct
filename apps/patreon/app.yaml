@@ -1,0 +1,135 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Patreon: written by hand from Patreon's API documentation (https://docs.patreon.com, read 2026-12-04): APIv2's OAuth
+# (www.patreon.com/oauth2/authorize, /api/oauth2/token, the scopes), the creator's access token, GET
+# /api/oauth2/v2/campaigns, /campaigns/{id}/members and /members/{id} (fields[...] and include asked for each, cursor
+# pages in meta.pagination.cursors.next), and its Webhooks API (POST and DELETE /api/oauth2/v2/webhooks; X-Patreon-Event
+# names the trigger). Patreon signs deliveries with HMAC-MD5, which OpenDuct does not check: the address registered
+# carries a token of the workflow's own instead.
+format: 2
+app: patreon
+name: Patreon
+category: commerce
+description: "A creator's Patreon: campaigns and their tiers, members with what they pay and which tier they are in, and a run for each new member, pledge or post."
+docs: https://docs.patreon.com
+hosts: [www.patreon.com]
+base_url: https://www.patreon.com/api/oauth2/v2
+sign_in:
+  - id: patreon
+    label: Sign in with Patreon
+    oauth2:
+      authorize: https://www.patreon.com/oauth2/authorize
+      token: https://www.patreon.com/api/oauth2/token
+      scopes: [identity, campaigns, campaigns.members, "campaigns.members[email]", w:campaigns.webhook]
+    headers: { Authorization: "Bearer {{ credential.access_token }}" }
+  - id: patreon_creator_token
+    label: "The creator's access token (your own campaign)"
+    fields:
+      - { name: token, label: "The Creator's Access Token (patreon.com/portal → My Clients)", secret: true }
+    headers: { Authorization: "Bearer {{ credential.token }}" }
+# Patreon answers a refusal with JSON:API errors.
+error: >-
+  status < 400 ? null
+  : (has(value.errors) && size(value.errors) > 0
+    ? value.errors.map(e, has(e.detail) && e.detail != null ? e.detail : (has(e.title) ? e.title : string(e.code_name))).join('; ')
+    : null)
+actions:
+  list_campaigns:
+    label: List your campaigns
+    description: "The campaigns of the person signed in - usually one - with their name, patron count and address, and each tier's title and price."
+    method: GET
+    path: /campaigns
+    query:
+      include: tiers
+      "fields[campaign]": "creation_name,patron_count,url,vanity,is_monthly,published_at,summary"
+      "fields[tier]": "title,amount_cents,patron_count,published,discord_role_ids"
+    items: >-
+      value.data.map(c, {'id': c.id, 'name': has(c.attributes.creation_name) ? c.attributes.creation_name : '',
+      'patron_count': has(c.attributes.patron_count) ? c.attributes.patron_count : 0,
+      'url': has(c.attributes.url) ? c.attributes.url : '',
+      'tiers': has(value.included) ? value.included.filter(i, i.type == 'tier'
+        && c.relationships.tiers.data.exists(t, t.id == i.id)).map(i, {'id': i.id, 'title': i.attributes.title,
+        'amount_cents': i.attributes.amount_cents}) : []})
+    output: { id: text, name: text, patron_count: number, url: text, tiers: list }
+  list_members:
+    label: List a campaign's members
+    description: "Every member of a campaign - paying or free - with their name, email, status, what they pay now, what they have paid in all, when they last paid and their tiers, every page."
+    method: GET
+    path: "/campaigns/{{ input.campaign_id }}/members"
+    inputs:
+      - { name: campaign_id, label: "The campaign's id", required: true }
+    query: &member_query
+      include: "currently_entitled_tiers,user"
+      "fields[member]": "full_name,email,patron_status,last_charge_date,last_charge_status,currently_entitled_amount_cents,campaign_lifetime_support_cents,pledge_relationship_start,next_charge_date,is_free_trial"
+      "fields[tier]": "title,amount_cents,discord_role_ids"
+      "page[count]": "500"
+    items: &members >-
+      value.data.map(m, {'id': m.id, 'full_name': has(m.attributes.full_name) ? m.attributes.full_name : '',
+      'email': has(m.attributes.email) ? m.attributes.email : '',
+      'patron_status': has(m.attributes.patron_status) ? m.attributes.patron_status : null,
+      'currently_entitled_amount_cents': has(m.attributes.currently_entitled_amount_cents) ? m.attributes.currently_entitled_amount_cents : 0,
+      'campaign_lifetime_support_cents': has(m.attributes.campaign_lifetime_support_cents) && m.attributes.campaign_lifetime_support_cents != null ? m.attributes.campaign_lifetime_support_cents : 0,
+      'last_charge_date': has(m.attributes.last_charge_date) ? m.attributes.last_charge_date : null,
+      'last_charge_status': has(m.attributes.last_charge_status) ? m.attributes.last_charge_status : null,
+      'pledge_relationship_start': has(m.attributes.pledge_relationship_start) ? m.attributes.pledge_relationship_start : null,
+      'user_id': has(m.relationships.user) ? m.relationships.user.data.id : '',
+      'tiers': has(value.included) && has(m.relationships.currently_entitled_tiers) ? value.included.filter(i, i.type == 'tier'
+        && m.relationships.currently_entitled_tiers.data.exists(t, t.id == i.id)).map(i, {'id': i.id,
+        'title': i.attributes.title, 'amount_cents': i.attributes.amount_cents}) : []})
+    next: "has(value.meta.pagination.cursors) && value.meta.pagination.cursors.next != null ? {'page[cursor]': value.meta.pagination.cursors.next} : null"
+    max_pages: 20
+    output: &member { id: text, full_name: text, email: text, patron_status: text, currently_entitled_amount_cents: number, campaign_lifetime_support_cents: number, last_charge_date: text, last_charge_status: text, pledge_relationship_start: text, user_id: text, tiers: list }
+  get_member:
+    label: Get a member
+    description: "One member, by their member id (not their user id): name, email, status, what they pay, when they last paid and their tiers."
+    method: GET
+    path: "/members/{{ input.member_id }}"
+    inputs:
+      - { name: member_id, label: "The member's id (a long id with dashes)", required: true }
+    query:
+      include: "currently_entitled_tiers,user"
+      "fields[member]": "full_name,email,patron_status,last_charge_date,last_charge_status,currently_entitled_amount_cents,campaign_lifetime_support_cents,pledge_relationship_start,next_charge_date,is_free_trial"
+      "fields[tier]": "title,amount_cents,discord_role_ids"
+    result: >-
+      [value.data].map(m, {'id': m.id, 'full_name': has(m.attributes.full_name) ? m.attributes.full_name : '',
+      'email': has(m.attributes.email) ? m.attributes.email : '',
+      'patron_status': has(m.attributes.patron_status) ? m.attributes.patron_status : null,
+      'currently_entitled_amount_cents': has(m.attributes.currently_entitled_amount_cents) ? m.attributes.currently_entitled_amount_cents : 0,
+      'campaign_lifetime_support_cents': has(m.attributes.campaign_lifetime_support_cents) && m.attributes.campaign_lifetime_support_cents != null ? m.attributes.campaign_lifetime_support_cents : 0,
+      'last_charge_date': has(m.attributes.last_charge_date) ? m.attributes.last_charge_date : null,
+      'last_charge_status': has(m.attributes.last_charge_status) ? m.attributes.last_charge_status : null,
+      'pledge_relationship_start': has(m.attributes.pledge_relationship_start) ? m.attributes.pledge_relationship_start : null,
+      'user_id': has(m.relationships.user) ? m.relationships.user.data.id : '',
+      'tiers': has(value.included) && has(m.relationships.currently_entitled_tiers) ? value.included.filter(i, i.type == 'tier'
+        && m.relationships.currently_entitled_tiers.data.exists(t, t.id == i.id)).map(i, {'id': i.id,
+        'title': i.attributes.title, 'amount_cents': i.attributes.amount_cents}) : []})[0]
+    output: *member
+triggers:
+  member_event:
+    label: "A member or post event"
+    description: "Each new member, change of membership, pledge started, changed or ended, or post published, as Patreon sends it: the event's name and the member (or post). Turning the workflow on registers its address with Patreon; turning it off removes it."
+    inputs:
+      - { name: campaign_id, label: "The campaign's id", required: true }
+      - { name: events, label: "Which, separated by commas: members:create, members:update, members:delete, members:pledge:create, members:pledge:update, members:pledge:delete, posts:publish, posts:update, posts:delete", required: true }
+    webhook:
+      # Patreon signs with HMAC-MD5; the address it was given carries a token of this workflow's own, which must match.
+      signature: { algorithm: body_token, token: "has(query.token) ? query.token : ''" }
+      secret: webhook_secret
+      only: "'x-patreon-event' in headers && headers['x-patreon-event'] in input.events.split(',')"
+      event: >-
+        {'event': headers['x-patreon-event'], 'id': value.data.id, 'type': value.data.type,
+        'attributes': value.data.attributes, 'relationships': has(value.data.relationships) ? value.data.relationships : {}}
+      register:
+        - method: POST
+          path: /webhooks
+          send:
+            data:
+              type: webhook
+              attributes:
+                triggers: '{{ ForAll(Split(input.events, ",") As e, TrimEnds(e)) }}'
+                uri: '{{ input.address & "?token=" & input.secret }}'
+              relationships:
+                campaign: { data: { type: campaign, id: "{{ input.campaign_id }}" } }
+      keep: { webhook_secret: input.secret, webhook_id: value.data.id }
+      unregister:
+        - { method: DELETE, path: "/webhooks/{{ input.registered.webhook_id }}" }

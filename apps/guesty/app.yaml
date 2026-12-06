@@ -1,0 +1,121 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Guesty: written by hand from Guesty's Open API documentation, https://open-api-docs.guesty.com (read 2026-12-04):
+# Authentication (client credentials at https://open-api.guesty.com/oauth2/token, scope open-api, a token lasts 24
+# hours and at most five are made a day), Search Reservations (GET /v1/reservations-v3/search, bracket filters, skip
+# and limit, pagination.hasMore), Retrieve Reservations (GET /v1/reservations-v3), Get guest by id
+# (GET /v1/guests-crud/{guestId}), Get a listing (GET /v1/listings/{id}), and Post msg (POST
+# /v1/communication/conversations/{conversationId}/send-message). Labels and descriptions are our own words.
+format: 2
+app: guesty
+name: Guesty
+category: property management
+description: "Reservations, guests and listings in Guesty, the short-term rental software: found by dates and status, read, and guests messaged in their conversation - with a new reservation as it comes."
+docs: https://open-api-docs.guesty.com/reference/get-started
+hosts: [open-api.guesty.com]
+base_url: https://open-api.guesty.com/v1
+sign_in:
+  - id: guesty
+    label: "An Open API client ID and secret"
+    fields:
+      - { name: client_id, label: "The client ID (Guesty: Integrations → Developer tools → OAuth applications)" }
+      - { name: client_secret, label: "The client secret", secret: true }
+    oauth2: { grant: client_credentials, token: "https://open-api.guesty.com/oauth2/token", scopes: [open-api] }
+    headers: { Authorization: "Bearer {{ credential.access_token }}" }
+error: >-
+  status < 400 ? null
+  : (type(value) == map && has(value.message) && value.message != null ? string(value.message)
+    : (type(value) == map && has(value.error) && type(value.error) == map && has(value.error.message) ? string(value.error.message) : null))
+actions:
+  search_reservations:
+    label: Find reservations
+    description: "Reservations by check-in or check-out date (the listing's own dates), status, listing, channel or when they were made or changed - each with its dates, guest, listing, notes and confirmation code; up to 1,000."
+    method: GET
+    path: /reservations-v3/search
+    inputs:
+      - { name: check_in_from, label: "Checking in on or after (such as 2026-12-05)" }
+      - { name: check_in_before, label: "Checking in before (such as 2026-12-06)" }
+      - { name: check_out_from, label: "Checking out on or after" }
+      - { name: check_out_until, label: "Checking out on or before" }
+      - { name: status, label: "Of these statuses, with commas (confirmed, reserved, canceled, checked_in, ...)" }
+      - { name: listing_id, label: "At this listing (its id)" }
+      - { name: source, label: "From these channels, with commas (airbnb, booking.com, manual, ...)" }
+      - { name: created_since, label: "Made on or after (such as 2026-12-01T00:00:00Z)" }
+      - { name: changed_since, label: "Changed on or after (such as 2026-12-01T00:00:00Z)" }
+      - { name: sort, label: "Sorted by: checkIn, checkOut, createdAt or lastUpdatedAt (a - before it for the latest first)" }
+    query:
+      "filter[checkIn][gte]": "{{ input.check_in_from }}"
+      "filter[checkIn][lt]": "{{ input.check_in_before }}"
+      "filter[checkOut][gte]": "{{ input.check_out_from }}"
+      "filter[checkOut][lte]": "{{ input.check_out_until }}"
+      "filter[status]": "{{ input.status }}"
+      "filter[listingId]": "{{ input.listing_id }}"
+      "filter[source]": "{{ input.source }}"
+      "filter[createdAt][gte]": "{{ input.created_since }}"
+      "filter[lastUpdatedAt][gte]": "{{ input.changed_since }}"
+      sort: "{{ input.sort }}"
+      limit: "100"
+    items: value.results
+    next: "has(value.pagination) && value.pagination.hasMore ? {'skip': string(int(value.pagination.skip) + size(value.results))} : null"
+    max_pages: 10
+    output: &found { reservationId: text, confirmationCode: text, status: text, guestId: text, checkIn: text, checkOut: text, checkInDateLocalized: text, checkOutDateLocalized: text, source: text, channel: text, createdAt: text, lastUpdatedAt: text, notes: record, stay: list, guestStay: record }
+  get_reservation:
+    label: Get a reservation
+    description: "One reservation in full: its stay (listing, dates, guests), status, the booker and guests, the channel, the guest's conversation, key code, special requests and notes."
+    method: GET
+    path: /reservations-v3
+    inputs:
+      - { name: reservation_id, label: "The reservation's id", required: true }
+    query: { reservationIds: "{{ input.reservation_id }}" }
+    result: "type(value) == list && size(value) > 0 ? value[0] : null"
+    output: { _id: text, confirmationCode: text, status: text, stay: list, bookerId: text, guests: list, platform: text, source: text, conversationId: text, keyCode: text, specialRequests: text, notes: record, confirmedAt: text, createdAt: text }
+  get_guest:
+    label: Get a guest
+    description: "A guest's name, email addresses, phone numbers, preferred language and whether they have stayed before."
+    method: GET
+    path: "/guests-crud/{{ input.guest_id }}"
+    inputs:
+      - { name: guest_id, label: "The guest's id", required: true }
+    query: { fields: "firstName lastName fullName email emails phone phones preferredLanguage returningGuest" }
+    output: { _id: text, firstName: text, lastName: text, fullName: text, email: text, emails: list, phone: text, phones: list, preferredLanguage: text, returningGuest: boolean }
+  get_listing:
+    label: Get a listing
+    description: "A listing's title, nickname, address, time zone, check-in and check-out times, how guests get in (and the notes on it), bedrooms and how many it sleeps."
+    method: GET
+    path: "/listings/{{ input.listing_id }}"
+    inputs:
+      - { name: listing_id, label: "The listing's id", required: true }
+    query: { fields: "title nickname address timezone defaultCheckInTime defaultCheckOutTime checkInInstructions bedrooms accommodates active" }
+    output: { _id: text, title: text, nickname: text, address: record, timezone: text, defaultCheckInTime: text, defaultCheckOutTime: text, checkInInstructions: record, bedrooms: number, accommodates: number, active: boolean }
+  send_message:
+    label: Message a guest
+    description: "A message in a reservation's guest conversation, sent by email, SMS, WhatsApp or through the booking channel (platform), or kept as a note."
+    write: true
+    method: POST
+    path: "/communication/conversations/{{ input.conversation_id }}/send-message"
+    inputs:
+      - { name: conversation_id, label: "The conversation's id (a reservation's conversationId)", required: true }
+      - { name: body, label: The message, required: true }
+      - { name: via, label: "How: platform (the booking channel), email, sms, whatsapp or note", required: true }
+      - { name: to, label: "Send to (email addresses or phone numbers; the guest's when empty)", kind: list }
+    send:
+      module:
+        type: "{{ input.via }}"
+        to: "{{ If(IsBlank(input.to), Blank(), input.to) }}"
+      body: "{{ input.body }}"
+    result: value.data
+    output: { _id: text, conversationId: text, body: text, module: record, createdAt: text }
+triggers:
+  new_reservation:
+    label: A new reservation
+    description: "Each reservation made since the last look (of the statuses named, when they are), asked for every few minutes."
+    inputs:
+      - { name: status, label: "Only these statuses, with commas (such as confirmed)" }
+    poll:
+      method: GET
+      path: /reservations-v3/search
+      query: { sort: "-createdAt", limit: "100", "filter[status]": "{{ input.status }}" }
+      items: value.results
+      id: item.reservationId
+      newest_first: true
+      every: 5m

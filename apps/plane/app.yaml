@@ -1,0 +1,124 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Plane: written by hand from Plane's API reference (https://developers.plane.so/api-reference, read 2026-12-04):
+# List projects, List labels, List work items, Create a work item and Add a comment, under
+# /api/v1/workspaces/{workspace_slug}/.
+format: 2
+app: plane
+name: Plane
+category: productivity
+description: Projects, work items, labels and comments in Plane - Plane Cloud or your own server.
+docs: https://developers.plane.so/api-reference
+hosts: [api.plane.so]
+base_url: https://api.plane.so
+base_url_field: base_url
+sign_in:
+  - id: plane
+    label: An API key
+    fields:
+      - { name: api_key, label: "An API key (Profile settings, Personal access tokens)", secret: true }
+      - { name: base_url, label: "Your own server's address, such as https://plane.example.com (empty for Plane Cloud)", optional: true }
+    headers:
+      X-API-Key: "{{ credential.api_key }}"
+# Plane says what went wrong in error or detail, or field by field.
+error: >-
+  status < 400 ? null
+  : (type(value) == map && 'error' in value ? string(value.error)
+  : (type(value) == map && 'detail' in value ? string(value.detail)
+  : (type(value) == map && size(value) > 0 ? 'Plane refused it: ' + value.map(k, k + ' ' + (type(value[k]) == list && size(value[k]) > 0 ? string(value[k][0]) : string(value[k]))).join('; ') : null)))
+default_action: create_work_item
+actions:
+  list_projects:
+    label: List projects
+    description: The workspace's projects, each with its id and its short identifier (WEB, for WEB-42); every page.
+    method: GET
+    path: "/api/v1/workspaces/{{ input.workspace }}/projects/"
+    inputs:
+      - &workspace { name: workspace, label: "The workspace's slug (in its address: app.plane.so/<slug>/)", required: true }
+    query: { per_page: "100" }
+    items: value.results
+    next: "has(value.next_page_results) && value.next_page_results == true ? {'cursor': value.next_cursor} : null"
+    output: { id: text, name: text, identifier: text }
+  list_labels:
+    label: List labels
+    description: A project's labels, each with its id, name and colour; every page.
+    method: GET
+    path: "/api/v1/workspaces/{{ input.workspace }}/projects/{{ input.project_id }}/labels/"
+    inputs:
+      - *workspace
+      - &project { name: project_id, label: "The project's id", required: true }
+    query: { per_page: "100" }
+    items: value.results
+    next: "has(value.next_page_results) && value.next_page_results == true ? {'cursor': value.next_cursor} : null"
+    output: { id: text, name: text, color: text }
+  list_work_items:
+    label: List work items
+    description: >-
+      A project's work items, newest first unless ordered otherwise - or the one another system knows by its id
+      (external_id and external_source); every page.
+    method: GET
+    path: "/api/v1/workspaces/{{ input.workspace }}/projects/{{ input.project_id }}/work-items/"
+    inputs:
+      - *workspace
+      - *project
+      - { name: external_id, label: "The id another system gave it" }
+      - { name: external_source, label: "That system's name (typeform, github ...)" }
+      - { name: order_by, label: "Ordered by this field (-created_at for the newest first)" }
+    query:
+      per_page: "100"
+      external_id: "{{ input.external_id }}"
+      external_source: "{{ input.external_source }}"
+      order_by: "{{ input.order_by }}"
+    items: value.results
+    next: "has(value.next_page_results) && value.next_page_results == true ? {'cursor': value.next_cursor} : null"
+    max_pages: 20
+    output: { id: text, name: text, sequence_id: number, priority: text, state: record, labels: list, created_at: text }
+  create_work_item:
+    label: Create a work item
+    description: >-
+      A work item in a project - its name, a description (HTML), a priority, labels, state and assignees by their
+      ids, dates - and, for one that comes from another system, that system's id for it.
+    write: true
+    method: POST
+    path: "/api/v1/workspaces/{{ input.workspace }}/projects/{{ input.project_id }}/work-items/"
+    inputs:
+      - *workspace
+      - *project
+      - { name: name, label: The title, required: true }
+      - { name: description_html, label: "The description, as HTML (<p>...</p>)" }
+      - { name: priority, label: "urgent, high, medium, low or none" }
+      - { name: labels, label: "Labels' ids", kind: list }
+      - { name: state, label: "A state's id" }
+      - { name: assignees, label: "People's ids", kind: list }
+      - { name: start_date, label: "Starts on (2026-12-08)" }
+      - { name: target_date, label: "Due on (2026-12-19)" }
+      - { name: external_id, label: "The id another system gave it" }
+      - { name: external_source, label: "That system's name" }
+    send:
+      name: "{{ input.name }}"
+      description_html: "{{ input.description_html }}"
+      priority: "{{ input.priority }}"
+      labels: "{{ input.labels }}"
+      state: "{{ input.state }}"
+      assignees: "{{ input.assignees }}"
+      start_date: "{{ input.start_date }}"
+      target_date: "{{ input.target_date }}"
+      external_id: "{{ input.external_id }}"
+      external_source: "{{ input.external_source }}"
+    output: { id: text, name: text, sequence_id: number, priority: text, labels: list, created_at: text }
+  add_comment:
+    label: Add a comment
+    description: A comment on a work item, as HTML - for the team only (INTERNAL, the default) or EXTERNAL.
+    write: true
+    method: POST
+    path: "/api/v1/workspaces/{{ input.workspace }}/projects/{{ input.project_id }}/work-items/{{ input.work_item_id }}/comments/"
+    inputs:
+      - *workspace
+      - *project
+      - { name: work_item_id, label: "The work item's id", required: true }
+      - { name: comment_html, label: "The comment, as HTML", required: true }
+      - { name: access, label: "INTERNAL or EXTERNAL" }
+    send:
+      comment_html: "{{ input.comment_html }}"
+      access: "{{ input.access }}"
+    output: { id: text, comment_html: text, created_at: text }

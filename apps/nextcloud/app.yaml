@@ -4,6 +4,7 @@
 # apps/files_sharing/openapi.json, apps/provisioning_api/openapi-full.json, core/openapi.json; nextcloud/spreed at
 # aa0cecdc7319: openapi.json - all AGPL-3.0-or-later) and its WebDAV reference
 # (https://docs.nextcloud.com/server/latest/developer_manual/client_apis/WebDAV/basic.html), read 2026-11-27.
+format: 2
 app: nextcloud
 name: Nextcloud
 category: storage
@@ -45,7 +46,7 @@ actions:
       - { name: label, label: "A label for the link" }
     send:
       path: "{{ input.path }}"
-      shareType: "{{ has(input.share_type) && input.share_type != null ? int(input.share_type) : 3 }}"
+      shareType: "{{ If(And(Not(IsMissing(input.share_type)), (input.share_type <> Blank())), If(IsBlank(input.share_type), Blank(), Value(input.share_type)), 3) }}"
       shareWith: "{{ input.share_with }}"
       permissions: "{{ input.permissions }}"
       password: "{{ input.password }}"
@@ -153,6 +154,23 @@ actions:
     path: "/remote.php/dav/files/{{ credential.username }}/{{ input.path }}"
     inputs:
       - { name: path, label: "The file, from the top of your files: Reports/2026-11.csv", required: true }
+  # PUT with the file's bytes as the body, from the same WebDAV page (read again 2026-12-04): 201 when made, 204
+  # when it took an older one's place.
+  upload_file:
+    label: "Save a file"
+    description: "A run's file - or text given as content - saved in your files at the path given, in a folder that is there already; a file of the same name is replaced."
+    write: true
+    method: PUT
+    # Each part of the path URL-encoded (spaces in a file's name), its slashes kept.
+    path: "/remote.php/dav/files/{{ credential.username }}/{{ Substitute(url_encode(input.path), \"%2F\", \"/\") }}"
+    body: raw
+    inputs:
+      - { name: path, label: "Where, from the top of your files, with its name: Contracts/2026/lease.pdf", required: true }
+      - { name: file, label: "The file (a run's, from an earlier step)", kind: record }
+      - { name: content, label: "Or the text it holds" }
+    send: "{{ If(And(Not(IsMissing(input.file)), (input.file <> Blank())), input.file, input.content) }}"
+    result: "{'saved': status < 300, 'replaced': status == 204}"
+    output: { saved: boolean, replaced: boolean }
   delete_file:
     label: "Remove a file or folder"
     description: "Moves a file or folder (and all in it) to the trash."
@@ -330,6 +348,18 @@ actions:
       lastActivity: number
       lastMessage: record
 triggers:
+  new_share:
+    label: A new share
+    description: >-
+      Each share the signed-in user makes - a public link, to a person by email, to a user, a group or another
+      server - asked for every few minutes: what is shared (path, file or folder), with whom, its link, permissions,
+      expiry and note.
+    poll:
+      method: GET
+      path: /ocs/v2.php/apps/files_sharing/api/v1/shares
+      items: value.ocs.data
+      id: string(item.id)
+      every: 5m
   new_talk_message:
     label: A new message in Talk
     description: Each message posted to a Talk conversation (not the conversation's own notices), asked for every few minutes.

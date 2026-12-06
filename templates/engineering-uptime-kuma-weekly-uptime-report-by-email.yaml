@@ -1,0 +1,59 @@
+format: 2
+name: Email a weekly uptime report from Uptime Kuma
+description: >-
+  Every Monday morning you get one email with last week's uptime for each site and service Uptime Kuma watches -
+  "Shop: 99.82%", "Mail server: 97.10%" - the worst first, those under your target marked, and the average across
+  all of them in the subject line. It is the figure customers and managers ask about, without logging in to the
+  dashboard. Uptime Kuma gives each figure from the monitor's badge, which it makes only for monitors on a published
+  status page: one that is not on a page shows as "not published". Nothing is sent to a model. Needs: an Uptime Kuma
+  credential called uptime_kuma (its address), and a Gmail credential called gmail.
+category: Engineering
+trigger:
+  schedule: { every: week, on: [monday], at: "08:00", timezone: Europe/Berlin }
+# What a test runs on: an event as this trigger gives it.
+sample:
+  scheduled_at: "2026-12-07T07:00:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: each monitor's id (the number in its address in Uptime Kuma) and name, the uptime
+      # you aim for, in percent, and who gets the report.
+      monitors: '{{ [{id: 1, name: "Shop"}, {id: 2, name: "Mail server"}, {id: 3, name: "Booking page"}] }}'
+      target: "{{ 99.5 }}"
+      to: '{{ "ops@shop.example" }}'
+  - name: monitors
+    for_each:
+      items: "{{ steps.settings.monitors }}"
+      steps:
+        - name: uptime
+          uptime_kuma: { action: read_badge, credential: uptime_kuma, monitor_id: "{{ item.id }}", badge: uptime, hours: 168 }
+          retry: { attempts: 3, wait: 30s }
+          on_error: continue
+        - name: line
+          set:
+            name: "{{ item.name }}"
+            percent: "{{ steps.uptime.number }}"
+  - name: report
+    set:
+      lines: "{{ map(steps.monitors, m -> m.line) }}"
+      measured: "{{ filter(map(steps.monitors, m -> m.line), l -> Not(IsBlank(l.percent))) }}"
+  - name: summary
+    set:
+      average: '{{ If(CountRows(steps.report.measured) = 0, Blank(), round(avg(steps.report.measured, l -> l.percent), 2)) }}'
+      text: >-
+        {{ join(map(Sort(steps.report.lines, If(IsBlank(percent), 1000, percent)), l ->
+             l.name & ": " & If(IsBlank(l.percent), "not published",
+               fixed(l.percent, 2) & "%" & If(l.percent < steps.settings.target, "  <- under " & fixed(steps.settings.target, 2) & "%", ""))),
+           Char(10)) }}
+  - name: email
+    gmail:
+      action: send_email
+      credential: gmail
+      to: "{{ steps.settings.to }}"
+      subject: >-
+        {{ "Uptime last week: " & If(IsBlank(steps.summary.average), "no figures", fixed(steps.summary.average, 2) & "% on average") &
+           " (" & format_time(add_time(Now(), -7, "days"), "%d %b") & " - " & format_time(Now(), "%d %b") & ")" }}
+      text: >-
+        {{ "Uptime over the last 7 days, worst first:" & Char(10) & Char(10) & steps.summary.text & Char(10) & Char(10) &
+           "Target: " & fixed(steps.settings.target, 2) & "%. Figures from Uptime Kuma's badges." }}
+    retry: { attempts: 3, wait: 30s }

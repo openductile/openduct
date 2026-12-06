@@ -1,0 +1,76 @@
+format: 2
+name: Chargers along tomorrow's route, from Open Charge Map
+description: >-
+  A driver - or the office for a driver - fills in a short form with where the trip starts and ends and the fastest
+  charging the van can take. Google Maps works out the route, Open Charge Map finds the charging sites within a few
+  kilometres of it, and the five working sites closest to the road with at least that power are emailed from your
+  Gmail: each with its name and address, its strongest connectors and their power, how far off the route it is, the
+  price when known, the network, and a link that opens it in Google Maps. Long electric trips are planned the evening
+  before, not at 10% battery on a hard shoulder. Nothing is sent to a model. Needs: a Google Maps credential called
+  google_maps, an Open Charge Map credential called open_charge_map, and a Gmail credential called gmail.
+category: Operations
+trigger:
+  form:
+    title: Chargers along a route
+    fields:
+      - { name: start, label: "Leaving from", type: text, required: true, max_length: 200, placeholder: "4 Quay Street, Hillford" }
+      - { name: finish, label: "Going to", type: text, required: true, max_length: 200 }
+      - { name: min_kw, label: "Charging power at least (kW)", type: dropdown, required: true, options: ["22", "50", "100", "150"] }
+      - { name: email, label: "Send the list to", type: email, required: true }
+    thanks: Thank you - the chargers along the way are on their way to your inbox.
+# What a test runs on: an answer as the form gives it.
+sample:
+  start: 4 Quay Street, Hillford
+  finish: 20 Market Square, Eastbury
+  min_kw: "50"
+  email: bo@vans.example
+steps:
+  - name: settings
+    set:
+      # Change these to your own: how far from the road a charger may be, in km, and how many to send.
+      off_route_km: "{{ 5 }}"
+      how_many: "{{ 5 }}"
+  - name: route
+    google_maps: { action: route, credential: google_maps, origin: "{{ start }}", destination: "{{ finish }}" }
+    retry: { attempts: 3, wait: 30s }
+  - where: '{{ Not(IsBlank(steps.route.polyline)) }}'
+  - name: sites
+    open_charge_map:
+      action: find_chargers
+      credential: open_charge_map
+      along_route: "{{ steps.route.polyline }}"
+      distance: "{{ steps.settings.off_route_km }}"
+      distance_unit: km
+      max: 200
+    retry: { attempts: 3, wait: 30s }
+  - name: picked
+    set:
+      list: >-
+        {{ FirstN(Sort(Filter(Coalesce(steps.sites, []) As c,
+          And(c.operational <> false, Coalesce(c.max_power_kw, 0) >= Value(min_kw))) As c, c.distance), steps.settings.how_many) }}
+  - name: message
+    set:
+      text: >-
+        {{ "The route from " & start & " to " & finish & " is " & Text(steps.route.distance_km, "0") & " km, about " &
+          Text(steps.route.duration_minutes, "0") & " minutes of driving." & Char(10) & Char(10) &
+          If(CountRows(steps.picked.list) = 0,
+            "No working charger of " & min_kw & " kW or more was found within " & steps.settings.off_route_km & " km of the route.",
+            "Chargers of " & min_kw & " kW or more within " & steps.settings.off_route_km & " km of the route, closest to the road first:" & Char(10) & Char(10) &
+            Concat(Sequence(CountRows(steps.picked.list)) As n,
+              n & ". " & Index(steps.picked.list, n).name & ", " & Index(steps.picked.list, n).address & Char(10) &
+              "   " & Concat(Filter(Coalesce(Index(steps.picked.list, n).connections, []) As k, Coalesce(k.power_kw, 0) >= Value(min_kw)) As k,
+                k.type & " " & Text(k.power_kw, "0") & " kW" & If(Coalesce(k.quantity, 0) > 1, " x" & k.quantity, ""), ", ") &
+              " - " & Text(Index(steps.picked.list, n).distance, "0.0") & " km off the route" &
+              If(IsBlank(Index(steps.picked.list, n).cost), "", " - " & Index(steps.picked.list, n).cost) &
+              If(IsBlank(Index(steps.picked.list, n).operator), "", " - " & Index(steps.picked.list, n).operator) & Char(10) &
+              "   https://www.google.com/maps/search/?api=1&query=" & Index(steps.picked.list, n).lat & "," & Index(steps.picked.list, n).lng,
+              Char(10) & Char(10))) &
+          Char(10) & Char(10) & "From Open Charge Map, kept up by its users: check a site's status before relying on it." }}
+  - name: sent
+    gmail:
+      action: send_email
+      credential: gmail
+      to: "{{ email }}"
+      subject: '{{ "Chargers from " & start & " to " & finish & ": " & CountRows(steps.picked.list) & " found" }}'
+      text: "{{ steps.message.text }}"
+    retry: { attempts: 3, wait: 30s }

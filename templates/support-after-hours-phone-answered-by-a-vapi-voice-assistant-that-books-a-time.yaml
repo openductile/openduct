@@ -1,0 +1,169 @@
+format: 2
+name: Your phone answered after hours by a Vapi voice assistant that books a time in Google Calendar
+description: >-
+  Calls to your business number ring through to your staff during opening hours; in the evening, at night and on
+  Sundays, your Vapi voice assistant answers instead, takes the caller's name and what they need, and books a free
+  time in your Google Calendar while they are on the line. Vapi asks this workflow at the start of each call: the
+  workflow looks at the time where your business is and either forwards the call to your staff's number or hands it
+  to the after-hours assistant. During the call the assistant asks it for the free times on a day (your opening hours,
+  less what is already in the calendar and what has passed) and books the one the caller picks, as an event with the
+  caller's name, number and reason; a time taken in the meantime is refused, so the assistant offers another. Nothing
+  is sent to a model by the workflow: the conversation itself is your Vapi assistant's. Needs: a Google Calendar
+  credential called google_calendar; in Vapi, a phone number with no assistant of its own, whose server address is
+  this workflow's (with a Bearer Token credential: header x-openduct-token, no Bearer prefix, the workflow's token),
+  and an after-hours assistant with two functions on the same server address - free_times (day: YYYY-MM-DD) and
+  book_time (day, time: HH:MM, name, reason).
+category: Support
+trigger:
+  # Left empty here: each workflow made from the template is given a token of its own; Vapi sends it in the
+  # x-openduct-token header.
+  webhook: { token: "" }
+# What a test runs on: a request as Vapi sends it - here, the assistant asking for a day's free times.
+sample:
+  message:
+    type: tool-calls
+    timestamp: 1764875140000
+    call: { id: 9c8b7a6f-5e4d-4c3b-8a2f-1e0d9c8b7a6f, type: inboundPhoneCall, customer: { number: "+447700900123" } }
+    customer: { number: "+447700900123" }
+    toolCallList:
+      - { id: call_tool_1, type: function, function: { name: free_times, arguments: { day: "2026-11-20" } } }
+steps:
+  - name: settings
+    set:
+      # Change these to your own: where the business is, its opening hours (the hour it opens and closes, and the
+      # bookable times of a day), your staff's number for calls in opening hours, the after-hours assistant's id,
+      # and the calendar bookings go in.
+      business_zone: '{{ "Europe/London" }}'
+      opens_at: '{{ 8 }}'
+      closes_at: '{{ 18 }}'
+      bookable: '{{ ["09:00", "10:00", "11:00", "12:00", "14:00", "15:00", "16:00", "17:00"] }}'
+      minutes: '{{ 60 }}'
+      staff_number: '{{ "+441632960961" }}'
+      after_hours_assistant_id: '{{ "5b0a4f3e-1c2d-4e5f-8a9b-0c1d2e3f4a5b" }}'
+      calendar_id: '{{ "primary" }}'
+  - name: kind
+    set:
+      type: '{{ Coalesce(value.message.type, "") }}'
+      tool: '{{ First(Coalesce(value.message.toolCallList, [])) }}'
+  - name: by_kind
+    switch:
+      cases:
+        # The start of a call: the staff in opening hours, the assistant after them.
+        - label: start_of_call
+          when: '{{ steps.kind.type = "assistant-request" }}'
+          steps:
+            - name: hours
+              set:
+                now_is: >-
+                  {{ If(Or(hour(Now(), steps.settings.business_zone) >= steps.settings.closes_at,
+                  hour(Now(), steps.settings.business_zone) < steps.settings.opens_at,
+                  weekday(Now(), steps.settings.business_zone) = 1), "after hours", "forward to staff") }}
+            - name: open
+              if:
+                when: '{{ steps.hours.now_is = "forward to staff" }}'
+                then:
+                  - name: forward
+                    respond:
+                      status: 200
+                      body: { destination: { type: number, number: "{{ steps.settings.staff_number }}", message: "Connecting you to the team now." } }
+                else:
+                  - name: assistant
+                    respond:
+                      status: 200
+                      body: { assistantId: "{{ steps.settings.after_hours_assistant_id }}" }
+        # The assistant asks for a day's free times.
+        - label: free_times
+          when: '{{ And(steps.kind.type = "tool-calls", steps.kind.tool.function.name = "free_times") }}'
+          steps:
+            - name: asked_day
+              set:
+                day: '{{ Trim(Coalesce(steps.kind.tool.function.arguments.day, "")) }}'
+            - name: day_events
+              google_calendar:
+                action: list_events
+                credential: google_calendar
+                calendar_id: '{{ steps.settings.calendar_id }}'
+                from: '{{ format_time(parse_time(steps.asked_day.day & " 00:00", "%Y-%m-%d %H:%M", steps.settings.business_zone)) }}'
+                to: '{{ format_time(add_time(parse_time(steps.asked_day.day & " 00:00", "%Y-%m-%d %H:%M", steps.settings.business_zone), 1, "days")) }}'
+              retry: { attempts: 2, wait: 2s }
+            - name: busy
+              set:
+                spans: >-
+                  {{ ForAll(Filter(Coalesce(steps.day_events, []) As d, And(Not(IsBlank(Coalesce(d.start.dateTime, d.start.date))),
+                  Not(IsBlank(Coalesce(d.end.dateTime, d.end.date))))) As e,
+                  {from: to_unix(parse_time(Coalesce(e.start.dateTime, e.start.date & "T00:00:00Z"))),
+                   until: to_unix(parse_time(Coalesce(e.end.dateTime, e.end.date & "T00:00:00Z")))}) }}
+            - name: free
+              set:
+                times: >-
+                  {{ ForAll(Filter(ForAll(steps.settings.bookable As s,
+                  {label: s, at: to_unix(parse_time(steps.asked_day.day & " " & s, "%Y-%m-%d %H:%M", steps.settings.business_zone))}) As c,
+                  And(c.at > to_unix(Now()),
+                  CountRows(Filter(steps.busy.spans As b, And(b.from < c.at + steps.settings.minutes * 60, b.until > c.at))) = 0)) As f, f.label) }}
+            - name: free_answer
+              respond:
+                status: 200
+                body:
+                  results:
+                    - toolCallId: "{{ steps.kind.tool.id }}"
+                      name: free_times
+                      result: >-
+                        {{ If(CountRows(steps.free.times) = 0, "Nothing is free on " & steps.asked_day.day & ". Offer another day.",
+                        "Free on " & steps.asked_day.day & ": " & Concat(steps.free.times, Value, ", ") & ".") }}
+        # The assistant books the time the caller chose.
+        - label: book_time
+          when: '{{ And(steps.kind.type = "tool-calls", steps.kind.tool.function.name = "book_time") }}'
+          steps:
+            - name: asked
+              set:
+                starts: >-
+                  {{ parse_time(Trim(steps.kind.tool.function.arguments.day) & " " & Trim(steps.kind.tool.function.arguments.time),
+                  "%Y-%m-%d %H:%M", steps.settings.business_zone) }}
+            - name: taken
+              google_calendar:
+                action: list_events
+                credential: google_calendar
+                calendar_id: '{{ steps.settings.calendar_id }}'
+                from: '{{ format_time(steps.asked.starts) }}'
+                to: '{{ format_time(add_time(steps.asked.starts, steps.settings.minutes, "minutes")) }}'
+              retry: { attempts: 2, wait: 2s }
+            - name: still_free
+              if:
+                when: '{{ CountRows(Coalesce(steps.taken, [])) = 0 }}'
+                then:
+                  - name: booked
+                    google_calendar:
+                      action: add_event
+                      credential: google_calendar
+                      calendar_id: '{{ steps.settings.calendar_id }}'
+                      title: '{{ "Booked by phone: " & Left(Coalesce(steps.kind.tool.function.arguments.name, "a caller"), 60) & " - " & Left(Coalesce(steps.kind.tool.function.arguments.reason, ""), 80) }}'
+                      start: '{{ format_time(steps.asked.starts) }}'
+                      end: '{{ format_time(add_time(steps.asked.starts, steps.settings.minutes, "minutes")) }}'
+                      description: >-
+                        {{ "Booked by the after-hours voice assistant." & Char(10) & "Name: " & Coalesce(steps.kind.tool.function.arguments.name, "") &
+                        Char(10) & "Number: " & Coalesce(value.message.customer.number, value.message.call.customer.number, "") &
+                        Char(10) & "Reason: " & Coalesce(steps.kind.tool.function.arguments.reason, "") }}
+                    retry: { attempts: 2, wait: 2s }
+                  - name: booked_answer
+                    respond:
+                      status: 200
+                      body:
+                        results:
+                          - toolCallId: "{{ steps.kind.tool.id }}"
+                            name: book_time
+                            result: '{{ "Booked for " & format_time(steps.asked.starts, "%A %d %B at %H:%M", steps.settings.business_zone) & "." }}'
+                else:
+                  - name: taken_answer
+                    respond:
+                      status: 200
+                      body:
+                        results:
+                          - toolCallId: "{{ steps.kind.tool.id }}"
+                            name: book_time
+                            result: That time has just been taken. Offer the caller another free time.
+      default:
+        # Other messages (status updates, the end-of-call report) need no answer.
+        - name: noted
+          respond:
+            status: 200
+            body: { received: true }

@@ -1,0 +1,176 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Zoho People: written by hand from Zoho People's API pages, read 2026-12-04: OAuth
+# (https://www.zoho.com/people/api/oauth.html, oauth-steps.html, scopes.html: ZOHOPEOPLE.leave.*, ZOHOPEOPLE.forms.*,
+# the Zoho-oauthtoken header), leave records (get-records-v2.html: GET /api/v2/leavetracker/leaves/records with from,
+# to, dateFormat, startIndex, limit up to 200, employee, leavetype, approvalStatus, dataSelect; get_record._byID.html),
+# cancelling leave (cancel-leave.html), adding leave (add-leave.html: insertRecord with inputData), and the error codes
+# (error-codes.html). Data centres from https://www.zoho.com/developer/oauth/multi-dc-support.html and Zoho People's
+# own domains (people.zoho.com, .eu, .in, .com.au, .jp, zohocloud.ca). Zoho People's webhooks carry fields an admin
+# picks, in a format of their own, and are not signed: leave requests are polled for instead.
+format: 2
+app: zoho_people
+name: Zoho People
+category: hr
+description: "Time off in Zoho People: leave requests found by dates, person, type and status, read, added and cancelled, and a run for each new leave request or change of its status."
+docs: https://www.zoho.com/people/api/overview.html
+hosts:
+  - people.zoho.com
+  - people.zoho.eu
+  - people.zoho.in
+  - people.zoho.com.au
+  - people.zoho.jp
+  - people.zohocloud.ca
+base_url: https://people.zoho.com
+# One sign-in for each of Zoho's data centres: an account is held in one, and its tokens are asked for there.
+sign_in:
+  - id: zoho_people
+    label: Sign in with Zoho (United States, zoho.com)
+    oauth2:
+      authorize: https://accounts.zoho.com/oauth/v2/auth
+      token: https://accounts.zoho.com/oauth/v2/token
+      scopes: ["ZOHOPEOPLE.leave.ALL,ZOHOPEOPLE.forms.READ"]
+      extra: { access_type: offline, prompt: consent }
+    headers: { Authorization: "Zoho-oauthtoken {{ credential.access_token }}" }
+  - id: zoho_people_eu
+    label: Sign in with Zoho (Europe, zoho.eu)
+    base_url: https://people.zoho.eu
+    oauth2:
+      authorize: https://accounts.zoho.com/oauth/v2/auth
+      token: https://accounts.zoho.eu/oauth/v2/token
+      scopes: ["ZOHOPEOPLE.leave.ALL,ZOHOPEOPLE.forms.READ"]
+      extra: { access_type: offline, prompt: consent }
+    headers: { Authorization: "Zoho-oauthtoken {{ credential.access_token }}" }
+  - id: zoho_people_in
+    label: Sign in with Zoho (India, zoho.in)
+    base_url: https://people.zoho.in
+    oauth2:
+      authorize: https://accounts.zoho.com/oauth/v2/auth
+      token: https://accounts.zoho.in/oauth/v2/token
+      scopes: ["ZOHOPEOPLE.leave.ALL,ZOHOPEOPLE.forms.READ"]
+      extra: { access_type: offline, prompt: consent }
+    headers: { Authorization: "Zoho-oauthtoken {{ credential.access_token }}" }
+  - id: zoho_people_au
+    label: Sign in with Zoho (Australia, zoho.com.au)
+    base_url: https://people.zoho.com.au
+    oauth2:
+      authorize: https://accounts.zoho.com/oauth/v2/auth
+      token: https://accounts.zoho.com.au/oauth/v2/token
+      scopes: ["ZOHOPEOPLE.leave.ALL,ZOHOPEOPLE.forms.READ"]
+      extra: { access_type: offline, prompt: consent }
+    headers: { Authorization: "Zoho-oauthtoken {{ credential.access_token }}" }
+  - id: zoho_people_jp
+    label: Sign in with Zoho (Japan, zoho.jp)
+    base_url: https://people.zoho.jp
+    oauth2:
+      authorize: https://accounts.zoho.com/oauth/v2/auth
+      token: https://accounts.zoho.jp/oauth/v2/token
+      scopes: ["ZOHOPEOPLE.leave.ALL,ZOHOPEOPLE.forms.READ"]
+      extra: { access_type: offline, prompt: consent }
+    headers: { Authorization: "Zoho-oauthtoken {{ credential.access_token }}" }
+  - id: zoho_people_ca
+    label: Sign in with Zoho (Canada, zohocloud.ca)
+    base_url: https://people.zohocloud.ca
+    oauth2:
+      authorize: https://accounts.zoho.com/oauth/v2/auth
+      token: https://accounts.zohocloud.ca/oauth/v2/token
+      scopes: ["ZOHOPEOPLE.leave.ALL,ZOHOPEOPLE.forms.READ"]
+      extra: { access_type: offline, prompt: consent }
+    headers: { Authorization: "Zoho-oauthtoken {{ credential.access_token }}" }
+# Zoho People refuses with {response: {status: 1, message, errors: {code, message}}}; 7024 (no records found) is an empty list.
+error: >-
+  type(value) == map && has(value.response) && type(value.response) == map && has(value.response.status) && value.response.status == 1
+  && !(has(value.response.errors) && type(value.response.errors) == map && has(value.response.errors.code) && value.response.errors.code == 7024)
+  ? (has(value.response.errors) && type(value.response.errors) == map && has(value.response.errors.message) ? string(value.response.errors.message) : string(value.response.message))
+  : (status >= 400 && type(value) == map && has(value.message) ? string(value.message) : null)
+actions:
+  find_leave:
+    label: Find leave requests
+    description: >-
+      Leave requests whose dates fall between two dates: each with the person, the leave type, from and to, the days
+      or hours of each day (half days by session), the reason, and whether it is approved, pending, cancelled or
+      rejected; everyone's (as an admin may see) or only yours, your team's or one person's; up to 2,000.
+    method: GET
+    path: /api/v2/leavetracker/leaves/records
+    inputs:
+      - { name: from, label: "From (2026-12-01)", required: true }
+      - { name: to, label: "To (2026-12-31)", required: true }
+      - { name: statuses, label: "Only these, with commas: APPROVED, PENDING, CANCELLED, REJECTED" }
+      - { name: employee_ids, label: "Only these people's (their record numbers, with commas)" }
+      - { name: leave_type_ids, label: "Only these leave types (their ids, with commas)" }
+      - { name: whose, label: "ALL (everyone you may see), MINE, SUBS (your team) or DIRSUBS (those reporting to you); ALL when empty" }
+    query:
+      from: "{{ input.from }}"
+      to: "{{ input.to }}"
+      dateFormat: yyyy-MM-dd
+      approvalStatus: '{{ If(IsBlank(input.statuses), Blank(), "[" & Concat(Split(input.statuses, ",") As s, Char(34) & Upper(Trim(s)) & Char(34), ",") & "]") }}'
+      employee: '{{ If(IsBlank(input.employee_ids), Blank(), "[" & Concat(Split(input.employee_ids, ",") As s, Trim(s), ",") & "]") }}'
+      leavetype: '{{ If(IsBlank(input.leave_type_ids), Blank(), "[" & Concat(Split(input.leave_type_ids, ",") As s, Trim(s), ",") & "]") }}'
+      dataSelect: '{{ Coalesce(input.whose, "ALL") }}'
+      startIndex: "0"
+      limit: "200"
+    items: "type(value) == map && has(value.records) && type(value.records) == map ? value.records.map(k, value.records[k]) : []"
+    next: "type(value) == map && has(value.records) && type(value.records) == map && size(value.records) >= 200 ? {'startIndex': string((page == null ? 0 : int(page.startIndex)) + 200)} : null"
+    max_pages: 10
+    output: &leave { Zoho.ID: number, Employee: text, Employee.ID: number, Leavetype: text, Leavetype.ID: number, From: text, To: text, Days: record, Unit: text, ApprovalStatus: text, Reason: text, Type: text, DateOfRequest: text }
+  get_leave:
+    label: Get a leave request
+    description: "One leave request by its id: the person, type, dates, each day's days or hours, and its status."
+    method: GET
+    path: "/people/api/v2/leavetracker/leaves/records/{{ input.leave_id }}"
+    inputs:
+      - &leave_id { name: leave_id, label: "The leave request's id (Zoho.ID)", required: true }
+    result: value.record
+    output: *leave
+  add_leave:
+    label: Add a leave request
+    description: >-
+      A leave request for a person, of a leave type, from one date to another (in your Zoho People date format, such
+      as 07-Jan-2027), whole days; gives its id.
+    write: true
+    method: POST
+    path: /people/api/forms/json/leave/insertRecord
+    inputs:
+      - { name: employee_id, label: "The person (their record number, Employee.ID)", required: true }
+      - { name: leave_type_id, label: "The leave type's id", required: true }
+      - { name: from, label: "From (07-Jan-2027)", required: true }
+      - { name: to, label: "To (08-Jan-2027)", required: true }
+    query:
+      inputData: "{{ to_json({Employee_ID: input.employee_id, Leavetype: input.leave_type_id, From: input.from, To: input.to}) }}"
+    result: value.response.result
+    output: { pkId: text, message: text }
+  cancel_leave:
+    label: Cancel a leave request
+    description: "Cancels a leave request by its id, with a reason."
+    write: true
+    method: PATCH
+    path: "/api/v2/leavetracker/leaves/records/cancel/{{ input.leave_id }}"
+    inputs:
+      - *leave_id
+      - { name: reason, label: "Why (such as: the event was postponed)" }
+    query: { reason: "{{ input.reason }}" }
+    output: { message: text, status: text }
+triggers:
+  leave_request:
+    label: A new leave request, or a change of its status
+    description: >-
+      Each new leave request from a week ago to a year ahead, and each one whose status changes (approved, cancelled,
+      rejected); the requests are asked for every 10 minutes. A run gets the request: Zoho.ID, Employee, Leavetype,
+      From and To (as 2026-12-21), Days, Unit, Reason and ApprovalStatus.
+    inputs:
+      - { name: whose, label: "ALL (everyone you may see), MINE, SUBS (your team) or DIRSUBS; ALL when empty" }
+    poll:
+      method: GET
+      path: /api/v2/leavetracker/leaves/records
+      query:
+        from: '{{ format_time(add_time(parse_time(input.now), -7, "days"), "%Y-%m-%d") }}'
+        to: '{{ format_time(add_time(parse_time(input.now), 365, "days"), "%Y-%m-%d") }}'
+        dateFormat: yyyy-MM-dd
+        dataSelect: '{{ Coalesce(input.whose, "ALL") }}'
+        startIndex: "0"
+        limit: "200"
+      items: "type(value) == map && has(value.records) && type(value.records) == map ? value.records.map(k, value.records[k]) : []"
+      next: "type(value) == map && has(value.records) && type(value.records) == map && size(value.records) >= 200 ? {'startIndex': string((page == null ? 0 : int(page.startIndex)) + 200)} : null"
+      id: "string(item['Zoho.ID'])"
+      version: item.ApprovalStatus
+      every: 10m

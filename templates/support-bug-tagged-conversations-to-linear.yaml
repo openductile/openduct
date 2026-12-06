@@ -1,0 +1,58 @@
+format: 2
+name: Help Scout conversations tagged bug become Linear issues, linked both ways
+description: >-
+  Every 15 minutes Help Scout is asked for conversations tagged bug. Each one not seen before becomes a Linear issue
+  in your team - the subject as its title, the start of the conversation and its Help Scout link in the description -
+  and the conversation gets a note for the team with the issue's key and link, so support and engineering find each
+  other's side. Which conversation became which issue is kept in the bug_links data table, so none is filed twice.
+  Make the table once, under Tables: bug_links, with the columns conversation_id, issue and url (text). Needs:
+  help_scout, linear.
+category: Support
+trigger:
+  schedule: { every: 15m }
+# What a test runs on: an event as this trigger gives it.
+sample:
+  scheduled_at: '2026-11-27T14:15:00Z'
+steps:
+  - name: tagged
+    help_scout:
+      action: list_conversations
+      credential: help_scout
+      tag: bug
+      status: all
+      sort_field: modifiedAt
+    retry: { attempts: 3, wait: 30s }
+  - name: linked
+    table: { name: bug_links, action: get, limit: 10000 }
+  # Once per conversation: those with an issue already are left out.
+  - name: fresh
+    list:
+      items: '{{ steps.tagged }}'
+      filter: '{{ Not(Text(item.id) exactin ForAll(steps.linked As l, l.conversation_id)) }}'
+      limit: 20
+  - name: each
+    for_each:
+      items: '{{ steps.fresh }}'
+      steps:
+        - name: issue
+          linear:
+            action: create_issue
+            credential: linear
+            # Your team's id: the List teams action gives it.
+            team_id: your-team-id
+            title: '{{ item.subject }}'
+            description: "Reported by a customer in Help Scout (conversation #{{ item.number }}).\n\n> {{ item.preview }}\n\nConversation: https://secure.helpscout.net/conversation/{{ item.id }}/{{ item.number }}"
+            priority: 3
+          retry: { attempts: 3, wait: 15s }
+        - name: keep
+          table:
+            name: bug_links
+            action: insert
+            row: { conversation_id: '{{ Text(item.id) }}', issue: '{{ steps.issue.identifier }}', url: '{{ steps.issue.url }}' }
+        - name: note
+          help_scout:
+            action: add_note
+            credential: help_scout
+            conversation_id: '{{ item.id }}'
+            text: 'Filed for engineering as {{ steps.issue.identifier }}: {{ steps.issue.url }}'
+          retry: { attempts: 3, wait: 15s }

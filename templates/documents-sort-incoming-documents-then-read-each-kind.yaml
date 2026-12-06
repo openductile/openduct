@@ -1,0 +1,111 @@
+format: 2
+name: Sort each incoming document by kind first, then read the fields that kind has
+description: >-
+  For a folder that receives every sort of paper - invoices, purchase orders, contracts, and things that are none of
+  these (scans, or attachments saved there): each new PDF is read, a model first says only which kind it is, and then
+  the fields of that kind alone are pulled out (an invoice's number, total and due day; an order's number and
+  delivery day; a contract's parties and end day). Sorting first keeps the reading accurate: the model is never asked
+  for an invoice total on a contract. Each kind is kept in its own data table and the file moved to a folder of its
+  kind; anything unclear goes to a person in Slack and is not guessed. Make the tables once, under Tables:
+  doc_invoices, doc_orders, doc_contracts. Needs: model (an AI credential), slack.
+category: Documents
+trigger:
+  storage: { root: documents, folder: inbox, pattern: "*.pdf", every: 5m }
+# What a test runs on: an event as this trigger gives it.
+sample:
+  name: inv-88213.pdf
+  path: inbox/inv-88213.pdf
+  kind: file
+  size: 48211
+  modified: "2026-11-27T09:12:00Z"
+  change: new
+steps:
+  - name: file
+    storage: { action: read, root: documents, path: "{{ value.path }}" }
+    retry: { attempts: 3, wait: 20s }
+  # A file of no bytes (an upload that broke off) is set aside rather than read.
+  - name: empty
+    if:
+      when: '{{ steps.file.size = 0 }}'
+      then:
+        - name: aside
+          storage: { action: move, root: documents, path: "{{ value.path }}", to: "unsorted/{{ value.name }}", overwrite: true }
+        - stop: {}
+  - name: pdf
+    extract_file: { file: '{{ steps.file }}', format: pdf }
+  # FIRST the kind, and nothing else.
+  - name: kind
+    classify:
+      credential: model
+      text: "{{ steps.pdf.text }}"
+      categories:
+        - name: invoice
+          description: A bill asking for payment - it has an invoice number and an amount due
+          steps:
+            - name: invoice
+              extract:
+                credential: model
+                text: "{{ steps.pdf.text }}"
+                instructions: The text is an invoice. Amounts as plain numbers, without currency signs.
+                fields:
+                  - { name: supplier, type: string }
+                  - { name: number, type: string }
+                  - { name: total, type: number }
+                  - { name: currency, type: string, description: "as USD, EUR or GBP" }
+                  - { name: due_date, type: date }
+            - name: keep_invoice
+              table:
+                name: doc_invoices
+                action: insert
+                rows: '{{ [{ file: value.name, fields: steps.invoice.json }] }}'
+        - name: purchase_order
+          description: An order from a customer for goods or services - it has an order number and what is ordered
+          steps:
+            - name: order
+              extract:
+                credential: model
+                text: "{{ steps.pdf.text }}"
+                instructions: The text is a purchase order.
+                fields:
+                  - { name: customer, type: string }
+                  - { name: number, type: string }
+                  - { name: delivery_date, type: date }
+                  - { name: total, type: number }
+            - name: keep_order
+              table:
+                name: doc_orders
+                action: insert
+                rows: '{{ [{ file: value.name, fields: steps.order.json }] }}'
+        - name: contract
+          description: An agreement between parties, signed or to be signed - it has terms, parties and dates
+          steps:
+            - name: contract
+              extract:
+                credential: model
+                text: "{{ steps.pdf.text }}"
+                instructions: The text is a contract.
+                fields:
+                  - { name: parties, type: string, description: "the parties' names, separated by commas" }
+                  - { name: start_date, type: date }
+                  - { name: end_date, type: date }
+                  - { name: notice_period, type: string, description: "how much notice ends it, as written" }
+            - name: keep_contract
+              table:
+                name: doc_contracts
+                action: insert
+                rows: '{{ [{ file: value.name, fields: steps.contract.json }] }}'
+      # None of the three, or not clear: a person looks. Nothing is guessed.
+      default:
+        - name: ask_a_person
+          slack:
+            credential: slack
+            channel: "#documents"
+            text: "A document nobody could sort: {{ value.name }}. It is in the unsorted folder - please look at it."
+          retry: { attempts: 3, wait: 10s }
+  - name: filed
+    storage:
+      action: move
+      root: documents
+      path: "{{ value.path }}"
+      to: '{{ If((steps.kind.category <> Blank()), steps.kind.category, "unsorted") }}/{{ value.name }}'
+      overwrite: true

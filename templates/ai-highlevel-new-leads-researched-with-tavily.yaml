@@ -1,0 +1,75 @@
+format: 2
+name: Each new lead researched with Tavily and a short brief added in HighLevel
+description: >-
+  When a lead comes into HighLevel, the web is searched for their company with Tavily, and a model writes a five-line
+  brief from what it finds - what the company does, how big it looks, anything new about it, why it might need what
+  you sell, and a first line to open the call with - added as a note on the contact, with the sources. The lead is
+  tagged researched, so whoever calls it starts prepared. Leads with no company or website are tagged to research by
+  hand. Only the company's name and website and the search results go to the model, never the person's name, email
+  or phone. In HighLevel: a workflow with the trigger Contact Created and a Webhook action posting to this
+  workflow's address. Needs: a Tavily credential called tavily, an AI credential called model, and a HighLevel
+  credential called highlevel.
+category: AI
+trigger:
+  webhook: { token: "" }
+# What a test runs on: a contact as HighLevel's Webhook action sends it.
+sample:
+  contact_id: 9NkT2ExampleContact
+  first_name: Ann
+  last_name: Berg
+  email: ann.berg@harbourworks.example
+  phone: "+4915100000000"
+  company_name: Harbour Works
+  website: harbourworks.example
+  tags: "new lead"
+  location: { id: 6tYExampleLocation, name: Harbour Works Sales }
+steps:
+  - name: settings
+    set:
+      # Change this to your own: what you sell, in a sentence.
+      we_sell: '{{ "Scheduling and invoicing software for trade businesses with 5 to 50 staff." }}'
+  - name: company
+    set:
+      name: '{{ Trim(Coalesce(company_name, "")) }}'
+      site: '{{ Lower(regex_replace(Trim(Coalesce(website, "")), "^(https?://)?(www[.])?", "")) }}'
+  - name: enough
+    if:
+      when: "{{ And(IsBlank(steps.company.name), IsBlank(steps.company.site)) }}"
+      then:
+        - highlevel: { action: add_tags, credential: highlevel, contact_id: "{{ contact_id }}", tags: '{{ ["research by hand"] }}' }
+          retry: { attempts: 3, wait: 30s }
+        - stop: {}
+  - name: found
+    tavily:
+      action: search
+      credential: tavily
+      query: '{{ Trim(steps.company.name & " " & steps.company.site & " company what they do news") }}'
+      max_results: 6
+      search_depth: advanced
+    retry: { attempts: 3, wait: 30s }
+  - name: brief
+    ai:
+      credential: model
+      system: >-
+        You prepare a salesperson for a first call, from web search results about a company. Five short lines: 1. what
+        the company does; 2. how big it looks (staff, sites, customers - only if the results say); 3. anything new
+        (hiring, opening, funding, launches) with its date; 4. why it might need this: {{ steps.settings.we_sell }};
+        5. one opening line for the call. If the results are about another company, say so in line 1 and leave the rest
+        out. Only what the results say.
+      prompt: >-
+        {{ "Company: " & steps.company.name & " " & steps.company.site & Char(10) & Concat(ForAll(Coalesce(steps.found, []) As r,
+        r.title & " (" & r.url & ")" & Char(10) & Left(r.content, 1200)), Value, Char(10) & Char(10)) }}
+      max_tokens: 500
+    retry: { attempts: 2, wait: 30s }
+  - name: noted
+    highlevel:
+      action: add_note
+      credential: highlevel
+      contact_id: "{{ contact_id }}"
+      body: >-
+        {{ "Company brief (from the web, " & format_time(Now(), "%Y-%m-%d") & "):" & Char(10) & steps.brief.text & Char(10) & Char(10) &
+        "Sources: " & Concat(FirstN(Coalesce(steps.found, []), 4), url, " ") }}
+    retry: { attempts: 3, wait: 30s }
+  - name: tagged
+    highlevel: { action: add_tags, credential: highlevel, contact_id: "{{ contact_id }}", tags: '{{ ["researched"] }}' }
+    retry: { attempts: 3, wait: 30s }

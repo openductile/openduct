@@ -1,0 +1,79 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Zoom Team Chat: written by hand from Zoom's Chat API reference, https://developers.zoom.us/docs/api/chat/ (its
+# Markdown form, https://developers.zoom.us/docs/api/chat.md, OpenAPI 3.1.1, API version 2, read 2026-12-04):
+# POST /chat/users/me/messages (message, to_channel, to_contact, reply_main_message_id; answers 201 {id}),
+# GET /chat/users/me/channels (channels, next_page_token), GET /chat/users/me/messages (to_channel or to_contact,
+# date, from, to, next_page_token; messages), the granular scopes team_chat:write:user_message,
+# team_chat:read:list_user_channels and team_chat:read:list_user_messages, and the {code, message} refusals.
+format: 2
+app: zoom_team_chat
+name: Zoom Team Chat
+category: messaging
+description: Messages posted to Zoom Team Chat channels and people, as the person who signs in, and the channels and messages read back.
+docs: https://developers.zoom.us/docs/api/chat/
+hosts: [api.zoom.us, zoom.us]
+base_url: https://api.zoom.us/v2
+sign_in:
+  - id: zoom_team_chat
+    label: Sign in with Zoom
+    oauth2:
+      authorize: https://zoom.us/oauth/authorize
+      token: https://zoom.us/oauth/token
+      client_auth: basic
+    headers:
+      Authorization: "Bearer {{ credential.access_token }}"
+error: "has(value.message) ? value.message : null"
+default_action: send_message
+actions:
+  send_message:
+    label: Post a message
+    description: >-
+      A message posted to a channel the person is in (by the channel's id) or sent to one of their contacts (by email
+      address), or a reply in a message's thread; gives the message's id.
+    write: true
+    method: POST
+    path: /chat/users/me/messages
+    inputs:
+      - { name: text, label: The message, required: true }
+      - { name: channel_id, label: "To this channel (its id, from List my channels)" }
+      - { name: to_contact, label: "Or to this person (their email address)" }
+      - { name: reply_to, label: "As a reply to this message (its id), in the same channel or chat" }
+    send:
+      message: "{{ input.text }}"
+      to_channel: "{{ input.channel_id }}"
+      to_contact: "{{ input.to_contact }}"
+      reply_main_message_id: "{{ input.reply_to }}"
+    output: { id: text }
+  list_channels:
+    label: List my channels
+    description: The channels the signed-in person is in, each with its id, name, type and link; every page.
+    method: GET
+    path: /chat/users/me/channels
+    items: value.channels
+    next: "has(value.next_page_token) && value.next_page_token != '' ? {'next_page_token': value.next_page_token} : null"
+    max_pages: 50
+    output: { id: text, name: text, type: number, jid: text, channel_url: text, channel_settings: record }
+  list_messages:
+    label: List messages
+    description: >-
+      The messages in a channel, or between the person and one contact, on one day (today when not given) or from a
+      time on; newest first, every page.
+    method: GET
+    path: /chat/users/me/messages
+    inputs:
+      - { name: channel_id, label: "In this channel (its id)" }
+      - { name: to_contact, label: "Or with this person (their email address)" }
+      - { name: date, label: "On this day, such as 2026-12-04 (today when empty)" }
+      - { name: from, label: "Or from this time on, such as 2026-12-04T08:00:00Z" }
+      - { name: to, label: "Up to this time, such as 2026-12-04T18:00:00Z" }
+    query:
+      to_channel: "{{ input.channel_id }}"
+      to_contact: "{{ input.to_contact }}"
+      date: "{{ input.date }}"
+      from: "{{ input.from }}"
+      to: "{{ input.to }}"
+    items: value.messages
+    next: "has(value.next_page_token) && value.next_page_token != '' ? {'next_page_token': value.next_page_token} : null"
+    max_pages: 50
+    output: { id: text, message: text, sender: text, sender_display_name: text, date_time: text, timestamp: number, reply_main_message_id: text, file_name: text, download_url: text }

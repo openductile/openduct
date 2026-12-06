@@ -1,0 +1,104 @@
+format: 2
+name: Index the tables in PDFs added to Google Drive in Qdrant, row by row with their caption
+description: >-
+  Each PDF added to a Google Drive folder - a report, a price list, a set of accounts - is read with its tables
+  kept as tables: the cells of each row a column apart, the column names from the table's first row and its
+  caption ("Table 3: Revenue by region (EUR thousand)") from the line above it. Every row is kept in a Qdrant
+  collection as a passage of its own, with the caption and the column names beside each figure ("Region: North |
+  2026: 1,410"), and each table whole as well; the text around the tables is kept in passages too. So a question
+  about a figure - "what was export revenue in 2026?" - finds the row that holds it, with its units, file, page and
+  link. A PDF that is a scan has no text to read and is left out. Ask the collection with "Answer from documents
+  kept in Qdrant" (collection pdf_documents). Needs: a Google Drive credential called drive, a Qdrant credential
+  called vectors, and an AI credential called model with an embedding model.
+category: Documents
+trigger:
+  # Change folder_id to your folder's id (from its address: drive.google.com/drive/folders/<id>).
+  google_drive: { when: new_file, credential: drive, folder_id: your-reports-folder-id, every: 10m }
+# What a test runs on: a new file as this trigger gives it.
+sample:
+  id: 1RePoRtIdAbCdEfGhIjKlMnOpQrStUv
+  name: Annual report 2026.pdf
+  mimeType: application/pdf
+  createdTime: "2026-12-03T08:10:00Z"
+  modifiedTime: "2026-12-03T08:10:00Z"
+  webViewLink: https://drive.google.com/file/d/1RePoRtIdAbCdEfGhIjKlMnOpQrStUv/view
+  size: "482113"
+steps:
+  - where: '{{ mimeType = "application/pdf" }}'
+  - name: download
+    google_drive: { action: download_file, credential: drive, file_id: "{{ id }}" }
+    retry: { attempts: 3, wait: 30s }
+  # Page by page, with a table's cells a tab apart.
+  - name: read
+    extract_file: { file: "{{ steps.download }}", format: pdf, by_page: true, columns: true }
+    on_error: continue
+  - name: pieces
+    javascript: |
+      const r = steps.read || {};
+      if (r.error) return { tables: 0, list: [] };
+      const pages = Array.isArray(r.page_texts) ? r.page_texts : [String(r.text || "")];
+      const list = [];
+      let tables = 0;
+      const add = (text, page, meta) => list.push({ source: value.id, position: list.length, text,
+        metadata: { name: value.name, link: value.webViewLink || "", page, ...meta } });
+      const cells = (l) => l.split("\t").map((c) => c.trim()).filter(Boolean);
+      const captionOf = (before) => {
+        const near = before.slice(-3).reverse().map((l) => l.trim()).filter((l) => l && !l.includes("\t"));
+        const named = near.find((l) => /^(table|tab\.|tabelle|tableau|tabla|tabella|exhibit|schedule)\s*[\dIVXA-Z]/i.test(l));
+        return named || (near[0] && near[0].length <= 120 ? near[0] : "");
+      };
+      pages.forEach((page, p) => {
+        const lines = String(page).split("\n");
+        const prose = [];
+        let i = 0;
+        while (i < lines.length) {
+          // A table: two lines or more in a row, each with two cells or more.
+          let j = i;
+          while (j < lines.length && cells(lines[j]).length >= 2) j++;
+          if (j - i < 2) { prose.push(lines[i].replace(/\t/g, " ")); i++; continue; }
+          tables++;
+          const caption = captionOf(lines.slice(0, i));
+          const head = cells(lines[i]);
+          const rows = lines.slice(i + 1, j).map(cells);
+          const meta = { kind: "table", caption, table: tables };
+          // Each row, its figures beside the column names; a row with one cell more than the names starts with its label.
+          rows.slice(0, 400).forEach((row) => {
+            const names = row.length === head.length + 1 ? ["", ...head] : head;
+            const pairs = row.map((c, k) => (names[k] ? names[k] + ": " + c : c));
+            add("" + (caption ? caption + ". " : "") + pairs.join(" | "), p + 1, { ...meta, kind: "table row" });
+          });
+          // The whole table, in parts of about 1,500 characters, each with its caption and column names.
+          let part = [];
+          const top = "" + (caption ? caption + "\n" : "") + head.join(" | ");
+          const flush = () => { if (part.length) add(top + "\n" + part.join("\n"), p + 1, meta); part = []; };
+          for (const row of rows) { if ((top + part.join("\n")).length > 1500) flush(); part.push(row.join(" | ")); }
+          flush();
+          i = j;
+        }
+        // The text around the tables, in passages of about 1,200 characters.
+        let cur = "";
+        const out = () => { if (cur.trim().length > 20) add(cur.trim(), p + 1, { kind: "text" }); cur = ""; };
+        for (const para of prose.join("\n").split(/\n\s*\n/)) {
+          if (cur && (cur + "\n\n" + para).length > 1200) out();
+          cur = cur ? cur + "\n\n" + para : para;
+          while (cur.length > 2400) { add(cur.slice(0, 1200), p + 1, { kind: "text" }); cur = cur.slice(1200); }
+        }
+        out();
+      });
+      return { tables, list: list.slice(0, 3000) };
+  - where: "{{ CountRows(steps.pieces.list) > 0 }}"
+  - name: kept
+    vector_store:
+      action: add
+      store: qdrant
+      credential: vectors
+      collection: pdf_documents
+      create: true
+      embed_with: model
+      pieces: "{{ steps.pieces.list }}"
+    retry: { attempts: 2, wait: 1m }
+  - name: result
+    set:
+      file: "{{ name }}"
+      tables: "{{ steps.pieces.tables }}"
+      passages: "{{ CountRows(steps.pieces.list) }}"

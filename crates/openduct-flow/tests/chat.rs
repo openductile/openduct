@@ -237,7 +237,10 @@ fn a_chat_trigger_is_checked_with_its_workflow() {
     assert!(named("answer").is_ok());
     assert!(named("false").is_ok());
     let e = named("tidy").unwrap_err();
-    assert!(e.contains("chat.stream: no ai step is called \"tidy\""), "{e}");
+    assert!(
+        e.contains("chat.stream: no ai or agent step is called \"tidy\""),
+        "{e}"
+    );
     let e = Workflow::parse("name: x\ntrigger:\n  chat: { colour: red }\n").unwrap_err();
     assert!(
         e.starts_with("trigger: chat.colour: not a setting of chat"),
@@ -249,4 +252,107 @@ fn a_chat_trigger_is_checked_with_its_workflow() {
     };
     assert_eq!(chat.history, 10);
     assert_eq!(chat.streamed_step(&w.steps), None, "no steps: nothing to stream");
+}
+
+const AGENT: &str = r#"
+name: Help desk
+trigger:
+  chat: { stream: helper }
+steps:
+  - name: helper
+    agent:
+      credential: model
+      instructions: Check the opening hours before you answer.
+      input: "{{ value.message }}"
+      tools:
+        - think
+"#;
+
+#[tokio::test]
+async fn an_agent_s_turns_are_streamed_to_the_chat_its_tool_calls_put_together_from_their_pieces() {
+    let thinking = concat!(
+        "data: {\"model\":\"m-1\",\"choices\":[{\"delta\":{\"role\":\"assistant\",\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"think\",\"arguments\":\"\"}}]}}]}\n\n",
+        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"{\\\"thought\\\":\\\"Sunday \"}}]}}]}\n\n",
+        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"is 10 to 4.\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+        "data: [DONE]\n\n",
+    );
+    let answering = concat!(
+        "data: {\"model\":\"m-1\",\"choices\":[{\"delta\":{\"content\":\"Yes, \"}}]}\n\n",
+        "data: {\"choices\":[{\"delta\":{\"content\":\"10 to 4.\"},\"finish_reason\":\"stop\"}]}\n\n",
+        "data: [DONE]\n\n",
+    );
+    let (addr, asked) = model(vec![
+        (200, "text/event-stream", thinking.to_owned()),
+        (200, "text/event-stream", answering.to_owned()),
+    ]);
+    let effects = live(&addr, "chat_completions");
+    let workflow = Workflow::parse(AGENT).unwrap();
+    let listening = chat::listen("reply-agent");
+    let mut event = chat_event("reply-agent");
+    event.details = Value::from_json(&chat::event_details(
+        "s-0123456789abcdef",
+        "reply-agent",
+        Some("helper"),
+        "t",
+    ));
+    let record = run(&workflow, &event, &effects).await;
+    assert_eq!(record.outcome, Outcome::Done, "{:?}", record.steps);
+    let told = listening.receiver.borrow().clone();
+    assert_eq!(
+        (told.attempt, told.text.as_str()),
+        (2, "Yes, 10 to 4."),
+        "each turn streamed, the last one's words shown"
+    );
+    let answer = result(&record);
+    assert_eq!(answer["text"], "Yes, 10 to 4.");
+    assert_eq!(answer["calls"][0]["tool"], "think");
+    assert_eq!(answer["calls"][0]["arguments"]["thought"], "Sunday is 10 to 4.");
+    let sent = asked.lock().unwrap().clone();
+    assert!(
+        sent.iter().all(|s| s["stream"] == true),
+        "both turns asked for events"
+    );
+    assert_eq!(
+        sent[1]["messages"][2]["tool_calls"][0]["function"]["name"], "think",
+        "the call put together went back to the model"
+    );
+    // An agent may be the step a chat streams; another kind may not.
+    assert!(
+        Workflow::parse(&AGENT.replace("stream: helper", "stream: nobody"))
+            .unwrap_err()
+            .contains("no ai or agent step")
+    );
+}
+
+#[tokio::test]
+async fn a_guarded_agent_is_not_streamed_its_answer_shown_once_checked() {
+    let answer = json!({
+        "model": "m-1",
+        "choices": [{ "index": 0, "message": { "role": "assistant", "content": "Mail help@shop.example." }, "finish_reason": "stop" }],
+    });
+    let (addr, asked) = model(vec![(200, "application/json", answer.to_string())]);
+    let effects = live(&addr, "chat_completions");
+    let guarded = AGENT.replace(
+        "      tools:\n        - think\n",
+        "      guard: { mask: [email] }\n",
+    );
+    let workflow = Workflow::parse(&guarded).unwrap();
+    let listening = chat::listen("reply-guarded");
+    let mut event = chat_event("reply-guarded");
+    event.details = Value::from_json(&chat::event_details(
+        "s-0123456789abcdef",
+        "reply-guarded",
+        Some("helper"),
+        "t",
+    ));
+    let record = run(&workflow, &event, &effects).await;
+    assert_eq!(record.outcome, Outcome::Done, "{:?}", record.steps);
+    assert_eq!(result(&record)["text"], "Mail [email].");
+    assert_eq!(
+        listening.receiver.borrow().text,
+        "",
+        "nothing shown before it was checked"
+    );
+    let sent = asked.lock().unwrap().clone();
+    assert!(sent.iter().all(|s| s.get("stream").is_none()), "asked plainly");
 }

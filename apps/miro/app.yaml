@@ -1,0 +1,121 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Miro: written by hand from Miro's REST API v2 reference, https://developers.miro.com/reference (read 2026-12-04):
+# Get boards (team_id, project_id, query, sort, limit, offset), Get items on board (type such as sticky_note, limit,
+# cursor), Get sticky note item, Create sticky note item (data.content and shape, style.fillColor, position), Attach
+# tag to item (tag_id), Get items by tag, and the {status, code, message, type} error. The access token comes from a
+# Miro app installed on the team (the developer dashboard's "Install app and get OAuth token").
+format: 2
+app: miro
+name: Miro
+category: productivity
+description: "Boards and what is on them in Miro - sticky notes read, added and tagged - and new sticky notes on a board as a trigger."
+docs: https://developers.miro.com/reference
+hosts: [api.miro.com]
+base_url: https://api.miro.com/v2
+sign_in:
+  - id: miro
+    label: An access token
+    fields:
+      - { name: token, label: "The access token of a Miro app installed on the team (boards:read, boards:write)", secret: true }
+    headers: { Authorization: "Bearer {{ credential.token }}" }
+error: "status < 400 ? null : (has(value.message) ? string(value.message) : (has(value.code) ? string(value.code) : null))"
+actions:
+  list_boards:
+    label: List boards
+    description: "The boards the token may open - of a team or space, or with words in their names - each with its id, name, description, link and when it last changed."
+    method: GET
+    path: /boards
+    inputs:
+      - { name: team_id, label: "Only this team's" }
+      - { name: query, label: "Words in the board's name or description" }
+      - { name: sort, label: "default, last_modified, last_opened, last_created or alphabetically" }
+    query: { team_id: "{{ input.team_id }}", query: "{{ input.query }}", sort: "{{ input.sort }}", limit: "50" }
+    items: "has(value.data) ? value.data : []"
+    next: "has(value.data) && size(value.data) == 50 ? {'offset': string((has(value.offset) ? int(value.offset) : 0) + 50)} : null"
+    max_pages: 20
+    output: { id: text, name: text, description: text, viewLink: text, createdAt: text, modifiedAt: text, team: record, owner: record }
+  list_items:
+    label: "List a board's items"
+    description: "What is on a board - all of it, or only sticky notes, cards, text, shapes, frames ... - each with its id, type, content, position, parent frame and who made and changed it; up to 1,000."
+    method: GET
+    path: "/boards/{{ input.board_id }}/items"
+    inputs:
+      - &board { name: board_id, label: "The board's id (in its address, after /board/)", required: true }
+      - { name: type, label: "Only sticky_note, card, text, shape, frame, image, document ..." }
+    query: { type: "{{ input.type }}", limit: "50" }
+    items: "has(value.data) ? value.data : []"
+    next: "has(value.cursor) && value.cursor != '' ? {'cursor': value.cursor} : null"
+    max_pages: 20
+    output: &item { id: text, type: text, data: record, style: record, position: record, geometry: record, parent: record, createdAt: text, createdBy: record, modifiedAt: text, modifiedBy: record, links: record }
+  list_items_by_tag:
+    label: Find items by tag
+    description: "A board's sticky notes and cards that carry a tag."
+    method: GET
+    path: "/boards/{{ input.board_id }}/items"
+    inputs:
+      - *board
+      - &tag { name: tag_id, label: "The tag's id", required: true }
+    query: { tag_id: "{{ input.tag_id }}", limit: "50" }
+    items: "has(value.data) ? value.data : []"
+    next: "has(value.data) && size(value.data) == 50 ? {'offset': string((has(value.offset) ? int(value.offset) : 0) + 50)} : null"
+    max_pages: 20
+    output: *item
+  get_sticky_note:
+    label: Get a sticky note
+    description: "One sticky note: its text (as simple HTML), shape, colour, position and frame."
+    method: GET
+    path: "/boards/{{ input.board_id }}/sticky_notes/{{ input.item_id }}"
+    inputs:
+      - *board
+      - &item_id { name: item_id, label: "The sticky note's id", required: true }
+    output: *item
+  create_sticky_note:
+    label: Add a sticky note
+    description: "A sticky note put on a board - its text, colour and shape, at a place on the board or inside a frame."
+    write: true
+    method: POST
+    path: "/boards/{{ input.board_id }}/sticky_notes"
+    inputs:
+      - *board
+      - { name: text, label: "Its text (simple HTML such as <p> and <strong> is kept)", required: true }
+      - { name: color, label: "Its colour: yellow, light_yellow, orange, green, light_green, cyan, blue, light_blue, pink, red, gray ..." }
+      - { name: shape, label: "square or rectangle" }
+      - { name: x, label: "Across from the board's centre (or the frame's top left)", kind: number }
+      - { name: y, label: "Down from the board's centre (or the frame's top left)", kind: number }
+      - { name: frame_id, label: "Inside this frame (its id)" }
+    send:
+      data: { content: "{{ input.text }}", shape: "{{ input.shape }}" }
+      style: { fillColor: "{{ input.color }}" }
+      position: '{{ If(IsBlank(input.x) && IsBlank(input.y), Blank(), { x: Coalesce(input.x, 0), y: Coalesce(input.y, 0) }) }}'
+      parent: '{{ If(IsBlank(input.frame_id), Blank(), { id: input.frame_id }) }}'
+    output: *item
+  attach_tag:
+    label: Tag an item
+    description: "A tag of the board put on a sticky note or card (each holds up to 8); the board shows it once reloaded."
+    write: true
+    method: POST
+    path: "/boards/{{ input.board_id }}/items/{{ input.item_id }}"
+    inputs:
+      - *board
+      - { name: item_id, label: "The sticky note's or card's id", required: true }
+      - *tag
+    query: { tag_id: "{{ input.tag_id }}" }
+    body: none
+    result: "{'tagged': true}"
+    output: { tagged: boolean }
+triggers:
+  new_sticky_note:
+    label: A new sticky note
+    description: "Each sticky note added to a board, asked for every 5 minutes, each once; the first poll notes what is there and runs nothing."
+    inputs:
+      - *board
+    poll:
+      method: GET
+      path: "/boards/{{ input.board_id }}/items"
+      query: { type: sticky_note, limit: "50" }
+      items: "has(value.data) ? value.data : []"
+      next: "has(value.cursor) && value.cursor != '' ? {'cursor': value.cursor} : null"
+      max_pages: 20
+      id: item.id
+      every: 5m

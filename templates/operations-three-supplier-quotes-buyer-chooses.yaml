@@ -1,0 +1,200 @@
+format: 2
+name: Ask three suppliers for a quote and let the buyer choose from a side-by-side comparison
+description: >-
+  A buyer fills in a form - what to buy, how many, by when, and up to three suppliers' email addresses. Each supplier
+  gets a request for quote with its own reference and is asked to reply by email. When the replies are in (three days
+  by default), a model reads each one - only its text, without greeting, signature, addresses or phone numbers - for the unit
+  price, currency, lead time and how long the price holds. The buyer gets the quotes side by side, cheapest and
+  quickest marked, and chooses on a form; the chosen supplier is told by email. A supplier that has not replied is
+  shown as such. Needs: a Gmail sign-in called gmail (the buyer's or purchasing's mailbox) and an AI credential
+  called model.
+category: Operations
+trigger:
+  form:
+    title: Ask suppliers for a quote
+    fields:
+      - { name: product, label: What to buy, type: text, required: true, max_length: 200 }
+      - { name: details, label: "Details (size, grade, standard...)", type: long_text, max_length: 2000 }
+      - { name: quantity, label: How many, type: number, required: true, min: 1 }
+      - { name: unit, label: "Unit (pieces, kg, m...)", type: text, required: true, max_length: 20 }
+      - { name: needed_by, label: Needed by, type: date, required: true }
+      - { name: supplier_1, label: Supplier 1's email, type: email, required: true }
+      - { name: supplier_2, label: Supplier 2's email, type: email }
+      - { name: supplier_3, label: Supplier 3's email, type: email }
+      - { name: buyer, label: Your email, type: email, required: true }
+    thanks: The suppliers are asked. You get their quotes side by side when they are in.
+# What a test runs on: a form as a buyer fills it in.
+sample:
+  product: Stainless steel hex bolts M10 x 40, A4-70
+  details: DIN 933, fully threaded, packed in boxes of 100.
+  quantity: 2000
+  unit: pieces
+  needed_by: "2027-01-15"
+  supplier_1: sales@nordfast.example
+  supplier_2: quotes@boltwerk.example
+  supplier_3: ""
+  buyer: purchasing@harbourworks.example
+steps:
+  - name: settings
+    set:
+      # Change these to your own.
+      days_to_reply: "{{ 3 }}"
+      company: '{{ "Harbour Works Ltd, purchasing" }}'
+  - name: rfq
+    set:
+      ref: '{{ "RFQ-" & format_time(Now(), "%Y%m%d-%H%M%S") }}'
+      suppliers: >-
+        {{ Distinct(Filter([Lower(Trim(supplier_1)), Lower(Trim(Coalesce(supplier_2, ""))), Lower(Trim(Coalesce(supplier_3, "")))],
+           Not(IsBlank(Value))), Value) }}
+      what: >-
+        {{ quantity & " " & unit & " of " & product & If(IsBlank(details), "", Char(10) & details) & Char(10) &
+           "Needed by " & needed_by }}
+  - name: ask
+    for_each:
+      items: "{{ steps.rfq.suppliers }}"
+      steps:
+        - name: request
+          gmail:
+            action: send_email
+            credential: gmail
+            to: "{{ item }}"
+            subject: '{{ "Request for quote " & steps.rfq.ref & ": " & product }}'
+            text: >-
+              {{ "Hello," & Char(10) & Char(10) & "Please quote for:" & Char(10) & steps.rfq.what & Char(10) & Char(10) &
+                 "Reply to this email within " & steps.settings.days_to_reply & " days with your unit price and currency, " &
+                 "your lead time in days, and how long the price holds. Please keep " & steps.rfq.ref & " in the subject." &
+                 Char(10) & Char(10) & "Thank you," & Char(10) & steps.settings.company }}
+          retry: { attempts: 3, wait: 30s }
+  - name: replies_in
+    wait: 3d
+  - name: replies
+    gmail:
+      action: find_emails
+      credential: gmail
+      q: '{{ "subject:" & Char(34) & steps.rfq.ref & Char(34) & " -from:me" }}'
+    retry: { attempts: 3, wait: 30s }
+  - name: read
+    for_each:
+      items: "{{ FirstN(Coalesce(steps.replies, []), 15) }}"
+      steps:
+        - name: mail
+          gmail: { action: read_email, credential: gmail, message_id: "{{ item.id }}" }
+          retry: { attempts: 3, wait: 10s }
+        - name: parts
+          javascript: |
+            const m = steps.mail || {};
+            const from = (((m.payload || {}).headers || []).find((h) => String(h.name).toLowerCase() === "from") || {}).value || "";
+            const find = (p) => {
+              if (!p) return "";
+              if (p.mimeType === "text/plain" && p.body && p.body.data) return p.body.data;
+              for (const q of p.parts || []) { const d = find(q); if (d) return d; }
+              return "";
+            };
+            const address = (from.match(/<([^>]+)>/) || [null, from])[1].trim().toLowerCase();
+            return { from: address, data: find(m.payload), snippet: m.snippet || "", at: Number(m.internalDate) || 0 };
+        - name: decoded
+          set:
+            text: >-
+              {{ If(IsBlank(steps.parts.data), steps.parts.snippet,
+                 Base64Decode(Substitute(Substitute(steps.parts.data, "-", "+"), "_", "/"))) }}
+        # Only the reply itself reaches the model: no quoted request, no addresses, no phone numbers.
+        - name: clean
+          javascript: |
+            let t = String(steps.decoded.text || "");
+            t = t.split(/\r?\n(?:On .{0,200}wrote:|-----Original Message-----|From: )/)[0];
+            let lines = t.split(/\r?\n/).filter((l) => !l.startsWith(">"));
+            // The greeting and everything from the sign-off on (names, titles) are left out too.
+            if (lines.length && /^\s*(hi|hello|dear|hey|good (morning|afternoon)|guten tag|hallo|bonjour|hola)\b/i.test(lines[0])) lines = lines.slice(1);
+            const end = lines.findIndex((l) => /^\s*(regards|best|kind regards|best regards|many thanks|thanks|thank you|cheers|sincerely|yours|mit freundlichen|met vriendelijke|cordialement|saludos)\b/i.test(l));
+            if (end > 0) lines = lines.slice(0, end);
+            t = lines.join("\n");
+            t = t.replace(/[\w.+-]+@[\w-]+(\.[\w-]+)+/g, "[address]").replace(/\+?\d[\d\s().-]{7,}\d/g, (s) => (/[a-z]/i.test(s) ? s : "[phone]"));
+            return t.slice(0, 3000);
+        - name: quote
+          ai:
+            credential: model
+            system: >-
+              Read a supplier's reply to a request for quote. Give the unit price as a number, its currency (ISO code),
+              the lead time in days, the date the price holds until (YYYY-MM-DD), and any condition in a few words
+              (minimum order, delivery cost, payment terms). Null for what the reply does not say; declined true when
+              the supplier says it will not quote.
+            prompt: '{{ "We asked for: " & steps.rfq.what & Char(10) & Char(10) & "The reply:" & Char(10) & steps.clean }}'
+            schema:
+              type: object
+              properties:
+                unit_price: { type: [number, "null"] }
+                currency: { type: [string, "null"] }
+                lead_days: { type: [integer, "null"] }
+                valid_until: { type: [string, "null"] }
+                conditions: { type: [string, "null"], maxLength: 200 }
+                declined: { type: boolean }
+              required: [unit_price, currency, lead_days, declined]
+            temperature: 0
+            max_tokens: 300
+          retry: { attempts: 2, wait: 20s }
+          on_error: continue
+  - name: compare
+    javascript: |
+      const asked = steps.rfq.suppliers;
+      const latest = {};
+      for (const r of steps.read || []) {
+        const from = r.parts.from;
+        if (!asked.includes(from)) continue;
+        if (!latest[from] || r.parts.at > latest[from].at) latest[from] = { at: r.parts.at, q: (r.quote && r.quote.json) || {} };
+      }
+      const qty = Number(value.quantity) || 0;
+      const quotes = asked.map((s) => {
+        const q = latest[s] ? latest[s].q : null;
+        if (!q) return { supplier: s, state: "no reply" };
+        if (q.declined) return { supplier: s, state: "declined" };
+        if (q.unit_price == null) return { supplier: s, state: "replied without a price" };
+        return { supplier: s, state: "quoted", unit_price: q.unit_price, currency: q.currency || "", total: Math.round(q.unit_price * qty * 100) / 100,
+                 lead_days: q.lead_days, valid_until: q.valid_until || "", conditions: q.conditions || "" };
+      });
+      const priced = quotes.filter((q) => q.state === "quoted");
+      const currencies = new Set(priced.map((q) => q.currency));
+      const cheapest = currencies.size === 1 && priced.length ? priced.reduce((a, b) => (b.total < a.total ? b : a)).supplier : null;
+      const timed = priced.filter((q) => q.lead_days != null);
+      const quickest = timed.length ? timed.reduce((a, b) => (b.lead_days < a.lead_days ? b : a)).supplier : null;
+      const lines = quotes.map((q) => q.state !== "quoted" ? q.supplier + ": " + q.state :
+        q.supplier + ": " + q.unit_price + " " + q.currency + " per unit (" + value.unit + "), " + q.total.toFixed(2) + " " + q.currency + " in all, " +
+        String(q.lead_days == null ? "lead time not given" : q.lead_days + " days") +
+        ("" + (q.valid_until ? ", holds until " + q.valid_until : "") + (q.conditions ? " - " + q.conditions : "")) +
+        ("" + (q.supplier === cheapest ? "  [cheapest]" : "") + (q.supplier === quickest ? "  [quickest]" : "")));
+      return { quotes, lines, choices: priced.map((q) => q.supplier).concat(["None of them"]), priced: priced.length };
+  - name: tell_buyer
+    gmail:
+      action: send_email
+      credential: gmail
+      to: "{{ buyer }}"
+      subject: '{{ "Quotes for " & product & " (" & steps.rfq.ref & "): " & steps.compare.priced & " of " & CountRows(steps.compare.quotes) }}'
+      text: >-
+        {{ "The quotes for " & steps.rfq.what & Char(10) & Char(10) & Concat(steps.compare.lines, Value, Char(10)) &
+           Char(10) & Char(10) & "Read from the suppliers' replies by a model: check a figure against the email before you choose." &
+           Char(10) & "Choose here: " & links.choose }}
+    retry: { attempts: 3, wait: 30s }
+  - name: choose
+    form:
+      title: '{{ "Choose a supplier for " & product }}'
+      description: '{{ Concat(steps.compare.lines, Value, " | ") }}'
+      fields:
+        - { name: supplier, label: Supplier, type: dropdown, required: true, options: "{{ steps.compare.choices }}" }
+        - { name: note, label: "A note for the supplier (delivery address, PO number...)", type: long_text, max_length: 1000 }
+      timeout: 7d
+      on_timeout: continue
+  - name: order
+    if:
+      when: '{{ And(Not(steps.choose.timed_out), steps.choose.supplier <> "None of them", Not(IsBlank(steps.choose.supplier))) }}'
+      then:
+        - name: accept
+          gmail:
+            action: send_email
+            credential: gmail
+            to: "{{ steps.choose.supplier }}"
+            subject: '{{ "Your quote " & steps.rfq.ref & " is accepted: " & product }}'
+            text: >-
+              {{ "Hello," & Char(10) & Char(10) & "We accept your quote for:" & Char(10) & steps.rfq.what & Char(10) & Char(10) &
+                 If(IsBlank(steps.choose.note), "", steps.choose.note & Char(10) & Char(10)) &
+                 "A purchase order follows. Please confirm the delivery date." & Char(10) & Char(10) & "Thank you," & Char(10) &
+                 steps.settings.company }}
+          retry: { attempts: 3, wait: 30s }

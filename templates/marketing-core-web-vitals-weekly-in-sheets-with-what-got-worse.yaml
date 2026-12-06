@@ -1,0 +1,71 @@
+format: 2
+name: Core Web Vitals for your main pages each week, and what got worse
+description: >-
+  Every Monday morning your main pages are checked with Google's PageSpeed Insights, on a phone, and one row a page
+  goes into a Google Sheet: the performance score, how long the main content takes to show (LCP), how much the page
+  jumps while loading (CLS), and how quickly it answers a tap (INP, from real visitors' Chrome data when the page has
+  enough of them). Each row says what is over Google's "good" limits - LCP over 2.5 seconds, CLS over 0.1, INP over
+  200 ms - and what got worse since last week (the score down 5 points or more, LCP or INP 20% slower), so a slow
+  release is caught within the week. LCP and CLS are measured in Google's lab, so they move a little from week to
+  week. Nothing is sent to a model. Needs: a PageSpeed Insights credential called pagespeed (an API key) and a Google
+  Sheets sign-in called sheets. Make the sheet first, with the header Day, Page, Score, LCP ms, CLS, INP ms, Over the
+  limits, Worse than last week.
+category: Marketing
+trigger:
+  schedule: { every: week, on: [monday], at: "06:00", timezone: Europe/London }
+sample:
+  scheduled_at: "2026-12-07T06:00:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the pages to check (up to 20), the device, the spreadsheet (its id is in its address)
+      # and sheet.
+      pages: '{{ ["https://www.shop.example/", "https://www.shop.example/products/arc-floor-lamp-brass", "https://www.shop.example/collections/floor-lamps"] }}'
+      device: '{{ "mobile" }}'
+      spreadsheet: '{{ "your-spreadsheet-id" }}'
+      sheet: '{{ "Web vitals" }}'
+  - name: checks
+    for_each:
+      items: "{{ FirstN(steps.settings.pages, 20) }}"
+      steps:
+        - name: check
+          pagespeed_insights: { action: analyze_page, credential: pagespeed, url: "{{ item }}", device: "{{ steps.settings.device }}" }
+          retry: { attempts: 3, wait: 30s }
+          on_error: continue
+  - name: compared
+    javascript:
+      state: true
+      code: |
+        // Each page against Google's "good" limits and against last week's numbers, kept between runs.
+        const before = state.pages || {};
+        const kept = {};
+        const day = new Date().toISOString().slice(0, 10);
+        const rows = (steps.checks || []).map((c, i) => {
+          const url = steps.settings.pages[i];
+          const r = c.check || {};
+          if (r.error || r.score == null) return [day, url, "", "", "", "", "Not checked: " + String(r.error || "no answer").slice(0, 150), ""];
+          const over = [];
+          if (r.lcp_ms > 2500) over.push("LCP " + (r.lcp_ms / 1000).toFixed(1) + " s");
+          if (r.cls > 0.1) over.push("CLS " + r.cls);
+          if (r.inp_ms != null && r.inp_ms > 200) over.push("INP " + r.inp_ms + " ms");
+          const was = before[url];
+          const worse = [];
+          if (was) {
+            if (was.score - r.score >= 5) worse.push("score " + was.score + " -> " + r.score);
+            if (was.lcp_ms && r.lcp_ms > was.lcp_ms * 1.2) worse.push("LCP " + was.lcp_ms + " -> " + r.lcp_ms + " ms");
+            if (was.inp_ms && r.inp_ms != null && r.inp_ms > was.inp_ms * 1.2) worse.push("INP " + was.inp_ms + " -> " + r.inp_ms + " ms");
+          }
+          kept[url] = { score: r.score, lcp_ms: r.lcp_ms, cls: r.cls, inp_ms: r.inp_ms };
+          return [day, url, r.score, r.lcp_ms, r.cls, r.inp_ms == null ? "" : r.inp_ms, over.join(", "),
+                  was ? worse.join(", ") : "(first week)"];
+        });
+        state.pages = Object.assign({}, before, kept);
+        return { rows: rows };
+  - name: saved
+    google_sheets:
+      action: add_rows
+      credential: sheets
+      spreadsheet_id: "{{ steps.settings.spreadsheet }}"
+      sheet: "{{ steps.settings.sheet }}"
+      rows: "{{ steps.compared.rows }}"
+    retry: { attempts: 3, wait: 30s }

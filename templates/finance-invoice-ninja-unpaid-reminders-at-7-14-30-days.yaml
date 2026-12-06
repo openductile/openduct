@@ -1,0 +1,80 @@
+format: 2
+name: Unpaid invoices from Invoice Ninja, reminded at 7, 14 and 30 days overdue
+description: >-
+  Every weekday morning your overdue invoices in Invoice Ninja are checked, and a client whose invoice is exactly 7,
+  14 or 30 days past due gets a reminder from your own Gmail: polite at 7 days, firmer at 14, and at 30 a last
+  notice saying what happens next - each with the invoice's number, the amount still owed and the link to view and
+  pay it online. Invoices paid in part are reminded of what is left; at 30 days you are told in Slack too, to decide
+  whether to call. Each reminder goes once. Nothing is sent to a model. Needs: an Invoice Ninja credential called
+  invoiceninja, a Gmail sign-in called gmail, and a Slack credential called slack.
+category: Finance
+trigger:
+  schedule: { every: weekday, at: "09:00", timezone: Europe/London }
+sample:
+  scheduled_at: "2026-12-04T09:00:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own.
+      business: '{{ "Harbour Works" }}'
+      currency: '{{ "EUR" }}'
+  - name: overdue
+    invoice_ninja: { action: list_invoices, credential: invoiceninja, client_status: overdue }
+    retry: { attempts: 3, wait: 1m }
+  - name: due_today
+    set:
+      list: >-
+        {{ Filter(ForAll(Coalesce(steps.overdue, []) As i, Patch(i, { days: If(IsBlank(i.due_date), -1, Int(diff_time(Now(), DateTimeValue(i.due_date), "days"))) })),
+        And(Value(Coalesce(balance, 0)) > 0, days in [7, 14, 30])) }}
+  - name: each
+    for_each:
+      items: "{{ steps.due_today.list }}"
+      steps:
+        - name: sent_before
+          table: { name: invoice_reminders, action: get, where: { invoice: "{{ item.id }}", days: "{{ item.days }}" }, limit: 1 }
+        - name: new_one
+          if:
+            when: "{{ CountRows(steps.sent_before) = 0 }}"
+            then:
+              - name: client
+                invoice_ninja: { action: get_client, credential: invoiceninja, id: "{{ item.client_id }}" }
+                retry: { attempts: 3, wait: 30s }
+              - name: to
+                set:
+                  email: '{{ Coalesce(First(Filter(Coalesce(steps.client.contacts, []), Not(IsBlank(email)))).email, "") }}'
+                  name: '{{ Coalesce(First(steps.client.contacts).first_name, steps.client.name, "") }}'
+                  link: '{{ Coalesce(First(Coalesce(item.invitations, [])).link, "") }}'
+                  owed: '{{ Text(Value(item.balance), "#,##0.00") & " " & steps.settings.currency }}'
+              - name: mailed
+                if:
+                  when: "{{ Not(IsBlank(steps.to.email)) }}"
+                  then:
+                    - gmail:
+                        action: send_email
+                        credential: gmail
+                        to: "{{ steps.to.email }}"
+                        subject: >-
+                          {{ Switch(item.days, 7, "A reminder: invoice " & item.number, 14, "Invoice " & item.number & " is two weeks overdue",
+                          "Last notice: invoice " & item.number) }}
+                        text: >-
+                          {{ "Hello " & steps.to.name & "," & Char(10) & Char(10) &
+                          Switch(item.days,
+                          7, "A friendly reminder that invoice " & item.number & " was due a week ago, and " & steps.to.owed & " is still open. If it is on its way, thank you - please ignore this.",
+                          14, "Invoice " & item.number & " is now two weeks overdue, with " & steps.to.owed & " still open. Please let us know when we can expect payment.",
+                          "Invoice " & item.number & " is 30 days overdue, with " & steps.to.owed & " still open. If it is not paid or we have not heard from you within 7 days, we will have to pause further work and pass it on for collection.") &
+                          If(IsBlank(steps.to.link), "", Char(10) & Char(10) & "View and pay it online: " & steps.to.link) &
+                          Char(10) & Char(10) & "Kind regards," & Char(10) & steps.settings.business }}
+                      retry: { attempts: 3, wait: 1m }
+                    - table: { name: invoice_reminders, action: insert, row: { invoice: "{{ item.id }}", number: "{{ item.number }}", days: "{{ item.days }}", at: "{{ Now() }}" } }
+              - name: last_notice
+                if:
+                  when: "{{ Or(item.days = 30, IsBlank(steps.to.email)) }}"
+                  then:
+                    - slack:
+                        action: send
+                        credential: slack
+                        channel: "#finance"
+                        text: >-
+                          {{ ":money_with_wings: Invoice " & item.number & " (" & Coalesce(steps.client.name, "a client") & ") is " & Text(item.days) & " days overdue, " &
+                          steps.to.owed & " open" & If(IsBlank(steps.to.email), " - the client has no email in Invoice Ninja, so no reminder went.", " - the last notice went today.") }}
+                      retry: { attempts: 3, wait: 15s }

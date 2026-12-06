@@ -46,6 +46,8 @@ webhook credential with the channel's incoming webhook address (Workflows, or th
 
 ## Tested
 
+Not run against a live account; tested against recorded exchanges.
+
 Recorded exchanges (`tests/`) from Microsoft's documented requests and answers: sending, replying, cards, listing,
 reading, and the subscription's creation, renewal (and creation again when it is gone), deletion, validation and
-notifications, with made-up ids. None was run against a live tenant.
+notifications, with made-up ids.

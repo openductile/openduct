@@ -178,6 +178,7 @@ async fn form_trigger(state: &State, call: &Call, hook: &str, answering: bool) -
             values,
             problems,
             password: !form.password.is_empty(),
+            choice: None,
         };
         html(status, form_page(&form, &filled))
     };
@@ -306,6 +307,12 @@ async fn wait(state: &State, call: &Call, token: &str) -> Answer {
         );
     }
     let target = format!("wait|{token}");
+    // send and wait in a messenger: an approval's button there opens the page with its choice made.
+    let query = crate::hooks::form(&call.query);
+    let choice = query
+        .get("choice")
+        .and_then(Value::as_str)
+        .filter(|c| matches!(*c, "approve" | "reject"));
     let page = |status: StatusCode, values: &[(String, String)], problems: &[(String, String)]| {
         let shown = page_token(state, &target);
         let filled = Filled {
@@ -313,6 +320,7 @@ async fn wait(state: &State, call: &Call, token: &str) -> Answer {
             values,
             problems,
             password: false,
+            choice: if status == StatusCode::OK { choice } else { None },
         };
         html(status, form_page(&form, &filled))
     };
@@ -344,10 +352,27 @@ async fn wait(state: &State, call: &Call, token: &str) -> Answer {
         let again = "This page was open too long, or came from elsewhere: please send it again.".to_owned();
         return page(StatusCode::BAD_REQUEST, &values, &[(String::new(), again)]);
     }
-    let answers = match openduct_flow::forms::check(&form, &given) {
+    let mut answers = match openduct_flow::forms::check(&form, &given) {
         Ok(a) => a,
         Err(problems) => return page(StatusCode::UNPROCESSABLE_ENTITY, &values, &problems),
     };
+    // An approval says who answered it: the person signed in to the studio in this browser, if they are one of the
+    // workflow's workspace. One that names its approvers is answered by them alone.
+    if let Some(approval) = &form.approval {
+        let by = answerer(state, call, &summary.workflow).await;
+        if !approval.may_answer(by.as_deref()) {
+            let why = if by.is_some() {
+                "You are not one of the people this approval names: one of them must answer it."
+            } else {
+                "Only the people this approval names may answer it: sign in to the studio in this browser, then send \
+                 it again."
+            };
+            return page(StatusCode::FORBIDDEN, &values, &[(String::new(), why.to_owned())]);
+        }
+        if let Some(fields) = answers.as_object_mut() {
+            fields.insert("answered_by".to_owned(), by.map_or(Value::Null, Value::String));
+        }
+    }
     match state.waits.answer(token, "answer", &answers).await {
         Ok(Answered::Taken) => html(StatusCode::OK, thanks_page(&form)),
         Ok(Answered::Already(_)) => html(
@@ -369,6 +394,20 @@ async fn wait(state: &State, call: &Call, token: &str) -> Answer {
             )
         }
     }
+}
+
+/// The e-mail address of the person signed in to the studio with this call, if they are one of the workspace of
+/// `workflow`.
+async fn answerer(state: &State, call: &Call, workflow: &str) -> Option<String> {
+    let (user, _) = crate::api::signed_in(state, call).await.ok()?;
+    let workspace = state.model.workflows.get(workflow).await?.workspace;
+    let member = state
+        .model
+        .workspaces_of(&user)
+        .await
+        .iter()
+        .any(|(w, _)| w.id == workspace);
+    member.then(|| user.email.to_ascii_lowercase())
 }
 
 /// A call to a wait for a call: what it sent is the step's result.

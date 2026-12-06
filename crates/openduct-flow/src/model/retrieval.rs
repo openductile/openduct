@@ -115,9 +115,10 @@ impl Reader {
             "paragraphs" => SplitBy::Paragraphs,
             "sentences" => SplitBy::Sentences,
             "markdown" => SplitBy::Markdown,
+            "tokens" => SplitBy::Tokens,
             other => {
                 return Err(format!(
-                    "{at}.by: characters, paragraphs, sentences or markdown, not {other:?}"
+                    "{at}.by: characters, paragraphs, sentences, markdown or tokens, not {other:?}"
                 ));
             }
         };

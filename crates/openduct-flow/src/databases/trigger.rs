@@ -134,9 +134,9 @@ pub(crate) fn parse(kind: &str, s: &Map<String, Json>) -> Result<RowsTrigger, St
     let condition = match text("where") {
         None => None,
         Some(w) => {
-            if w.len() > MOST_WHERE || w.contains("{{") {
+            if w.len() > MOST_WHERE || crate::template::is_worked_out(w) {
                 return Err(format!(
-                    "{kind}.where: an SQL condition of at most {MOST_WHERE} bytes, with no {{{{ }}}}"
+                    "{kind}.where: an SQL condition of at most {MOST_WHERE} bytes, and not a formula"
                 ));
             }
             let whole = format!("SELECT 1 FROM t WHERE {w}");

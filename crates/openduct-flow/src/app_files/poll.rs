@@ -139,6 +139,26 @@ fn hash(text: &str) -> String {
     d.as_ref().iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// An item's version as kept: a hash of it, or "" for none - null or empty text, as a trigger that tells no
+/// versions keeps. So a version may depend on an input (`input.changes ? item.updated_at : ''`): with the input
+/// off, an item seen once is not new again.
+fn version_kept(v: &Value) -> String {
+    match v {
+        Value::Null => String::new(),
+        Value::Text(t) if t.is_empty() => String::new(),
+        other => hash(&other.to_json()).chars().take(16).collect(),
+    }
+}
+
+/// A version as a poll before kept it, read as it is kept now: null and empty text were kept as their hashes, and
+/// are none.
+fn version_read(kept: &str) -> &str {
+    let was_none = [Value::Null, Value::text("")]
+        .iter()
+        .any(|none| hash(&none.to_json()).get(..16) == Some(kept));
+    if was_none { "" } else { kept }
+}
+
 /// An item's id as kept: its text, or a long one's hash.
 fn id_text(v: &Value) -> Option<String> {
     let t = crate::template::as_text(v);
@@ -267,23 +287,28 @@ impl<'a> Polling<'a> {
             }
             Phase::Reading(at) => {
                 let (request, action) = self.each_action()?.ok_or("nothing to read")?;
-                let item = self
-                    .taken
-                    .get(at)
-                    .map(|(_, _, v)| v.clone())
-                    .unwrap_or(Value::Null);
-                let names = match &self.names {
-                    Value::Record(r) => {
-                        let mut r = (**r).clone();
-                        r.insert("item".to_owned(), item);
-                        Value::record(r)
-                    }
-                    other => other.clone(),
-                };
-                let inputs = inputs_for(request, &names)?;
+                let inputs = self.reading_inputs(request, at)?;
                 super::request(self.app, action, credential, &inputs, &Value::Null).map(Some)
             }
         }
+    }
+
+    /// The inputs of the request that reads the item taken at `at` in full: the trigger's names, and `item`.
+    fn reading_inputs(&self, request: &Request, at: usize) -> Result<Value, String> {
+        let item = self
+            .taken
+            .get(at)
+            .map(|(_, _, v)| v.clone())
+            .unwrap_or(Value::Null);
+        let names = match &self.names {
+            Value::Record(r) => {
+                let mut r = (**r).clone();
+                r.insert("item".to_owned(), item);
+                Value::record(r)
+            }
+            other => other.clone(),
+        };
+        inputs_for(request, &names)
     }
 
     /// Takes the answer to the request just sent.
@@ -292,7 +317,8 @@ impl<'a> Polling<'a> {
             Phase::Done => Err("the poll had finished".to_owned()),
             Phase::Listing => {
                 let action = self.list_action()?;
-                let got = super::answer(self.app, action, &self.credential, answer, &self.page)?;
+                let inputs = inputs_for(&self.poll.list, &self.names)?;
+                let got = super::answer(self.app, action, &self.credential, &inputs, answer, &self.page)?;
                 let seen_here = self.poll.newest_first
                     && match self.seen {
                         // The first poll only notes what is there now: the newest page is enough.
@@ -320,8 +346,9 @@ impl<'a> Polling<'a> {
                 Ok(())
             }
             Phase::Reading(at) => {
-                let (_, action) = self.each_action()?.ok_or("nothing to read")?;
-                let got = super::answer(self.app, action, &self.credential, answer, &Value::Null)?;
+                let (request, action) = self.each_action()?.ok_or("nothing to read")?;
+                let inputs = self.reading_inputs(request, at)?;
+                let got = super::answer(self.app, action, &self.credential, &inputs, answer, &Value::Null)?;
                 if let Some(t) = self.taken.get_mut(at) {
                     t.2 = got.result;
                 }
@@ -366,7 +393,7 @@ impl<'a> Polling<'a> {
             names: &names,
         };
         let v = version.evaluate(&env).map_err(|e| format!("version: {e}"))?;
-        Ok(hash(&v.to_json()).chars().take(16).collect())
+        Ok(version_kept(&v))
     }
 
     /// The items listed, oldest first, told apart; those to run taken; what is seen now worked out.
@@ -391,7 +418,12 @@ impl<'a> Polling<'a> {
         }
         let before: HashMap<&str, &str> = self
             .seen
-            .map(|s| s.items.iter().map(|(i, v)| (i.as_str(), v.as_str())).collect())
+            .map(|s| {
+                s.items
+                    .iter()
+                    .map(|(i, v)| (i.as_str(), version_read(v)))
+                    .collect()
+            })
             .unwrap_or_default();
         let first = self.seen.is_none();
         let new = |(id, version, _): &(String, String, Value)| {
@@ -534,7 +566,7 @@ pub(crate) async fn fresh(
     let request = super::oauth::refresh(sign_in, credential, registration.as_ref())
         .map_err(|e| format!("{name}: {e}"))?;
     let answer = effects.http(request).await?;
-    let tokens = super::oauth::tokens(&answer, credential).map_err(|e| format!("{name}: {e}"))?;
+    let tokens = super::oauth::tokens_of(sign_in, &answer, credential).map_err(|e| format!("{name}: {e}"))?;
     effects.keep_credential(name, tokens.clone()).await?;
     let mut updated = credential.clone();
     updated.fields.extend(tokens);
@@ -550,6 +582,10 @@ pub(crate) async fn send(
     build: &(dyn Fn(&Credential) -> Result<Option<HttpRequest>, String> + Sync),
 ) -> Result<Option<Value>, String> {
     let oauth = app.sign_in(&credential.kind).filter(|s| s.oauth2.is_some());
+    if let Some(sign_in) = oauth {
+        let registration = effects.registration(&app.id);
+        *credential = super::oauth::with_registration(sign_in, credential, registration.as_ref());
+    }
     if let Some(sign_in) = oauth
         && super::oauth::wanted(sign_in, credential, false)
     {

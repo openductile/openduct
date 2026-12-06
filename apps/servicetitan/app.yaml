@@ -1,0 +1,261 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# ServiceTitan: written by hand from ServiceTitan's API descriptions (developer.servicetitan.io: Job Planning and
+# Management v2, Dispatch v2, CRM v2 - read 2026-12-04) and its sign-in guide (client credentials, the app key).
+# Memberships v2 (recurring service events, customer memberships) from developer.servicetitan.io/api/docs/apis/
+# tenant-memberships-v2, read 2026-12-04.
+format: 2
+app: servicetitan
+name: ServiceTitan
+category: field service
+description: Jobs, appointments, technicians' assignments, customers, invoices, pricebook materials and maintenance plan visits in ServiceTitan, and notes on jobs.
+docs: https://developer.servicetitan.io/apis/
+hosts: [api.servicetitan.io, auth.servicetitan.io]
+base_url: https://api.servicetitan.io
+sign_in:
+  - id: servicetitan
+    label: "An app's client id and secret, its app key and the tenant"
+    fields:
+      - { name: client_id, label: "The client ID (Manage API Application Access, the app's details)" }
+      - { name: client_secret, label: "The client secret", secret: true }
+      - { name: app_key, label: "The app key (the app's Keys, Application Key, in the developer portal)", secret: true }
+      - { name: tenant, label: "The tenant ID (shown in the app's details, with the client ID)" }
+    oauth2: { grant: client_credentials, token: "https://auth.servicetitan.io/connect/token" }
+    headers:
+      Authorization: "Bearer {{ credential.access_token }}"
+      ST-App-Key: "{{ credential.app_key }}"
+# ServiceTitan's refusals: {type, title, status, traceId, errors: {field: [what is wrong]}}.
+error: >-
+  status < 400 ? null
+  : (has(value.title)
+    ? string(value.title) + (has(value.errors) && type(value.errors) == map && size(value.errors) > 0
+      ? ': ' + value.errors.map(k, k + ' - ' + value.errors[k].join(' ')).join('; ') : '')
+    : null)
+actions:
+  list_jobs:
+    label: List jobs
+    description: >-
+      Jobs - of one status or priority, created, completed or changed between two times, or one customer's - each
+      with its number, customer, location, status, priority, total, completion time and summary; every page.
+    method: GET
+    path: "/jpm/v2/tenant/{{ credential.tenant }}/jobs"
+    inputs:
+      - { name: status, label: "Scheduled, Dispatched, InProgress, Hold, Completed or Canceled" }
+      - { name: completed_since, label: "Completed on or after (UTC): 2026-12-03T00:00:00Z" }
+      - { name: completed_before, label: "Completed before (UTC)" }
+      - { name: modified_since, label: "Changed on or after (UTC)" }
+      - { name: customer_id, label: "Only this customer's (their ID)" }
+      - { name: priority, label: "Only this priority: Low, Normal, High or Urgent" }
+      - { name: created_since, label: "Created on or after (UTC)" }
+    query:
+      jobStatus: "{{ input.status }}"
+      priority: "{{ input.priority }}"
+      createdOnOrAfter: "{{ input.created_since }}"
+      completedOnOrAfter: "{{ input.completed_since }}"
+      completedBefore: "{{ input.completed_before }}"
+      modifiedOnOrAfter: "{{ input.modified_since }}"
+      customerId: "{{ input.customer_id }}"
+      page: "1"
+    items: value.data
+    next: "value.hasMore ? {'page': string(int(value.page) + 1)} : null"
+    output: { id: number, jobNumber: text, customerId: number, locationId: number, jobStatus: text, priority: text, total: number, completedOn: text, createdOn: text, businessUnitId: number, jobTypeId: number, summary: text }
+  get_job:
+    label: Look up a job
+    description: One job by its ID - number, customer, location, status, total, completion time, summary.
+    method: GET
+    path: "/jpm/v2/tenant/{{ credential.tenant }}/jobs/{{ input.job_id }}"
+    inputs:
+      - { name: job_id, label: "The job's ID", required: true }
+    output: { id: number, jobNumber: text, customerId: number, locationId: number, jobStatus: text, total: number, completedOn: text, summary: text }
+  # Accounting v2 (Invoices_GetList) and Pricebook v2 (Materials_GetList), from their API descriptions at
+  # developer.servicetitan.io/api/docs/apis/tenant-accounting-v2 and .../tenant-pricebook-v2, read 2026-12-04.
+  list_invoices:
+    label: List invoices
+    description: >-
+      Invoices - one job's, or those dated or changed between two times - each with its number, date, total, balance,
+      job, customer and items (each item's type - Service, Material, Equipment - SKU, quantity, cost and price); every
+      page. Needs read access to Accounting Invoices.
+    method: GET
+    path: "/accounting/v2/tenant/{{ credential.tenant }}/invoices"
+    inputs:
+      - { name: job_id, label: "Only this job's (its ID)" }
+      - { name: invoiced_since, label: "Dated on or after (UTC): 2026-12-04T00:00:00Z" }
+      - { name: invoiced_before, label: "Dated before (UTC)" }
+      - { name: modified_since, label: "Changed on or after (UTC)" }
+    query:
+      jobId: "{{ input.job_id }}"
+      invoicedOnOrAfter: "{{ input.invoiced_since }}"
+      invoicedOnBefore: "{{ input.invoiced_before }}"
+      modifiedOnOrAfter: "{{ input.modified_since }}"
+      page: "1"
+      pageSize: "50"
+    items: value.data
+    next: "value.hasMore ? {'page': string(int(value.page) + 1)} : null"
+    output: { id: number, referenceNumber: text, invoiceDate: text, total: text, balance: text, job: record, customer: record, items: list, active: boolean, invoiceConfiguration: text }
+  list_materials:
+    label: List pricebook materials
+    description: >-
+      Materials in the pricebook - by their IDs (up to 50, such as an invoice item's skuId) or by words in their name,
+      code or description - each with its code, name, cost, unit, whether it is stocked, and its primary vendor (name,
+      the vendor's own part number and cost); every page. Needs read access to Pricebook Materials.
+    method: GET
+    path: "/pricebook/v2/tenant/{{ credential.tenant }}/materials"
+    inputs:
+      - { name: ids, label: "Only these (their IDs, separated by commas, at most 50)" }
+      - { name: search, label: "Words in the name, code or description" }
+    query:
+      ids: "{{ input.ids }}"
+      searchText: "{{ input.search }}"
+      page: "1"
+    items: value.data
+    next: "value.hasMore ? {'page': string(int(value.page) + 1)} : null"
+    output: { id: number, code: text, displayName: text, description: text, cost: number, unitOfMeasure: text, isInventory: boolean, primaryVendor: record, otherVendors: list, active: boolean }
+  add_job_note:
+    label: Add a note to a job
+    description: A note on a job, as the office and the technicians see it - pinned to the top if asked.
+    write: true
+    method: POST
+    path: "/jpm/v2/tenant/{{ credential.tenant }}/jobs/{{ input.job_id }}/notes"
+    inputs:
+      - { name: job_id, label: "The job's ID", required: true }
+      - { name: text, label: "The note", required: true }
+      - { name: pin, label: "Pin it to the top", kind: boolean }
+    send: { text: "{{ input.text }}", pinToTop: "{{ input.pin }}" }
+    output: { text: text, isPinned: boolean, createdOn: text }
+  list_appointments:
+    label: List appointments
+    description: >-
+      Appointments - of one status, of one job, starting or changed between two times - each with its job, customer,
+      start and end, arrival window and status; every page.
+    method: GET
+    path: "/jpm/v2/tenant/{{ credential.tenant }}/appointments"
+    inputs:
+      - { name: status, label: "Scheduled, Dispatched, Working, Hold, Done or Canceled" }
+      - { name: job_id, label: "Only this job's (its ID)" }
+      - { name: starts_since, label: "Starting on or after (UTC)" }
+      - { name: starts_before, label: "Starting before (UTC)" }
+      - { name: modified_since, label: "Changed on or after (UTC)" }
+    query:
+      status: "{{ input.status }}"
+      jobId: "{{ input.job_id }}"
+      startsOnOrAfter: "{{ input.starts_since }}"
+      startsBefore: "{{ input.starts_before }}"
+      modifiedOnOrAfter: "{{ input.modified_since }}"
+      page: "1"
+    items: value.data
+    next: "value.hasMore ? {'page': string(int(value.page) + 1)} : null"
+    output: { id: number, jobId: number, customerId: number, appointmentNumber: text, start: text, end: text, arrivalWindowStart: text, arrivalWindowEnd: text, status: text, modifiedOn: text }
+  list_assignments:
+    label: List technicians' assignments
+    description: >-
+      Which technician is on which appointment - for some appointments, one job, or appointments starting between two
+      times - with the technician's name and the assignment's status; every page.
+    method: GET
+    path: "/dispatch/v2/tenant/{{ credential.tenant }}/appointment-assignments"
+    inputs:
+      - { name: appointment_ids, label: "Only these appointments (their IDs, separated by commas)" }
+      - { name: job_id, label: "Only this job's (its ID)" }
+      - { name: starts_since, label: "Appointments starting on or after (UTC)" }
+      - { name: starts_before, label: "Appointments starting before (UTC)" }
+    query:
+      appointmentIds: "{{ input.appointment_ids }}"
+      jobId: "{{ input.job_id }}"
+      appointmentStartsOnOrAfter: "{{ input.starts_since }}"
+      appointmentStartsBefore: "{{ input.starts_before }}"
+      page: "1"
+    items: value.data
+    next: "value.hasMore ? {'page': string(int(value.page) + 1)} : null"
+    output: { id: number, technicianId: number, technicianName: text, appointmentId: number, jobId: number, status: text, assignedOn: text, active: boolean }
+  list_plan_visits:
+    label: List maintenance plan visits
+    description: >-
+      The visits members' plans promise (recurring service events) - of one follow-up status, one location's, or
+      changed since a time - each with its date, the service and membership it belongs to, and the job booked for it
+      (none yet when blank); every page.
+    method: GET
+    path: "/memberships/v2/tenant/{{ credential.tenant }}/recurring-service-events"
+    inputs:
+      - { name: status, label: "Follow-up status: NotAttempted, Unreachable, Contacted, Won or Dismissed" }
+      - { name: location_id, label: "Only this location's (its ID)" }
+      - { name: modified_since, label: "Changed on or after (UTC): 2026-12-01T00:00:00Z" }
+    query:
+      status: "{{ input.status }}"
+      locationId: "{{ input.location_id }}"
+      modifiedOnOrAfter: "{{ input.modified_since }}"
+      page: "1"
+    items: value.data
+    next: "value.hasMore ? {'page': string(int(value.page) + 1)} : null"
+    max_pages: 100
+    output: { id: number, locationRecurringServiceId: number, locationRecurringServiceName: text, membershipId: number, membershipName: text, status: text, date: text, jobId: number, createdOn: text, modifiedOn: text }
+  get_membership:
+    label: Look up a membership
+    description: "One customer's membership by its ID - its customer and location, status, whether active, start and end dates and next bill date."
+    method: GET
+    path: "/memberships/v2/tenant/{{ credential.tenant }}/memberships/{{ input.membership_id }}"
+    inputs:
+      - { name: membership_id, label: "The membership's ID", required: true }
+    output: { id: number, customerId: number, locationId: number, membershipTypeId: number, status: text, active: boolean, from: text, to: text, nextScheduledBillDate: text, followUpStatus: text, memo: text }
+  get_customer:
+    label: Look up a customer
+    description: One customer by their ID - name, type, bill-to address, balance and whether not to mail them.
+    method: GET
+    path: "/crm/v2/tenant/{{ credential.tenant }}/customers/{{ input.customer_id }}"
+    inputs:
+      - { name: customer_id, label: "The customer's ID", required: true }
+    output: { id: number, name: text, type: text, address: record, balance: number, doNotMail: boolean, active: boolean }
+  get_location:
+    label: Look up a location
+    description: "One service location by its ID - the address where the work is (with its latitude and longitude when known), its name and customer."
+    method: GET
+    path: "/crm/v2/tenant/{{ credential.tenant }}/locations/{{ input.location_id }}"
+    inputs:
+      - { name: location_id, label: "The location's ID (a job's locationId)", required: true }
+    output: { id: number, customerId: number, name: text, address: record, active: boolean, zoneId: number }
+  list_customer_contacts:
+    label: List a customer's contacts
+    description: >-
+      A customer's phone numbers and email addresses - each its type (Phone, MobilePhone, Email, Fax), value, and
+      whether the number has opted out of texts.
+    method: GET
+    path: "/crm/v2/tenant/{{ credential.tenant }}/customers/{{ input.customer_id }}/contacts"
+    inputs:
+      - { name: customer_id, label: "The customer's ID", required: true }
+    query: { page: "1", pageSize: "50" }
+    items: value.data
+    next: "value.hasMore ? {'page': string(int(value.page) + 1)} : null"
+    output: { id: number, type: text, value: text, memo: text, phoneSettings: record, preferences: record }
+triggers:
+  appointment_dispatched:
+    label: A technician dispatched
+    description: >-
+      Each appointment that turns Dispatched - the technician is on the way - asked every few minutes (ServiceTitan
+      sends no webhooks for it); an appointment runs once.
+    poll:
+      action: list_appointments
+      input:
+        status: Dispatched
+        modified_since: '{{ format_time(add_time(input.now, -12, "hours"), "%Y-%m-%dT%H:%M:%SZ") }}'
+      id: "string(item.id)"
+      every: 2m
+  new_job:
+    label: A job booked
+    description: "Each job created in the last day and not seen before, asked every few minutes - of one priority, such as Urgent, if given; a job runs once."
+    inputs:
+      - { name: priority, label: "Only this priority: Low, Normal, High or Urgent" }
+    poll:
+      action: list_jobs
+      input:
+        priority: "{{ input.priority }}"
+        created_since: '{{ format_time(add_time(input.now, -1, "days"), "%Y-%m-%dT%H:%M:%SZ") }}'
+      id: "string(item.id)"
+      every: 2m
+  job_completed:
+    label: A job completed
+    description: Each job that is completed, asked every few minutes; a job runs once.
+    poll:
+      action: list_jobs
+      input:
+        status: Completed
+        completed_since: '{{ format_time(add_time(input.now, -2, "days"), "%Y-%m-%dT%H:%M:%SZ") }}'
+      id: "string(item.id)"
+      every: 10m

@@ -1,0 +1,116 @@
+format: 2
+name: Make a paid QuickBooks invoice for each paid Stripe checkout
+description: >-
+  Each time a Stripe checkout is paid - at once by card, or later for a bank payment that takes days - an invoice is
+  made in QuickBooks for that customer, with what they bought line by line (quantity, price, any discount), shipping
+  and tax, and the payment is recorded against it so the books show it as paid. The customer is found in QuickBooks
+  by their email address, and added when they are new. The invoice keeps the Stripe checkout's and payment's ids in
+  its private note, so either side can be traced to the other. Checkouts in another currency than your books' are
+  passed over. Needs: a Stripe credential called stripe (a restricted key that may read Checkout Sessions, with the
+  webhook added for you), and a QuickBooks credential called quickbooks.
+category: Finance
+trigger:
+  stripe: { when: event, credential: stripe, events: "checkout.session.completed, checkout.session.async_payment_succeeded" }
+# What a test runs on: an event as Stripe sends it.
+sample:
+  id: evt_1QfA2b3C4d5E6f7G
+  type: checkout.session.completed
+  data:
+    object:
+      id: cs_live_a1B2c3D4e5F6
+      object: checkout.session
+      mode: payment
+      created: 1796461200
+      currency: usd
+      amount_subtotal: 9000
+      amount_total: 8696
+      total_details: { amount_discount: 900, amount_shipping: 500, amount_tax: 96 }
+      customer_details: { email: Ann@example.com, name: Ann Berg }
+      payment_intent: pi_3QfA2b2eZvKYlo2C0xYz9876
+      payment_status: paid
+steps:
+  - name: settings
+    set:
+      # Change these to your own: your books' currency; the QuickBooks product or service each sale is booked to,
+      # and those for shipping and for the tax Stripe collected (empty: shipping on the sale's, tax left to
+      # QuickBooks); and the account Stripe's money goes into (empty: Undeposited Funds). The ids are in each one's
+      # address in QuickBooks.
+      currency: '{{ "usd" }}'
+      sales_item: '{{ "1" }}'
+      shipping_item: '{{ "" }}'
+      tax_item: '{{ "" }}'
+      deposit_account: '{{ "" }}'
+  # Paid now: a completed checkout that is paid, or a later bank payment that went through.
+  - name: checkout
+    set:
+      paid: '{{ Or(And(type = "checkout.session.completed", data.object.payment_status = "paid"), type = "checkout.session.async_payment_succeeded") }}'
+      email: '{{ Lower(Trim(Coalesce(data.object.customer_details.email, ""))) }}'
+      name: '{{ Trim(Coalesce(data.object.customer_details.name, "")) }}'
+  - where: '{{ And(steps.checkout.paid, data.object.mode <> "setup", Lower(data.object.currency) = Lower(steps.settings.currency), Not(IsBlank(steps.checkout.email))) }}'
+  - name: items
+    stripe: { action: checkout_line_items, credential: stripe, session_id: "{{ data.object.id }}" }
+    retry: { attempts: 3, wait: 1m }
+  - name: known
+    quickbooks: { action: find, credential: quickbooks, query: '{{ "select * from Customer where PrimaryEmailAddr = ''" & Substitute(steps.checkout.email, "''", "\''") & "''" }}' }
+    retry: { attempts: 3, wait: 1m }
+  - name: is_new
+    if:
+      when: "{{ CountRows(Coalesce(steps.known.Customer, [])) = 0 }}"
+      then:
+        - name: added
+          quickbooks: { action: add_customer, credential: quickbooks, name: '{{ If(IsBlank(steps.checkout.name), steps.checkout.email, steps.checkout.name) }}', email: "{{ steps.checkout.email }}" }
+          on_error: continue
+        # A name QuickBooks has already, for another customer: theirs with the email address beside it.
+        - name: added_again
+          if:
+            when: "{{ IsBlank(steps.added.Id) }}"
+            then:
+              - name: added_with_email
+                quickbooks: { action: add_customer, credential: quickbooks, name: '{{ Left(If(IsBlank(steps.checkout.name), "", steps.checkout.name & " ") & "(" & steps.checkout.email & ")", 100) }}', email: "{{ steps.checkout.email }}" }
+                retry: { attempts: 3, wait: 1m }
+  - name: customer
+    set:
+      id: '{{ Coalesce(First(Coalesce(steps.known.Customer, [])).Id, steps.added.Id, steps.added_with_email.Id) }}'
+  # The lines, in the currency's own units: each item after its discount, then shipping and tax.
+  - name: lines
+    javascript: |
+      const s = steps.settings, o = value.data.object;
+      const zero = ["bif", "clp", "djf", "gnf", "jpy", "kmf", "krw", "mga", "pyg", "rwf", "ugx", "vnd", "vuv", "xaf", "xof", "xpf"];
+      const unit = zero.includes(String(o.currency).toLowerCase()) ? 1 : 100;
+      const money = (n) => Math.round(Number(n || 0)) / unit;
+      const line = (item, amount, description, qty) => {
+        const each = qty > 1 ? amount / qty : amount;
+        const whole = qty > 1 && Math.abs(Math.round(each * unit) - each * unit) < 1e-9;
+        return { DetailType: "SalesItemLineDetail", Amount: amount, Description: whole || qty <= 1 ? description : qty + " x " + description,
+          SalesItemLineDetail: { ItemRef: { value: String(item) }, Qty: whole ? qty : 1, UnitPrice: whole ? each : amount } };
+      };
+      const lines = (Array.isArray(steps.items) ? steps.items : []).map((i) =>
+        line(s.sales_item, money(Number(i.amount_subtotal) - Number(i.amount_discount || 0)), String(i.description || "Sale").slice(0, 4000), Number(i.quantity) || 1));
+      const t = o.total_details || {};
+      if (Number(t.amount_shipping) > 0) lines.push(line(s.shipping_item || s.sales_item, money(t.amount_shipping), "Shipping", 1));
+      if (Number(t.amount_tax) > 0 && s.tax_item) lines.push(line(s.tax_item, money(t.amount_tax), "Sales tax collected by Stripe", 1));
+      const day = new Date(Number(o.created) * 1000).toISOString().slice(0, 10);
+      return { lines, paid: money(o.amount_total), day };
+  - name: invoice
+    quickbooks:
+      action: create_invoice
+      credential: quickbooks
+      customer_id: "{{ steps.customer.id }}"
+      lines: "{{ steps.lines.lines }}"
+      date: "{{ steps.lines.day }}"
+      due_date: "{{ steps.lines.day }}"
+      email: "{{ steps.checkout.email }}"
+      note: '{{ "Paid through Stripe. Checkout " & data.object.id & ", payment " & Coalesce(data.object.payment_intent, "") & "." }}'
+    retry: { attempts: 3, wait: 1m }
+  - name: payment
+    quickbooks:
+      action: receive_payment
+      credential: quickbooks
+      customer_id: "{{ steps.customer.id }}"
+      invoice_id: "{{ steps.invoice.Id }}"
+      amount: "{{ Min(steps.invoice.TotalAmt, steps.lines.paid) }}"
+      reference: '{{ Coalesce(data.object.payment_intent, data.object.id) }}'
+      date: "{{ steps.lines.day }}"
+      account_id: "{{ steps.settings.deposit_account }}"
+      note: '{{ "Stripe payment " & Coalesce(data.object.payment_intent, "") & If(steps.invoice.TotalAmt <> steps.lines.paid, " - Stripe took " & Text(steps.lines.paid) & ", the invoice comes to " & Text(steps.invoice.TotalAmt), "") }}'
+    retry: { attempts: 3, wait: 1m }

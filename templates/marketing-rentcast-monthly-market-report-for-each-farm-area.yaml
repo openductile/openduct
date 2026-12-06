@@ -1,0 +1,80 @@
+format: 2
+name: A monthly market report for each farm area, from RentCast
+description: >-
+  On the second of each month, the zip codes you farm are looked up in RentCast and a short market report is made for
+  each: last month's median sale price and how it moved since the month before, the median days on the market, new
+  and total listings, and the median rent when RentCast has it. Each report is put in Mailchimp as an email campaign to
+  that area's segment of your audience, left as a draft for you to look over, add a personal line to, and send. A zip
+  code RentCast has no figures for is passed over. Nothing is sent to a model. Needs: a RentCast credential called
+  rentcast and a Mailchimp credential called mailchimp.
+category: Marketing
+trigger:
+  schedule: { every: month, on: [2], at: "08:00", timezone: America/Chicago }
+# What a test runs on: the time the schedule was due.
+sample:
+  scheduled_at: "2026-12-02T14:00:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own.
+      # Each farm area: its name, its zip code, and its segment (or tag) of your Mailchimp audience (the id).
+      areas: >-
+        {{ [{ name: "Elm Park", zip: "62704", segment_id: 30211 },
+            { name: "Lakeside", zip: "62702", segment_id: 30212 }] }}
+      list_id: '{{ "57afe96172" }}'
+      from_name: '{{ "Sam Lee, Harbor Homes" }}'
+      reply_to: '{{ "sam@harborhomes.example" }}'
+      # A line under each report: how to reach you.
+      footer: '{{ "Thinking of selling or buying in your area? Reply to this email - a free price opinion takes a day." }}'
+  - name: reports
+    for_each:
+      items: "{{ steps.settings.areas }}"
+      steps:
+        - name: stats
+          rentcast: { action: market_statistics, credential: rentcast, zip_code: "{{ item.zip }}", data_type: All, history_range: 3 }
+          retry: { attempts: 3, wait: 30s }
+          on_error: continue
+        - name: months
+          set:
+            sale: '{{ Sort(values(Coalesce(steps.stats.saleData.history, {})), date, "desc") }}'
+            rent: '{{ Sort(values(Coalesce(steps.stats.rentalData.history, {})), date, "desc") }}'
+        - name: has_figures
+          if:
+            when: "{{ And(CountRows(steps.months.sale) > 0, Coalesce(First(steps.months.sale).medianPrice, 0) > 0) }}"
+            then:
+              - name: figures
+                set:
+                  month: '{{ format_time(First(steps.months.sale).date, "%B %Y") }}'
+                  median: "{{ First(steps.months.sale).medianPrice }}"
+                  change: >-
+                    {{ If(Coalesce(Index(steps.months.sale, 2).medianPrice, 0) > 0,
+                    Round((First(steps.months.sale).medianPrice / Index(steps.months.sale, 2).medianPrice - 1) * 100, 1), Blank()) }}
+                  days: "{{ Round(Coalesce(First(steps.months.sale).medianDaysOnMarket, 0), 0) }}"
+                  new_listings: "{{ Coalesce(First(steps.months.sale).newListings, 0) }}"
+                  total_listings: "{{ Coalesce(First(steps.months.sale).totalListings, 0) }}"
+                  rent: '{{ If(CountRows(steps.months.rent) > 0, First(steps.months.rent).medianRent, Blank()) }}'
+              - name: report
+                set:
+                  subject: '{{ item.name & " homes in " & steps.figures.month & ": median price " & Text(steps.figures.median, "#,##0") }}'
+                  html: >-
+                    {{ "<h2>" & item.name & " (" & item.zip & ") in " & steps.figures.month & "</h2>" &
+                    "<p><strong>Median sale price:</strong> " & Text(steps.figures.median, "#,##0") &
+                    If(IsBlank(steps.figures.change), "", " (" & If(steps.figures.change >= 0, "up ", "down ") & Text(Abs(steps.figures.change), "0.0") & "% on the month before)") & "</p>" &
+                    "<p><strong>Median days on the market:</strong> " & steps.figures.days & "</p>" &
+                    "<p><strong>New listings:</strong> " & steps.figures.new_listings & " - <strong>on the market in all:</strong> " & steps.figures.total_listings & "</p>" &
+                    If(IsBlank(steps.figures.rent), "", "<p><strong>Median rent:</strong> " & Text(steps.figures.rent, "#,##0") & " a month</p>") &
+                    "<p>" & steps.settings.footer & "</p>" &
+                    "<p style=""font-size:12px;color:#666"">Figures: RentCast, for zip code " & item.zip & ".</p>" }}
+              - name: campaign
+                mailchimp:
+                  action: draft_campaign
+                  credential: mailchimp
+                  list_id: "{{ steps.settings.list_id }}"
+                  segment_id: "{{ item.segment_id }}"
+                  subject: "{{ steps.report.subject }}"
+                  preview_text: '{{ "Prices, days on the market and new listings in " & item.name }}'
+                  title: '{{ "Market report " & item.name & " " & steps.figures.month }}'
+                  from_name: "{{ steps.settings.from_name }}"
+                  reply_to: "{{ steps.settings.reply_to }}"
+                  html: "{{ steps.report.html }}"
+                retry: { attempts: 3, wait: 30s }

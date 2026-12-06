@@ -1,0 +1,88 @@
+format: 2
+name: Billable hours from Clockify turned into invoices each month
+description: >-
+  On the first of each month last month's billable time in Clockify is added up for each client, and an invoice is
+  made in QuickBooks for each one - a line for each project with its hours, rate and amount, as Clockify worked them
+  out from your rates - dated today and due in the days you set. A client QuickBooks does not know yet is added. The
+  invoices are left for you to check and send from QuickBooks, and a month's invoice is never made twice for a
+  client, even if the workflow runs again. Nothing is sent to a model. Needs: a Clockify credential called clockify,
+  and a QuickBooks sign-in called quickbooks.
+category: Finance
+trigger:
+  schedule: { every: month, on: [1], at: "07:00", timezone: Europe/London }
+sample:
+  scheduled_at: "2026-12-01T07:00:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the Clockify workspace, the QuickBooks product or service the hours are sold as
+      # (its id), and the days to pay.
+      workspace: '{{ "64a687e29ae1f428e7ebe303" }}'
+      service_item: '{{ "1" }}'
+      pay_within: "{{ 14 }}"
+  - name: month
+    set:
+      start: '{{ format_time(add_time(parse_time(format_time(Now(), "%Y-%m-01"), "%Y-%m-%d", "UTC"), -1, "days"), "%Y-%m-01") }}'
+      end: '{{ format_time(add_time(parse_time(format_time(Now(), "%Y-%m-01"), "%Y-%m-%d", "UTC"), -1, "days"), "%Y-%m-%d") }}'
+      name: '{{ format_time(add_time(parse_time(format_time(Now(), "%Y-%m-01"), "%Y-%m-%d", "UTC"), -1, "days"), "%B %Y") }}'
+  - name: hours
+    clockify:
+      action: detailed_report
+      credential: clockify
+      workspace_id: "{{ steps.settings.workspace }}"
+      date_range_start: '{{ steps.month.start & "T00:00:00" }}'
+      date_range_end: '{{ steps.month.end & "T23:59:59.999" }}'
+      billable: true
+    retry: { attempts: 3, wait: 1m }
+  # Each client's projects: hours and amount (Clockify gives amounts in cents and durations in seconds).
+  - name: clients
+    javascript: |
+      const by = {};
+      for (const e of steps.hours || []) {
+        if (!e.billable || !e.clientName) continue;
+        const c = (by[e.clientName] = by[e.clientName] || {});
+        const p = (c[e.projectName || "Other work"] = c[e.projectName || "Other work"] || { seconds: 0, cents: 0 });
+        p.seconds += Number((e.timeInterval || {}).duration || 0);
+        p.cents += Number(e.amount || 0);
+      }
+      return Object.entries(by).map(([client, projects]) => ({
+        client,
+        lines: Object.entries(projects).filter(([, p]) => p.cents > 0).map(([project, p]) => {
+          const hours = Math.round((p.seconds / 3600) * 100) / 100;
+          const amount = Math.round(p.cents) / 100;
+          return { project, hours, amount, rate: hours > 0 ? Math.round((amount / hours) * 100) / 100 : amount };
+        }),
+      })).filter((c) => c.lines.length > 0);
+  - name: invoices
+    for_each:
+      items: "{{ steps.clients }}"
+      steps:
+        - name: made_before
+          table: { name: clockify_invoices, action: get, where: { client: "{{ item.client }}", month: "{{ steps.month.start }}" }, limit: 1 }
+        - name: new_one
+          if:
+            when: "{{ CountRows(steps.made_before) = 0 }}"
+            then:
+              - name: known
+                quickbooks: { action: find, credential: quickbooks, query: '{{ "select * from Customer where DisplayName = ''" & Substitute(item.client, "''", "\''") & "''" }}' }
+                retry: { attempts: 3, wait: 30s }
+              - name: added
+                if:
+                  when: "{{ CountRows(Coalesce(steps.known.Customer, [])) = 0 }}"
+                  then:
+                    - name: customer_added
+                      quickbooks: { action: add_customer, credential: quickbooks, name: "{{ Left(item.client, 100) }}" }
+                      retry: { attempts: 3, wait: 30s }
+              - name: invoice
+                quickbooks:
+                  action: create_invoice
+                  credential: quickbooks
+                  customer_id: "{{ Coalesce(First(Coalesce(steps.known.Customer, [])).Id, steps.customer_added.Id) }}"
+                  lines: >-
+                    {{ ForAll(item.lines As l, { DetailType: "SalesItemLineDetail", Amount: l.amount,
+                    Description: l.project & " - " & Text(l.hours, "0.##") & " h, " & steps.month.name,
+                    SalesItemLineDetail: { ItemRef: { value: steps.settings.service_item }, Qty: l.hours, UnitPrice: l.rate } }) }}
+                  due_date: '{{ format_time(add_time(Now(), steps.settings.pay_within, "days"), "%Y-%m-%d") }}'
+                  note: '{{ "Billable hours from Clockify, " & steps.month.name & "." }}'
+                retry: { attempts: 3, wait: 1m }
+              - table: { name: clockify_invoices, action: insert, row: { client: "{{ item.client }}", month: "{{ steps.month.start }}", invoice: "{{ steps.invoice.Id }}", at: "{{ Now() }}" } }

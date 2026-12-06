@@ -1,0 +1,107 @@
+format: 2
+name: Your quarterly GST at a glance before the BAS is due
+description: >-
+  A week after each quarter ends, an email tells you roughly what GST you owe for it, before the BAS is due: the GST
+  on your sales (1A), the GST on your bills (1B), what that leaves to pay - or to be refunded - and the day the BAS is
+  due (28 October, 28 February, 28 April or 28 July for a quarterly BAS you lodge yourself). The figures come from
+  Xero's approved and paid sales invoices, bills and credit notes dated in the quarter, so it is the accruals view;
+  if you report GST on a cash basis, or Xero holds sales in other currencies (listed apart, not counted), the
+  activity statement in Xero is the one to lodge from - this is the early warning, so the money is set aside in
+  time. Nothing is sent to a model. Needs: a Xero credential called xero and a Gmail credential called gmail.
+category: Finance
+trigger:
+  # 08:00 on the 7th of January, April, July and October.
+  schedule: { cron: "0 8 7 1,4,7,10 *", timezone: Australia/Sydney }
+# What a test runs on: the schedule's run.
+sample:
+  scheduled_at: "2026-10-06T21:00:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: who gets the email, your base currency and your time zone.
+      to: '{{ "ana@harbourbakery.example" }}'
+      currency: '{{ "AUD" }}'
+      timezone: '{{ "Australia/Sydney" }}'
+  - name: today
+    set:
+      date: '{{ format_time(Now(), "%Y-%m-%d", steps.settings.timezone) }}'
+  # The quarter that ended last, and the day its BAS is due.
+  - name: quarter
+    javascript: |
+      const [y, m] = steps.today.date.split("-").map(Number);
+      const start_month = Math.floor((m - 1) / 3) * 3 - 3;          // the quarter before this one, 0-based
+      const year = start_month < 0 ? y - 1 : y;
+      const first = (start_month + 12) % 12;
+      const pad = (n) => String(n).padStart(2, "0");
+      const last_day = new Date(Date.UTC(year, first + 3, 0)).getUTCDate();
+      const names = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
+      // A quarterly BAS is due on the 28th of the month after the quarter, except October to December: 28 February.
+      const due = first === 9 ? "28 February " + (year + 1) : "28 " + names[(first + 3) % 12] + " " + (first + 3 > 11 ? year + 1 : year);
+      return {
+        since: year + "-" + pad(first + 1) + "-01",
+        until: year + "-" + pad(first + 3) + "-" + pad(last_day),
+        label: names[first] + " to " + names[first + 2] + " " + year,
+        due,
+      };
+  - name: sales
+    xero:
+      action: list_invoices
+      credential: xero
+      statuses: "AUTHORISED,PAID"
+      type: ACCREC
+      since: "{{ steps.quarter.since }}"
+      until: "{{ steps.quarter.until }}"
+    retry: { attempts: 3, wait: 30s }
+  - name: bills
+    xero:
+      action: list_invoices
+      credential: xero
+      statuses: "AUTHORISED,PAID"
+      type: ACCPAY
+      since: "{{ steps.quarter.since }}"
+      until: "{{ steps.quarter.until }}"
+    retry: { attempts: 3, wait: 30s }
+  - name: credits
+    xero: { action: list_credit_notes, credential: xero, since: "{{ steps.quarter.since }}", until: "{{ steps.quarter.until }}" }
+    retry: { attempts: 3, wait: 30s }
+  # Only approved and paid ones, in the base currency; credit notes take their GST back off.
+  - name: kept
+    set:
+      sales: '{{ Filter(Coalesce(steps.sales, []) As s, Coalesce(s.CurrencyCode, steps.settings.currency) = steps.settings.currency) }}'
+      bills: '{{ Filter(Coalesce(steps.bills, []) As b, Coalesce(b.CurrencyCode, steps.settings.currency) = steps.settings.currency) }}'
+      sales_credits: >-
+        {{ Filter(Coalesce(steps.credits, []) As c, And(c.Type = "ACCRECCREDIT", c.Status in ["AUTHORISED", "PAID"],
+          Coalesce(c.CurrencyCode, steps.settings.currency) = steps.settings.currency)) }}
+      bill_credits: >-
+        {{ Filter(Coalesce(steps.credits, []) As c, And(c.Type = "ACCPAYCREDIT", c.Status in ["AUTHORISED", "PAID"],
+          Coalesce(c.CurrencyCode, steps.settings.currency) = steps.settings.currency)) }}
+      other_currency: >-
+        {{ CountRows(Filter(Flatten([Coalesce(steps.sales, []), Coalesce(steps.bills, [])]) As o,
+          Coalesce(o.CurrencyCode, steps.settings.currency) <> steps.settings.currency)) }}
+  - name: gst
+    set:
+      collected: '{{ round(sum(steps.kept.sales, s -> coalesce(s.TotalTax, 0)) - sum(steps.kept.sales_credits, c -> coalesce(c.TotalTax, 0)), 2) }}'
+      paid: '{{ round(sum(steps.kept.bills, b -> coalesce(b.TotalTax, 0)) - sum(steps.kept.bill_credits, c -> coalesce(c.TotalTax, 0)), 2) }}'
+      sales_total: '{{ round(sum(steps.kept.sales, s -> coalesce(s.Total, 0)) - sum(steps.kept.sales_credits, c -> coalesce(c.Total, 0)), 2) }}'
+  - name: to_pay
+    set:
+      amount: "{{ round(steps.gst.collected - steps.gst.paid, 2) }}"
+  - name: emailed
+    gmail:
+      action: send_email
+      credential: gmail
+      to: "{{ steps.settings.to }}"
+      subject: >-
+        {{ "GST for " & steps.quarter.label & ": about " & steps.settings.currency & " " & Text(Abs(steps.to_pay.amount), "#,##0.00") &
+        If(steps.to_pay.amount < 0, " to come back", " to pay") & " by " & steps.quarter.due }}
+      text: >-
+        {{ "GST for " & steps.quarter.label & ", from Xero (by invoice date):" & Char(10) & Char(10) &
+        "Total sales, GST included: " & Text(steps.gst.sales_total, "#,##0.00") & " (" & CountRows(steps.kept.sales) & " invoices)" & Char(10) &
+        "1A  GST on sales: " & Text(steps.gst.collected, "#,##0.00") & Char(10) &
+        "1B  GST on purchases: " & Text(steps.gst.paid, "#,##0.00") & " (" & CountRows(steps.kept.bills) & " bills)" & Char(10) &
+        If(steps.to_pay.amount < 0, "To come back to you: ", "To pay: ") & steps.settings.currency & " " & Text(Abs(steps.to_pay.amount), "#,##0.00") & Char(10) &
+        "BAS due: " & steps.quarter.due & Char(10) & Char(10) &
+        "Credit notes are taken off (" & CountRows(steps.kept.sales_credits) & " to customers, " & CountRows(steps.kept.bill_credits) & " from suppliers)." &
+        If(steps.kept.other_currency > 0, " " & steps.kept.other_currency & " invoices or bills in other currencies are not counted - see them in Xero.", "") & Char(10) &
+        "Lodge from the activity statement in Xero: it is the one that counts, on the basis you report GST." }}
+    retry: { attempts: 3, wait: 30s }

@@ -1,0 +1,75 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Caddy: written by hand from its admin API reference, https://caddyserver.com/docs/api (src/docs/markdown/api.md in
+# github.com/caddyserver/website, read 2026-12-04: the admin endpoint at localhost:2019 by default, GET, POST, PATCH
+# and DELETE /config/[path] on the JSON config, errors as {error} with status 400 or more, GET /pki/ca/<id>, GET
+# /reverse_proxy/upstreams as [{address, num_requests, fails}]) and the admin options in admin.go of
+# github.com/caddyserver/caddy (origins: the hosts whose requests the endpoint takes, the listen address by default).
+# Labels and descriptions are our own words.
+format: 2
+app: caddy
+name: Caddy
+category: engineering
+description: "Your Caddy web server's own admin API: the sites it serves and the upstreams behind its reverse proxies with their failures, its config read or changed at any path, and its local certificate authority."
+docs: https://caddyserver.com/docs/api
+base_url_field: address
+sign_in:
+  - id: caddy_admin
+    label: "The admin endpoint's address"
+    fields:
+      - { name: address, label: "Caddy's admin address (http://localhost:2019 by default; from another machine, the address set with the admin option, listed in its origins)" }
+error: "status >= 400 && type(value) == map && has(value.error) ? string(value.error) : (status >= 400 && type(value) == string && size(value) > 0 && size(value) < 500 ? value : null)"
+actions:
+  list_sites:
+    label: List the sites
+    description: "The routes of one of Caddy's HTTP servers (srv0 for the sites of a Caddyfile): each with its hosts and what handles it (reverse_proxy, file_server, subroute...)."
+    method: GET
+    path: "/config/apps/http/servers/{{ Coalesce(input.server, \"srv0\") }}/routes"
+    inputs:
+      - { name: server, label: "The server's name in the config (srv0 when empty)" }
+    items: "type(value) == list ? value.map(r, {'hosts': has(r.match) && r.match != null && size(r.match) > 0 && has(r.match[0].host) ? r.match[0].host : [], 'handlers': has(r.handle) && r.handle != null ? r.handle.map(h, has(h.handler) ? h.handler : '') : [], 'terminal': has(r.terminal) && r.terminal == true}) : []"
+    output: { hosts: list, handlers: list, terminal: boolean }
+  list_upstreams:
+    label: List the upstreams
+    description: "Every backend Caddy's reverse proxies send to: its address, the requests it is handling now, and the failures remembered by the passive health checks."
+    method: GET
+    path: /reverse_proxy/upstreams
+    items: "type(value) == list ? value : []"
+    output: { address: text, num_requests: number, fails: number }
+  get_config:
+    label: Read the config
+    description: "Caddy's running config as JSON, whole or at a path such as apps/http/servers/srv0/listen."
+    method: GET
+    path: "/config/{{ input.path }}"
+    inputs:
+      - { name: path, label: "A path in the config, such as apps/http/servers (the whole config when empty)" }
+  set_config:
+    label: Change the config
+    description: "Puts a JSON value at a path in the running config: an object there is created or replaced, a list has it added at its end. Caddy applies it at once, without a restart."
+    write: true
+    method: POST
+    path: "/config/{{ input.path }}"
+    inputs:
+      - { name: path, label: "The path in the config, such as apps/http/servers/srv0/listen", required: true }
+      - { name: value, label: "The JSON value to put there", kind: record, required: true }
+    send: "{{ input.value }}"
+    result: "{'done': status < 300}"
+    output: { done: boolean }
+  remove_config:
+    label: Remove from the config
+    description: "Takes the value at a path out of the running config, such as one server or one route; Caddy applies it at once."
+    write: true
+    method: DELETE
+    path: "/config/{{ input.path }}"
+    inputs:
+      - { name: path, label: "The path in the config, such as apps/http/servers/srv0/routes/3", required: true }
+    result: "{'done': status < 300}"
+    output: { done: boolean }
+  get_ca:
+    label: The local certificate authority
+    description: "Caddy's own certificate authority (local, unless another is named): its name, its root's and intermediate's common names, and both certificates in PEM."
+    method: GET
+    path: "/pki/ca/{{ Coalesce(input.ca, \"local\") }}"
+    inputs:
+      - { name: ca, label: "The authority's id (local when empty)" }
+    output: { id: text, name: text, root_common_name: text, intermediate_common_name: text, root_certificate: text, intermediate_certificate: text }

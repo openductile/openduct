@@ -3,6 +3,7 @@
 # SendGrid: made by `openduct app from-openapi` from Twilio SendGrid's own API descriptions
 # (https://github.com/twilio/sendgrid-oai at 51a0dee5a218, MIT licence: mail, contacts, lists, templates,
 # suppressions and email validation, merged into one), then finished by hand.
+format: 2
 app: sendgrid
 name: SendGrid
 category: email
@@ -46,17 +47,17 @@ actions:
       - { name: unsubscribe_group, label: "The unsubscribe group it belongs to (its number)", kind: number }
     send:
       personalizations:
-        - to: "{{ input.to.split(',').map(e, {'email': e.trim()}) }}"
-          cc: "{{ input.cc.split(',').map(e, {'email': e.trim()}) }}"
-          bcc: "{{ input.bcc.split(',').map(e, {'email': e.trim()}) }}"
+        - to: '{{ If(IsBlank(input.to), Blank(), ForAll(Split(input.to, ",") As e, { email: TrimEnds(e) })) }}'
+          cc: '{{ If(IsBlank(input.cc), Blank(), ForAll(Split(input.cc, ",") As e, { email: TrimEnds(e) })) }}'
+          bcc: '{{ If(IsBlank(input.bcc), Blank(), ForAll(Split(input.bcc, ",") As e, { email: TrimEnds(e) })) }}'
           dynamic_template_data: "{{ input.template_data }}"
       from: { email: "{{ input.from }}", name: "{{ input.from_name }}" }
       reply_to: { email: "{{ input.reply_to }}" }
       subject: "{{ input.subject }}"
       # Plain text first, then HTML, as SendGrid asks.
-      content: "{{ has(input.text) && input.text != null ? [{'type': 'text/plain', 'value': input.text}] + (has(input.html) && input.html != null ? [{'type': 'text/html', 'value': input.html}] : []) : (has(input.html) && input.html != null ? [{'type': 'text/html', 'value': input.html}] : null) }}"
+      content: '{{ If(And(Not(IsMissing(input.text)), (input.text <> Blank())), If(IsBlank(input.text), Blank(), [{ type: "text/plain", value: input.text }] + If(And(Not(IsMissing(input.html)), (input.html <> Blank())), If(IsBlank(input.html), Blank(), [{ type: "text/html", value: input.html }]), [])), If(And(Not(IsMissing(input.html)), (input.html <> Blank())), If(IsBlank(input.html), Blank(), [{ type: "text/html", value: input.html }]), Blank())) }}'
       template_id: "{{ input.template_id }}"
-      categories: "{{ input.categories.split(',').map(c, c.trim()) }}"
+      categories: '{{ If(IsBlank(input.categories), Blank(), ForAll(Split(input.categories, ",") As c, TrimEnds(c))) }}'
       send_at: "{{ input.send_at }}"
       asm: { group_id: "{{ input.unsubscribe_group }}" }
     # SendGrid answers 202 with nothing more: the email is queued to be sent.
@@ -82,7 +83,7 @@ actions:
       - { name: country, label: Country }
       - { name: custom_fields, label: "Custom fields made in SendGrid, by their ids (e1_T, ...), as a record", kind: record }
     send:
-      list_ids: "{{ input.list_ids.split(',').map(l, l.trim()) }}"
+      list_ids: '{{ If(IsBlank(input.list_ids), Blank(), ForAll(Split(input.list_ids, ",") As l, TrimEnds(l))) }}'
       contacts:
         - email: "{{ input.email }}"
           first_name: "{{ input.first_name }}"
@@ -103,7 +104,7 @@ actions:
     path: "/v3/marketing/contacts/search/emails"
     inputs:
       - { name: emails, label: "Email addresses, separated by commas", required: true }
-    send: { emails: "{{ input.emails.split(',').map(e, e.trim()) }}" }
+    send: { emails: '{{ If(IsBlank(input.emails), Blank(), ForAll(Split(input.emails, ",") As e, TrimEnds(e))) }}' }
     result: "value.result.map(k, has(value.result[k].contact), value.result[k].contact)"
     output: &contact
       id: text
@@ -224,7 +225,7 @@ actions:
     path: "/v3/templates"
     inputs:
       - { name: generations, label: "Which: dynamic, legacy, or both (dynamic,legacy)", description: "both when empty" }
-    query: { generations: "{{ has(input.generations) && input.generations != null ? input.generations : 'legacy,dynamic' }}", page_size: "100" }
+    query: { generations: '{{ If(And(Not(IsMissing(input.generations)), (input.generations <> Blank())), input.generations, "legacy,dynamic") }}', page_size: "100" }
     items: value.result
     next: "value._metadata.next == null || value._metadata.next == '' ? null : (value._metadata.next.startsWith('http') ? value._metadata.next : 'https://api.sendgrid.com' + value._metadata.next)"
     output: &template { id: text, name: text, generation: text, updated_at: text, versions: list }
@@ -267,7 +268,7 @@ actions:
     method: POST
     path: "/v3/asm/suppressions/global"
     inputs: [{ name: emails, label: "Email addresses, separated by commas", required: true }]
-    send: { recipient_emails: "{{ input.emails.split(',').map(e, e.trim()) }}" }
+    send: { recipient_emails: '{{ If(IsBlank(input.emails), Blank(), ForAll(Split(input.emails, ",") As e, TrimEnds(e))) }}' }
     output: { recipient_emails: list }
   resubscribe:
     label: "Take an address off the global unsubscribe list"
@@ -329,7 +330,7 @@ actions:
     inputs:
       - { name: group_id, label: "The group's number", required: true }
       - { name: emails, label: "Email addresses, separated by commas", required: true }
-    send: { recipient_emails: "{{ input.emails.split(',').map(e, e.trim()) }}" }
+    send: { recipient_emails: '{{ If(IsBlank(input.emails), Blank(), ForAll(Split(input.emails, ",") As e, TrimEnds(e))) }}' }
     output: { recipient_emails: list }
   remove_from_unsubscribe_group:
     label: "Resubscribe to a group"
@@ -349,7 +350,7 @@ triggers:
     poll:
       method: GET
       path: "/v3/suppression/unsubscribes"
-      query: { start_time: "{{ input.cursor == null ? int(timestamp(input.now)) : input.cursor }}", limit: "100" }
+      query: { start_time: "{{ If((input.cursor = Blank()), If(IsBlank(input.now), Blank(), Value(DateTimeValue(input.now))), input.cursor) }}", limit: "100" }
       items: value
       next: "size(value) < 100 ? null : {'offset': (page == null ? 0 : int(page['offset'])) + size(value)}"
       id: "item.email + '@' + string(item.created)"
@@ -362,7 +363,7 @@ triggers:
     poll:
       method: GET
       path: "/v3/suppression/bounces"
-      query: { start_time: "{{ input.cursor == null ? int(timestamp(input.now)) : input.cursor }}", limit: "100" }
+      query: { start_time: "{{ If((input.cursor = Blank()), If(IsBlank(input.now), Blank(), Value(DateTimeValue(input.now))), input.cursor) }}", limit: "100" }
       items: value
       next: "size(value) < 100 ? null : {'offset': (page == null ? 0 : int(page['offset'])) + size(value)}"
       id: "item.email + '@' + string(item.created)"

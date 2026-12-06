@@ -20,6 +20,9 @@
   var gate = document.getElementById("gate");
   var passwordBox = document.getElementById("password");
   var gateNote = document.getElementById("gate-note");
+  // Files sent with a message, when the chat takes them.
+  var filesBox = document.getElementById("files");
+  var chosen = document.getElementById("chosen");
 
   function stored(store, name) {
     try {
@@ -132,7 +135,33 @@
     text.style.height = Math.min(text.scrollHeight, 160) + "px";
   });
 
-  // The answer, as events: `text` as it is made, `reset` when its step starts again, then `answer` or `error`.
+  // What the run says to the person on the way, shown before its answer.
+  function said(item, words) {
+    var note = document.createElement("li");
+    note.className = "bot";
+    note.textContent = words;
+    list.insertBefore(note, item);
+    remember("bot", words);
+    list.scrollTop = list.scrollHeight;
+  }
+  if (filesBox) {
+    filesBox.addEventListener("change", function () {
+      var most = parseInt(filesBox.dataset.maxFiles, 10) || 1;
+      var largest = parseInt(filesBox.dataset.maxSize, 10) || 0;
+      var names = [];
+      var wrong = "";
+      for (var i = 0; i < filesBox.files.length; i++) {
+        names.push(filesBox.files[i].name);
+        if (largest && filesBox.files[i].size > largest) wrong = filesBox.files[i].name + " is too large.";
+      }
+      if (filesBox.files.length > most) wrong = "At most " + most + " files.";
+      if (wrong) filesBox.value = "";
+      chosen.textContent = wrong || names.join(", ");
+    });
+  }
+
+  // The answer, as events: `message` for what the run says on the way, `text` as the answer is made, `reset` when its
+  // step starts again, then `answer` or `error`.
   function read(response, item) {
     var said = "";
     var final = null;
@@ -145,7 +174,9 @@
       } catch (e) {
         return;
       }
-      if (name === "text" && typeof d.text === "string") {
+      if (name === "message" && typeof d.text === "string") {
+        said(item, d.text);
+      } else if (name === "text" && typeof d.text === "string") {
         said += d.text;
         item.textContent = said;
         item.className = "bot";
@@ -192,6 +223,9 @@
     }
     if ((response.headers.get("content-type") || "").indexOf("json") >= 0) {
       return response.json().then(function (d) {
+        (Array.isArray(d.messages) ? d.messages : []).forEach(function (m) {
+          if (typeof m === "string") said(item, m);
+        });
         final = typeof d.answer === "string" ? d.answer : "";
         done();
       });
@@ -224,19 +258,40 @@
     if (words.length > max) words = words.slice(0, max);
     text.value = "";
     text.style.height = "auto";
-    var mine = bubble("me", words);
-    remember("me", words);
+    var files = filesBox && filesBox.files.length ? filesBox.files : null;
+    var shownWords = words;
+    if (files) {
+      var names = [];
+      for (var f = 0; f < files.length; f++) names.push(files[f].name);
+      shownWords = words + "\n[" + names.join(", ") + "]";
+    }
+    var mine = bubble("me", shownWords);
+    remember("me", shownWords);
     var item = bubble("bot pending", "…");
     busy(true);
     var body = { message: words, session: session, person: person };
     if (password) body.password = password;
-    fetch(endpoint, {
+    var request = {
       method: "POST",
       headers: { "content-type": "application/json", accept: "text/event-stream" },
       body: JSON.stringify(body),
       credentials: "omit",
       cache: "no-store",
-    })
+    };
+    if (files) {
+      // A message with files goes as a form: the browser writes its type and boundary.
+      var form = new FormData();
+      form.append("message", words);
+      form.append("session", session);
+      form.append("person", JSON.stringify(person));
+      if (password) form.append("password", password);
+      for (var g = 0; g < files.length; g++) form.append("files", files[g], files[g].name);
+      request.headers = { accept: "text/event-stream" };
+      request.body = form;
+      filesBox.value = "";
+      chosen.textContent = "";
+    }
+    fetch(endpoint, request)
       .then(function (response) {
         if (response.status === 401) {
           password = "";

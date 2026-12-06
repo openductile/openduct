@@ -1,5 +1,6 @@
 # Copyright 2026 Ductile AI, Inc
 # SPDX-License-Identifier: Apache-2.0
+format: 2
 app: slack
 name: Slack
 category: messaging
@@ -106,7 +107,7 @@ actions:
     send:
       channel: "{{ input.channel }}"
       timestamp: "{{ input.ts }}"
-      name: "{{ input.emoji.replace(':', '') }}"
+      name: '{{ If(IsBlank(input.emoji), Blank(), Substitute(input.emoji, ":", "")) }}'
     error: "value.ok == false ? value.error : null"
     result: "{'reacted': true}"
     output: { reacted: boolean }
@@ -128,19 +129,19 @@ actions:
       - { name: comment, label: A message shown with it }
       - { name: thread_ts, label: "The ts of a message, to share it in that thread" }
     send:
-      filename: "{{ has(input.filename) && input.filename != null ? input.filename : (has(input.file) && input.file != null ? input.file.name : 'file.txt') }}"
-      length: "{{ has(input.file) && input.file != null ? input.file.size : size(bytes(input.content)) }}"
+      filename: '{{ If(And(Not(IsMissing(input.filename)), (input.filename <> Blank())), input.filename, If(And(Not(IsMissing(input.file)), (input.file <> Blank())), input.file.name, "file.txt")) }}'
+      length: "{{ If(And(Not(IsMissing(input.file)), (input.file <> Blank())), input.file.size, If(IsBlank(input.content), Blank(), LenB(input.content))) }}"
     error: "value.ok == false ? value.error : null"
     then:
       - method: POST
         url: "{{ input.previous.upload_url }}"
         body: raw
-        send: "{{ has(input.file) && input.file != null ? input.file : input.content }}"
+        send: "{{ If(And(Not(IsMissing(input.file)), (input.file <> Blank())), input.file, input.content) }}"
         result: "{'uploaded': true}"
       - method: POST
         path: /files.completeUploadExternal
         send:
-          files: [{ id: "{{ input.answers[0].file_id }}", title: "{{ input.title }}" }]
+          files: [{ id: "{{ If(IsBlank(input.answers), Blank(), input.answers[0].file_id) }}", title: "{{ input.title }}" }]
           channel_id: "{{ input.channel }}"
           initial_comment: "{{ input.comment }}"
           thread_ts: "{{ input.thread_ts }}"
@@ -168,12 +169,56 @@ actions:
       - { name: include_archived, label: Archived channels too, kind: boolean }
     query:
       types: "{{ input.types }}"
-      exclude_archived: "{{ has(input.include_archived) && input.include_archived == true ? 'false' : 'true' }}"
+      exclude_archived: '{{ If(And(Not(IsMissing(input.include_archived)), (input.include_archived = true)), "false", "true") }}'
       limit: "200"
     items: "has(value.channels) ? value.channels : []"
     next: "has(value.response_metadata) && has(value.response_metadata.next_cursor) && value.response_metadata.next_cursor != '' ? {'cursor': value.response_metadata.next_cursor} : null"
     error: "value.ok == false ? value.error : null"
     output: { id: text, name: text, is_private: boolean, is_archived: boolean, is_member: boolean, num_members: number }
+  list_messages:
+    label: List a channel's messages
+    description: >-
+      A channel's messages, newest first, since a time - each with who wrote it, its text, its time (ts), its reactions
+      and how many replies it has. Thread replies are not among them.
+    method: GET
+    path: /conversations.history
+    inputs:
+      - { name: channel, label: "The channel's id (C...)", required: true }
+      - { name: since, label: "Only messages from this time on (2026-12-01T00:00:00Z)" }
+    query:
+      channel: "{{ input.channel }}"
+      oldest: "{{ If(IsBlank(input.since), Blank(), Text(to_unix(input.since))) }}"
+      limit: "200"
+    items: "has(value.messages) ? value.messages : []"
+    next: "has(value.response_metadata) && has(value.response_metadata.next_cursor) && value.response_metadata.next_cursor != '' ? {'cursor': value.response_metadata.next_cursor} : null"
+    error: "value.ok == false ? value.error : null"
+    output: { ts: text, user: text, text: text, subtype: text, bot_id: text, reactions: list, reply_count: number, thread_ts: text }
+  list_replies:
+    label: List a thread's messages
+    description: A thread's messages - the one that started it first, then each reply, oldest first - each with who wrote it, its text and its time (ts); every page.
+    method: GET
+    path: /conversations.replies
+    inputs:
+      - { name: channel, label: "The channel's id (C...)", required: true }
+      - { name: ts, label: "The time (ts) of the message that started the thread", required: true }
+    query:
+      channel: '{{ input.channel }}'
+      ts: '{{ input.ts }}'
+      limit: '200'
+    items: 'has(value.messages) ? value.messages : []'
+    next: 'has(value.response_metadata) && has(value.response_metadata.next_cursor) && value.response_metadata.next_cursor != '''' ? {''cursor'': value.response_metadata.next_cursor} : null'
+    error: 'value.ok == false ? value.error : null'
+    output: { ts: text, user: text, text: text, thread_ts: text, reply_count: number }
+  get_user:
+    label: Look up a person
+    description: A person in the workspace by their id (U...) - their name, display name and time zone.
+    method: GET
+    path: /users.info
+    inputs:
+      - { name: user, label: "Their id (U...)", required: true }
+    query: { user: "{{ input.user }}" }
+    result: value.user
+    error: "value.ok == false ? value.error : null"
   find_user_by_email:
     label: Find a person by email
     description: The workspace member with an email address (users:read.email).
@@ -198,7 +243,7 @@ actions:
       - { name: thread_ts, label: "The ts of a message, to post in its thread" }
     send:
       channel: "{{ input.channel }}"
-      post_at: "{{ type(input.at) == string ? int(timestamp(input.at)) : int(input.at) }}"
+      post_at: "{{ If(IsText(input.at), If(IsBlank(input.at), Blank(), Value(DateTimeValue(input.at))), If(IsBlank(input.at), Blank(), Value(input.at))) }}"
       text: "{{ input.text }}"
       thread_ts: "{{ input.thread_ts }}"
     error: "value.ok == false ? value.error : null"

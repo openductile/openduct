@@ -14,8 +14,8 @@ Written by hand, in our own words, from two published APIs:
 
 ## Signing in
 
-- **No sign-in** (`hacker_news`): both APIs are open to all. A step still names a credential, so make one of this
-  kind; it holds nothing.
+None: both APIs are open to all, and a step names no credential (`hacker_news: { action: search, query: rust }`).
+A trigger still names one, of the kind `hacker_news`, which holds nothing.
 
 ## Actions
 
@@ -46,9 +46,11 @@ The first poll of each notes what is there and runs nothing.
 
 ## Tested
 
-Recorded exchanges written from the two APIs' references with made-up stories and people (`tests/`): every action,
-a list other than the top one, a newest-first search of comments with two filters, a search refused (400), and both
-triggers (a first poll, and new items run oldest first). Not run against the live services.
+Not run against a live account; tested against recorded exchanges.
+
+Recorded exchanges written from the two APIs' references with made-up stories and people (`tests/`): every action, a
+list other than the top one, a newest-first search of comments with two filters, a search refused (400), and both
+triggers (a first poll, and new items run oldest first).
 
 ```sh
 openduct app check apps/hacker_news --bar 80

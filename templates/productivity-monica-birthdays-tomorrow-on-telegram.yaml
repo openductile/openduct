@@ -1,0 +1,49 @@
+format: 2
+name: Get a Telegram reminder of friends' birthdays tomorrow, from Monica
+description: >-
+  Each evening the people in your Monica vault are looked at, and when someone's birthday is tomorrow your Telegram
+  gets a message - "Tomorrow: Ana Lima turns 35" - with a link to their page in Monica, so there is time to call or
+  send something. Several birthdays on one day come in one message; a day with none sends nothing. You can keep it
+  to your favourites, or be told a few days ahead instead. Names go to your own Telegram chat only. Nothing is sent
+  to a model. Needs: a Monica credential called monica (an API token, and your Monica's address when it is your
+  own) and a Telegram credential called telegram (a bot that may write to your chat).
+category: Productivity
+trigger:
+  schedule: { every: day, at: "19:00", timezone: Europe/Berlin }
+# What a test runs on: an event as this trigger gives it.
+sample:
+  scheduled_at: "2026-12-04T18:00:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the vault (its slug, from its address in Monica), your Telegram chat's id, your time
+      # zone (also in the trigger), how many days ahead (1 is tomorrow), and whether only favourites count.
+      vault: '{{ "family-and-friends" }}'
+      chat_id: '{{ "123456789" }}'
+      time_zone: '{{ "Europe/Berlin" }}'
+      days_ahead: "{{ 1 }}"
+      favourites_only: "{{ false }}"
+  - name: people
+    monica: { action: list_contacts, credential: monica, vault: "{{ steps.settings.vault }}" }
+    retry: { attempts: 3, wait: 30s }
+  - name: day
+    set:
+      date: '{{ format_time(add_time(Now(), steps.settings.days_ahead, "days"), "%m-%d", steps.settings.time_zone) }}'
+      words: '{{ If(steps.settings.days_ahead = 1, "Tomorrow", "On " & format_time(add_time(Now(), steps.settings.days_ahead, "days"), "%A %d %B", steps.settings.time_zone)) }}'
+  # Monica gives each person's next birthday as a date: those that fall on the day asked about.
+  - name: birthdays
+    set:
+      list: >-
+        {{ Filter(steps.people As c, And(Not(IsBlank(c.next_birthday_on)), Right(c.next_birthday_on, 5) = steps.day.date,
+        Or(Not(steps.settings.favourites_only), c.is_favourite))) }}
+  - where: "{{ CountRows(steps.birthdays.list) > 0 }}"
+  - name: told
+    telegram:
+      action: send
+      credential: telegram
+      chat_id: "{{ steps.settings.chat_id }}"
+      text: >-
+        {{ steps.day.words & ":" & Char(10) &
+        Concat(steps.birthdays.list As b, "- " & b.name & If(IsBlank(b.nickname), "", " (" & b.nickname & ")") &
+        If(IsBlank(b.age), "'s birthday", " turns " & (b.age + 1)) & Char(10) & "  " & b.link, Char(10)) }}
+    retry: { attempts: 3, wait: 30s }

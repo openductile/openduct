@@ -1,0 +1,101 @@
+format: 2
+name: Fill in a new Shopify product's missing description, tags and alt text, checked before saving
+description: >-
+  When a product is added to your Shopify store, it is checked for what is missing: a description (or one under 80
+  characters), tags, and alt text on its pictures. A model writes only the missing parts, from the product's title,
+  vendor, type and options in your store's voice - alt text from the name and options, as the model does not see the
+  pictures. Someone gets a Slack message with a form to change them and save, or leave the product as it is; only
+  what they save is written to Shopify. Needs: a Shopify credential called shopify (products and files, read and
+  write), an AI credential called model, and a Slack credential called slack.
+category: E-commerce
+trigger:
+  shopify: { when: new_product, credential: shopify }
+# What a test runs on: a product as Shopify sends it.
+sample:
+  id: 8123456789
+  title: Arc floor lamp, brass
+  body_html: ""
+  vendor: Lumen Lamps
+  product_type: Floor lamps
+  tags: ""
+  status: draft
+  admin_graphql_api_id: gid://shopify/Product/8123456789
+steps:
+  - name: settings
+    set:
+      # Change these to your own.
+      voice: '{{ "Warm and plain, short sentences, no superlatives; British spelling." }}'
+      reviewers: '{{ "#catalogue" }}'
+  - name: product
+    shopify: { action: get_product, credential: shopify, product_id: "{{ admin_graphql_api_id }}" }
+    retry: { attempts: 3, wait: 30s }
+  - name: gaps
+    set:
+      description: '{{ Len(Trim(regex_replace(Coalesce(steps.product.descriptionHtml, ""), "<[^>]*>", ""))) < 80 }}'
+      tags: "{{ CountRows(Coalesce(steps.product.tags, [])) = 0 }}"
+      pictures: '{{ Filter(Coalesce(steps.product.media.nodes, []), And(mediaContentType = "IMAGE", IsBlank(alt))) }}'
+  - where: "{{ Or(steps.gaps.description, steps.gaps.tags, CountRows(steps.gaps.pictures) > 0) }}"
+  - name: write
+    ai:
+      credential: model
+      system: >-
+        {{ "You write missing product data for an online shop. Voice: " & steps.settings.voice & " Only what the facts
+        given support - no materials, sizes or claims they do not state. A description: two short paragraphs as simple
+        HTML (p, ul, li). Tags: three to eight, lower case, as shoppers would filter. Alt text: one line a picture,
+        saying what the product is, under 120 characters." }}
+      prompt: >-
+        {{ "Title: " & steps.product.title & Char(10) & "Vendor: " & Coalesce(steps.product.vendor, "") & Char(10) &
+           "Type: " & Coalesce(steps.product.productType, "") & Char(10) &
+           "Options: " & Concat(Coalesce(steps.product.options, []), name & " (" & Concat(values, Value, ", ") & ")", "; ") & Char(10) &
+           "Description now: " & Coalesce(steps.product.descriptionHtml, "none") & Char(10) & Char(10) &
+           "Write: " & If(steps.gaps.description, "a description; ", "") & If(steps.gaps.tags, "tags; ", "") &
+           If(CountRows(steps.gaps.pictures) > 0, CountRows(steps.gaps.pictures) & " alt text(s)", "") }}
+      schema:
+        type: object
+        properties:
+          description_html: { type: string, maxLength: 3000 }
+          tags: { type: array, items: { type: string, maxLength: 40 }, maxItems: 8 }
+          alts: { type: array, items: { type: string, maxLength: 125 } }
+      max_tokens: 1000
+    retry: { attempts: 2, wait: 30s }
+  - name: ask
+    slack:
+      action: send
+      credential: slack
+      channel: "{{ steps.settings.reviewers }}"
+      text: '{{ "New product " & steps.product.title & ": its missing description, tags or alt text are written - check and save them here: " & links.review }}'
+    retry: { attempts: 3, wait: 15s }
+  - name: review
+    form:
+      title: '{{ "Product data for " & steps.product.title }}'
+      description: Written by a model from the product's name, vendor, type and options. Change anything, then save.
+      fields:
+        - { name: description, label: "Description (HTML; left as it is when the product had one)", type: long_text, max_length: 5000, default: '{{ If(steps.gaps.description, Coalesce(steps.write.json.description_html, ""), steps.product.descriptionHtml) }}' }
+        - { name: tags, label: "Tags, with commas", type: text, max_length: 400, default: '{{ If(steps.gaps.tags, Concat(Coalesce(steps.write.json.tags, []), Value, ", "), Concat(steps.product.tags, Value, ", ")) }}' }
+        - { name: alts, label: "Alt text, one line a picture, in order", type: long_text, max_length: 3000, default: '{{ Concat(Coalesce(steps.write.json.alts, []), Value, Char(10)) }}' }
+        - { name: save, label: "Save to Shopify?", type: dropdown, required: true, options: [Save, "Don't save"], default: Save }
+      timeout: 7d
+      on_timeout: continue
+  - name: saved
+    if:
+      when: '{{ And(Not(steps.review.timed_out), steps.review.save = "Save") }}'
+      then:
+        - name: product_data
+          shopify:
+            action: update_product
+            credential: shopify
+            product_id: "{{ steps.product.id }}"
+            description_html: '{{ If(steps.gaps.description, steps.review.description, Blank()) }}'
+            tags: '{{ If(steps.gaps.tags, Filter(ForAll(Split(Coalesce(steps.review.tags, ""), ","), Trim(Value)), Not(IsBlank(Value))), Blank()) }}'
+          retry: { attempts: 3, wait: 30s }
+        - name: pairs
+          javascript: |
+            const lines = String(steps.review.alts || "").split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+            return steps.gaps.pictures.slice(0, lines.length).map((p, i) => ({ id: p.id, alt: lines[i].slice(0, 512) }));
+        - name: alt_text
+          if:
+            when: "{{ CountRows(steps.pairs) > 0 }}"
+            then:
+              - name: pictures
+                shopify: { action: set_alt_text, credential: shopify, pictures: "{{ steps.pairs }}" }
+                retry: { attempts: 3, wait: 30s }

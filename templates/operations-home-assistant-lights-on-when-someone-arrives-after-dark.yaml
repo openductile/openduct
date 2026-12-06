@@ -1,0 +1,48 @@
+format: 2
+name: Turn the lights on when someone comes home after dark (Home Assistant)
+description: >-
+  Home Assistant is asked every minute how many people are home - its home zone counts everyone whose phone or
+  tracker says they are there. When the count goes up, someone has just arrived: if the sun is down, the lights you
+  choose are turned on, at the brightness you choose. Someone leaving, a count that stays the same, or an arrival in
+  daylight turns nothing on. Needs: a Home Assistant credential called home (its address and a long-lived access
+  token), and the people in Home Assistant with a phone or tracker each.
+category: Operations
+trigger:
+  # zone.home: its state is how many people are home.
+  home_assistant: { when: state_changed, credential: home, entity_id: zone.home }
+# What a test runs on: the zone as Home Assistant gives it.
+sample:
+  entity_id: zone.home
+  state: "2"
+  attributes: { friendly_name: Home, persons: [person.ann, person.tom], radius: 100 }
+  last_changed: "2026-12-03T17:42:10+00:00"
+  last_updated: "2026-12-03T17:42:10+00:00"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the lights to turn on, and how bright (in percent).
+      lights: '{{ ["light.porch", "light.hallway"] }}'
+      brightness: "{{ 80 }}"
+  # More people home than at the last change: someone arrived. The count is kept for the next one.
+  - name: count
+    javascript:
+      state: true
+      code: |
+        const now = Number(value.state), before = state && state.home != null ? Number(state.home) : null;
+        return { now, arrived: before !== null && Number.isFinite(now) && now > before };
+  - name: remember
+    state:
+      set: { home: "{{ steps.count.now }}" }
+  - where: "{{ steps.count.arrived }}"
+  - name: sun
+    home_assistant: { action: get_state, credential: home, entity_id: sun.sun }
+    retry: { attempts: 2, wait: 10s }
+  - where: '{{ steps.sun.state = "below_horizon" }}'
+  - name: lights_on
+    home_assistant:
+      action: call_service
+      credential: home
+      domain: light
+      service: turn_on
+      data: "{{ { entity_id: steps.settings.lights, brightness_pct: steps.settings.brightness } }}"
+    retry: { attempts: 3, wait: 10s }

@@ -1,0 +1,58 @@
+format: 2
+name: Pin each new product to a Pinterest board for its type, from Shopify
+description: >-
+  When a product is added to your Shopify store as active, it is pinned to the Pinterest board for its product type - floor
+  lamps to one board, table lamps to another, anything else to a board you choose - with its first picture, its title,
+  a short description from the product's text, the picture's alt text, and a link back to the product page tagged so
+  your analytics show the visits came from Pinterest. Products added as drafts or without a picture are not pinned (not
+  later either). Nothing is
+  sent to a model. Needs: a Shopify credential called shopify (products, read) and a Pinterest sign-in called
+  pinterest.
+category: E-commerce
+trigger:
+  shopify: { when: new_product, credential: shopify }
+# What a test runs on: a product as Shopify sends it when it is added.
+sample:
+  id: 8123456789
+  title: Arc floor lamp, brass
+  handle: arc-floor-lamp-brass
+  body_html: "<p>A brass arc lamp that reaches over the sofa.</p><ul><li>1.9 m tall</li><li>Warm LED bulb included</li></ul>"
+  vendor: Lumen Lamps
+  product_type: Floor lamps
+  status: active
+  tags: "brass, living room"
+  images:
+    - { id: 41234567890, alt: "A brass arc floor lamp beside a grey sofa", position: 1, src: "https://cdn.shopify.example/s/files/1/arc-lamp-brass.jpg" }
+steps:
+  - name: settings
+    set:
+      # Change these to your own: your store's address, a board for each product type (List my boards in the
+      # Pinterest app gives the ids), and the board for every other type.
+      store_url: '{{ "https://www.shop.example" }}'
+      boards: >-
+        {{ [ { type: "Floor lamps", board: "549755885175" },
+             { type: "Table lamps", board: "549755885176" } ] }}
+      default_board: '{{ "549755885177" }}'
+  - where: '{{ And(Lower(Coalesce(value.status, "active")) = "active", CountRows(Coalesce(value.images, [])) > 0) }}'
+  - name: pin_data
+    set:
+      board_id: >-
+        {{ With({ found: Filter(steps.settings.boards As b, Lower(b.type) = Lower(Coalesce(value.product_type, ""))) },
+           If(CountRows(found) > 0, First(found).board, steps.settings.default_board)) }}
+      title: "{{ Left(value.title, 100) }}"
+      description: >-
+        {{ Left(Trim(regex_replace(regex_replace(Coalesce(value.body_html, ""), "<[^>]*>", " "), "\s+", " ")), 500) }}
+      link: '{{ steps.settings.store_url & "/products/" & value.handle & "?utm_source=pinterest&utm_medium=social&utm_campaign=new_products" }}'
+      image_url: "{{ First(value.images).src }}"
+      alt_text: "{{ Left(Coalesce(First(value.images).alt, value.title), 500) }}"
+  - name: pin
+    pinterest:
+      action: create_pin
+      credential: pinterest
+      board_id: "{{ steps.pin_data.board_id }}"
+      image_url: "{{ steps.pin_data.image_url }}"
+      title: "{{ steps.pin_data.title }}"
+      description: "{{ steps.pin_data.description }}"
+      link: "{{ steps.pin_data.link }}"
+      alt_text: "{{ steps.pin_data.alt_text }}"
+    retry: { attempts: 3, wait: 30s }

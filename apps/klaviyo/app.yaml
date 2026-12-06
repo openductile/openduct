@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Klaviyo: made by `openduct app from-openapi` from https://github.com/klaviyo/openapi/blob/8e34fa1c3be8/openapi/stable.json (MIT licence) (Klaviyo API 2026-10-15, OpenAPI 3.0).
 # Checked as made. Change what you like, then run `openduct app check` and `openduct app test` again.
+format: 2
 app: klaviyo
 name: Klaviyo
 category: email
@@ -130,7 +131,7 @@ actions:
           title: "{{ input.title }}"
           description: "{{ input.description }}"
           visibility: "{{ input.visibility }}"
-          namespace: "{{ input['namespace'] }}"
+          namespace: '{{ If(IsBlank(input), Blank(), input["namespace"]) }}'
           object-schema: "{{ input.object_schema }}"
     output: { data: record, links: record, meta: record }
   create_object_schema:
@@ -160,6 +161,66 @@ actions:
           source-mapping: "{{ input.source_mapping }}"
         relationships: "{{ input.relationships }}"
     output: { data: record, links: record, meta: record }
+  list_lists:
+    label: "List the lists"
+    description: "Every list in the account, with its id, name and how people join it (single or double opt-in); every page."
+    method: GET
+    path: "/api/lists"
+    headers: { revision: "2026-10-15" }
+    items: value.data
+    next: "value.links.next == null || value.links.next == '' ? null : (value.links.next.startsWith('http') ? value.links.next : 'https://a.klaviyo.com' + value.links.next)"
+    output: { type: text, id: text, attributes: record }
+  subscribe_email:
+    label: "Subscribe an email address to marketing"
+    description: >-
+      Records that a person agreed to marketing email, and adds them to a list - their profile made if there is none.
+      Only for someone who did agree. A list with double opt-in sends them a confirmation first. Klaviyo does it a
+      moment later (the answer is empty).
+    write: true
+    method: POST
+    path: "/api/profile-subscription-bulk-create-jobs"
+    inputs:
+      - { name: list_id, label: "The list's id (List the lists gives it)", required: true }
+      - { name: email, label: "The email address", required: true }
+      - { name: source, label: "Where they agreed, kept with the consent (such as Shopify checkout)" }
+    headers: { revision: "2026-10-15" }
+    send:
+      data:
+        type: profile-subscription-bulk-create-job
+        attributes:
+          custom_source: "{{ input.source }}"
+          profiles:
+            data:
+              - type: profile
+                attributes:
+                  email: "{{ input.email }}"
+                  subscriptions: { email: { marketing: { consent: SUBSCRIBED } } }
+        relationships:
+          list: { data: { type: list, id: "{{ input.list_id }}" } }
+  unsubscribe_email:
+    label: "Unsubscribe an email address from marketing"
+    description: >-
+      Records that a person no longer wants marketing email, and takes them off a list. Klaviyo does it a moment later
+      (the answer is empty).
+    write: true
+    method: POST
+    path: "/api/profile-subscription-bulk-delete-jobs"
+    inputs:
+      - { name: list_id, label: "The list's id (List the lists gives it)", required: true }
+      - { name: email, label: "The email address", required: true }
+    headers: { revision: "2026-10-15" }
+    send:
+      data:
+        type: profile-subscription-bulk-delete-job
+        attributes:
+          profiles:
+            data:
+              - type: profile
+                attributes:
+                  email: "{{ input.email }}"
+                  subscriptions: { email: { marketing: { consent: UNSUBSCRIBED } } }
+        relationships:
+          list: { data: { type: list, id: "{{ input.list_id }}" } }
   create_profile:
     label: "Create Profile"
     description: "Create a new profile."
@@ -202,6 +263,42 @@ actions:
           location: "{{ input.location }}"
           properties: "{{ input.properties }}"
     output: { data: record, links: record, meta: record }
+  create_event:
+    label: "Record an event for a person"
+    description: >-
+      Something a person did or that happened to them - a parcel's status, an order, a booking - recorded under a
+      name (the metric), with its details, for Klaviyo's flows to send the email or text that event starts. The person
+      is found by email, phone or own id, or added. The same unique id twice for one person is kept once. Klaviyo
+      takes it a moment later (the answer is empty).
+    write: true
+    method: POST
+    path: "/api/events"
+    inputs:
+      - { name: metric, label: "The event's name (the metric a flow starts on), such as Parcel out for delivery", required: true }
+      - { name: properties, label: "Its details: a record of names and values the flow's email can use", kind: record, required: true }
+      - { name: email, label: "The person's email address" }
+      - { name: phone_number, label: "The person's phone number (E.164, such as +4915100000000)" }
+      - { name: external_id, label: "The person's id in another system" }
+      - { name: unique_id, label: "A unique id for the event: the same one twice is kept once" }
+      - { name: time, label: "When it happened (ISO 8601; now when empty)" }
+      - { name: value, label: "A money value for it", kind: number }
+    headers: { revision: "2026-10-15" }
+    send:
+      data:
+        type: event
+        attributes:
+          properties: "{{ input.properties }}"
+          time: "{{ If(IsBlank(input.time), Blank(), input.time) }}"
+          value: "{{ If(IsBlank(input.value), Blank(), input.value) }}"
+          unique_id: "{{ If(IsBlank(input.unique_id), Blank(), input.unique_id) }}"
+          metric: { data: { type: metric, attributes: { name: "{{ input.metric }}" } } }
+          profile:
+            data:
+              type: profile
+              attributes:
+                email: "{{ If(IsBlank(input.email), Blank(), input.email) }}"
+                phone_number: "{{ If(IsBlank(input.phone_number), Blank(), input.phone_number) }}"
+                external_id: "{{ If(IsBlank(input.external_id), Blank(), input.external_id) }}"
   create_tag:
     label: "Create Tag"
     description: "Create a tag."

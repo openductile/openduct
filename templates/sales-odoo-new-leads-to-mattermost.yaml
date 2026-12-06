@@ -1,0 +1,42 @@
+format: 2
+name: Post each new lead in your own Odoo to a Mattermost channel
+description: >-
+  For teams running Odoo and Mattermost on their own servers. Odoo is asked for new leads every few minutes, and each
+  is posted to the sales channel with its contact, company, where it came from, its expected revenue and who owns it -
+  nothing leaves your network but the two calls between your own servers. Needs: an Odoo credential called odoo (its
+  address, database and an API key) and a Mattermost credential called mattermost (its address and a bot's token).
+category: Sales
+trigger:
+  odoo:
+    when: new_record
+    credential: odoo
+    model: crm.lead
+    fields: name,contact_name,partner_name,email_from,phone,expected_revenue,source_id,user_id
+# What a test runs on: a lead as Odoo gives it (a link to another record is its id and its name).
+sample:
+  id: 318
+  name: Office fit-out, 40 desks
+  contact_name: Lena Fischer
+  partner_name: Fischer & Kahn Architekten
+  email_from: lena.fischer@fk-architekten.example
+  phone: "+49 30 5550 1820"
+  expected_revenue: 48000
+  source_id: [3, Website]
+  user_id: [7, Jonas Weber]
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the channel's id, from its "View info".
+      channel: '{{ "your-channel-id" }}'
+  - name: post
+    mattermost:
+      action: post_message
+      credential: mattermost
+      channel_id: "{{ steps.settings.channel }}"
+      message: >-
+        {{ "New lead: " & name & " - " & If(IsTable(source_id), Last(source_id), "unknown source") & ", " &
+        fixed(Coalesce(expected_revenue, 0), 0) & Char(10) &
+        Coalesce(contact_name, "No contact") & If(IsBlank(partner_name), "", " at " & partner_name) &
+        If(IsBlank(email_from), "", " · " & email_from) & If(IsBlank(phone), "", " · " & phone) & Char(10) &
+        "Owner: " & If(IsTable(user_id), Last(user_id), "nobody yet") }}
+    retry: { attempts: 3, wait: 15s }

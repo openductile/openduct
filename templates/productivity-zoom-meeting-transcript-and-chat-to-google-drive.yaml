@@ -1,0 +1,77 @@
+format: 2
+name: Keep each Zoom meeting's transcript and chat in Google Drive, shared with your team
+description: >-
+  When a meeting's cloud recording is ready, a folder is made for it in Google Drive - named with its day and topic -
+  holding its transcript and its chat as Zoom saved them, and a note with the meeting's time, length, and the link and
+  passcode to watch the recording in Zoom. The folder is shared with the people you name, and Google emails them its
+  link, so nobody has to ask for the notes. Videos stay in Zoom (they are larger than a run carries) and are linked.
+  Nothing is sent to a model. Needs: a Zoom credential called zoom (the host's sign-in, with cloud recording and
+  audio transcripts on), and a Google Drive credential called drive.
+category: Productivity
+trigger:
+  zoom: { when: new_recording, credential: zoom }
+# What a test runs on: a meeting as this trigger gives it.
+sample:
+  uuid: "rEcUuId0000000000001=="
+  id: 85700000001
+  topic: Monthly supplier call
+  start_time: "2026-12-01T15:00:00Z"
+  duration: 44
+  share_url: https://us02web.zoom.us/rec/share/test-share
+  recording_play_passcode: "k8.Qz2!p"
+  recording_files:
+    - { id: file-1, file_type: MP4, file_extension: MP4, file_size: 182452224, status: completed, download_url: "https://us02web.zoom.us/rec/download/test1", recording_type: shared_screen_with_speaker_view }
+    - { id: file-2, file_type: TRANSCRIPT, file_extension: VTT, file_size: 31840, status: completed, download_url: "https://us02web.zoom.us/rec/download/test3", recording_type: audio_transcript }
+    - { id: file-3, file_type: CHAT, file_extension: TXT, file_size: 2210, status: completed, download_url: "https://us02web.zoom.us/rec/download/test4", recording_type: chat_file }
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the Drive folder the meetings' folders go in (its id, the end of its address), who
+      # they are shared with (readers; none when empty), and your time zone.
+      parent: '{{ "1MeetingNotesFolderId" }}'
+      share_with: '{{ ["team@harbourworks.example"] }}'
+      zone: '{{ "Europe/London" }}'
+  - name: meeting
+    javascript: |
+      const names = { TRANSCRIPT: "Transcript", CHAT: "Chat", CC: "Captions" };
+      const files = (value.recording_files || [])
+        .filter((f) => names[f.file_type] && f.status === "completed" && f.download_url && Number(f.file_size || 0) <= 10 * 1024 * 1024)
+        .map((f) => ({ url: f.download_url, name: names[f.file_type] + "." + String(f.file_extension || "txt").toLowerCase() }));
+      const topic = String(value.topic || "Zoom meeting").replace(/[\/\\]/g, "-").slice(0, 150);
+      return { files, topic };
+  - name: when
+    set:
+      day: '{{ format_time(start_time, "%Y-%m-%d", steps.settings.zone) }}'
+      at: '{{ format_time(start_time, "%A %d %B %Y, %H:%M", steps.settings.zone) }}'
+  - name: folder
+    google_drive: { action: make_folder, credential: drive, name: '{{ steps.when.day & " " & steps.meeting.topic }}', parent_id: "{{ steps.settings.parent }}" }
+    retry: { attempts: 3, wait: 1m }
+  - name: saved
+    for_each:
+      items: "{{ steps.meeting.files }}"
+      steps:
+        - name: fetched
+          zoom: { action: download_recording, credential: zoom, download_url: "{{ item.url }}" }
+          retry: { attempts: 3, wait: 1m }
+        - name: stored
+          google_drive: { action: upload_file, credential: drive, file: "{{ steps.fetched }}", name: "{{ item.name }}", folder_id: "{{ steps.folder.id }}" }
+          retry: { attempts: 3, wait: 1m }
+  - name: note
+    google_drive:
+      action: upload_file
+      credential: drive
+      name: Recording.txt
+      folder_id: "{{ steps.folder.id }}"
+      content: >-
+        {{ steps.meeting.topic & Char(10) & steps.when.at & " (" & steps.settings.zone & "), " & duration & " minutes" & Char(10) & Char(10) &
+           "Watch the recording in Zoom: " & share_url & Char(10) &
+           If(IsBlank(recording_play_passcode), "", "Passcode: " & recording_play_passcode & Char(10)) &
+           If(CountRows(steps.meeting.files) = 0, Char(10) & "Zoom saved no transcript or chat for this meeting.", "") }}
+    retry: { attempts: 3, wait: 1m }
+  - name: shared
+    for_each:
+      items: "{{ steps.settings.share_with }}"
+      steps:
+        - name: share_one
+          google_drive: { action: share_file, credential: drive, file_id: "{{ steps.folder.id }}", email: "{{ item }}", role: reader }
+          retry: { attempts: 3, wait: 1m }

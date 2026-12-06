@@ -1,0 +1,80 @@
+format: 2
+name: Add Humanitix ticket buyers to your Mailchimp audience, tagged with the event
+description: >-
+  Every 15 minutes, the new orders for your upcoming Humanitix events are looked at, and each buyer who ticked the box
+  to hear from you is added to your Mailchimp audience - their email in small letters, their first and last name (a
+  name typed in all small or all capital letters written properly) - and tagged with the event, such as
+  event-harbour-lights-jazz-night, so you can email the people who came to one event, or to any of them. Someone
+  already in the audience keeps their subscription as it is and gets the new tag; someone who unsubscribed is not
+  subscribed again. Buyers who did not agree to hear from you are left out. Each order is dealt with once. Humanitix
+  sends no webhooks, so new orders are asked for. Nothing is sent to a model. Needs: a Humanitix credential called
+  humanitix (an API key that may read events and orders), a Mailchimp credential called mailchimp, and a data table
+  called humanitix_buyers_added (order_id, email, tag, added_at).
+category: Marketing
+trigger:
+  schedule: { every: 15m }
+# What a test runs on: an event as this trigger gives it.
+sample:
+  scheduled_at: "2026-12-04T03:15:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the audience's id (Mailchimp: Audience → Settings → Audience name and defaults), and
+      # whether new people are subscribed at once or (pending) sent Mailchimp's confirmation email first.
+      audience: '{{ "57afe96172" }}'
+      status_if_new: '{{ "subscribed" }}'
+      tag_prefix: '{{ "event-" }}'
+      # Orders changed in the last hour are looked at (each is dealt with once), so a missed poll is caught up.
+      since: '{{ format_time(add_time(parse_time(Coalesce(value.scheduled_at, Now())), -60, "minutes")) }}'
+  - name: events
+    humanitix: { action: list_events, credential: humanitix, upcoming: true }
+    retry: { attempts: 3, wait: 30s }
+  - name: per_event
+    for_each:
+      items: "{{ steps.events }}"
+      steps:
+        - name: event
+          set:
+            id: "{{ item._id }}"
+            tag: '{{ steps.settings.tag_prefix & regex_replace(regex_replace(Lower(Trim(item.name)), "[^a-z0-9]+", "-"), "^-+|-+$", "") }}'
+        - name: orders
+          humanitix: { action: list_orders, credential: humanitix, event_id: "{{ steps.event.id }}", since: "{{ steps.settings.since }}" }
+          retry: { attempts: 3, wait: 30s }
+        - name: per_order
+          for_each:
+            items: '{{ Filter(steps.orders As o, And(o.organiserMailListOptIn = true, Not(IsBlank(o.email)))) }}'
+            steps:
+              - name: buyer
+                # Humanitix's order, in the shape Mailchimp takes.
+                set:
+                  email: "{{ Lower(Trim(item.email)) }}"
+                  first_name: >-
+                    {{ With({ f: Trim(Coalesce(item.firstName, "")) }, If(Or(f = Lower(f), f = Upper(f)), Proper(f), f)) }}
+                  last_name: >-
+                    {{ With({ l: Trim(Coalesce(item.lastName, "")) }, If(Or(l = Lower(l), l = Upper(l)), Proper(l), l)) }}
+                  order_id: "{{ item._id }}"
+              - name: done
+                table: { name: humanitix_buyers_added, action: get, where: { order_id: "{{ steps.buyer.order_id }}" }, limit: 1 }
+              - where: "{{ CountRows(steps.done) = 0 }}"
+              - name: contact
+                mailchimp:
+                  action: upsert_contact
+                  credential: mailchimp
+                  list_id: "{{ steps.settings.audience }}"
+                  email: "{{ steps.buyer.email }}"
+                  status_if_new: "{{ steps.settings.status_if_new }}"
+                  first_name: "{{ steps.buyer.first_name }}"
+                  last_name: "{{ steps.buyer.last_name }}"
+                retry: { attempts: 3, wait: 30s }
+              - name: tagged
+                mailchimp:
+                  action: tag_contact
+                  credential: mailchimp
+                  list_id: "{{ steps.settings.audience }}"
+                  member_id: "{{ steps.contact.id }}"
+                  add: "{{ [steps.event.tag] }}"
+                retry: { attempts: 3, wait: 30s }
+              - table:
+                  name: humanitix_buyers_added
+                  action: insert
+                  row: { order_id: "{{ steps.buyer.order_id }}", email: "{{ steps.buyer.email }}", tag: "{{ steps.event.tag }}", added_at: "{{ Now() }}" }

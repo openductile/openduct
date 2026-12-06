@@ -1,0 +1,73 @@
+format: 2
+name: Free photos for each planned post from Pexels, saved beside the draft
+description: >-
+  Every morning your posting plan in Google Sheets gets pictures: for each planned post that has words for its photo
+  (column B, such as "winter coffee table") and no photo yet, Pexels is searched and the first free photo that is
+  large enough (1,200 pixels wide or more, in the shape you choose) is saved beside the draft - the address of Pexels'
+  large copy, the
+  credit line Pexels asks for ("Photo by ... on Pexels"), and its Pexels page, so you can see it and choose another.
+  Rows that already have a photo are left as they are, so you can swap one by hand. Up to 25 rows a morning. Nothing is
+  sent to a model. Needs: a Pexels credential called pexels (a free API key) and a Google Sheets sign-in called
+  sheets. The sheet holds, from row 2: A the date, B the words for the photo, C the draft, and D, E, F are filled in.
+category: Marketing
+trigger:
+  schedule: { every: day, at: "07:00", timezone: Europe/London }
+sample:
+  scheduled_at: "2026-12-04T07:00:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the spreadsheet (its id is in its address), its sheet, and the photos' shape.
+      spreadsheet: '{{ "your-spreadsheet-id" }}'
+      sheet: '{{ "Posts" }}'
+      orientation: '{{ "landscape" }}'
+      narrowest: "{{ 1200 }}"
+  - name: plan
+    google_sheets:
+      action: read_rows
+      credential: sheets
+      spreadsheet_id: "{{ steps.settings.spreadsheet }}"
+      range: '{{ steps.settings.sheet & "!A2:F" }}'
+    retry: { attempts: 3, wait: 30s }
+  - name: wanted
+    javascript:
+      code: |
+        // The rows with words for a photo and no photo yet: their row number in the sheet (the list starts at row 2).
+        const rows = steps.plan || [];
+        const out = [];
+        rows.forEach((r, i) => {
+          const words = String(r[1] || "").trim();
+          const photo = String(r[3] || "").trim();
+          if (words && !photo) out.push({ row: i + 2, words: words.slice(0, 100) });
+        });
+        return out.slice(0, 25);
+  - name: each_post
+    for_each:
+      items: "{{ steps.wanted }}"
+      steps:
+        - name: found
+          pexels:
+            action: search_photos
+            credential: pexels
+            query: "{{ item.words }}"
+            orientation: "{{ steps.settings.orientation }}"
+            per_page: 15
+          retry: { attempts: 3, wait: 30s }
+          on_error: continue
+        - name: pick
+          set:
+            photo: >-
+              {{ With({ big: Filter(Coalesce(steps.found, []) As p, p.width >= steps.settings.narrowest) },
+                 If(CountRows(big) > 0, First(big), Blank())) }}
+        - name: saved
+          if:
+            when: "{{ Not(IsBlank(steps.pick.photo)) }}"
+            then:
+              - name: written
+                google_sheets:
+                  action: set_rows
+                  credential: sheets
+                  spreadsheet_id: "{{ steps.settings.spreadsheet }}"
+                  range: '{{ steps.settings.sheet & "!D" & item.row & ":F" & item.row }}'
+                  rows: "{{ [[steps.pick.photo.src.large2x, steps.pick.photo.credit, steps.pick.photo.url]] }}"
+                retry: { attempts: 3, wait: 30s }

@@ -1,0 +1,84 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Mealie: written by hand from its documentation (https://docs.mealie.io, read 2026-12-04): API usage (long-lived
+# tokens from /user/profile/api-tokens as a bearer token; pagination page, perPage -> {page, per_page, total,
+# total_pages, items, next}; meal plan ordering), Features (Recipe Actions of type post send the recipe's JSON to an
+# address), and its OpenAPI description (demo.mealie.io/openapi.json): GET /api/recipes/{slug}, POST
+# /api/recipes/create/url, GET /api/households/mealplans (start_date, end_date) and /api/households/mealplans/today;
+# a request that does not hold is answered 422 {detail: [{loc, msg, type}]}. What a post Recipe Action sends is from
+# Mealie's own code (mealie/routes/households/controller_group_recipe_actions.py, read 2026-12-04): {action, content:
+# the recipe, recipe_scale}, dumped without aliases, so the recipe's fields come in snake_case (recipe_ingredient...).
+format: 2
+app: mealie
+name: Mealie
+category: productivity
+description: "Your own Mealie recipe manager: a recipe with its ingredients, recipes added from a web page, the household's meal plan, and a run each time someone sends a recipe from its menu."
+docs: https://docs.mealie.io/documentation/getting-started/api-usage/
+base_url_field: address
+sign_in:
+  - id: mealie
+    label: "Your Mealie's address and an API token"
+    fields:
+      - { name: address, label: "Your Mealie's address, such as https://recipes.example.com" }
+      - { name: token, label: "An API token (your profile → API Tokens, /user/profile/api-tokens)", secret: true }
+      - { name: action_token, label: "A token of your choice for recipe actions, put after the address as ?token=...", secret: true, optional: true }
+    headers: { Authorization: "Bearer {{ credential.token }}", Accept: application/json }
+error: >-
+  status < 400 || !has(value.detail) ? null
+  : (type(value.detail) == list ? value.detail.map(d, has(d.msg) ? string(d.msg) : string(d)).join('; ')
+    : (type(value.detail) == map && has(value.detail.message) ? string(value.detail.message) : string(value.detail)))
+actions:
+  get_recipe:
+    label: Get a recipe
+    description: "One recipe by its slug: name, servings and yield, times, description, its ingredients (quantity, unit, food, note, and the line as shown), steps, tags and categories."
+    method: GET
+    path: "/api/recipes/{{ input.slug }}"
+    inputs:
+      - { name: slug, label: "The recipe's slug (the end of its address, such as pasta-fagioli)", required: true }
+    output: { id: text, name: text, slug: text, recipeServings: number, recipeYield: text, totalTime: text, description: text, recipeIngredient: list, recipeInstructions: list, tags: list, recipeCategory: list, orgURL: text }
+  add_recipe_from_url:
+    label: Add a recipe from a web page
+    description: "A recipe read from a web page's address and added to Mealie, with the page's tags and categories when asked; gives its slug."
+    write: true
+    method: POST
+    path: /api/recipes/create/url
+    inputs:
+      - { name: url, label: "The recipe page's address", required: true }
+      - { name: include_tags, label: "Keep the page's tags", kind: boolean }
+      - { name: include_categories, label: "Keep the page's categories", kind: boolean }
+    send: { url: "{{ input.url }}", includeTags: "{{ input.include_tags }}", includeCategories: "{{ input.include_categories }}" }
+    result: "{'slug': value}"
+    output: { slug: text }
+  list_meal_plans:
+    label: List the meal plan
+    description: "The household's meal plan between two dates - each entry's date, meal (breakfast, lunch, dinner, side...), the recipe or a note - in date order, every page."
+    method: GET
+    path: /api/households/mealplans
+    inputs:
+      - { name: start_date, label: "From this date (YYYY-MM-DD)" }
+      - { name: end_date, label: "Until this date (YYYY-MM-DD)" }
+    query: { start_date: "{{ input.start_date }}", end_date: "{{ input.end_date }}", perPage: "100" }
+    items: value.items
+    next: "value.page < value.total_pages ? {'page': string(value.page + 1)} : null"
+    max_pages: 10
+    output: &entry { id: number, date: text, entryType: text, title: text, text: text, recipeId: text, recipe: record, position: number }
+  todays_meals:
+    label: "Today's meals"
+    description: "The household's meal plan entries for today."
+    method: GET
+    path: /api/households/mealplans/today
+    output: *entry
+triggers:
+  recipe_sent:
+    label: "A recipe sent from its menu"
+    description: "Each time someone picks this recipe action on a recipe in Mealie: the recipe as Mealie sends it - id, name, slug, recipe_servings and recipe_ingredient (its own names, in snake_case)."
+    webhook:
+      # Mealie signs nothing: the action's address carries a token of the credential's (…?token=), which must match.
+      signature: { algorithm: body_token, token: "has(query.token) ? query.token : ''" }
+      secret: action_token
+      # Mealie sends {action, content, recipe_scale}: the run gets the recipe.
+      event: "has(value.content) ? value.content : value"
+      setup: >-
+        In Mealie's household settings, under Recipe Actions, add one: type post, a title people will see (such as "Shopping
+        list"), and this address followed by ?token= and the credential's action token. It then shows in each recipe's
+        menu.

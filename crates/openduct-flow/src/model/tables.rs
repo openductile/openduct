@@ -9,7 +9,7 @@
 //!   table: { name: leads, action: get, where: { email: "{{ value.email }}" }, limit: 1 }
 //! - table: { name: leads, action: upsert, key: email, row: { email: "{{ value.email }}", score: "{{ value.score }}" } }
 //! - table: { name: leads, action: update, where: "row.score > 50", set: { hot: true } }
-//! - state: { set: { seen: "{{ has(state.seen) ? state.seen + 1 : 1 }}" } }
+//! - state: { set: { seen: "{{ If(IsBlank(state.seen), 1, state.seen + 1) }}" } }
 //! ```
 
 use openduct_expr::Compiled;
@@ -77,7 +77,7 @@ pub enum Filter {
     },
 }
 
-/// A column compared with a value (text with `{{ }}`, read as the column's type).
+/// A column compared with a value (text or a formula, read as the column's type).
 #[derive(Debug, Clone)]
 pub struct Test {
     pub column: String,
@@ -292,7 +292,7 @@ impl Reader {
         }))
     }
 
-    /// A row's values by column: each JSON with `{{ }}` in its texts.
+    /// A row's values by column: each JSON whose texts may be formulas.
     fn values(&self, v: &Json, at: &str) -> Result<Vec<(String, Tree)>, String> {
         let fields = v
             .as_object()
@@ -444,7 +444,7 @@ mod tests {
     use crate::{Kind, Workflow};
 
     fn step(yaml: &str) -> Result<Kind, String> {
-        Workflow::parse(&format!("name: t\nsteps:\n  - {yaml}\n")).map(|w| w.steps[0].kind.clone())
+        Workflow::parse(&format!("format: 2\nname: t\nsteps:\n  - {yaml}\n")).map(|w| w.steps[0].kind.clone())
     }
 
     #[test]
@@ -539,7 +539,10 @@ mod tests {
             step("state: { get: [a, b] }").unwrap(),
             Kind::State(super::StateAction::Get(super::StateKeys::Some(_)))
         ));
-        assert!(step(r#"state: { set: { seen: "{{ has(state.seen) ? state.seen + 1 : 1 }}" } }"#).is_ok());
+        assert!(
+            step(r#"state: { set: { seen: "{{ If(Not(IsMissing(state.seen)), (state.seen + 1), 1) }}" } }"#)
+                .is_ok()
+        );
         assert!(step("state: { delete: [a] }").is_ok());
         assert!(step("state: { clear: true }").is_ok());
         assert!(step("state: { set: {} }").unwrap_err().contains("1 to 50"));

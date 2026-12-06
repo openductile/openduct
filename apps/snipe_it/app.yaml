@@ -1,0 +1,155 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Snipe-IT: written by hand from the Snipe-IT API reference (https://snipe-it.readme.io/reference, read
+# 2026-12-04): List assets (GET /api/v1/hardware), Update an asset (PATCH /api/v1/hardware/{id}), Check out an asset
+# (POST /api/v1/hardware/{id}/checkout), List users (GET /api/v1/users) and Create a user (POST /api/v1/users).
+format: 2
+app: snipe_it
+name: Snipe-IT
+category: business
+description: Assets such as laptops and phones, and the people they are checked out to, in Snipe-IT - hosted or on your own server.
+docs: https://snipe-it.readme.io/reference
+base_url_field: url
+sign_in:
+  - id: snipe_it
+    label: An API key
+    fields:
+      - { name: url, label: "Your Snipe-IT's address, such as https://assets.example.com" }
+      - { name: api_key, label: "An API key (your name, top right, Manage API keys, Create new token)", secret: true }
+    headers:
+      Authorization: "Bearer {{ credential.api_key }}"
+      Accept: application/json
+# Snipe-IT answers most refusals with 200 and status "error"; messages is a text, or each field's problems.
+error: >-
+  type(value) == map && 'status' in value && value.status == 'error'
+  ? ('messages' in value && type(value.messages) == string ? value.messages
+  : ('messages' in value && type(value.messages) == map ? 'Snipe-IT refused it: ' + value.messages.map(k, k + ' ' + (type(value.messages[k]) == list && size(value.messages[k]) > 0 ? string(value.messages[k][0]) : string(value.messages[k]))).join('; ')
+  : ('message' in value ? string(value.message) : 'Snipe-IT refused it')))
+  : (status >= 400 && type(value) == map && 'message' in value ? string(value.message) : null)
+default_action: checkout_asset
+actions:
+  list_assets:
+    label: List assets
+    description: >-
+      Assets (hardware) of a status - ready to deploy (RTD), deployed, pending, undeployable, archived - or with one
+      status label, of a category, model or location, or matching words; each with its tag, name, serial, model,
+      status label and who has it; every page.
+    method: GET
+    path: /api/v1/hardware
+    inputs:
+      - { name: status, label: "Of this status: RTD (ready to deploy), Deployed, Undeployable, Archived, Requestable" }
+      - { name: status_id, label: "With this status label (its id)", kind: number }
+      - { name: category_id, label: "Of this category (its id)", kind: number }
+      - { name: model_id, label: "Of this model (its id)", kind: number }
+      - { name: location_id, label: "At this location (its id)", kind: number }
+      - { name: search, label: "Matching these words (tag, name, serial ...)" }
+      - { name: sort, label: "Sorted by this column (created_at, purchase_date, asset_tag, name ...)" }
+      - { name: order, label: "asc or desc" }
+    query:
+      limit: "100"
+      status: "{{ input.status }}"
+      status_id: "{{ input.status_id }}"
+      category_id: "{{ input.category_id }}"
+      model_id: "{{ input.model_id }}"
+      location_id: "{{ input.location_id }}"
+      search: "{{ input.search }}"
+      sort: "{{ input.sort }}"
+      order: "{{ input.order }}"
+    items: "has(value.rows) ? value.rows : []"
+    next: "!has(value.rows) || size(value.rows) < 100 ? null : {'offset': string((page == null || !('offset' in page) ? 0 : int(page.offset)) + 100)}"
+    max_pages: 20
+    output: { id: number, name: text, asset_tag: text, serial: text, model: record, category: record, status_label: record, assigned_to: record, location: record, notes: text }
+  update_asset:
+    label: Change an asset
+    description: >-
+      The fields given of one asset - its status label, name, notes, location, or a custom field by its DB field name
+      (_snipeit_...) - the others stay as they are.
+    write: true
+    method: PATCH
+    path: "/api/v1/hardware/{{ input.asset_id }}"
+    inputs:
+      - &asset_id { name: asset_id, label: "The asset's id (not its tag)", required: true, kind: number }
+      - { name: fields, label: "What to change, such as { status_id: 4, notes: ... }", required: true, kind: record }
+    send: "{{ input.fields }}"
+    result: "has(value.payload) ? value.payload : value"
+    output: { id: number, name: text, asset_tag: text, status_id: number, notes: text }
+  checkout_asset:
+    label: Check out an asset
+    description: >-
+      One asset given to a person (or to a location or another asset), with the status it then has, from a date (by
+      default now), until a date if it is due back, with a note.
+    write: true
+    method: POST
+    path: "/api/v1/hardware/{{ input.asset_id }}/checkout"
+    inputs:
+      - *asset_id
+      - { name: to, label: "Who or what gets it: the person's id (or the location's, or the asset's)", required: true, kind: number }
+      - { name: to_type, label: "user (the default), location or asset" }
+      - { name: status_id, label: "The status label it has once checked out (its id, a deployable one)", required: true, kind: number }
+      - { name: checkout_at, label: "Checked out on (2026-12-14); now when empty" }
+      - { name: expected_checkin, label: "Due back on (2027-06-30)" }
+      - { name: note, label: A note }
+    send:
+      checkout_to_type: '{{ Coalesce(input.to_type, "user") }}'
+      assigned_user: '{{ If(Coalesce(input.to_type, "user") = "user", input.to, Blank()) }}'
+      assigned_location: '{{ If(input.to_type = "location", input.to, Blank()) }}'
+      assigned_asset: '{{ If(input.to_type = "asset", input.to, Blank()) }}'
+      status_id: "{{ input.status_id }}"
+      checkout_at: "{{ input.checkout_at }}"
+      expected_checkin: "{{ input.expected_checkin }}"
+      note: "{{ input.note }}"
+    result: "{'checked_out': true, 'message': has(value.messages) ? value.messages : '', 'payload': has(value.payload) ? value.payload : {}}"
+    output: { checked_out: boolean, message: text, payload: record }
+  find_users:
+    label: Find people
+    description: The people in Snipe-IT with this email or username (an exact match), or matching words; each with their id; every page.
+    method: GET
+    path: /api/v1/users
+    inputs:
+      - { name: email, label: "With this email" }
+      - { name: username, label: "With this username" }
+      - { name: employee_num, label: "With this employee number" }
+      - { name: search, label: "Matching these words" }
+    query:
+      limit: "100"
+      email: "{{ input.email }}"
+      username: "{{ input.username }}"
+      employee_num: "{{ input.employee_num }}"
+      search: "{{ input.search }}"
+    items: "has(value.rows) ? value.rows : []"
+    next: "!has(value.rows) || size(value.rows) < 100 ? null : {'offset': string((page == null || !('offset' in page) ? 0 : int(page.offset)) + 100)}"
+    max_pages: 20
+    output: { id: number, name: text, first_name: text, last_name: text, username: text, email: text, employee_num: text, jobtitle: text }
+  create_user:
+    label: Add a person
+    description: >-
+      A person assets can be checked out to - first name, username and a password (which they need only to sign in to
+      Snipe-IT themselves), with their email, employee number, job title and start date if given.
+    write: true
+    method: POST
+    path: /api/v1/users
+    inputs:
+      - { name: first_name, label: First name, required: true }
+      - { name: last_name, label: Last name }
+      - { name: username, label: "Username (often their work email)", required: true }
+      - { name: password, label: "A password (Snipe-IT's own rules for passwords apply)", required: true }
+      - { name: email, label: Email }
+      - { name: employee_num, label: Employee number }
+      - { name: jobtitle, label: Job title }
+      - { name: start_date, label: "First day (2026-12-14)" }
+      - { name: activated, label: "May sign in to Snipe-IT", kind: boolean }
+      - { name: notes, label: Notes }
+    send:
+      first_name: "{{ input.first_name }}"
+      last_name: "{{ input.last_name }}"
+      username: "{{ input.username }}"
+      password: "{{ input.password }}"
+      password_confirmation: "{{ input.password }}"
+      email: "{{ input.email }}"
+      employee_num: "{{ input.employee_num }}"
+      jobtitle: "{{ input.jobtitle }}"
+      start_date: "{{ input.start_date }}"
+      activated: "{{ input.activated }}"
+      notes: "{{ input.notes }}"
+    result: "has(value.payload) ? value.payload : value"
+    output: { id: number, first_name: text, last_name: text, username: text, email: text }

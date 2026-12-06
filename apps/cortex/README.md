@@ -48,8 +48,10 @@ Cortex runs on your own server, so the app reaches only the address the credenti
 
 ## Tested
 
-Recorded exchanges from the requests and answers the API guide shows (`tests/`), with made-up values; the trigger's
-poll is recorded too. Not run against a live Cortex.
+Not run against a live account; tested against recorded exchanges.
+
+Recorded exchanges from the requests and answers the API guide shows (`tests/`), with made-up values; the trigger's poll
+is recorded too.
 
 ```sh
 openduct app check apps/cortex --bar 80

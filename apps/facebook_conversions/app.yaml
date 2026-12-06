@@ -1,0 +1,101 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Facebook Conversions: written by hand from Meta's Conversions API documentation (read 2026-12-04, Graph API v27.0):
+# Get Started (the access token from Events Manager, no App Review), Using the API (POST /{PIXEL_ID}/events with
+# access_token, up to 1,000 events, event_time within 7 days or 62 days for physical_store, test_event_code), the
+# parameters pages - Main Body, Server Event, Customer Information (what is normalised and SHA-256 hashed, and
+# how) and Custom Data - and the End-to-End Implementation guide (the answer: events_received, messages,
+# fbtrace_id). Labels are our own words.
+format: 2
+app: facebook_conversions
+name: Facebook Conversions
+category: marketing
+description: "Sales, sign-ups and other events sent to a Meta pixel (dataset) from your own systems - a shop's till, a CRM, a booking - with the customer's details normalised and hashed before they leave."
+docs: https://developers.facebook.com/docs/marketing-api/conversions-api
+hosts: [graph.facebook.com]
+base_url: 'https://graph.facebook.com/{{ If(And(Not(IsBlank(credential.api_version)), IsMatch(credential.api_version, "^v[0-9]+\.[0-9]$", "Contains")), credential.api_version, "v27.0") }}'
+sign_in:
+  - id: facebook_conversions
+    label: "A Conversions API access token (from Events Manager)"
+    fields:
+      - { name: access_token, label: "The access token (Events Manager, your pixel, Settings, Conversions API, Generate access token)", secret: true }
+      - { name: pixel_id, label: "The pixel's (dataset's) id" }
+      - { name: api_version, label: "The Graph API version, such as v27.0 (v27.0 when empty)", optional: true }
+    query: { access_token: "{{ credential.access_token }}" }
+error: "type(value) == map && has(value.error) && type(value.error) == map && has(value.error.message) ? value.error.message + (has(value.error.error_user_msg) ? ' - ' + value.error.error_user_msg : '') : (status >= 400 ? 'Meta refused it' : null)"
+default_action: send_event
+actions:
+  send_event:
+    label: Send an event
+    description: >-
+      One event - a Purchase, Lead, Schedule or one of your own - with the customer's details, which are normalised
+      (trimmed, small letters, digits only for a phone) and SHA-256 hashed here before they are sent; and the value,
+      currency and order. Meta keeps one copy of an event id and name.
+    write: true
+    method: POST
+    path: "/{{ credential.pixel_id }}/events"
+    inputs:
+      - { name: event_name, label: "The event, such as Purchase, Lead, CompleteRegistration or Schedule", required: true }
+      - { name: action_source, label: "Where it happened: website, physical_store, system_generated, phone_call, chat, email, app or other", required: true }
+      - { name: event_time, label: "When it happened (now when empty); at most 7 days ago, 62 for physical_store" }
+      - { name: event_id, label: "An id of the event, the same as the pixel's for the same event (keeps one copy)" }
+      - { name: event_source_url, label: "The page it happened on (for website events)" }
+      - { name: email, label: "The customer's email (hashed here)" }
+      - { name: phone, label: "Their phone with its country code, such as +4915100000000 (hashed here)" }
+      - { name: first_name, label: "Their first name (hashed here)" }
+      - { name: last_name, label: "Their last name (hashed here)" }
+      - { name: city, label: "Their city (hashed here)" }
+      - { name: zip, label: "Their postal code (hashed here)" }
+      - { name: country, label: "Their country's two-letter code, such as de (hashed here)" }
+      - { name: external_id, label: "Your own id of the customer (hashed here)" }
+      - { name: client_ip_address, label: "The browser's IP address (website events; not hashed)" }
+      - { name: client_user_agent, label: "The browser's user agent (website events; not hashed)" }
+      - { name: fbc, label: "The _fbc cookie (not hashed)" }
+      - { name: fbp, label: "The _fbp cookie (not hashed)" }
+      - { name: value, label: "The amount, such as 49.90", kind: number }
+      - { name: currency, label: "Its currency, such as EUR (needed with a value)" }
+      - { name: order_id, label: "The order's id" }
+      - { name: content_ids, label: "The products' ids", kind: list }
+      - { name: test_event_code, label: "A code from Events Manager's Test Events, to see it there (leave empty for real events)" }
+    send:
+      data:
+        - event_name: "{{ input.event_name }}"
+          event_time: "{{ to_unix(Coalesce(input.event_time, Now())) }}"
+          action_source: "{{ input.action_source }}"
+          event_id: "{{ input.event_id }}"
+          event_source_url: "{{ input.event_source_url }}"
+          user_data:
+            em: '{{ If(IsBlank(input.email), Blank(), [sha256(Lower(Trim(input.email)))]) }}'
+            ph: '{{ If(IsBlank(input.phone), Blank(), [sha256(regex_replace(regex_replace(input.phone, "[^0-9]", ""), "^0+", ""))]) }}'
+            fn: '{{ If(IsBlank(input.first_name), Blank(), [sha256(Lower(Trim(regex_replace(input.first_name, "[[:punct:]]", ""))))]) }}'
+            ln: '{{ If(IsBlank(input.last_name), Blank(), [sha256(Lower(Trim(regex_replace(input.last_name, "[[:punct:]]", ""))))]) }}'
+            ct: '{{ If(IsBlank(input.city), Blank(), [sha256(Lower(regex_replace(input.city, "[[:punct:][:space:]]", "")))]) }}'
+            zp: '{{ If(IsBlank(input.zip), Blank(), [sha256(Lower(regex_replace(input.zip, "[[:space:]-]", "")))]) }}'
+            country: '{{ If(IsBlank(input.country), Blank(), [sha256(Lower(Trim(input.country)))]) }}'
+            external_id: '{{ If(IsBlank(input.external_id), Blank(), [sha256(Trim(input.external_id))]) }}'
+            client_ip_address: "{{ input.client_ip_address }}"
+            client_user_agent: "{{ input.client_user_agent }}"
+            fbc: "{{ input.fbc }}"
+            fbp: "{{ input.fbp }}"
+          custom_data:
+            value: "{{ input.value }}"
+            currency: "{{ input.currency }}"
+            order_id: "{{ input.order_id }}"
+            content_ids: "{{ input.content_ids }}"
+      test_event_code: "{{ input.test_event_code }}"
+    output: &answer { events_received: number, messages: list, fbtrace_id: text }
+  send_events:
+    label: Send events already prepared
+    description: >-
+      Up to 1,000 events in Meta's own shape, at once - for a day's sales sent together. Their customer details must
+      be normalised and hashed already (Send an event does that for one).
+    write: true
+    method: POST
+    path: "/{{ credential.pixel_id }}/events"
+    inputs:
+      - { name: events, label: "The events, each with event_name, event_time, action_source, user_data and custom_data", kind: list, required: true }
+      - { name: test_event_code, label: "A code from Events Manager's Test Events (leave empty for real events)" }
+    send:
+      data: "{{ input.events }}"
+      test_event_code: "{{ input.test_event_code }}"
+    output: *answer

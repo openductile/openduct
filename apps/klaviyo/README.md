@@ -18,7 +18,18 @@ Made by `openduct app from-openapi` from https://github.com/klaviyo/openapi/blob
 - **Create Campaign Message** (`create_campaign_message`): Create a campaign message.
 - **Create Object Type** (`create_object_type`): Create an object type.
 - **Create Object Schema** (`create_object_schema`): Create an object schema.
+- **List the lists** (`list_lists`): every list, with its id, name and opt-in process; every page. Written by hand
+  from Klaviyo's `get_lists` API description (2026-10-15); tested with a recorded exchange only (added 2026-12-03).
+- **Subscribe an email address to marketing** (`subscribe_email`) and **Unsubscribe an email address from marketing**
+  (`unsubscribe_email`): a person's consent to marketing email recorded or withdrawn, and the person added to or
+  taken off a list. Needs the scopes lists:write, profiles:write and subscriptions:write. Written by hand from
+  Klaviyo's `bulk_subscribe_profiles` and `bulk_unsubscribe_profiles` API descriptions (2026-10-15); tested with
+  recorded exchanges only (added 2026-12-03).
 - **Create Profile** (`create_profile`): Create a new profile.
+- **Record an event for a person** (`create_event`): an event (the metric a Klaviyo flow starts on) with its
+  details, for a person found by email, phone or own id; a repeated unique id is kept once. Needs the scopes
+  events:write and profiles:write. Written by hand from Klaviyo's `create_event` API description (2026-10-15); tested
+  with a recorded exchange only (added 2026-12-04).
 - **Create Tag** (`create_tag`): Create a tag.
 - **Get Campaign Message** (`get_campaign_message`): Get a campaign message by ID.
 - **Get Object Type** (`get_object_type`): Get the object type with the given ID.
@@ -94,7 +105,9 @@ Made by `openduct app from-openapi` from https://github.com/klaviyo/openapi/blob
 
 ## Tested
 
-Recorded exchanges made from the API description's schemas (`tests/`): what each request must send, and an answer that fits. Not run against a live Klaviyo account.
+Not run against a live account; tested against recorded exchanges.
+
+Recorded exchanges made from the API description's schemas (`tests/`): what each request must send, and an answer that fits.
 
 ```sh
 openduct app check apps/klaviyo

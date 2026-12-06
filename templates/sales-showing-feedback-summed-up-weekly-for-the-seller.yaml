@@ -1,0 +1,130 @@
+format: 2
+name: Showing feedback gathered after each showing and summed up for the seller
+description: >-
+  After each showing of one of your listings, the buyer's agent answers a short feedback form (send its link with
+  your showing confirmations): how interested their buyer is from 1 to 5, what they liked, what put them off, and what
+  they think of the price. Each answer is kept in a data table. On Friday at five, the week's answers for each listing
+  are summed up: how many showings, how many buyers were interested (4 or 5), how many spoke about price, and a model
+  writes a few plain lines for the seller on what people liked, what put them off and whether price came up. The
+  summary is added as a note on the seller in Follow Up Boss and put in your Gmail as a draft to the seller, ready
+  for you to read and send. Only the answers' text and scores go to the model, with any email address or phone number
+  taken out; never the agents' or the seller's names or details. Needs: a Follow Up Boss credential called
+  follow_up_boss, a Gmail credential called gmail, an AI credential called model, and a data table called
+  showing_feedback (listing, week, interest, liked, put_off, price_view, price_comment, agent, answered_at).
+category: Sales
+trigger:
+  form:
+    title: Showing feedback
+    description: Thank you for showing the house. Two minutes of feedback helps the seller - and your buyer, if they come back.
+    fields:
+      - { name: listing, label: "Which house did you show?", type: dropdown, required: true, options: ["8 Elm St", "3 Cedar Rd"] }
+      - { name: interest, label: "How interested is your buyer? (1 not at all - 5 very)", type: dropdown, required: true, options: ["1", "2", "3", "4", "5"] }
+      - { name: liked, label: "What did they like?", type: long_text, max_length: 1000 }
+      - { name: put_off, label: "What put them off?", type: long_text, max_length: 1000 }
+      - { name: price_view, label: The price is, type: dropdown, options: [About right, Too high, Too low, Not sure] }
+      - { name: price_comment, label: "Anything about the price (optional)", type: text, max_length: 300 }
+      - { name: agent, label: "Your name and brokerage", type: text, required: true, max_length: 120 }
+    thanks: Thank you - the seller will hear a summary at the end of the week.
+# What a test runs on: an answer as the form gives it.
+sample:
+  listing: 8 Elm St
+  interest: "4"
+  liked: "The kitchen and the light in the living room. Call me on 555-010-4455 if the sellers take offers early."
+  put_off: "Small second bathroom; road noise in the back bedroom."
+  price_view: Too high
+  price_comment: "Feels 15k high next to 3 Cedar Rd."
+  agent: Kim Park, Lakeside Realty
+steps:
+  - name: settings
+    set:
+      # Change these to your own.
+      # Each listing on the form, its seller in Follow Up Boss (their id) and how the seller is greeted.
+      listings: >-
+        {{ [{ listing: "8 Elm St", seller_id: 16044, greeting: "Bo" },
+            { listing: "3 Cedar Rd", seller_id: 15013, greeting: "Ana" }] }}
+      # When the week is summed up: the day (1 Sunday ... 6 Friday, 7 Saturday) and the time, in your time zone.
+      summary_day: "{{ 6 }}"
+      summary_time: '{{ "17:00" }}'
+      time_zone: '{{ "America/Chicago" }}'
+      signed: '{{ "Sam Lee, Harbor Homes" }}'
+  # This week's summary time: the next summary day at the summary time.
+  - name: today_at
+    set:
+      at: >-
+        {{ parse_time(format_time(add_time(Now(), Mod(steps.settings.summary_day - weekday(Now(), steps.settings.time_zone) + 7, 7), "days"),
+        "%Y-%m-%d", steps.settings.time_zone) & " " & steps.settings.summary_time, "%Y-%m-%d %H:%M", steps.settings.time_zone) }}
+  - name: week
+    set:
+      ends: '{{ If(steps.today_at.at > Now(), steps.today_at.at, add_time(steps.today_at.at, 7, "days")) }}'
+  - name: key
+    set:
+      week: '{{ format_time(steps.week.ends, "%Y-%m-%d", steps.settings.time_zone) }}'
+  # The answers already in for this listing this week: the first answer's run sends the summary.
+  - name: before
+    table: { name: showing_feedback, action: get, where: { listing: "{{ listing }}", week: "{{ steps.key.week }}" }, limit: 1 }
+  - name: kept
+    table:
+      name: showing_feedback
+      action: insert
+      row:
+        listing: "{{ listing }}"
+        week: "{{ steps.key.week }}"
+        interest: "{{ Value(interest) }}"
+        liked: '{{ Trim(Coalesce(liked, "")) }}'
+        put_off: '{{ Trim(Coalesce(put_off, "")) }}'
+        price_view: '{{ Coalesce(price_view, "Not sure") }}'
+        price_comment: '{{ Trim(Coalesce(price_comment, "")) }}'
+        agent: "{{ agent }}"
+        answered_at: '{{ format_time(Now(), "%Y-%m-%dT%H:%M:%SZ") }}'
+  - where: "{{ CountRows(steps.before) = 0 }}"
+  - name: until_summary
+    wait: { until: '{{ format_time(steps.week.ends, "%Y-%m-%dT%H:%M:%SZ") }}' }
+  - name: answers
+    table: { name: showing_feedback, action: get, where: { listing: "{{ listing }}", week: "{{ steps.key.week }}" }, limit: 200 }
+  - name: week_of
+    set:
+      # The week's answers (this one at least).
+      rows: >-
+        {{ If(CountRows(Coalesce(steps.answers, [])) > 0, steps.answers,
+        [{ interest: Value(interest), liked: Coalesce(liked, ""), put_off: Coalesce(put_off, ""), price_view: Coalesce(price_view, "Not sure"), price_comment: Coalesce(price_comment, "") }]) }}
+      seller: '{{ First(Filter(steps.settings.listings As l, l.listing = listing)) }}'
+  - name: counts
+    set:
+      showings: "{{ CountRows(steps.week_of.rows) }}"
+      interested: "{{ CountRows(Filter(steps.week_of.rows As r, Value(r.interest) >= 4)) }}"
+      price_talk: '{{ CountRows(Filter(steps.week_of.rows As r, Or(r.price_view = "Too high", r.price_view = "Too low", Not(IsBlank(r.price_comment))))) }}'
+  - name: summary
+    ai:
+      credential: model
+      system: >-
+        You sum up a week of showing feedback for a home seller, for their agent to send. Four to six plain, kind,
+        honest lines: what buyers liked, what put them off (the things mentioned more than once first), and what was said
+        about the price. No names, no advice on what to do, no numbers that are not given.
+      # Email addresses and phone numbers written into an answer are taken out.
+      prompt: >-
+        {{ regex_replace(regex_replace(Concat(steps.week_of.rows As r, "Interest " & r.interest & "/5. Liked: " & Coalesce(r.liked, "-") &
+        " Put off: " & Coalesce(r.put_off, "-") & " Price: " & Coalesce(r.price_view, "-") & ". " & Coalesce(r.price_comment, ""), Char(10)),
+        "[^@ ]+@[^@ ]+", "[email]"), "[+]?[0-9][0-9 ().-]{7,}[0-9]", "[phone]") }}
+      max_tokens: 400
+    retry: { attempts: 2, wait: 30s }
+  - name: seller
+    follow_up_boss: { action: get_person, credential: follow_up_boss, person_id: "{{ steps.week_of.seller.seller_id }}" }
+    retry: { attempts: 3, wait: 30s }
+  - name: text
+    set:
+      subject: '{{ listing & " this week: " & steps.counts.showings & " showing" & If(steps.counts.showings = 1, "", "s") & ", " & steps.counts.interested & " interested" }}'
+      body: >-
+        {{ steps.counts.showings & " showing" & If(steps.counts.showings = 1, "", "s") & " with feedback this week; " & steps.counts.interested &
+        " of the buyers were interested (4 or 5 out of 5), and price came up " & steps.counts.price_talk & " time" & If(steps.counts.price_talk = 1, "", "s") & "." &
+        Char(10) & Char(10) & steps.summary.text }}
+  - name: noted
+    follow_up_boss: { action: add_note, credential: follow_up_boss, person_id: "{{ steps.week_of.seller.seller_id }}", subject: "{{ steps.text.subject }}", body: "{{ steps.text.body }}" }
+    retry: { attempts: 3, wait: 30s }
+  - name: draft
+    gmail:
+      action: create_draft
+      credential: gmail
+      to: '{{ First(Coalesce(steps.seller.emails, [])).value }}'
+      subject: "{{ steps.text.subject }}"
+      text: '{{ "Hi " & Coalesce(steps.week_of.seller.greeting, steps.seller.firstName) & "," & Char(10) & Char(10) & steps.text.body & Char(10) & Char(10) & steps.settings.signed }}'
+    retry: { attempts: 3, wait: 30s }

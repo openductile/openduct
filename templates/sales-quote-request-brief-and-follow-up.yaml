@@ -1,3 +1,4 @@
+format: 2
 name: Quote requests briefed for sales, with a nudge if nobody answers
 description: >-
   Each new e-mail under your Gmail label quotes: an AI agent reads it and the earlier mail from the same sender, looks
@@ -21,7 +22,8 @@ sample:
 steps:
   - name: sender
     set:
-      address: "value.from.contains('<') ? regex.extract(value.from, r'<([^>]+)>') : value.from.trim()"
+      address: >-
+        {{ If(contains(value.from, "<"), regex_extract(value.from, "<([^>]+)>", 1), TrimEnds(value.from)) }}
   - name: brief
     agent:
       credential: model
@@ -47,8 +49,8 @@ steps:
             required: [word]
           mysql:
             credential: shop_db
-            sql: SELECT sku, name, unit_price, min_qty FROM products WHERE name LIKE CONCAT('%', ?, '%') AND active = 1 LIMIT 10
-            params: [args.word]
+            sql: SELECT sku, name, unit_price, min_qty FROM products WHERE name LIKE CONCAT('%', :word, '%') AND active = 1 LIMIT 10
+            params: { word: '{{ args.word }}' }
             read_only: true
       allow: [read_email, find_emails, find_products]
       output:
@@ -71,12 +73,12 @@ steps:
       subject: "Quote request: {{ value.subject }} ({{ steps.sender.address }})"
       text: |-
         {{ steps.brief.json.asked }}
-        {{ steps.brief.json.known_customer == true ? 'They have written to us before.' : 'A new contact.' }}
+        {{ If((steps.brief.json.known_customer = true), "They have written to us before.", "A new contact.") }}
 
-        {{ has(steps.brief.json.lines) ? steps.brief.json.lines.join('\n') : '' }}
+        {{ If(Not(IsMissing(steps.brief.json.lines)), Concat(steps.brief.json.lines, Value, Char(10)), "") }}
         Rough total at list prices: {{ steps.brief.json.rough_total }}
 
-        To ask: {{ has(steps.brief.json.questions) ? steps.brief.json.questions.join(' ') : '' }}
+        To ask: {{ If(Not(IsMissing(steps.brief.json.questions)), Concat(steps.brief.json.questions, Value, " "), "") }}
     retry: { attempts: 3, wait: 10s }
   # Two days for someone to answer; the run is kept on the log meanwhile, through restarts.
   - name: two_days
@@ -89,7 +91,7 @@ steps:
     retry: { attempts: 3, wait: 30s }
   - name: nudge
     if:
-      when: size(steps.answered) == 0
+      when: '{{ Len(steps.answered) = 0 }}'
       then:
         - name: remind
           gmail:

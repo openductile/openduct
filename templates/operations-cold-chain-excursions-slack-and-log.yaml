@@ -1,0 +1,89 @@
+format: 2
+name: Cold-chain temperature excursions - alert in Slack and keep a compliance log
+description: >-
+  For fridges, freezers and trucks whose temperature sensors publish over MQTT: a pipeline brings each reading into
+  the cold-chain topic. The first reading outside a unit's range alerts Slack at once; while it stays out the peak is
+  kept; and when it comes back into range the excursion - start, end, minutes out and peak - is added to the
+  compliance sheet and Slack is told it is over. Needs: a pipeline from your MQTT broker into the cold-chain topic (see
+  the MQTT connector), a Slack credential called slack, and a Google Sheets sign-in called sheets with a sheet named
+  Excursions.
+category: Operations
+trigger:
+  # Each reading as the pipeline writes it, keyed by unit so one unit's readings stay in order.
+  topic: { name: cold-chain }
+# What a test runs on: a reading as the pipeline writes it.
+sample:
+  unit: truck-14-reefer
+  temp: 9.3
+  min: 2
+  max: 8
+  at: "2026-12-03T06:42:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own.
+      spreadsheet: '{{ "your-spreadsheet-id" }}'
+      channel: '{{ "#cold-chain" }}'
+  - name: track
+    javascript:
+      # Given the state: the excursion each unit is in, if any.
+      state: true
+      code: |
+        const open = (state && state.open) || {};
+        const out = Number(value.temp) < Number(value.min) || Number(value.temp) > Number(value.max);
+        const was = open[value.unit];
+        let started = false, ended = null;
+        if (out && !was) {
+          open[value.unit] = { start: value.at, peak: Number(value.temp), low: Number(value.temp) };
+          started = true;
+        } else if (out && was) {
+          was.peak = Math.max(was.peak, Number(value.temp));
+          was.low = Math.min(was.low, Number(value.temp));
+        } else if (!out && was) {
+          ended = was;
+          delete open[value.unit];
+        }
+        return { open, started, ended, ended_now: ended !== null };
+  - name: remember
+    state:
+      set: { open: "{{ steps.track.open }}" }
+  - name: started
+    if:
+      when: "{{ steps.track.started }}"
+      then:
+        - name: alert
+          slack:
+            credential: slack
+            channel: "{{ steps.settings.channel }}"
+            text: >-
+              {{ ":thermometer: " & unit & " is out of range: " & temp & " °C (allowed " & min & " to " & max & " °C) at " &
+              format_time(at, "%Y-%m-%d %H:%M") & " UTC. Check the door and the cooling unit." }}
+          retry: { attempts: 3, wait: 10s }
+  - name: ended
+    if:
+      when: "{{ steps.track.ended_now }}"
+      then:
+        - name: excursion
+          set:
+            # The excursion as one record: when it began and ended, how long, and how far it went.
+            record: >-
+              {{ { start: steps.track.ended.start, end: at, minutes: diff_time(at, steps.track.ended.start, "minutes"),
+                   peak: steps.track.ended.peak, low: steps.track.ended.low } }}
+        - name: log
+          google_sheets:
+            action: add_row
+            credential: sheets
+            spreadsheet_id: "{{ steps.settings.spreadsheet }}"
+            sheet: Excursions
+            values: >-
+              {{ [unit, steps.excursion.record.start, steps.excursion.record.end, steps.excursion.record.minutes,
+                  steps.excursion.record.peak, steps.excursion.record.low, min, max] }}
+          retry: { attempts: 3, wait: 15s }
+        - name: over
+          slack:
+            credential: slack
+            channel: "{{ steps.settings.channel }}"
+            text: >-
+              {{ ":white_check_mark: " & unit & " is back in range (" & temp & " °C) after " & steps.excursion.record.minutes &
+              " minutes; it reached " & steps.excursion.record.peak & " °C. Logged in the Excursions sheet." }}
+          retry: { attempts: 3, wait: 10s }

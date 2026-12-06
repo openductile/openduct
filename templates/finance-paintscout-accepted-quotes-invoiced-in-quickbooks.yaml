@@ -1,0 +1,113 @@
+format: 2
+name: Make a QuickBooks invoice for each quote accepted in PaintScout
+description: >-
+  For painting firms that quote in PaintScout and keep the books in QuickBooks: the moment a customer accepts a quote
+  in PaintScout, an invoice for it is made in QuickBooks - one line for each item of the bid (its name, description
+  and price), the quote's discount, the date it was accepted, a due date, and the quote's number (PS-1042, so either
+  side can be traced to the other). The customer is found in QuickBooks by their email address, and added when they
+  are new. The invoice is not emailed: it waits in QuickBooks for you to check and send. Optional items and additional
+  work are left out, a quote already in QuickBooks is never made twice, and sales tax is left to QuickBooks' own
+  settings unless you name the product it is booked to below. Nothing is sent to a model. Needs: a PaintScout
+  credential called paintscout (an API key; PaintScout's support turns the API on for the account), a QuickBooks
+  credential called quickbooks with Custom transaction numbers turned on (Account and settings, Sales).
+category: Finance
+trigger:
+  paintscout: { when: event, credential: paintscout, events: quote-accepted }
+# What a test runs on: a delivery as the trigger gives it (the event's id; the record is read from PaintScout).
+sample:
+  event_id: ev-9001
+  delivery: { eventType: quote-accepted, timestamp: "2026-12-04T00:00:00Z", companyId: co-1, webhookId: wh-311 }
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the QuickBooks product or service each line is booked to, the one for the tax
+      # PaintScout worked out (empty: tax left to QuickBooks), what comes before PaintScout's number on the invoice,
+      # and how many days the customer has to pay. The ids are in each one's address in QuickBooks.
+      sales_item: '{{ "1" }}'
+      tax_item: '{{ "" }}'
+      prefix: '{{ "PS-" }}'
+      due_days: "{{ 14 }}"
+  - name: happened
+    paintscout: { action: get_event, credential: paintscout, event_id: "{{ value.event_id }}" }
+    retry: { attempts: 3, wait: 30s }
+  - where: '{{ And(steps.happened.event = "quote-accepted", steps.happened.documentType = "quote", Not(IsBlank(steps.happened.documentId))) }}'
+  - name: quote
+    paintscout: { action: get_quote, credential: paintscout, quote_id: "{{ steps.happened.documentId }}" }
+    retry: { attempts: 3, wait: 30s }
+  - name: items
+    paintscout: { action: list_quote_items, credential: paintscout, quote_id: "{{ steps.happened.documentId }}" }
+    retry: { attempts: 3, wait: 30s }
+  - name: who
+    set:
+      email: '{{ Lower(Trim(Coalesce(steps.quote.billingContact.email, steps.quote.contact.email, ""))) }}'
+      name: >-
+        {{ Left(Trim(Coalesce(steps.quote.contact.company,
+        Trim(Coalesce(steps.quote.contact.firstName, "") & " " & Coalesce(steps.quote.contact.lastName, "")))), 100) }}
+      number: '{{ Left(steps.settings.prefix & steps.quote.number, 21) }}'
+      accepted: >-
+        {{ format_time(If(IsBlank(steps.quote.dates.accepted), Now(), from_unix(round(steps.quote.dates.accepted / 1000, 0))), "%Y-%m-%d") }}
+  - name: copied
+    quickbooks: { action: find, credential: quickbooks, query: '{{ "select * from Invoice where DocNumber = ''" & Substitute(steps.who.number, "''", "\''") & "''" }}' }
+    retry: { attempts: 3, wait: 30s }
+  - where: "{{ CountRows(Coalesce(steps.copied.Invoice, [])) = 0 }}"
+  - name: known
+    quickbooks:
+      action: find
+      credential: quickbooks
+      query: >-
+        {{ If(IsBlank(steps.who.email),
+          "select * from Customer where DisplayName = '" & Substitute(steps.who.name, "'", "\'") & "'",
+          "select * from Customer where PrimaryEmailAddr = '" & Substitute(steps.who.email, "'", "\'") & "'") }}
+    retry: { attempts: 3, wait: 30s }
+  - name: is_new
+    if:
+      when: "{{ CountRows(Coalesce(steps.known.Customer, [])) = 0 }}"
+      then:
+        - name: added
+          quickbooks: { action: add_customer, credential: quickbooks, name: '{{ If(IsBlank(steps.who.name), steps.who.email, steps.who.name) }}', email: "{{ steps.who.email }}", phone: "{{ steps.quote.contact.phoneNumber }}" }
+          on_error: continue
+        # A name QuickBooks has already, for another customer: theirs with the email address beside it.
+        - name: added_again
+          if:
+            when: "{{ IsBlank(steps.added.Id) }}"
+            then:
+              - name: added_with_email
+                quickbooks: { action: add_customer, credential: quickbooks, name: '{{ Left(steps.who.name & " (" & steps.who.email & ")", 100) }}', email: "{{ steps.who.email }}" }
+                retry: { attempts: 3, wait: 30s }
+  - name: customer
+    set:
+      id: "{{ Coalesce(First(Coalesce(steps.known.Customer, [])).Id, steps.added.Id, steps.added_with_email.Id) }}"
+  # The lines: each bid item, then the quote's discount and (when a product is named for it) its tax.
+  - name: lines
+    set:
+      items: >-
+        {{ ForAll(Filter(Coalesce(steps.items.bid, []) As i, Coalesce(i.price, 0) <> 0) As i,
+        { DetailType: "SalesItemLineDetail", Amount: round(i.price, 2),
+          Description: Left(Coalesce(i.name, "Work") & If(IsBlank(i.description), "", " - " & i.description), 4000),
+          SalesItemLineDetail: { ItemRef: { value: Text(steps.settings.sales_item) }, Qty: 1, UnitPrice: round(i.price, 2) } }) }}
+      discount: "{{ round(Coalesce(steps.quote.totals.price, 0) - Coalesce(steps.quote.totals.afterDiscount, steps.quote.totals.price, 0), 2) }}"
+      tax: "{{ round(Coalesce(steps.quote.tax.total, 0), 2) }}"
+  - name: all_lines
+    set:
+      lines: >-
+        {{ Flatten([steps.lines.items,
+        If(steps.lines.discount > 0, [{ DetailType: "DiscountLineDetail", Amount: steps.lines.discount, DiscountLineDetail: { PercentBased: false } }], []),
+        If(And(steps.lines.tax > 0, Not(IsBlank(steps.settings.tax_item))),
+          [{ DetailType: "SalesItemLineDetail", Amount: steps.lines.tax, Description: Coalesce(steps.quote.tax.description, "Tax") & " worked out in PaintScout",
+             SalesItemLineDetail: { ItemRef: { value: Text(steps.settings.tax_item) }, Qty: 1, UnitPrice: steps.lines.tax } }], [])]) }}
+  - where: "{{ CountRows(steps.lines.items) > 0 }}"
+  - name: invoice
+    quickbooks:
+      action: create_invoice
+      credential: quickbooks
+      customer_id: "{{ steps.customer.id }}"
+      number: "{{ steps.who.number }}"
+      lines: "{{ steps.all_lines.lines }}"
+      date: "{{ steps.who.accepted }}"
+      due_date: '{{ format_time(add_time(parse_time(steps.who.accepted & "T12:00:00Z"), steps.settings.due_days, "days"), "%Y-%m-%d") }}'
+      email: "{{ steps.who.email }}"
+      note: >-
+        {{ "From PaintScout: quote " & steps.quote.number & " (" & steps.quote.id & "), accepted " & steps.who.accepted &
+        If(IsBlank(steps.quote.jobAddress.address), "", ", job at " & steps.quote.jobAddress.address & If(IsBlank(steps.quote.jobAddress.city), "", ", " & steps.quote.jobAddress.city)) &
+        ". PaintScout's total after tax: " & fixed(Coalesce(steps.quote.totals.afterTax, 0), 2) & "." }}
+    retry: { attempts: 3, wait: 30s }

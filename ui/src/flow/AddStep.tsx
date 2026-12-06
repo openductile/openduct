@@ -23,12 +23,17 @@ const FAMILIES: { family: Family; label: string }[] = [
 const WORDS: Record<string, string> = {
   ai: "llm model chat prompt summarise summarize classify extract write answer",
   embed: "vector embedding rag search similar meaning",
-  // G7 more AI steps
+  // more AI steps
   classify: "classify classifier categorise categorize sort route label intent topic triage",
   sentiment: "sentiment mood tone feeling positive negative review emotion",
   extract: "extract extractor parse fields structured output json schema information entities",
   summarise: "summarise summarize summary digest shorten condense tldr",
-  agent: "agent tools tool calling assistant chatbot memory goal autonomous function", // G2 AI agents
+  agent: "agent tools tool calling assistant chatbot memory goal autonomous function", // AI agents
+  transcribe: "transcribe transcription speech to text audio recording voice call dictation subtitles stt",
+  make_image: "image picture generate create draw illustration art photo generation",
+  speak: "speech text to speech tts voice audio read aloud say narrate spoken",
+  guard: "guard guardrail guardrails safety pii personal data mask redact secret key moderation jailbreak topic refuse filter",
+  memory: "memory conversation history chat remember forget clear reset turns messages agent",
   split_text: "split chunk chunks splitter text document loader pieces paragraphs markdown html rag", // retrieval
   vector_store: "vector store pgvector embeddings index similarity search nearest knowledge base rag upsert delete qdrant weaviate milvus zilliz chroma pinecone redis mongodb atlas memory", // retrieval, vector stores
   ask_documents: "rag answer question documents knowledge base sources citations retrieval qa chat docs", // retrieval
@@ -63,16 +68,26 @@ const WORDS: Record<string, string> = {
   python: "py code snippet script",
   wait: "delay sleep pause",
   stop: "end fail finish",
-  // G6 files
+  // files
   extract_file: "file read parse csv json xlsx xls excel spreadsheet sheet pdf text html upload attachment binary import",
   convert: "file write make csv json xlsx excel spreadsheet text export report base64 download attachment binary",
   file_details: "file name rename type size mime extension binary",
+  computer: "computer use desktop screen mouse keyboard click vnc windows linux program legacy application gui rpa", // computer use
   // storage
   storage: "file files folder disk sftp ftp ftps s3 bucket minio r2 wasabi backblaze upload download list move copy delete local on-premise share azure blob container gcs google cloud storage dropbox box onedrive sharepoint drive google drive docs", // storage places
   compress: "zip unzip gzip tar archive pack unpack compress extract",
   redis: "redis cache key value counter queue list publish channel valkey",
+  browser: "browser chrome chromium portal sign in login click form fill screenshot picture pdf download website automation rpa headless", // browser
   web: "web page site scrape scraping crawl crawler spider fetch html markdown text url link links selector css sitemap rss atom feed news blog read extract", // web
   mailbox: "email mail imap inbox mailbox gmail outlook message attachment invoice read unread folder move archive", // messaging
+  command: "command terminal shell script program run execute bash sh powershell local on-premise cli process", // command and SSH
+  ssh: "ssh remote server command terminal shell script run execute bash linux host", // command and SSH
+  jwt: "jwt json web token sign verify check decode bearer jws claims hs256 rs256 es256 key auth", // data steps
+  markdown: "markdown html convert md rich text format newsletter body", // data steps
+  compare: "compare datasets diff difference changes sync reconcile two lists missing changed", // data steps
+  only_new: "only new remove duplicates dedupe deduplicate seen before processed previous runs once unique history", // data steps
+  run_data: "save run data label tag find search runs execution custom data order customer id", // a run's own data
+  chat_message: "chat message say reply ask question wait answer conversation bot human in the loop", // chat during a run
 };
 
 function matches(query: string, kind: { kind: string; label: string; hint: string }): boolean {
@@ -136,7 +151,7 @@ export function AddStepDialog(props: { where?: string; onPick: (kind: string) =>
               <h4>
                 <span className="family-dot" aria-hidden="true" />
                 {g.label}
-                <span className="family-count">{g.kinds.length}</span>
+                {query.trim() !== "" && <span className="family-count">{g.kinds.length}</span>}
               </h4>
               <div className="choices">
                 {g.kinds.map((k) => {

@@ -1,0 +1,116 @@
+format: 2
+name: Create a Procore RFI from an email to the project inbox in Gmail
+description: >-
+  When a subcontractor or the architect emails a question to your RFI address with the project's number in the
+  subject - "[HR-01] Window sill material for level 2?" - an RFI is created on that project in Procore: the subject
+  without the number, the question from the email's text (earlier quoted replies left out), who sent it, your RFI
+  manager, and a due date a set number of days away. It is made as a draft for the RFI manager to check and send on,
+  unless you choose otherwise. The sender gets a reply in the same thread with the RFI's number and link, so nothing
+  asked by email is lost in an inbox. Emails without a known project number are left alone. Set the RFI address in
+  the trigger. Nothing is sent to a model. Needs: a Gmail credential called gmail, and a Procore credential called
+  procore.
+category: Operations
+trigger:
+  gmail: { when: new_email, credential: gmail, q: "to:rfi@buildco.example -from:me", every: 5m }
+# What a test runs on: an email as this trigger gives it.
+sample:
+  id: 18c5a2b3c4d5e6f7
+  thread_id: 18c5a2b3c4d5e6f7
+  from: Bo Reed <bo@glazing.example>
+  to: rfi@buildco.example
+  subject: "[HR-01] Window sill material for level 2?"
+  date: "Fri, 4 Dec 2026 09:12:00 -0600"
+  snippet: The drawings show oak sills on level 2 but the spec says MDF.
+  labels: [INBOX, UNREAD]
+  message:
+    id: 18c5a2b3c4d5e6f7
+    payload:
+      mimeType: text/plain
+      headers: [{ name: Message-ID, value: "<CAB12345@mail.glazing.example>" }]
+      body: { data: VGhlIGRyYXdpbmdzIHNob3cgb2FrIHNpbGxzIG9uIGxldmVsIDIgYnV0IHRoZSBzcGVjIHNheXMgTURGLiBXaGljaCBvbmUgc2hvdWxkIHdlIG9yZGVyPw0KDQpCbw0KDQpPbiBUaHUsIDMgRGVjIDIwMjYgYXQgMTc6MDAsIEFuYSA8YW5hQGJ1aWxkY28uZXhhbXBsZT4gd3JvdGU6DQo-IFBsZWFzZSBzZW5kIHF1ZXN0aW9ucyB0byB0aGUgUkZJIGluYm94Lg }
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the RFI manager (their Procore user id), the days an answer is due in, whether new
+      # RFIs start as drafts, and whether the sender gets a reply with the RFI's number.
+      rfi_manager_id: "{{ 5150 }}"
+      due_days: "{{ 7 }}"
+      as_draft: "{{ true }}"
+      reply: "{{ true }}"
+  - name: email
+    javascript: |
+      const b64 = (s) => {
+        const A = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+        const bytes = []; let buf = 0, bits = 0;
+        for (const ch of String(s || "").replace(/[+]/g, "-").replace(/[/]/g, "_")) {
+          const v = A.indexOf(ch); if (v < 0) continue;
+          buf = (buf << 6) | v; bits += 6;
+          if (bits >= 8) { bits -= 8; bytes.push((buf >> bits) & 255); }
+        }
+        let out = "", i = 0;
+        while (i < bytes.length) {
+          const c = bytes[i++];
+          if (c < 128) out += String.fromCharCode(c);
+          else if (c < 224) out += String.fromCharCode(((c & 31) << 6) | (bytes[i++] & 63));
+          else if (c < 240) out += String.fromCharCode(((c & 15) << 12) | ((bytes[i++] & 63) << 6) | (bytes[i++] & 63));
+          else { i += 3; out += "?"; }
+        }
+        return out;
+      };
+      const find = (p) => {
+        if (!p) return "";
+        if (p.mimeType === "text/plain" && p.body && p.body.data) return b64(p.body.data);
+        for (const q of p.parts || []) { const t = find(q); if (t) return t; }
+        if (p.mimeType === "text/html" && p.body && p.body.data) return b64(p.body.data).replace(/<br\s*\/?>|<\/(p|div)>/gi, "\n").replace(/<[^>]+>/g, " ");
+        return "";
+      };
+      const payload = (value.message || {}).payload || {};
+      // The new text only: the quoted earlier mail starts at "On ... wrote:" or at the first "> " line.
+      const lines = (find(payload) || value.snippet || "").replace(/\r/g, "").split("\n");
+      const kept = [];
+      for (const l of lines) { if (/^On .+ wrote:/.test(l) || /^>/.test(l) || /^-----Original Message-----/.test(l)) break; kept.push(l); }
+      const subject = String(value.subject || "").replace(/^\s*((re|fw|fwd|aw|wg)\s*:\s*)+/i, "");
+      const tag = (subject.match(/\[([A-Za-z0-9][A-Za-z0-9 ._-]{0,30})\]/) || [])[1] || "";
+      const name = (String(value.from || "").match(/^\s*"?([^"<]+?)"?\s*</) || [])[1] || String(value.from || "");
+      const id = ((payload.headers || []).find((h) => String(h.name).toLowerCase() === "message-id") || {}).value || "";
+      return {
+        project: tag.trim(), subject: subject.replace(/\[[^\]]*\]\s*/, "").trim().slice(0, 250) || "Question by email",
+        question: kept.join("\n").trim().slice(0, 8000), from: name.trim(), message_id: id,
+      };
+  - where: '{{ Not(IsBlank(steps.email.project)) }}'
+  - name: projects
+    procore: { action: list_projects, credential: procore }
+    retry: { attempts: 3, wait: 30s }
+  - name: project
+    set:
+      found: '{{ First(Filter(Coalesce(steps.projects, []) As p, Lower(Trim(Coalesce(p.project_number, ""))) = Lower(steps.email.project))) }}'
+  - where: '{{ Not(IsBlank(steps.project.found.id)) }}'
+  - name: rfi
+    procore:
+      action: create_rfi
+      credential: procore
+      project_id: "{{ steps.project.found.id }}"
+      subject: "{{ steps.email.subject }}"
+      question: '{{ steps.email.question & Char(10) & Char(10) & "Asked by email by " & steps.email.from & " on " & date & "." }}'
+      rfi_manager_id: "{{ steps.settings.rfi_manager_id }}"
+      due_date: '{{ format_time(add_time(Now(), steps.settings.due_days, "days"), "%Y-%m-%d") }}'
+      reference: '{{ "Email from " & steps.email.from }}'
+      draft: "{{ steps.settings.as_draft }}"
+    retry: { attempts: 3, wait: 30s }
+  - name: answered
+    if:
+      when: "{{ steps.settings.reply }}"
+      then:
+        - name: reply_sent
+          gmail:
+            action: send_email
+            credential: gmail
+            to: "{{ from }}"
+            subject: '{{ "Re: " & subject }}'
+            thread_id: "{{ thread_id }}"
+            in_reply_to: "{{ steps.email.message_id }}"
+            text: >-
+              {{ "Thank you - your question is now RFI #" & Coalesce(steps.rfi.full_number, steps.rfi.number) & " on " &
+              steps.project.found.name & ", due by " & format_time(add_time(Now(), steps.settings.due_days, "days"), "%d %B %Y") &
+              ". The answer will come from the RFI manager." & If(IsBlank(steps.rfi.link), "", Char(10) & steps.rfi.link) }}
+          retry: { attempts: 3, wait: 30s }

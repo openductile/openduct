@@ -1,0 +1,74 @@
+format: 2
+name: Answer with a low-cost model first and ask a stronger one only when the answer fails its rules
+description: >-
+  For teams paying per token. Each request (a customer's message, over a webhook) is answered by a low-cost model
+  through OpenRouter, held to a schema; the answer passes when it is valid JSON, the model says it is sure, and the
+  reply is between 20 and 1,200 characters. Only an answer that fails - or a model that fails to answer - is sent to
+  the stronger model. The caller gets the reply, which model gave it, and why the first one was passed over. Needs:
+  an AI credential called openrouter (OpenRouter's address and your key). Change the two models to your own.
+category: AI
+trigger:
+  webhook: {}
+# What a test runs on: a request as a caller sends it.
+sample:
+  message: >-
+    Hi, I ordered the walnut desk (order 50213) two weeks ago and the tracking hasn't moved since Monday. Can you tell
+    me what's going on and whether I can still cancel?
+steps:
+  - name: settings
+    set:
+      # Change these to your own: OpenRouter's names for the two models.
+      first: '{{ "openai/gpt-4o-mini" }}'
+      stronger: '{{ "openai/gpt-4.1" }}'
+  - name: cheap
+    ai:
+      credential: openrouter
+      model: "{{ steps.settings.first }}"
+      system: >-
+        You answer a furniture shop's customers. Be brief and kind. Never promise a refund, a date or a cancellation:
+        say what the shop will check. Set sure to false when the message needs a person or you are unsure.
+      prompt: "{{ value.message }}"
+      schema: &answer
+        type: object
+        properties:
+          reply: { type: string }
+          sure: { type: boolean }
+        required: [reply, sure]
+      max_tokens: 600
+    # A model that fails to answer is one more reason to ask the stronger one, not a failed run.
+    on_error: continue
+  - name: check
+    set:
+      # The step's rules: each that fails, named.
+      failed: >-
+        {{ Filter([
+             { rule: "the model did not answer", broken: Not(IsBlank(steps.cheap.error)) },
+             { rule: "the model was not sure", broken: And(IsBlank(steps.cheap.error), Not(Coalesce(steps.cheap.json.sure, false))) },
+             { rule: "the reply is too short or too long",
+               broken: And(IsBlank(steps.cheap.error), Or(Len(Coalesce(steps.cheap.json.reply, "")) < 20, Len(Coalesce(steps.cheap.json.reply, "")) > 1200)) }
+           ], broken) }}
+  - name: answer
+    if:
+      when: "{{ CountRows(steps.check.failed) = 0 }}"
+      then:
+        - name: passed
+          respond: { status: 200, body: { reply: "{{ steps.cheap.json.reply }}", model: "{{ steps.settings.first }}" } }
+      else:
+        - name: strong
+          ai:
+            credential: openrouter
+            model: "{{ steps.settings.stronger }}"
+            system: >-
+              You answer a furniture shop's customers. Be brief and kind. Never promise a refund, a date or a
+              cancellation: say what the shop will check.
+            prompt: "{{ value.message }}"
+            schema: *answer
+            max_tokens: 600
+          retry: { attempts: 3, wait: 10s }
+        - name: escalated
+          respond:
+            status: 200
+            body:
+              reply: "{{ steps.strong.json.reply }}"
+              model: "{{ steps.settings.stronger }}"
+              first_answer_failed: '{{ Concat(steps.check.failed, rule, "; ") }}'

@@ -42,7 +42,7 @@ pub mod paths;
 pub mod redis;
 mod remote;
 mod s3;
-mod sftp;
+pub(crate) mod sftp;
 mod tar;
 pub(crate) mod watch;
 
@@ -169,11 +169,11 @@ pub struct FilesStep {
     pub method: &'static str,
     /// An S3 bucket, when the credential names none.
     pub bucket: Option<Template>,
-    /// The folder paths are inside, by its id (Dropbox, Box, OneDrive, Google Drive). // storage places
+    /// The folder paths are inside, by its id (Dropbox, Box, OneDrive, Google Drive).
     pub folder_id: Option<Template>,
-    /// Which drive (OneDrive and SharePoint): `me`, a drive's id, or `site:<id>`. // storage places
+    /// Which drive (OneDrive and SharePoint): `me`, a drive's id, or `site:<id>`.
     pub drive: Option<Template>,
-    /// What a Google Docs editors file is read as. // storage places
+    /// What a Google Docs editors file is read as.
     pub export: Export,
 }
 
@@ -260,7 +260,7 @@ pub(crate) struct Asked {
 }
 
 impl Asked {
-    /// What it says of its place beside the credential. // storage places
+    /// What it says of its place beside the credential.
     pub(crate) fn within(&self) -> cloud::Within {
         cloud::Within {
             bucket: self.bucket.clone(),
@@ -278,7 +278,7 @@ enum Target {
     Sftp(String, Credential),
     Ftp(Credential),
     S3(Credential),
-    /// A place reached over its vendor's API, and the credential's name: a refreshed token is kept in it. // storage places
+    /// A place reached over its vendor's API, and the credential's name: a refreshed token is kept in it.
     Cloud(String, Credential),
     /// A test run's stand-in for a credential the workspace does not have.
     Test,

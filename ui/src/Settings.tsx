@@ -13,6 +13,7 @@ import { api, type CredentialSummary, type FileSummary, type Session, type Workf
 import { Glyph, useFolded, useTheme, type Theme } from "./Sidebar";
 import { AlertSettings } from "./AlertSettings";
 import { McpSettings } from "./McpSettings"; // MCP
+import { VariablesSettings } from "./Variables";
 
 const THEMES: { theme: Theme; label: string }[] = [
   { theme: "light", label: "Light" },
@@ -168,6 +169,12 @@ export function Settings(props: { session: Session; workspace: string; onRenamed
                   {go("/members", "Open")}
                 </Row>
               )}
+            </section>
+          )}
+          {mine && (
+            <section className="set-group" aria-label="Variables">
+              <h2>Variables</h2>
+              <VariablesSettings workspace={mine.id} />
             </section>
           )}
           {mine && mine.role !== "viewer" && ( // MCP

@@ -1,0 +1,370 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# E-goi: hosts, paths and fields from E-goi's API description, the one its reference page
+# https://developers.e-goi.com/api/v3/ carries (Marketing API V3, OpenAPI 3.0.0; read 2026-11-28). It states no
+# licence, so the labels and descriptions here are our own words. Written by hand.
+format: 2
+app: egoi
+name: E-goi
+category: email
+description: Contacts, lists, tags and email campaigns in E-goi.
+docs: https://developers.e-goi.com/api/v3/
+hosts: [api.egoiapp.com]
+base_url: https://api.egoiapp.com
+sign_in:
+  - id: egoi
+    label: An API key
+    fields:
+      - { name: api_key, label: "The API key of your E-goi account", secret: true }
+    headers: { Apikey: '{{ credential.api_key }}' }
+# E-goi answers a refusal {title, status, detail} and, for what is wrong with the input, {errors: {name: why}}.
+error: >-
+  status < 400 || type(value) != map ? null :
+  (has(value.errors) && type(value.errors) == map && size(value.errors) > 0
+    ? value.errors.map(k, k + ': ' + string(value.errors[k])).join('; ')
+    : (has(value.detail) && value.detail != '' ? value.detail : (has(value.title) ? value.title : null)))
+actions:
+  get_account:
+    label: Look up the account
+    description: The E-goi account the key belongs to - its name, plan and balance.
+    method: GET
+    path: /my-account
+    output: { general_info: record, billing_info: record, plan_info: record, balance_info: record, module_info: record }
+  list_lists:
+    label: List the lists
+    description: The account's contact lists, with their names and whether each is active.
+    method: GET
+    path: /lists
+    query: { limit: "100" }
+    items: value.items
+    next: &next "size(value.items) < 100 ? null : {'offset': (page == null ? 0 : int(page['offset'])) + size(value.items)}"
+    output: &list { list_id: number, internal_name: text, public_name: text, status: text, group_id: number, created: text, updated: text }
+  create_list:
+    label: Add a list
+    description: A new, empty contact list.
+    write: true
+    method: POST
+    path: /lists
+    inputs:
+      - { name: internal_name, label: "The list's name, as you see it", required: true }
+      - { name: public_name, label: "The list's name, as contacts see it (the same when empty)" }
+    send: { internal_name: '{{ input.internal_name }}', public_name: '{{ input.public_name }}' }
+    output: *list
+  list_contacts:
+    label: List a list's contacts
+    description: The contacts of a list - all, or those with some email, name or phone. Each has its own fields under base, the list's extra fields under extra, and its tags.
+    method: GET
+    path: '/lists/{{ input.list_id }}/contacts'
+    inputs:
+      - { name: list_id, label: "The list's id", required: true }
+      - { name: email, label: "Only with this email" }
+      - { name: first_name, label: "Only with this first name" }
+      - { name: last_name, label: "Only with this last name" }
+      - { name: cellphone, label: "Only with this mobile number" }
+    query:
+      email: '{{ input.email }}'
+      first_name: '{{ input.first_name }}'
+      last_name: '{{ input.last_name }}'
+      cellphone: '{{ input.cellphone }}'
+      limit: "100"
+    items: value.items
+    next: *next
+    max_pages: 50
+    output: { base: record, extra: list, tags: list }
+  get_contact:
+    label: Look up a contact
+    description: One contact of a list, with their fields, tags, and how many emails and other messages they got, opened and clicked.
+    method: GET
+    path: '/lists/{{ input.list_id }}/contacts/{{ input.contact_id }}'
+    inputs:
+      - { name: list_id, label: "The list's id", required: true }
+      - { name: contact_id, label: "The contact's id", required: true }
+    output: { base: record, extra: list, tags: list, email_stats: record, sms_stats: record, push_stats: record, webpush_stats: record }
+  search_contacts:
+    label: Find a contact in every list
+    description: Where an email address or phone number is known - the contact's id in each list that has it.
+    method: GET
+    path: /contacts/search
+    inputs:
+      - { name: contact, label: "The email or phone number to look for", required: true }
+      - { name: type, label: "What it is: email (when empty), cellphone or phone" }
+    query: { contact: '{{ input.contact }}', type: '{{ input.type }}' }
+    items: value.items
+    output: { contact_id: text, list_id: number }
+  create_contact:
+    label: Add a contact
+    description: A new contact in a list. E-goi refuses an email or number the list already has, when that field must be unique.
+    write: true
+    method: POST
+    path: '/lists/{{ input.list_id }}/contacts'
+    inputs:
+      - { name: list_id, label: "The list's id", required: true }
+      - { name: email, label: Email }
+      - { name: first_name, label: First name }
+      - { name: last_name, label: Last name }
+      - { name: cellphone, label: "Mobile number, with the country code as E-goi writes it, such as 351-912345678" }
+      - { name: phone, label: "Phone number, written the same way" }
+      - { name: birth_date, label: "Birthday (YYYY-MM-DD)" }
+      - { name: language, label: "Language: en, pt, br, es, de, hu or fr" }
+      - { name: status, label: "active (when empty), inactive or unconfirmed" }
+      - { name: extra, label: "Values for the list's extra fields (as JSON), such as [{\"field_id\": 1, \"value\": \"Lisbon\"}]", kind: list }
+    send: &contact_send
+      base:
+        email: '{{ input.email }}'
+        first_name: '{{ input.first_name }}'
+        last_name: '{{ input.last_name }}'
+        cellphone: '{{ input.cellphone }}'
+        phone: '{{ input.phone }}'
+        birth_date: '{{ input.birth_date }}'
+        language: '{{ input.language }}'
+        status: '{{ input.status }}'
+      extra: '{{ input.extra }}'
+    output: { contact_id: text }
+  update_contact:
+    label: Change a contact
+    description: A contact's fields changed in a list; what is not given stays as it is.
+    write: true
+    method: PATCH
+    path: '/lists/{{ input.list_id }}/contacts/{{ input.contact_id }}'
+    inputs:
+      - { name: list_id, label: "The list's id", required: true }
+      - { name: contact_id, label: "The contact's id", required: true }
+      - { name: email, label: Email }
+      - { name: first_name, label: First name }
+      - { name: last_name, label: Last name }
+      - { name: cellphone, label: "Mobile number, with the country code as E-goi writes it, such as 351-912345678" }
+      - { name: phone, label: "Phone number, written the same way" }
+      - { name: birth_date, label: "Birthday (YYYY-MM-DD)" }
+      - { name: language, label: "Language: en, pt, br, es, de, hu or fr" }
+      - { name: status, label: "active, inactive or unconfirmed" }
+      - { name: extra, label: "Values for the list's extra fields (as JSON), such as [{\"field_id\": 1, \"value\": \"Lisbon\"}]", kind: list }
+    send: *contact_send
+    output: { contact_id: text }
+  attach_tag:
+    label: Tag contacts
+    description: A tag given to some contacts of a list. E-goi takes the request in and does it shortly after.
+    write: true
+    method: POST
+    path: '/lists/{{ input.list_id }}/contacts/actions/attach-tag'
+    inputs: &tag_inputs
+      - { name: list_id, label: "The list's id", required: true }
+      - { name: tag_id, label: "The tag's id", kind: number, required: true }
+      - { name: contacts, label: "The contacts (a list of contact ids)", kind: list, required: true }
+    send: { tag_id: '{{ input.tag_id }}', contacts: '{{ input.contacts }}' }
+    output: { result: text }
+  detach_tag:
+    label: Take a tag off contacts
+    description: A tag removed from some contacts of a list. E-goi takes the request in and does it shortly after.
+    write: true
+    method: POST
+    path: '/lists/{{ input.list_id }}/contacts/actions/detach-tag'
+    inputs: *tag_inputs
+    send: { tag_id: '{{ input.tag_id }}', contacts: '{{ input.contacts }}' }
+    output: { result: text }
+  unsubscribe_contacts:
+    label: Unsubscribe contacts
+    description: Contacts of a list marked as removed, so they get no more of its messages. The result says who was unsubscribed and who could not be, with why.
+    write: true
+    method: POST
+    path: '/lists/{{ input.list_id }}/contacts/actions/unsubscribe'
+    inputs:
+      - { name: list_id, label: "The list's id", required: true }
+      - { name: contacts, label: "The contacts (a list of contact ids)", kind: list, required: true }
+      - { name: reason, label: "Why: not_interested, lack_of_time, email_address_change, spam or other" }
+      - { name: observation, label: "A note about it" }
+    send:
+      data: '{{ If(IsBlank(input.contacts), Blank(), ForAll(input.contacts As c, { contact_id: Text(c), unsubscription_method: "api", unsubscription_reason: If(And(Not(IsMissing(input.reason)), (input.reason <> Blank())), input.reason, "other"), unsubscription_observation: If(Not(IsMissing(input.observation)), input.observation, Blank()) })) }}'
+    output: { success: list, errors: record }
+  start_automation:
+    label: Start an automation for contacts
+    description: Some contacts of a list put into an automation, at one of its steps.
+    write: true
+    method: POST
+    path: '/lists/{{ input.list_id }}/contacts/actions/start-automation'
+    inputs:
+      - { name: list_id, label: "The list's id", required: true }
+      - { name: automation_id, label: "The automation's id", kind: number, required: true }
+      - { name: action_id, label: "The id of the step they start at", kind: number, required: true }
+      - { name: contacts, label: "The contacts (a list of contact ids)", kind: list, required: true }
+    send: { automation_id: '{{ input.automation_id }}', action_id: '{{ input.action_id }}', contacts: '{{ input.contacts }}' }
+    output: { automation_id: number, action_id: number, success: list, error: list }
+  list_tags:
+    label: List tags
+    description: The account's tags, with their ids and colours.
+    method: GET
+    path: /tags
+    query: { limit: "100" }
+    items: value.items
+    next: *next
+    output: &tag { tag_id: number, name: text, color: text }
+  create_tag:
+    label: Add a tag
+    description: A new tag for contacts.
+    write: true
+    method: POST
+    path: /tags
+    inputs:
+      - { name: name, label: "The tag's name", required: true }
+      - { name: color, label: "Its colour (hex, such as #FFFFFF)" }
+    send: { name: '{{ input.name }}', color: '{{ input.color }}' }
+    output: *tag
+  list_segments:
+    label: List a list's segments
+    description: The segments of a list - groups of its contacts made by rules, saved by hand, or by tag.
+    method: GET
+    path: '/lists/{{ input.list_id }}/segments'
+    inputs:
+      - { name: list_id, label: "The list's id", required: true }
+      - { name: type, label: "Only: auto, saved or tag" }
+    query: { type: '{{ input.type }}', limit: "100" }
+    items: value.items
+    next: *next
+    output: { segment_id: text, name: text, type: text, match: text, invert: boolean, rules: list, created: text, updated: text }
+  list_fields:
+    label: List a list's fields
+    description: The fields a list keeps for its contacts - E-goi's own and the extra ones - with the id each is filled in by.
+    method: GET
+    path: '/lists/{{ input.list_id }}/fields'
+    inputs: [{ name: list_id, label: "The list's id", required: true }]
+    items: value
+    output: { field_id: text, name: text, type: text, format: text, unique: boolean, options: list }
+  list_campaigns:
+    label: List campaigns
+    description: The account's campaigns - of any channel and status, or of one - with the list each goes to.
+    method: GET
+    path: /campaigns
+    inputs:
+      - { name: channel, label: "Only: email, push, sms, smart_sms, voice or web_push" }
+      - { name: status, label: "Only: draft, canceled, queued, paused, sending or sent" }
+      - { name: list_id, label: "Only those of this list (its id)" }
+      - { name: internal_name, label: "Only with this name" }
+    query:
+      channel: '{{ input.channel }}'
+      status: '{{ input.status }}'
+      list_id: '{{ input.list_id }}'
+      internal_name: '{{ input.internal_name }}'
+      order_by: created
+      order: desc
+      limit: "100"
+    items: value.items
+    next: *next
+    output: { id: number, campaign_hash: text, status: text, channel: text, internal_name: text, title: text, list_id: number, group_id: number, created_by: number, created: text, updated: text, start_date: text, end_date: text, processed_messages: number, automation_id: number, thumbnail: text }
+  create_email_campaign:
+    label: Write an email campaign
+    description: An email campaign made as a draft for a list, with HTML of its own; Send an email campaign then sends it.
+    write: true
+    method: POST
+    path: /campaigns/email
+    inputs:
+      - { name: list_id, label: "The list's id", kind: number, required: true }
+      - { name: internal_name, label: "The campaign's name, as you see it", required: true }
+      - { name: subject, label: "Subject (the name when empty)" }
+      - { name: html, label: "The email (HTML)", required: true }
+      - { name: plain_text, label: "The email in plain text" }
+      - { name: snippet, label: "The preview line shown in an inbox" }
+      - { name: sender_id, label: "The email sender's id", kind: number, required: true }
+      - { name: reply_to, label: "The id of the sender replies go to", kind: number }
+    send:
+      list_id: '{{ input.list_id }}'
+      internal_name: '{{ input.internal_name }}'
+      subject: '{{ input.subject }}'
+      content: { type: html, body: '{{ input.html }}', plain_text: '{{ input.plain_text }}', snippet: '{{ input.snippet }}' }
+      sender_id: '{{ input.sender_id }}'
+      reply_to: '{{ input.reply_to }}'
+    output: { campaign_hash: text }
+  send_email_campaign:
+    label: Send an email campaign
+    description: An email campaign sent now, or at a time given, to a whole list or to some of its segments, tags or one contact.
+    write: true
+    method: POST
+    path: '/campaigns/email/{{ input.campaign_hash }}/actions/send'
+    inputs:
+      - { name: campaign_hash, label: "The campaign's hash", required: true }
+      - { name: list_id, label: "The list's id", kind: number, required: true }
+      - { name: send_to, label: "Who in the list: none (everyone, when empty), segment, tag or contact" }
+      - { name: send_to_ids, label: "Which segments or tags (a list of their ids, as text)", kind: list }
+      - { name: send_to_email, label: "Or, for contact, the contact's email" }
+      - { name: schedule_date, label: "Send it later (as YYYY-MM-DD hh:mm:ss)" }
+      - { name: unique_contacts_only, label: "One email for each address, even if several contacts share it", kind: boolean }
+    send:
+      list_id: '{{ input.list_id }}'
+      segments:
+        type: '{{ If(And(Not(IsMissing(input.send_to)), (input.send_to <> Blank())), input.send_to, "none") }}'
+        data: '{{ If(And(Not(IsMissing(input.send_to_email)), (input.send_to_email <> Blank())), input.send_to_email, input.send_to_ids) }}'
+      schedule_date: '{{ input.schedule_date }}'
+      unique_contacts_only: '{{ input.unique_contacts_only }}'
+    output: { result: text }
+  get_email_report:
+    label: Look up an email campaign's figures
+    description: How an email campaign did - sends, opens, clicks, bounces, complaints and unsubscribes.
+    method: GET
+    path: '/reports/email/{{ input.campaign_hash }}'
+    inputs: [{ name: campaign_hash, label: "The campaign's hash", required: true }]
+    query: { date: "false", weekday: "false", hour: "false", location: "false", domain: "false", url: "false", reader: "false" }
+    result: "{'campaign_hash': value.campaign_hash, 'sends': value.overall.sends, 'opens': value.overall.opens, 'unique_opens': value.overall.unique_opens, 'clicks': value.overall.clicks, 'unique_clicks': value.overall.unique_clicks, 'hard_bounces': value.overall.hard_bounces, 'soft_bounces': value.overall.soft_bounces, 'complaints': value.overall.complaints, 'unsubscriptions': value.overall.unsubscriptions}"
+    output: { campaign_hash: text, sends: number, opens: number, unique_opens: number, clicks: number, unique_clicks: number, hard_bounces: number, soft_bounces: number, complaints: number, unsubscriptions: number }
+  list_email_senders:
+    label: List email senders
+    description: The addresses the account may send email from, for the sender id a campaign needs.
+    method: GET
+    path: /senders/email
+    inputs: [{ name: status, label: "Only: active, moderation or rejected" }]
+    query: { status: '{{ input.status }}', limit: "100" }
+    items: value.items
+    next: *next
+    output: { sender_id: number, name: text, email: text, status: text }
+  list_automations:
+    label: List automations
+    description: The account's automations - all, or those of one list or status.
+    method: GET
+    path: /automations
+    inputs:
+      - { name: list_id, label: "Only those of this list (its id)" }
+      - { name: status, label: "Only: active or inactive" }
+    query: { list_id: '{{ input.list_id }}', status: '{{ input.status }}', limit: "100" }
+    items: value.items
+    next: *next
+    output: { automation_id: number, title: text, list_id: number, status: text, created_by: number, allow_multiple_contacts: boolean, contact_limit: number, created: text, updated: text }
+  list_suppressions:
+    label: List the suppression list
+    description: The addresses and numbers the account never sends to - after an unsubscribe or a bounce, or added by hand - newest first.
+    method: GET
+    path: /suppression-list
+    inputs:
+      - { name: type, label: "Only: email, email_domain, email_user, cellphone or phone" }
+      - { name: method, label: "Only added by: unsubscribe, bounce, manual, other or forgotten" }
+      - { name: value, label: "Only this address or number" }
+    query: { type: '{{ input.type }}', method: '{{ input.method }}', value: '{{ input.value }}', order_by: created, order: desc, limit: "100" }
+    items: value.items
+    next: *next
+    max_pages: 50
+    output: &suppression { id: number, value: text, type: text, method: text, campaign_hash: text, created: text }
+  add_suppressions:
+    label: Add to the suppression list
+    description: Addresses, whole email domains or phone numbers the account must never send to. E-goi takes the request in and does it shortly after.
+    write: true
+    method: POST
+    path: /suppression-list
+    inputs:
+      - { name: type, label: "What they are: email, email_domain, email_user, cellphone or phone", required: true }
+      - { name: values, label: "The addresses, domains or numbers (a list)", kind: list, required: true }
+    send: { type: '{{ input.type }}', value: '{{ input.values }}' }
+    output: { result: text }
+triggers:
+  new_suppression:
+    label: An address is newly suppressed
+    description: >-
+      Each address or number newly on the suppression list - someone unsubscribed, an email bounced for good, or it
+      was added by hand - asked for every few minutes.
+    inputs:
+      - { name: type, label: "Only: email, email_domain, email_user, cellphone or phone" }
+      - { name: method, label: "Only added by: unsubscribe, bounce, manual, other or forgotten" }
+    poll:
+      method: GET
+      path: /suppression-list
+      query: { type: '{{ input.type }}', method: '{{ input.method }}', order_by: created, order: desc, limit: "100" }
+      items: value.items
+      next: *next
+      newest_first: true
+      id: "string(item.id)"
+      every: 5m

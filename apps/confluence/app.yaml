@@ -1,0 +1,93 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Confluence Cloud: written by hand from Atlassian's REST API references - v2 for pages and spaces
+# (https://dac-static.atlassian.com/cloud/confluence/openapi-v2.v3.json) and v1 for CQL search
+# (https://dac-static.atlassian.com/cloud/confluence/swagger.v3.json), read 2026-12-04.
+format: 2
+app: confluence
+name: Confluence
+category: documents
+description: Pages and spaces of a Confluence Cloud site - found with CQL, read with their text, and added.
+docs: https://developer.atlassian.com/cloud/confluence/rest/v2/intro/
+hosts: ["*.atlassian.net"]
+base_url: "https://{{ credential.site }}.atlassian.net/wiki"
+sign_in:
+  - id: confluence
+    label: An email and an API token
+    fields:
+      - { name: site, label: "The site's name, as in mycompany.atlassian.net" }
+      - { name: email, label: "The email you sign in to Atlassian with" }
+      - { name: api_token, label: "An API token (id.atlassian.com, Security, API tokens)", secret: true }
+    basic: { username: "{{ credential.email }}", password: "{{ credential.api_token }}" }
+# The v1 API says what was wrong in message; the v2 API in a list of errors, each with a title (and a detail).
+error: >-
+  status < 400 || type(value) != map ? null
+  : ('message' in value && type(value.message) == string ? value.message
+  : ('errors' in value && type(value.errors) == list && size(value.errors) > 0 && type(value.errors[0]) == map && 'title' in value.errors[0]
+    ? value.errors[0].title + ('detail' in value.errors[0] && type(value.errors[0].detail) == string ? ': ' + value.errors[0].detail : '')
+    : null))
+default_action: search
+actions:
+  search:
+    label: Find pages
+    description: >-
+      The pages (and blog posts) a CQL search finds - such as space = OPS AND type = page AND text ~ "disk full" - with
+      each one's title, a short excerpt, its link and its space; the best first.
+    method: GET
+    path: /rest/api/search
+    inputs:
+      - { name: cql, label: "Which: a CQL search, such as space = OPS AND type = page AND text ~ \"disk full\"", required: true }
+      - { name: limit, label: "How many, at most (10 when empty; up to 50)", kind: number }
+    query:
+      cql: "{{ input.cql }}"
+      limit: '{{ If(IsBlank(input.limit), "10", Text(Min(Max(input.limit, 1), 50))) }}'
+      excerpt: indexed
+    items: >-
+      value.results.filter(r, has(r.content) && has(r.content.id)).map(r, {
+        'id': r.content.id,
+        'type': has(r.content.type) ? r.content.type : '',
+        'title': has(r.title) ? r.title : r.content.title,
+        'excerpt': has(r.excerpt) ? r.excerpt : '',
+        'url': (has(value._links) && has(value._links.base) ? value._links.base : '') + (has(r.url) ? r.url : ''),
+        'space': has(r.resultGlobalContainer) && has(r.resultGlobalContainer.title) ? r.resultGlobalContainer.title : '',
+        'last_modified': has(r.lastModified) ? r.lastModified : ''})
+    output: { id: text, type: text, title: text, excerpt: text, url: text, space: text, last_modified: text }
+  get_page:
+    label: Read a page
+    description: >-
+      One page with its text in Confluence's storage format (HTML), its title, its space, its version (number and
+      date) and its links.
+    method: GET
+    path: "/api/v2/pages/{{ input.page_id }}"
+    inputs:
+      - { name: page_id, label: "The page's id (the number in its address)", required: true }
+    query: { body-format: storage }
+    output: { id: text, title: text, status: text, spaceId: text, parentId: text, version: record, body: record, _links: record }
+  create_page:
+    label: Add a page
+    description: A page published in a space - under a parent page, or the space's home page - with its text in storage format (HTML).
+    write: true
+    method: POST
+    path: /api/v2/pages
+    inputs:
+      - { name: space_id, label: "The space's id (Find spaces gives it)", required: true }
+      - { name: title, label: "The title", required: true }
+      - { name: html, label: "The text, as HTML (storage format), such as <p>Hello</p>", required: true }
+      - { name: parent_id, label: "Under this page (its id; the space's home page when empty)" }
+    send:
+      spaceId: "{{ input.space_id }}"
+      status: current
+      title: "{{ input.title }}"
+      parentId: "{{ input.parent_id }}"
+      body: { representation: storage, value: "{{ input.html }}" }
+    output: { id: text, title: text, status: text, spaceId: text, parentId: text, version: record, _links: record }
+  list_spaces:
+    label: Find spaces
+    description: The spaces of the site with their ids, all of them (up to 250) or those with the keys given.
+    method: GET
+    path: /api/v2/spaces
+    inputs:
+      - { name: keys, label: "Only these spaces' keys, separated by commas, such as OPS,ENG" }
+    query: { keys: "{{ input.keys }}", limit: "250" }
+    items: value.results
+    output: { id: text, key: text, name: text, type: text, status: text, homepageId: text, _links: record }

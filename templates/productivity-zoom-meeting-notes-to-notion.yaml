@@ -1,0 +1,50 @@
+format: 2
+name: Notes for every recorded Zoom meeting, kept in Notion
+description: >-
+  Zoom is asked every hour for new cloud recordings. For each recorded meeting, the summary Zoom's AI Companion wrote
+  of it is read and an AI model turns it into short notes - what was decided, and who does what next - which are
+  saved as a page in your Meeting notes database in Notion, with the meeting's date and the recording's link. The
+  notes are made from Zoom's meeting summary, not from the recording's transcript file, so the host needs meeting
+  summaries turned on; a meeting without one is left out. Needs: zoom, notion, and an AI credential (model).
+category: Productivity
+trigger:
+  zoom: { when: new_recording, credential: zoom, every: 1h }
+# What a test runs on: a recording as this trigger gives it.
+sample:
+  uuid: mEeTiNgUuId0000000001==
+  id: 85700000321
+  topic: Quarterly supplier review
+  start_time: '2026-11-27T16:00:00Z'
+  duration: 38
+  share_url: https://us02web.zoom.us/rec/share/example-recording
+steps:
+  - name: zoom_summary
+    zoom:
+      action: get_meeting_summary
+      credential: zoom
+      meeting_id: '{{ value.id }}'
+    retry: { attempts: 2, wait: 30s }
+    # A meeting Zoom wrote no summary of is refused: the run goes on, and stops below.
+    on_error: continue
+  - where: '{{ steps.zoom_summary.summary_content <> Blank() }}'
+  - name: notes
+    summarise:
+      credential: model
+      text: "{{ steps.zoom_summary.summary_content }}\n\nNext steps: {{ If(Not(IsMissing(steps.zoom_summary.next_steps)), Concat(steps.zoom_summary.next_steps, Value, \"; \"), \"none given\") }}"
+      length: medium
+      style: bullets
+      instructions: >-
+        These are a meeting's notes. Keep the decisions, the figures and dates, and who does what next. Leave out
+        small talk.
+  - name: page
+    notion:
+      action: add_page
+      credential: notion
+      # Your Meeting notes database: columns Name (title), Date (date), Recording (URL) and Notes (text).
+      database_id: your-database-id
+      properties:
+        Name: { title: [{ text: { content: '{{ value.topic }}' } }] }
+        Date: { date: { start: '{{ value.start_time }}' } }
+        Recording: { url: '{{ value.share_url }}' }
+        Notes: { rich_text: [{ text: { content: '{{ Mid(steps.notes.summary, 1, Min(Len(steps.notes.summary), 1900) - 0) }}' } }] }
+    retry: { attempts: 3, wait: 15s }

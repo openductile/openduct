@@ -1,0 +1,64 @@
+format: 2
+name: Get an ntfy reminder each morning of your Vikunja tasks due today
+description: >-
+  Each morning your phone gets one ntfy notification with the Vikunja tasks that are due today and not done yet -
+  "3 tasks due today", each on its own line with its time, the most urgent first - and, when you want them, the
+  tasks already past their due date that are still open. Tapping the notification opens Vikunja. On a day with
+  nothing due, nothing is sent. Nothing is sent to a model. Needs: a Vikunja credential called vikunja (its address
+  and an API token that may read tasks) and an ntfy credential called ntfy.
+category: Productivity
+trigger:
+  schedule: { every: day, at: "07:30", timezone: Europe/Berlin }
+# What a test runs on: an event as this trigger gives it.
+sample:
+  scheduled_at: "2026-12-04T06:30:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the ntfy topic your phone subscribes to, your time zone (also in the trigger), the
+      # address Vikunja opens at, and whether tasks already overdue are in the reminder too.
+      topic: '{{ "tasks-ana-4q7z" }}'
+      time_zone: '{{ "Europe/Berlin" }}'
+      vikunja_link: '{{ "https://tasks.example.com" }}'
+      overdue: "{{ true }}"
+  # Open tasks due by the end of today, in your time zone: today's and the overdue ones.
+  - name: tasks
+    vikunja:
+      action: list_tasks
+      credential: vikunja
+      filter: "done = false && due_date < now+1d/d"
+      timezone: "{{ steps.settings.time_zone }}"
+      sort_by: due_date
+    retry: { attempts: 3, wait: 30s }
+  - name: today
+    set:
+      date: '{{ format_time(Now(), "%Y-%m-%d", steps.settings.time_zone) }}'
+  # Due today and not done; overdue are those with a due date before today (Vikunja's empty date is year 1).
+  - name: picked
+    set:
+      due_today: '{{ Filter(steps.tasks As t, And(Not(t.done), format_time(t.due_date, "%Y-%m-%d", steps.settings.time_zone) = steps.today.date)) }}'
+      overdue: >-
+        {{ If(steps.settings.overdue, Filter(steps.tasks As t, And(Not(t.done), format_time(t.due_date, "%Y", steps.settings.time_zone) <> "0001",
+        format_time(t.due_date, "%Y-%m-%d", steps.settings.time_zone) <> steps.today.date)), []) }}
+  - where: "{{ CountRows(steps.picked.due_today) + CountRows(steps.picked.overdue) > 0 }}"
+  - name: reminder
+    set:
+      title: >-
+        {{ CountRows(steps.picked.due_today) & " task" & If(CountRows(steps.picked.due_today) = 1, "", "s") & " due today" &
+        If(CountRows(steps.picked.overdue) = 0, "", ", " & CountRows(steps.picked.overdue) & " overdue") }}
+      message: >-
+        {{ Concat(Sort(steps.picked.due_today, priority, "desc") As t,
+        "- " & t.title & " (" & format_time(t.due_date, "%H:%M", steps.settings.time_zone) & ")" & If(t.priority >= 3, " - urgent", ""), Char(10)) &
+        If(CountRows(steps.picked.overdue) = 0, "", If(CountRows(steps.picked.due_today) = 0, "", Char(10) & Char(10)) & "Overdue:" & Char(10) &
+        Concat(steps.picked.overdue As o, "- " & o.title & " (due " & format_time(o.due_date, "%d %b", steps.settings.time_zone) & ")", Char(10))) }}
+  - name: sent
+    ntfy:
+      action: send
+      credential: ntfy
+      topic: "{{ steps.settings.topic }}"
+      title: "{{ steps.reminder.title }}"
+      message: "{{ steps.reminder.message }}"
+      priority: '{{ If(CountRows(Filter(steps.picked.due_today, priority >= 3)) > 0, 4, 3) }}'
+      tags: '{{ ["spiral_calendar"] }}'
+      click: "{{ steps.settings.vikunja_link }}"
+    retry: { attempts: 3, wait: 30s }

@@ -50,8 +50,11 @@ use crate::run::{Effects, HttpRequest};
 
 type Pending<'a> = Pin<Box<dyn Future<Output = Result<Value, String>> + Send + 'a>>;
 
-/// The time a recording's registering and renewing happen at, in milliseconds since 1970. // messaging
+/// The time a recording's registering and renewing happen at, in milliseconds since 1970.
 const RECORDED_AT: i64 = 1_700_000_000_000;
+/// The secret a recording registers with (`input.secret`), in place of a random one: so what a registration sends
+/// of it, and what is kept, can be recorded.
+pub(super) const RECORDED_SECRET: &str = "recorded-secret";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -254,7 +257,7 @@ pub(super) fn check(app: &AppDef, json: Json, source: &str) -> Result<(), String
             name: "recorded",
             workflow: &workflow,
             address: &address,
-            secret: Some("recorded-secret"),
+            secret: Some(RECORDED_SECRET),
         };
         let done = if t.register {
             // messaging: at the recording's time, so what the requests send of `input.now` is the same each run.
@@ -275,6 +278,7 @@ pub(super) fn check(app: &AppDef, json: Json, source: &str) -> Result<(), String
                 &input,
                 "recorded",
                 &workflow,
+                Some(RECORDED_SECRET),
                 RECORDED_AT,
             ))?
         } else {

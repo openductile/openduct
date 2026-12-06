@@ -1,3 +1,4 @@
+format: 2
 name: New Stack Overflow questions about your product, in Slack
 description: >-
   For developer-facing companies: every hour, find the new Stack Overflow questions with your product's tag, have a
@@ -15,8 +16,8 @@ steps:
   - name: settings
     set:
       # Your product's tag on Stack Overflow, and the channel to tell.
-      tag: "'your-product'"
-      channel: "'#community'"
+      tag: '{{ "your-product" }}'
+      channel: '{{ "#community" }}'
       # A help answer at least this close (0 to 1) is shown beside the question.
       close_enough: "0.75"
   - name: questions
@@ -29,8 +30,8 @@ steps:
         sort: creation
         order: desc
         # The hour since the last run, in seconds since 1970.
-        fromdate: "{{ int(timestamp(value.scheduled_at)) - 3600 }}"
-        todate: "{{ int(timestamp(value.scheduled_at)) }}"
+        fromdate: "{{ Value(DateTimeValue(value.scheduled_at)) - 3600 }}"
+        todate: "{{ Value(DateTimeValue(value.scheduled_at)) }}"
         filter: withbody
         pagesize: "30"
       fail_on_status: true
@@ -46,10 +47,10 @@ steps:
             body: "<p>Since 3.0 every webhook is refused with <code>invalid signature</code>. I pass the raw body as before.</p>"
         has_more: false
     retry: { attempts: 3, wait: 30s }
-  - where: size(steps.questions.body.items) > 0
+  - where: '{{ Len(steps.questions.body.items) > 0 }}'
   - name: each_question
     for_each:
-      items: steps.questions.body.items
+      items: '{{ steps.questions.body.items }}'
       steps:
         - name: gist
           ai:
@@ -57,7 +58,7 @@ steps:
             system: >-
               Put a developer's question in one plain line: what they are trying to do, and what goes wrong. No
               greeting, no advice.
-            prompt: "{{ item.title }}\n{{ item.body.substring(0, math.least(size(item.body), 4000)) }}"
+            prompt: "{{ item.title }}\n{{ Mid(item.body, 1, Min(Len(item.body), 4000) - 0) }}"
             max_tokens: 80
         - name: closest
           vector_store:
@@ -77,10 +78,10 @@ steps:
         const line = (r.gist && r.gist.text) || q.title;
         const hit = r.closest && r.closest.matches && r.closest.matches[0];
         const near = hit && hit.score >= steps.settings.close_enough
-          ? `\n    closest help answer: ${(hit.metadata && hit.metadata.link) || hit.source}` : "";
-        return `- ${line} (${q.answer_count} answers) ${q.link}${near}`;
+          ? "\n    closest help answer: " + ((hit.metadata && hit.metadata.link) || hit.source) : "";
+        return "- " + line + " (" + q.answer_count + " answers) " + q.link + near;
       });
-      return { text: `${items.length} new Stack Overflow questions tagged ${steps.settings.tag}:\n${lines.join("\n")}` };
+      return { text: items.length + " new Stack Overflow questions tagged " + steps.settings.tag + ":\n" + lines.join("\n") };
   - name: post
     slack:
       credential: slack

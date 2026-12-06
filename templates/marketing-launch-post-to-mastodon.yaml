@@ -1,3 +1,4 @@
+format: 2
 name: A launch post for Mastodon and Discord, approved first
 description: >-
   Someone on the team describes what is new on a form; a model writes a post under Mastodon's 500 characters in the
@@ -40,15 +41,15 @@ steps:
   - name: full
     set:
       text: >-
-        (has(steps.draft.json.post) && steps.draft.json.post != null ? steps.draft.json.post : '')
-        + (value.link != null && value.link != '' ? '\n\n' + value.link : '')
+        {{ If(steps.draft.json.post <> Blank(), steps.draft.json.post, "") & If(And(value.link <> Blank(), value.link <> ""), Char(10) &
+        Char(10) & value.link, "") }}
   - name: ask
     email:
       credential: mail
       to: marketing-lead@example.com
       reply_to: "{{ value.email }}"
       subject: "Approve a post: {{ value.product }}"
-      text: "{{ value.email }} asks to announce {{ value.product }}. The post ({{ size(steps.full.text) }} characters):\n\n{{ steps.full.text }}\n\nApprove or reject it here (the link works once): {{ links.decide }}"
+      text: "{{ value.email }} asks to announce {{ value.product }}. The post ({{ Len(steps.full.text) }} characters):\n\n{{ steps.full.text }}\n\nApprove or reject it here (the link works once): {{ links.decide }}"
   - name: decide
     approval:
       title: "Post about {{ value.product }}?"
@@ -62,8 +63,8 @@ steps:
     if:
       # Never a post without the model's words, nor one past Mastodon's 500 characters.
       when: >-
-        steps.decide.approved == true && has(steps.draft.json.post) && steps.draft.json.post != null
-        && steps.draft.json.post != '' && size(steps.full.text) <= 500
+        {{ And(steps.decide.approved = true, steps.draft.json.post <> Blank(), steps.draft.json.post <> "",
+        Len(steps.full.text) <= 500) }}
       then:
         - name: toot
           http:
@@ -72,7 +73,7 @@ steps:
             url: https://mastodon.social/api/v1/statuses
             credential: mastodon
             # The same run never posts twice, even when the call is tried again.
-            headers: { Idempotency-Key: "{{ sha256(value.email + value.product + value.news) }}" }
+            headers: { Idempotency-Key: '{{ Hash(((value.email + value.product) + value.news), "sha256") }}' }
             json: { status: "{{ steps.full.text }}", visibility: public, language: en }
             sample: { id: "113570000000000001", url: "https://mastodon.social/@yourshop/113570000000000001" }
           retry: { attempts: 3, wait: 10s }
@@ -93,4 +94,4 @@ steps:
             credential: mail
             to: "{{ value.email }}"
             subject: "Not posted: {{ value.product }}"
-            text: "The post about {{ value.product }} was not posted{{ steps.decide.timed_out == true ? ': no answer came in time' : '' }}. {{ steps.decide.comment }}"
+            text: 'The post about {{ value.product }} was not posted{{ If((steps.decide.timed_out = true), ": no answer came in time", "") }}. {{ steps.decide.comment }}'

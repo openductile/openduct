@@ -1,0 +1,111 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Documenso: written by hand from its v2 API (the OpenAPI description at https://app.documenso.com/api/v2/openapi.json)
+# and its developer documentation (https://docs.documenso.com/llms-full.txt: authentication, webhooks setup, events
+# and verification), read 2026-12-04: the API key in the Authorization header as it is; GET /envelope (query, status,
+# type, page, perPage up to 100; {data, count, currentPage, perPage, totalPages}), GET /envelope/{envelopeId} (with
+# envelopeItems and recipients), GET /envelope/item/{envelopeItemId}/download (version signed, original or pending),
+# POST /envelope/distribute and /envelope/redistribute; refusals {message, code, issues}; webhooks made in the team
+# settings, each delivery {event, payload, createdAt, webhookEndpoint} carrying the secret in X-Documenso-Secret.
+format: 2
+app: documenso
+name: Documenso
+category: documents
+description: "Documenso, the open-source document signing platform, on its cloud or your own server: documents found and read, the signed PDF downloaded, documents sent for signing or sent again, and a run for each document signed, completed or rejected."
+docs: https://docs.documenso.com/developers/api
+hosts: [app.documenso.com]
+base_url: https://app.documenso.com/api/v2
+# A Documenso of your own, given in the credential, takes the place of app.documenso.com.
+base_url_field: address
+sign_in:
+  - id: documenso
+    label: An API token
+    fields:
+      - { name: api_key, label: "An API token (Team settings → API Tokens), starting api_", secret: true }
+      - { name: address, label: "Your own Documenso's API address, such as https://sign.example.com/api/v2 (app.documenso.com when empty)", optional: true }
+      - { name: webhook_secret, label: "The webhook's secret, as entered in Documenso (for the trigger)", secret: true, optional: true }
+    headers: { Authorization: "{{ credential.api_key }}" }
+# Documenso refuses with {message, code, issues}.
+error: "status >= 400 && type(value) == map && has(value.message) ? value.message : null"
+actions:
+  list_envelopes:
+    label: Find documents
+    description: "Documents (or templates) matching a search, of a status - DRAFT, PENDING, COMPLETED, REJECTED, CANCELLED - newest first, each with its title, status, recipients and when it was completed; up to 1,000."
+    method: GET
+    path: /envelope
+    inputs:
+      - { name: query, label: "Words in the title or a recipient's name or email" }
+      - { name: status, label: "DRAFT, PENDING, COMPLETED, REJECTED or CANCELLED (any when empty)" }
+      - { name: type, label: "DOCUMENT (by default) or TEMPLATE" }
+    query:
+      query: "{{ input.query }}"
+      status: "{{ input.status }}"
+      type: '{{ If(IsBlank(input.type), "DOCUMENT", input.type) }}'
+      perPage: "100"
+      orderByDirection: desc
+    items: value.data
+    next: "value.currentPage < value.totalPages ? {'page': string(value.currentPage + 1)} : null"
+    max_pages: 10
+    output: { id: text, title: text, status: text, type: text, source: text, externalId: text, createdAt: text, updatedAt: text, completedAt: text, recipients: list, teamId: number, folderId: text }
+  get_envelope:
+    label: Get a document
+    description: "One document by its id (envelope_...): title, status, recipients with how far each has got, and its files (envelopeItems: each one's id and title) - the ids the PDFs are downloaded by."
+    method: GET
+    path: "/envelope/{{ input.envelope_id }}"
+    inputs:
+      - &envelope_id { name: envelope_id, label: "The document's id (envelope_ and 16 characters)", required: true }
+    output: { id: text, title: text, status: text, type: text, externalId: text, createdAt: text, updatedAt: text, completedAt: text, recipients: list, envelopeItems: list, documentMeta: record, teamId: number }
+  download_item:
+    label: Download a document's PDF
+    description: "One file of a document as a PDF: signed (by default, with every signature once completed), the original, or as it stands while signing goes on."
+    method: GET
+    path: "/envelope/item/{{ input.item_id }}/download"
+    inputs:
+      - { name: item_id, label: "The file's id (from envelopeItems)", required: true }
+      - { name: version, label: "signed (by default), original or pending" }
+    query: { version: "{{ input.version }}" }
+    response: file
+    output: { name: text, type: text, size: number }
+  send_for_signing:
+    label: Send a document for signing
+    description: "Sends a draft document to its recipients, by email unless the distribution is set to none, with a subject and message; gives each recipient's signing link."
+    write: true
+    method: POST
+    path: /envelope/distribute
+    inputs:
+      - *envelope_id
+      - { name: subject, label: "The email's subject" }
+      - { name: message, label: "The email's message" }
+    send:
+      envelopeId: "{{ input.envelope_id }}"
+      meta: '{{ If(And(IsBlank(input.subject), IsBlank(input.message)), Blank(), { subject: input.subject, message: input.message }) }}'
+    output: &sent { success: boolean, id: text, recipients: list }
+  send_again:
+    label: Send a document again
+    description: "Sends a document again to recipients who have not yet signed (their ids), renewing their signing links."
+    write: true
+    method: POST
+    path: /envelope/redistribute
+    inputs:
+      - *envelope_id
+      - { name: recipient_ids, label: "The recipients' ids (a list of numbers)", kind: list, required: true }
+    send: { envelopeId: "{{ input.envelope_id }}", recipients: "{{ input.recipient_ids }}" }
+    output: *sent
+triggers:
+  document_event:
+    label: A document signed, completed or rejected
+    description: >-
+      Each event a Documenso webhook sends, by default only DOCUMENT_COMPLETED (everyone has signed): event, createdAt
+      and payload - the document's envelopeId, title, status, completedAt and recipients. Others when named:
+      DOCUMENT_SIGNED, DOCUMENT_REJECTED, DOCUMENT_SENT, DOCUMENT_OPENED, DOCUMENT_CANCELLED...
+    inputs:
+      - { name: events, label: "Which, separated by commas: DOCUMENT_COMPLETED, DOCUMENT_SIGNED, DOCUMENT_REJECTED, DOCUMENT_SENT...", description: "DOCUMENT_COMPLETED when empty" }
+    webhook:
+      signature: { header: x-documenso-secret, algorithm: token }
+      secret: webhook_secret
+      id: "value.event + ':' + string(value.payload.envelopeId) + ':' + value.createdAt"
+      only: "value.event in (input.events == null ? ['DOCUMENT_COMPLETED'] : input.events.split(',').map(e, e.trim()))"
+      setup: >-
+        In Documenso, Team settings → Webhooks → Create Webhook: this address as the Webhook URL, the events
+        (Document Completed, or those the workflow needs), and a long random Secret - the same as the credential's
+        webhook secret.

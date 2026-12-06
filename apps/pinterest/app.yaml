@@ -1,0 +1,123 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Pinterest: written by hand from Pinterest's REST API v5 description, https://github.com/pinterest/api-description
+# (v5/openapi.yaml, version 5.32.0, read 2026-12-04; shown at https://developers.pinterest.com/docs/api/v5/), and the
+# authentication guide (https://developers.pinterest.com/docs/getting-started/set-up-authentication-and-authorization/,
+# read 2026-12-04): the authorization code flow at www.pinterest.com/oauth with the client id and secret sent as HTTP
+# basic to api.pinterest.com/v5/oauth/token, the scopes boards:read, boards:write, pins:read, pins:write and
+# user_accounts:read, GET /boards and GET /boards/{board_id}/pins (bookmark pages, page_size up to 250), POST /pins
+# (board_id, title up to 100, description up to 800, link, alt_text, media_source of source_type image_url), GET
+# /pins/{pin_id}, GET /user_account/analytics/top_pins (start_date, end_date, sort_by, num_of_pins up to 50,
+# metric_types), and the {code, message} refusal. Labels and descriptions are our own words.
+format: 2
+app: pinterest
+name: Pinterest
+category: social
+description: "Pins on Pinterest: made on a board from a picture's address, listed and read, with the boards to choose from and the account's best pins by saves, clicks and views."
+docs: https://developers.pinterest.com/docs/api/v5/
+hosts: [api.pinterest.com]
+base_url: https://api.pinterest.com/v5
+sign_in:
+  - id: pinterest
+    label: Sign in with Pinterest
+    oauth2:
+      authorize: https://www.pinterest.com/oauth/
+      token: https://api.pinterest.com/v5/oauth/token
+      scopes: ["boards:read", "boards:write", "pins:read", "pins:write", "user_accounts:read"]
+      client_auth: basic
+    headers: { Authorization: "Bearer {{ credential.access_token }}" }
+error: "type(value) == map && has(value.message) ? string(value.message) : null"
+default_action: create_pin
+actions:
+  list_boards:
+    label: List my boards
+    description: "Every board of the signed-in account, each with its id (what a pin is made on), name, description, privacy and number of pins."
+    method: GET
+    path: /boards
+    query: { page_size: "250", privacy: "{{ input.privacy }}" }
+    inputs:
+      - { name: privacy, label: "Only boards of this privacy: PUBLIC, PROTECTED, SECRET or PUBLIC_AND_SECRET (all when empty)" }
+    items: value.items
+    next: "has(value.bookmark) && value.bookmark != null && value.bookmark != '' ? {'bookmark': value.bookmark} : null"
+    output: { id: text, name: text, description: text, privacy: text, pin_count: number, follower_count: number, created_at: text }
+  create_pin:
+    label: Make a pin
+    description: "A new pin on a board (or one of its sections), from a picture's public address, with a title, description, alt text and the link it opens."
+    write: true
+    method: POST
+    path: /pins
+    inputs:
+      - { name: board_id, label: "The board's id (List my boards)", required: true }
+      - { name: image_url, label: "The picture's public address (https://...)", required: true }
+      - { name: title, label: "Title (up to 100 characters)" }
+      - { name: description, label: "Description (up to 800 characters)" }
+      - { name: link, label: "The page it opens, such as the product's page" }
+      - { name: alt_text, label: "What the picture shows, for people who cannot see it (up to 500 characters)" }
+      - { name: board_section_id, label: "A section of the board (its id)" }
+    send:
+      board_id: "{{ input.board_id }}"
+      board_section_id: "{{ input.board_section_id }}"
+      title: "{{ If(IsBlank(input.title), Blank(), Left(input.title, 100)) }}"
+      description: "{{ If(IsBlank(input.description), Blank(), Left(input.description, 800)) }}"
+      link: "{{ input.link }}"
+      alt_text: "{{ If(IsBlank(input.alt_text), Blank(), Left(input.alt_text, 500)) }}"
+      media_source: { source_type: image_url, url: "{{ input.image_url }}" }
+    output: &pin { id: text, title: text, description: text, link: text, alt_text: text, board_id: text, board_section_id: text, created_at: text, is_owner: boolean }
+  get_pin:
+    label: Get a pin
+    description: "One pin: its title, description, link, alt text, board and when it was made."
+    method: GET
+    path: "/pins/{{ input.pin_id }}"
+    inputs:
+      - { name: pin_id, label: "The pin's id", required: true }
+    output: *pin
+  list_board_pins:
+    label: List a board's pins
+    description: "Every pin on a board, each with its id, title, description, link and when it was made."
+    method: GET
+    path: "/boards/{{ input.board_id }}/pins"
+    query: { page_size: "250" }
+    inputs:
+      - { name: board_id, label: "The board's id", required: true }
+    items: value.items
+    next: "has(value.bookmark) && value.bookmark != null && value.bookmark != '' ? {'bookmark': value.bookmark} : null"
+    output: *pin
+  top_pins:
+    label: My best pins over a period
+    description: >-
+      The account's best pins (up to 50) between two days in the last 90, by engagement, saves, views, pin clicks or
+      outbound clicks, each with its saves, views (impressions), pin clicks, outbound clicks and engagement. Pinterest
+      gives this for business accounts.
+    method: GET
+    path: /user_account/analytics/top_pins
+    query:
+      start_date: "{{ input.start_date }}"
+      end_date: "{{ input.end_date }}"
+      sort_by: '{{ If(IsBlank(input.sort_by), "ENGAGEMENT", Upper(input.sort_by)) }}'
+      num_of_pins: '{{ If(IsBlank(input.how_many), "10", Text(Value(input.how_many))) }}'
+      metric_types: "ENGAGEMENT,IMPRESSION,OUTBOUND_CLICK,PIN_CLICK,SAVE"
+    inputs:
+      - { name: start_date, label: "From this day (2026-11-01; at most 90 days ago)", required: true }
+      - { name: end_date, label: "To this day (2026-11-30)", required: true }
+      - { name: sort_by, label: "Best by ENGAGEMENT, SAVE, IMPRESSION, PIN_CLICK or OUTBOUND_CLICK (ENGAGEMENT when empty)" }
+      - { name: how_many, label: "How many (10 when empty; up to 50)", kind: number }
+    items: >-
+      has(value.pins) && value.pins != null ? value.pins.map(p, {'pin_id': p.pin_id,
+        'saves': has(p.metrics.SAVE) ? p.metrics.SAVE : 0,
+        'impressions': has(p.metrics.IMPRESSION) ? p.metrics.IMPRESSION : 0,
+        'pin_clicks': has(p.metrics.PIN_CLICK) ? p.metrics.PIN_CLICK : 0,
+        'outbound_clicks': has(p.metrics.OUTBOUND_CLICK) ? p.metrics.OUTBOUND_CLICK : 0,
+        'engagement': has(p.metrics.ENGAGEMENT) ? p.metrics.ENGAGEMENT : 0,
+        'link': 'https://www.pinterest.com/pin/' + p.pin_id + '/'}) : []
+    output: { pin_id: text, saves: number, impressions: number, pin_clicks: number, outbound_clicks: number, engagement: number, link: text }
+triggers:
+  new_pin:
+    label: A new pin on a board
+    description: "Each new pin on a board, asked every 15 minutes, with its title, description, link and when it was made."
+    inputs:
+      - { name: board_id, label: "The board's id (List my boards)", required: true }
+    poll:
+      action: list_board_pins
+      input: { board_id: "{{ input.board_id }}" }
+      id: item.id
+      every: 15m

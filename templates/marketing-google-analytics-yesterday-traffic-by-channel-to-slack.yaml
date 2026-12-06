@@ -1,0 +1,70 @@
+format: 2
+name: Post yesterday's Google Analytics traffic by channel to Slack each morning
+description: >-
+  Each morning, yesterday's visits to your website are read from Google Analytics 4 - sessions, people and key events
+  (the conversions you marked) for each channel: organic search, paid search, social, email, direct, referral - and
+  posted to a Slack channel, each beside the same day last week with the change, the busiest channel first. Days
+  follow your property's own time zone. Nothing is sent to a model. Needs: a Google Analytics credential called
+  analytics (a user who may read the property), and a Slack credential called slack (a bot in the channel).
+category: Marketing
+trigger:
+  schedule: { cron: "0 8 * * *", timezone: Europe/London }
+# What a test runs on: the time the run was due.
+sample:
+  scheduled_at: "2026-12-03T08:00:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the property's number (Admin, Property details) and the channel.
+      property: '{{ "312345678" }}'
+      channel: '{{ "#marketing" }}'
+  - name: yesterday
+    google_analytics:
+      action: run_report
+      credential: analytics
+      property_id: "{{ steps.settings.property }}"
+      metrics: sessions,totalUsers,keyEvents
+      dimensions: sessionDefaultChannelGroup
+      start_date: yesterday
+      end_date: yesterday
+    retry: { attempts: 3, wait: 1m }
+  - name: week_before
+    google_analytics:
+      action: run_report
+      credential: analytics
+      property_id: "{{ steps.settings.property }}"
+      metrics: sessions,totalUsers,keyEvents
+      dimensions: sessionDefaultChannelGroup
+      start_date: 8daysAgo
+      end_date: 8daysAgo
+    retry: { attempts: 3, wait: 1m }
+  - name: message
+    javascript: |
+      const key = (r) => r.sessionDefaultChannelGroup || "(other)";
+      const num = (x) => Number(x) || 0;
+      const sum = (rows) => {
+        const by = {};
+        for (const r of rows || []) {
+          const k = key(r);
+          const t = by[k] || (by[k] = { sessions: 0, users: 0, events: 0 });
+          t.sessions += num(r.sessions); t.users += num(r.totalUsers); t.events += num(r.keyEvents);
+        }
+        return by;
+      };
+      const now = sum(steps.yesterday), before = sum(steps.week_before);
+      const fmt = (n) => String(Math.round(n)).replace(/\B(?=(\d{3})+(?!\d))/g, ",");
+      const change = (a, b) => (b > 0 ? " (" + (a >= b ? "+" : "-") + Math.round(Math.abs(a - b) / b * 100) + "%)" : a > 0 ? " (new)" : "");
+      const names = Object.keys(now).sort((a, b) => now[b].sessions - now[a].sessions);
+      const total = (by) => Object.values(by).reduce((t, x) => ({ sessions: t.sessions + x.sessions, users: t.users + x.users, events: t.events + x.events }), { sessions: 0, users: 0, events: 0 });
+      const T = total(now), B = total(before);
+      const day = new Date(Date.parse(value.scheduled_at) - 86400000).toISOString().slice(0, 10);
+      if (names.length === 0) return { text: "*Website traffic, " + day + "*\nNo visits recorded yesterday - is the tag still on your site?" };
+      const lines = names.map((n) => {
+        const a = now[n], b = before[n] || { sessions: 0, events: 0 };
+        return "- " + n + ": " + fmt(a.sessions) + " sessions" + change(a.sessions, b.sessions) + ", " + fmt(a.users) + " people, " + fmt(a.events) + " key events" + change(a.events, b.events);
+      });
+      const gone = Object.keys(before).filter((n) => !now[n] && before[n].sessions > 0).map((n) => "- " + n + ": none (" + fmt(before[n].sessions) + " the week before)");
+      return { text: "*Website traffic, " + day + "* - compared with the same day last week\n*Total: " + fmt(T.sessions) + " sessions" + change(T.sessions, B.sessions) + ", " + fmt(T.users) + " people, " + fmt(T.events) + " key events" + change(T.events, B.events) + "*\n" + lines.concat(gone).join("\n") };
+  - name: posted
+    slack: { action: send, credential: slack, channel: "{{ steps.settings.channel }}", text: "{{ steps.message.text }}" }
+    retry: { attempts: 3, wait: 1m }

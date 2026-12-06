@@ -1,0 +1,83 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Buffer: written by hand from Buffer's API docs (developers.buffer.com: getting started, authentication, API
+# standards, the GraphQL reference, and the guides for organizations, channels, scheduled and draft posts), read
+# 2026-12-04.
+format: 2
+app: buffer
+name: Buffer
+category: marketing
+description: Social posts in Buffer - find your organizations and channels, and queue, schedule or draft a post.
+docs: https://developers.buffer.com
+hosts: [api.buffer.com]
+base_url: https://api.buffer.com
+sign_in:
+  - id: buffer
+    label: An API key
+    fields:
+      - { name: api_key, label: "An API key (Buffer, Settings, API)", secret: true }
+    headers: { Authorization: "Bearer {{ credential.api_key }}" }
+# Buffer's GraphQL API: errors outside your control in "errors"; a post refused (a limit, a field) as the
+# mutation's own MutationError, with its message.
+error: >-
+  has(value.errors) && type(value.errors) == list && size(value.errors) > 0 ? string(value.errors[0].message)
+  : (has(value.data) && type(value.data) == map && has(value.data.createPost) && has(value.data.createPost.message)
+    ? string(value.data.createPost.message)
+    : (status >= 400 ? (has(value.message) ? string(value.message) : null) : null))
+actions:
+  list_organizations:
+    label: List organizations
+    description: The organizations of the key's account, each with its id and name - a channel list is asked by one.
+    method: POST
+    path: /
+    send:
+      query: "query GetOrganizations { account { organizations { id name } } }"
+    result: value.data.account.organizations
+    output: { id: text, name: text }
+  list_channels:
+    label: List channels
+    description: >-
+      An organization's channels - each social profile's id, name, display name, network (instagram, linkedin ...) and
+      whether its queue is paused.
+    method: POST
+    path: /
+    inputs:
+      - { name: organization_id, label: "The organization's id", required: true }
+    send:
+      query: >-
+        query GetChannels($organizationId: OrganizationId!) { channels(input: { organizationId: $organizationId }) {
+        id name displayName service isQueuePaused } }
+      variables: { organizationId: "{{ input.organization_id }}" }
+    result: value.data.channels
+    output: { id: text, name: text, displayName: text, service: text, isQueuePaused: boolean }
+  create_post:
+    label: Create a post
+    description: >-
+      A post on one channel: added to its queue, shared next or now, or scheduled for a time - or kept as a draft, or
+      sent for approval where the channel's posting policy asks for it. Gives the post's id, text, status and time.
+    write: true
+    method: POST
+    path: /
+    inputs:
+      - { name: channel_id, label: "The channel's id", required: true }
+      - { name: text, label: "What it says", required: true }
+      - { name: mode, label: "addToQueue (the default), shareNext, shareNow, or customScheduled with a time" }
+      - { name: due_at, label: "When, for customScheduled: 2026-12-10T09:00:00Z" }
+      - { name: draft, label: "Keep it as a draft, not to be published until scheduled", kind: boolean }
+      - { name: needs_approval, label: "Send it for approval (only where the channel's posting policy asks for it)", kind: boolean }
+      - { name: reminder, label: "Remind someone to publish it by hand rather than publish it", kind: boolean }
+    send:
+      query: >-
+        mutation CreatePost($input: CreatePostInput!) { createPost(input: $input) {
+        ... on PostActionSuccess { post { id text status dueAt channelId } } ... on MutationError { message } } }
+      variables:
+        input:
+          channelId: "{{ input.channel_id }}"
+          text: "{{ input.text }}"
+          schedulingType: '{{ If(input.reminder = true, "notification", "automatic") }}'
+          mode: '{{ If(IsBlank(input.mode), If(IsBlank(input.due_at), "addToQueue", "customScheduled"), input.mode) }}'
+          dueAt: "{{ If(IsBlank(input.due_at), Blank(), input.due_at) }}"
+          saveToDraft: "{{ If(IsBlank(input.draft), Blank(), input.draft) }}"
+          needsApproval: "{{ If(IsBlank(input.needs_approval), Blank(), input.needs_approval) }}"
+    result: value.data.createPost.post
+    output: { id: text, text: text, status: text, dueAt: text, channelId: text }

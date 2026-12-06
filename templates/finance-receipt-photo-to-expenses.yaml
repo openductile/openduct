@@ -1,3 +1,4 @@
+format: 2
 name: Snap a receipt, and it lands in the expenses sheet
 description: >-
   Your team sends a photo or PDF of a receipt from a form on their phone. OCR.space reads the text on it, a model
@@ -42,13 +43,13 @@ steps:
     retry: { attempts: 3, wait: 20s }
   - name: read_ok
     if:
-      when: steps.ocr.body.IsErroredOnProcessing == true || size(steps.ocr.body.ParsedResults) == 0
+      when: '{{ Or(steps.ocr.body.IsErroredOnProcessing = true, Len(steps.ocr.body.ParsedResults) = 0) }}'
       then:
         - stop: { error: "the receipt could not be read: {{ steps.ocr.body.ErrorMessage }}" }
   - name: fields
     extract:
       credential: model
-      text: "{{ steps.ocr.body.ParsedResults.map(p, p.ParsedText).join('\\n') }}"
+      text: "{{ Concat(ForAll(steps.ocr.body.ParsedResults As p, p.ParsedText), Value, Char(10)) }}"
       instructions: The text was read from a photo of a receipt, so it may have small reading mistakes.
       fields:
         - { name: merchant, type: string, description: "who was paid" }
@@ -59,15 +60,15 @@ steps:
         - { name: category, type: string, description: "one of: meals, travel, lodging, office, software, other" }
   - name: where_kept
     set:
-      month: "steps.fields.json.date != null ? string(steps.fields.json.date).substring(0, 7) : 'undated'"
+      month: '{{ If(steps.fields.json.date <> Blank(), Mid(Text(steps.fields.json.date), 1, 7), "undated") }}'
   - name: file
-    convert: { format: base64, base64: value.receipt.base64, name: "{{ value.receipt.name }}" }
+    convert: { format: base64, base64: '{{ value.receipt.base64 }}', name: "{{ value.receipt.name }}" }
   - name: archive
     storage:
       action: write
       credential: receipts_bucket
-      path: "receipts/{{ steps.where_kept.month }}/{{ value.email.split('@')[0] }}-{{ value.receipt.name }}"
-      file: steps.file
+      path: 'receipts/{{ steps.where_kept.month }}/{{ Split(value.email, "@")[0] }}-{{ value.receipt.name }}'
+      file: '{{ steps.file }}'
       overwrite: true
   - name: row
     google_sheets:
@@ -85,5 +86,5 @@ steps:
         - "{{ value.email }}"
         - "{{ value.project }}"
         - "{{ value.note }}"
-        - "receipts/{{ steps.where_kept.month }}/{{ value.email.split('@')[0] }}-{{ value.receipt.name }}"
+        - 'receipts/{{ steps.where_kept.month }}/{{ Split(value.email, "@")[0] }}-{{ value.receipt.name }}'
     retry: { attempts: 3, wait: 30s }

@@ -1,0 +1,78 @@
+format: 2
+name: No-shows from Cal.com offered a new time by text
+description: >-
+  When a host marks someone as a no-show in Cal.com, that person gets a friendly text from your Twilio number: sorry
+  you could not make it, here are the next free times for the same kind of meeting (the first three Cal.com shows
+  in the coming week, in your time zone), and the link to book one of them. Only people marked absent are texted,
+  each booking once - marking them present again, or marking twice, sends nothing more - and nobody without a
+  phone number in their booking is texted. Nothing is sent to a model. Needs: a Cal.com credential called cal_com
+  (an API key), a Twilio credential called twilio, and a data table called no_show_texts (booking_uid, email, at).
+  The booking form needs the phone number question switched on.
+category: Productivity
+trigger:
+  cal_com: { when: booking_event, credential: cal_com, events: BOOKING_NO_SHOW_UPDATED }
+# What a test runs on: a no-show marked, as the trigger gives it.
+sample:
+  event: BOOKING_NO_SHOW_UPDATED
+  at: "2026-12-05T10:20:00.000Z"
+  booking:
+    message: Ana Weber marked as no-show
+    attendees: [{ email: ana@shop.example, noShow: true }]
+    bookingUid: bFJeNb2uX8ANpT3JL5EfXw
+    bookingId: 91
+steps:
+  - name: settings
+    set:
+      # Change these to your own.
+      # Your Twilio number, your name in the text, your booking page, and the time zone times are written in.
+      from: '{{ "+447700900001" }}'
+      business: '{{ "Studio Patel" }}'
+      booking_link: '{{ "https://cal.com/sam/intro-call" }}'
+      time_zone: '{{ "Europe/London" }}'
+      days_ahead: "{{ 7 }}"
+  - name: absent
+    set:
+      emails: "{{ ForAll(Filter(Coalesce(booking.attendees, []) As a, a.noShow = true) As a, Lower(a.email)) }}"
+  - where: "{{ CountRows(steps.absent.emails) > 0 }}"
+  - name: texted
+    table: { name: no_show_texts, action: get, where: { booking_uid: "{{ booking.bookingUid }}" }, limit: 1 }
+  - where: "{{ CountRows(steps.texted) = 0 }}"
+  - name: full
+    cal_com: { action: get_booking, credential: cal_com, uid: "{{ booking.bookingUid }}" }
+    retry: { attempts: 3, wait: 30s }
+  - name: person
+    set:
+      who: "{{ First(Filter(Coalesce(steps.full.attendees, []) As a, Lower(a.email) in steps.absent.emails)) }}"
+  - name: number
+    set:
+      phone: '{{ regex_replace(Coalesce(steps.person.who.phoneNumber, steps.full.bookingFieldsResponses.attendeePhoneNumber, ""), "[^+0-9]", "") }}'
+  - where: '{{ regex_match(steps.number.phone, "^[+][0-9]{8,15}$") }}'
+  - name: free
+    cal_com:
+      action: get_available_slots
+      credential: cal_com
+      event_type_id: "{{ steps.full.eventType.id }}"
+      start: "{{ Text(Now()) }}"
+      end: '{{ Text(add_time(Now(), steps.settings.days_ahead, "days")) }}'
+      time_zone: "{{ steps.settings.time_zone }}"
+    retry: { attempts: 3, wait: 30s }
+    on_error: continue
+  - name: offer
+    set:
+      times: >-
+        {{ ForAll(FirstN(Sort(Flatten(values(Coalesce(steps.free.days, {}))), start), 3) As s,
+           format_time(parse_time(s.start), "%a %d %b, %H:%M", steps.settings.time_zone)) }}
+  - name: sms
+    twilio:
+      action: send_sms
+      credential: twilio
+      to: "{{ steps.number.phone }}"
+      from: "{{ steps.settings.from }}"
+      text: >-
+        {{ "Hi " & Coalesce(regex_replace(steps.person.who.name, " .*$", ""), "there") & ", sorry we missed you today. " &
+           If(CountRows(steps.offer.times) = 0, "Pick a new time that suits you: ",
+             "Next free times: " & Concat(steps.offer.times, Value, "; ") & ". Book one here: ") &
+           steps.settings.booking_link & " - " & steps.settings.business }}
+    retry: { attempts: 3, wait: 1m }
+  - name: noted
+    table: { name: no_show_texts, action: insert, row: { booking_uid: "{{ booking.bookingUid }}", email: "{{ Lower(steps.person.who.email) }}", at: "{{ Text(Now()) }}" } }

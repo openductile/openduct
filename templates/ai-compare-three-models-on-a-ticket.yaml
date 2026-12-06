@@ -1,0 +1,65 @@
+format: 2
+name: Compare three OpenRouter models on the same support ticket and keep the answers in a sheet
+description: >-
+  Before choosing a model for support replies: paste a real ticket and press Run. The same instructions and ticket go
+  to three models through OpenRouter, one after the other, and each answer is added as a row of a Google Sheet - the
+  ticket, the model, its answer, how long it took, its tokens and what it cost at the prices you set - so the team can
+  read them side by side and mark the best. Needs: an AI credential called openrouter, and a Google Sheets sign-in
+  called sheets with a sheet called Comparisons (its first row: When, Ticket, Model, Answer, Seconds, Tokens in, Tokens
+  out, Cost in USD, Best - the last for the team to mark). Change the models, their prices and the instructions to yours.
+category: AI
+trigger: manual
+# What a test runs on: what you give it when you press Run.
+sample:
+  ticket: >-
+    I was charged twice for my November subscription (two charges of 29.00 on the 3rd). I only have one account. Please
+    refund the extra one - and can you make sure it doesn't happen again in December?
+steps:
+  - name: settings
+    set:
+      # Change these to your own: OpenRouter's names, and each model's price per million tokens in and out (USD).
+      spreadsheet: '{{ "your-spreadsheet-id" }}'
+      models: >-
+        {{ [ { model: "openai/gpt-4o-mini", in: 0.15, out: 0.6 },
+             { model: "google/gemini-2.5-flash", in: 0.3, out: 2.5 },
+             { model: "openai/gpt-4.1", in: 2, out: 8 } ] }}
+      instructions: >-
+        {{ "You answer a software company's customers. Be brief, kind and exact. Say what will happen next and when;
+        never promise what only a person can decide." }}
+  - name: answers
+    for_each:
+      items: "{{ steps.settings.models }}"
+      steps:
+        - name: answer
+          ai:
+            credential: openrouter
+            model: "{{ item.model }}"
+            system: "{{ steps.settings.instructions }}"
+            prompt: "{{ ticket }}"
+            max_tokens: 700
+          retry: { attempts: 2, wait: 10s }
+          # One model that fails is a row that says so; the others are still compared.
+          on_error: continue
+        - name: row
+          set:
+            model: "{{ item.model }}"
+            answer: '{{ If(IsBlank(steps.answer.error), steps.answer.text, "(failed: " & steps.answer.error & ")") }}'
+            seconds: "{{ Round(Coalesce(steps.answer.metrics.latency_ms, 0) / 1000, 1) }}"
+            tokens_in: "{{ Coalesce(steps.answer.usage.prompt_tokens, 0) }}"
+            tokens_out: "{{ Coalesce(steps.answer.usage.completion_tokens, 0) }}"
+            cost: >-
+              {{ Round((Coalesce(steps.answer.usage.prompt_tokens, 0) * item.in +
+                 Coalesce(steps.answer.usage.completion_tokens, 0) * item.out) / 1000000, 5) }}
+        - name: keep
+          google_sheets:
+            action: add_row
+            credential: sheets
+            spreadsheet_id: "{{ steps.settings.spreadsheet }}"
+            sheet: Comparisons
+            values: >-
+              {{ [ format_time(Now(), "%Y-%m-%d %H:%M"), Left(ticket, 200), steps.row.model, steps.row.answer,
+                   steps.row.seconds, steps.row.tokens_in, steps.row.tokens_out, steps.row.cost, "" ] }}
+          retry: { attempts: 3, wait: 15s }
+  - name: summary
+    set:
+      compared: '{{ Concat(steps.answers, row.model & ": " & row.seconds & " s, $" & fixed(row.cost, 5), "; ") }}'

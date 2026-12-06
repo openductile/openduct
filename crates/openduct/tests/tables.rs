@@ -62,6 +62,7 @@ fn a_table_made_from_csv_is_written_by_runs_at_once_read_back_and_kept() {
     assert_eq!(again.status, 422, "{}", again.body);
 
     let definition = json!({
+        "format": 2,
         "name": "Score leads",
         "trigger": "manual",
         "steps": [
@@ -69,7 +70,7 @@ fn a_table_made_from_csv_is_written_by_runs_at_once_read_back_and_kept() {
                 "row": { "email": "{{ value.email }}", "score": "{{ value.score }}" } } },
             { "name": "bump", "table": { "name": "leads", "action": "update", "where": { "email": "sam@example.com" },
                 "set": { "score": "{{ row.score + 1 }}" } } },
-            { "name": "runs", "state": { "set": { "runs": "{{ has(state.runs) ? state.runs + 1 : 1 }}" } } },
+            { "name": "runs", "state": { "set": { "runs": "{{ If(Not(IsMissing(state.runs)), (state.runs + 1), 1) }}" } } },
             { "name": "seen", "javascript": { "code": "state.seen = (state.seen || 0) + 1; return state.seen;", "state": true } },
         ],
     });

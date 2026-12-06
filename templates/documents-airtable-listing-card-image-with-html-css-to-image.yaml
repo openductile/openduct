@@ -1,0 +1,64 @@
+format: 2
+name: A branded card image for each new listing in Airtable, made with HTML/CSS to Image
+description: >-
+  When a listing is added to your Airtable listings table - a flat to let, a used car, a product - a card image in your
+  own colours and font is made from it with HTML/CSS to Image: the title, the price with its currency, the place and
+  a short line, on a 1200 x 630 card that fits social posts and link previews. The card is attached to the listing's
+  row, with its address in a field of its own, ready to post or send. A listing with no title waits until it has one.
+  Each card uses one image credit. Nothing is sent to a model. Needs: an Airtable credential called airtable, and an
+  HTML/CSS to Image credential called htmlcsstoimage. The table needs the fields Title, Price, Place, Short line,
+  Card (an attachment field) and Card address (a URL field).
+category: Documents
+trigger:
+  airtable: { when: new_record, credential: airtable, base_id: appQ3n8LmR2vT6wXy, table: Listings }
+# What a test runs on: a row as the trigger gives it.
+sample:
+  id: recL7m2Qa9XyZ01b
+  createdTime: "2026-12-04T09:20:00.000Z"
+  fields: { Title: "Garden flat, Elm Street", Price: 1250, Place: Riverside, Short line: "2 rooms, a garden, 5 minutes from the station" }
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the same base and table as the trigger's, your currency, colours and font.
+      base: '{{ "appQ3n8LmR2vT6wXy" }}'
+      table: '{{ "Listings" }}'
+      currency: '{{ "EUR" }}'
+      brand_colour: '{{ "#0b5fbf" }}'
+      font: '{{ "Inter" }}'
+      brand_name: '{{ "Riverside Homes" }}'
+  - where: "{{ Not(IsBlank(fields.Title)) }}"
+  - name: card
+    set:
+      html: >-
+        {{ "<div class=""card""><div class=""brand"">" & htmlencode(steps.settings.brand_name) & "</div>" &
+        "<h1>" & htmlencode(fields.Title) & "</h1>" &
+        If(IsBlank(fields.Price), "", "<p class=""price"">" & Text(Value(fields.Price), "#,##0") & " " & steps.settings.currency & "</p>") &
+        If(IsBlank(fields.Place), "", "<p class=""place"">" & htmlencode(fields.Place) & "</p>") &
+        If(IsBlank(fields.'Short line'), "", "<p class=""line"">" & htmlencode(Left(fields.'Short line', 140)) & "</p>") &
+        "</div>" }}
+      css: >-
+        {{ ".card { width: 1200px; height: 630px; box-sizing: border-box; padding: 72px; color: #fff; background: " &
+        steps.settings.brand_colour & "; font-family: '" & steps.settings.font & "', sans-serif; }" &
+        " .brand { font-size: 28px; opacity: 0.8; letter-spacing: 2px; text-transform: uppercase; }" &
+        " h1 { font-size: 72px; line-height: 1.1; margin: 48px 0 24px; }" &
+        " .price { font-size: 56px; font-weight: 700; margin: 0; }" &
+        " .place, .line { font-size: 32px; margin: 16px 0 0; }" }}
+  - name: image
+    html_css_to_image:
+      action: create_image
+      credential: htmlcsstoimage
+      html: "{{ steps.card.html }}"
+      css: "{{ steps.card.css }}"
+      google_fonts: "{{ steps.settings.font }}"
+      selector: .card
+      device_scale: 1
+    retry: { attempts: 3, wait: 30s }
+  - name: saved
+    airtable:
+      action: update_record
+      credential: airtable
+      base_id: "{{ steps.settings.base }}"
+      table: "{{ steps.settings.table }}"
+      record_id: "{{ value.id }}"
+      fields: '{{ { Card: [{ url: steps.image.url & ".png" }], "Card address": steps.image.url & ".png" } }}'
+    retry: { attempts: 3, wait: 30s }

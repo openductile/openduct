@@ -1,0 +1,105 @@
+format: 2
+name: Win back a customer whose Stripe payment failed twice, with a message a person approves
+description: >-
+  When a subscription invoice's payment fails for the second time, the customer's history is read from Stripe - how
+  long they have paid, how much, and how many payments did not go through - and a model drafts a short, personal email
+  with the one offer from your list that suits them, and the link to update their card. The draft goes to a person
+  in Slack as a form they can edit; only what they approve is sent. The model sees the plan and the history, never
+  the customer's name or email - those are put in after. Needs: a Stripe credential called stripe (with the
+  invoice.payment_failed event), an AI credential called model, a Slack credential called slack, and a Gmail sign-in
+  called gmail.
+category: Sales
+trigger:
+  stripe: { when: event, credential: stripe, events: invoice.payment_failed }
+# What a test runs on: an event as Stripe sends it.
+sample:
+  id: evt_1QxR2tLkdIwHu7ix
+  type: invoice.payment_failed
+  data:
+    object:
+      id: in_1QxR2pLkdIwHu7ixA9
+      customer: cus_RkP9xT2mZq
+      customer_email: priya@cornerbakery.example
+      customer_name: Priya Shah
+      amount_due: 4900
+      currency: eur
+      attempt_count: 2
+      hosted_invoice_url: https://invoice.stripe.com/i/acct_1Nx/test_YWNjdF8x
+      lines: { data: [{ description: "1 x Team plan (at €49.00 / month)" }] }
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the offers you are willing to make, who approves, and where.
+      offers: '{{ ["no offer - just help them update the card", "pause the subscription for one month", "20% off the next three months", "switch to yearly billing with two months free"] }}'
+      approver_channel: '{{ "#retention" }}'
+      sign_off: '{{ "Sam, at Corner Software" }}'
+  # The second failed attempt: once a customer, not every retry.
+  - where: '{{ And(type = "invoice.payment_failed", data.object.attempt_count = 2) }}'
+  - name: history
+    stripe: { action: list_payments, credential: stripe, customer: "{{ data.object.customer }}" }
+    retry: { attempts: 3, wait: 30s }
+  - name: facts
+    set:
+      paid: '{{ Filter(Coalesce(steps.history, []), status = "succeeded") }}'
+      # Not paid: a card refused, or given up on - this invoice's own attempts included.
+      not_paid: '{{ CountRows(Filter(Coalesce(steps.history, []), Or(status = "requires_payment_method", status = "canceled"))) }}'
+  - name: draft
+    ai:
+      credential: model
+      system: >-
+        You write a short, warm email to a customer whose card payment failed twice. Write {first_name} where their
+        name goes. Thank them for the time they have been a customer, say plainly the payment did not go through, give
+        {update_link} as the way to update the card, and make the one offer from the list that fits their history - or
+        none when they are new or the problem is surely the card. No pressure, no guilt, under 120 words.
+      prompt: >-
+        {{ "Plan: " & Coalesce(First(data.object.lines.data).description, "a subscription") & Char(10) &
+        "Payments made: " & CountRows(steps.facts.paid) & ", in all " & fixed(Sum(steps.facts.paid, amount_received) / 100, 2) & " " & Upper(data.object.currency) & Char(10) &
+        "First payment: " & If(CountRows(steps.facts.paid) = 0, "none", format_time(from_unix(Min(steps.facts.paid, created)), "%B %Y")) & Char(10) &
+        "Payments not made, this one included: " & steps.facts.not_paid & Char(10) &
+        "Offers to choose from: " & Concat(steps.settings.offers, Value, "; ") }}
+      schema:
+        type: object
+        properties:
+          subject: { type: string, maxLength: 120 }
+          message: { type: string, maxLength: 1500 }
+          offer: { type: string }
+        required: [subject, message, offer]
+      max_tokens: 600
+    retry: { attempts: 2, wait: 30s }
+  - name: filled
+    set:
+      message: >-
+        {{ Substitute(Substitute(Coalesce(steps.draft.json.message, ""), "{first_name}", Coalesce(First(Split(data.object.customer_name, " ")), "there")),
+           "{update_link}", data.object.hosted_invoice_url) & Char(10) & Char(10) & steps.settings.sign_off }}
+  - name: ask
+    slack:
+      action: send
+      credential: slack
+      channel: "{{ steps.settings.approver_channel }}"
+      text: >-
+        {{ "A payment failed twice: " & Coalesce(data.object.customer_name, "a customer") & ", " &
+        fixed(data.object.amount_due / 100, 2) & " " & Upper(data.object.currency) & ". Suggested offer: " &
+        Coalesce(steps.draft.json.offer, "none") & ". Read, change and send the email here: " & links.review }}
+    retry: { attempts: 3, wait: 15s }
+  - name: review
+    form:
+      title: '{{ "Email to " & Coalesce(data.object.customer_name, "the customer") }}'
+      description: '{{ "To " & data.object.customer_email & ". Change anything, then choose Send." }}'
+      fields:
+        - { name: subject, label: Subject, type: text, required: true, max_length: 150, default: '{{ Coalesce(steps.draft.json.subject, "About your payment") }}' }
+        - { name: message, label: Message, type: long_text, required: true, max_length: 3000, default: "{{ steps.filled.message }}" }
+        - { name: decision, label: "Send it?", type: dropdown, required: true, options: [Send, "Don't send"], default: Send }
+      timeout: 3d
+      on_timeout: continue
+  - name: send
+    if:
+      when: '{{ steps.review.decision = "Send" }}'
+      then:
+        - name: email
+          gmail:
+            action: send_email
+            credential: gmail
+            to: "{{ data.object.customer_email }}"
+            subject: "{{ steps.review.subject }}"
+            text: "{{ steps.review.message }}"
+          retry: { attempts: 3, wait: 30s }

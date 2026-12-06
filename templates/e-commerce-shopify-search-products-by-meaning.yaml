@@ -1,0 +1,56 @@
+format: 2
+name: Search your Shopify products by meaning - "a warm gift for someone who cooks, under 50"
+description: >-
+  Run it with what a customer is looking for, in their words - "a warm gift for someone who loves cooking" - and,
+  if you like, the most they want to spend. The store's active products are read, each described by its title,
+  type, vendor, tags, description and price, and searched by what they mean, not only by their words; the closest
+  come back ranked with their price, address in the store, picture and score. The products are read and made into
+  vectors on each run and nothing is kept, so no database is needed - it suits catalogues of up to a few thousand
+  products. Needs: a Shopify credential called shopify (with read_products), and an AI credential called model with
+  an embedding model.
+category: E-commerce
+trigger: manual
+# What a test runs on: what you give when you press Run.
+sample:
+  search: a warm gift for someone who likes slow mornings
+  most: 100
+steps:
+  - where: '{{ Len(TrimEnds(Coalesce(search, ""))) > 2 }}'
+  - name: products
+    shopify: { action: list_products, credential: shopify, search: "status:active" }
+    retry: { attempts: 3, wait: 30s }
+  # Each product described in one text - what it is, who makes it, its tags and price - within the price asked.
+  - name: described
+    javascript: |
+      const most = Number(value.most || 0);
+      const text = (s, n) => String(s || "").replace(/\s+/g, " ").trim().slice(0, n);
+      return (steps.products || []).map((p) => {
+        const r = p.priceRangeV2 || {}, lo = (r.minVariantPrice || {}), hi = (r.maxVariantPrice || {});
+        const price = lo.amount === hi.amount ? Number(lo.amount) + " " + (lo.currencyCode || "") : Number(lo.amount) + " to " + Number(hi.amount) + " " + (lo.currencyCode || "");
+        return {
+          source: p.id, position: 0,
+          text: [text(p.title, 200), text(p.productType, 80), p.vendor ? "by " + text(p.vendor, 80) : "", (p.tags || []).length ? "Tags: " + p.tags.join(", ") : "",
+            text(p.description, 1500), "Price: " + price.trim()].map((t) => t.replace(/[.\s]+$/, "")).filter(Boolean).join(". "),
+          metadata: { title: p.title, price: price.trim(), lowest: Number(lo.amount || 0), url: p.onlineStoreUrl || "", picture: (((p.featuredMedia || {}).preview || {}).image || {}).url || "" },
+        };
+      }).filter((p) => !most || p.metadata.lowest <= most).slice(0, 5000);
+  - where: "{{ CountRows(steps.described) > 0 }}"
+  - name: vectors
+    vector_store: { action: add, store: memory, collection: products, embed_with: model, pieces: "{{ steps.described }}" }
+    retry: { attempts: 2, wait: 30s }
+  - name: near
+    vector_store:
+      action: search
+      store: memory
+      collection: products
+      embed_with: model
+      query: "{{ value.search }}"
+      # Change these to your own: how many products to give, and the least score worth showing (0 to 1).
+      top_k: 8
+      min_score: 0.25
+  - name: result
+    javascript: |
+      return {
+        search: value.search, products_read: steps.described.length,
+        found: (steps.near.matches || []).map((m, i) => ({ rank: i + 1, score: Math.round(Number(m.score || 0) * 1000) / 1000, ...m.metadata, lowest: undefined })),
+      };

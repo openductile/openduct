@@ -1,0 +1,162 @@
+format: 2
+name: Watch suppliers' delivery dates in Gmail against your purchase orders and warn about delays
+description: >-
+  Every weekday morning the open purchase orders in your Google Sheet are checked against the suppliers' latest
+  emails about them in Gmail. A model reads each supplier's newest message on the order - with email addresses, phone
+  numbers, quoted text and signatures taken out - and gives the delivery date it confirms, a tracking number, and
+  whether it says there is a delay. The date goes into the sheet. When it is later than the date promised, or an
+  order is past its date with no confirmation, the buyer gets an email - once for each date. The dates are compared
+  here, not by the model. Needs: a Google Sheets credential called sheets, a Gmail credential called gmail (the
+  mailbox suppliers write to), and an AI credential called model.
+category: Operations
+trigger:
+  schedule: { every: week, on: [monday, tuesday, wednesday, thursday, friday], at: "07:30", timezone: Europe/Berlin }
+# What a test runs on: an event as this trigger gives it.
+sample:
+  scheduled_at: "2026-12-03T06:30:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the spreadsheet and its range - PO number, supplier, supplier's email, item,
+      # promised date (2026-12-15), confirmed date, status, buyer's email - and the column confirmed dates go in.
+      spreadsheet: '{{ "1AbCdEfGhIjKlMnOpQrStUvWxYz0123456789abcdef" }}'
+      sheet: '{{ "Open POs" }}'
+      first_row: "{{ 2 }}"
+      confirmed_column: '{{ "F" }}'
+  - name: orders
+    google_sheets: { action: read_rows, credential: sheets, spreadsheet_id: "{{ steps.settings.spreadsheet }}", range: '{{ steps.settings.sheet & "!A" & steps.settings.first_row & ":H" }}' }
+    retry: { attempts: 3, wait: 30s }
+  - name: open
+    javascript:
+      state: true
+      code: |
+        const today = value.scheduled_at.slice(0, 10);
+        const soon = new Date(Date.parse(today) + 45 * 86400000).toISOString().slice(0, 10);
+        const list = (steps.orders || []).map((r, i) => ({
+          row: Number(steps.settings.first_row) + i, po: String(r[0] || "").trim(), supplier: String(r[1] || ""), from: String(r[2] || "").trim(),
+          item: String(r[3] || ""), promised: String(r[4] || "").slice(0, 10), confirmed: String(r[5] || "").slice(0, 10), status: String(r[6] || ""), buyer: String(r[7] || "").trim(),
+        })).filter((o) => o.po && /^[\w.+-]+@[\w-]+(\.[\w-]+)+$/.test(o.from) && /^\d{4}-\d{2}-\d{2}$/.test(o.promised)
+          && !/received|cancel/i.test(o.status) && o.promised <= soon).slice(0, 60);
+        return { list, today, warned: (state && state.warned) || [] };
+  - name: checked
+    for_each:
+      items: "{{ steps.open.list }}"
+      steps:
+        - name: found
+          gmail: { action: find_emails, credential: gmail, q: '{{ "from:" & item.from & " " & Char(34) & item.po & Char(34) & " newer_than:45d" }}' }
+          retry: { attempts: 3, wait: 30s }
+        - name: latest
+          if:
+            when: "{{ CountRows(Coalesce(steps.found, [])) > 0 }}"
+            then:
+              - name: email
+                gmail: { action: read_email, credential: gmail, message_id: "{{ First(steps.found).id }}" }
+                retry: { attempts: 3, wait: 30s }
+              - name: text
+                javascript: |
+                  const b64 = (s) => {
+                    const A = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+                    const bytes = []; let buf = 0, bits = 0;
+                    for (const ch of String(s || "").replace(/[+]/g, "-").replace(/[/]/g, "_")) {
+                      const v = A.indexOf(ch); if (v < 0) continue;
+                      buf = (buf << 6) | v; bits += 6;
+                      if (bits >= 8) { bits -= 8; bytes.push((buf >> bits) & 255); }
+                    }
+                    let out = "", i = 0;
+                    while (i < bytes.length) {
+                      const c = bytes[i++];
+                      if (c < 128) out += String.fromCharCode(c);
+                      else if (c < 224) out += String.fromCharCode(((c & 31) << 6) | (bytes[i++] & 63));
+                      else if (c < 240) out += String.fromCharCode(((c & 15) << 12) | ((bytes[i++] & 63) << 6) | (bytes[i++] & 63));
+                      else { i += 3; out += "?"; }
+                    }
+                    return out;
+                  };
+                  const find = (p) => {
+                    if (!p) return "";
+                    if (p.mimeType === "text/plain" && p.body && p.body.data) return b64(p.body.data);
+                    for (const q of p.parts || []) { const t = find(q); if (t) return t; }
+                    if (p.mimeType === "text/html" && p.body && p.body.data) return b64(p.body.data).replace(/<[^>]+>/g, " ");
+                    return "";
+                  };
+                  const m = steps.email || {};
+                  let lines = (find(m.payload) || m.snippet || "").split(/\r?\n/).map((l) => l.trim()).filter((l) => l && !l.startsWith(">"));
+                  const quoted = lines.findIndex((l) => /^(on .+ wrote:|am .+ schrieb|-----original message|from: )/i.test(l));
+                  if (quoted > 0) lines = lines.slice(0, quoted);
+                  const sig = lines.findIndex((l) => /^(regards|best|kind regards|thanks|thank you|cheers|mit freundlichen|viele grüße|cordialement|--)\b/i.test(l));
+                  if (sig > 0) lines = lines.slice(0, sig);
+                  const sent = Number(m.internalDate || 0);
+                  return {
+                    sent: sent ? new Date(sent).toISOString().slice(0, 10) : "",
+                    // Phone numbers as they are written (+49 30 1234567, 030 1234567, (555) 123-4567, 555-123-4567) - not dates or tracking numbers.
+                    text: lines.join("\n").replace(/[\w.+-]+@[\w-]+(\.[\w-]+)+/g, "[email]")
+                      .replace(/\+\d[\d\s().\/-]{7,}\d|\(\d{3}\)\s?\d{3}[\s.-]\d{4}|\b0\d{2,4}[\s\/-]\d{3,4}[\s-]?\d{0,5}\b|\b\d{3}[\s.-]\d{3}[\s.-]\d{4}\b/g, "[phone]").slice(0, 3000),
+                  };
+              - name: read
+                ai:
+                  credential: model
+                  system: >-
+                    You read a supplier's email about a purchase order and give the delivery date it confirms (as
+                    YYYY-MM-DD, worked out from the email's date when it says "next Tuesday"), a tracking number if it
+                    gives one, and whether it says the order is delayed. No date when the email does not give one.
+                  prompt: '{{ "Purchase order " & item.po & ", promised for " & item.promised & ". The email, sent " & steps.text.sent & ":" & Char(10) & steps.text.text }}'
+                  schema:
+                    type: object
+                    properties:
+                      date: { type: [string, "null"], pattern: "^\\d{4}-\\d{2}-\\d{2}$" }
+                      tracking: { type: [string, "null"], maxLength: 60 }
+                      delayed: { type: boolean }
+                      says: { type: string, maxLength: 240 }
+                    required: [delayed]
+                  temperature: 0
+                  max_tokens: 300
+                retry: { attempts: 2, wait: 30s }
+        - name: verdict
+          set:
+            date: '{{ If(IsMatch(Coalesce(steps.read.json.date, ""), "\d{4}-\d{2}-\d{2}"), steps.read.json.date, "") }}'
+            late_days: '{{ If(IsMatch(Coalesce(steps.read.json.date, ""), "\d{4}-\d{2}-\d{2}"), diff_time(parse_time(steps.read.json.date, "%Y-%m-%d"), parse_time(item.promised, "%Y-%m-%d"), "days"), 0) }}'
+            overdue: '{{ And(item.promised < steps.open.today, IsBlank(Coalesce(steps.read.json.date, ""))) }}'
+        - name: record
+          if:
+            when: '{{ And(Not(IsBlank(steps.verdict.date)), steps.verdict.date <> item.confirmed) }}'
+            then:
+              - name: write_date
+                google_sheets:
+                  action: set_rows
+                  credential: sheets
+                  spreadsheet_id: "{{ steps.settings.spreadsheet }}"
+                  range: '{{ steps.settings.sheet & "!" & steps.settings.confirmed_column & item.row }}'
+                  rows: "{{ [[steps.verdict.date]] }}"
+                retry: { attempts: 3, wait: 30s }
+        - name: warn
+          if:
+            when: >-
+              {{ And(Or(steps.verdict.late_days > 0, steps.verdict.overdue, Coalesce(steps.read.json.delayed, false)), Not(IsBlank(item.buyer)),
+                     Not(item.po & "|" & Coalesce(steps.verdict.date, "none") in steps.open.warned)) }}
+            then:
+              - name: tell
+                gmail:
+                  action: send_email
+                  credential: gmail
+                  to: "{{ item.buyer }}"
+                  subject: '{{ "Delivery " & If(steps.verdict.overdue, "overdue", "later than promised") & ": " & item.po & " from " & item.supplier }}'
+                  text: >-
+                    {{ item.po & " (" & item.supplier & ", " & item.item & ") was promised for " & item.promised & "." & Char(10) &
+                       If(steps.verdict.overdue, "That date has passed and the supplier has not confirmed a delivery date in the last 45 days.",
+                          If(IsBlank(steps.verdict.date), "The supplier's latest email says it is delayed, with no new date.",
+                             "The supplier's latest email confirms " & steps.verdict.date & ", " & steps.verdict.late_days & " days later.")) & Char(10) &
+                       If(IsBlank(steps.read.json.says), "", "What it says, read by a model: " & steps.read.json.says & Char(10)) &
+                       If(IsBlank(steps.read.json.tracking), "", "Tracking: " & steps.read.json.tracking & Char(10)) }}
+                retry: { attempts: 3, wait: 30s }
+              - name: noted
+                set: { key: '{{ item.po & "|" & Coalesce(steps.verdict.date, "none") }}' }
+        # Kept beside the item, so the warning is not sent again for the same date.
+        - name: warned_now
+          set: { key: '{{ Coalesce(steps.noted.key, "") }}' }
+  - name: warned
+    javascript: |
+      const add = (steps.checked || []).map((c) => c.warned_now && c.warned_now.key).filter(Boolean);
+      return [...steps.open.warned, ...add].slice(-2000);
+  - name: remember
+    state:
+      set: { warned: "{{ steps.warned }}" }

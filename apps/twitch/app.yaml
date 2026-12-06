@@ -1,0 +1,122 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Twitch: written by hand from the Twitch API reference (https://dev.twitch.tv/docs/api/reference/, read as markdown
+# 2026-12-04: Get Streams, Get Users, Get Channel Information, Get Broadcaster Subscriptions, Send Chat Message), its
+# guide (pagination with a cursor; refusals as {error, status, message}) and the authentication pages
+# (https://dev.twitch.tv/docs/authentication/getting-tokens-oauth/ and .../validate-tokens/, read 2026-12-04): the
+# authorization code flow at id.twitch.tv with space-separated scopes, the client id and secret in the token form, and
+# the /oauth2/validate answer {client_id, login, user_id, scopes, expires_in}, which takes a Bearer token. Every Helix
+# request carries the token and the Client-Id it was given to. Labels and descriptions are our own words.
+format: 2
+app: twitch
+name: Twitch
+category: social
+description: "A Twitch channel: whether it is live and with what title, its subscribers and their tiers, and messages sent to its chat."
+docs: https://dev.twitch.tv/docs/api/reference/
+hosts: [api.twitch.tv, id.twitch.tv]
+base_url: https://api.twitch.tv/helix
+sign_in:
+  - id: twitch
+    label: Sign in with Twitch (the channel's own account)
+    oauth2:
+      authorize: https://id.twitch.tv/oauth2/authorize
+      token: https://id.twitch.tv/oauth2/token
+      scopes: ["channel:read:subscriptions", "user:write:chat"]
+      after_connect:
+        url: https://id.twitch.tv/oauth2/validate
+        keep:
+          twitch_client_id: value.client_id
+          user_id: value.user_id
+          login: value.login
+    headers:
+      Authorization: "Bearer {{ credential.access_token }}"
+      Client-Id: "{{ credential.twitch_client_id }}"
+error: "type(value) == map && has(value.message) && value.message != '' ? string(value.message) : null"
+default_action: get_stream
+actions:
+  get_stream:
+    label: Is a channel live
+    description: >-
+      Whether a channel is live now (yours when none is named) and, when it is, the stream's title, game, viewers,
+      when it started, a picture of it and the channel's address.
+    method: GET
+    path: /streams
+    query:
+      user_login: "{{ If(IsBlank(input.channel), Blank(), Lower(input.channel)) }}"
+      user_id: "{{ If(IsBlank(input.channel), credential.user_id, Blank()) }}"
+    inputs:
+      - { name: channel, label: "The channel's login name, such as ana_plays (yours when empty)" }
+    result: >-
+      size(value.data) == 0 ? {'live': false} : {'live': true, 'id': value.data[0].id, 'title': value.data[0].title,
+        'game_name': value.data[0].game_name, 'viewer_count': value.data[0].viewer_count,
+        'started_at': value.data[0].started_at, 'user_name': value.data[0].user_name, 'user_login': value.data[0].user_login,
+        'thumbnail_url': value.data[0].thumbnail_url.replace('{width}', '1280').replace('{height}', '720'),
+        'link': 'https://www.twitch.tv/' + value.data[0].user_login}
+    output: { live: boolean, id: text, title: text, game_name: text, viewer_count: number, started_at: text, user_name: text, user_login: text, thumbnail_url: text, link: text }
+  get_user:
+    label: Get a Twitch user
+    description: "A user by login name (yourself when empty): their id, display name, description and when the account was made."
+    method: GET
+    path: /users
+    query: { login: "{{ If(IsBlank(input.login), Blank(), Lower(input.login)) }}" }
+    inputs:
+      - { name: login, label: "Their login name (yours when empty)" }
+    result: "size(value.data) == 0 ? null : value.data[0]"
+    output: { id: text, login: text, display_name: text, broadcaster_type: text, description: text, profile_image_url: text, created_at: text }
+  list_subscribers:
+    label: List my subscribers
+    description: >-
+      Everyone who subscribes to your channel (an affiliate or partner channel), each with their name, tier (1000,
+      2000 or 3000) and whether it was a gift and from whom; every page.
+    method: GET
+    path: /subscriptions
+    query: { broadcaster_id: "{{ credential.user_id }}", first: "100" }
+    items: value.data
+    next: "has(value.pagination) && has(value.pagination.cursor) && size(value.data) > 0 ? {'after': value.pagination.cursor} : null"
+    max_pages: 50
+    output: &subscriber { user_id: text, user_login: text, user_name: text, tier: text, plan_name: text, is_gift: boolean, gifter_name: text }
+  send_chat_message:
+    label: Send a chat message
+    description: >-
+      A message (up to 500 characters; longer is cut) in your channel's chat, or in another channel's, sent as you;
+      a message Twitch drops (slow mode, followers only, a duplicate) is refused with its reason.
+    write: true
+    method: POST
+    path: /chat/messages
+    inputs:
+      - { name: message, label: "What it says (up to 500 characters)", required: true }
+      - { name: channel_id, label: "Another channel's id (yours when empty)" }
+    send:
+      broadcaster_id: "{{ Coalesce(input.channel_id, credential.user_id) }}"
+      sender_id: "{{ credential.user_id }}"
+      message: "{{ Left(input.message, 500) }}"
+    error: >-
+      type(value) == map && has(value.data) && size(value.data) > 0 && !value.data[0].is_sent
+      ? 'not sent: ' + (has(value.data[0].drop_reason.message) ? value.data[0].drop_reason.message : value.data[0].drop_reason.code)
+      : (type(value) == map && has(value.message) ? string(value.message) : null)
+    result: value.data[0]
+    output: { message_id: text, is_sent: boolean }
+triggers:
+  went_live:
+    label: I went live
+    description: "Each time your channel goes live (asked every 2 minutes), with the stream's title, game and the channel's address."
+    poll:
+      method: GET
+      path: /streams
+      query: { user_id: "{{ credential.user_id }}" }
+      items: value.data
+      id: item.id
+      event: >-
+        {'id': item.id, 'title': item.title, 'game_name': item.game_name, 'started_at': item.started_at,
+         'user_name': item.user_name, 'user_login': item.user_login, 'viewer_count': item.viewer_count,
+         'thumbnail_url': item.thumbnail_url.replace('{width}', '1280').replace('{height}', '720'),
+         'link': 'https://www.twitch.tv/' + item.user_login}
+      every: 2m
+  new_subscriber:
+    label: A new subscriber
+    description: "Each new subscriber to your channel, or one whose tier changed (asked every 10 minutes), with their name, tier and gift."
+    poll:
+      action: list_subscribers
+      id: item.user_id
+      version: item.tier
+      every: 10m

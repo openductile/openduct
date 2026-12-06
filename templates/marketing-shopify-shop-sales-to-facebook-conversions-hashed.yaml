@@ -1,0 +1,80 @@
+format: 2
+name: Send offline sales to Facebook Conversions with hashed emails
+description: >-
+  Each sale rung up at your shop's till with Shopify POS is sent to your Meta pixel as a Purchase - its amount,
+  currency, time and order number - so your Facebook and Instagram ads are measured on the sales they bring into the
+  shop, not only online. The customer's email, phone, name, city, postal code and country are normalised and SHA-256
+  hashed in the step before anything leaves; Meta matches them to its accounts without seeing them. Only customers who
+  agreed to your marketing are sent, unless you change that, and online orders are left to your pixel (they can be
+  sent too, as website sales). Each order is sent with its own event id, so a second delivery is counted once. Nothing
+  is sent to a model. Needs: a Shopify credential called shopify and a Facebook Conversions credential called
+  conversions (the access token from Events Manager and the pixel's id).
+category: Marketing
+trigger:
+  shopify: { when: order_paid, credential: shopify }
+# What a test runs on: an order as Shopify sends it.
+sample:
+  id: 5891204571234
+  name: "#1442"
+  source_name: pos
+  location_id: 72015429876
+  email: " Sam.Okafor@Example.com "
+  phone: null
+  created_at: "2026-12-04T09:12:44+00:00"
+  currency: eur
+  total_price: "159.00"
+  buyer_accepts_marketing: true
+  customer: { id: 7012345678901, first_name: Sam, last_name: Okafor, email: sam.okafor@example.com, phone: "+4915100000000" }
+  billing_address: { city: Hamburg, zip: "20095", country_code: DE }
+  line_items:
+    - { sku: LAMP-OAK-01, title: Oak table lamp, quantity: 1, price: "129.00" }
+    - { sku: SHADE-LIN-30, title: Linen shade 30 cm, quantity: 1, price: "30.00" }
+steps:
+  - name: settings
+    set:
+      # Change these to your own: false to send online orders too (as website sales), false to send customers who did
+      # not agree to marketing (only when your privacy notice allows it), and a Test Events code while you try it out.
+      shop_sales_only: '{{ true }}'
+      consented_only: '{{ true }}'
+      test_event_code: '{{ "" }}'
+  - name: wanted
+    where: >-
+      {{ And(Or(Not(steps.settings.shop_sales_only), value.source_name = "pos"),
+      Or(Not(steps.settings.consented_only), Coalesce(value.buyer_accepts_marketing, false)),
+      Or(Not(IsBlank(value.email)), Not(IsBlank(value.customer.email)), Not(IsBlank(value.phone)), Not(IsBlank(value.customer.phone)))) }}
+  # Only the fields the pixel needs go on: who (to be hashed), how much, when and which order.
+  - name: picked
+    set:
+      email: '{{ lower(trim(Coalesce(value.email, value.customer.email, ""))) }}'
+      phone: '{{ Coalesce(value.phone, value.customer.phone, "") }}'
+      first_name: '{{ Coalesce(value.customer.first_name, "") }}'
+      last_name: '{{ Coalesce(value.customer.last_name, "") }}'
+      city: '{{ Coalesce(value.billing_address.city, "") }}'
+      zip: '{{ Coalesce(value.billing_address.zip, "") }}'
+      country: '{{ lower(Coalesce(value.billing_address.country_code, "")) }}'
+      value: '{{ Value(value.total_price) }}'
+      currency: '{{ upper(value.currency) }}'
+      event_time: '{{ value.created_at }}'
+      skus: '{{ ForAll(Filter(value.line_items, Not(IsBlank(sku))) As l, l.sku) }}'
+  - name: purchase
+    facebook_conversions:
+      action: send_event
+      credential: conversions
+      event_name: Purchase
+      action_source: '{{ If(value.source_name = "pos", "physical_store", "website") }}'
+      event_time: "{{ steps.picked.event_time }}"
+      event_id: '{{ "shopify-" & value.id }}'
+      email: "{{ steps.picked.email }}"
+      phone: "{{ steps.picked.phone }}"
+      first_name: "{{ steps.picked.first_name }}"
+      last_name: "{{ steps.picked.last_name }}"
+      city: "{{ steps.picked.city }}"
+      zip: "{{ steps.picked.zip }}"
+      country: "{{ steps.picked.country }}"
+      external_id: '{{ If(IsBlank(value.customer.id), "", "shopify-customer-" & value.customer.id) }}'
+      value: "{{ steps.picked.value }}"
+      currency: "{{ steps.picked.currency }}"
+      order_id: "{{ value.name }}"
+      content_ids: "{{ steps.picked.skus }}"
+      test_event_code: "{{ steps.settings.test_event_code }}"
+    retry: { attempts: 3, wait: 30s }

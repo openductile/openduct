@@ -1,0 +1,77 @@
+format: 2
+name: Page on-call when Checkmk reports a host down
+description: >-
+  When Checkmk notifies that a host is DOWN, PagerDuty opens an incident with the host's name, its address and what
+  the host check said ("db-2 is DOWN: CRIT - 10.0.4.12: rta nan, lost 100%"), so whoever is on call is paged by the
+  escalation policy they already have. When Checkmk notifies that the host is UP again, the incident is resolved. One
+  host down is one incident however many notifications Checkmk sends; services, acknowledgements and downtimes are
+  left to Checkmk. Nothing is sent to a model. Needs: a small notification script in Checkmk (shown at the top of the
+  steps) and a notification rule for host events that uses it, with the workflow's address and ?token=<the
+  workflow's token> as its first parameter; and a PagerDuty credential called pagerduty, with your service's Events
+  API v2 integration key below.
+category: Engineering
+trigger:
+  # Left empty here: each workflow made from the template is given a token of its own.
+  webhook: { token: "" }
+# What a test runs on: the notification's NOTIFY_ variables, as the script sends them.
+sample:
+  WHAT: HOST
+  NOTIFICATIONTYPE: PROBLEM
+  OMD_SITE: main
+  HOSTNAME: db-2
+  HOSTALIAS: Orders database
+  HOSTADDRESS: 10.0.4.12
+  HOSTSTATE: DOWN
+  HOSTOUTPUT: "CRIT - 10.0.4.12: rta nan, lost 100%"
+  LONGDATETIME: Fri Dec 4 08:02:11 UTC 2026
+# The script, as ~/local/share/check_mk/notifications/openduct (chmod +x) on the Checkmk site:
+#   #!/usr/bin/env python3
+#   # Send to an OpenDuct workflow
+#   import json, os, urllib.request
+#   body = {k[7:]: v for k, v in os.environ.items() if k.startswith("NOTIFY_") and not k.startswith("NOTIFY_PARAMETER")}
+#   request = urllib.request.Request(os.environ["NOTIFY_PARAMETER_1"], json.dumps(body).encode(),
+#                                    {"Content-Type": "application/json"})
+#   urllib.request.urlopen(request, timeout=20)
+steps:
+  - name: settings
+    set:
+      # Change this to your own: the service's Events API v2 integration key.
+      routing_key: '{{ "R0ut1ngKeyOfYourServiceGoesHere0" }}'
+  - where: '{{ And(WHAT = "HOST", Not(IsBlank(HOSTNAME))) }}'
+  - name: host
+    set:
+      key: '{{ "checkmk-" & Coalesce(OMD_SITE, "site") & "-" & HOSTNAME }}'
+      summary: '{{ HOSTNAME & " is DOWN: " & Coalesce(HOSTOUTPUT, "no output") }}'
+  - name: action
+    switch:
+      cases:
+        - label: down
+          when: '{{ And(NOTIFICATIONTYPE = "PROBLEM", HOSTSTATE = "DOWN") }}'
+          steps:
+          - name: paged
+            pagerduty:
+              action: send_alert
+              credential: pagerduty
+              routing_key: "{{ steps.settings.routing_key }}"
+              event_action: trigger
+              dedup_key: "{{ steps.host.key }}"
+              summary: "{{ Left(steps.host.summary, 1000) }}"
+              severity: critical
+              source: '{{ HOSTNAME & If(IsBlank(HOSTADDRESS), "", " (" & HOSTADDRESS & ")") }}'
+              component: '{{ Coalesce(HOSTALIAS, HOSTNAME) }}'
+              class: host down
+              details: >-
+                {{ { host: HOSTNAME, alias: Coalesce(HOSTALIAS, ""), address: Coalesce(HOSTADDRESS, ""),
+                output: Coalesce(HOSTOUTPUT, ""), site: Coalesce(OMD_SITE, ""), at: Coalesce(LONGDATETIME, "") } }}
+            retry: { attempts: 3, wait: 30s }
+        - label: up_again
+          when: '{{ And(NOTIFICATIONTYPE = "RECOVERY", HOSTSTATE = "UP") }}'
+          steps:
+          - name: resolved
+            pagerduty:
+              action: send_alert
+              credential: pagerduty
+              routing_key: "{{ steps.settings.routing_key }}"
+              event_action: resolve
+              dedup_key: "{{ steps.host.key }}"
+            retry: { attempts: 3, wait: 30s }

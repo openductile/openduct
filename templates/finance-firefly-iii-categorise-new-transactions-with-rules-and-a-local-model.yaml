@@ -1,0 +1,91 @@
+format: 2
+name: Categorise new Firefly III transactions with your rules and a model on your own server
+description: >-
+  Every morning the expenses Firefly III received over the last week without a category are sorted for you. Your own
+  rules go first - words in the description such as "market" or "lidl" mean Groceries, "fuel" or "petrol" mean Fuel -
+  and only what no rule knows is asked of a model you run yourself (Ollama or any server that speaks the OpenAI API),
+  which may answer only with one of your categories, or that it is not sure. Each transaction gets its category in
+  Firefly III, so your budgets and reports fill in without the evening of sorting; the ones neither rules nor model
+  could place get the tag "review" and wait for you, and are not asked again. Firefly III's own rules are not run
+  again on the change. Only a transaction's description, with long numbers, emails and account numbers hidden, goes
+  to the model - never amounts, accounts or dates. Needs: a Firefly III credential called firefly (its address and a
+  personal access token), and an AI credential called local_model (your own model server's address).
+category: Finance
+trigger:
+  schedule: { every: day, at: "06:00", timezone: Europe/Berlin }
+# What a test runs on: an event as this trigger gives it.
+sample:
+  scheduled_at: "2026-12-04T05:00:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: your rules (a pattern in the description, and the category it means), the
+      # categories the model may choose from, and how many days back to look.
+      rules: >-
+        {{ [{pattern: "(?i)grocer|market|supermarkt|lidl|aldi|rewe|edeka", category: "Groceries"},
+            {pattern: "(?i)fuel|petrol|gas station|tankstelle|aral|esso", category: "Fuel"},
+            {pattern: "(?i)stadtwerke|electric|energie|water", category: "Utilities"}] }}
+      categories: '{{ ["Groceries", "Fuel", "Utilities", "Eating out", "Transport", "Shopping", "Health", "Subscriptions", "Home"] }}'
+      days: "{{ 7 }}"
+      review_tag: '{{ "review" }}'
+  - name: uncategorised
+    firefly_iii:
+      action: search_transactions
+      credential: firefly
+      query: '{{ "has_no_category:true type:withdrawal date_after:" & format_time(add_time(Now(), -1 * steps.settings.days, "days"), "%Y-%m-%d") }}'
+    retry: { attempts: 3, wait: 30s }
+  - name: transactions
+    for_each:
+      items: "{{ Coalesce(steps.uncategorised, []) }}"
+      steps:
+        - name: split
+          set:
+            journal_id: "{{ First(item.attributes.transactions).transaction_journal_id }}"
+            description: '{{ coalesce(First(item.attributes.transactions).description, "") }}'
+            tags: "{{ coalesce(First(item.attributes.transactions).tags, []) }}"
+        # One waiting for you is left alone.
+        - where: "{{ Not(steps.settings.review_tag in steps.split.tags) }}"
+        - name: by_rule
+          set:
+            category: "{{ find(steps.settings.rules, r -> regex_match(steps.split.description, r.pattern)).category }}"
+        - name: by_model
+          if:
+            when: "{{ IsBlank(steps.by_rule.category) }}"
+            then:
+              # Long numbers (cards, references), email addresses and IBANs are hidden before the model reads it.
+              - name: masked
+                set:
+                  text: >-
+                    {{ Left(regex_replace(regex_replace(regex_replace(steps.split.description,
+                       "[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+[.][A-Za-z]{2,}", "[email]"),
+                       "\b[A-Z]{2}[0-9]{2}(?:[ ]?[A-Z0-9]{4}){2,7}[ ]?[A-Z0-9]{1,4}\b", "[account]"),
+                       "[0-9][0-9 ./-]{3,}[0-9]", "[number]"), 300) }}
+              - name: suggested
+                ai:
+                  credential: local_model
+                  system: >-
+                    You sort bank card and account payments into a household's spending categories. Answer with exactly
+                    one category from the list given, or "unsure" when the description does not make it clear.
+                  prompt: '{{ "Categories: " & join(steps.settings.categories, ", ") & Char(10) & "Payment description: " & steps.masked.text }}'
+                  schema:
+                    type: object
+                    properties:
+                      category: { type: string }
+                    required: [category]
+                  max_tokens: 30
+                retry: { attempts: 2, wait: 15s }
+                on_error: continue
+        - name: chosen
+          set:
+            category: >-
+              {{ If(Not(IsBlank(steps.by_rule.category)), steps.by_rule.category,
+                   find(steps.settings.categories, c -> lower(c) = lower(trim(coalesce(steps.suggested.json.category, ""))))) }}
+        - name: updated
+          firefly_iii:
+            action: update_transaction
+            credential: firefly
+            transaction_id: "{{ item.id }}"
+            journal_id: "{{ steps.split.journal_id }}"
+            category_name: "{{ steps.chosen.category }}"
+            tags: "{{ If(IsBlank(steps.chosen.category), Flatten([steps.split.tags, [steps.settings.review_tag]]), Blank()) }}"
+          retry: { attempts: 3, wait: 30s }

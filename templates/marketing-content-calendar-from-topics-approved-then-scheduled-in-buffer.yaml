@@ -1,0 +1,145 @@
+format: 2
+name: Plan a content calendar from a topic list, for approval
+description: >-
+  Type the topics you want to post about - one a line, up to 20 - pick a start day, and a model drafts a short post
+  for each in your tone, one a day from that day. The plan goes into your Notion content calendar, each post on its
+  day as Waiting for approval, so it can be read and edited where the team already plans. Someone then approves or
+  rejects it in OpenDuct (the run waits under Runs, with the whole plan shown): approved, each post is scheduled in
+  Buffer on its channel at the hour you set - with the text as it is in Notion then, so edits made there count - and
+  marked Scheduled (a post left empty in Notion is passed over); rejected, the posts are marked Not approved and
+  nothing is scheduled. Only the topics and the
+  notes on tone go to the model. Needs: an AI credential called model, a Notion credential called notion that may
+  edit the calendar database (properties Name as the title, Date as a date, Channel as text, Status as a status
+  with Waiting for approval, Scheduled and Not approved, and Post as text), and a Buffer credential called buffer.
+category: Marketing
+trigger:
+  form:
+    title: Plan the next posts
+    description: One topic a line. A post is drafted for each, one a day from the start day, for approval.
+    fields:
+      - { name: topics, label: Topics, type: long_text, required: true, max_length: 3000, placeholder: "Winter loaves are back\nHow our sourdough starter is fed" }
+      - { name: start, label: First post on, type: date, required: true }
+      - { name: notes, label: "Anything to keep in mind (an offer, a date, the tone)", type: long_text, max_length: 1000 }
+    thanks: Thank you - the plan is in the content calendar in Notion, waiting for approval.
+# What a test runs on: an answer as the form gives it.
+sample:
+  topics: |-
+    Winter loaves are back from Monday
+    How our sourdough starter is fed every morning
+    Saturday market stall at the harbour
+  start: "2026-12-07"
+  notes: Warm and short. Mention the pre-order link only on the first post.
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the Notion calendar database, the Buffer channel and its name, the hour posts go
+      # out, your time zone, and the tone.
+      database_id: '{{ "1f0a2b3c4d5e4f60a1b2c3d4e5f6a7b8" }}'
+      channel_id: '{{ "65f0aa11bb22cc33dd44ee66" }}'
+      channel_name: '{{ "LinkedIn" }}'
+      hour: '{{ "09:00" }}'
+      timezone: '{{ "Europe/London" }}'
+      tone: '{{ "A small family bakery: friendly, plain words, no hashtags beyond two, at most 600 characters." }}'
+  # Each topic on its day: the first on the start day, then one a day.
+  - name: plan
+    set:
+      topics: '{{ FirstN(Filter(ForAll(Split(topics, Char(10)) As t, Trim(t)) As t, Len(t) > 2), 20) }}'
+  - where: "{{ CountRows(steps.plan.topics) > 0 }}"
+  - name: days
+    set:
+      dates: >-
+        {{ map(sequence(CountRows(steps.plan.topics)), i -> format_time(add_time(parse_time(start, "%Y-%m-%d"), i - 1, "days"), "%Y-%m-%d")) }}
+  - name: drafts
+    ai:
+      credential: model
+      system: >-
+        {{ "You write social media posts for " & steps.settings.channel_name & ". " & steps.settings.tone &
+        " Write one post for each topic, in the order given, each standing on its own." }}
+      prompt: >-
+        {{ "Topics, one a line:" & Char(10) & Concat(steps.plan.topics, Value, Char(10)) &
+        If(IsBlank(notes), "", Char(10) & Char(10) & "Keep in mind: " & notes) }}
+      schema:
+        type: object
+        properties:
+          posts:
+            type: array
+            items:
+              type: object
+              properties: { topic: { type: string }, text: { type: string, maxLength: 1500 } }
+              required: [topic, text]
+        required: [posts]
+  # Each topic with its day and its draft.
+  - name: posts
+    javascript: |
+      const drafts = ((steps.drafts.json || {}).posts) || [];
+      return { list: steps.plan.topics.map((topic, i) => ({
+        topic, day: steps.days.dates[i], text: String((drafts[i] || {}).text || "").slice(0, 2000) })) };
+  - name: calendar
+    for_each:
+      items: "{{ steps.posts.list }}"
+      steps:
+        - name: page
+          notion:
+            action: add_page
+            credential: notion
+            database_id: "{{ steps.settings.database_id }}"
+            properties: >-
+              {{ { Name: { title: [{ text: { content: item.topic } }] }, Date: { date: { start: item.day } },
+              Channel: { rich_text: [{ text: { content: steps.settings.channel_name } }] },
+              Status: { status: { name: "Waiting for approval" } },
+              Post: { rich_text: If(IsBlank(item.text), [], [{ text: { content: item.text } }]) } } }}
+          retry: { attempts: 3, wait: 30s }
+        - name: planned
+          set:
+            line: '{{ item.day & " - " & item.topic }}'
+            page_id: "{{ steps.page.id }}"
+            day: "{{ item.day }}"
+  - name: decide
+    approval:
+      title: '{{ "Schedule " & CountRows(steps.plan.topics) & " posts on " & steps.settings.channel_name & " from " & start & "?" }}'
+      description: >-
+        {{ "The posts are in the Notion content calendar, Waiting for approval - edit them there first if needed:" &
+        Char(10) & Concat(steps.calendar, planned.line, Char(10)) & Char(10) &
+        "Approved, each is scheduled in Buffer at " & steps.settings.hour & " on its day, with its text as it is in Notion." }}
+      approve: Schedule them
+      reject: Do not post these
+      comment: true
+      timeout: 7d
+      on_timeout: continue
+  - name: outcome
+    for_each:
+      items: "{{ steps.calendar }}"
+      steps:
+        - name: go
+          if:
+            when: "{{ steps.decide.approved }}"
+            then:
+              # The text as it is in Notion now, edits included.
+              - name: current
+                notion: { action: get_page, credential: notion, page_id: "{{ item.planned.page_id }}" }
+                retry: { attempts: 3, wait: 30s }
+              - name: post_text
+                set:
+                  text: '{{ Trim(Concat(Coalesce(steps.current.properties.Post.rich_text, []), plain_text, "")) }}'
+              # A post left empty in Notion stays there, Waiting for approval, and is not scheduled.
+              - name: has_text
+                if:
+                  when: "{{ Len(steps.post_text.text) > 0 }}"
+                  then:
+                    - name: scheduled
+                      buffer:
+                        action: create_post
+                        credential: buffer
+                        channel_id: "{{ steps.settings.channel_id }}"
+                        text: "{{ steps.post_text.text }}"
+                        mode: customScheduled
+                        due_at: >-
+                          {{ format_time(parse_time(item.planned.day & " " & steps.settings.hour, "%Y-%m-%d %H:%M", steps.settings.timezone), "%Y-%m-%dT%H:%M:%SZ") }}
+                      retry: { attempts: 3, wait: 30s }
+                    - name: marked
+                      notion: { action: update_page, credential: notion, page_id: "{{ item.planned.page_id }}", properties: '{{ { Status: { status: { name: "Scheduled" } } } }}' }
+                      retry: { attempts: 3, wait: 30s }
+            else:
+              - name: not_approved
+                notion: { action: update_page, credential: notion, page_id: "{{ item.planned.page_id }}", properties: '{{ { Status: { status: { name: "Not approved" } } } }}' }
+                retry: { attempts: 3, wait: 30s }

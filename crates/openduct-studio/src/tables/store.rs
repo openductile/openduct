@@ -161,6 +161,16 @@ fn now_ms() -> i64 {
 }
 
 impl Store {
+    /// Forgets every table, row and state it holds: their records were taken from the topic (keeping turned off).
+    pub(crate) async fn forget_all(&self) {
+        let mut inner = self.inner.lock().await;
+        inner.defs.clear();
+        inner.tables.clear();
+        inner.bytes.clear();
+        inner.states.clear();
+        inner.turns.clear();
+    }
+
     /// The store on the broker at `broker`: its topic made if it is not there, and read.
     pub(crate) async fn open(broker: &str) -> Result<Self, String> {
         let store = Self {

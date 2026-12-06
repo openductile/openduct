@@ -1,0 +1,311 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# ContentStudio: hosts, paths and fields from ContentStudio's own API description, https://api.contentstudio.io/api-docs.json
+# (ContentStudio API v1 1.0.0, fetched 2026-11-28; under the "ContentStudio API License", the vendor's terms, which
+# is not an open licence, so the labels and descriptions here are our own words). Written by hand from it.
+format: 2
+app: contentstudio
+name: ContentStudio
+category: social
+description: Social media posts in ContentStudio - writing, scheduling and approving them across a workspace's accounts, with its campaigns, labels and media.
+docs: https://api.contentstudio.io/
+hosts: [api.contentstudio.io]
+base_url: https://api.contentstudio.io/api/v1
+sign_in:
+  - id: contentstudio
+    label: An API key
+    fields:
+      - { name: api_key, label: "The API key, starting cs_ (ContentStudio: Settings, API Keys)", secret: true }
+    headers: { X-API-Key: '{{ credential.api_key }}' }
+# A refusal is {status: false, message}, with the fields at fault under errors.
+error: "status < 400 ? null : (type(value) != map || !has(value.message) ? null : string(value.message) + (has(value.errors) && type(value.errors) == map && size(value.errors) > 0 ? ': ' + value.errors.map(k, string(value.errors[k][0])).join(' ') : ''))"
+actions:
+  get_me:
+    label: Look up the key's user
+    description: Whose key this is - their name, email and how they like dates shown; a quick check that the key works.
+    method: GET
+    path: /me
+    result: value.data
+    output: { id: text, firstname: text, lastname: text, full_name: text, username: text, email: text, phone_no: text, image: text, state: text, date_format: text, time_format: text, created_at: text }
+  list_workspaces:
+    label: List workspaces
+    description: The workspaces the user belongs to, each with its time zone.
+    method: GET
+    path: /workspaces
+    query: { per_page: "100" }
+    items: value.data
+    next: "has(value.last_page) && int(value.current_page) < int(value.last_page) ? {'page': int(value.current_page) + 1} : null"
+    output: { id: text, name: text, slug: text, timezone: text, logo: text, created_at: text, company_name: text, policy: record, on_hold: boolean }
+  list_accounts:
+    label: List social accounts
+    description: The social accounts connected to a workspace - all of them, or those of some platforms or with a name.
+    method: GET
+    path: '/workspaces/{{ input.workspace_id }}/accounts'
+    inputs:
+      - { name: workspace_id, label: "The workspace's id", required: true }
+      - { name: platform, label: "Only these platforms, separated by commas, such as facebook,instagram,linkedin" }
+      - { name: search, label: "Only accounts with this in their name" }
+    query: { platform: '{{ input.platform }}', search: '{{ input.search }}', per_page: "100" }
+    items: value.data
+    next: "has(value.last_page) && int(value.current_page) < int(value.last_page) ? {'page': int(value.current_page) + 1} : null"
+    output: { id: text, platform: text, account_name: text, profile_picture: text, status: text, connected_at: text, expires_at: text }
+  list_posts:
+    label: List posts
+    description: A workspace's posts - or those of one status, such as scheduled or published, or of a span of days.
+    method: GET
+    path: '/workspaces/{{ input.workspace_id }}/posts'
+    inputs:
+      - { name: workspace_id, label: "The workspace's id", required: true }
+      - { name: status, label: "Only: draft, scheduled, published, failed, rejected or under_review" }
+      - { name: date_from, label: "From this day, as 2026-11-01" }
+      - { name: date_to, label: "To this day" }
+    query: { "status[]": '{{ input.status }}', date_from: '{{ input.date_from }}', date_to: '{{ input.date_to }}', per_page: "100" }
+    items: value.data
+    next: "has(value.last_page) && int(value.current_page) < int(value.last_page) ? {'page': int(value.current_page) + 1} : null"
+    max_pages: 20
+    output: { id: text, workspace_id: text, status: text, post_url: text, post_type: text, common: record, platform_overrides: record, accounts: list, scheduling: record, created_at: text, updated_at: text, created_by: text, content_category_id: text, labels: list, campaign: record, first_comment: record }
+  get_post:
+    label: Look up a post
+    description: One post with its text, the accounts it goes to and how each fared, and when it is scheduled.
+    method: GET
+    path: '/workspaces/{{ input.workspace_id }}/posts/{{ input.post_id }}'
+    inputs:
+      - { name: workspace_id, label: "The workspace's id", required: true }
+      - { name: post_id, label: "The post's id", required: true }
+    result: value.data
+    output: { id: text, workspace_id: text, status: text, post_url: text, post_type: text, common: record, platform_overrides: record, accounts: list, scheduling: record, created_at: text, updated_at: text, created_by: text, content_category_id: text, labels: list, campaign: record, first_comment: record }
+  create_post:
+    label: Create a post
+    description: A post for one or several of the workspace's social accounts - scheduled for a time, put in the queue, or kept as a draft - with pictures or a video by their web addresses.
+    write: true
+    method: POST
+    path: '/workspaces/{{ input.workspace_id }}/posts'
+    inputs:
+      - { name: workspace_id, label: "The workspace's id", required: true }
+      - { name: text, label: "The post's text", required: true }
+      - { name: accounts, label: "The ids of the social accounts it goes to", kind: list }
+      - { name: publish_type, label: "scheduled, draft, queued or content_category", required: true }
+      - { name: scheduled_at, label: "For scheduled: when, as 2026-12-10 15:30:00" }
+      - { name: images, label: "Web addresses of pictures", kind: list }
+      - { name: video, label: "Web address of a video" }
+      - { name: media_ids, label: "Or ids of media in the workspace's library", kind: list }
+      - { name: post_type, label: "Such as feed, reel, story, carousel, video or shorts" }
+      - { name: content_category_id, label: "For content_category: the category's id" }
+    send:
+      content:
+        text: '{{ input.text }}'
+        media: { images: '{{ input.images }}', video: '{{ input.video }}', media_ids: '{{ input.media_ids }}' }
+      accounts: '{{ input.accounts }}'
+      post_type: '{{ input.post_type }}'
+      content_category_id: '{{ input.content_category_id }}'
+      scheduling: { publish_type: '{{ input.publish_type }}', scheduled_at: '{{ input.scheduled_at }}' }
+    result: value.data
+    output: { id: text, post_url: text, warning: text }
+  update_post:
+    label: Change a post
+    description: A post not yet published written again in full - its text, accounts and timing take the place of what was there.
+    write: true
+    method: PUT
+    path: '/workspaces/{{ input.workspace_id }}/posts/{{ input.post_id }}'
+    inputs:
+      - { name: workspace_id, label: "The workspace's id", required: true }
+      - { name: post_id, label: "The post's id", required: true }
+      - { name: text, label: "The post's text", required: true }
+      - { name: accounts, label: "The ids of the social accounts it goes to", kind: list }
+      - { name: publish_type, label: "scheduled, draft, queued or content_category", required: true }
+      - { name: scheduled_at, label: "For scheduled: when, as 2026-12-10 15:30:00" }
+    send:
+      content: { text: '{{ input.text }}' }
+      accounts: '{{ input.accounts }}'
+      scheduling: { publish_type: '{{ input.publish_type }}', scheduled_at: '{{ input.scheduled_at }}' }
+    result: value.data
+    output: { id: text, post_url: text, warning: text }
+  delete_post:
+    label: Delete a post
+    description: A post removed from ContentStudio - and, when asked, taken down from the social accounts it was published to.
+    write: true
+    method: DELETE
+    path: '/workspaces/{{ input.workspace_id }}/posts/{{ input.post_id }}'
+    inputs:
+      - { name: workspace_id, label: "The workspace's id", required: true }
+      - { name: post_id, label: "The post's id", required: true }
+      - { name: delete_from_social, label: "Take it down from the social accounts too", kind: boolean }
+    send: { delete_from_social: '{{ input.delete_from_social }}' }
+    output: { status: boolean, message: text }
+  review_post:
+    label: Approve or reject a post
+    description: A post waiting for review approved or rejected, with a comment if wanted; the key's user must be one of its approvers.
+    write: true
+    method: POST
+    path: '/workspaces/{{ input.workspace_id }}/posts/{{ input.post_id }}/approval'
+    inputs:
+      - { name: workspace_id, label: "The workspace's id", required: true }
+      - { name: post_id, label: "The post's id", required: true }
+      - { name: decision, label: "approve or reject", required: true }
+      - { name: comment, label: A comment }
+    send: { action: '{{ input.decision }}', comment: '{{ input.comment }}' }
+    output: { status: boolean, message: text }
+  list_post_comments:
+    label: List a post's comments
+    description: What the team wrote on a post, comments and internal notes.
+    method: GET
+    path: '/workspaces/{{ input.workspace_id }}/posts/{{ input.post_id }}/comments'
+    inputs:
+      - { name: workspace_id, label: "The workspace's id", required: true }
+      - { name: post_id, label: "The post's id", required: true }
+    query: { per_page: "100" }
+    items: value.data
+    next: "has(value.last_page) && int(value.current_page) < int(value.last_page) ? {'page': int(value.current_page) + 1} : null"
+    output: { id: text, comment: text, is_note: boolean, mentioned_users: list, author: record, created_at: text, updated_at: text }
+  add_post_comment:
+    label: Comment on a post
+    description: A comment for the team on a post, or a note only the team inside sees.
+    write: true
+    method: POST
+    path: '/workspaces/{{ input.workspace_id }}/posts/{{ input.post_id }}/comments'
+    inputs:
+      - { name: workspace_id, label: "The workspace's id", required: true }
+      - { name: post_id, label: "The post's id", required: true }
+      - { name: comment, label: "The comment", required: true }
+      - { name: is_note, label: "An internal note", kind: boolean }
+      - { name: mentioned_users, label: "Ids of team members to mention", kind: list }
+    send: { comment: '{{ input.comment }}', is_note: '{{ input.is_note }}', mentioned_users: '{{ input.mentioned_users }}' }
+    result: value.data
+    output: { id: text, comment: text, is_note: boolean, mentioned_users: list, author: record, created_at: text, updated_at: text }
+  list_campaigns:
+    label: List campaigns
+    description: A workspace's campaigns (the folders posts are kept in), by name.
+    method: GET
+    path: '/workspaces/{{ input.workspace_id }}/campaigns'
+    inputs:
+      - { name: workspace_id, label: "The workspace's id", required: true }
+      - { name: search, label: "Only campaigns with this in their name" }
+    query: { search: '{{ input.search }}', per_page: "100" }
+    items: value.data
+    next: "has(value.last_page) && int(value.current_page) < int(value.last_page) ? {'page': int(value.current_page) + 1} : null"
+    output: { id: text, name: text, color: text }
+  create_campaign:
+    label: Create a campaign
+    description: A new campaign (folder) in a workspace, in one of twenty colors.
+    write: true
+    method: POST
+    path: '/workspaces/{{ input.workspace_id }}/campaigns'
+    inputs:
+      - { name: workspace_id, label: "The workspace's id", required: true }
+      - { name: name, label: Name, required: true }
+      - { name: color, label: "Color: color_1 to color_20", required: true }
+    send: { name: '{{ input.name }}', color: '{{ input.color }}' }
+    result: value.data
+    output: { id: text, name: text, color: text }
+  list_labels:
+    label: List labels
+    description: A workspace's labels, by name.
+    method: GET
+    path: '/workspaces/{{ input.workspace_id }}/labels'
+    inputs:
+      - { name: workspace_id, label: "The workspace's id", required: true }
+      - { name: search, label: "Only labels with this in their name" }
+    query: { search: '{{ input.search }}', per_page: "100" }
+    items: value.data
+    next: "has(value.last_page) && int(value.current_page) < int(value.last_page) ? {'page': int(value.current_page) + 1} : null"
+    output: { id: text, name: text, color: text }
+  create_label:
+    label: Create a label
+    description: A new label in a workspace, in one of twenty colors.
+    write: true
+    method: POST
+    path: '/workspaces/{{ input.workspace_id }}/labels'
+    inputs:
+      - { name: workspace_id, label: "The workspace's id", required: true }
+      - { name: name, label: Name, required: true }
+      - { name: color, label: "Color: color_1 to color_20", required: true }
+    send: { name: '{{ input.name }}', color: '{{ input.color }}' }
+    result: value.data
+    output: { id: text, name: text, color: text }
+  list_content_categories:
+    label: List content categories
+    description: A workspace's content categories, each with its accounts and how many time slots and posts it has.
+    method: GET
+    path: '/workspaces/{{ input.workspace_id }}/content-categories'
+    inputs:
+      - { name: workspace_id, label: "The workspace's id", required: true }
+      - { name: search, label: "Only categories with this in their name" }
+    query: { search: '{{ input.search }}', per_page: "100" }
+    items: value.data
+    next: "has(value.last_page) && int(value.current_page) < int(value.last_page) ? {'page': int(value.current_page) + 1} : null"
+    output: { id: text, name: text, color: text, state: text, accounts: list, slots_count: number, posts_count: number, color_code: text }
+  list_media:
+    label: List media
+    description: The pictures and videos in a workspace's library, newest first, or those of one kind, folder or name.
+    method: GET
+    path: '/workspaces/{{ input.workspace_id }}/media'
+    inputs:
+      - { name: workspace_id, label: "The workspace's id", required: true }
+      - { name: type, label: "Only: images or videos" }
+      - { name: search, label: "Only media with this in their name" }
+      - { name: folder_id, label: "Only in this folder" }
+    query: { type: '{{ input.type }}', search: '{{ input.search }}', folder_id: '{{ input.folder_id }}', sort: recent, per_page: "100" }
+    items: value.data
+    next: "has(value.last_page) && int(value.current_page) < int(value.last_page) ? {'page': int(value.current_page) + 1} : null"
+    max_pages: 20
+    output: { id: text, name: text, url: text, mime_type: text, extension: text, size: number, type: text, folder_id: text, is_processing: boolean, is_ai_generated: boolean, created_at: text, dimensions: record }
+  list_team_members:
+    label: List team members
+    description: The people of a workspace with their roles - for choosing approvers, or whom to mention.
+    method: GET
+    path: '/workspaces/{{ input.workspace_id }}/team-members'
+    inputs:
+      - { name: workspace_id, label: "The workspace's id", required: true }
+      - { name: search, label: "Only members with this in their name or email" }
+    query: { search: '{{ input.search }}', per_page: "100" }
+    items: value.data
+    next: "has(value.last_page) && int(value.current_page) < int(value.last_page) ? {'page': int(value.current_page) + 1} : null"
+    output: { id: text, member_id: text, name: text, email: text, profile_picture: text, role: text, membership: text }
+  get_limits:
+    label: Look up the plan's limits
+    description: What the workspace's plan allows and how much is used - posts, accounts, API credits and the rest - and when the counts start again.
+    method: GET
+    path: '/workspaces/{{ input.workspace_id }}/limits'
+    inputs: [{ name: workspace_id, label: "The workspace's id", required: true }]
+    result: value.data
+    output: { plan: record, limits: list, usage_reset: record }
+  pause_posting:
+    label: Pause posting
+    description: Every post of the workspace still to go out is held, and nothing is published until posting is resumed.
+    write: true
+    method: POST
+    path: '/workspaces/{{ input.workspace_id }}/posting/pause'
+    body: none
+    inputs: [{ name: workspace_id, label: "The workspace's id", required: true }]
+    result: value.data
+    output: { paused: boolean, paused_posts_count: number, paused_at: text, automations_locked: number }
+  resume_posting:
+    label: Resume posting
+    description: The hold on a workspace lifted; held posts whose time is still to come go out as scheduled.
+    write: true
+    method: POST
+    path: '/workspaces/{{ input.workspace_id }}/posting/resume'
+    inputs:
+      - { name: workspace_id, label: "The workspace's id", required: true }
+      - { name: time_type, label: "resume (the default), recurring or custom" }
+    send: { time_type: '{{ input.time_type }}' }
+    result: value.data
+    output: { paused: boolean, time_type: text, posts_released: number, posts_restored: number, posts_left_as_draft: number, resumed_at: text, automations_unlocked: boolean }
+triggers:
+  post_status:
+    label: A post reaching a status
+    description: >-
+      Each post of a workspace that comes to a status - published, failed, under review, scheduled - asked for every
+      five minutes over the posts dated in the last thirty days.
+    inputs:
+      - { name: workspace_id, label: "The workspace's id", required: true }
+      - { name: status, label: "published, failed, under_review, scheduled, draft or rejected", required: true }
+    poll:
+      method: GET
+      path: '/workspaces/{{ input.workspace_id }}/posts'
+      query: { "status[]": '{{ input.status }}', date_from: '{{ If(IsBlank(input.now), Blank(), Mid(Text(DateAdd(DateTimeValue(input.now), -720, "hours")), 1, 10)) }}', per_page: "100" }
+      items: value.data
+      next: "has(value.last_page) && int(value.current_page) < int(value.last_page) ? {'page': int(value.current_page) + 1} : null"
+      max_pages: 20
+      id: "item.id + ':' + item.status"
+      every: 5m

@@ -58,7 +58,8 @@ only what they may. Every request asks for JSON.
 
 ## Tested
 
-Recorded exchanges made from BambooHR's description and reference pages (`tests/`), with made-up data. Not run
-against a live BambooHR account.
+Not run against a live account; tested against recorded exchanges.
 
-Triggers are tested with recorded exchanges (`tests/trigger_*.yaml`); none was run against a live account.
+Recorded exchanges made from BambooHR's description and reference pages (`tests/`), with made-up data.
+
+Triggers are tested with recorded exchanges (`tests/trigger_*.yaml`).

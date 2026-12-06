@@ -1,0 +1,75 @@
+format: 2
+name: Product changes copied into Meilisearch, so your shop's search stays current
+description: >-
+  For a shop whose products live in its own PostgreSQL database and whose search runs on its own Meilisearch: each
+  product added or changed - a new price, an item sold out, a new photo - is copied into the search index within a
+  minute, with its name, description, price, tags, whether it is in stock and its picture, so a customer never finds
+  a product that is gone or misses a new one. A product marked as removed (its deleted_at set) or hidden is taken out
+  of the index. If Meilisearch could not take a change, a note goes to your Slack channel. Nothing is sent to a model.
+  Needs: a PostgreSQL credential called shop-db (one that may read the products table, which needs an updated_at
+  column the shop sets on each change), a Meilisearch credential called meilisearch (the admin key), and a Slack
+  credential called slack.
+category: Engineering
+trigger:
+  postgres: { credential: shop-db, table: products, cursor: updated_at, key: id, every: 1m }
+# What a test runs on: a row as the trigger gives it.
+sample:
+  id: 101
+  sku: LMP-NORD-01
+  name: Nordic desk lamp
+  description: "Oak base, linen shade, warm 2700K bulb included."
+  price: "69.00"
+  tags: "lighting, desk, oak"
+  stock: 14
+  image_url: https://shop.lumen.example/img/lmp-nord-01.jpg
+  visible: true
+  deleted_at: null
+  updated_at: "2026-12-04T10:00:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the index, and the Slack channel told when a change fails.
+      index: '{{ "products" }}'
+      channel: '{{ "#shop-tech" }}'
+  - name: change
+    if:
+      when: '{{ Or(Not(IsBlank(deleted_at)), visible = false) }}'
+      then:
+        - name: taken_out
+          meilisearch: { action: delete_documents, credential: meilisearch, index: "{{ steps.settings.index }}", ids: ["{{ Text(id) }}"] }
+          retry: { attempts: 3, wait: 30s }
+      else:
+        - name: copied
+          meilisearch:
+            action: add_documents
+            credential: meilisearch
+            index: "{{ steps.settings.index }}"
+            primary_key: id
+            documents:
+              - id: "{{ Text(id) }}"
+                sku: "{{ sku }}"
+                name: "{{ name }}"
+                description: '{{ Left(Coalesce(description, ""), 2000) }}'
+                price: "{{ Value(price) }}"
+                tags: '{{ Filter(ForAll(Split(Coalesce(tags, ""), ",") As t, Lower(Trim(t))), Value <> "") }}'
+                in_stock: "{{ Coalesce(stock, 0) > 0 }}"
+                image: "{{ image_url }}"
+                updated_at: "{{ to_unix(updated_at) }}"
+          retry: { attempts: 3, wait: 30s }
+  # Meilisearch takes each change in the background: a look a little later says whether it went in.
+  - name: settle
+    wait: 10s
+  - name: task
+    meilisearch: { action: get_task, credential: meilisearch, task_id: "{{ Coalesce(steps.copied.taskUid, steps.taken_out.taskUid) }}" }
+    retry: { attempts: 3, wait: 15s }
+  - name: failed
+    if:
+      when: '{{ steps.task.status = "failed" }}'
+      then:
+        - name: told
+          slack:
+            action: send
+            credential: slack
+            channel: "{{ steps.settings.channel }}"
+            text: '{{ "Search index: product " & id & " (" & name & ") could not be " & If(IsBlank(steps.copied.taskUid), "taken out", "copied") & " - " & Coalesce(steps.task.error.message, "Meilisearch did not say why") }}'
+          retry: { attempts: 3, wait: 30s }

@@ -1,0 +1,45 @@
+format: 2
+name: Keep a copy of every Kafka message in Amazon S3 for replay
+description: >-
+  Each message read from your Kafka topic is kept in S3 (or MinIO, Wasabi, R2) as a JSON file under the hour it was
+  sent - orders/2026/12/03/09/<id>.json - with its key, the time it was kept and the message itself, so any hour can be
+  replayed into a topic again, and an auditor can see exactly what was sent. An index row per message in a data table
+  says where each one is, by key, so the messages of one order or one customer are found without listing the bucket.
+  For high volume (thousands a second) use the S3 connector on the pipeline instead. Nothing is sent to a model.
+  Needs: a pipeline from your Kafka cluster into the orders topic (see the Kafka connector), and an S3 credential
+  called archive.
+category: Data
+trigger:
+  topic: { name: orders, start: earliest }
+# What a test runs on: one message as the pipeline writes it.
+sample:
+  event_id: 4f1d6c2a-8b3e-4a9f-b1c7-2e5d9a0f6b31
+  type: order.created
+  order_id: WEB-10442
+  sent_at: "2026-12-03T09:14:22Z"
+  total: 264.9
+  currency: EUR
+steps:
+  - name: place
+    set:
+      id: '{{ Coalesce(event_id, uuid()) }}'
+      key: '{{ Text(Coalesce(order_id, "")) }}'
+      path: >-
+        {{ "orders/" & format_time(Coalesce(sent_at, Now()), "%Y/%m/%d/%H") & "/" & Coalesce(event_id, uuid()) & ".json" }}
+  - name: stored
+    storage:
+      action: write
+      credential: archive
+      path: "{{ steps.place.path }}"
+      file: '{{ to_json({ key: steps.place.key, kept_at: Now(), message: value }) }}'
+    retry: { attempts: 5, wait: 30s }
+  - name: indexed
+    table:
+      name: kafka_archive
+      action: insert
+      row:
+        message_id: "{{ steps.place.id }}"
+        key: "{{ steps.place.key }}"
+        type: '{{ Coalesce(type, "") }}'
+        sent_at: "{{ Coalesce(sent_at, Now()) }}"
+        path: "{{ steps.place.path }}"

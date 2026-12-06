@@ -1,5 +1,6 @@
 # Copyright 2026 Ductile AI, Inc
 # SPDX-License-Identifier: Apache-2.0
+format: 2
 app: gmail
 name: Gmail
 category: email
@@ -13,7 +14,16 @@ sign_in:
     oauth2:
       authorize: https://accounts.google.com/o/oauth2/v2/auth
       token: https://oauth2.googleapis.com/token
-      scopes: [https://www.googleapis.com/auth/gmail.send, https://www.googleapis.com/auth/gmail.readonly]
+      scopes: [https://www.googleapis.com/auth/gmail.send, https://www.googleapis.com/auth/gmail.readonly, https://www.googleapis.com/auth/gmail.compose]
+      extra: { access_type: offline, prompt: consent }
+    headers:
+      Authorization: "Bearer {{ credential.access_token }}"
+  - id: gmail_sorting
+    label: Sign in with Google, to sort mail too
+    oauth2:
+      authorize: https://accounts.google.com/o/oauth2/v2/auth
+      token: https://oauth2.googleapis.com/token
+      scopes: [https://www.googleapis.com/auth/gmail.send, https://www.googleapis.com/auth/gmail.modify, https://www.googleapis.com/auth/gmail.compose]
       extra: { access_type: offline, prompt: consent }
     headers:
       Authorization: "Bearer {{ credential.access_token }}"
@@ -28,9 +38,17 @@ actions:
       - { name: to, label: "To (addresses, separated by commas)", required: true }
       - { name: subject, label: Subject, required: true }
       - { name: text, label: The message, required: true }
-    # The message as mail is written (RFC 5322), in Base64 for addresses (as Gmail takes it).
+      - { name: thread_id, label: "The thread it answers (threadId, from Read an email)" }
+      - { name: in_reply_to, label: "The Message-ID header of the email it answers" }
+    # The message as mail is written (RFC 5322), in Base64 for addresses (as Gmail takes it); given the thread and the
+    # Message-ID it answers, a reply in that thread.
     send:
-      raw: '{{ base64.encode(bytes("To: " + input.to + "\r\nSubject: " + input.subject + "\r\nContent-Type: text/plain; charset=UTF-8\r\n\r\n" + input.text)).replace("+", "-").replace("/", "_") }}'
+      threadId: "{{ input.thread_id }}"
+      raw: >-
+        {{ If(Or(IsBlank(input.to), IsBlank(input.subject), IsBlank(input.text)), Blank(),
+           Substitute(Substitute(Base64Encode("To: " & input.to & Char(13) & Char(10) & "Subject: " & input.subject & Char(13) & Char(10) &
+             If(IsBlank(input.in_reply_to), "", "In-Reply-To: " & input.in_reply_to & Char(13) & Char(10) & "References: " & input.in_reply_to & Char(13) & Char(10)) &
+             "Content-Type: text/plain; charset=UTF-8" & Char(13) & Char(10) & Char(13) & Char(10) & input.text), "+", "-"), "/", "_")) }}
   find_emails:
     label: Find emails
     method: GET
@@ -40,6 +58,50 @@ actions:
     query: { q: "{{ input.q }}", maxResults: "100" }
     items: "value.messages == null ? [] : value.messages"
     next: "value.nextPageToken == null ? null : {'pageToken': value.nextPageToken}"
+  create_draft:
+    label: Make a draft
+    description: >-
+      An email left in Drafts for a person to read, change and send - nothing is sent. Given the thread and the
+      Message-ID it answers, it is a reply in that thread. With files, they are attached to it.
+    write: true
+    method: POST
+    path: /users/me/drafts
+    inputs:
+      - { name: to, label: "To (addresses, separated by commas)", required: true }
+      - { name: subject, label: Subject, required: true }
+      - { name: text, label: The message, required: true }
+      - { name: thread_id, label: "The thread it answers (threadId, from Read an email)" }
+      - { name: in_reply_to, label: "The Message-ID header of the email it answers" }
+      - name: attachments
+        label: "Files attached to it: each read by an Extract from a file step as base64 (its name, type and base64)"
+        description: >-
+          A list of records, each with name, type and base64 - what an Extract from a file step with format base64
+          gives - or data in URL-safe Base64, as Read an attachment gives it. Together up to about 500 KB.
+        kind: list
+    # With files: a multipart/mixed message (RFC 2046), the text and each file in Base64 lines of 76 characters
+    # (RFC 2045), between boundaries made from the message itself; the whole of it base64url in raw, as
+    # users.drafts.create and the Message resource say (developers.google.com/workspace/gmail/api, read 2026-12-04).
+    send:
+      message:
+        threadId: "{{ input.thread_id }}"
+        raw: >-
+          {{ If(Or(IsBlank(input.to), IsBlank(input.subject), IsBlank(input.text)), Blank(),
+             Substitute(Substitute(Base64Encode("To: " & input.to & Char(13) & Char(10) & "Subject: " & input.subject & Char(13) & Char(10) &
+               If(IsBlank(input.in_reply_to), "", "In-Reply-To: " & input.in_reply_to & Char(13) & Char(10) & "References: " & input.in_reply_to & Char(13) & Char(10)) &
+               If(CountRows(Coalesce(input.attachments, [])) = 0,
+                 "Content-Type: text/plain; charset=UTF-8" & Char(13) & Char(10) & Char(13) & Char(10) & input.text,
+                 With({ b: "=_part_" & Left(sha256(input.to & input.subject & input.text), 24), n: Char(13) & Char(10) },
+                   "MIME-Version: 1.0" & n & "Content-Type: multipart/mixed; boundary=" & Char(34) & b & Char(34) & n & n &
+                   "--" & b & n & "Content-Type: text/plain; charset=UTF-8" & n & "Content-Transfer-Encoding: base64" & n & n &
+                   regex_replace(Base64Encode(input.text), "(.{76})", "$1" & n) & n &
+                   Concat(input.attachments As a,
+                     "--" & b & n & "Content-Type: " & If(IsBlank(a.type), "application/octet-stream", a.type) &
+                     "; name=" & Char(34) & Substitute(Coalesce(a.name, "file"), Char(34), "") & Char(34) & n &
+                     "Content-Disposition: attachment; filename=" & Char(34) & Substitute(Coalesce(a.name, "file"), Char(34), "") & Char(34) & n &
+                     "Content-Transfer-Encoding: base64" & n & n &
+                     regex_replace(regex_replace(Substitute(Substitute(Coalesce(a.base64, a.data), "-", "+"), "_", "/"), "\s", ""), "(.{76})", "$1" & n) & n, "") &
+                   "--" & b & "--" & n))), "+", "-"), "/", "_")) }}
+    output: { id: text, message: record }
   read_email:
     label: Read an email
     method: GET
@@ -47,6 +109,34 @@ actions:
     inputs:
       - { name: message_id, label: "The email's id (from Find emails)", required: true }
     query: { format: full }
+  change_labels:
+    label: Move or label an email
+    description: >-
+      Labels put on an email and taken off it, by their ids: INBOX, SPAM, TRASH, UNREAD, STARRED and IMPORTANT, or a
+      label of your own (Label_...). Taking INBOX off archives it; putting SPAM on moves it to Spam. Needs the sign-in
+      "to sort mail too".
+    method: POST
+    path: "/users/me/messages/{{ input.message_id }}/modify"
+    inputs:
+      - { name: message_id, label: "The email's id", required: true }
+      - { name: add, label: "Labels to put on it (their ids, such as SPAM or STARRED)", kind: list }
+      - { name: remove, label: "Labels to take off it (such as INBOX or UNREAD)", kind: list }
+    send:
+      addLabelIds: "{{ input.add }}"
+      removeLabelIds: "{{ input.remove }}"
+    result: "{ 'id': value.id, 'threadId': value.threadId, 'labelIds': has(value.labelIds) ? value.labelIds : [] }"
+    output: { id: text, threadId: text, labelIds: list }
+  get_attachment:
+    label: Read an attachment
+    description: >-
+      One attachment of an email, by the email's id and the attachment's (a part's body.attachmentId): its size and its
+      bytes as URL-safe Base64 text (data) - for a Convert step to make into a file.
+    method: GET
+    path: "/users/me/messages/{{ input.message_id }}/attachments/{{ input.attachment_id }}"
+    inputs:
+      - { name: message_id, label: "The email's id", required: true }
+      - { name: attachment_id, label: "The attachment's id (its part's body.attachmentId)", required: true }
+    output: { size: number, data: text }
 triggers:
   new_email:
     label: A new email

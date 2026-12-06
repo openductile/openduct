@@ -1,0 +1,93 @@
+format: 2
+name: Your Discord server each week - who joined, who left and the busiest channels
+description: >-
+  Every Monday your Discord server's week is added as a row to a sheet: how many members it has, who joined and who
+  left (by their names shown), and the five channels with the most messages from people - so you see whether the
+  community grows and where it talks, week after week. The same summary is posted in a channel of your moderators'.
+  Who left is worked out by comparing this week's members with last week's, so it is counted from the second week;
+  each channel's messages are counted up to 1,000 a week. Nothing is sent to a model. Needs: a Discord bot credential
+  called discord (with the Server Members intent, and the Read Message History permission), and a Google Sheets
+  sign-in called sheets with a sheet named Discord weekly.
+category: Productivity
+trigger:
+  schedule: { every: week, on: [monday], at: "08:00", timezone: Europe/London }
+sample:
+  scheduled_at: "2026-12-07T08:00:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the server's id, the sheet, and the moderators' channel (its id).
+      server: '{{ "900000000000000001" }}'
+      spreadsheet: '{{ "your-spreadsheet-id" }}'
+      moderators: '{{ "910000000000000009" }}'
+  - name: last_week
+    javascript:
+      state: true
+      code: |
+        return { members: (state && state.members) || null };
+  - name: members
+    discord: { action: list_members, credential: discord, guild_id: "{{ steps.settings.server }}" }
+    retry: { attempts: 3, wait: 1m }
+  - name: channels
+    discord: { action: list_channels, credential: discord, guild_id: "{{ steps.settings.server }}" }
+    retry: { attempts: 3, wait: 1m }
+  # Text and announcement channels.
+  - name: counted
+    for_each:
+      items: "{{ FirstN(Filter(Coalesce(steps.channels, []), type in [0, 5]), 60) }}"
+      steps:
+        - name: messages
+          discord: { action: list_messages, credential: discord, channel_id: "{{ item.id }}" }
+          retry: { attempts: 3, wait: 30s }
+          on_error: continue
+        - name: week
+          set:
+            name: "{{ item.name }}"
+            count: >-
+              {{ CountRows(Filter(Coalesce(steps.messages, []), And(Not(bot), diff_time(Now(), timestamp, "days") <= 7))) }}
+  - name: people
+    set:
+      list: "{{ Filter(Coalesce(steps.members, []), Not(bot)) }}"
+  - name: changes
+    javascript:
+      state: true
+      code: |
+        const now = {};
+        for (const m of steps.people.list || []) now[m.id] = m.name;
+        const before = steps.last_week.members;
+        // Discord gives 2026-11-30T18:04:11.000000+00:00 (UTC, six figures after the second).
+        const at = (t) => Date.parse(String(t || "").slice(0, 19) + "Z");
+        const joined = (steps.people.list || []).filter((m) => Date.now() - at(m.joined_at) <= 7 * 86400000).map((m) => m.name);
+        const left = before ? Object.keys(before).filter((id) => !(id in now)).map((id) => before[id]) : null;
+        state.members = now;
+        return { total: Object.keys(now).length, joined, left };
+  - name: summary
+    set:
+      week: '{{ format_time(add_time(Now(), -7, "days"), "%Y-%m-%d") & " to " & format_time(add_time(Now(), -1, "days"), "%Y-%m-%d") }}'
+      busiest: >-
+        {{ Concat(FirstN(Sort(Filter(ForAll(steps.counted As c, c.week), count > 0), count, "desc"), 5),
+        "#" & name & " (" & Text(count) & ")", ", ") }}
+  - name: row
+    google_sheets:
+      action: add_rows
+      credential: sheets
+      spreadsheet_id: "{{ steps.settings.spreadsheet }}"
+      sheet: Discord weekly
+      rows: >-
+        {{ [[steps.summary.week, steps.changes.total, CountRows(steps.changes.joined),
+        If(IsBlank(steps.changes.left), "from next week", Text(CountRows(steps.changes.left))),
+        Concat(steps.changes.joined, Value, ", "), If(IsBlank(steps.changes.left), "", Concat(steps.changes.left, Value, ", ")),
+        steps.summary.busiest]] }}
+    retry: { attempts: 3, wait: 30s }
+  - name: told
+    discord:
+      action: send_message
+      credential: discord
+      channel_id: "{{ steps.settings.moderators }}"
+      text: >-
+        {{ "**The server's week** (" & steps.summary.week & ")" & Char(10) &
+        "Members: " & Text(steps.changes.total) & " - joined " & Text(CountRows(steps.changes.joined)) &
+        If(IsBlank(steps.changes.left), "", ", left " & Text(CountRows(steps.changes.left))) & Char(10) &
+        If(CountRows(steps.changes.joined) = 0, "", "New: " & Left(Concat(steps.changes.joined, Value, ", "), 900) & Char(10)) &
+        "Busiest: " & If(IsBlank(steps.summary.busiest), "no messages this week", steps.summary.busiest) }}
+    retry: { attempts: 3, wait: 30s }

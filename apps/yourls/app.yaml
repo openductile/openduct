@@ -1,0 +1,98 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# YOURLS: written by hand from YOURLS's API documentation, https://yourls.org/docs/guide/advanced/api and
+# https://yourls.org/docs/guide/advanced/passwordless-api (CC BY 4.0, fetched 2026-11-28), and, for what each
+# action answers, its source: YOURLS/YOURLS at e903db7b904e (MIT), yourls-api.php, includes/functions-api.php and
+# includes/functions-shorturls.php. Labels and descriptions are our own words.
+format: 2
+app: yourls
+name: YOURLS
+category: marketing
+description: Short links from your own YOURLS site - made, looked up, and counted.
+docs: https://yourls.org/docs/guide/advanced/api
+# YOURLS is self-hosted: the address is the credential's.
+base_url_field: address
+sign_in:
+  - id: yourls
+    label: A signature token
+    fields:
+      - { name: address, label: "Your YOURLS site's address, such as https://sho.example.com" }
+      - { name: signature, label: "The secret signature token (YOURLS admin: Tools)", secret: true }
+    query: { signature: '{{ credential.signature }}' }
+  - id: yourls_password
+    label: A user name and password
+    fields:
+      - { name: address, label: "Your YOURLS site's address, such as https://sho.example.com" }
+      - { name: username, label: User name }
+      - { name: password, label: Password, secret: true }
+    query: { username: '{{ credential.username }}', password: '{{ credential.password }}' }
+error: "status >= 400 && value != null && has(value.message) ? value.message : null"
+default_action: shorten
+actions:
+  shorten:
+    label: Shorten a link
+    description: A short link for a long address - with a keyword of your choice, or the next one in line.
+    write: true
+    method: POST
+    path: /yourls-api.php
+    body: form
+    inputs:
+      - { name: url, label: The long address, required: true }
+      - { name: keyword, label: "The short link's keyword, such as sale for https://sho.example.com/sale" }
+      - { name: title, label: "A title (YOURLS reads the page's own when left out)" }
+    send: { action: shorturl, format: json, url: '{{ input.url }}', keyword: '{{ input.keyword }}', title: '{{ input.title }}' }
+    output: { status: text, code: text, message: text, shorturl: text, title: text, url: record, statusCode: text }
+  expand:
+    label: Look up where a short link goes
+    description: The long address behind a short link, with its title.
+    method: POST
+    path: /yourls-api.php
+    body: form
+    inputs: [{ name: shorturl, label: "The short link, or just its keyword", required: true }]
+    send: { action: expand, format: json, shorturl: '{{ input.shorturl }}' }
+    output: { keyword: text, shorturl: text, longurl: text, title: text, message: text, statusCode: text }
+  get_link_stats:
+    label: Look up a short link's clicks
+    description: How many times one short link was followed, where it goes and when it was made.
+    method: POST
+    path: /yourls-api.php
+    body: form
+    inputs: [{ name: shorturl, label: "The short link, or just its keyword", required: true }]
+    send: { action: url-stats, format: json, shorturl: '{{ input.shorturl }}' }
+    result: value.link
+    output: &link { shorturl: text, url: text, title: text, timestamp: text, ip: text, clicks: text }
+  list_links:
+    label: List links
+    description: The site's short links - the most followed, the least, the newest, or some at random - each with its clicks.
+    method: POST
+    path: /yourls-api.php
+    body: form
+    inputs:
+      - { name: filter, label: "Which: top (the default), bottom, last or rand" }
+      - { name: limit, label: "How many (10 when left out)", kind: number }
+      - { name: start, label: "How many to pass over first", kind: number }
+    send:
+      action: stats
+      format: json
+      filter: '{{ If(And(Not(IsMissing(input.filter)), (input.filter <> Blank())), input.filter, "top") }}'
+      limit: '{{ If(And(Not(IsMissing(input.limit)), (input.limit <> Blank())), input.limit, 10) }}'
+      start: '{{ input.start }}'
+    # YOURLS answers the links as a record (link_1, link_2, ...), in its order; it is given as it is.
+    output: { links: record, stats: record, statusCode: text, message: text }
+  get_totals:
+    label: Look up the totals
+    description: How many short links the site has, and how many times they were followed in all.
+    method: POST
+    path: /yourls-api.php
+    body: form
+    send: { action: db-stats, format: json }
+    result: "value['db-stats']"
+    output: { total_links: text, total_clicks: text }
+  get_version:
+    label: Look up the version
+    description: Which version of YOURLS the site runs.
+    method: POST
+    path: /yourls-api.php
+    body: form
+    send: { action: version, format: json }
+    output: { version: text }

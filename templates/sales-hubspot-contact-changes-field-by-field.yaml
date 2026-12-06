@@ -1,0 +1,58 @@
+format: 2
+name: Keep a log of which HubSpot contact fields changed, and from what
+description: >-
+  Every 15 minutes the HubSpot contacts changed since the last look are compared with how they were, field by field,
+  and each change is written to a change log - when, which contact, which field, what it was and what it is now. You
+  can answer "who changed this customer's email, and when did the stage move?" without a paid plan's history, spot a
+  bulk import that overwrote good data, and see a deal owner reassigned. The fields watched are yours to choose.
+  Nothing is sent to a model. Needs: a HubSpot credential called hubspot (crm.objects.contacts.read).
+category: Sales
+trigger:
+  schedule: { every: 15m }
+sample:
+  scheduled_at: "2026-12-04T09:15:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the fields to watch.
+      fields: '{{ ["email", "firstname", "lastname", "phone", "company", "lifecyclestage", "hubspot_owner_id"] }}'
+  - name: since
+    javascript:
+      state: true
+      code: |
+        // The last look, kept between runs; the first time, the last hour.
+        const from = (state && state.since) || new Date(Date.now() - 3600000).toISOString();
+        state.since = new Date().toISOString();
+        return { from: String(Date.parse(from)) };
+  - name: changed
+    hubspot:
+      action: search_contacts
+      credential: hubspot
+      filters: '{{ [{ propertyName: "lastmodifieddate", operator: "GTE", value: steps.since.from }] }}'
+      properties: '{{ Concat(steps.settings.fields, Value, ",") }}'
+    retry: { attempts: 3, wait: 30s }
+  - name: before
+    table: { name: contact_snapshots, action: get, where: "{{ row.contact in ForAll(Coalesce(steps.changed, []) As c, c.id) }}", limit: 10000 }
+  - name: diff
+    javascript: |
+      const before = {};
+      for (const r of steps.before || []) before[r.contact] = JSON.parse(r.fields || "{}");
+      const changes = [], snapshots = [];
+      for (const c of steps.changed || []) {
+        const was = before[c.id], now = {};
+        for (const f of steps.settings.fields) now[f] = c.properties[f] == null ? "" : String(c.properties[f]);
+        if (was) for (const f of steps.settings.fields)
+          if ((was[f] || "") !== now[f]) changes.push({ contact: c.id, field: f, was: was[f] || "", now: now[f] });
+        snapshots.push({ contact: c.id, fields: JSON.stringify(now) });
+      }
+      return { changes, snapshots };
+  - name: logged
+    for_each:
+      items: "{{ steps.diff.changes }}"
+      steps:
+        - table: { name: contact_change_log, action: insert, row: { at: "{{ Now() }}", contact: "{{ item.contact }}", field: "{{ item.field }}", was: "{{ item.was }}", now: "{{ item.now }}" } }
+  - name: kept
+    for_each:
+      items: "{{ steps.diff.snapshots }}"
+      steps:
+        - table: { name: contact_snapshots, action: upsert, key: contact, row: { contact: "{{ item.contact }}", fields: "{{ item.fields }}" } }

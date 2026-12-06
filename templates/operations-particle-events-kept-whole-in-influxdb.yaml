@@ -1,0 +1,53 @@
+format: 2
+name: Each reading from Particle kept whole, with its device, key and time
+description: >-
+  Every event your Particle devices publish reaches this workflow through a Particle webhook integration, and is
+  written to InfluxDB whole: the event's data exactly as the device sent it, its device, its name and the time
+  Particle received it, to the millisecond - so what a device said can always be read back as it was. When the data
+  is a JSON record, each number in it is kept as a field of its own too, ready for charts. The key (the device and
+  its time) makes a delivery Particle sends again land on the same point instead of a second one. Nothing is sent to
+  a model. Needs: a Particle webhook integration (JSON, its default data) for your event, pointed at the workflow's
+  address with ?token=<the workflow's token> added, and an InfluxDB credential called influxdb (InfluxDB 3: its
+  address and a token that may write).
+category: Operations
+trigger:
+  # Left empty here: each workflow made from the template is given a token of its own.
+  webhook: { token: "" }
+# What a test runs on: the default data of a Particle webhook integration.
+sample:
+  event: tank-readings
+  data: '{"level_pct":71.4,"temp_c":6.2,"pump":"on"}'
+  coreid: e00fce68a2c4b5d6e7f81234
+  published_at: "2026-12-04T08:00:05.763Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the database and the table the events go to.
+      database: '{{ "devices" }}'
+      table: '{{ "particle_events" }}'
+  - where: '{{ And(Not(IsBlank(coreid)), Not(IsBlank(event)), Not(IsBlank(published_at))) }}'
+  - name: kept
+    set:
+      device: "{{ coreid }}"
+      key: '{{ coreid & "-" & published_at }}'
+      at_ms: '{{ to_unix(parse_time(published_at)) * 1000 + Coalesce(Value(regex_extract(published_at, "[.](\d{3})", 1)), 0) }}'
+      record: '{{ If(ismatch(Trim(Coalesce(data, "")), "^[{].*[}]$"), parse_json(data), Blank()) }}'
+  # The numbers in a JSON record, each as a field; the data itself as text, quotes and backslashes escaped.
+  - name: fields
+    set:
+      numbers: >-
+        {{ If(is_null(steps.kept.record), "",
+          Concat(Filter(keys(steps.kept.record), k -> isnumeric(get(steps.kept.record, k))) As k,
+            "," & regex_replace(k, "([ ,=])", "\$1") & "=" & get(steps.kept.record, k), "")) }}
+      raw: '{{ Char(34) & regex_replace(Coalesce(data, ""), "([""\\])", "\$1") & Char(34) }}'
+  - name: written
+    influxdb:
+      action: write_lines
+      credential: influxdb
+      database: "{{ steps.settings.database }}"
+      lines: >-
+        {{ steps.settings.table & ",device=" & regex_replace(coreid, "([ ,=])", "\$1") & ",event=" &
+        regex_replace(event, "([ ,=])", "\$1") & " data=" & steps.fields.raw & steps.fields.numbers & ",key=" &
+        Char(34) & steps.kept.key & Char(34) & " " & steps.kept.at_ms }}
+      precision: millisecond
+    retry: { attempts: 3, wait: 30s }

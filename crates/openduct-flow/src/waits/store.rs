@@ -10,6 +10,10 @@
 //! same on every node - so two people answering one form at once, or an answer and its timeout, end with one answer.
 //! The run goes on through its workflow's own topic, as an event that names the token; the first run to take it up
 //! (again by the log) is the one that goes on, so an event given twice runs once.
+//!
+//! In an installation that keeps no record values, a run waits at most [`KEEP_NOTHING_MOST`], and once it has gone
+//! on its records leave the disk within minutes: the runs still waiting are written again further on (`again/<token>`)
+//! and everything before them is taken away (see `compact`).
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
@@ -25,8 +29,13 @@ use serde_json::{Value as Json, json};
 use tokio::sync::{Mutex, watch};
 
 use super::{OnTimeout, Waiting};
+
+mod compact; // Keep nothing: what finished leaves the disk
+mod sealed; // Keep nothing: a waiting run's values sealed
+
 use crate::forms::{Form, MAX_TIMEOUT};
 use crate::runner::{PARTITIONS, Topics, envelope, iso, now_ms};
+pub use sealed::Seal;
 
 /// The topic runs that wait are kept in.
 pub const TOPIC: &str = "__openduct.flow.waits";
@@ -40,6 +49,8 @@ pub const MAX_STATE: usize = 8 * 1024 * 1024;
 const RETENTION: Duration = Duration::from_secs(MAX_TIMEOUT.as_secs() + 7 * 24 * 3600);
 /// How long a finished wait's token is remembered, so a run cut short after it went on does not wait on it again.
 const DONE_KEPT_MS: i64 = 24 * 3600 * 1000;
+/// The longest a run waits in an installation that keeps no record values: its record is kept no longer.
+pub const KEEP_NOTHING_MOST: Duration = Duration::from_secs(30 * 24 * 3600);
 /// How long an answer may wait for its run to be told before the sweeper tells it again.
 const TELL_AGAIN_MS: i64 = 15_000;
 /// The key that makes tokens is written again this often, so the topic's retention never takes it.
@@ -89,6 +100,9 @@ pub struct Summary {
     pub on_timeout: OnTimeout,
     /// Who answered (`answer`, `timeout`, `time`), once one has.
     pub answered: Option<String>,
+    /// A question in a chat: the conversation it waits in, and the reply its answer goes to.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub chat: Option<(String, String)>,
 }
 
 /// What became of an answer.
@@ -131,6 +145,11 @@ struct Inner {
     done: HashMap<String, i64>,
     key: Option<Vec<u8>>,
     key_written: i64,
+    /// Keep nothing: when the waits were last written again, and whether one has finished since.
+    compacted: i64,
+    ended: bool,
+    /// Keep nothing: what a waiting run's values are sealed with.
+    seal: Option<Arc<dyn Seal>>,
 }
 
 /// The runs that wait, on the broker at `broker`.
@@ -139,6 +158,8 @@ pub struct Waits {
     /// The address its one-time addresses start with: `https://flows.example.com`.
     base: String,
     inner: Mutex<Inner>,
+    /// Keep nothing: the least time between two rewritings of the runs still waiting, in milliseconds.
+    compact_every_ms: std::sync::atomic::AtomicI64,
 }
 
 impl std::fmt::Debug for Waits {
@@ -160,10 +181,19 @@ impl Waits {
     /// The runs that wait, read from the broker at `broker` (the topic made the first time); their addresses start
     /// with `base`.
     pub async fn open(broker: &str, base: &str) -> Result<Self, String> {
+        Self::open_sealed(broker, base, None).await
+    }
+
+    /// The same, sealing a waiting run's values with `seal` when the installation keeps none (see `sealed`).
+    pub async fn open_sealed(broker: &str, base: &str, seal: Option<Arc<dyn Seal>>) -> Result<Self, String> {
         let waits = Self {
             broker: broker.to_owned(),
             base: base.trim_end_matches('/').to_owned(),
-            inner: Mutex::new(Inner::default()),
+            inner: Mutex::new(Inner {
+                seal,
+                ..Inner::default()
+            }),
+            compact_every_ms: std::sync::atomic::AtomicI64::new(compact::EVERY_MS),
         };
         let deadline = tokio::time::Instant::now() + FORMING;
         loop {
@@ -285,7 +315,14 @@ impl Waits {
 
     /// Writes a record and reads up to it: where it is.
     async fn write(&self, inner: &mut Inner, key: &str, value: Option<&Json>) -> Result<i64, String> {
-        let bytes = value.map(|v| v.to_string().into_bytes());
+        let bytes = match value {
+            Some(v) => Some(
+                sealed::sealed(inner.seal.as_ref(), key, v)?
+                    .to_string()
+                    .into_bytes(),
+            ),
+            None => None,
+        };
         let message = Outgoing {
             key: Some(Bytes::from(key.as_bytes().to_vec())),
             value: bytes.map(Bytes::from),
@@ -305,6 +342,7 @@ impl Waits {
 
     /// The record at `offset`, read again from the log.
     async fn record_at(&self, inner: &mut Inner, offset: i64) -> Result<Json, String> {
+        let seal = inner.seal.clone();
         let client = self.client(inner).await?;
         let fetched = client
             .fetch(TOPIC, &[(0, offset)], 0, READ_BYTES)
@@ -320,10 +358,16 @@ impl Waits {
                     break;
                 };
                 if let Some(r) = set.records.iter().find(|r| r.offset == offset) {
+                    let key = r
+                        .key
+                        .as_ref()
+                        .map(|k| String::from_utf8_lossy(k).into_owned())
+                        .unwrap_or_default();
                     return r
                         .value
                         .as_ref()
                         .and_then(|v| serde_json::from_slice(v).ok())
+                        .map(|v| sealed::opened(seal.as_ref(), &key, v))
                         .ok_or_else(|| "a record of the runs that wait does not read".to_owned());
                 }
             }
@@ -355,7 +399,17 @@ impl Waits {
     /// run cannot wait (it fails, saying so).
     pub(crate) async fn pause(&self, paused: &Paused) -> Result<Result<(), String>, String> {
         let token = &paused.waiting.token;
-        let state = serde_json::to_value(paused).map_err(|e| e.to_string())?;
+        let mut state = serde_json::to_value(paused).map_err(|e| e.to_string())?;
+        // Keep nothing: a run waits no longer than its record may be kept.
+        if !crate::keep_values::keeps() {
+            let most =
+                now_ms().saturating_add(i64::try_from(KEEP_NOTHING_MOST.as_millis()).unwrap_or(i64::MAX));
+            if paused.waiting.until > most
+                && let Some(until) = state.pointer_mut("/waiting/until")
+            {
+                *until = json!(most);
+            }
+        }
         if state.to_string().len() > MAX_STATE {
             return Ok(Err(format!(
                 "a run that waits keeps what its steps did so far, at most {} MB: this one's is more",
@@ -407,9 +461,27 @@ impl Waits {
         if !matches!(summary.kind.as_str(), "form" | "approval") {
             return Ok(Some((summary, None)));
         }
-        let record = self.record_at(&mut inner, at).await?;
+        let record = wait_of(self.record_at(&mut inner, at).await?);
         let form = record.pointer("/waiting/form").and_then(Form::from_json);
         Ok(Some((summary, form)))
+    }
+
+    /// The question in a chat that waits for the next message of `session`, when one does: its token, the reply its
+    /// answer goes to, and the run.
+    pub async fn chat_question(
+        &self,
+        workflow: &str,
+        session: &str,
+    ) -> Result<Option<(String, String, String)>, String> {
+        Ok(self
+            .waiting(workflow)
+            .await?
+            .into_iter()
+            .filter(|s| s.answered.is_none())
+            .find_map(|s| match s.chat {
+                Some((at, reply)) if at == session => Some((s.token, reply, s.run)),
+                _ => None,
+            }))
     }
 
     /// The runs of `workflow` that wait, the oldest first.
@@ -545,9 +617,9 @@ impl Waits {
                 }
             }
         }
-        let paused: Paused = serde_json::from_value(self.record_at(inner, at).await?)
+        let paused: Paused = serde_json::from_value(wait_of(self.record_at(inner, at).await?))
             .map_err(|e| format!("a run that waits does not read: {e}"))?;
-        let claim = self.record_at(inner, claim_at).await?;
+        let claim = claim_of(self.record_at(inner, claim_at).await?);
         Ok(Some((
             paused,
             Claim {
@@ -627,7 +699,64 @@ impl Waits {
             self.tell(inner, &token).await?;
             count += 1;
         }
+        // Keep nothing: what finished leaves the disk.
+        self.compact_if_due(inner, now).await?;
         Ok(count)
+    }
+}
+
+/// A wait's own record as it was kept: as written, or in an `again/` record.
+fn wait_of(record: Json) -> Json {
+    if record.get("again").and_then(Json::as_bool) == Some(true) {
+        record.get("wait").cloned().unwrap_or(Json::Null)
+    } else {
+        record
+    }
+}
+
+/// A claim as it was kept: as written, or in an `again/` record.
+fn claim_of(record: Json) -> Json {
+    if record.get("again").and_then(Json::as_bool) == Some(true) {
+        record.get("claim").cloned().unwrap_or(Json::Null)
+    } else {
+        record
+    }
+}
+
+/// What a node keeps of a run that waits, its `wait/` record at `at`.
+fn entry_of(token: String, head: Head, at: i64) -> Entry {
+    // chat during a run: a question in a chat names its conversation and the reply its answer goes to.
+    let chat_of = |w: &Waiting| {
+        let form = w.form.as_ref().filter(|_| w.kind == "chat")?;
+        let field = |n: &str| form.get(n).and_then(Json::as_str).map(str::to_owned);
+        Some((field("session")?, field("reply")?))
+    };
+    let chat = chat_of(&head.waiting);
+    let title = head
+        .waiting
+        .form
+        .as_ref()
+        .and_then(|f| f.get("title").and_then(Json::as_str))
+        .unwrap_or_default()
+        .to_owned();
+    Entry {
+        summary: Summary {
+            token,
+            workflow: head.workflow,
+            run: head.run,
+            step: head.waiting.step,
+            kind: head.waiting.kind,
+            title,
+            since: head.waiting.since,
+            until: head.waiting.until,
+            on_timeout: head.waiting.on_timeout,
+            answered: None,
+            chat,
+        },
+        at,
+        claim: None,
+        queued: false,
+        resumed: None,
     }
 }
 
@@ -640,7 +769,11 @@ fn fold(inner: &mut Inner, record: &Record) {
     else {
         return;
     };
-    let value: Option<Json> = record.value.as_ref().and_then(|v| serde_json::from_slice(v).ok());
+    let value: Option<Json> = record
+        .value
+        .as_ref()
+        .and_then(|v| serde_json::from_slice(v).ok())
+        .map(|v| sealed::opened(inner.seal.as_ref(), &key, v));
     if key == "key" {
         if let Some(k) = value
             .as_ref()
@@ -658,49 +791,28 @@ fn fold(inner: &mut Inner, record: &Record) {
     };
     let token = token.to_owned();
     match kind {
+        "again" => compact::fold_again(inner, token, record.offset, value),
         "wait" => {
             if inner.entries.contains_key(&token) || inner.done.contains_key(&token) {
                 return;
             }
-            let Some(head) = record
-                .value
-                .as_ref()
-                .and_then(|v| serde_json::from_slice::<Head>(v).ok())
-            else {
+            let Some(head) = value.and_then(|v| serde_json::from_value::<Head>(v).ok()) else {
                 return;
             };
-            let title = head
-                .waiting
-                .form
-                .as_ref()
-                .and_then(|f| f.get("title").and_then(Json::as_str))
-                .unwrap_or_default()
-                .to_owned();
-            inner.entries.insert(
-                token.clone(),
-                Entry {
-                    summary: Summary {
-                        token,
-                        workflow: head.workflow,
-                        run: head.run,
-                        step: head.waiting.step,
-                        kind: head.waiting.kind,
-                        title,
-                        since: head.waiting.since,
-                        until: head.waiting.until,
-                        on_timeout: head.waiting.on_timeout,
-                        answered: None,
-                    },
-                    at: record.offset,
-                    claim: None,
-                    queued: false,
-                    resumed: None,
-                },
-            );
+            inner
+                .entries
+                .insert(token.clone(), entry_of(token, head, record.offset));
         }
         "done" => {
             inner.entries.remove(&token);
-            inner.done.insert(token, record.timestamp);
+            // A done record written again keeps the time it was first written.
+            let at = value
+                .as_ref()
+                .and_then(|v| v.get("at"))
+                .and_then(Json::as_i64)
+                .unwrap_or(record.timestamp);
+            inner.done.insert(token, at);
+            inner.ended = true;
         }
         _ => {
             let Some(entry) = inner.entries.get_mut(&token) else {

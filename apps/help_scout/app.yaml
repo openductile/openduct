@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Help Scout: written by hand from Help Scout's Mailbox API 2.0 reference, https://developer.helpscout.com/mailbox-api/
 # (read 2026-11-27; Help Scout publishes no API description file).
+format: 2
 app: help_scout
 name: Help Scout
 category: support
@@ -88,7 +89,7 @@ actions:
     inputs:
       - { name: conversation_id, label: "The conversation's id", required: true }
       - { name: with_threads, label: "With its threads", kind: boolean }
-    query: { embed: "{{ input.with_threads == true ? 'threads' : '' }}" }
+    query: { embed: '{{ If(IsMissing(input.with_threads), Blank(), If((input.with_threads = true), "threads", "")) }}' }
     output:
       id: number
       number: number
@@ -131,15 +132,15 @@ actions:
       - { name: auto_reply, label: "Send the inbox's auto reply", kind: boolean }
     send:
       subject: "{{ input.subject }}"
-      type: "{{ has(input.type) && input.type != null ? input.type : 'email' }}"
+      type: '{{ If(And(Not(IsMissing(input.type)), (input.type <> Blank())), input.type, "email") }}'
       mailboxId: "{{ input.mailbox_id }}"
-      status: "{{ has(input.status) && input.status != null ? input.status : 'active' }}"
+      status: '{{ If(And(Not(IsMissing(input.status)), (input.status <> Blank())), input.status, "active") }}'
       customer:
         email: "{{ input.customer_email }}"
         firstName: "{{ input.customer_first_name }}"
         lastName: "{{ input.customer_last_name }}"
       threads:
-        - type: "{{ has(input.thread_type) && input.thread_type != null ? input.thread_type : 'customer' }}"
+        - type: '{{ If(And(Not(IsMissing(input.thread_type)), (input.thread_type <> Blank())), input.thread_type, "customer") }}'
           customer: { email: "{{ input.customer_email }}" }
           text: "{{ input.text }}"
       tags: "{{ input.tags }}"
@@ -371,7 +372,7 @@ actions:
     send:
       firstName: "{{ input.first_name }}"
       lastName: "{{ input.last_name }}"
-      emails: "{{ [{'type': 'work', 'value': input.email}] }}"
+      emails: '{{ If(IsBlank(input.email), Blank(), [{ type: "work", value: input.email }]) }}'
       phone: "{{ input.phone }}"
       jobTitle: "{{ input.job_title }}"
       location: "{{ input.location }}"
@@ -396,15 +397,7 @@ actions:
       - { name: add_email, label: "An email to add" }
     # A list of changes, one for each field given.
     send: >-
-      {{ [
-        has(input.first_name) ? {'op': 'replace', 'path': '/firstName', 'value': input.first_name} : null,
-        has(input.last_name) ? {'op': 'replace', 'path': '/lastName', 'value': input.last_name} : null,
-        has(input.job_title) ? {'op': 'replace', 'path': '/jobTitle', 'value': input.job_title} : null,
-        has(input.location) ? {'op': 'replace', 'path': '/location', 'value': input.location} : null,
-        has(input.organization) ? {'op': 'replace', 'path': '/organization', 'value': input.organization} : null,
-        has(input.background) ? {'op': 'replace', 'path': '/background', 'value': input.background} : null,
-        has(input.add_email) ? {'op': 'add', 'path': '/emails', 'value': {'type': 'work', 'value': input.add_email} } : null
-      ].filter(c, c != null) }}
+      {{ Filter([If(Not(IsMissing(input.first_name)), If(IsBlank(input.first_name), Blank(), { op: "replace", path: "/firstName", value: input.first_name }), Blank()), If(Not(IsMissing(input.last_name)), If(IsBlank(input.last_name), Blank(), { op: "replace", path: "/lastName", value: input.last_name }), Blank()), If(Not(IsMissing(input.job_title)), If(IsBlank(input.job_title), Blank(), { op: "replace", path: "/jobTitle", value: input.job_title }), Blank()), If(Not(IsMissing(input.location)), If(IsBlank(input.location), Blank(), { op: "replace", path: "/location", value: input.location }), Blank()), If(Not(IsMissing(input.organization)), If(IsBlank(input.organization), Blank(), { op: "replace", path: "/organization", value: input.organization }), Blank()), If(Not(IsMissing(input.background)), If(IsBlank(input.background), Blank(), { op: "replace", path: "/background", value: input.background }), Blank()), If(Not(IsMissing(input.add_email)), If(IsBlank(input.add_email), Blank(), { op: "add", path: "/emails", value: { type: "work", value: input.add_email } }), Blank())] As c, (c <> Blank())) }}
     result: "{'changed': true}"
     output: { changed: boolean }
   list_mailboxes:
@@ -459,8 +452,8 @@ triggers:
           path: /v2/webhooks
           send:
             url: "{{ input.address }}"
-            events: "{{ (input.events == null ? 'convo.created' : input.events).split(',') }}"
-            mailboxIds: "{{ input.mailboxes == null ? null : input.mailboxes.split(',').map(m, int(m)) }}"
+            events: '{{ Split(If((input.events = Blank()), "convo.created", input.events), ",") }}'
+            mailboxIds: '{{ If((input.mailboxes = Blank()), Blank(), If(IsBlank(input.mailboxes), Blank(), ForAll(Split(input.mailboxes, ",") As m, Value(m)))) }}'
             secret: "{{ input.secret }}"
             payloadVersion: V3
             label: "OpenDuct workflow {{ input.workflow }}"
@@ -485,7 +478,7 @@ triggers:
           path: /v2/webhooks
           send:
             url: "{{ input.address }}"
-            events: "{{ (input.events == null ? 'customer.created' : input.events).split(',') }}"
+            events: '{{ Split(If((input.events = Blank()), "customer.created", input.events), ",") }}'
             secret: "{{ input.secret }}"
             payloadVersion: V3
             label: "OpenDuct workflow {{ input.workflow }}"

@@ -1,0 +1,62 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# InfluxDB 3 (Core and Enterprise): written by hand from InfluxData's API description for InfluxDB 3 Core,
+# api-docs/influxdb3/core/influxdb3-core-openapi.yaml in github.com/influxdata/docs-v2 (read 2026-12-04), and the
+# query guides beside it.
+format: 2
+app: influxdb
+name: InfluxDB
+category: data
+description: Time series in your own InfluxDB 3 - write readings as line protocol, and read them back with SQL.
+docs: https://docs.influxdata.com/influxdb3/core/api/v3/
+base_url_field: url
+sign_in:
+  - id: influxdb
+    label: A token
+    fields:
+      - { name: url, label: "Your InfluxDB's address, such as https://influxdb.example.com:8181" }
+      - { name: token, label: "A token that may write and query the database (influxdb3 create token)", secret: true }
+    headers: { Authorization: "Bearer {{ credential.token }}" }
+# InfluxDB's refusals: {"error": "...", "data": [...]} - a partial write lists each line it refused.
+error: >-
+  status < 400 ? null
+  : (has(value.error)
+    ? string(value.error) + (has(value.data) && type(value.data) == list && size(value.data) > 0 && has(value.data[0].error_message)
+      ? ': line ' + string(value.data[0].line_number) + ' - ' + string(value.data[0].error_message) : '')
+    : null)
+actions:
+  write_lines:
+    label: Write points
+    description: "Writes points given as line protocol - one a line: table,tag=value field=1.5 1796371200 - into a database (made when it is new)."
+    write: true
+    method: POST
+    path: /api/v3/write_lp
+    body: raw
+    inputs:
+      - { name: database, label: "The database", required: true }
+      - { name: lines, label: "The points, as line protocol: one a line", required: true }
+      - { name: precision, label: "The timestamps' unit: second, millisecond, microsecond or nanosecond (worked out from their size when empty)" }
+      - { name: all_or_nothing, label: "Write nothing when one line is refused (by default the good lines are written)", kind: boolean }
+    query:
+      db: "{{ input.database }}"
+      precision: "{{ input.precision }}"
+      accept_partial: '{{ If(And(Not(IsMissing(input.all_or_nothing)), (input.all_or_nothing = true)), "false", Blank()) }}'
+    headers: { Content-Type: "text/plain; charset=utf-8" }
+    send: "{{ input.lines }}"
+    result: "{'written': status < 300}"
+    output: { written: boolean }
+  query_sql:
+    label: Read with SQL
+    description: "Runs an SQL query on a database and gives its rows, each a record of its columns; $name in the query is a parameter given apart."
+    method: POST
+    path: /api/v3/query_sql
+    inputs:
+      - { name: database, label: "The database", required: true }
+      - { name: sql, label: "The query, such as SELECT * FROM home WHERE time >= $since", required: true }
+      - { name: params, label: "Its parameters (a record, such as {since: 2026-12-04T06:00:00Z})", kind: record }
+    send:
+      db: "{{ input.database }}"
+      q: "{{ input.sql }}"
+      params: "{{ input.params }}"
+      format: json
+    items: value

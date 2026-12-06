@@ -1,0 +1,92 @@
+format: 2
+name: A cited answer from the web with Tavily, in Slack
+description: >-
+  Mention your Slack bot with a question - "@research what changed in the EU packaging rules this year?" - and in a
+  minute it answers in the thread: the question is searched three ways at once with Tavily (the web, recent news,
+  and a deeper search), the five best sources are kept, and a model writes a short answer from those sources only,
+  each point marked with the source it comes from, the links listed under it. When the sources do not answer the
+  question, it says so rather than guess. Only the question (with any email address or phone number in it masked)
+  and the sources go to the model, never who asked. Needs: a Slack credential called slack (an app with the
+  app_mention event and its signing secret), a Tavily credential called tavily, and an AI credential called model.
+category: AI
+trigger:
+  slack: { when: message, credential: slack }
+# What a test runs on: a mention as Slack sends it.
+sample:
+  type: event_callback
+  team_id: T01EXAMPLE
+  event:
+    type: app_mention
+    channel: C05RESEARCH
+    user: U04ABC123
+    text: "<@U07BOTEXAMPLE> what changed in the EU packaging rules for small online shops this year?"
+    ts: "1796461200.001200"
+steps:
+  - where: '{{ And(event.type = "app_mention", IsBlank(event.bot_id)) }}'
+  - name: question
+    set:
+      text: >-
+        {{ Trim(regex_replace(regex_replace(regex_replace(Coalesce(event.text, ""), "<@[A-Z0-9]+>", ""),
+        "[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+", "(email)"), "[+]?[0-9][0-9 ()-]{7,}[0-9]", "(phone)")) }}
+      thread: "{{ Coalesce(event.thread_ts, event.ts) }}"
+  - where: "{{ Len(steps.question.text) >= 8 }}"
+  - name: searches
+    for_each:
+      items: '{{ [{ topic: "general", depth: "basic", range: "" }, { topic: "news", depth: "basic", range: "year" }, { topic: "general", depth: "advanced", range: "" }] }}'
+      steps:
+        - name: found
+          tavily:
+            action: search
+            credential: tavily
+            query: "{{ Left(steps.question.text, 380) }}"
+            topic: "{{ item.topic }}"
+            search_depth: "{{ item.depth }}"
+            time_range: "{{ item.range }}"
+            max_results: 6
+          retry: { attempts: 3, wait: 15s }
+          on_error: continue
+  # The five best, each page once.
+  - name: sources
+    set:
+      list: >-
+        {{ FirstN(Sort(Filter(Flatten(ForAll(steps.searches As s, Coalesce(s.found, []))), Not(IsBlank(url))), score, "desc"), 30) }}
+  - name: best
+    javascript: |
+      const seen = new Set(), kept = [];
+      for (const s of steps.sources.list || []) {
+        const key = String(s.url).replace(/[#?].*$/, "").replace(/\/$/, "");
+        if (seen.has(key)) continue;
+        seen.add(key);
+        kept.push({ n: kept.length + 1, title: s.title || s.url, url: s.url, text: String(s.content || "").slice(0, 1500) });
+        if (kept.length === 5) break;
+      }
+      return kept;
+  - name: answer
+    if:
+      when: "{{ CountRows(steps.best) = 0 }}"
+      then:
+        - slack: { action: reply, credential: slack, channel: "{{ event.channel }}", thread_ts: "{{ steps.question.thread }}", text: "I found nothing on the web for that - could you ask it another way?" }
+          retry: { attempts: 3, wait: 10s }
+        - stop: {}
+  - name: written
+    ai:
+      credential: model
+      system: >-
+        You answer a question from the numbered sources given, and from nothing else. Four to eight short sentences or
+        bullets, plain words; after each point the source it comes from, as [1] or [2][4]. If the sources disagree, say
+        so. If they do not answer the question, say that plainly and say what they do cover. Slack formatting.
+      prompt: >-
+        {{ "Question: " & steps.question.text & Char(10) & Char(10) &
+        Concat(steps.best, "[" & Text(n) & "] " & title & Char(10) & text, Char(10) & Char(10)) }}
+      max_tokens: 700
+    retry: { attempts: 2, wait: 20s }
+  - name: replied
+    slack:
+      action: reply
+      credential: slack
+      channel: "{{ event.channel }}"
+      thread_ts: "{{ steps.question.thread }}"
+      text: >-
+        {{ steps.written.text & Char(10) & Char(10) & "*Sources*" & Char(10) &
+        Concat(steps.best, "[" & Text(n) & "] <" & url & "|" & Left(Substitute(Substitute(title, "|", "-"), ">", ""), 90) & ">", Char(10)) }}
+    retry: { attempts: 3, wait: 10s }

@@ -35,6 +35,27 @@ fn data_survives_a_restart_byte_for_byte_and_offsets_continue() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn a_data_folder_made_here_is_its_owner_s_alone_and_one_that_is_there_is_left_as_it_is() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let new = dir.path().join("made/here");
+    drop(FileStore::open(&new, FileStoreConfig::default()).unwrap());
+    assert_eq!(
+        std::fs::metadata(&new).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    let there = dir.path().join("there");
+    std::fs::create_dir(&there).unwrap();
+    std::fs::set_permissions(&there, std::fs::Permissions::from_mode(0o750)).unwrap();
+    drop(FileStore::open(&there, FileStoreConfig::default()).unwrap());
+    assert_eq!(
+        std::fs::metadata(&there).unwrap().permissions().mode() & 0o777,
+        0o750
+    );
+}
+
 #[test]
 fn a_second_process_cannot_open_the_same_directory() {
     let dir = tempfile::tempdir().unwrap();

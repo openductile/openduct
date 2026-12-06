@@ -1,0 +1,38 @@
+format: 2
+name: Retainer invoices in Xero on the 1st, from your retainer table
+description: >-
+  On the 1st of every month, each active client in the retainers data table gets a Xero invoice for the month's
+  retainer - one line with the description, the amount and your sales account - due in 14 days, as a draft or ready
+  to send, as the table says. Make the table once, under Tables: retainers, with the columns client and contact_id
+  (text; the client's Xero contact id), description (text), amount (number), account_code (text), active (boolean)
+  and approve (boolean: true for AUTHORISED, false for DRAFT). Needs: xero.
+category: Finance
+trigger:
+  schedule: { every: month, on: [1], at: "06:00", timezone: Europe/London }
+# What a test runs on: an event as this trigger gives it.
+sample:
+  scheduled_at: '2026-12-01T06:00:00Z'
+steps:
+  - name: month
+    datetime: { value: '{{ value.scheduled_at }}', timezone: Europe/London, format: "%B %Y" }
+  - name: due
+    datetime: { value: '{{ value.scheduled_at }}', add: 14d, timezone: Europe/London, format: "%Y-%m-%d" }
+  - name: clients
+    table: { name: retainers, action: get, where: '{{ row.active = true }}', sort: client, limit: 1000 }
+  - name: each
+    for_each:
+      items: '{{ steps.clients }}'
+      steps:
+        - name: invoice
+          xero:
+            action: create_invoice
+            credential: xero
+            contact_id: '{{ item.contact_id }}'
+            lines:
+              - Description: '{{ item.description }} - {{ steps.month.formatted }}'
+                Quantity: 1
+                UnitAmount: '{{ item.amount }}'
+                AccountCode: '{{ item.account_code }}'
+            due_date: '{{ steps.due.formatted }}'
+            status: '{{ If((item.approve = true), "AUTHORISED", "DRAFT") }}'
+          retry: { attempts: 3, wait: 30s }

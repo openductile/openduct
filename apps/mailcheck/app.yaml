@@ -1,0 +1,78 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Mailcheck: made by `openduct app from-openapi` from Mailcheck's own API description (mailcheck 1.0.0, OpenAPI 3.0.3,
+# https://app.mailcheck.co/openapi.json, read 2026-11-28; it names no licence), then named and described by hand.
+format: 2
+app: mailcheck
+name: Mailcheck
+category: data
+description: Check that email addresses are real with Mailcheck - one address at once, or a whole list as a batch - each with a trust score and whether its mail server and mailbox exist.
+docs: "https://app.mailcheck.co/docs"
+hosts: [api.mailcheck.co]
+base_url: "https://api.mailcheck.co"
+sign_in:
+  - id: mailcheck
+    label: "An API key"
+    fields: [{ name: api_key, label: "The API key (Mailcheck dashboard, API)", secret: true }]
+    headers: { Authorization: 'Bearer {{ credential.api_key }}' }
+default_action: check_email
+actions:
+  check_email:
+    label: "Check an email address"
+    description: "Whether an address is likely real, at once: a trust score from 0 to 100, whether its domain takes mail, whether the mailbox exists, whether the domain takes any address, whether it is a throwaway address, and public profiles found for it."
+    method: POST
+    path: "/v1/singleEmail:check"
+    timeout: 60
+    inputs: [{ name: email, label: "The email address", required: true }]
+    send: { email: '{{ input.email }}' }
+    output:
+      email: text
+      trustRate: number
+      mxExists: boolean
+      smtpExists: boolean
+      isNotSmtpCatchAll: boolean
+      isNotDisposable: boolean
+      gravatar: record
+      githubUsername: text
+      facebook: record
+  start_batch_check:
+    label: "Start a check of a list"
+    description: "Hands Mailcheck a list of addresses to check in the background, and gives the check's name to follow it by."
+    write: true
+    method: POST
+    path: "/v1/emails:check"
+    inputs: [{ name: emails, label: "The email addresses, as a list", kind: list, required: true }]
+    send: { emails: '{{ input.emails }}' }
+    output: { name: text, metadata: record, done: boolean, result: record }
+  get_batch_check:
+    label: "Get a list check"
+    description: "Where a check of a list stands: how many addresses it has done of how many, whether it is done, and then the address its results are downloaded from - or what went wrong."
+    method: GET
+    path: '/v1/emails/{{ input.operation_name }}'
+    inputs: [{ name: operation_name, label: "The check's name, which starting it gave", required: true }]
+    output: { name: text, metadata: record, done: boolean, result: record }
+  list_batch_checks:
+    label: "List the list checks"
+    description: "Every check of a list the account has started, with how far each is; every page, up to 10."
+    method: GET
+    path: "/v1/emails/operations"
+    inputs: [{ name: page_size, label: "How many to ask for at a time", kind: number }]
+    query: { page_size: '{{ input.page_size }}' }
+    items: "has(value.operations) && value.operations != null ? value.operations : []"
+    next: "!has(value.nextPageToken) || value.nextPageToken == null || value.nextPageToken == '' ? null : {'page_token': value.nextPageToken}"
+    max_pages: 10
+    output: { name: text, metadata: record, done: boolean, result: record }
+triggers:
+  batch_check_done:
+    label: A list check is done
+    description: >-
+      Each check of a list that has finished, looked for every 5 minutes: to fetch its results and carry on.
+    poll:
+      method: GET
+      path: "/v1/emails/operations"
+      # Only the checks that are done: one still running is new when it finishes.
+      items: "has(value.operations) && value.operations != null ? value.operations.filter(o, has(o.done) && o.done == true) : []"
+      next: "!has(value.nextPageToken) || value.nextPageToken == null || value.nextPageToken == '' ? null : {'page_token': value.nextPageToken}"
+      max_pages: 10
+      id: item.name
+      every: 5m

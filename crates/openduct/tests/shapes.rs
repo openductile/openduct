@@ -187,12 +187,13 @@ fn a_webhook_answers_with_its_respond_step_and_a_failed_run_starts_the_workflow_
     // Double it ran only as a step of Quote's: it has no run of its own.
     assert!(!names.contains("Double it"), "{names:?}");
     // The log, kept as OpenTelemetry records in the data directory, read back for the installation's admin.
+    // (Beside its files is the folder the runs' traces are kept in.)
     let file = std::fs::read_dir(data.path().join("logs"))
         .unwrap()
-        .next()
-        .unwrap()
-        .unwrap()
-        .path();
+        .filter_map(Result::ok)
+        .map(|f| f.path())
+        .find(|p| p.is_file())
+        .unwrap();
     let text = std::fs::read_to_string(&file).unwrap();
     let first: Value = serde_json::from_str(text.lines().next().unwrap()).unwrap();
     let resource = &first["resourceLogs"][0];

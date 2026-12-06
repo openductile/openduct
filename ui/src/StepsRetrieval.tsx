@@ -208,9 +208,9 @@ function SplitBody({ fields, set, setBody }: { fields: Fields; set: Put; setBody
           <p className="hint">Each a text, or a record with text (and source, metadata). In the name below, the document is item.</p>
         </>
       ) : (
-        <Area label="Text" hint="with {{ }} for values" value={String(fields.text ?? "")} onChange={(v) => set("text", v)} />
+        <Area label="Text" hint="text, with formulas in {{ }}" value={String(fields.text ?? "")} onChange={(v) => set("text", v)} />
       )}
-      <Text label="Document's name" value={String(fields.source ?? "")} onChange={(v) => set("source", v || undefined)} placeholder="{{ value.title }}" wide />
+      <Text label="Document's name" value={String(fields.source ?? "")} onChange={(v) => set("source", v || undefined)} placeholder="=value.title" wide />
       <div className="row">
         <label>
           By
@@ -219,9 +219,10 @@ function SplitBody({ fields, set, setBody }: { fields: Fields; set: Put; setBody
             <option value="sentences">sentences</option>
             <option value="markdown">Markdown headings</option>
             <option value="characters">characters</option>
+            <option value="tokens">tokens (estimated)</option>
           </select>
         </label>
-        <NumberField label="Size" hint="characters" value={fields.size ?? 1000} min={50} max={20000} onChange={(v) => set("size", v)} />
+        <NumberField label="Size" hint={fields.by === "tokens" ? "tokens" : "characters"} value={fields.size ?? 1000} min={50} max={20000} onChange={(v) => set("size", v)} />
         <NumberField label="Overlap" value={fields.overlap} min={0} hint="optional" onChange={(v) => set("overlap", v || undefined)} />
         <label className="check">
           <input type="checkbox" checked={fields.format === "html"} onChange={(e) => set("format", e.target.checked ? "html" : undefined)} />
@@ -292,7 +293,7 @@ function AskBody({ fields, set, setBody }: { fields: Fields; set: Put; setBody: 
   const answering = String(fields.answer_with ?? fields.embed_with ?? "");
   return (
     <>
-      <Area label="Question" hint="with {{ }} for values" value={String(fields.question ?? "")} onChange={(v) => set("question", v)} />
+      <Area label="Question" hint="text, with formulas in {{ }}" value={String(fields.question ?? "")} onChange={(v) => set("question", v)} />
       <TableFields fields={fields} set={set} setBody={setBody} />
       <EmbedFields fields={fields} set={set} what="Vectors from" />
       <div className="row top">

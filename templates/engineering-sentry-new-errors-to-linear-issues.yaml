@@ -1,0 +1,69 @@
+format: 2
+name: Open a Linear issue for each new Sentry error
+description: >-
+  Every few minutes Sentry is asked for errors it has seen for the first time. Each becomes an issue in Linear for
+  the team that owns the service - titled "[SHOP-WEB] TypeError: price is null", with where it happened, when it was
+  first seen, how many events and people it has hit so far, and a link to the error in Sentry - urgent for a crash
+  (fatal), high for an error. Projects can go to different teams; the rest go to your default team. Each Sentry issue
+  opens one Linear issue. Nothing is sent to a model. Needs: a Sentry credential called sentry (a token that may read
+  issues), and a Linear credential called linear.
+category: Engineering
+trigger:
+  # Your organization's slug (in Sentry's address) and which new issues count.
+  sentry: { when: new_issue, credential: sentry, organization_id_or_slug: harbourworks, query: "is:unresolved level:[error,fatal]" }
+# What a test runs on: an issue as Sentry lists it.
+sample:
+  id: "4500000002"
+  shortId: SHOP-WEB-4
+  title: "TypeError: Cannot read properties of null (reading 'price')"
+  culprit: "app/checkout/summary.tsx in total"
+  permalink: https://harbourworks.sentry.io/issues/4500000002/
+  level: error
+  status: unresolved
+  platform: javascript
+  count: "37"
+  userCount: 12
+  firstSeen: "2026-12-03T09:40:00Z"
+  lastSeen: "2026-12-03T09:52:00Z"
+  project: { id: "11", slug: shop-web, name: shop-web }
+  metadata: { type: TypeError, value: "Cannot read properties of null (reading 'price')", filename: app/checkout/summary.tsx, function: total }
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the Linear team new errors go to, teams for some Sentry projects (project slug to
+      # team id), and labels for them (Linear label ids, with commas; none when empty).
+      team: '{{ "tm-1" }}'
+      teams_by_project: '{{ { "shop-api": "tm-2", "warehouse": "tm-3" } }}'
+      labels: '{{ "" }}'
+  - name: issue
+    javascript: |
+      const s = steps.settings, p = value.project || {}, m = value.metadata || {};
+      const service = String(p.slug || p.name || "app").toUpperCase();
+      const title = String(value.title || m.type || "Error");
+      const where = value.culprit || [m.filename, m.function].filter(Boolean).join(" in ");
+      const lines = [
+        "**" + title + "**",
+        "",
+        where ? "- Where: `" + where + "`" : null,
+        "- Level: " + (value.level || "error") + (value.platform ? " (" + value.platform + ")" : ""),
+        "- First seen: " + String(value.firstSeen || "").replace("T", " ").replace(/\.\d+Z$|Z$/, " UTC"),
+        "- So far: " + (value.count || 1) + " event" + (String(value.count) === "1" ? "" : "s") + ", " + (value.userCount || 0) + " " + (value.userCount === 1 ? "person" : "people"),
+        "",
+        "[Open " + (value.shortId || "it") + " in Sentry](" + value.permalink + ")",
+      ].filter((l) => l !== null);
+      return {
+        title: "[" + service + "] " + (title.length > 80 ? title.slice(0, 79) + "…" : title),
+        description: lines.join("\n"),
+        team: (s.teams_by_project || {})[p.slug] || s.team,
+        priority: value.level === "fatal" ? 1 : 2,
+      };
+  - name: opened
+    linear:
+      action: create_issue
+      credential: linear
+      team_id: "{{ steps.issue.team }}"
+      title: "{{ steps.issue.title }}"
+      description: "{{ steps.issue.description }}"
+      priority: "{{ steps.issue.priority }}"
+      label_ids: '{{ If(IsBlank(steps.settings.labels), Blank(), steps.settings.labels) }}'
+    retry: { attempts: 3, wait: 1m }

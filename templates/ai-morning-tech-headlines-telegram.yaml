@@ -1,3 +1,4 @@
+format: 2
 name: Morning tech headlines in your Telegram channel
 description: >-
   Every morning at 7:00 (Berlin time), read the ten top stories on Hacker News through its public API, have a model
@@ -18,11 +19,11 @@ steps:
     retry: { attempts: 3, wait: 30s }
   - name: ten
     list:
-      items: steps.top.body
+      items: '{{ steps.top.body }}'
       limit: 10
   - name: stories
     for_each:
-      items: steps.ten
+      items: '{{ steps.ten }}'
       steps:
         - name: story
           http:
@@ -40,21 +41,22 @@ steps:
   - name: lines
     set:
       list: >-
-        steps.stories.filter(s, has(s.story.body) && has(s.story.body.title)).map(s,
-          s.story.body.title + ' (' + string(s.story.body.score) + ' points) ' +
-          (has(s.story.body.url) ? s.story.body.url : 'https://news.ycombinator.com/item?id=' + string(s.story.body.id)))
-  - where: size(steps.lines.list) > 0
+        {{ ForAll(Filter(steps.stories As s, And(Not(IsMissing(s.story.body)), Not(IsMissing(s.story.body.title))))
+        As s, (((s.story.body.title & " (") & Text(s.story.body.score)) & " points) ") &
+        If(Not(IsMissing(s.story.body.url)), s.story.body.url, "https://news.ycombinator.com/item?id=" &
+        Text(s.story.body.id))) }}
+  - where: '{{ Len(steps.lines.list) > 0 }}'
   - name: note
     ai:
       credential: model
       system: >-
         You write a short morning note for a busy product team: in three sentences at most, what the tech world is
         talking about today, judged from these headlines. No hype, no emoji.
-      prompt: "{{ steps.lines.list.join('\\n') }}"
+      prompt: "{{ Concat(steps.lines.list, Value, Char(10)) }}"
       max_tokens: 250
   - name: post
     telegram:
       credential: bot
       chat_id: "@your_team_channel"
-      text: "{{ steps.note.text }}\n\n{{ steps.lines.list.join('\\n') }}"
+      text: "{{ steps.note.text }}\n\n{{ Concat(steps.lines.list, Value, Char(10)) }}"
     retry: { attempts: 3, wait: 10s }

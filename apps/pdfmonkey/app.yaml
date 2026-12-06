@@ -1,0 +1,131 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# PDFMonkey: written by hand from PDFMonkey's documentation, https://docs.pdfmonkey.io (read 2026-12-04):
+# Authentication (the secret API key as a Bearer token, GET /api/v1/current_user, the {errors: [{status, title,
+# detail}]} refusal), Documents API (POST /api/v1/documents with document_template_id, payload, meta and status;
+# POST /api/v1/documents/sync, which waits for the file and gives a document_card; GET /api/v1/document_cards/{id};
+# GET /api/v1/document_cards with q[...] filters and page[number]; validation errors as {errors: {field: [...]}}),
+# Document Statuses, and Templates API (GET /api/v1/document_template_cards with q[workspace_id]). PDFMonkey's webhooks
+# are signed the Svix way (a key in Base64 over id, time and body), which a trigger here cannot check: finished
+# documents are asked for instead.
+format: 2
+app: pdfmonkey
+name: PDFMonkey
+category: documents
+description: "PDFs (and images) made in PDFMonkey from a template and data - quotes, invoices, certificates - with a link to download each one, and finished documents as a trigger."
+docs: https://docs.pdfmonkey.io
+hosts: [api.pdfmonkey.io]
+base_url: https://api.pdfmonkey.io/api/v1
+sign_in:
+  - id: pdfmonkey
+    label: The secret API key
+    fields:
+      - { name: api_key, label: "The secret API key (PDFMonkey's dashboard - API Key)", secret: true }
+    headers: { Authorization: "Bearer {{ credential.api_key }}" }
+error: >-
+  status < 400 ? null
+  : (has(value.errors) && type(value.errors) == list && size(value.errors) > 0 ? (has(value.errors[0].detail) ? value.errors[0].detail : string(value.errors[0].title))
+    : (has(value.errors) && type(value.errors) == map ? value.errors.map(k, k + ' ' + (type(value.errors[k]) == list ? value.errors[k].join(', ') : string(value.errors[k]))).join('; ') : null))
+actions:
+  generate_document:
+    label: Make a document and wait for it
+    description: "A PDF (or image) made from a template and its data, waited for (up to 5 minutes): its status (success or failure), file name and a link to download it for the next hour."
+    write: true
+    method: POST
+    path: /documents/sync
+    timeout: 300
+    inputs: &doc_inputs
+      - { name: template_id, label: "The template's id", required: true }
+      - { name: data, label: "Its data (such as {client: Ana Weber, lines: [...]})", kind: record, required: true }
+      - { name: file_name, label: "The file's name (such as Quote Q-1043.pdf)" }
+      - { name: meta, label: "Data of your own kept with it", kind: record }
+    send:
+      document:
+        document_template_id: "{{ input.template_id }}"
+        status: pending
+        payload: "{{ input.data }}"
+        meta: '{{ If(IsBlank(input.file_name) && IsBlank(input.meta), Blank(), merge(Coalesce(input.meta, {}), If(IsBlank(input.file_name), {}, { _filename: input.file_name }))) }}'
+    result: value.document_card
+    output: &card { id: text, status: text, filename: text, download_url: text, preview_url: text, public_share_link: text, failure_cause: text, document_template_id: text, document_template_identifier: text, output_type: text, meta: text, created_at: text, updated_at: text }
+  create_document:
+    label: Make a document
+    description: "A document made from a template and its data, started at once (or kept as a draft); it is ready seconds later - read it with Get a document, or wait for it with the trigger."
+    write: true
+    method: POST
+    path: /documents
+    inputs:
+      - { name: template_id, label: "The template's id", required: true }
+      - { name: data, label: "Its data", kind: record, required: true }
+      - { name: file_name, label: "The file's name (such as Quote Q-1043.pdf)" }
+      - { name: meta, label: "Data of your own kept with it", kind: record }
+      - { name: draft, label: "Keep it as a draft (not made yet)", kind: boolean }
+    send:
+      document:
+        document_template_id: "{{ input.template_id }}"
+        status: '{{ If(input.draft = true, "draft", "pending") }}'
+        payload: "{{ input.data }}"
+        meta: '{{ If(IsBlank(input.file_name) && IsBlank(input.meta), Blank(), merge(Coalesce(input.meta, {}), If(IsBlank(input.file_name), {}, { _filename: input.file_name }))) }}'
+    result: value.document
+    output: *card
+  get_document:
+    label: Get a document
+    description: "One document's status (draft, pending, generating, success or failure) and, once made, its file name and a fresh download link (good for an hour)."
+    method: GET
+    path: "/document_cards/{{ input.id }}"
+    inputs:
+      - { name: id, label: "The document's id", required: true }
+    result: value.document_card
+    output: *card
+  list_documents:
+    label: List documents
+    description: "Documents - of some templates, of one status, changed since a time, or by file name - with their download links; up to 1,000."
+    method: GET
+    path: /document_cards
+    inputs:
+      - { name: template_id, label: "Only of these templates (ids, with commas)" }
+      - { name: status, label: "Only draft, pending, generating, success or failure" }
+      - { name: updated_since, label: "Changed since (such as 2026-12-01T00:00:00Z)" }
+      - { name: search, label: "A document's id, or part of its file name" }
+    query: { "q[document_template_id]": "{{ input.template_id }}", "q[status]": "{{ input.status }}", "q[updated_since]": "{{ input.updated_since }}", "q[search]": "{{ input.search }}" }
+    items: "has(value.document_cards) ? value.document_cards : []"
+    next: "has(value.meta) && has(value.meta.next_page) && value.meta.next_page != null ? {'page[number]': string(value.meta.next_page)} : null"
+    max_pages: 20
+    output: *card
+  list_templates:
+    label: List templates
+    description: "A workspace's templates, each with its id and name."
+    method: GET
+    path: /document_template_cards
+    inputs:
+      - { name: workspace_id, label: "The workspace's id (its app_id, on any of its documents)", required: true }
+    query: { "q[workspace_id]": "{{ input.workspace_id }}" }
+    items: "has(value.document_template_cards) ? value.document_template_cards : []"
+    next: "has(value.meta) && has(value.meta.next_page) && value.meta.next_page != null ? {'page[number]': string(value.meta.next_page)} : null"
+    max_pages: 10
+    output: { id: text, identifier: text, app_id: text, output_type: text, edition_mode: text, created_at: text, updated_at: text }
+  get_account:
+    label: "Get the account's details"
+    description: "The account the key belongs to: its plan and the documents it may still make this period."
+    method: GET
+    path: /current_user
+    result: value.current_user
+    output: { id: text, email: text, desired_name: text, current_plan: text, current_plan_interval: text, available_documents: number, paying_customer: boolean }
+triggers:
+  document_finished:
+    label: A document finished
+    description: "Each document that finished (success, or failure when asked) - of some templates, when given - asked for every 5 minutes over the day before each poll, each once."
+    inputs:
+      - { name: template_id, label: "Only of these templates (ids, with commas)" }
+      - { name: status, label: "success (the default) or failure" }
+    poll:
+      method: GET
+      path: /document_cards
+      query:
+        "q[document_template_id]": "{{ input.template_id }}"
+        "q[status]": '{{ Coalesce(input.status, "success") }}'
+        "q[updated_since]": '{{ format_time(add_time(Coalesce(input.now, Now()), -1, "days"), "%Y-%m-%dT%H:%M:%SZ") }}'
+      items: "has(value.document_cards) ? value.document_cards : []"
+      next: "has(value.meta) && has(value.meta.next_page) && value.meta.next_page != null ? {'page[number]': string(value.meta.next_page)} : null"
+      max_pages: 10
+      id: item.id
+      every: 5m

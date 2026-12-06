@@ -68,11 +68,12 @@ tasks itself. Dates are Unix time in milliseconds, as ClickUp takes them.
 
 ## Tested
 
-Recorded exchanges (`tests/`): those made from the API description's schemas, and by hand the pages of tasks
-(counted from 0, until `last_page`) and of comments (by the last one's `start` and `start_id`), a refusal in
-ClickUp's words, a task made signed in with ClickUp, and the trigger's registering, a signed delivery, a delivery
-not chosen, a forged one and the removal. Signatures made with HMAC-SHA256 outside OpenDuct, as ClickUp documents.
-Not run against a live ClickUp workspace.
+Not run against a live account; tested against recorded exchanges.
+
+Recorded exchanges (`tests/`): those made from the API description's schemas, and by hand the pages of tasks (counted
+from 0, until `last_page`) and of comments (by the last one's `start` and `start_id`), a refusal in ClickUp's words, a
+task made signed in with ClickUp, and the trigger's registering, a signed delivery, a delivery not chosen, a forged one
+and the removal. Signatures made with HMAC-SHA256 outside OpenDuct, as ClickUp documents.
 
 ```sh
 openduct app check apps/clickup --bar 80

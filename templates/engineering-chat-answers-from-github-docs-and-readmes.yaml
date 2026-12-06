@@ -1,0 +1,108 @@
+format: 2
+name: Answer developers' questions in a chat from the docs and READMEs in your GitHub repositories
+description: >-
+  A chat for your developers, on a page of its own with a password. Each question is searched for in the Markdown
+  docs and READMEs of your GitHub organisation, with GitHub's own code search - so it always reads what is on the
+  default branches now. The files found are read and cut at their headings, the sections closest to the question
+  are picked here, and a model answers from those only, linking each source to the file and heading. When the docs
+  do not say, it says so. GitHub allows a few searches a minute, so it suits a team, not a crowd. Needs: a GitHub
+  credential called github (a token that can read the repositories), and an AI credential called model.
+category: Engineering
+trigger:
+  chat:
+    texts:
+      title: Ask the docs
+      welcome: Ask about our services, set-up, deploys or conventions - I answer from the repositories' docs.
+      placeholder: Your question
+    origins: []
+    # Set a password of your own: the chat answers from your private repositories.
+    password: change-this-password
+    history: 6
+    stream: answer
+    limits: { message: 1500, per_session: 8, per_address: 20 }
+# What a test runs on: a message as this trigger gives it.
+sample:
+  message: How do I run the payments service locally?
+  session: eccbc87e4b5ce2fe28308fd9f2a7baf3
+  history: []
+  person: {}
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the organisation (or user) whose repositories are searched, and how many files a
+      # question reads at most.
+      org: '{{ "acme" }}'
+      files: "{{ 4 }}"
+  - name: question
+    javascript: |
+      const text = String(value.message || "").replace(/[\w.+-]+@[\w-]+(\.[\w-]+)+/g, "[email]").slice(0, 1500);
+      const stop = new Set("a an and are as at be by can do does for from has have how i if in is it its my of on or the to we what when where which who will with you your me am our any there this that use using get run".split(" "));
+      const words = [...new Set(text.toLowerCase().replace(/\[email\]/g, " ").split(/[^\p{L}\p{N}_-]+/u).filter((w) => w.length > 2 && !stop.has(w)))];
+      const history = (value.history || []).slice(-6).map((m) => ({ role: m.role, content: String(m.content || "").slice(0, 1500) }));
+      // GitHub finds files holding every word: the three most telling (the longest) are searched for.
+      const pick = [...words].sort((a, b) => b.length - a.length).slice(0, 3);
+      return { text, words, history, q: pick.length ? pick.join(" ") + " org:" + steps.settings.org + " extension:md" : "" };
+  - name: looked
+    if:
+      when: "{{ Not(IsBlank(steps.question.q)) }}"
+      then:
+        - name: found
+          github: { action: search_code, credential: github, q: "{{ steps.question.q }}", limit: 10 }
+          retry: { attempts: 2, wait: 20s }
+  - name: read
+    for_each:
+      items: "{{ FirstN(Coalesce(steps.found, []), steps.settings.files) }}"
+      steps:
+        - name: file
+          github: { action: read_file, credential: github, owner: "{{ item.owner }}", repo: "{{ item.repo }}", path: "{{ item.path }}" }
+          on_error: continue
+  # Each file cut at its headings; the sections sharing most words with the question kept.
+  - name: passages
+    javascript: |
+      const stem = (w) => w.slice(0, 5);
+      const q = new Set(steps.question.words.map(stem));
+      const words = (t) => new Set(t.toLowerCase().split(/[^\p{L}\p{N}_-]+/u).filter((w) => w.length > 2).map(stem));
+      const anchor = (h) => h.toLowerCase().trim().replace(/[^\p{L}\p{N}\s_-]/gu, "").replace(/\s/g, "-");
+      const pieces = [];
+      (steps.read || []).forEach((r) => {
+        const f = r.file || {};
+        if (!f.text) return;
+        let heading = "", cur = [], fence = false;
+        const repo = String(f.url || "").split("/").slice(3, 5).join("/");
+        const flush = () => {
+          const text = cur.join("\n").trim();
+          if (text.length > 30) pieces.push({ file: repo + "/" + f.path, heading, url: f.url + (heading ? "#" + anchor(heading) : ""), text: text.slice(0, 1800) });
+          cur = [];
+        };
+        for (const line of String(f.text).split("\n")) {
+          if (/^\s*```/.test(line)) fence = !fence;
+          const h = !fence && line.match(/^#{1,4}\s+(.+?)\s*#*\s*$/);
+          if (h) { flush(); heading = h[1]; }
+          cur.push(line);
+        }
+        flush();
+      });
+      return pieces.map((p) => ({ ...p, score: [...words(p.text)].filter((w) => q.has(w)).length }))
+        .filter((p) => p.score > 0).sort((a, b) => b.score - a.score).slice(0, 6).map((p, i) => ({ n: i + 1, ...p }));
+  - name: answer
+    ai:
+      credential: model
+      system: >-
+        You answer a developer's question using only the documentation sections given, numbered. Answer briefly,
+        with commands and settings exactly as the docs write them, and put the numbers of the sections you used in
+        brackets, like [2]. If the sections do not answer it, say only: The docs do not say. [none]
+      messages: "{{ steps.question.history }}"
+      prompt: '{{ If(CountRows(steps.passages) = 0, "(Nothing was found in the docs.)", Concat(steps.passages, "Section " & n & " (" & file & If(IsBlank(heading), "", " - " & heading) & "):" & Char(10) & text, Char(10) & Char(10))) & Char(10) & Char(10) & "Question: " & steps.question.text }}'
+      temperature: 0
+      max_tokens: 800
+    retry: { attempts: 2, wait: 10s }
+  - name: reply
+    javascript: |
+      const said = String((steps.answer || {}).text || "").trim();
+      if (/\[none\]/i.test(said) || !(steps.passages || []).length) return { text: "The docs do not say. If you find out, add it to the repository's docs so the next person finds it." };
+      const used = [...new Set([...said.matchAll(/\[(\d+)\]/g)].map((m) => Number(m[1])))];
+      const links = steps.passages.filter((p) => used.includes(p.n)).map((p) => "[" + p.n + "] " + p.file + (p.heading ? " - " + p.heading : "") + ": " + p.url);
+      return { text: said + (links.length ? "\n\n" + links.join("\n") : "") };
+  - name: respond
+    respond:
+      body: { text: "{{ steps.reply.text }}" }

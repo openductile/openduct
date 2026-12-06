@@ -1,0 +1,161 @@
+format: 2
+name: Answer from a shared OneDrive folder in Microsoft Teams, citing file and page
+description: >-
+  A shared folder in OneDrive becomes an assistant in a Teams channel: someone asks a question there, and the answer
+  comes back in the thread, from the folder's documents only, with each source named by its file and page
+  ("Travel policy.docx p.3"). Before each answer, the files added or changed in the folder since the last question
+  are read - Word, PowerPoint and Excel files of up to 2 MB turned into PDFs by Microsoft, so every passage keeps its page - and
+  kept in a searchable store (up to 20 files at a time, so a large folder is read over the first few questions);
+  files taken out of the folder are dropped from it. The passages closest to the question are given to a model,
+  which answers from them alone, or says the documents do not cover it. The model gets the question with email
+  addresses and phone numbers hidden, and the passages - never who asked. Needs: a Microsoft Teams credential called
+  teams, a Microsoft 365 credential called m365 (the account whose OneDrive holds the folder), a PostgreSQL
+  credential with pgvector called docs_db (the table is made on the first run), and an AI credential called model
+  (one that answers and makes embeddings).
+category: Documents
+trigger:
+  teams:
+    when: new_message
+    credential: teams
+    # Change these to your own: the team and the channel people ask in.
+    team_id: fbe2bf47-16c8-47cf-b4a5-4b9b187c508b
+    channel_id: "19:4a95f7d8db4c4e7fae857bcebe0623e6@thread.tacv2"
+# What a test runs on: a new message as the trigger gives it.
+sample:
+  kind: channel
+  team_id: fbe2bf47-16c8-47cf-b4a5-4b9b187c508b
+  channel_id: "19:4a95f7d8db4c4e7fae857bcebe0623e6@thread.tacv2"
+  chat_id: ""
+  message_id: "1612293113399"
+  reply_id: ""
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the folder (its path from the top of the OneDrive), and how many passages an
+      # answer reads.
+      folder: '{{ "Shared/Team handbook" }}'
+      passages: "{{ 6 }}"
+  # New questions only - not replies in a thread, the answers among them.
+  - where: "{{ IsBlank(reply_id) }}"
+  - name: posted
+    teams: { action: read_message, credential: teams, team_id: "{{ team_id }}", channel_id: "{{ channel_id }}", message_id: "{{ message_id }}" }
+    retry: { attempts: 3, wait: 15s }
+  - name: question
+    javascript: |
+      const html = String(((steps.posted || {}).body || {}).content || "");
+      const plain = html.replace(/<at[^>]*>.*?<\/at>/gi, " ").replace(/<br\s*\/?>/gi, "\n").replace(/<\/(p|div|li)>/gi, "\n")
+        .replace(/<[^>]+>/g, " ").replace(/&nbsp;/g, " ").replace(/&amp;/g, "&").replace(/&lt;/g, "<").replace(/&gt;/g, ">")
+        .replace(/[ \t]+/g, " ").trim();
+      return { text: plain.replace(/[\w.+-]+@[\w-]+(\.[\w-]+)+/g, "[email]").replace(/\+?\d[\d\s().\/-]{7,}\d/g, "[phone]").slice(0, 1500) };
+  - where: "{{ Len(steps.question.text) > 3 }}"
+  # The folder now, and what changed in it since the last question.
+  - name: files
+    storage:
+      action: list
+      credential: m365
+      drive: me
+      path: "{{ steps.settings.folder }}"
+      pattern: "*.pdf, *.docx, *.doc, *.pptx, *.ppt, *.xlsx, *.odt, *.rtf"
+      recursive: true
+    retry: { attempts: 3, wait: 15s }
+  - name: changes
+    javascript:
+      state: true
+      code: |
+        const seen = (state && state.seen) || {};
+        // Microsoft turns Office files of up to 2 MB into PDFs: larger ones are left out.
+        const now = (steps.files.files || []).filter((f) => f.kind === "file" && (/\.pdf$/i.test(f.name) || Number(f.size || 0) <= 2000000));
+        const paths = new Set(now.map((f) => f.path));
+        const changed = now.filter((f) => seen[f.path] !== f.modified).slice(0, 20)
+          .map((f) => ({ path: f.path, name: f.name, modified: f.modified, pdf: /\.pdf$/i.test(f.name) }));
+        const gone = Object.keys(seen).filter((p) => !paths.has(p));
+        return { changed, gone };
+  - name: indexed
+    for_each:
+      items: "{{ steps.changes.changed }}"
+      steps:
+        - name: file
+          microsoft_365: { action: download_drive_file, credential: m365, path: "{{ item.path }}", as_pdf: "{{ Not(item.pdf) }}" }
+          retry: { attempts: 2, wait: 15s }
+          on_error: continue
+        - name: pages
+          extract_file: { file: "{{ steps.file }}", format: pdf, by_page: true }
+          on_error: continue
+        - name: split
+          split_text:
+            documents: >-
+              {{ ForAll(Filter(Sequence(CountRows(Coalesce(steps.pages.page_texts, []))), Len(Trim(Index(steps.pages.page_texts, Value))) > 0) As n,
+              { text: Index(steps.pages.page_texts, n), source: item.path, metadata: { file: item.name, page: n } }) }}
+            size: 1200
+            overlap: 150
+        - name: kept
+          vector_store:
+            action: add
+            credential: docs_db
+            table: drive_pieces
+            create: true
+            embed_with: model
+            pieces: "{{ steps.split.pieces }}"
+          retry: { attempts: 2, wait: 15s }
+          on_error: continue
+  - name: dropped
+    if:
+      when: "{{ CountRows(steps.changes.gone) > 0 }}"
+      then:
+        - name: removed
+          vector_store: { action: delete, credential: docs_db, table: drive_pieces, source: "{{ steps.changes.gone }}" }
+          retry: { attempts: 2, wait: 15s }
+  # Only the files read and kept are noted: one that failed is read again with the next question.
+  - name: remember
+    javascript:
+      state: true
+      code: |
+        const seen = (state && state.seen) || {};
+        steps.changes.changed.forEach((f, i) => {
+          const r = steps.indexed[i] || {};
+          if (!(r.file || {}).error && !(r.kept || {}).error) seen[f.path] = f.modified;
+        });
+        for (const p of steps.changes.gone) delete seen[p];
+        state.seen = seen;
+        return { known: Object.keys(seen).length };
+  - name: found
+    vector_store:
+      action: search
+      credential: docs_db
+      table: drive_pieces
+      embed_with: model
+      query: "{{ steps.question.text }}"
+      top_k: 6
+      min_score: 0.25
+    retry: { attempts: 2, wait: 15s }
+  - name: sources
+    set:
+      list: >-
+        {{ ForAll(FirstN(Coalesce(steps.found.matches, []), steps.settings.passages) As m,
+        { file: m.metadata.file, page: m.metadata.page, text: m.text }) }}
+  - name: answer
+    ai:
+      credential: model
+      system: >-
+        You answer a colleague's question using only the passages given, numbered, each from a file and page. Answer
+        briefly and plainly, in the question's language, and put the passage numbers you used in brackets, like [2].
+        If the passages do not answer the question, say so in one sentence; never answer from general knowledge.
+      prompt: >-
+        {{ "Question: " & steps.question.text & Char(10) & Char(10) &
+        If(CountRows(steps.sources.list) = 0, "No passage was found.",
+        Concat(Sequence(CountRows(steps.sources.list)) As n, "Passage " & n & " (" & Index(steps.sources.list, n).file & " p." & Index(steps.sources.list, n).page & "):" & Char(10) &
+        Index(steps.sources.list, n).text, Char(10) & Char(10))) }}
+      temperature: 0
+      max_tokens: 700
+    retry: { attempts: 2, wait: 15s }
+  - name: reply
+    javascript: |
+      const esc = (t) => String(t).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+      const text = String((steps.answer || {}).text || "");
+      const used = [...new Set([...text.matchAll(/\[(\d+)\]/g)].map((m) => Number(m[1])))];
+      const src = steps.sources.list.map((s, i) => ({ ...s, n: i + 1 })).filter((s) => used.includes(s.n))
+        .map((s) => "<li>[" + s.n + "] " + esc(s.file) + " p." + s.page + "</li>");
+      return { html: "<p>" + esc(text).replace(/\n/g, "<br>") + "</p>" + (src.length ? "<p>Sources:</p><ul>" + src.join("") + "</ul>" : "") };
+  - name: in_thread
+    teams: { action: reply_in_thread, credential: teams, team_id: "{{ team_id }}", channel_id: "{{ channel_id }}", message_id: "{{ message_id }}", text: "{{ steps.reply.html }}", format: html }
+    retry: { attempts: 3, wait: 15s }

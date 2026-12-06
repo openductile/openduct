@@ -1,0 +1,234 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Housecall Pro: customers, their addresses, service zones, booking windows, jobs (made, booked for a time, listed, with
+# their lines and invoices) and job notes, written by hand from Housecall Pro's public API description (OpenAPI
+# 3, https://docs.housecallpro.com - its export, reference/housecall.v1.yaml - read 2026-12-04). Labels and
+# descriptions are our own words.
+format: 2
+app: housecall_pro
+name: Housecall Pro
+category: operations
+description: Customers, their addresses, jobs with their lines and invoices, and notes on jobs in Housecall Pro, for home service businesses.
+docs: https://docs.housecallpro.com/docs/housecall-public-api
+hosts: [api.housecallpro.com]
+base_url: https://api.housecallpro.com
+sign_in:
+  - id: housecall_pro
+    label: An API key
+    fields:
+      - { name: api_key, label: "An API key with full access (My Apps, API Key Management; MAX plan, an admin)", secret: true }
+    headers: { Authorization: "Token {{ credential.api_key }}" }
+# Housecall Pro's refusals: {"error": {"message": "..."}}, {"errors": {"field": ["..."]}} or {"message": "..."}.
+error: >-
+  status < 400 ? null
+  : (type(value) != map ? null
+    : (has(value.error)
+      ? (type(value.error) == map && has(value.error.message) ? string(value.error.message) : string(value.error))
+      : (has(value.errors) && type(value.errors) == map && size(value.errors) > 0
+        ? value.errors.map(k, k + ' ' + value.errors[k].join(', ')).join('; ')
+        : (has(value.message) ? string(value.message) : null))))
+actions:
+  find_customers:
+    label: Find customers
+    description: "Customers whose name, email, phone number or address matches what is asked (all of them when nothing is), newest first, each with their addresses."
+    method: GET
+    path: /customers
+    inputs:
+      - { name: query, label: "What to look for: a name, an email address, a phone number or part of an address" }
+    query: { q: "{{ input.query }}", page: "1" }
+    items: "has(value.customers) ? value.customers : []"
+    next: "has(value.page) && has(value.total_pages) && value.page < value.total_pages ? {'page': string(int(value.page) + 1)} : null"
+    output: &customer { id: text, first_name: text, last_name: text, email: text, mobile_number: text, home_number: text, company: text, notifications_enabled: boolean, lead_source: text, notes: text, tags: list, addresses: list }
+  add_customer:
+    label: Add a customer
+    description: "A new customer, with an address when one is given (its id is in the customer's addresses)."
+    write: true
+    method: POST
+    path: /customers
+    inputs:
+      - { name: first_name, label: "First name" }
+      - { name: last_name, label: "Last name" }
+      - { name: email, label: "Email" }
+      - { name: mobile_number, label: "Mobile number" }
+      - { name: company, label: "Company" }
+      - { name: notify, label: "Send them Housecall Pro's notifications (on the way, invoices)", kind: boolean }
+      - { name: lead_source, label: "Where they came from (a lead source's name)" }
+      - { name: notes, label: "Notes" }
+      - { name: tags, label: "Tags", kind: list }
+      - { name: street, label: "Street (for an address)" }
+      - { name: street_line_2, label: "Street, second line" }
+      - { name: city, label: "City" }
+      - { name: state, label: "State" }
+      - { name: zip, label: "ZIP code" }
+      - { name: country, label: "Country" }
+    send:
+      first_name: "{{ input.first_name }}"
+      last_name: "{{ input.last_name }}"
+      email: "{{ input.email }}"
+      mobile_number: "{{ input.mobile_number }}"
+      company: "{{ input.company }}"
+      notifications_enabled: "{{ input.notify }}"
+      lead_source: "{{ input.lead_source }}"
+      notes: "{{ input.notes }}"
+      tags: "{{ input.tags }}"
+      addresses: >-
+        {{ If(IsBlank(input.street), Blank(), [{ street: input.street, street_line_2: If(IsBlank(input.street_line_2), Blank(), input.street_line_2),
+          city: input.city, state: input.state, zip: input.zip, country: input.country }]) }}
+    output: *customer
+  add_address:
+    label: Add an address to a customer
+    description: "Another address of a customer's, such as a second property to work at."
+    write: true
+    method: POST
+    path: "/customers/{{ input.customer_id }}/addresses"
+    inputs:
+      - { name: customer_id, label: "The customer's id", required: true }
+      - { name: street, label: "Street", required: true }
+      - { name: street_line_2, label: "Street, second line" }
+      - { name: city, label: "City", required: true }
+      - { name: state, label: "State", required: true }
+      - { name: zip, label: "ZIP code", required: true }
+      - { name: country, label: "Country", required: true }
+    send:
+      street: "{{ input.street }}"
+      street_line_2: "{{ input.street_line_2 }}"
+      city: "{{ input.city }}"
+      state: "{{ input.state }}"
+      zip: "{{ input.zip }}"
+      country: "{{ input.country }}"
+    output: { id: text, type: text, street: text, street_line_2: text, city: text, state: text, zip: text, country: text }
+  find_service_zones:
+    label: Find service zones
+    description: "The areas the business works in - all, or those covering a ZIP code or an address: each with its name, ZIP codes, cities, trip charge (in cents) and pros."
+    method: GET
+    path: /service_zones
+    inputs:
+      - { name: zip, label: "Only those covering this ZIP code" }
+      - { name: address, label: "Only those covering this address" }
+    query: { zip_code: "{{ input.zip }}", address: "{{ input.address }}", page: "1", page_size: "100" }
+    items: "has(value.service_zones) ? value.service_zones : []"
+    next: "has(value.page) && has(value.total_pages) && value.page < value.total_pages ? {'page': string(int(value.page) + 1)} : null"
+    max_pages: 5
+    output: { id: text, name: text, coverage_type: text, trip_charge: number, fee_name: text, zip_codes: list, cities: list, service_pros: list }
+  booking_windows:
+    label: Find booking windows
+    description: >-
+      The windows a job can be booked in, from the online booking settings and each pro's open time: from a day (the
+      next one with a window when empty) for a number of days (7 when empty), for a service or a length in minutes (30
+      when neither); each window's start and end (in UTC) and whether it is free.
+    method: GET
+    path: /company/schedule_availability/booking_windows
+    inputs:
+      - { name: start_date, label: "From (2026-12-08T00:00:00)" }
+      - { name: days, label: "For how many days", kind: number }
+      - { name: service_id, label: "For this online booking service (its id)" }
+      - { name: minutes, label: "How long the visit is, in minutes", kind: number }
+    query: { start_date: "{{ input.start_date }}", show_for_days: "{{ input.days }}", service_id: "{{ input.service_id }}", service_duration: "{{ input.minutes }}" }
+    items: "has(value.booking_windows) ? value.booking_windows : []"
+    output: { start_time: text, end_time: text, available: boolean }
+  create_job:
+    label: Make a job
+    description: "A job for a customer at one of their addresses: on a day (at any time that day) or left unscheduled, with its lines, tags and notes."
+    write: true
+    method: POST
+    path: /jobs
+    inputs:
+      - { name: customer_id, label: "The customer's id", required: true }
+      - { name: address_id, label: "The id of the customer's address it is at", required: true }
+      - { name: date, label: "The day it is booked for, at any time that day (such as 2026-12-08; unscheduled when empty)" }
+      - { name: line_items, label: "Its lines, in Housecall Pro's form: name, description, quantity, unit_price in cents (as JSON)", kind: list }
+      - { name: tags, label: "Tags", kind: list }
+      - { name: lead_source, label: "Where the job came from (a lead source's name)" }
+      - { name: notes, label: "Notes" }
+    send:
+      customer_id: "{{ input.customer_id }}"
+      address_id: "{{ input.address_id }}"
+      schedule: '{{ If(IsBlank(input.date), Blank(), { anytime: true, anytime_start_date: input.date }) }}'
+      line_items: "{{ input.line_items }}"
+      tags: "{{ input.tags }}"
+      lead_source: "{{ input.lead_source }}"
+      notes: "{{ input.notes }}"
+    output: &job { id: text, invoice_number: text, description: text, customer: record, address: record, work_status: text, schedule: record, total_amount: number, outstanding_balance: number, tags: list, lead_source: text }
+  schedule_job:
+    label: Book a job for a time
+    description: "A job's start and end (ISO 8601 with its offset, as Find booking windows gives them), the arrival window, and whether the customer and the pro are told."
+    write: true
+    method: PUT
+    path: "/jobs/{{ input.job_id }}/schedule"
+    inputs:
+      - { name: job_id, label: "The job's id", required: true }
+      - { name: start, label: "Its start (2026-12-08T15:00:00Z)", required: true }
+      - { name: end, label: "Its end" }
+      - { name: arrival_window, label: "The arrival window, in minutes", kind: number }
+      - { name: notify, label: "Tell the customer", kind: boolean }
+      - { name: notify_pro, label: "Tell the pro", kind: boolean }
+    send:
+      start_time: "{{ input.start }}"
+      end_time: "{{ input.end }}"
+      arrival_window_in_minutes: "{{ input.arrival_window }}"
+      notify: "{{ input.notify }}"
+      notify_pro: "{{ input.notify_pro }}"
+    output: { start_time: text, end_time: text, arrival_window_minutes: number, assigned_employees: list }
+  list_jobs:
+    label: List jobs
+    description: >-
+      Jobs of one work status (unscheduled, scheduled, in_progress, completed, canceled) or all, scheduled to start
+      between two times, or one customer's - each with its customer, address, status, when it was started and
+      completed, and amounts (in cents); every page, up to 2,000.
+    method: GET
+    path: /jobs
+    inputs:
+      - { name: work_status, label: "Only this work status: unscheduled, scheduled, in_progress, completed or canceled" }
+      - { name: starts_from, label: "Scheduled to start on or after (2026-12-01T00:00:00Z)" }
+      - { name: starts_until, label: "Scheduled to start on or before" }
+      - { name: customer_id, label: "Only this customer's (their id)" }
+    query:
+      work_status: "{{ input.work_status }}"
+      scheduled_start_min: "{{ input.starts_from }}"
+      scheduled_start_max: "{{ input.starts_until }}"
+      customer_id: "{{ input.customer_id }}"
+      sort_by: created_at
+      sort_direction: desc
+      page_size: "100"
+      page: "1"
+    items: "has(value.jobs) ? value.jobs : []"
+    next: "has(value.page) && has(value.total_pages) && value.page < value.total_pages ? {'page': string(int(value.page) + 1)} : null"
+    max_pages: 20
+    output: { id: text, invoice_number: text, description: text, customer: record, address: record, work_status: text, work_timestamps: record, schedule: record, total_amount: number, outstanding_balance: number, tags: list, job_fields: record, assigned_employees: list }
+  get_job:
+    label: Look up a job
+    description: "One job: its customer, address, status, schedule and amounts (in cents)."
+    method: GET
+    path: "/jobs/{{ input.job_id }}"
+    inputs:
+      - { name: job_id, label: "The job's id", required: true }
+    output: *job
+  list_job_line_items:
+    label: List a job's line items
+    description: "A job's lines: each one's name, description, kind (labor, materials, a discount), quantity, unit price and amount (in cents)."
+    method: GET
+    path: "/jobs/{{ input.job_id }}/line_items"
+    inputs:
+      - { name: job_id, label: "The job's id", required: true }
+    items: value.data
+    output: { id: text, name: text, description: text, kind: text, quantity: number, unit_price: number, unit_of_measure: text, amount: number, taxable: boolean, order_index: number }
+  list_job_invoices:
+    label: List a job's invoices
+    description: "A job's invoices - each its number, status, amount and amount due (in cents), and when it was sent and paid (blank when not yet)."
+    method: GET
+    path: "/jobs/{{ input.job_id }}/invoices"
+    inputs:
+      - { name: job_id, label: "The job's id", required: true }
+    items: "has(value.invoices) ? value.invoices : []"
+    output: { id: text, invoice_number: text, status: text, amount: number, due_amount: number, due_at: text, sent_at: text, paid_at: text, invoice_date: text, service_date: text }
+  add_job_note:
+    label: Add a note to a job
+    description: "A note on a job, seen by the team."
+    write: true
+    method: POST
+    path: "/jobs/{{ input.job_id }}/notes"
+    inputs:
+      - { name: job_id, label: "The job's id", required: true }
+      - { name: text, label: "The note", required: true }
+    send: { content: "{{ input.text }}" }
+    output: { id: text, content: text }

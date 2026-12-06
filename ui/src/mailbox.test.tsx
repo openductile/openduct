@@ -37,7 +37,7 @@ describe("mailbox", () => {
     expect(KINDS.some((k) => k.kind === "mailbox")).toBe(true);
     expect(TAKES.mailbox).toEqual(["imap"]);
     expect(kindLook("imap").name).toBe("Mailbox (IMAP)");
-    expect(fresh("mailbox", new Set())).toEqual({ name: "mailbox_1", mailbox: { action: "list", credential: "", unseen: true } });
+    expect(fresh("mailbox", new Set())).toEqual({ name: "mailbox_1", mailbox: { action: "list", credential: "", unseen: true } , retry: { attempts: 3, wait: "5s" } });
     expect(summaryOf("mailbox", { mailbox: { action: "list", credential: "shop", unseen: true, from: "billing@example.com" } })).toBe(
       "list unread from billing@example.com in INBOX - shop",
     );

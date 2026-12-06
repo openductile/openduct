@@ -368,6 +368,10 @@ pub(crate) struct Model {
     /// MCP: the tokens AI assistants sign in to a workspace's MCP server with (their hashes).
     pub mcp_tokens: Table<crate::mcp::McpToken>,
     pub custom_apps: Table<crate::custom_apps::CustomApp>, // app generator: each workspace's own apps
+    /// Each workspace's variables, one record per workspace.
+    pub variables: Table<crate::variables::Variables>,
+    /// What the installation keeps of its runs' values, as its admin chose.
+    pub keeping: Table<crate::keeping::Keeping>,
 }
 
 impl Model {
@@ -386,6 +390,8 @@ impl Model {
             pipelines: Table::open(broker, PIPELINES).await?,
             mcp_tokens: Table::open(broker, crate::mcp::MCP_TOKENS).await?, // MCP
             custom_apps: Table::open(broker, crate::custom_apps::CUSTOM_APPS).await?, // app generator
+            variables: Table::open(broker, crate::variables::VARIABLES).await?,
+            keeping: Table::open(broker, crate::keeping::KEEPING).await?, // Keep nothing
         })
     }
 
@@ -399,6 +405,8 @@ impl Model {
         self.versions.refresh().await?;
         self.definitions.refresh().await?;
         self.triggers.refresh().await?;
+        self.variables.refresh().await?;
+        self.keeping.refresh().await?; // Keep nothing
         self.files.refresh().await
     }
 

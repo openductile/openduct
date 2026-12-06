@@ -1,0 +1,321 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+#
+# Written from Autype's own API description (https://docs.autype.com/api-reference/openapi.json, "Autype Developer
+# API" 1.0, OpenAPI 3.0, fetched 2026-11-28) and its pages on authentication and webhooks, after
+# `openduct app from-openapi` showed the operations.
+format: 2
+app: autype
+name: Autype
+category: documents
+description: Make PDF, Word and OpenDocument files from Markdown or from your Autype documents, one at a time or many, filled with your data.
+docs: https://docs.autype.com/api-reference/introduction
+hosts: [api.autype.com]
+base_url: https://api.autype.com/api/v1/dev
+sign_in:
+  - id: autype
+    label: An API key
+    fields:
+      - { name: api_key, label: "The API key (Settings, API keys, in Autype; it starts with ak_)", secret: true }
+      - { name: webhook_secret, label: "An Engine webhook endpoint's signing secret, for the trigger (Engine, Integrations)", secret: true, optional: true }
+    headers: { X-API-Key: '{{ credential.api_key }}' }
+error: "status >= 400 ? (has(value.message) ? (type(value.message) == list ? value.message.join('; ') : value.message) : null) : null"
+actions:
+  render_markdown:
+    label: Make a file from Markdown
+    description: >-
+      Makes a PDF, Word or OpenDocument file from Autype's Extended Markdown, with your variables filled in. Nothing
+      is kept in the workspace. The answer is the job; Get a render job gives the file's address when it is done.
+    write: true
+    method: POST
+    path: /render/markdown
+    inputs:
+      - { name: content, label: "The Markdown", required: true }
+      - { name: type, label: "The file to make: pdf, docx or odt", required: true }
+      - { name: size, label: "The paper: A4 (by default), A3, A5, Letter or Legal" }
+      - { name: orientation, label: "portrait or landscape" }
+      - { name: title, label: "The document's title" }
+      - { name: variables, label: "Values for the Markdown's variables, by name", kind: record }
+      - { name: style_id, label: "A saved style's id" }
+      - { name: pdf_profile, label: "A PDF standard: standard, pdfa-1b, pdfa-2b, pdfa-3b or pdfua-1" }
+    send:
+      content: '{{ input.content }}'
+      document: { type: '{{ input.type }}', size: '{{ input.size }}', orientation: '{{ input.orientation }}', title: '{{ input.title }}' }
+      variables: '{{ input.variables }}'
+      stylePresetId: '{{ input.style_id }}'
+      pdfProfile: '{{ input.pdf_profile }}'
+    output: &render_job { jobId: text, status: text, downloadUrl: text, filename: text, format: text, error: text, creditCost: number, createdAt: text, completedAt: text, progress: number }
+  render_document:
+    label: Make a file from a document
+    description: >-
+      Makes a file from a document kept in your Autype workspace, as it was last saved, with your values for its
+      variables. The answer is the job; Get a render job gives the file's address when it is done.
+    write: true
+    method: POST
+    path: '/render/document/{{ input.document_id }}'
+    inputs:
+      - { name: document_id, label: "The document's id (from List documents)", required: true }
+      - { name: format, label: "pdf (by default), docx, odt, png or jpeg" }
+      - { name: variables, label: "Values for the document's variables, by name", kind: record }
+      - { name: pdf_profile, label: "A PDF standard: standard, pdfa-1b, pdfa-2b, pdfa-3b or pdfua-1" }
+    send: { format: '{{ input.format }}', variables: '{{ input.variables }}', pdfProfile: '{{ input.pdf_profile }}' }
+    output: *render_job
+  get_render_job:
+    label: Get a render job
+    description: A file's job - PENDING, PROCESSING, COMPLETED or FAILED - and, once completed, the address to download the file from (it needs no key).
+    method: GET
+    path: '/render/{{ input.job_id }}'
+    inputs:
+      - { name: job_id, label: "The job's id (from an action that makes a file)", required: true }
+    output: *render_job
+  list_render_jobs:
+    label: List render jobs
+    description: The organization's recent jobs that make files; every page.
+    method: GET
+    path: /render
+    inputs:
+      - { name: status, label: "Only PENDING, PROCESSING, COMPLETED or FAILED" }
+    query: { status: '{{ input.status }}', limit: "100" }
+    items: value.jobs
+    next: "has(value.hasMore) && value.hasMore == true ? {'page': value.page + 1} : null"
+    output: *render_job
+  bulk_render:
+    label: Make many files from a document
+    description: >-
+      Makes one file for each set of values you give, from a document of the workspace - letters, certificates,
+      invoices. The answer is the job; Get a bulk job gives the address of a ZIP of the files when it is done.
+    write: true
+    method: POST
+    path: /bulk-render
+    inputs:
+      - { name: document_id, label: "The document's id (from List documents)", required: true }
+      - { name: format, label: "PDF, DOCX or ODT", required: true }
+      - { name: items, label: "A list of records: each is one file's values, by variable name", required: true, kind: list }
+    send: { documentId: '{{ input.document_id }}', format: '{{ input.format }}', items: '{{ input.items }}' }
+    output: &bulk_job { bulkJobId: text, status: text, format: text, totalItems: number, completedItems: number, failedItems: number, downloadUrl: text, error: text, createdAt: text, completedAt: text }
+  get_bulk_job:
+    label: Get a bulk job
+    description: A job making many files, with how many are done and failed and, once completed, the address of the ZIP.
+    method: GET
+    path: '/bulk-render/{{ input.job_id }}'
+    inputs:
+      - { name: job_id, label: "The bulk job's id (from Make many files from a document)", required: true }
+    output: *bulk_job
+  get_document_variables:
+    label: Get a document's variables
+    description: The variables a document has, with their kinds - what a file made from it must be given.
+    method: GET
+    path: '/documents/{{ input.document_id }}/variables'
+    inputs:
+      - { name: document_id, label: "The document's id", required: true }
+    output: { documentId: text, title: text, variables: record, variableNames: list }
+  list_projects:
+    label: List projects
+    description: The organization's projects, oldest first; every page.
+    method: GET
+    path: /projects
+    query: { limit: "100" }
+    items: value.projects
+    next: &next "value.page * value.limit < value.total ? {'page': value.page + 1} : null"
+    output: &project { id: text, name: text, visibility: text, createdAt: text }
+  create_project:
+    label: Create a project
+    description: Makes a project, open to all of the organization, to keep documents in.
+    write: true
+    method: POST
+    path: /projects
+    inputs:
+      - { name: name, label: "Its name", required: true }
+      - { name: description, label: "What it is for" }
+    send: { name: '{{ input.name }}', description: '{{ input.description }}' }
+    output: *project
+  list_documents:
+    label: List documents
+    description: The organization's documents, the last changed first, of one project or all; every page.
+    method: GET
+    path: /documents
+    inputs:
+      - { name: project_id, label: "Only documents of this project" }
+    query: { projectId: '{{ input.project_id }}', limit: "100" }
+    items: value.documents
+    next: *next
+    output: &document { id: text, title: text, projectId: text, stylePresetId: text, description: record, createdAt: text, updatedAt: text }
+  create_document:
+    label: Create a document from Markdown
+    description: Keeps a new document in a project, written in Autype's Extended Markdown, to edit in Autype and make files from later.
+    write: true
+    method: POST
+    path: /documents/markdown
+    inputs:
+      - { name: project_id, label: "The project's id (from List projects)", required: true }
+      - { name: title, label: "The document's title", required: true }
+      - { name: content, label: "The Markdown", required: true }
+      - { name: type, label: "The file it is meant to become: pdf, docx or odt", required: true }
+      - { name: size, label: "The paper: A4 (by default), A3, A5, Letter or Legal" }
+      - { name: orientation, label: "portrait or landscape" }
+      - { name: description, label: "What it is" }
+      - { name: variables, label: "Its variables, by name", kind: record }
+      - { name: style_id, label: "A saved style's id" }
+    send:
+      projectId: '{{ input.project_id }}'
+      title: '{{ input.title }}'
+      description: '{{ input.description }}'
+      content: '{{ input.content }}'
+      document: { type: '{{ input.type }}', size: '{{ input.size }}', orientation: '{{ input.orientation }}' }
+      variables: '{{ input.variables }}'
+      stylePresetId: '{{ input.style_id }}'
+    output: *document
+  get_document:
+    label: Get a document
+    description: A document with what it holds, as Autype's document JSON (content).
+    method: GET
+    path: '/documents/{{ input.document_id }}'
+    inputs:
+      - { name: document_id, label: "The document's id", required: true }
+    output: { id: text, title: text, projectId: text, stylePresetId: text, description: record, content: record, createdAt: text, updatedAt: text }
+  get_document_markdown:
+    label: Get a document as Markdown
+    description: A document with what it holds as Extended Markdown (content), its page settings and its variables.
+    method: GET
+    path: '/documents/{{ input.document_id }}/markdown'
+    inputs:
+      - { name: document_id, label: "The document's id", required: true }
+    output: &markdown_document { id: text, title: text, projectId: text, stylePresetId: text, content: text, document: record, variables: record, abbreviations: record, defaults: record, citations: list, style: record, revision: number, createdAt: text, updatedAt: text }
+  update_document:
+    label: Change a document from Markdown
+    description: Puts new Markdown, variables or style in place of a document's; what is left out stays as it was.
+    write: true
+    method: PATCH
+    path: '/documents/{{ input.document_id }}/markdown'
+    inputs:
+      - { name: document_id, label: "The document's id", required: true }
+      - { name: content, label: "The new Markdown" }
+      - { name: variables, label: "Its variables, by name", kind: record }
+      - { name: style_id, label: "A saved style's id" }
+    send: { content: '{{ input.content }}', variables: '{{ input.variables }}', stylePresetId: '{{ input.style_id }}' }
+    output: *markdown_document
+  list_records:
+    label: List a document's saved records
+    description: The saved sets of values of a document (a record is one filled-in copy, such as one customer's contract), with their exports.
+    method: GET
+    path: '/documents/{{ input.document_id }}/records'
+    inputs:
+      - { name: document_id, label: "The document's id", required: true }
+    output: &record { id: text, orgId: text, documentId: text, documentVersionId: text, label: text, status: text, variableValues: record, sourceUploads: list, metadata: record, createdByUserId: text, createdAt: text, updatedAt: text, exports: list }
+  create_record:
+    label: Save a record for a document
+    description: Keeps a set of values for a document's variables under a name, to change and make files from later.
+    write: true
+    method: POST
+    path: '/documents/{{ input.document_id }}/records'
+    inputs:
+      - { name: document_id, label: "The document's id", required: true }
+      - { name: label, label: "A name for the record" }
+      - { name: values, label: "The values, by variable name", kind: record }
+      - { name: metadata, label: "Notes of your own, by name", kind: record }
+    send: { label: '{{ input.label }}', variableValues: '{{ input.values }}', metadata: '{{ input.metadata }}' }
+    output: *record
+  get_record:
+    label: Get a saved record
+    description: A saved record with its values and its exports.
+    method: GET
+    path: '/records/{{ input.record_id }}'
+    inputs:
+      - { name: record_id, label: "The record's id", required: true }
+    output: *record
+  update_record:
+    label: Change a saved record
+    description: Changes a record's name, values or status (DRAFT, READY, ARCHIVED).
+    write: true
+    method: PATCH
+    path: '/records/{{ input.record_id }}'
+    inputs:
+      - { name: record_id, label: "The record's id", required: true }
+      - { name: label, label: "A new name" }
+      - { name: status, label: "DRAFT, READY or ARCHIVED" }
+      - { name: values, label: "The values, by variable name", kind: record }
+      - { name: metadata, label: "Notes of your own, by name", kind: record }
+    send: { label: '{{ input.label }}', status: '{{ input.status }}', variableValues: '{{ input.values }}', metadata: '{{ input.metadata }}' }
+    output: *record
+  archive_record:
+    label: Archive a saved record
+    description: Puts a saved record away.
+    write: true
+    method: DELETE
+    path: '/records/{{ input.record_id }}'
+    inputs:
+      - { name: record_id, label: "The record's id", required: true }
+    result: "{'archived': status < 300}"
+    output: { archived: boolean }
+  render_record:
+    label: Make a file from a saved record
+    description: Makes a file from a document with a saved record's values; the answer holds the job's id (exportJobId), for Get a render job.
+    write: true
+    method: POST
+    path: '/records/{{ input.record_id }}/render'
+    inputs:
+      - { name: record_id, label: "The record's id", required: true }
+      - { name: format, label: "PDF, DOCX or ODT" }
+      - { name: variables, label: "Values to use in place of the record's, by name", kind: record }
+    send: { format: '{{ input.format }}', variables: '{{ input.variables }}' }
+    output: { record: record, exportJobId: text, statusUrl: text }
+  list_templates:
+    label: List templates
+    description: The organization's templates, or Autype's own catalogue of them, with their ids; every page.
+    method: GET
+    path: /templates
+    inputs:
+      - { name: scope, label: "workspace (yours, by default) or catalog (Autype's own)" }
+      - { name: search, label: "Only those whose name, description or category holds this" }
+      - { name: category, label: "Only this category" }
+    query: { scope: '{{ input.scope }}', search: '{{ input.search }}', category: '{{ input.category }}', limit: "100" }
+    items: value.items
+    next: "has(value.hasNextPage) && value.hasNextPage == true ? {'page': value.page + 1} : null"
+    output: { id: text, scope: text, productive: boolean, name: text, slug: text, description: text, category: text, locale: text, pageCount: number, previewImage: text, pdfUrl: text, updatedAt: text }
+  get_template:
+    label: Get a template as Markdown
+    description: A template with what it holds as Extended Markdown, to start a document or a file from.
+    method: GET
+    path: '/templates/{{ input.template_id }}/markdown'
+    inputs:
+      - { name: template_id, label: "The template's id (from List templates)", required: true }
+    output: { id: text, scope: text, productive: boolean, name: text, slug: text, description: text, category: text, markdown: text, format: text, warning: text, config: record, createdAt: text, updatedAt: text }
+  list_files:
+    label: List tool files
+    description: The files the organization has at Autype's file tools now (uploads and results; they run out after an hour).
+    method: GET
+    path: /tools/files
+    result: value.files
+    output: { id: text, filename: text, mimeType: text, sizeBytes: number, kind: text, sourceAction: text, expiresAt: text, createdAt: text }
+  get_tool_job:
+    label: Get a tool job
+    description: A file tool's job (a merge, a conversion, a reading) - its status and, once completed, its result or the address of the file made.
+    method: GET
+    path: '/tools/jobs/{{ input.job_id }}'
+    inputs:
+      - { name: job_id, label: "The job's id", required: true }
+    output: { id: text, action: text, status: text, inputFileIds: list, outputFileId: text, downloadUrl: text, error: text, result: record, metadata: record, createdAt: text, startedAt: text, completedAt: text }
+  get_account:
+    label: Get the key's organization and credits
+    description: Which organization the key is of, what it may do, and how many automation credits are left.
+    method: GET
+    path: /api-key/info
+    output: { orgId: text, orgName: text, createdByUserId: text, scopes: list, creditsAvailable: number }
+triggers:
+  job_finished:
+    label: A job finished
+    description: >-
+      Each event an Engine webhook endpoint sends when a job ends: a file made (render), many files made
+      (bulk-render) or a file tool done (tools), completed or failed - signed with the endpoint's secret.
+    inputs:
+      - { name: job_type, label: "Only jobs of this kind: render, bulk-render or tools" }
+      - { name: only_completed, label: "Only jobs that completed (not those that failed)", kind: boolean }
+    webhook:
+      signature: { header: autype-signature, pairs: { signature: v1, time: t }, signed: "{time}.{body}", encoding: hex, tolerance: 5m }
+      secret: webhook_secret
+      id: "value.jobId + ':' + value.event"
+      only: "(!has(input.job_type) || input.job_type == null || input.job_type == '' || value.jobType == input.job_type) && (!has(input.only_completed) || input.only_completed != true || value.event == 'job.completed')"
+      event: value
+      setup: >-
+        In Autype, open Engine, then Integrations, and add a webhook endpoint with this address; copy the signing
+        secret (shown once) into the credential.

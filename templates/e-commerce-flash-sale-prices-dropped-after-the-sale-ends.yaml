@@ -1,0 +1,45 @@
+format: 2
+name: Drop flash-sale price changes that arrive after the sale has ended
+description: >-
+  Your merchandising tool (or a person, through a sheet's script) sends each flash-sale price change to this address
+  with the SKU, the sale price, the price it was, and when the sale ends. A change that arrives in time is set on the
+  Shopify variant with that SKU, the old price shown struck through; one that arrives after the sale has ended - a
+  queue that was stuck, a retry an hour late - is not applied, so a sale price never comes back after the sale, and
+  it is written to an Expired sheet so someone can see what was held back and why. Nothing is sent to a model.
+  Needs: a Shopify credential called shopify, and a Google Sheets sign-in called sheets with a sheet named Expired.
+category: E-commerce
+trigger:
+  webhook: { token: "" }
+# What a test runs on: a price change as your tool sends it.
+sample:
+  sku: LAMP-OAK-01
+  price: "99.00"
+  compare_at_price: "129.00"
+  sale_end: "2026-12-31 23:59"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the time zone the sale's end is written in, and the sheet.
+      timezone: '{{ "Europe/London" }}'
+      spreadsheet: '{{ "your-spreadsheet-id" }}'
+  - name: sale
+    set:
+      ends: '{{ parse_time(sale_end, "%Y-%m-%d %H:%M", steps.settings.timezone) }}'
+  - name: in_time
+    if:
+      when: "{{ Now() < steps.sale.ends }}"
+      then:
+        - name: priced
+          shopify: { action: set_price, credential: shopify, sku: "{{ sku }}", price: "{{ price }}", compare_at_price: "{{ compare_at_price }}" }
+          retry: { attempts: 3, wait: 15s }
+        - respond: { status: 200, body: { applied: true } }
+      else:
+        - name: expired
+          google_sheets:
+            action: add_row
+            credential: sheets
+            spreadsheet_id: "{{ steps.settings.spreadsheet }}"
+            sheet: Expired
+            values: '{{ [format_time(Now(), "%Y-%m-%d %H:%M"), sku, price, sale_end, "arrived after the sale ended - not applied"] }}'
+          retry: { attempts: 3, wait: 30s }
+        - respond: { status: 200, body: { applied: false, reason: the sale has ended } }

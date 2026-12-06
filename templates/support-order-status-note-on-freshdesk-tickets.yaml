@@ -1,0 +1,67 @@
+format: 2
+name: The order's status as a private note on each new Freshdesk ticket
+description: >-
+  Freshdesk is asked every five minutes for new tickets. When a ticket's text names an order - a # and four or more
+  digits, as #1042 - the order is looked up in Shopify by that number and its payment and delivery status, total and
+  tracking number are added to the ticket as a private note, so the agent answers from the order. A ticket that names
+  no order, or an order the shop does not have, gets no note. Needs: freshdesk, shop_token (a header credential: the
+  name X-Shopify-Access-Token and an Admin API token that may read orders).
+category: Support
+trigger:
+  freshdesk: { when: new_ticket, credential: freshdesk, every: 5m }
+# What a test runs on: a ticket as this trigger gives it.
+sample:
+  id: 812
+  subject: Broken on arrival
+  description_text: "Hi, my order #1042 arrived broken. Can you send a new one?"
+  status: 2
+  priority: 1
+  requester_id: 5001
+  created_at: '2026-11-27T12:02:50Z'
+steps:
+  # The order number in the text: the first # followed by four or more digits; null when there is none.
+  - name: found
+    set:
+      order: '{{ regex_extract(value.description_text, "#[0-9]{4,}") }}'
+  - where: '{{ steps.found.order <> Blank() }}'
+  - name: orders
+    http:
+      url: https://your-shop.myshopify.com/admin/api/2025-01/orders.json
+      credential: shop_token
+      query:
+        name: '{{ steps.found.order }}'
+        status: any
+        fields: "id,name,financial_status,fulfillment_status,total_price,currency,created_at,fulfillments"
+      sample:
+        orders:
+          - id: 450789469
+            name: "#1042"
+            financial_status: paid
+            fulfillment_status: fulfilled
+            total_price: "129.45"
+            currency: USD
+            created_at: '2026-11-19T09:14:00-05:00'
+            fulfillments: [{ tracking_company: UPS, tracking_number: 1Z999AA10123456784, shipment_status: delivered }]
+    retry: { attempts: 3, wait: 15s }
+  # Shopify's search may give near matches: only the order of exactly that number.
+  - name: order
+    set:
+      hits: '{{ Filter(steps.orders.body.orders As o, o.name = steps.found.order) }}'
+  - where: '{{ Len(steps.order.hits) > 0 }}'
+  - name: facts
+    set:
+      line: >-
+        {{ With({ o: steps.order.hits[0] }, "Order " & o.name & " of " & Left(o.created_at, 10) & ": " &
+        o.total_price & " " & o.currency & ", payment " & o.financial_status & ", delivery " &
+        If(IsBlank(o.fulfillment_status), "not sent yet", o.fulfillment_status) &
+        If(IsBlank(o.fulfillments[0].tracking_number), "", ", tracking " & o.fulfillments[0].tracking_number &
+        If(IsBlank(o.fulfillments[0].shipment_status), "", " (" & o.fulfillments[0].shipment_status & ")")) & ".")
+        }}
+  - name: note
+    freshdesk:
+      action: add_note
+      credential: freshdesk
+      ticket_id: '{{ value.id }}'
+      body: '{{ steps.facts.line }}'
+      private: true
+    retry: { attempts: 3, wait: 15s }

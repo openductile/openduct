@@ -1,0 +1,65 @@
+format: 2
+name: Turn each magicplan floor plan into lines of an estimate sheet
+description: >-
+  When a surveyor finishes measuring a site in magicplan and presses your custom export button, every room of the
+  plan becomes a line in a Google Sheet: the project, the floor, the room, its floor area (without walls, rounded to
+  one decimal), its wall surface less doors and windows, and a first price for flooring and for painting from the
+  rates you set - plus one line with the plan's totals and the link to the PDF. The estimator opens the sheet with
+  the measurements already in, instead of retyping them from the plan. Areas are in square metres, or square feet
+  when the plan is in imperial units. Nothing is sent to a model. Needs: a magicplan credential called magicplan
+  (the workspace's customer id and API key, with the export button pointed at this workflow), and a Google Sheets
+  sign-in called sheets.
+category: Operations
+trigger:
+  magicplan: { when: plan_exported, credential: magicplan }
+# What a test runs on: an export as magicplan sends it.
+sample:
+  title: Kitchen - 12 Elm Road
+  plan_id: 6a45b1435520f
+  project_id: a92af2ba-17d8-4fb1-b76e-6377de97cdb2
+  email: bo@builders.example
+  listing: JOB-1042
+  pdf: https://cloud.magicplan.app/exports/6a45b1435520f.pdf
+  xml: ""
+  jpg0: ""
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the spreadsheet (its id, in its address), the sheet's name, and your rates per
+      # square metre (or square foot) of floor laid and of wall painted.
+      spreadsheet: '{{ "1AbCdEfGhIjKlMnOpQrStUvWxYz0123456789" }}'
+      sheet: '{{ "Estimates" }}'
+      flooring_rate: "{{ 38 }}"
+      painting_rate: "{{ 12.5 }}"
+  - name: plan
+    magicplan: { action: get_plan_statistics, credential: magicplan, plan_id: "{{ value.plan_id }}" }
+    retry: { attempts: 3, wait: 30s }
+  - name: measured
+    set:
+      unit: '{{ If(steps.plan.units = "imperial", "sq ft", "m²") }}'
+      project: '{{ coalesce(value.title, "magicplan project") & If(coalesce(value.listing, "") = "", "", " (" & value.listing & ")") }}'
+      # One line for each room, floor by floor.
+      rooms: >-
+        {{ flatten(map(coalesce(steps.plan.statistics.floors, []), f ->
+             map(coalesce(f.rooms, []), r -> {floor: coalesce(f.name, ""), room: coalesce(r.name, "Room"),
+               area: round(coalesce(r.area_without_walls, r.area, 0), 1),
+               walls: round(coalesce(r.walls_surface_without_openings, r.walls_surface, 0), 1)}))) }}
+  - where: "{{ CountRows(steps.measured.rooms) > 0 }}"
+  - name: lines
+    google_sheets:
+      action: add_rows
+      credential: sheets
+      spreadsheet_id: "{{ steps.settings.spreadsheet }}"
+      sheet: "{{ steps.settings.sheet }}"
+      rows: >-
+        {{ flatten([
+             map(steps.measured.rooms, r -> [format_time(Now(), "%Y-%m-%d"), steps.measured.project, r.floor, r.room,
+               r.area, r.walls, steps.measured.unit,
+               round(r.area * steps.settings.flooring_rate, 2), round(r.walls * steps.settings.painting_rate, 2), ""]),
+             [[format_time(Now(), "%Y-%m-%d"), steps.measured.project, "", "Total",
+               round(sum(steps.measured.rooms, r -> r.area), 1), round(sum(steps.measured.rooms, r -> r.walls), 1),
+               steps.measured.unit,
+               round(sum(steps.measured.rooms, r -> r.area) * steps.settings.flooring_rate, 2),
+               round(sum(steps.measured.rooms, r -> r.walls) * steps.settings.painting_rate, 2), coalesce(value.pdf, "")]]
+           ]) }}
+    retry: { attempts: 3, wait: 30s }

@@ -35,6 +35,29 @@ fn timeouts(s: &Map<String, Json>, at: &str) -> Result<(Duration, OnTimeout), St
 }
 
 impl Reader {
+    /// A `chat` step: a message said to the person, or a question that waits for the next message.
+    pub(super) fn chat_step(&self, body: &Json, at: &str) -> Result<Kind, String> {
+        let s = crate::chat::during::settings(body, at)?;
+        if let Some(say) = s.get("say") {
+            let text = self.template(say, &format!("{at}.say"))?;
+            return Ok(Kind::Extra(Box::new(crate::extra_steps::ExtraStep::ChatSay(
+                text,
+            ))));
+        }
+        let question = self.template(s.get("ask").unwrap_or(&Json::Null), &format!("{at}.ask"))?;
+        let (timeout, on_timeout) = timeouts(s, at)?;
+        Ok(Kind::Pause(Pause {
+            on: PauseOn::Chat(question),
+            timeout: if s.contains_key("timeout") {
+                timeout
+            } else {
+                crate::chat::during::ASK_TIMEOUT
+            },
+            on_timeout,
+            via: None,
+        }))
+    }
+
     /// A form step, or an approval: the run waits for the form to be filled in.
     pub(super) fn form_step(&self, kind: &str, body: &Json, at: &str) -> Result<Kind, String> {
         let s = settings(body, at)?;
@@ -43,12 +66,24 @@ impl Reader {
         } else {
             Use::Step
         };
-        let spec = FormSpec::read(s, at, &self.language, usage)?;
-        let (timeout, on_timeout) = timeouts(s, at)?;
+        // send and wait in a messenger: `via` is read apart.
+        let (s, via) = crate::messenger_wait::split(s);
+        let spec = FormSpec::read(&s, at, (&self.language, self.format), usage)?;
+        let via = via
+            .map(|v| crate::messenger_wait::read(v, &format!("{at}.via"), (&self.language, self.format)))
+            .transpose()?
+            .map(Box::new);
+        if via.is_some() && spec.has_field("sent") {
+            return Err(format!(
+                "{at}.fields: \"sent\" is what the messenger answered: another name"
+            ));
+        }
+        let (timeout, on_timeout) = timeouts(&s, at)?;
         Ok(Kind::Pause(Pause {
             on: PauseOn::Form(Box::new(spec)),
             timeout,
             on_timeout,
+            via,
         }))
     }
 
@@ -65,6 +100,7 @@ impl Reader {
                         on: PauseOn::For(d),
                         timeout: d,
                         on_timeout: OnTimeout::Continue,
+                        via: None,
                     })
                 }));
             }
@@ -97,6 +133,7 @@ impl Reader {
                 on: PauseOn::Until(self.expression(until, &format!("{at}.until"))?),
                 timeout: MAX_TIMEOUT,
                 on_timeout: OnTimeout::Continue,
+                via: None,
             })));
         }
         if let Some(webhook) = s.get("webhook") {
@@ -112,6 +149,7 @@ impl Reader {
                 on: PauseOn::Webhook,
                 timeout,
                 on_timeout,
+                via: None,
             })));
         }
         let written = text(s.get("for")).unwrap_or_default();
@@ -129,6 +167,7 @@ impl Reader {
             on: PauseOn::For(wait),
             timeout: wait,
             on_timeout: OnTimeout::Continue,
+            via: None,
         })))
     }
 }

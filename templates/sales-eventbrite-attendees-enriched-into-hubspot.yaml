@@ -1,0 +1,190 @@
+format: 2
+name: After an event, add its Eventbrite attendees to HubSpot with their company and role
+description: >-
+  Run it after an event with the event's id. Everyone who attended is added to HubSpot - or found there by their
+  email - with their name, and a note on their timeline saying which event they came to and when. Their company is
+  filled in by an agent that looks the company up on the web from the email's domain alone (harbourbakery.example:
+  its name, industry, size and country), once for each company however many came from it; people with a personal
+  email address (gmail and the like) keep the company they gave when they booked, when the order form asks for it
+  as a question of its own. When it also asks for a job title, the title is set on the contact and sorted into a
+  level and a department for the note. The model sees only the email domains of companies and the job titles, never a name or
+  an email. Needs: an Eventbrite credential called eventbrite, an AI credential called model, a Brave Search
+  credential called brave_search (for the agent's web search), and a HubSpot credential called hubspot.
+category: Sales
+trigger:
+  manual: {}
+# What a test runs on: the event's id, as you give it when you run it.
+sample:
+  event_id: "1046539816367"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: email domains that are people's own rather than a company's; your order form's
+      # questions for the company and the job title, as they are worded there (small letters); and the most
+      # companies looked up in one run.
+      personal_domains: >-
+        {{ ["gmail.com", "googlemail.com", "outlook.com", "hotmail.com", "live.com", "yahoo.com", "icloud.com", "me.com",
+        "gmx.de", "gmx.net", "web.de", "t-online.de", "proton.me", "protonmail.com", "aol.com", "mail.example"] }}
+      company_questions: '{{ ["company", "company name", "organisation", "organization", "company / organization"] }}'
+      title_questions: '{{ ["job title", "your role", "role", "position"] }}'
+      most_companies: "{{ 40 }}"
+  - name: event
+    eventbrite: { action: get_event, credential: eventbrite, event_id: "{{ value.event_id }}" }
+    retry: { attempts: 3, wait: 30s }
+  - name: attendees
+    eventbrite: { action: list_event_attendees, credential: eventbrite, event_id: "{{ value.event_id }}", status: attending }
+    retry: { attempts: 3, wait: 30s }
+  # Each person once, with the company and job title they gave as answers to the order form's own questions.
+  - name: people
+    javascript: |
+      const answer = (a, names) => {
+        const q = (a.answers || []).find((x) => names.includes(String(x.question || "").trim().toLowerCase()));
+        return q ? String(q.answer || "").trim() : "";
+      };
+      const seen = new Set();
+      const list = [];
+      for (const a of (steps.attendees || [])) {
+        if (a.cancelled || a.refunded) continue;
+        const p = a.profile || {};
+        const email = String(p.email || "").trim().toLowerCase();
+        if (!email.includes("@") || seen.has(email)) continue;
+        seen.add(email);
+        list.push({ email, first_name: p.first_name || "", last_name: p.last_name || "",
+                    company_given: answer(a, steps.settings.company_questions), job_title: answer(a, steps.settings.title_questions) });
+      }
+      return { list };
+  # The companies' domains (from each email, without the personal ones) and the job titles, each once.
+  - name: lookups
+    set:
+      domains: >-
+        {{ FirstN(Distinct(Filter(ForAll(steps.people.list As p, lower(regex_extract(p.email, "@(.+)$", 1))) As d,
+        And(Not(IsBlank(d)), Not(d in steps.settings.personal_domains)))), steps.settings.most_companies) }}
+      titles: '{{ FirstN(Distinct(Filter(ForAll(steps.people.list As p, p.job_title) As t, Not(IsBlank(t)))), 200) }}'
+  # The agent gets one company domain at a time, and nothing about the people.
+  - name: companies
+    for_each:
+      items: "{{ steps.lookups.domains }}"
+      steps:
+        - name: company
+          agent:
+            credential: model
+            instructions: >-
+              You look up a company from its web domain. Search the web, and use only what you find: its name as it
+              writes it, its industry in a few words, its number of employees as a range (1-10, 11-50, 51-200,
+              201-1000, 1001+), and its country. Leave a field empty when you do not find it; set found to false when
+              you cannot tell which company the domain belongs to.
+            input: '{{ "The domain: " & item }}'
+            tools:
+              - name: web_search
+                description: Search the web; gives the top results with their titles, addresses and descriptions.
+                parameters:
+                  type: object
+                  properties:
+                    q: { type: string, description: "What to search for" }
+                  required: [q]
+                http:
+                  url: https://api.search.brave.com/res/v1/web/search
+                  credential: brave_search
+                  query: { q: "{{ args.q }}", count: "6" }
+            allow: [web_search]
+            output:
+              schema:
+                type: object
+                properties:
+                  found: { type: boolean }
+                  name: { type: string }
+                  industry: { type: string }
+                  employees: { type: string }
+                  country: { type: string }
+                required: [found, name, industry, employees, country]
+            max_turns: 4
+            max_tool_calls: 3
+          on_error: continue
+  # The job titles alone, each given a level and a department.
+  - name: titled
+    if:
+      when: "{{ CountRows(Coalesce(steps.lookups.titles, [])) > 0 }}"
+      then:
+        - name: roles
+          ai:
+            credential: model
+            system: >-
+              For each job title, give its level (one of owner, executive, director, manager, staff, other) and its department
+              (management, operations, sales, marketing, finance, hr, it, purchasing, other). Keep each title exactly as given.
+            prompt: '{{ "Job titles:" & Char(10) & Concat(steps.lookups.titles As t, "- " & t, Char(10)) }}'
+            schema:
+              type: object
+              properties:
+                roles:
+                  type: array
+                  items:
+                    type: object
+                    properties:
+                      title: { type: string }
+                      level: { type: string }
+                      department: { type: string }
+                    required: [title, level, department]
+              required: [roles]
+            temperature: 0
+          on_error: continue
+  - name: enriched
+    javascript: |
+      const doms = steps.lookups.domains || [];
+      const byDomain = {};
+      doms.forEach((d, i) => {
+        const j = (((steps.companies[i] || {}).company) || {}).json || {};
+        if (j.found) byDomain[d] = j;
+      });
+      const byTitle = {};
+      for (const r of (((steps.roles || {}).json || {}).roles || [])) if (r && r.title) byTitle[r.title] = r;
+      const event = steps.event || {};
+      const name = ((event.name || {}).text) || "an event";
+      const day = String(((event.start || {}).local) || "").slice(0, 10);
+      return { event: name, day, list: steps.people.list.map((p) => {
+        const c = byDomain[(p.email.match(/@(.+)$/) || [])[1]] || {};
+        const r = byTitle[p.job_title] || {};
+        // Only what is known is set in HubSpot: an empty value would clear what is there.
+        const props = {};
+        if (p.job_title) props.jobtitle = p.job_title;
+        if (c.country) props.country = c.country;
+        return { ...p, company: c.name || p.company_given || "", industry: c.industry || "", employees: c.employees || "",
+                 country: c.country || "", level: r.level || "", department: r.department || "", props,
+                 has_props: Object.keys(props).length > 0 };
+      }) };
+  - name: crm
+    for_each:
+      items: "{{ steps.enriched.list }}"
+      steps:
+        - name: contact
+          hubspot:
+            action: upsert_contact
+            credential: hubspot
+            email: "{{ item.email }}"
+            firstname: "{{ If(IsBlank(item.first_name), Blank(), item.first_name) }}"
+            lastname: "{{ If(IsBlank(item.last_name), Blank(), item.last_name) }}"
+            company: "{{ If(IsBlank(item.company), Blank(), item.company) }}"
+          retry: { attempts: 3, wait: 30s }
+          on_error: continue
+        - name: noted
+          if:
+            when: "{{ Not(IsBlank(steps.contact.id)) }}"
+            then:
+              - name: details
+                if:
+                  when: "{{ item.has_props }}"
+                  then:
+                    - name: properties
+                      hubspot: { action: update_contact, credential: hubspot, contact_id: "{{ steps.contact.id }}", properties: "{{ item.props }}" }
+                      retry: { attempts: 3, wait: 30s }
+                      on_error: continue
+              - name: note
+                hubspot:
+                  action: add_contact_note
+                  credential: hubspot
+                  contact_id: "{{ steps.contact.id }}"
+                  body: >-
+                    {{ "Came to " & steps.enriched.event & If(IsBlank(steps.enriched.day), "", " on " & steps.enriched.day) & " (Eventbrite)." &
+                    If(IsBlank(item.level), "", " Role: " & item.level & If(IsBlank(item.department), "", ", " & item.department) & ".") &
+                    If(IsBlank(item.industry), "", " Company: " & item.company & ", " & item.industry &
+                    If(IsBlank(item.employees), "", ", " & item.employees & " people") & If(IsBlank(item.country), "", ", " & item.country) & " (looked up on the web).") }}
+                retry: { attempts: 3, wait: 30s }

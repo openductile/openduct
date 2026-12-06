@@ -62,7 +62,7 @@ pub(crate) struct ServeArgs {
     /// spent, reading waits: the broker's memory for requests never grows past it.
     #[arg(long, env = "OPENDUCT_MAX_REQUEST_MEMORY_MIB", default_value_t = 256, value_parser = clap::value_parser!(u64).range(1..=65_536))]
     max_request_memory_mib: u64,
-    /// A request's body must arrive within this many seconds once its size has.
+    /// A request's body must arrive within this many seconds once its length has been read.
     #[arg(long, env = "OPENDUCT_REQUEST_READ_TIMEOUT_SECS", default_value_t = 60, value_parser = clap::value_parser!(u64).range(1..))]
     request_read_timeout_secs: u64,
     /// The most bytes one Fetch answer carries, in MiB, whatever the client asks.
@@ -573,6 +573,12 @@ pub(crate) fn init_logging(format: LogFormat, files: Option<crate::otel_log::Log
             .boxed(),
     };
     let file = files.as_ref().and_then(crate::otel_log::OtlpFile::start);
+    // Each workflow run as an OpenTelemetry trace, and its lineage as OpenLineage events, beside the log.
+    #[cfg(feature = "studio")]
+    if let (Some(_), Some(files)) = (&file, &files) {
+        crate::otel_log::keep_traces(files);
+        crate::otel_log::keep_lineage(files);
+    }
     let _ = tracing_subscriber::registry()
         .with(filter)
         .with(stderr)

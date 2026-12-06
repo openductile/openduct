@@ -223,7 +223,10 @@ pub(crate) fn plan(
                 by_name.get(w).cloned()
             }
         });
-        if let Err(e) = openduct_flow::Workflow::from_json(&definition, Some(id)) {
+        // Keep nothing: a workflow that keeps values between runs is refused, as when it is saved.
+        if let Err(e) = openduct_flow::Workflow::from_json(&definition, Some(id))
+            .and_then(|w| openduct_flow::keep_values::needs::check(&w))
+        {
             problems.push(problem(&incoming.file, Some(name), &e));
             continue;
         }

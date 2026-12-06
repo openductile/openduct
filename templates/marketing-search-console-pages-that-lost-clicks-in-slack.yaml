@@ -1,0 +1,85 @@
+format: 2
+name: Pages that lost Google clicks this week, from Search Console, in Slack
+description: >-
+  Every Monday your team sees in Slack which pages of your site lost the most clicks from Google search compared with
+  the week before - each with its clicks then and now, the change, and its average position then and now, so a page
+  that slid from 3rd to 9th is told apart from one people simply search for less. Only real drops are listed: at least
+  20 clicks fewer and a quarter of its clicks gone (both yours to change), the 15 largest first, with the whole site's
+  clicks for both weeks on top. A quiet week posts nothing. Search Console's numbers settle after two or three days,
+  so the weeks end three days ago. Nothing is sent to a model. Needs: a Google Search Console sign-in called
+  search_console and a Slack credential called slack.
+category: Marketing
+trigger:
+  schedule: { every: week, on: [monday], at: "08:00", timezone: Europe/London }
+sample:
+  scheduled_at: "2026-12-07T08:00:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the site as Search Console names it (https://www.example.com/ or
+      # sc-domain:example.com), the Slack channel, and what counts as a drop.
+      site: '{{ "https://www.shop.example/" }}'
+      channel: '{{ "#website" }}'
+      fewest_clicks_lost: "{{ 20 }}"
+      least_share_lost: "{{ 0.25 }}"
+      most_pages: "{{ 15 }}"
+  - name: weeks
+    set:
+      this_end: '{{ format_time(add_time(Now(), -3, "days"), "%Y-%m-%d") }}'
+      this_start: '{{ format_time(add_time(Now(), -9, "days"), "%Y-%m-%d") }}'
+      last_end: '{{ format_time(add_time(Now(), -10, "days"), "%Y-%m-%d") }}'
+      last_start: '{{ format_time(add_time(Now(), -16, "days"), "%Y-%m-%d") }}'
+  - name: this_week
+    google_search_console:
+      action: query_search_analytics
+      credential: search_console
+      site: "{{ steps.settings.site }}"
+      start_date: "{{ steps.weeks.this_start }}"
+      end_date: "{{ steps.weeks.this_end }}"
+      group_by: page
+      limit: 5000
+    retry: { attempts: 3, wait: 30s }
+  - name: last_week
+    google_search_console:
+      action: query_search_analytics
+      credential: search_console
+      site: "{{ steps.settings.site }}"
+      start_date: "{{ steps.weeks.last_start }}"
+      end_date: "{{ steps.weeks.last_end }}"
+      group_by: page
+      limit: 5000
+    retry: { attempts: 3, wait: 30s }
+  - name: drops
+    javascript:
+      code: |
+        // Each page's clicks last week and this week; a page missing this week had none.
+        const now = {};
+        for (const r of (steps.this_week || [])) now[r.key] = r;
+        const s = steps.settings;
+        const lost = [];
+        for (const r of (steps.last_week || [])) {
+          const after = now[r.key] || { clicks: 0, position: null };
+          const drop = r.clicks - after.clicks;
+          if (drop >= s.fewest_clicks_lost && r.clicks > 0 && drop / r.clicks >= s.least_share_lost)
+            lost.push({ page: r.key, before: r.clicks, after: after.clicks, drop: drop,
+                        pos_before: Math.round(r.position * 10) / 10,
+                        pos_after: after.position == null ? null : Math.round(after.position * 10) / 10 });
+        }
+        lost.sort((a, b) => b.drop - a.drop);
+        const sum = rows => (rows || []).reduce((t, r) => t + r.clicks, 0);
+        return { pages: lost.slice(0, s.most_pages), more: Math.max(0, lost.length - s.most_pages),
+                 total_before: sum(steps.last_week), total_after: sum(steps.this_week) };
+  - where: "{{ CountRows(steps.drops.pages) > 0 }}"
+  - name: posted
+    slack:
+      action: send
+      credential: slack
+      channel: "{{ steps.settings.channel }}"
+      text: >-
+        {{ ":chart_with_downwards_trend: *Pages that lost Google clicks* - " & steps.weeks.this_start & " to " & steps.weeks.this_end &
+           " against the week before" & Char(10) &
+           "Whole site: " & steps.drops.total_after & " clicks (was " & steps.drops.total_before & ")" & Char(10) & Char(10) &
+           Concat(steps.drops.pages, "- " & page & ": " & after & " clicks (was " & before & ", -" & Text(Round(100 * drop / before, 0)) & "%)" &
+             ", position " & If(IsBlank(pos_after), "not shown this week", Text(pos_after)) & " (was " & Text(pos_before) & ")", Char(10)) &
+           If(steps.drops.more > 0, Char(10) & "...and " & steps.drops.more & " more.", "") }}
+    retry: { attempts: 3, wait: 30s }

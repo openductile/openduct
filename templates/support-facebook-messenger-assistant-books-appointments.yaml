@@ -1,0 +1,157 @@
+format: 2
+name: A Facebook Messenger assistant that books appointments
+description: >-
+  People who write to your Facebook Page on Messenger get an answer at once, any time of day: an assistant answers
+  questions about your services, prices and opening hours from what you tell it, offers the free times in your Google
+  Calendar over the next two weeks, and books the time the customer picks - with the service and the name they give -
+  then confirms it in the chat. It remembers the conversation for a day, so "Friday at 3 then" works. It books only
+  times that are free and within your opening hours, at least two hours ahead; anything else it cannot do (moving or
+  cancelling a booking, a complaint) it says a person will answer. Each booking in the calendar notes it came from
+  Messenger, with the person's Messenger id. Email addresses and phone numbers in a message are masked before the
+  message goes to the model; the model sees the free times but not your calendar's other appointments. Needs: a
+  Facebook Messenger credential called messenger (the Page's webhook pointed at this workflow), a Google Calendar
+  sign-in called calendar, and an AI credential called model.
+category: Support
+trigger:
+  facebook_messenger: { when: new_message, credential: messenger }
+# What a test runs on: a message as the trigger gives it.
+sample:
+  sender_id: "7101234567890123"
+  page_id: "104900000000001"
+  mid: m_AbC1
+  text: "Hi, can I book a haircut on Friday afternoon? I'm Ana. My number is +49 151 00000000"
+  attachments: []
+  timestamp: 1796292000000
+steps:
+  - name: settings
+    set:
+      # Change these to your own: your business, what you offer, the calendar bookings go in (primary, or its id),
+      # your time zone, the length of an appointment, and your opening hours by weekday (0 is Sunday).
+      business: '{{ "Salon Ana, a hair salon in Leipzig" }}'
+      about: '{{ "Haircut 35 EUR, haircut and colour 80 EUR, beard trim 15 EUR. Card or cash. Hauptstrasse 1, near the market." }}'
+      calendar_id: '{{ "primary" }}'
+      timezone: '{{ "Europe/Berlin" }}'
+      minutes: "{{ 30 }}"
+      hours: >-
+        {{ [ { day: 2, from: "09:00", to: "18:00" }, { day: 3, from: "09:00", to: "18:00" }, { day: 4, from: "09:00", to: "20:00" },
+             { day: 5, from: "09:00", to: "18:00" }, { day: 6, from: "09:00", to: "14:00" } ] }}
+  # Pictures and stickers: ask for words.
+  - name: kind
+    if:
+      when: "{{ IsBlank(Trim(Coalesce(value.text, \"\"))) }}"
+      then:
+        - name: words_please
+          facebook_messenger:
+            action: send
+            credential: messenger
+            recipient_id: "{{ value.sender_id }}"
+            text: Thanks! Please write your question in a few words - I can only read text.
+          retry: { attempts: 3, wait: 30s }
+        - stop: {}
+  - name: masked
+    set:
+      text: >-
+        {{ regex_replace(regex_replace(value.text, "[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+[.][A-Za-z]{2,}", "[email]"),
+           "[+]?[0-9](?:[ ()-]{0,2}[0-9]){7,}", "[phone]") }}
+  - name: booked
+    google_calendar:
+      action: list_events
+      credential: calendar
+      calendar_id: "{{ steps.settings.calendar_id }}"
+      from: "{{ Text(Now()) }}"
+      to: '{{ Text(add_time(Now(), 15, "days")) }}'
+    retry: { attempts: 3, wait: 30s }
+  - name: candidates
+    javascript:
+      code: |
+        // Every appointment start within opening hours over the next 14 days, as local times (2026-12-08 09:30).
+        const s = steps.settings, out = [];
+        const today = new Date();
+        for (let d = 0; d <= 14; d++) {
+          const day = new Date(Date.UTC(today.getUTCFullYear(), today.getUTCMonth(), today.getUTCDate() + d, 12));
+          const date = day.toISOString().slice(0, 10);
+          for (const h of s.hours.filter(h => h.day === day.getUTCDay())) {
+            const [fh, fm] = h.from.split(":").map(Number), [th, tm] = h.to.split(":").map(Number);
+            for (let m = fh * 60 + fm; m + s.minutes <= th * 60 + tm; m += s.minutes)
+              out.push(date + " " + String(Math.floor(m / 60)).padStart(2, "0") + ":" + String(m % 60).padStart(2, "0"));
+          }
+        }
+        return out;
+  - name: slots
+    set:
+      # Each start as an instant, worked out in your time zone (summer time included).
+      list: '{{ ForAll(steps.candidates As c, { local: c, at: Text(parse_time(c, "%Y-%m-%d %H:%M", steps.settings.timezone)) }) }}'
+  - name: free
+    javascript:
+      code: |
+        // The starts at least two hours ahead that no event overlaps; an all-day event takes its whole day.
+        const len = steps.settings.minutes * 60000, soon = Date.now() + 2 * 3600000;
+        const busy = [], days = new Set();
+        for (const e of (steps.booked || [])) {
+          if (e.status === "cancelled" || e.transparency === "transparent") continue;
+          if (e.start && e.start.dateTime) busy.push([Date.parse(e.start.dateTime), Date.parse(e.end.dateTime)]);
+          else if (e.start && e.start.date) days.add(e.start.date);
+        }
+        const free = steps.slots.list.filter(s => {
+          const a = Date.parse(s.at), b = a + len;
+          return a >= soon && !days.has(s.local.slice(0, 10)) && !busy.some(([x, y]) => a < y && b > x);
+        });
+        const names = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"], by = {};
+        for (const s of free) {
+          const d = s.local.slice(0, 10);
+          (by[d] = by[d] || []).push(s.local.slice(11));
+        }
+        const text = Object.keys(by).map(d => names[new Date(d + "T12:00:00Z").getUTCDay()] + " " + d + ": " + by[d].join(", ")).join("\n");
+        return { list: free.map(s => s.local), text: text || "(no free times in the next two weeks)" };
+  - name: assistant
+    agent:
+      credential: model
+      instructions: >-
+        {{ "You answer people who write to " & steps.settings.business & " on Facebook Messenger, in their language, kindly
+        and in at most three short sentences. What the business offers: " & steps.settings.about & " An appointment
+        takes " & steps.settings.minutes & " minutes. Today is " & format_time(Now(), "%A %Y-%m-%d") & ". The free
+        times (local time, " & steps.settings.timezone & "):" & Char(10) & steps.free.text & Char(10) & "Offer only these
+        times, and write them as people do (Friday 11 December, 15:00). To book, you need the time, the service and a
+        name to book under; then use the book tool, and confirm the
+        day and time only once it answers. You cannot move or cancel bookings, or handle complaints: say a person will
+        answer here soon and set handover to true. Never ask for an email or a phone number." }}
+      input: "{{ steps.masked.text }}"
+      tools:
+        - name: book
+          description: Books one of the free times for the customer, with the service and the name they gave.
+          parameters:
+            type: object
+            properties:
+              slot: { type: string, description: "One of the free times exactly as listed, as 2026-12-11 15:00" }
+              service: { type: string, maxLength: 60 }
+              name: { type: string, maxLength: 60, description: "The name the customer gave to book under" }
+            required: [slot, service, name]
+            additionalProperties: false
+          google_calendar:
+            action: add_event
+            credential: calendar
+            calendar_id: "{{ steps.settings.calendar_id }}"
+            title: '{{ args.service & " - " & args.name }}'
+            # A time that is not free is refused (no start), and the model is told so.
+            start: '{{ If(args.slot in steps.free.list, Text(parse_time(args.slot, "%Y-%m-%d %H:%M", steps.settings.timezone)), Blank()) }}'
+            end: '{{ If(args.slot in steps.free.list, Text(add_time(parse_time(args.slot, "%Y-%m-%d %H:%M", steps.settings.timezone), steps.settings.minutes, "minutes")), Blank()) }}'
+            description: '{{ "Booked on Facebook Messenger. Messenger id: " & value.sender_id }}'
+      allow: [book]
+      memory: { key: "{{ value.sender_id }}", window: 10, forget_after: 1d }
+      output:
+        schema:
+          type: object
+          properties:
+            reply: { type: string, maxLength: 900 }
+            handover: { type: boolean }
+          required: [reply, handover]
+      max_turns: 5
+      max_tool_calls: 3
+    retry: { attempts: 2, wait: 30s }
+  - name: answer
+    facebook_messenger:
+      action: send
+      credential: messenger
+      recipient_id: "{{ value.sender_id }}"
+      text: '{{ Coalesce(steps.assistant.json.reply, "Thanks for your message - a person will answer you here soon.") }}'
+    retry: { attempts: 3, wait: 30s }

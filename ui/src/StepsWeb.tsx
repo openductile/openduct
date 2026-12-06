@@ -252,7 +252,7 @@ export function WebBody(props: { fields: Fields; set: Put; setBody: (v: unknown)
         label={given ? "Its address (for its links; optional)" : action === "sitemap" ? "The site, or its sitemap" : action === "crawl" ? "Start at" : "Address"}
         value={String(fields.url ?? "")}
         onChange={(v) => set("url", v || (given ? undefined : ""))}
-        placeholder="https://example.com/page - with {{ }} for values"
+        placeholder="https://example.com/page - text, with formulas in {{ }}"
       />
       {(action === "fetch" || action === "crawl") && <Reading fields={fields} set={set} crawl={action === "crawl"} />}
       {action === "select" && <FieldsEditor value={(fields.fields ?? {}) as Fields} onChange={(v) => set("fields", v)} />}

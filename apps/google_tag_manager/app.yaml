@@ -1,0 +1,84 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Google Tag Manager: written by hand from Google's Tag Manager API v2 reference
+# (https://developers.google.com/tag-platform/tag-manager/api/reference/rest, read 2026-12-04) and its discovery
+# document (https://tagmanager.googleapis.com/$discovery/rest?version=v2, revision 20261202, read 2026-12-04): Google's
+# OAuth with the scope tagmanager.readonly, GET /tagmanager/v2/accounts (account, nextPageToken),
+# GET accounts/{id}/containers (container: publicId GTM-..., name, containerId, usageContext, tagManagerUrl),
+# GET accounts/{id}/containers/{id}/versions:live (the ContainerVersion with its tags, triggers, variables, folders,
+# built-in variables, custom templates and fingerprint), GET .../version_headers (containerVersionHeader with the
+# numbers of tags, triggers and variables) and Google's {error: {message}} refusals. Labels and descriptions are our
+# own words.
+format: 2
+app: google_tag_manager
+name: Google Tag Manager
+category: marketing
+description: "Tag Manager accounts and containers, and a container's published version as a whole - its tags, triggers and variables - to keep, compare or check; read only."
+docs: https://developers.google.com/tag-platform/tag-manager/api/reference/rest
+hosts: [tagmanager.googleapis.com]
+base_url: https://tagmanager.googleapis.com/tagmanager/v2
+sign_in:
+  - id: google_tag_manager
+    label: Sign in with Google (Tag Manager, read only)
+    oauth2:
+      authorize: https://accounts.google.com/o/oauth2/v2/auth
+      token: https://oauth2.googleapis.com/token
+      scopes: [https://www.googleapis.com/auth/tagmanager.readonly]
+      extra: { access_type: offline, prompt: consent }
+    headers:
+      Authorization: "Bearer {{ credential.access_token }}"
+error: "type(value) == map && has(value.error) && has(value.error.message) ? string(value.error.message) : null"
+default_action: get_live_version
+actions:
+  list_accounts:
+    label: List my accounts
+    description: "The Tag Manager accounts the signed-in person may see, each with its id and name."
+    method: GET
+    path: /accounts
+    items: "has(value.account) ? value.account : []"
+    next: "has(value.nextPageToken) && value.nextPageToken != '' ? {'pageToken': value.nextPageToken} : null"
+    output: { accountId: text, name: text, path: text, tagManagerUrl: text }
+  list_containers:
+    label: List an account's containers
+    description: "An account's containers, each with its public id (GTM-...), name, id, where it is used (web, iOS, server ...) and its address in Tag Manager."
+    method: GET
+    path: "/accounts/{{ input.account_id }}/containers"
+    inputs:
+      - { name: account_id, label: "The account's id (List my accounts)", required: true }
+    items: "has(value.container) ? value.container : []"
+    next: "has(value.nextPageToken) && value.nextPageToken != '' ? {'pageToken': value.nextPageToken} : null"
+    output: { accountId: text, containerId: text, publicId: text, name: text, usageContext: list, domainName: list, tagManagerUrl: text }
+  get_live_version:
+    label: Get a container's published version
+    description: >-
+      The version of a container that is live on the site, whole: its id and name, and every tag, trigger, variable,
+      folder, built-in variable and custom template in it - the same content Tag Manager exports.
+    method: GET
+    path: "/accounts/{{ input.account_id }}/containers/{{ input.container_id }}/versions:live"
+    inputs:
+      - { name: account_id, label: "The account's id", required: true }
+      - { name: container_id, label: "The container's id (a number, not GTM-...)", required: true }
+    output: { containerVersionId: text, name: text, description: text, container: record, tag: list, trigger: list, variable: list, folder: list, builtInVariable: list, customTemplate: list, fingerprint: text, tagManagerUrl: text }
+  list_versions:
+    label: List a container's versions
+    description: "A container's versions, each with its id, name, and how many tags, triggers and variables it holds."
+    method: GET
+    path: "/accounts/{{ input.account_id }}/containers/{{ input.container_id }}/version_headers"
+    inputs:
+      - { name: account_id, label: "The account's id", required: true }
+      - { name: container_id, label: "The container's id", required: true }
+    items: "has(value.containerVersionHeader) ? value.containerVersionHeader : []"
+    next: "has(value.nextPageToken) && value.nextPageToken != '' ? {'pageToken': value.nextPageToken} : null"
+    output: { containerVersionId: text, name: text, numTags: text, numTriggers: text, numVariables: text, deleted: boolean }
+triggers:
+  new_version:
+    label: A new version of a container
+    description: "Each new version of a container - made when someone submits or publishes their changes - asked every hour, with its id, name and how many tags, triggers and variables it holds."
+    inputs:
+      - { name: account_id, label: "The account's id", required: true }
+      - { name: container_id, label: "The container's id", required: true }
+    poll:
+      action: list_versions
+      input: { account_id: "{{ input.account_id }}", container_id: "{{ input.container_id }}" }
+      id: item.containerVersionId
+      every: 1h

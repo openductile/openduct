@@ -1,0 +1,97 @@
+format: 2
+name: Restart unhealthy containers from Portainer and tell you
+description: >-
+  Every five minutes the workflow asks Portainer for the containers whose health check says they are unhealthy - a
+  web app that stopped answering, a database that hangs - and restarts each one, then sends a push notification on
+  ntfy naming the container, its image and what its status said. A container that is still unhealthy after being
+  restarted three times within the hour is not restarted again: the notification says so, with high priority, as it
+  needs a person to look at it - once an hour, not every five minutes. Containers you list in the settings are only
+  reported, never restarted. Only containers with a health check can be unhealthy. Nothing is sent to a model. Needs:
+  a Portainer credential called portainer (its address and an access token) and an ntfy credential called ntfy.
+category: Engineering
+trigger:
+  schedule: { every: 5m }
+# What a test runs on: the time the schedule was due.
+sample:
+  scheduled_at: "2026-12-04T10:05:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: Portainer's environment, the ntfy topic, containers never restarted, and how many
+      # restarts in an hour are enough.
+      environment_id: '{{ 1 }}'
+      topic: '{{ "home-server" }}'
+      never_restart: '{{ ["postgres", "home-assistant"] }}'
+      most_restarts: '{{ 3 }}'
+  - name: containers
+    portainer: { action: list_containers, credential: portainer, environment_id: "{{ steps.settings.environment_id }}", health: unhealthy }
+    retry: { attempts: 3, wait: 30s }
+  - name: unhealthy
+    set:
+      list: '{{ Filter(Coalesce(steps.containers, []), And(State = "running", IsMatch(Coalesce(Status, ""), "unhealthy", "Contains"))) }}'
+  - where: '{{ CountRows(steps.unhealthy.list) > 0 }}'
+  - name: each
+    for_each:
+      items: '{{ steps.unhealthy.list }}'
+      steps:
+        - name: who
+          set:
+            name: '{{ regex_replace(Coalesce(First(item.Names), item.Id), "^/", "") }}'
+        - name: lately
+          table:
+            name: container_restarts
+            action: count
+            where: '{{ And(row.container = steps.who.name, row.kind = "restart", diff_time(Now(), row.at, "minutes") < 60) }}'
+        - name: alerted
+          table:
+            name: container_restarts
+            action: count
+            where: '{{ And(row.container = steps.who.name, row.kind = "alert", diff_time(Now(), row.at, "minutes") < 60) }}'
+        - name: decide
+          set:
+            protected: '{{ steps.who.name in steps.settings.never_restart }}'
+            too_often: '{{ Coalesce(steps.lately.count, 0) >= steps.settings.most_restarts }}'
+        - name: act
+          if:
+            when: '{{ And(Not(steps.decide.protected), Not(steps.decide.too_often)) }}'
+            then:
+              - name: restart
+                portainer:
+                  action: control_container
+                  credential: portainer
+                  environment_id: "{{ steps.settings.environment_id }}"
+                  container_id: "{{ item.Id }}"
+                  what: restart
+                  wait_seconds: 10
+                retry: { attempts: 2, wait: 30s }
+              - name: note
+                table: { name: container_restarts, action: insert, row: { container: "{{ steps.who.name }}", kind: restart, at: '{{ Now() }}' } }
+              - name: told_restarted
+                ntfy:
+                  action: send
+                  credential: ntfy
+                  topic: "{{ steps.settings.topic }}"
+                  title: '{{ "Restarted " & steps.who.name }}'
+                  message: '{{ steps.who.name & " (" & item.Image & ") was unhealthy - " & item.Status & " - and has been restarted." }}'
+                  tags: [arrows_counterclockwise]
+                retry: { attempts: 3, wait: 30s }
+            else:
+              - name: once_an_hour
+                if:
+                  when: '{{ Coalesce(steps.alerted.count, 0) = 0 }}'
+                  then:
+                    - name: noted_alert
+                      table: { name: container_restarts, action: insert, row: { container: "{{ steps.who.name }}", kind: alert, at: '{{ Now() }}' } }
+                    - name: told_needs_you
+                      ntfy:
+                        action: send
+                        credential: ntfy
+                        topic: "{{ steps.settings.topic }}"
+                        title: '{{ steps.who.name & " is unhealthy and needs you" }}'
+                        message: >-
+                          {{ steps.who.name & " (" & item.Image & ") is unhealthy - " & item.Status & ". " &
+                          If(steps.decide.protected, "It is on the list never restarted by this workflow.",
+                          "It was restarted " & steps.lately.count & " times in the last hour and is still unhealthy, so it is left as it is.") }}
+                        priority: 5
+                        tags: [rotating_light]
+                      retry: { attempts: 3, wait: 30s }

@@ -24,10 +24,11 @@
 //!
 //! Each step names its database by its kind, because its SQL is written for that database: its placeholders (`?`,
 //! `@p1`, `$1`), its quoting, its functions. Values from expressions go as parameters of their own types, never into
-//! the SQL; SQL with `{{ }}` in it is refused when the workflow is read.
+//! the SQL; SQL that is a formula is refused when the workflow is read.
 
 pub(crate) mod check;
 mod live;
+mod named;
 pub mod trigger;
 
 use std::time::Duration;
@@ -130,8 +131,9 @@ pub struct DatabaseRequest {
 
 /// Whether a `postgres` step uses the settings beyond its first ones (credential, sql, params).
 pub(crate) fn newer(body: &Json) -> bool {
-    body.as_object()
-        .is_some_and(|s| s.keys().any(|k| NEWER.contains(&k.as_str())))
+    body.as_object().is_some_and(|s| {
+        s.keys().any(|k| NEWER.contains(&k.as_str())) || s.get("params").is_some_and(Json::is_object)
+    })
 }
 
 fn sql_of(v: Option<&Json>, db: Db, at: &str) -> Result<String, String> {
@@ -147,7 +149,7 @@ fn sql_of(v: Option<&Json>, db: Db, at: &str) -> Result<String, String> {
     if sql.len() > MAX_SQL {
         return Err(format!("{at}: at most {} KiB", MAX_SQL / 1024));
     }
-    if sql.contains("{{") {
+    if crate::template::is_worked_out(sql) {
         return Err(format!(
             "{at}: values are not written into SQL: put {} where they go, and the values in params",
             check::placeholder(db)
@@ -181,13 +183,37 @@ pub(crate) fn parse(
         .filter(|c| !c.is_empty() && c.len() <= 100)
         .ok_or_else(|| format!("{at}.credential: the database's credential (a {kind} one)"))?
         .to_owned();
-    let params_of = |v: Option<&Json>, at: &str| -> Result<Vec<Compiled>, String> {
+    // The values: a list in the order of the SQL's own places, or by name for its `:names` (turned into its own
+    // places here).
+    let params_of = |v: Option<&Json>, sql: String, at: &str| -> Result<(String, Vec<Compiled>), String> {
         let list = match v {
-            None | Some(Json::Null) => return Ok(Vec::new()),
+            None | Some(Json::Null) => return Ok((sql, Vec::new())),
             Some(Json::Array(items)) => items,
+            Some(Json::Object(by_name)) => {
+                if by_name.len() > MAX_PARAMS {
+                    return Err(format!("{at}: at most {MAX_PARAMS}"));
+                }
+                let mut names = Vec::new();
+                let mut values = Vec::new();
+                for (name, v) in by_name {
+                    if !named::is_name(name) {
+                        return Err(format!(
+                            "{at}.{name}: a name of letters, digits and _, not starting with a digit"
+                        ));
+                    }
+                    names.push(name.clone());
+                    values.push(expression(v, &format!("{at}.{name}"))?);
+                }
+                let (sql, places) = named::positional(&sql, db, &names).map_err(|e| format!("{at}: {e}"))?;
+                let values = places
+                    .into_iter()
+                    .filter_map(|k| values.get(k).cloned())
+                    .collect();
+                return Ok((sql, values));
+            }
             Some(_) => {
                 return Err(format!(
-                    "{at}: a list of expressions, one for each of {} in order",
+                    "{at}: values by name for the SQL's :names, or a list, one for each of {} in order",
                     check::placeholder(db)
                 ));
             }
@@ -195,18 +221,23 @@ pub(crate) fn parse(
         if list.len() > MAX_PARAMS {
             return Err(format!("{at}: at most {MAX_PARAMS}"));
         }
-        list.iter()
+        let values = list
+            .iter()
             .enumerate()
             .map(|(i, v)| expression(v, &format!("{at}[{i}]")))
-            .collect()
+            .collect::<Result<_, _>>()?;
+        Ok((sql, values))
     };
     let mut statements = Vec::new();
     match (s.get("sql"), s.get("statements")) {
-        (Some(sql), None) => statements.push((
-            sql_of(Some(sql), db, &format!("{at}.sql"))?,
-            params_of(s.get("params"), &format!("{at}.params"))?,
-            format!("{at}.sql"),
-        )),
+        (Some(sql), None) => {
+            let (sql, params) = params_of(
+                s.get("params"),
+                sql_of(Some(sql), db, &format!("{at}.sql"))?,
+                &format!("{at}.params"),
+            )?;
+            statements.push((sql, params, format!("{at}.sql")));
+        }
         (None, Some(Json::Array(list))) if !list.is_empty() && list.len() <= MAX_STATEMENTS => {
             if s.contains_key("params") {
                 return Err(format!("{at}.params: each statement has its own"));
@@ -219,11 +250,12 @@ pub(crate) fn parse(
                 if let Some(k) = o.keys().find(|k| !matches!(k.as_str(), "sql" | "params")) {
                     return Err(format!("{place}.{k}: not a setting of a statement (sql, params)"));
                 }
-                statements.push((
+                let (sql, params) = params_of(
+                    o.get("params"),
                     sql_of(o.get("sql"), db, &format!("{place}.sql"))?,
-                    params_of(o.get("params"), &format!("{place}.params"))?,
-                    format!("{place}.sql"),
-                ));
+                    &format!("{place}.params"),
+                )?;
+                statements.push((sql, params, format!("{place}.sql")));
             }
         }
         (None, Some(_)) => {
@@ -533,6 +565,47 @@ mod tests {
             let source = v.as_str().map_or_else(|| v.to_string(), str::to_owned);
             openduct_expr::compile("cel", &source).map_err(|e| format!("{at}: {e}"))
         })
+    }
+
+    #[test]
+    fn values_by_name_become_the_databases_own_places() {
+        let q = read(
+            "postgres",
+            json!({ "credential": "db", "sql": "INSERT INTO t (a, b, c) VALUES (:who, :day::date, :who)", "params": { "day": "value.day", "who": "value.who" } }),
+        )
+        .unwrap();
+        assert_eq!(
+            q.statements[0].sql,
+            "INSERT INTO t (a, b, c) VALUES ($1, $2::date, $1)"
+        );
+        assert_eq!(q.statements[0].params.len(), 2);
+        let m = read(
+            "mysql",
+            json!({ "credential": "db", "statements": [{ "sql": "UPDATE t SET a = :a WHERE b = :b OR c = :b", "params": { "a": "1", "b": "2" } }] }),
+        )
+        .unwrap();
+        assert_eq!(m.statements[0].sql, "UPDATE t SET a = ? WHERE b = ? OR c = ?");
+        assert_eq!(m.statements[0].params.len(), 3);
+        // The older postgres step is read as the others are when its values are by name.
+        assert!(newer(&json!({ "sql": "SELECT :a", "params": { "a": "1" } })));
+        assert!(!newer(&json!({ "sql": "SELECT $1", "params": ["1"] })));
+        for (body, says) in [
+            (
+                json!({ "credential": "db", "sql": "SELECT :a", "params": { "b": "1" } }),
+                ":a has no value",
+            ),
+            (
+                json!({ "credential": "db", "sql": "SELECT 1", "params": { "a": "1" } }),
+                "params.a is not used",
+            ),
+            (
+                json!({ "credential": "db", "sql": "SELECT :a", "params": { "2a": "1" } }),
+                "a name of letters",
+            ),
+        ] {
+            let e = read("postgres", body).unwrap_err();
+            assert!(e.contains(says), "{e}");
+        }
     }
 
     #[test]

@@ -1,0 +1,597 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+#
+# Started with `openduct app from-openapi` from Paddle's own description of the Paddle Billing API
+# (https://github.com/PaddleHQ/paddle-openapi/blob/c8207382fa0fa660620a02a23a6a2806ae8894fb/v1/openapi.yaml,
+# Apache-2.0); labels and descriptions are our own words; finished by hand.
+format: 2
+app: paddle
+name: Paddle
+category: payments
+description: Customers, products, prices, subscriptions and transactions in Paddle Billing.
+docs: https://developer.paddle.com/api-reference/overview
+hosts: [api.paddle.com, sandbox-api.paddle.com]
+base_url: https://api.paddle.com
+sign_in:
+  - id: paddle
+    label: An API key
+    fields:
+      - { name: api_key, label: "The API key (Paddle: Developer tools, Authentication)", secret: true }
+    headers: { Authorization: 'Bearer {{ credential.api_key }}' }
+  - id: paddle_sandbox
+    label: A sandbox API key (for testing)
+    base_url: https://sandbox-api.paddle.com
+    fields:
+      - { name: api_key, label: "The sandbox account's API key", secret: true }
+    headers: { Authorization: 'Bearer {{ credential.api_key }}' }
+error: value.error.detail
+actions:
+  list_customers:
+    label: "Find customers"
+    description: "Customers, all of them or those of an email, a status or matching some words."
+    method: GET
+    path: "/customers"
+    inputs: [{ name: email, label: "Only the customer with this email (several with commas)" }, { name: status, label: "Only those of this status: active or archived" }, { name: search, label: "Only those whose id, name or email holds these words" }]
+    query: { email: '{{ input.email }}', status: '{{ input.status }}', search: '{{ input.search }}' }
+    items: value.data
+    next: "value.meta.pagination.has_more == true ? value.meta.pagination.next : null"
+    output: &customer
+      id: text
+      name: text
+      email: text
+      marketing_consent: boolean
+      status: text
+      custom_data: record
+      locale: text
+      created_at: text
+      updated_at: text
+      import_meta: record
+  get_customer:
+    label: "Look up a customer"
+    description: "One customer, by its id."
+    method: GET
+    path: '/customers/{{ input.customer_id }}'
+    inputs: [{ name: customer_id, label: "The customer's id (ctm_...)", required: true }]
+    result: value.data
+    output: *customer
+  create_customer:
+    label: "Create a customer"
+    description: "Adds a customer."
+    write: true
+    method: POST
+    path: "/customers"
+    inputs:
+      - { name: name, label: "Full name" }
+      - { name: email, label: "Email", required: true }
+      - { name: custom_data, label: "Fields of your own: a record", kind: record }
+      - { name: locale, label: "Their language, such as en or fr" }
+    send:
+      name: '{{ input.name }}'
+      email: '{{ input.email }}'
+      custom_data: '{{ input.custom_data }}'
+      locale: '{{ input.locale }}'
+    result: value.data
+    output: *customer
+  update_customer:
+    label: "Update a customer"
+    description: "Changes a customer's name, email or language, or archives them; what is left empty stays as it is."
+    write: true
+    method: PATCH
+    path: '/customers/{{ input.customer_id }}'
+    inputs:
+      - { name: customer_id, label: "The customer's id (ctm_...)", required: true }
+      - { name: name, label: "Full name" }
+      - { name: email, label: "Email" }
+      - { name: status, label: "active, or archived to put them away" }
+      - { name: custom_data, label: "Fields of your own: a record", kind: record }
+      - { name: locale, label: "Their language, such as en or fr" }
+    send:
+      name: '{{ input.name }}'
+      email: '{{ input.email }}'
+      status: '{{ input.status }}'
+      custom_data: '{{ input.custom_data }}'
+      locale: '{{ input.locale }}'
+    result: value.data
+    output: *customer
+  create_portal_session:
+    label: "Create a customer portal link"
+    description: "Makes links that sign a customer in to the customer portal, where they see their subscriptions and invoices and change how they pay."
+    write: true
+    method: POST
+    path: '/customers/{{ input.customer_id }}/portal-sessions'
+    inputs:
+      - { name: customer_id, label: "The customer's id (ctm_...)", required: true }
+      - { name: subscription_ids, label: "Subscriptions to make links to, as a list of ids (sub_...)", kind: list }
+    send: { subscription_ids: '{{ input.subscription_ids }}' }
+    result: value.data
+    output: { id: text, customer_id: text, urls: record, created_at: text }
+  list_products:
+    label: "List products"
+    description: "The products of the catalog."
+    method: GET
+    path: "/products"
+    inputs: [{ name: status, label: "Only those of this status: active or archived" }, { name: type, label: "Only this kind: standard (the catalog) or custom" }]
+    query: { status: '{{ input.status }}', type: '{{ input.type }}' }
+    items: value.data
+    next: "value.meta.pagination.has_more == true ? value.meta.pagination.next : null"
+    output: &product
+      id: text
+      name: text
+      description: text
+      type: text
+      tax_category: text
+      image_url: text
+      custom_data: record
+      status: text
+      import_meta: record
+      created_at: text
+      updated_at: text
+      prices: list
+  get_product:
+    label: "Look up a product"
+    description: "One product, by its id."
+    method: GET
+    path: '/products/{{ input.product_id }}'
+    inputs: [{ name: product_id, label: "The product's id (pro_...)", required: true }]
+    result: value.data
+    output: *product
+  create_product:
+    label: "Create a product"
+    description: "Adds a product to the catalog; what it costs is a price, made next."
+    write: true
+    method: POST
+    path: "/products"
+    inputs:
+      - { name: name, label: "Name", required: true }
+      - { name: description, label: "What it is, for your team" }
+      - { name: tax_category, label: "How it is taxed: standard, saas, digital-goods, ebooks, professional-services, implementation-services, software-programming-services or training-services", required: true }
+      - { name: image_url, label: "The address of a picture of it" }
+      - { name: custom_data, label: "Fields of your own: a record", kind: record }
+    send:
+      name: '{{ input.name }}'
+      description: '{{ input.description }}'
+      tax_category: '{{ input.tax_category }}'
+      image_url: '{{ input.image_url }}'
+      custom_data: '{{ input.custom_data }}'
+    result: value.data
+    output:
+      id: text
+      name: text
+      description: text
+      type: text
+      tax_category: text
+      image_url: text
+      custom_data: record
+      status: text
+      import_meta: record
+      created_at: text
+      updated_at: text
+  list_prices:
+    label: "List prices"
+    description: "The prices of the catalog, all of them or those of a product."
+    method: GET
+    path: "/prices"
+    inputs:
+      - { name: product_id, label: "Only the prices of this product (pro_...)" }
+      - { name: status, label: "Only those of this status: active or archived" }
+      - { name: recurring, label: "true for prices billed again and again, false for those billed once", kind: boolean }
+    query:
+      product_id: '{{ input.product_id }}'
+      status: '{{ input.status }}'
+      recurring: '{{ input.recurring }}'
+    items: value.data
+    next: "value.meta.pagination.has_more == true ? value.meta.pagination.next : null"
+    output:
+      id: text
+      product_id: text
+      description: text
+      type: text
+      name: text
+      billing_cycle: record
+      trial_period: record
+      tax_mode: text
+      unit_price: record
+      unit_price_overrides: list
+      quantity: record
+      status: text
+      custom_data: record
+      import_meta: record
+      created_at: text
+      updated_at: text
+      product: record
+  create_price:
+    label: "Create a price"
+    description: "Adds a price to a product - an amount, billed once or every so often."
+    write: true
+    method: POST
+    path: "/prices"
+    inputs:
+      - { name: description, label: "What it is, for your team (such as Monthly, per seat)", required: true }
+      - { name: name, label: "Its name as customers see it" }
+      - { name: product_id, label: "The product it is a price of (pro_...)", required: true }
+      - { name: amount, label: "The amount in the currency's smallest unit, such as 1999 for 19.99", required: true }
+      - { name: currency_code, label: "The currency, such as USD", required: true }
+      - { name: interval, label: "Billed every: day, week, month or year (billed once when empty)" }
+      - { name: frequency, label: "Every how many of them (1 when empty)", kind: number }
+    send:
+      description: '{{ input.description }}'
+      name: '{{ input.name }}'
+      product_id: '{{ input.product_id }}'
+      unit_price: '{{ If(Or(IsBlank(input.amount), IsBlank(input.currency_code)), Blank(), { amount: Text(input.amount), currency_code: input.currency_code }) }}'
+      billing_cycle: '{{ If(IsBlank(input.interval), Blank(), { interval: input.interval, frequency: If(And(Not(IsMissing(input.frequency)), (input.frequency <> Blank())), input.frequency, 1) }) }}'
+    result: value.data
+    output:
+      id: text
+      product_id: text
+      description: text
+      type: text
+      name: text
+      billing_cycle: record
+      trial_period: record
+      tax_mode: text
+      unit_price: record
+      unit_price_overrides: list
+      quantity: record
+      status: text
+      custom_data: record
+      import_meta: record
+      created_at: text
+      updated_at: text
+  list_subscriptions:
+    label: "Find subscriptions"
+    description: "Subscriptions, all of them or those of a customer, a price or a status."
+    method: GET
+    path: "/subscriptions"
+    inputs:
+      - { name: collection_mode, label: "Only those paid automatically (automatic) or by invoice (manual)" }
+      - { name: customer_id, label: "Only this customer's (ctm_...)" }
+      - { name: price_id, label: "Only those with this price (pri_...)" }
+      - { name: status, label: "Only those of this status: active, canceled, past_due, paused or trialing" }
+    query:
+      collection_mode: '{{ input.collection_mode }}'
+      customer_id: '{{ input.customer_id }}'
+      price_id: '{{ input.price_id }}'
+      status: '{{ input.status }}'
+    items: value.data
+    next: "value.meta.pagination.has_more == true ? value.meta.pagination.next : null"
+    output: &subscription
+      id: text
+      status: text
+      customer_id: text
+      address_id: text
+      business_id: text
+      currency_code: text
+      created_at: text
+      updated_at: text
+      started_at: text
+      first_billed_at: text
+      next_billed_at: text
+      paused_at: text
+      canceled_at: text
+      discount: record
+      collection_mode: text
+      billing_details: record
+      current_billing_period: record
+      billing_cycle: record
+      scheduled_change: record
+      management_urls: record
+      items: list
+      custom_data: record
+      import_meta: record
+      consent_requirements: list
+  get_subscription:
+    label: "Look up a subscription"
+    description: "One subscription, by its id."
+    method: GET
+    path: '/subscriptions/{{ input.subscription_id }}'
+    inputs: [{ name: subscription_id, label: "The subscription's id (sub_...)", required: true }]
+    result: value.data
+    output:
+      id: text
+      status: text
+      customer_id: text
+      address_id: text
+      business_id: text
+      currency_code: text
+      created_at: text
+      updated_at: text
+      started_at: text
+      first_billed_at: text
+      next_billed_at: text
+      paused_at: text
+      canceled_at: text
+      discount: record
+      collection_mode: text
+      billing_details: record
+      current_billing_period: record
+      billing_cycle: record
+      scheduled_change: record
+      management_urls: record
+      items: list
+      custom_data: record
+      import_meta: record
+      consent_requirements: list
+      next_transaction: record
+      recurring_transaction_details: record
+  update_subscription:
+    label: "Change a subscription"
+    description: "Changes what a subscription is for - its prices and quantities - or its next billing date, and says how the difference is billed."
+    write: true
+    method: PATCH
+    path: '/subscriptions/{{ input.subscription_id }}'
+    inputs:
+      - { name: subscription_id, label: "The subscription's id (sub_...)", required: true }
+      - { name: next_billed_at, label: "When it is billed next (RFC 3339, such as 2027-01-01T00:00:00Z)" }
+      - { name: custom_data, label: "Fields of your own: a record", kind: record }
+      - { name: proration_billing_mode, label: "How the difference is billed: prorated_immediately, prorated_next_billing_period, full_immediately, full_next_billing_period or do_not_bill" }
+      - { name: price_id, label: "The price it is for from now on (pri_...); it takes the place of the prices it has" }
+      - { name: quantity, label: "How many (1 when empty)", kind: number }
+    send:
+      next_billed_at: '{{ input.next_billed_at }}'
+      custom_data: '{{ input.custom_data }}'
+      proration_billing_mode: '{{ input.proration_billing_mode }}'
+      items: '{{ If(IsBlank(input.price_id), Blank(), [{ price_id: input.price_id, quantity: If(And(Not(IsMissing(input.quantity)), (input.quantity <> Blank())), input.quantity, 1) }]) }}'
+    result: value.data
+    output: *subscription
+  cancel_subscription:
+    label: "Cancel a subscription"
+    description: "Cancels a subscription at the end of the billing period, or now."
+    write: true
+    method: POST
+    path: '/subscriptions/{{ input.subscription_id }}/cancel'
+    inputs:
+      - { name: subscription_id, label: "The subscription's id (sub_...)", required: true }
+      - { name: effective_from, label: "When: next_billing_period (the default) or immediately" }
+    send: { effective_from: '{{ input.effective_from }}' }
+    result: value.data
+    output: *subscription
+  pause_subscription:
+    label: "Pause a subscription"
+    description: "Pauses a subscription at the end of the billing period, or now, until a date when given."
+    write: true
+    method: POST
+    path: '/subscriptions/{{ input.subscription_id }}/pause'
+    inputs:
+      - { name: subscription_id, label: "The subscription's id (sub_...)", required: true }
+      - { name: effective_from, label: "When: next_billing_period (the default) or immediately" }
+      - { name: resume_at, label: "When it resumes by itself (RFC 3339)" }
+    send: { effective_from: '{{ input.effective_from }}', resume_at: '{{ input.resume_at }}' }
+    result: value.data
+    output: *subscription
+  resume_subscription:
+    label: "Resume a subscription"
+    description: "Resumes a paused subscription now or on a date."
+    write: true
+    method: POST
+    path: '/subscriptions/{{ input.subscription_id }}/resume'
+    inputs:
+      - { name: subscription_id, label: "The subscription's id (sub_...)", required: true }
+      - { name: effective_from, label: "When: immediately, or a date (RFC 3339, such as 2027-01-01T00:00:00Z)", required: true }
+      - { name: on_resume, label: "Its billing period on resuming: start_new_billing_period (the default) or continue_existing_billing_period" }
+    send: { effective_from: '{{ input.effective_from }}', on_resume: '{{ input.on_resume }}' }
+    result: value.data
+    output: *subscription
+  charge_subscription:
+    label: "Charge a subscription once"
+    description: "Bills a one-time price to a subscription, now or with its next bill."
+    write: true
+    method: POST
+    path: '/subscriptions/{{ input.subscription_id }}/charge'
+    inputs:
+      - { name: subscription_id, label: "The subscription's id (sub_...)", required: true }
+      - { name: effective_from, label: "When: next_billing_period or immediately", required: true }
+      - { name: price_id, label: "The one-time price to bill (pri_...)", required: true }
+      - { name: quantity, label: "How many (1 when empty)", kind: number }
+    send:
+      effective_from: '{{ input.effective_from }}'
+      items: '{{ If(IsBlank(input.price_id), Blank(), [{ price_id: input.price_id, quantity: If(And(Not(IsMissing(input.quantity)), (input.quantity <> Blank())), input.quantity, 1) }]) }}'
+    result: value.data
+    output: *subscription
+  list_transactions:
+    label: "Find transactions"
+    description: "Transactions - checkouts, invoices, renewals - all of them or those of a customer, a subscription or a status."
+    method: GET
+    path: "/transactions"
+    inputs:
+      - { name: collection_mode, label: "Only those paid automatically (automatic) or by invoice (manual)" }
+      - { name: customer_id, label: "Only this customer's (ctm_...)" }
+      - { name: invoice_number, label: "Only the one with this invoice number" }
+      - { name: status, label: "Only those of this status: draft, ready, billed, paid, completed, canceled or past_due" }
+      - { name: subscription_id, label: "Only this subscription's (sub_...)" }
+    query:
+      collection_mode: '{{ input.collection_mode }}'
+      customer_id: '{{ input.customer_id }}'
+      invoice_number: '{{ input.invoice_number }}'
+      status: '{{ input.status }}'
+      subscription_id: '{{ input.subscription_id }}'
+    items: value.data
+    next: "value.meta.pagination.has_more == true ? value.meta.pagination.next : null"
+    output: &transaction
+      id: text
+      status: text
+      customer_id: text
+      address_id: text
+      business_id: text
+      custom_data: record
+      currency_code: text
+      origin: text
+      subscription_id: text
+      invoice_id: text
+      invoice_number: text
+      collection_mode: text
+      discount_id: text
+      billing_details: record
+      billing_period: record
+      items: list
+      details: record
+      payments: list
+      checkout: record
+      created_at: text
+      updated_at: text
+      billed_at: text
+      revised_at: text
+      address: record
+      adjustments: list
+      adjustments_totals: record
+      business: record
+      customer: record
+      discount: record
+      available_payment_methods: list
+  get_transaction:
+    label: "Look up a transaction"
+    description: "One transaction with its lines and totals, by its id."
+    method: GET
+    path: '/transactions/{{ input.transaction_id }}'
+    inputs: [{ name: transaction_id, label: "The transaction's id (txn_...)", required: true }]
+    result: value.data
+    output: *transaction
+  create_transaction:
+    label: "Create a transaction"
+    description: "Makes a transaction for a customer - a checkout to send them, or an invoice - for prices of the catalog."
+    write: true
+    method: POST
+    path: "/transactions"
+    inputs:
+      - { name: customer_id, label: "The customer it is for (ctm_...)" }
+      - { name: address_id, label: "The customer's address it is billed to (add_...)" }
+      - { name: business_id, label: "The customer's business it is billed to (biz_...)" }
+      - { name: custom_data, label: "Fields of your own: a record", kind: record }
+      - { name: currency_code, label: "The currency, such as USD" }
+      - { name: collection_mode, label: "automatic (a checkout, the default) or manual (an invoice)" }
+      - { name: discount_id, label: "A discount to apply (dsc_...)" }
+      - { name: price_id, label: "The price it is for (pri_...)", required: true }
+      - { name: quantity, label: "How many (1 when empty)", kind: number }
+    send:
+      customer_id: '{{ input.customer_id }}'
+      address_id: '{{ input.address_id }}'
+      business_id: '{{ input.business_id }}'
+      custom_data: '{{ input.custom_data }}'
+      currency_code: '{{ input.currency_code }}'
+      collection_mode: '{{ input.collection_mode }}'
+      discount_id: '{{ input.discount_id }}'
+      items: '{{ If(IsBlank(input.price_id), Blank(), [{ price_id: input.price_id, quantity: If(And(Not(IsMissing(input.quantity)), (input.quantity <> Blank())), input.quantity, 1) }]) }}'
+    result: value.data
+    output: *transaction
+  get_invoice_pdf:
+    label: "Get a transaction's invoice as a PDF"
+    description: "A link to download the invoice of a billed or completed transaction, good for a short while."
+    method: GET
+    path: '/transactions/{{ input.transaction_id }}/invoice'
+    inputs:
+      - { name: transaction_id, label: "The transaction's id (txn_...)", required: true }
+      - { name: disposition, label: "attachment (download it, the default) or inline (show it in the browser)" }
+    query: { disposition: '{{ input.disposition }}' }
+    result: value.data
+    output: { url: text }
+  list_adjustments:
+    label: "Find refunds and credits"
+    description: "Adjustments - refunds, credits, chargebacks - all of them or those of a customer, a subscription or a transaction."
+    method: GET
+    path: "/adjustments"
+    inputs:
+      - { name: action_field, label: "Action field" }
+      - { name: customer_id, label: "Only this customer's (ctm_...)" }
+      - { name: status, label: "Only those of this status: pending_approval, approved, rejected or reversed" }
+      - { name: subscription_id, label: "Only this subscription's (sub_...)" }
+      - { name: transaction_id, label: "Only this transaction's (txn_...)" }
+    query:
+      action: '{{ input.action_field }}'
+      customer_id: '{{ input.customer_id }}'
+      status: '{{ input.status }}'
+      subscription_id: '{{ input.subscription_id }}'
+      transaction_id: '{{ input.transaction_id }}'
+    items: value.data
+    next: "value.meta.pagination.has_more == true ? value.meta.pagination.next : null"
+    output: &adjustment
+      id: text
+      action: text
+      type: text
+      transaction_id: text
+      subscription_id: text
+      customer_id: text
+      reason: text
+      credit_applied_to_balance: boolean
+      currency_code: text
+      status: text
+      items: list
+      totals: record
+      payout_totals: record
+      tax_rates_used: list
+      created_at: text
+      updated_at: text
+  create_adjustment:
+    label: "Refund or credit a transaction"
+    description: "Pays back or credits all or part of a billed or completed transaction; Paddle approves refunds before they are paid."
+    write: true
+    method: POST
+    path: "/adjustments"
+    inputs:
+      - { name: action_field, label: "refund (pay it back) or credit (take it off what is owed)", required: true }
+      - { name: transaction_id, label: "The transaction (txn_...)", required: true }
+      - { name: reason, label: "Why, for your records", required: true }
+      - { name: type, label: "full (all of it) or partial (one line, by the amount given); partial when empty" }
+      - { name: item_id, label: "For a partial one: the transaction's line (txnitm_...)" }
+      - { name: amount, label: "For a partial one: how much of that line, in the currency's smallest unit" }
+    send:
+      action: '{{ input.action_field }}'
+      transaction_id: '{{ input.transaction_id }}'
+      reason: '{{ input.reason }}'
+      type: '{{ input.type }}'
+      items: '{{ If(Or(IsBlank(input.item_id), IsBlank(input.amount)), Blank(), [{ item_id: input.item_id, type: "partial", amount: Text(input.amount) }]) }}'
+    result: value.data
+    output: *adjustment
+  list_discounts:
+    label: "List discounts"
+    description: "The discounts and their codes."
+    method: GET
+    path: "/discounts"
+    inputs: [{ name: code, label: "Only the one with this code" }, { name: status, label: "Only those of this status: active or archived" }]
+    query: { code: '{{ input.code }}', status: '{{ input.status }}' }
+    items: value.data
+    next: "value.meta.pagination.has_more == true ? value.meta.pagination.next : null"
+    output:
+      id: text
+      status: text
+      description: text
+      enabled_for_checkout: boolean
+      code: text
+      type: text
+      mode: text
+      amount: text
+      currency_code: text
+      recur: boolean
+      maximum_recurring_intervals: number
+      usage_limit: number
+      restrict_to: list
+      expires_at: text
+      custom_data: record
+      times_used: number
+      discount_group_id: text
+      created_at: text
+      updated_at: text
+      import_meta: record
+      discount_group: record
+  list_events:
+    label: "List events"
+    description: "What happened in the account - a transaction completed, a subscription made or canceled - the newest first."
+    method: GET
+    path: "/events"
+    inputs: [{ name: event_type, label: "Only these kinds, with commas, such as transaction.completed,subscription.created" }]
+    query: { event_type: '{{ input.event_type }}' }
+    items: value.data
+    next: "value.meta.pagination.has_more == true ? value.meta.pagination.next : null"
+    output: { event_id: text, event_type: text, occurred_at: text, data: record }
+triggers:
+  event:
+    label: An event (a transaction completed, a subscription made or canceled, a customer added ...)
+    description: >-
+      Each event in the account of the kinds chosen, the newest asked for every few minutes. A run gets the event:
+      its event_type, and in data the transaction, subscription or customer it is about.
+    inputs:
+      - { name: events, label: "Which kinds, with commas (all when empty)", description: "As Paddle names them: transaction.completed, transaction.payment_failed, subscription.created, subscription.canceled, subscription.past_due, customer.created ..." }
+    poll:
+      action: list_events
+      input: { event_type: '{{ input.events }}' }
+      newest_first: true
+      id: item.event_id
+      every: 5m

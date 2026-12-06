@@ -1,0 +1,131 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Cin7 Core: written by hand from Cin7 Core's API v2 reference, its API Blueprint at
+# https://dearinventory.docs.apiary.io (read 2026-12-04): the api-auth-accountid and api-auth-applicationkey headers,
+# Pagination (Page, Limit up to 1,000, Total), Product (with IncludeReorderLevels), Product Availability
+# (/ref/productavailability), Sale List, Webhooks (POST and DELETE /webhooks, ExternalHeaders, the payload examples),
+# the status codes and the [{ErrorCode, Exception}] Error Model. Labels and descriptions are our own words.
+format: 2
+app: cin7_core
+name: Cin7 Core
+category: commerce
+description: "Inventory in Cin7 Core: stock on hand and available by location, products with their reorder levels, sales, and its events."
+docs: https://dearinventory.docs.apiary.io/
+hosts: [inventory.dearsystems.com]
+base_url: https://inventory.dearsystems.com/ExternalApi/v2
+sign_in:
+  - id: cin7_core
+    label: An account id and API application key
+    fields:
+      - { name: account_id, label: "The account id (on the API setup page, inventory.dearsystems.com/ExternalAPI)" }
+      - { name: application_key, label: The API application key, secret: true }
+    headers:
+      api-auth-accountid: "{{ credential.account_id }}"
+      api-auth-applicationkey: "{{ credential.application_key }}"
+# Cin7 Core answers a refusal as a list of {ErrorCode, Exception}.
+error: >-
+  status < 400 ? null
+  : (type(value) == list && size(value) > 0 ? value.map(e, has(e.Exception) ? e.Exception : string(e)).join('; ')
+    : (has(value.Exception) ? value.Exception : null))
+actions:
+  list_stock:
+    label: List stock levels
+    description: "Each product's stock at each location: on hand, allocated, available, on order and in transit; by location, category, SKU or name; up to 10,000 lines."
+    method: GET
+    path: /ref/productavailability
+    inputs:
+      - { name: location, label: "Only this location (its name)" }
+      - { name: category, label: "Only this category (its name)" }
+      - { name: sku, label: "Only this SKU" }
+      - { name: name, label: "Only products whose name starts so" }
+    query:
+      Location: "{{ input.location }}"
+      Category: "{{ input.category }}"
+      Sku: "{{ input.sku }}"
+      Name: "{{ input.name }}"
+      Limit: "1000"
+    items: value.ProductAvailabilityList
+    next: "has(value.Total) && has(value.Page) && int(value.Page) * 1000 < int(value.Total) ? {'Page': string(int(value.Page) + 1)} : null"
+    max_pages: 10
+    output: { ID: text, SKU: text, Name: text, Barcode: text, Location: text, Bin: text, Batch: text, OnHand: number, Allocated: number, Available: number, OnOrder: number, StockOnHand: number, InTransit: number, NextDeliveryDate: text }
+  list_products:
+    label: List products
+    description: "Products with their SKU, category, status, reorder point (MinimumBeforeReorder), reorder quantity and, when asked, each location's reorder levels and suppliers; up to 10,000."
+    method: GET
+    path: /product
+    inputs:
+      - { name: sku, label: "Only SKUs holding this" }
+      - { name: name, label: "Only names holding this" }
+      - { name: modified_since, label: "Only those changed since (such as 2026-12-01T00:00:00)" }
+      - { name: reorder_levels, label: "With each location's reorder levels", kind: boolean }
+      - { name: suppliers, label: "With the suppliers", kind: boolean }
+    query:
+      Sku: "{{ input.sku }}"
+      Name: "{{ input.name }}"
+      ModifiedSince: "{{ input.modified_since }}"
+      IncludeReorderLevels: "{{ input.reorder_levels }}"
+      IncludeSuppliers: "{{ input.suppliers }}"
+      Limit: "1000"
+    items: value.Products
+    next: "has(value.Total) && has(value.Page) && int(value.Page) * 1000 < int(value.Total) ? {'Page': string(int(value.Page) + 1)} : null"
+    max_pages: 10
+    output: &product { ID: text, SKU: text, Name: text, Category: text, Brand: text, Type: text, Status: text, UOM: text, Barcode: text, MinimumBeforeReorder: number, ReorderQuantity: number, AverageCost: number, PriceTier1: number, DefaultLocation: text, Tags: text, LastModifiedOn: text, ReorderLevels: list, Suppliers: list }
+  get_product:
+    label: Get a product
+    description: "One product by its id, with its reorder levels by location and its suppliers."
+    method: GET
+    path: /product
+    inputs:
+      - { name: product_id, label: "The product's id", required: true }
+    query: { ID: "{{ input.product_id }}", IncludeReorderLevels: "true", IncludeSuppliers: "true" }
+    result: "size(value.Products) > 0 ? value.Products[0] : null"
+    output: *product
+  list_sales:
+    label: List sales
+    description: "Sales, newest first: by status, changed or made since a time, or holding the words given (an order number, a customer); up to 10,000."
+    method: GET
+    path: /saleList
+    inputs:
+      - { name: search, label: "Words to look for (an order number, a customer, an invoice number)" }
+      - { name: status, label: "Only sales of this status (such as ORDERED, BACKORDERED, COMPLETED)" }
+      - { name: updated_since, label: "Only those changed since (such as 2026-12-01T00:00:00)" }
+      - { name: created_since, label: "Only those made since (such as 2026-12-01T00:00:00)" }
+    query:
+      Search: "{{ input.search }}"
+      Status: "{{ input.status }}"
+      UpdatedSince: "{{ input.updated_since }}"
+      CreatedSince: "{{ input.created_since }}"
+      Limit: "1000"
+    items: value.SaleList
+    next: "has(value.Total) && has(value.Page) && int(value.Page) * 1000 < int(value.Total) ? {'Page': string(int(value.Page) + 1)} : null"
+    max_pages: 10
+    output: { SaleID: text, OrderNumber: text, Status: text, OrderDate: text, Customer: text, CustomerID: text, InvoiceNumber: text, CustomerReference: text, InvoiceAmount: number, PaidAmount: number, ShipBy: text, CustomerCurrency: text, Updated: text, OrderStatus: text, CombinedPaymentStatus: text, CombinedShippingStatus: text, FulFilmentStatus: text, CombinedTrackingNumbers: text, SourceChannel: text }
+triggers:
+  event:
+    label: An event (a sale order authorised, stock changed, ...)
+    description: >-
+      Each event of one type Cin7 Core sends - a sale created or authorised, a payment received, a purchase received,
+      a product changed - as it sends it. Turning the workflow on adds a webhook of that type for its address, with a
+      token of its own in a header; turning it off deletes it.
+    inputs:
+      - { name: type, label: "Which: Sale/OrderAuthorised, Sale/Created, Sale/FullPaymentReceived, Sale/ShipmentAuthorised, Purchase/StockReceivedAuthorised, Product/Updated, ...", description: "Sale/OrderAuthorised when empty" }
+    webhook:
+      signature: { header: x-webhook-token, algorithm: token }
+      secret: webhook_token
+      id: "has(value.EventType) ? (has(value.SaleID) ? value.SaleID : (has(value.SaleTaskID) ? value.SaleTaskID : (has(value.PurchaseID) ? value.PurchaseID : (has(value.ID) ? value.ID : '')))) + ':' + value.EventType : ''"
+      only: "has(value.EventType) && value.EventType == (input.type == null ? 'Sale/OrderAuthorised' : input.type)"
+      event: value
+      register:
+        - method: POST
+          path: /webhooks
+          send:
+            Type: "{{ Coalesce(input.type, \"Sale/OrderAuthorised\") }}"
+            IsActive: true
+            ExternalURL: "{{ input.address }}"
+            ExternalAuthorizationType: noauth
+            ExternalHeaders: [{ Key: X-Webhook-Token, Value: "{{ input.secret }}" }]
+      keep:
+        webhook_token: input.secret
+        webhook_id: "value.Webhooks.filter(w, w.ExternalURL == input.address)[0].ID"
+      unregister:
+        - { method: DELETE, path: /webhooks, query: { ID: "{{ input.registered.webhook_id }}" } }

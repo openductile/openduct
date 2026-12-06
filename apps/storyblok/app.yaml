@@ -1,0 +1,246 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Storyblok: written by hand from its Management API reference, https://www.storyblok.com/docs/api/management (stories,
+# components, assets, spaces, datasources, datasource entries, webhooks), and its webhooks concept page with the
+# signature tutorial it links, read 2026-11-28.
+format: 2
+app: storyblok
+name: Storyblok
+category: content
+description: Content in a Storyblok space - stories listed, read, written and published - with its blocks, assets and datasources.
+docs: https://www.storyblok.com/docs/api/management
+hosts: [mapi.storyblok.com, api-us.storyblok.com, api-ca.storyblok.com, api-ap.storyblok.com, app.storyblokchina.cn]
+base_url: https://mapi.storyblok.com/v1
+base_url_field: base_url
+sign_in:
+  - id: storyblok
+    label: A personal access token
+    fields:
+      - { name: token, label: "A personal access token (My account > Account settings > Personal access tokens)", secret: true }
+      - { name: space_id, label: "The space's id, a number (Settings > Space)" }
+      - { name: base_url, label: "Another address, for a space outside the EU: https://api-us.storyblok.com/v1, https://api-ca.storyblok.com/v1, https://api-ap.storyblok.com/v1 or https://app.storyblokchina.cn/v1", optional: true }
+    headers: { Authorization: '{{ credential.token }}' }
+actions:
+  list_stories:
+    label: List stories
+    description: The stories of the space, without their content - matching a search, under a folder, with a tag, published or not, if given; up to 1,000.
+    method: GET
+    path: '/spaces/{{ credential.space_id }}/stories'
+    inputs:
+      - { name: text_search, label: "Only stories that hold this text anywhere" }
+      - { name: starts_with, label: "Only stories whose slug starts so, such as blog/" }
+      - { name: with_tag, label: "Only stories with these tags, with commas" }
+      - { name: contain_component, label: "Only stories that hold these blocks, with commas" }
+      - { name: is_published, label: "Only published stories (true) or only drafts (false)", kind: boolean }
+      - { name: story_only, label: "Leave folders out", kind: boolean }
+      - { name: sort_by, label: "The order, such as created_at:desc" }
+    query:
+      text_search: '{{ input.text_search }}'
+      starts_with: '{{ input.starts_with }}'
+      with_tag: '{{ input.with_tag }}'
+      contain_component: '{{ input.contain_component }}'
+      is_published: '{{ input.is_published }}'
+      story_only: '{{ input.story_only }}'
+      sort_by: '{{ input.sort_by }}'
+      per_page: "100"
+    items: value.stories
+    next: "has(headers.total) && (page == null ? 1 : int(page.page)) * 100 < int(headers.total) ? {'page': string((page == null ? 1 : int(page.page)) + 1)} : null"
+    max_pages: 10
+    output: { id: number, uuid: text, name: text, slug: text, full_slug: text, parent_id: number, is_folder: boolean, published: boolean, created_at: text, updated_at: text, published_at: text, tag_list: list }
+  get_story:
+    label: Get a story
+    description: One story, with all its content.
+    method: GET
+    path: '/spaces/{{ credential.space_id }}/stories/{{ input.story_id }}'
+    inputs:
+      - { name: story_id, label: "The story's id, a number", required: true }
+    result: value.story
+    output: { id: number, uuid: text, name: text, slug: text, full_slug: text, content: record, parent_id: number, is_folder: boolean, published: boolean, created_at: text, updated_at: text, published_at: text, tag_list: list }
+  create_story:
+    label: Create a story
+    description: Makes a new story with a name, a slug and its content - a draft, or published at once if said.
+    write: true
+    method: POST
+    path: '/spaces/{{ credential.space_id }}/stories'
+    inputs:
+      - { name: name, label: "The story's name", required: true }
+      - { name: slug, label: "Its slug, such as winter-sale", required: true }
+      - { name: content, label: "Its content: a record with component (the content type's name) and its fields", kind: record }
+      - { name: parent_id, label: "The folder to put it in (its id)", kind: number }
+      - { name: publish, label: "Publish it at once", kind: boolean }
+    send:
+      story: { name: '{{ input.name }}', slug: '{{ input.slug }}', content: '{{ input.content }}', parent_id: '{{ input.parent_id }}' }
+      publish: '{{ input.publish }}'
+    result: value.story
+    output: { id: number, uuid: text, name: text, slug: text, full_slug: text, content: record, parent_id: number, is_folder: boolean, published: boolean, created_at: text, updated_at: text, published_at: text, tag_list: list }
+  update_story:
+    label: Change a story
+    description: Changes a story's name, slug or content, and publishes it if said.
+    write: true
+    method: PUT
+    path: '/spaces/{{ credential.space_id }}/stories/{{ input.story_id }}'
+    inputs:
+      - { name: story_id, label: "The story's id, a number", required: true }
+      - { name: name, label: "A new name" }
+      - { name: slug, label: "A new slug" }
+      - { name: content, label: "Its content: a record with component and its fields", kind: record }
+      - { name: publish, label: "Publish it at once", kind: boolean }
+      - { name: lang, label: "The language to change, by its code" }
+      - { name: force_update, label: "1 to change a story someone else is editing" }
+    send:
+      story: { name: '{{ input.name }}', slug: '{{ input.slug }}', content: '{{ input.content }}' }
+      publish: '{{ input.publish }}'
+      lang: '{{ input.lang }}'
+      force_update: '{{ input.force_update }}'
+    result: value.story
+    output: { id: number, uuid: text, name: text, slug: text, full_slug: text, content: record, parent_id: number, is_folder: boolean, published: boolean, created_at: text, updated_at: text, published_at: text, tag_list: list }
+  delete_story:
+    label: Delete a story
+    description: Removes a story.
+    write: true
+    method: DELETE
+    path: '/spaces/{{ credential.space_id }}/stories/{{ input.story_id }}'
+    inputs:
+      - { name: story_id, label: "The story's id, a number", required: true }
+    result: value.story
+    output: { id: number, uuid: text, name: text, slug: text, full_slug: text }
+  publish_story:
+    label: Publish a story
+    description: Shows a story to the world - all of it, or only the languages named.
+    write: true
+    method: GET
+    path: '/spaces/{{ credential.space_id }}/stories/{{ input.story_id }}/publish'
+    inputs:
+      - { name: story_id, label: "The story's id, a number", required: true }
+      - { name: lang, label: "Only these languages, by code with commas ([default] for the default one)" }
+    query: { lang: '{{ input.lang }}' }
+  unpublish_story:
+    label: Unpublish a story
+    description: Takes a story back to a draft - all of it, or only the languages named.
+    write: true
+    method: GET
+    path: '/spaces/{{ credential.space_id }}/stories/{{ input.story_id }}/unpublish'
+    inputs:
+      - { name: story_id, label: "The story's id, a number", required: true }
+      - { name: lang, label: "Only these languages, by code with commas ([default] for the default one)" }
+    query: { lang: '{{ input.lang }}' }
+  list_components:
+    label: List blocks
+    description: The space's blocks (components), each with its fields.
+    method: GET
+    path: '/spaces/{{ credential.space_id }}/components'
+    items: value.components
+    output: { id: number, name: text, display_name: text, schema: record, is_root: boolean, is_nestable: boolean, created_at: text, updated_at: text }
+  get_component:
+    label: Get a block
+    description: One block (component) - its name and what each of its fields holds.
+    method: GET
+    path: '/spaces/{{ credential.space_id }}/components/{{ input.component_id }}'
+    inputs:
+      - { name: component_id, label: "The block's id, a number", required: true }
+    result: value.component
+    output: { id: number, name: text, display_name: text, schema: record, is_root: boolean, is_nestable: boolean, created_at: text, updated_at: text }
+  list_assets:
+    label: List assets
+    description: The files and images of the space - of one folder, in an order, if given; up to 1,000.
+    method: GET
+    path: '/spaces/{{ credential.space_id }}/assets/'
+    inputs:
+      - { name: in_folder, label: "Only assets of this folder (its id; -1 for deleted ones)", kind: number }
+      - { name: sort_by, label: "The order, such as created_at:desc or short_filename:asc" }
+    query: { in_folder: '{{ input.in_folder }}', sort_by: '{{ input.sort_by }}', per_page: "100" }
+    items: value.assets
+    next: "has(headers.total) && (page == null ? 1 : int(page.page)) * 100 < int(headers.total) ? {'page': string((page == null ? 1 : int(page.page)) + 1)} : null"
+    max_pages: 10
+    output: { id: number, filename: text, short_filename: text, content_type: text, content_length: number, alt: text, title: text, created_at: text, updated_at: text }
+  get_asset:
+    label: Get an asset
+    description: One asset - its file's address, kind and size.
+    method: GET
+    path: '/spaces/{{ credential.space_id }}/assets/{{ input.asset_id }}'
+    inputs:
+      - { name: asset_id, label: "The asset's id, a number", required: true }
+  delete_asset:
+    label: Delete an asset
+    description: Removes an asset.
+    write: true
+    method: DELETE
+    path: '/spaces/{{ credential.space_id }}/assets/{{ input.asset_id }}'
+    inputs:
+      - { name: asset_id, label: "The asset's id, a number", required: true }
+  get_space:
+    label: Get the space
+    description: The space the credential names - its name, plan, region and settings.
+    method: GET
+    path: '/spaces/{{ credential.space_id }}'
+    result: value.space
+    output: { id: number, name: text, domain: text, plan: text, owner_id: number, created_at: text }
+  list_spaces:
+    label: List spaces
+    description: The spaces the token may see, each with its id, name, region and plan.
+    method: GET
+    path: /spaces
+    items: value.spaces
+    output: { id: number, name: text, region: text, owner_id: number, updated_at: text, plan: text }
+  list_datasources:
+    label: List datasources
+    description: The space's datasources - lists of names and values that stories choose from.
+    method: GET
+    path: '/spaces/{{ credential.space_id }}/datasources'
+    inputs:
+      - { name: search, label: "Only datasources whose name holds this text" }
+    query: { search: '{{ input.search }}', per_page: "100" }
+    items: value.datasources
+    next: "has(headers.total) && (page == null ? 1 : int(page.page)) * 100 < int(headers.total) ? {'page': string((page == null ? 1 : int(page.page)) + 1)} : null"
+    max_pages: 10
+    output: { id: number, name: text, slug: text, dimensions: list, created_at: text, updated_at: text }
+  list_datasource_entries:
+    label: List a datasource's entries
+    description: The names and values of one datasource; up to 1,000.
+    method: GET
+    path: '/spaces/{{ credential.space_id }}/datasource_entries'
+    inputs:
+      - { name: datasource_id, label: "The datasource's id, a number", required: true, kind: number }
+      - { name: search, label: "Only entries whose name holds this text" }
+    query: { datasource_id: '{{ input.datasource_id }}', search: '{{ input.search }}', per_page: "100" }
+    items: value.datasource_entries
+    next: "has(headers.total) && (page == null ? 1 : int(page.page)) * 100 < int(headers.total) ? {'page': string((page == null ? 1 : int(page.page)) + 1)} : null"
+    max_pages: 10
+    output: { id: number, name: text, value: text, dimension_value: text }
+  create_datasource_entry:
+    label: Add a datasource entry
+    description: Adds a name and its value to a datasource.
+    write: true
+    method: POST
+    path: '/spaces/{{ credential.space_id }}/datasource_entries'
+    inputs:
+      - { name: datasource_id, label: "The datasource's id, a number", required: true, kind: number }
+      - { name: name, label: "The entry's name (its key)", required: true }
+      - { name: value, label: "Its value", required: true }
+    send:
+      datasource_entry: { name: '{{ input.name }}', value: '{{ input.value }}', datasource_id: '{{ input.datasource_id }}' }
+    result: value.datasource_entry
+    output: { id: number, name: text, value: text, dimension_value: text }
+triggers:
+  story_event:
+    label: A story published or changed
+    description: "Each story published - or unpublished, deleted or moved, as chosen - as Storyblok sends it, signed. Turning the workflow on makes a webhook in the space with a secret of its own, and turning it off removes it. Webhook secrets need a paid Storyblok plan."
+    inputs:
+      - { name: actions, label: "Which, with commas: story.published (the default), story.unpublished, story.deleted, story.moved" }
+    webhook:
+      signature: { header: webhook-signature, algorithm: hmac_sha1, encoding: hex }
+      secret: webhook_secret
+      id: "string(value.story_id) + '#' + value.action + '#' + value.text"
+      register:
+        - method: POST
+          path: '/spaces/{{ credential.space_id }}/webhook_endpoints'
+          send:
+            webhook_endpoint:
+              name: 'OpenDuct {{ input.workflow }}'
+              endpoint: '{{ input.address }}'
+              actions: '{{ If((input.actions = Blank()), ["story.published"], If(IsBlank(input.actions), Blank(), ForAll(Split(input.actions, ",") As a, TrimEnds(a)))) }}'
+              secret: '{{ input.secret }}'
+              activated: '{{ true }}'
+      keep: { webhook_secret: input.secret, webhook_id: string(value.webhook_endpoint.id) }
+      unregister:
+        - { method: DELETE, path: '/spaces/{{ credential.space_id }}/webhook_endpoints/{{ input.registered.webhook_id }}' }

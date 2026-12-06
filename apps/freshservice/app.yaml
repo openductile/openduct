@@ -1,0 +1,98 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Freshservice: written by hand from Freshservice's API reference, https://api.freshservice.com/ (read 2026-12-04):
+# the API key as the user name of basic sign-in with X as the password; View a Ticket, Filter Tickets (the query
+# format, 30 a page), Update a Ticket (status and priority values), List all Conversations of a Ticket, Create a Note
+# (private by default), and the {description, errors} refusals.
+format: 2
+app: freshservice
+name: Freshservice
+category: support
+description: "IT tickets in Freshservice: read, found by a filter, categorised and prioritised, with their conversations and private notes."
+docs: https://api.freshservice.com/
+hosts: ["*.freshservice.com"]
+base_url: "https://{{ credential.domain }}.freshservice.com/api/v2"
+sign_in:
+  - id: freshservice
+    label: An API key
+    fields:
+      - { name: domain, label: "The service desk's name in its address, as in mycompany.freshservice.com" }
+      - { name: api_key, label: "Your API key (Profile Settings → API Key)", secret: true }
+    # Freshservice takes the key as the user name of HTTP basic sign-in, with X as the password.
+    basic: { username: "{{ credential.api_key }}", password: X }
+# Freshservice says what is wrong in a description, and field by field.
+error: >-
+  status < 400 ? null
+  : (has(value.errors) && size(value.errors) > 0
+    ? value.description + ': ' + value.errors.map(e, (has(e.field) ? e.field + ' - ' : '') + e.message).join('; ')
+    : (has(value.description) ? value.description : (has(value.message) ? value.message : null)))
+actions:
+  get_ticket:
+    label: Get a ticket
+    description: "One ticket: its subject, text, category, priority (1 low to 4 urgent), status (2 open, 3 pending, 4 resolved, 5 closed), group, agent and dates."
+    method: GET
+    path: "/tickets/{{ input.ticket_id }}"
+    inputs:
+      - { name: ticket_id, label: "The ticket's number", kind: number, required: true }
+    result: value.ticket
+    output: &ticket { id: number, subject: text, description_text: text, category: text, sub_category: text, priority: number, status: number, type: text, group_id: number, responder_id: number, requester_id: number, created_at: text, updated_at: text }
+  filter_tickets:
+    label: Find tickets
+    description: >-
+      Tickets that match a query in Freshservice's form - "status:4 AND updated_at:>'2026-09-01'", with AND, OR and
+      brackets, text in single quotes - every page of 30, up to 300.
+    method: GET
+    path: /tickets/filter
+    inputs:
+      - { name: query, label: "The query, such as status:4 OR status:5 (at most 512 characters)", required: true }
+    query: { query: '{{ """" & input.query & """" }}' }
+    items: value.tickets
+    next: "size(value.tickets) < 30 || (page == null ? 1 : int(page.page)) >= 10 ? null : {'page': string((page == null ? 1 : int(page.page)) + 1)}"
+    output: *ticket
+  update_ticket:
+    label: Change a ticket
+    description: "A ticket's category, sub-category, priority (1 to 4), status (2 to 5), group or agent - those given."
+    write: true
+    method: PUT
+    path: "/tickets/{{ input.ticket_id }}"
+    inputs:
+      - { name: ticket_id, label: "The ticket's number", kind: number, required: true }
+      - { name: category, label: "Its category, as your service desk names them" }
+      - { name: sub_category, label: "Its sub-category (with a category)" }
+      - { name: priority, label: "Its priority: 1 low, 2 medium, 3 high, 4 urgent", kind: number }
+      - { name: status, label: "Its status: 2 open, 3 pending, 4 resolved, 5 closed", kind: number }
+      - { name: group_id, label: "The group it goes to (its id)", kind: number }
+      - { name: responder_id, label: "The agent it goes to (their id)", kind: number }
+    send:
+      category: "{{ input.category }}"
+      sub_category: "{{ input.sub_category }}"
+      priority: "{{ input.priority }}"
+      status: "{{ input.status }}"
+      group_id: "{{ input.group_id }}"
+      responder_id: "{{ input.responder_id }}"
+    result: value.ticket
+    output: *ticket
+  list_conversations:
+    label: A ticket's conversations
+    description: "Every reply and note on a ticket, oldest first: its text, whether it is private, whether it came in from the requester."
+    method: GET
+    path: "/tickets/{{ input.ticket_id }}/conversations"
+    inputs:
+      - { name: ticket_id, label: "The ticket's number", kind: number, required: true }
+    items: value.conversations
+    output: { id: number, body_text: text, private: boolean, incoming: boolean, user_id: number, created_at: text }
+  add_note:
+    label: Add a note to a ticket
+    description: "A note on a ticket, private to agents unless said otherwise (HTML may be used)."
+    write: true
+    method: POST
+    path: "/tickets/{{ input.ticket_id }}/notes"
+    inputs:
+      - { name: ticket_id, label: "The ticket's number", kind: number, required: true }
+      - { name: body, label: "The note (HTML may be used)", required: true }
+      - { name: public, label: "Shown to the requester too (true); private by default", kind: boolean }
+    send:
+      body: "{{ input.body }}"
+      private: "{{ Not(Coalesce(input.public, false)) }}"
+    result: value.conversation
+    output: { id: number, body_text: text, private: boolean, ticket_id: number, created_at: text }

@@ -1,0 +1,94 @@
+format: 2
+name: Yesterday's Stripe payments matched to QuickBooks, exceptions to Teams
+description: >-
+  Every morning at 6:00 yesterday's successful Stripe payments and the payments recorded in QuickBooks for the same
+  day are read and matched: a pair agrees when the amount is the same and the QuickBooks reference number holds the
+  Stripe payment's id (or its last eight characters). What does not match on either side - a Stripe payment with no
+  entry in the books, a book entry with no Stripe payment - is posted to your finance channel in Microsoft Teams; a
+  day where everything matches posts one line saying so. Needs: stripe_key (a bearer credential holding a restricted
+  Stripe key that may read payments), quickbooks, teams.
+category: Finance
+trigger:
+  # Choose your own time zone: "yesterday" is the day there.
+  schedule: { every: day, at: "06:00", timezone: America/New_York }
+# What a test runs on: an event as this trigger gives it.
+sample:
+  scheduled_at: '2026-11-28T11:00:00Z'
+steps:
+  # Yesterday, from its midnight (30 hours before 06:00) to today's (6 hours before).
+  - name: from
+    datetime: { value: '{{ value.scheduled_at }}', subtract: 30h, timezone: America/New_York, format: "%Y-%m-%d" }
+  - name: to
+    datetime: { value: '{{ value.scheduled_at }}', subtract: 6h }
+  - name: stripe
+    http:
+      url: https://api.stripe.com/v1/payment_intents
+      credential: stripe_key
+      # The latest 100 of the day: a busier day needs Stripe's next page.
+      query: { limit: "100", "created[gte]": '{{ steps.from.unix }}', "created[lt]": '{{ steps.to.unix }}' }
+      sample:
+        object: list
+        has_more: false
+        data:
+          - { id: pi_example00000000a1b2c3d4, amount: 12900, currency: usd, status: succeeded }
+          - { id: pi_example00000000e5f6g7h8, amount: 4550, currency: usd, status: succeeded }
+          - { id: pi_example00000000i9j0k1l2, amount: 2000, currency: usd, status: canceled }
+    retry: { attempts: 3, wait: 30s }
+  - name: books
+    quickbooks:
+      action: find
+      credential: quickbooks
+      query: 'select * from Payment where TxnDate = ''{{ steps.from.formatted }}'''
+    retry: { attempts: 3, wait: 30s }
+  # Match on amount and reference; each book entry is used once.
+  - name: match
+    javascript: |
+      const paid = ((steps.stripe.body && steps.stripe.body.data) || []).filter((p) => p.status === "succeeded");
+      const entries = ((steps.books && steps.books.Payment) || []).map((e) => ({
+        id: e.Id,
+        amount: Math.round(Number(e.TotalAmt) * 100),
+        ref: String(e.PaymentRefNum || ""),
+        customer: (e.CustomerRef && e.CustomerRef.name) || "",
+        used: false,
+      }));
+      const matched = [];
+      const not_in_books = [];
+      for (const p of paid) {
+        const tail = p.id.slice(-8);
+        const hit = entries.find((e) => !e.used && e.amount === p.amount && e.ref && (e.ref.includes(p.id) || e.ref.includes(tail)));
+        if (hit) {
+          hit.used = true;
+          matched.push({ stripe: p.id, quickbooks: hit.id });
+        } else {
+          not_in_books.push({ stripe: p.id, amount: p.amount / 100, currency: String(p.currency || "").toUpperCase() });
+        }
+      }
+      const not_in_stripe = entries.filter((e) => !e.used).map((e) => ({ quickbooks: e.id, amount: e.amount / 100, ref: e.ref, customer: e.customer }));
+      return { matched: matched.length, not_in_books, not_in_stripe };
+  - name: result
+    set:
+      unmatched: '{{ Len(steps.match.not_in_books) + Len(steps.match.not_in_stripe) }}'
+  - name: route
+    if:
+      when: '{{ steps.result.unmatched > 0 }}'
+      then:
+        - name: exceptions
+          teams:
+            action: send_channel_message
+            credential: teams
+            # Your team's and channel's ids: the List teams and List channels actions give them.
+            team_id: your-team-id
+            channel_id: your-finance-channel-id
+            subject: 'Payments to check for {{ steps.from.formatted }}'
+            text: >-
+              {{ steps.match.matched }} matched. In Stripe but not in QuickBooks: {{ If((Len(steps.match.not_in_books) = 0), "none", Concat(ForAll(steps.match.not_in_books As p, ((((p.stripe & " ") & Text(p.amount, "0.00")) & " ") & p.currency)), Value, "; ")) }}. In QuickBooks but not in Stripe: {{ If((Len(steps.match.not_in_stripe) = 0), "none", Concat(ForAll(steps.match.not_in_stripe As e, (((("payment " & e.quickbooks) & " ") & Text(e.amount, "0.00")) & If((e.ref = ""), "", (" ref " & e.ref)))), Value, "; ")) }}.
+          retry: { attempts: 3, wait: 15s }
+      else:
+        - name: all_matched
+          teams:
+            action: send_channel_message
+            credential: teams
+            team_id: your-team-id
+            channel_id: your-finance-channel-id
+            text: 'All {{ steps.match.matched }} Stripe payments of {{ steps.from.formatted }} match QuickBooks.'
+          retry: { attempts: 3, wait: 15s }

@@ -12,7 +12,10 @@ phone number's id, and the Graph API version, in a WhatsApp credential.
 - **Send a message** (`send`): text, to a number with its country code. Outside the 24 hours after a customer writes,
   WhatsApp takes approved templates only.
 - **Send a template message** (`send_template`): an approved template by its name and language, its body's
-  placeholders filled in order (`values`) - the only kind that may start a conversation.
+  placeholders filled in order (`values`) - the only kind that may start a conversation. A template's quick-reply
+  buttons can each send back a payload of the workflow's (`button_payloads`, in the buttons' order), such as an
+  appointment's id: the reply arrives as a message of type `button` with `button.payload` (added 2026-12-03, recorded
+  exchanges only).
 - **Send a picture, document, video or sound** (`send_media`): by its address (`link`) or an uploaded media's id,
   with a caption (not for audio) and a document's file name.
 - **Send a message with reply buttons** (`send_buttons`): up to three, as titles or `{id, title}` records.
@@ -31,6 +34,7 @@ A person's choice of a button or a row comes back to the trigger as a message of
 
 ## Tested
 
-Recorded exchanges (`tests/`) from Meta's documented requests and answers, and OpenDuct's own workflow and alert
-tests. Triggers are tested with recorded exchanges and signed deliveries, signatures made as Meta documents them.
-None was run against a live account.
+Not run against a live account; tested against recorded exchanges.
+
+Recorded exchanges (`tests/`) from Meta's documented requests and answers, and OpenDuct's own workflow and alert tests.
+Triggers are tested with recorded exchanges and signed deliveries, signatures made as Meta documents them.

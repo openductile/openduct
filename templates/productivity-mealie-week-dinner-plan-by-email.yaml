@@ -1,0 +1,52 @@
+format: 2
+name: Email the week's dinner plan from Mealie
+description: >-
+  Every Sunday afternoon the household gets one email with next week's dinners from Mealie's meal plan, a line for
+  each day - "Mon 07 Dec: Pasta Fagioli", "Tue 08 Dec: Leftovers" - and "nothing planned yet" for the days still
+  open, so gaps are seen before the shopping is done. Recipes and notes in the plan both count; the meals you choose
+  (dinner by default, or lunch and dinner) are the ones listed. Nothing is sent to a model. Needs: a Mealie credential
+  called mealie (its address and an API token), and a Gmail credential called gmail.
+category: Productivity
+trigger:
+  schedule: { every: week, on: [sunday], at: "16:00", timezone: Europe/Berlin }
+# What a test runs on: an event as this trigger gives it.
+sample:
+  scheduled_at: "2026-12-06T15:00:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: who gets the email, the meals listed (breakfast, lunch, dinner, side), and your
+      # time zone.
+      to: '{{ "ana@home.example, bo@home.example" }}'
+      meals: '{{ ["dinner"] }}'
+      zone: '{{ "Europe/Berlin" }}'
+  # The seven days from tomorrow.
+  - name: week
+    set:
+      days: '{{ map(sequence(7), n -> format_time(add_time(Now(), n, "days"), "%Y-%m-%d", steps.settings.zone)) }}'
+  - name: plan
+    mealie: { action: list_meal_plans, credential: mealie, start_date: "{{ First(steps.week.days) }}", end_date: "{{ Last(steps.week.days) }}" }
+    retry: { attempts: 3, wait: 30s }
+  - name: chosen
+    set:
+      entries: "{{ filter(coalesce(steps.plan, []), e -> lower(coalesce(e.entryType, \"\")) in steps.settings.meals) }}"
+  - name: lines
+    set:
+      text: >-
+        {{ join(map(steps.week.days, d -> format_time(parse_time(d & "T12:00:00Z"), "%a %d %b") & ": " &
+             If(CountRows(filter(steps.chosen.entries, e -> e.date = d)) = 0, "nothing planned yet",
+               join(map(Sort(filter(steps.chosen.entries, e -> e.date = d), coalesce(position, 0)),
+                 e -> If(CountRows(steps.settings.meals) > 1, title(e.entryType) & " - ", "") &
+                   coalesce(e.recipe.name, If(IsBlank(trim(e.title)), Blank(), e.title), e.text, "a note")), "; "))),
+           Char(10)) }}
+      open_days: "{{ CountRows(filter(steps.week.days, d -> CountRows(filter(steps.chosen.entries, e -> e.date = d)) = 0)) }}"
+  - name: email
+    gmail:
+      action: send_email
+      credential: gmail
+      to: "{{ steps.settings.to }}"
+      subject: >-
+        {{ "This week's " & join(steps.settings.meals, " and ") & If(steps.lines.open_days = 0, ": every day planned",
+           ": " & steps.lines.open_days & If(steps.lines.open_days = 1, " day", " days") & " still open") }}
+      text: "{{ steps.lines.text }}"
+    retry: { attempts: 3, wait: 30s }

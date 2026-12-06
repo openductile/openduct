@@ -1,3 +1,4 @@
+format: 2
 name: Supplier invoices dropped in S3, read into a sheet
 description: >-
   Every ten minutes, look for new PDF invoices in the inbox folder of an S3 bucket (or any store that speaks S3:
@@ -24,7 +25,7 @@ steps:
   # A file of no bytes (an upload that broke off) is set aside rather than read.
   - name: empty
     if:
-      when: steps.file.size == 0
+      when: '{{ steps.file.size = 0 }}'
       then:
         - name: aside
           storage: { action: move, credential: invoices_bucket, path: "{{ value.path }}", to: "check/{{ value.name }}", overwrite: true }
@@ -36,7 +37,7 @@ steps:
             text: "{{ value.name }} arrived with no content and was moved to check/. Ask the supplier to send it again."
         - stop: {}
   - name: pdf
-    extract_file: { file: steps.file, format: pdf }
+    extract_file: { file: '{{ steps.file }}', format: pdf }
   - name: invoice
     extract:
       credential: model
@@ -58,11 +59,11 @@ steps:
       const i = steps.invoice.json || {};
       const problems = [];
       for (const f of ["supplier", "invoice_number", "invoice_date", "total"]) {
-        if (i[f] === null || i[f] === undefined || i[f] === "") problems.push(`no ${f.replace("_", " ")}`);
+        if (i[f] === null || i[f] === undefined || i[f] === "") problems.push("no " + f.replace("_", " "));
       }
       const cents = (n) => Math.round(Number(n) * 100);
       if (i.subtotal != null && i.tax != null && i.total != null && cents(i.subtotal) + cents(i.tax) !== cents(i.total)) {
-        problems.push(`subtotal ${i.subtotal} + tax ${i.tax} is not the total ${i.total}`);
+        problems.push("subtotal " + i.subtotal + " + tax " + i.tax + " is not the total " + i.total);
       }
       if (i.invoice_date && i.due_date && i.due_date < i.invoice_date) problems.push("due before the invoice day");
       if (i.total != null && Number(i.total) <= 0) problems.push("a total of zero or less");
@@ -83,7 +84,7 @@ steps:
         - "{{ steps.invoice.json.tax }}"
         - "{{ steps.invoice.json.total }}"
         - "{{ steps.invoice.json.po_number }}"
-        - "{{ steps.checked.ok ? 'checked' : 'to check: ' + steps.checked.problems.join('; ') }}"
+        - '{{ If(steps.checked.ok, "checked", ("to check: " & Concat(steps.checked.problems, Value, "; "))) }}'
         - "{{ value.name }}"
     retry: { attempts: 3, wait: 30s }
   - name: file_it
@@ -91,15 +92,15 @@ steps:
       action: move
       credential: invoices_bucket
       path: "{{ value.path }}"
-      to: "{{ steps.checked.ok ? 'done/' : 'check/' }}{{ value.name }}"
+      to: '{{ If(steps.checked.ok, "done/", "check/") }}{{ value.name }}'
       overwrite: true
   - name: problems
     if:
-      when: "!steps.checked.ok"
+      when: '{{ Not(steps.checked.ok) }}'
       then:
         - name: tell_accounts
           email:
             credential: mail
             to: accounts@example.com
             subject: "Invoice to check: {{ value.name }}"
-            text: "{{ value.name }} ({{ steps.invoice.json.supplier }}, {{ steps.invoice.json.invoice_number }}) needs a look: {{ steps.checked.problems.join('; ') }}. It is in check/ and in the Invoices sheet."
+            text: '{{ value.name }} ({{ steps.invoice.json.supplier }}, {{ steps.invoice.json.invoice_number }}) needs a look: {{ Concat(steps.checked.problems, Value, "; ") }}. It is in check/ and in the Invoices sheet.'

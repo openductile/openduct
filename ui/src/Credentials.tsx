@@ -9,7 +9,7 @@ import { Grow } from "./Grow";
 import { useEffect, useState, type FormEvent, type ReactNode } from "react";
 import { PROVIDERS, filledBy, type Provider } from "./aiProviders";
 import { api, type CredentialKind, type CredentialSummary } from "./api";
-import { kindLook, fieldLook } from "./credentialLook";
+import { KEPT_FIELDS, kindLook, fieldLook } from "./credentialLook";
 import { BrandIcon, Icon } from "./flow/Icon";
 import { Popup } from "./flow/Popup";
 
@@ -41,6 +41,12 @@ export function Credentials(props: { canEdit: boolean; hash?: string }) {
     await api.removeCredential(name).catch((e: Error) => setTrouble(e.message));
     load();
   };
+  // An OAuth 2.0 credential of one's own: off to the service to sign in, and back here once it is done.
+  const signIn = (name: string) =>
+    api
+      .oauthStart("oauth2", name)
+      .then((url) => (location.href = url))
+      .catch((e: Error) => setTrouble(e.message));
   return (
     <main className="page list-page">
       <div className="page-head">
@@ -91,6 +97,12 @@ export function Credentials(props: { canEdit: boolean; hash?: string }) {
                   <td className="actions">
                     {props.canEdit && (
                       <>
+                        {c.kind === "oauth2" && (
+                          <button className="quiet" title="For a credential whose token comes from a person's sign-in" onClick={() => signIn(c.name)}>
+                            <Sym name="arrow" />
+                            Sign in
+                          </button>
+                        )}
                         <button className="quiet" onClick={() => setEditing({ name: c.name, kind: c.kind, fresh: false })}>
                           <Sym name="pencil" />
                           Change
@@ -139,7 +151,8 @@ function CredentialWindow(props: { kinds: CredentialKind[]; editing: Editing; on
     // Signed in at the vendor: off to its page, and back here once it is done.
     if (spec?.connect) {
       try {
-        location.href = await api.oauthStart(kind, name || kind);
+        // What a sign-in at a service of one's own asks first (its address, its own client) goes with it.
+        location.href = await api.oauthStart(kind, name || kind, Object.fromEntries(Object.entries(fields).filter(([, v]) => v !== "")));
       } catch (e) {
         setError(e instanceof Error ? e.message : "cannot connect it");
       }
@@ -148,6 +161,11 @@ function CredentialWindow(props: { kinds: CredentialKind[]; editing: Editing; on
     try {
       if (props.editing.fresh) await api.addCredential(name, kind, fields);
       else await api.changeCredential(name, Object.fromEntries(Object.entries(fields).filter(([, v]) => v !== "")));
+      // A person signs in for its token: off to the service, now it is kept.
+      if (kind === "oauth2" && fields.grant === "authorization_code") {
+        location.href = await api.oauthStart("oauth2", name);
+        return;
+      }
       props.onDone();
     } catch (e) {
       setError(e instanceof Error ? e.message : "cannot keep it");
@@ -165,7 +183,7 @@ function CredentialWindow(props: { kinds: CredentialKind[]; editing: Editing; on
         ? `A new ${look.name} credential`
         : "A new credential"
     : `Change ${props.editing.name}`;
-  const visible = (spec?.fields ?? []).filter((f) => f.name !== "provider");
+  const visible = (spec?.fields ?? []).filter((f) => f.name !== "provider" && !(KEPT_FIELDS[kind ?? ""] ?? []).includes(f.name));
   const advanced = ["base_url", "api", "key_header", "headers"];
   const field = (f: { name: string; optional: boolean; secret: boolean }) => (
     <Field
@@ -242,7 +260,10 @@ function CredentialWindow(props: { kinds: CredentialKind[]; editing: Editing; on
             </>
           ) : spec?.connect ? (
             spec.registered ? (
-              <p className="hint">You sign in at the service itself; OpenDuct keeps what it gives back, sealed, and renews it as it runs out.</p>
+              <>
+                {visible.length > 0 && <div className="form-grid">{visible.map(field)}</div>}
+                <p className="hint">You sign in at the service itself; OpenDuct keeps what it gives back, sealed, and renews it as it runs out.</p>
+              </>
             ) : (
               <p className="error">This installation is not registered with the service yet: its admin adds the client id and secret under Settings, App sign-ins.</p>
             )

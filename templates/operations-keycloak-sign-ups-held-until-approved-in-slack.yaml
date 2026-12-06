@@ -1,0 +1,135 @@
+format: 2
+name: New Keycloak sign-ups held until someone approves them in Slack
+description: >-
+  For a members' portal, a partner area or an internal tool where anyone can register but not everyone should get
+  in. Within a minute of someone signing up in your Keycloak realm, their account is switched off and signed out,
+  and your Slack channel gets their name, email address and where they signed up from, with a link to approve or
+  turn them away. Approved, the account is switched on and they get a welcome email (and Keycloak's link to verify
+  their address, if they have not yet); turned away, it stays off - or is deleted, if you choose. People with an
+  address at your own company's domain are let in at once and welcomed. Unanswered after three days, the account
+  stays off and the channel is told. Nothing is sent to a model. Needs: a Keycloak credential called keycloak (a
+  client of the realm whose service account has manage-users and view-events; saving events on for the realm,
+  with REGISTER among them), a Slack credential called slack, and an email credential called mail (your SMTP
+  server).
+category: Operations
+trigger:
+  schedule: { cron: "* * * * *" }
+sample: {}
+steps:
+  - name: settings
+    set:
+      # Change these to your own.
+      company_domain: '{{ "harbourworks.example" }}'
+      channel: '{{ "#sign-ups" }}'
+      portal: '{{ "https://portal.harbourworks.example/" }}'
+      # The portal's client in Keycloak, for the link back after verifying an address.
+      portal_client: '{{ "member-portal" }}'
+      # true: an account turned away is deleted; false: it stays switched off.
+      delete_turned_away: "{{ false }}"
+      time_zone: '{{ "Europe/London" }}'
+  - name: events
+    keycloak: { action: list_events, credential: keycloak, type: REGISTER, date_from: "{{ Text((to_unix(Now()) - 86400) * 1000) }}" }
+    retry: { attempts: 3, wait: 10s }
+  # One sign-up a run, the oldest not yet taken, so each waits for its own answer. The first run only notes
+  # the sign-ups already there.
+  - name: next
+    javascript:
+      state: true
+      code: |
+        const events = (steps.events || []).filter((e) => e.userId);
+        const key = (e) => e.id || (String(e.time) + "-" + e.userId);
+        const taken = state.taken || [];
+        if (!state.started) {
+          state.started = true;
+          state.taken = events.map(key).slice(0, 500);
+          return { event: null };
+        }
+        const waiting = events.filter((e) => !taken.includes(key(e))).sort((a, b) => a.time - b.time);
+        const event = waiting[0] || null;
+        if (event) state.taken = [key(event)].concat(taken).slice(0, 500);
+        return { event };
+  - where: "{{ Not(IsBlank(steps.next.event)) }}"
+  - name: user
+    keycloak: { action: get_user, credential: keycloak, user_id: "{{ steps.next.event.userId }}" }
+    retry: { attempts: 3, wait: 10s }
+  - name: who
+    set:
+      name: '{{ Coalesce(Trim(Coalesce(steps.user.firstName, "") & " " & Coalesce(steps.user.lastName, "")), steps.user.username) }}'
+      email: '{{ Lower(Coalesce(steps.user.email, steps.next.event.details.email, "")) }}'
+      staff: '{{ ends_with(Lower(Coalesce(steps.user.email, "")), "@" & steps.settings.company_domain) }}'
+      when: '{{ format_time(from_unix(Int(steps.next.event.time / 1000)), "%d %b %H:%M", steps.settings.time_zone) }}'
+  # Someone at your own domain is let in at once.
+  - name: colleague
+    if:
+      when: "{{ steps.who.staff }}"
+      then:
+        - name: welcome_colleague
+          email:
+            credential: mail
+            to: "{{ steps.who.email }}"
+            subject: Welcome aboard
+            text: '{{ "Hi " & Coalesce(steps.user.firstName, steps.who.name) & "," & Char(10) & Char(10) & "Your account is ready: " & steps.settings.portal & Char(10) & Char(10) & "See you there!" }}'
+          retry: { attempts: 3, wait: 30s }
+        - slack: { action: send, credential: slack, channel: "{{ steps.settings.channel }}", text: '{{ ":wave: " & steps.who.name & " (" & steps.who.email & ") signed up and was let in: an address at " & steps.settings.company_domain & "." }}' }
+          retry: { attempts: 3, wait: 10s }
+        - stop: {}
+  - name: hold
+    keycloak: { action: set_enabled, credential: keycloak, user_id: "{{ steps.user.id }}", enabled: false }
+    retry: { attempts: 3, wait: 10s }
+  - name: signed_out
+    keycloak: { action: sign_out_user, credential: keycloak, user_id: "{{ steps.user.id }}" }
+    retry: { attempts: 3, wait: 10s }
+  - name: asked
+    slack:
+      action: send
+      credential: slack
+      channel: "{{ steps.settings.channel }}"
+      text: >-
+        {{ ":raising_hand: New sign-up waiting: *" & steps.who.name & "* (" & steps.who.email & "), " & steps.who.when &
+        If(IsBlank(steps.next.event.ipAddress), "", " from " & steps.next.event.ipAddress) &
+        ". Their account is off until someone answers. Approve or turn them away: " & links.decide }}
+    retry: { attempts: 3, wait: 10s }
+  - name: decide
+    approval:
+      title: "Let {{ steps.who.name }} ({{ steps.who.email }}) in?"
+      comment: true
+      timeout: 3d
+      on_timeout: continue
+  - name: answer
+    switch:
+      cases:
+        - label: approved
+          when: '{{ steps.decide.decision = "approved" }}'
+          steps:
+            - keycloak: { action: set_enabled, credential: keycloak, user_id: "{{ steps.user.id }}", enabled: true }
+              retry: { attempts: 3, wait: 10s }
+            - name: welcome
+              email:
+                credential: mail
+                to: "{{ steps.who.email }}"
+                subject: Welcome - your account is ready
+                text: '{{ "Hi " & Coalesce(steps.user.firstName, steps.who.name) & "," & Char(10) & Char(10) & "Thank you for signing up - your account is ready, and you can sign in now: " & steps.settings.portal & Char(10) & Char(10) & "Welcome!" }}'
+              retry: { attempts: 3, wait: 30s }
+            - name: verify
+              if:
+                when: "{{ Not(Coalesce(steps.user.emailVerified, false)) }}"
+                then:
+                  - keycloak: { action: send_actions_email, credential: keycloak, user_id: "{{ steps.user.id }}", actions: [VERIFY_EMAIL], client_id: "{{ steps.settings.portal_client }}", redirect_uri: "{{ steps.settings.portal }}", lifespan: 259200 }
+                    retry: { attempts: 3, wait: 30s }
+                    on_error: continue
+            - slack: { action: send, credential: slack, channel: "{{ steps.settings.channel }}", text: '{{ ":white_check_mark: " & steps.who.name & " is in, and was welcomed." & If(IsBlank(steps.decide.comment), "", " (" & steps.decide.comment & ")") }}' }
+              retry: { attempts: 3, wait: 10s }
+        - label: turned away
+          when: '{{ steps.decide.decision = "rejected" }}'
+          steps:
+            - name: removed
+              if:
+                when: "{{ steps.settings.delete_turned_away }}"
+                then:
+                  - keycloak: { action: delete_user, credential: keycloak, user_id: "{{ steps.user.id }}" }
+                    retry: { attempts: 3, wait: 10s }
+            - slack: { action: send, credential: slack, channel: "{{ steps.settings.channel }}", text: '{{ ":no_entry: " & steps.who.name & " was turned away; the account " & If(steps.settings.delete_turned_away, "was deleted.", "stays off.") & If(IsBlank(steps.decide.comment), "", " (" & steps.decide.comment & ")") }}' }
+              retry: { attempts: 3, wait: 10s }
+      default:
+        - slack: { action: send, credential: slack, channel: "{{ steps.settings.channel }}", text: '{{ ":hourglass: Nobody answered for " & steps.who.name & " (" & steps.who.email & ") in three days: the account stays off. Switch it on in Keycloak to let them in." }}' }
+          retry: { attempts: 3, wait: 10s }

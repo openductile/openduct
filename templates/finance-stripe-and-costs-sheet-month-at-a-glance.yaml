@@ -1,0 +1,81 @@
+format: 2
+name: Your month at a glance - income, costs and the tax to set aside, in Google Sheets
+description: >-
+  On the first of each month, last month is added up into one row of your Google Sheet: what came in through Stripe
+  (payments less refunds and disputes), what went out (the costs you keep in the sheet, plus Stripe's fees), the
+  profit, and how much of it to put aside for tax at your rate. The row also counts the payments and refunds, so a
+  month that looks odd is easy to check in Stripe. A month already in the sheet is not added twice. Nothing is sent
+  to a model. Needs: a Stripe credential called stripe (a restricted key that may read balance transactions is
+  enough), and a Google Sheets credential called sheets, with a Costs sheet (Date as 2026-11-03, What, Amount) and a
+  Months sheet for the rows.
+category: Finance
+trigger:
+  schedule: { every: month, on: [1], at: "07:00", timezone: Europe/Berlin }
+# What a test runs on: an event as this trigger gives it.
+sample:
+  scheduled_at: "2026-12-01T06:00:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the spreadsheet's id (in its address), Stripe's currency for you (in small letters)
+      # and how many of its smallest units make one (100 for cents; 1 for yen), and the share of profit set aside.
+      spreadsheet_id: '{{ "1BxiMVs0XRA5nFMdKvBdBZjgmUUqptlbs74OgvE2upms" }}'
+      currency: '{{ "eur" }}'
+      units: "{{ 100 }}"
+      tax_rate: "{{ 0.30 }}"
+  # Last month, from its first day to the first of this one (in UTC).
+  - name: this_month
+    set:
+      start: '{{ format_time(value.scheduled_at, "%Y-%m-01") & "T00:00:00Z" }}'
+  - name: period
+    set:
+      start: '{{ format_time(add_time(steps.this_month.start, -1, "days"), "%Y-%m-01") & "T00:00:00Z" }}'
+      end: "{{ steps.this_month.start }}"
+      month: '{{ format_time(add_time(steps.this_month.start, -1, "days"), "%Y-%m") }}'
+  - name: done_before
+    google_sheets: { action: read_rows, credential: sheets, spreadsheet_id: "{{ steps.settings.spreadsheet_id }}", range: "Months!A:A" }
+    retry: { attempts: 3, wait: 30s }
+  - where: "{{ Not(steps.period.month in ForAll(steps.done_before As r, First(r))) }}"
+  - name: moves
+    stripe:
+      action: list_balance_transactions
+      credential: stripe
+      since: "{{ steps.period.start }}"
+      before: "{{ steps.period.end }}"
+      currency: "{{ steps.settings.currency }}"
+    retry: { attempts: 3, wait: 30s }
+  - name: cost_rows
+    google_sheets: { action: read_rows, credential: sheets, spreadsheet_id: "{{ steps.settings.spreadsheet_id }}", range: "Costs!A2:C" }
+    retry: { attempts: 3, wait: 30s }
+  # Last month's moves by kind, and its costs from the sheet: the Amount read as a number, whatever currency sign or
+  # thousands commas it has.
+  - name: payments
+    set:
+      sales: '{{ Filter(steps.moves, reporting_category = "charge") }}'
+      refunds: '{{ Filter(steps.moves, reporting_category in ["refund", "dispute", "dispute_reversal", "partial_capture_reversal"]) }}'
+      fees: '{{ Filter(steps.moves, reporting_category = "fee") }}'
+      costs: >-
+        {{ ForAll(Filter(Coalesce(steps.cost_rows, []) As r, And(CountRows(r) >= 3, starts_with(Text(First(r)), steps.period.month))) As c,
+        Coalesce(Value(regex_replace(Text(Last(c)), "[^0-9.-]", "")), 0)) }}
+  # The totals, in the currency's own units.
+  - name: totals
+    set:
+      income: '{{ round((Sum(steps.payments.sales, amount) + Sum(steps.payments.refunds, amount)) / steps.settings.units, 2) }}'
+      stripe_fees: '{{ round((Sum(steps.moves, fee) - Sum(steps.payments.fees, amount)) / steps.settings.units, 2) }}'
+      sheet_costs: "{{ round(Sum(steps.payments.costs As x, x), 2) }}"
+  - name: result
+    set:
+      costs: "{{ round(steps.totals.sheet_costs + steps.totals.stripe_fees, 2) }}"
+      profit: "{{ round(steps.totals.income - steps.totals.sheet_costs - steps.totals.stripe_fees, 2) }}"
+      tax_aside: "{{ round(Max(0, steps.totals.income - steps.totals.sheet_costs - steps.totals.stripe_fees) * steps.settings.tax_rate, 2) }}"
+  - name: row
+    google_sheets:
+      action: add_row
+      credential: sheets
+      spreadsheet_id: "{{ steps.settings.spreadsheet_id }}"
+      sheet: Months
+      # Month, income, costs (of which Stripe's fees), profit, to set aside, payments, refunds and disputes, currency.
+      values: >-
+        {{ [steps.period.month, steps.totals.income, steps.result.costs, steps.totals.stripe_fees, steps.result.profit,
+        steps.result.tax_aside, CountRows(steps.payments.sales), CountRows(steps.payments.refunds), Upper(steps.settings.currency)] }}
+    retry: { attempts: 3, wait: 30s }

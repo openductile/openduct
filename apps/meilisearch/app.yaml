@@ -1,0 +1,99 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Meilisearch: written by hand from Meilisearch's API description, https://www.meilisearch.com/docs/assets/engine-release-assets/meilisearch-openapi-mintlify.json
+# (version 1.59.0, read 2026-12-04), with the reference pages at https://www.meilisearch.com/docs/reference/api: a key
+# as a bearer token (none for a server without a master key); POST /indexes/{index_uid}/search {q, filter, sort,
+# limit, offset, attributesToRetrieve} answered {hits, estimatedTotalHits, processingTimeMs}; PUT
+# /indexes/{index_uid}/documents (a list of documents; primaryKey) and POST .../documents/delete-batch (a list of
+# ids), each answered 202 {taskUid, status, type, enqueuedAt}; GET .../documents/{document_id}; GET /tasks/{task_id};
+# GET /indexes (offset, limit; answered {results, total}); refusals {message, code, type, link}.
+format: 2
+app: meilisearch
+name: Meilisearch
+category: developer
+description: "Your own Meilisearch: documents added or changed and taken out of an index (a shop's products, a help centre's articles), one read, an index searched, and what became of a change."
+docs: https://www.meilisearch.com/docs/reference/api/overview
+base_url_field: address
+sign_in:
+  - id: meilisearch
+    label: "Your Meilisearch's address and a key"
+    fields:
+      - { name: address, label: "Your Meilisearch's address, such as https://search.shop.example" }
+      - { name: api_key, label: "A key allowed the actions used (the Default Admin API Key for writing; the Default Search API Key for searching)", secret: true }
+    headers: { Authorization: "Bearer {{ credential.api_key }}" }
+# Meilisearch refuses with {message, code, type, link}.
+error: "status >= 400 ? (type(value) == map && has(value.message) ? value.message : (type(value) == string && size(value) > 0 && size(value) < 300 ? value : null)) : null"
+actions:
+  add_documents:
+    label: Add or update documents
+    description: "Documents put into an index - each a record with its id - added when new and changed field by field when the id is there already; the index is made when it does not exist. Meilisearch does it in the background: the answer is its task."
+    write: true
+    method: PUT
+    path: "/indexes/{{ input.index }}/documents"
+    inputs:
+      - &index { name: index, label: "The index's name (uid), such as products", required: true }
+      - { name: documents, label: "The documents: a list of records, each with its id", kind: list, required: true }
+      - { name: primary_key, label: "The field that is each document's id, when the index is new (worked out when empty)" }
+    query: { primaryKey: "{{ input.primary_key }}" }
+    send: "{{ input.documents }}"
+    output: &task { taskUid: number, indexUid: text, status: text, type: text, enqueuedAt: text }
+  delete_documents:
+    label: Take documents out
+    description: "Documents taken out of an index by their ids, in the background: the answer is its task."
+    write: true
+    method: POST
+    path: "/indexes/{{ input.index }}/documents/delete-batch"
+    inputs:
+      - *index
+      - { name: ids, label: "The documents' ids, as a list", kind: list, required: true }
+    send: "{{ input.ids }}"
+    output: *task
+  get_document:
+    label: Get a document
+    description: "One document of an index, by its id - all its fields, or those named."
+    method: GET
+    path: "/indexes/{{ input.index }}/documents/{{ input.document_id }}"
+    inputs:
+      - *index
+      - { name: document_id, label: "The document's id", required: true }
+      - { name: fields, label: "Only these fields, separated by commas" }
+    query: { fields: "{{ input.fields }}" }
+    # The document's own fields come with it; only its id is the same for every index.
+    output: { id: text }
+  search:
+    label: Search an index
+    description: "The documents of an index that best match some words, narrowed by a filter (such as in_stock = true AND price < 50) and sorted when asked: the hits, best first, and about how many there are."
+    method: POST
+    path: "/indexes/{{ input.index }}/search"
+    inputs:
+      - *index
+      - { name: q, label: "The words searched for (all documents when empty)" }
+      - { name: filter, label: "A filter on filterable fields (in_stock = true AND price < 50)" }
+      - { name: sort, label: "Sorted by, separated by commas (price:asc); needs sortable fields" }
+      - { name: limit, label: "How many (20 when empty, at most 1,000)", kind: number }
+      - { name: fields, label: "Only these fields, separated by commas" }
+    send:
+      q: "{{ input.q }}"
+      filter: "{{ input.filter }}"
+      sort: '{{ If(IsBlank(input.sort), Blank(), ForAll(Split(input.sort, ",") As s, TrimEnds(s))) }}'
+      limit: "{{ input.limit }}"
+      attributesToRetrieve: '{{ If(IsBlank(input.fields), Blank(), ForAll(Split(input.fields, ",") As f, TrimEnds(f))) }}'
+    output: { hits: list, query: text, estimatedTotalHits: number, limit: number, offset: number, processingTimeMs: number }
+  get_task:
+    label: Check a change
+    description: "What became of a change Meilisearch was given (its task): enqueued, processing, succeeded or failed - and why it failed, and how many documents it dealt with."
+    method: GET
+    path: "/tasks/{{ input.task_id }}"
+    inputs:
+      - { name: task_id, label: "The task's id (taskUid)", kind: number, required: true }
+    output: { uid: number, indexUid: text, status: text, type: text, details: record, error: record, duration: text, enqueuedAt: text, startedAt: text, finishedAt: text }
+  list_indexes:
+    label: List indexes
+    description: "The indexes, each with its name (uid), its primary key and when it was made and last changed; every page, up to 1,000."
+    method: GET
+    path: /indexes
+    query: { limit: "100" }
+    items: value.results
+    next: "value.offset + value.limit < value.total ? {'offset': string(value.offset + value.limit)} : null"
+    max_pages: 10
+    output: { uid: text, primaryKey: text, createdAt: text, updatedAt: text }

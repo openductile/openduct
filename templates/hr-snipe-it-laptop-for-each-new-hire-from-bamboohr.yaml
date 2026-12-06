@@ -1,0 +1,137 @@
+format: 2
+name: Set aside a Snipe-IT laptop for each new hire and check it out on their first day
+description: >-
+  When HR adds a starter in BambooHR, a laptop that is ready to deploy in Snipe-IT is set aside for them at once -
+  given your Reserved status label and a note with their name and first day, so no one else takes it - and IT is
+  told in Slack which one (tag, model, serial) to prepare. On the morning of the first day the laptop is checked out
+  to the new person in Snipe-IT, who is added there first if they are not yet, and IT hears that it is done. When no
+  laptop is ready, IT is told at once that one must be found. Nothing is sent to a model. Needs: a BambooHR
+  credential called bamboohr, a Snipe-IT credential called snipe_it (with a status label Reserved of the Deployable
+  type), and a Slack credential called slack.
+category: HR
+trigger:
+  bamboohr: { when: new_employee, credential: bamboohr }
+# What a test runs on: a new employee as the trigger gives it.
+sample:
+  id: "101"
+  action: Inserted
+  lastChanged: "2026-12-04T09:12:00+00:00"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: Snipe-IT's ids for the laptops' category, the Ready to Deploy label and your Reserved
+      # label; the hour (UTC) the laptop is checked out on the first day; and IT's channel.
+      laptops_category_id: "{{ 3 }}"
+      ready_status_id: "{{ 2 }}"
+      reserved_status_id: "{{ 6 }}"
+      checkout_hour: '{{ "07:00" }}'
+      channel: '{{ "#it-onboarding" }}'
+  - name: person
+    bamboohr: { action: get_employee, credential: bamboohr, employee_id: "{{ value.id }}", fields: "firstName,lastName,preferredName,workEmail,jobTitle,department,location,hireDate,employeeNumber" }
+    retry: { attempts: 3, wait: 30s }
+  - name: starter
+    set:
+      name: '{{ Trim(Coalesce(steps.person.preferredName, steps.person.firstName, "") & " " & Coalesce(steps.person.lastName, "")) }}'
+      email: '{{ Lower(Trim(Coalesce(steps.person.workEmail, ""))) }}'
+      first_day: '{{ If(IsMatch(Coalesce(steps.person.hireDate, ""), "^20[0-9]{2}-[0-9]{2}-[0-9]{2}$"), steps.person.hireDate, format_time(Now(), "%Y-%m-%d")) }}'
+  # Found and added in Snipe-IT by their work email - or, with none yet, by a username of their BambooHR id.
+  - name: login
+    set:
+      username: '{{ If(IsBlank(steps.starter.email), "bamboohr-" & value.id, steps.starter.email) }}'
+  # A laptop that is ready: the longest owned first.
+  - name: ready
+    snipe_it:
+      action: list_assets
+      credential: snipe_it
+      category_id: "{{ steps.settings.laptops_category_id }}"
+      status_id: "{{ steps.settings.ready_status_id }}"
+      sort: purchase_date
+      order: asc
+    retry: { attempts: 3, wait: 30s }
+  - name: found
+    if:
+      when: "{{ CountRows(Filter(Coalesce(steps.ready, []) As a, IsBlank(a.assigned_to))) = 0 }}"
+      then:
+        - name: none_ready
+          slack:
+            action: send
+            credential: slack
+            channel: "{{ steps.settings.channel }}"
+            text: '{{ ":warning: No laptop is ready to deploy in Snipe-IT for " & steps.starter.name & ", " & Coalesce(steps.person.jobTitle, "new starter") & ", who starts on " & steps.starter.first_day & ". Please find one." }}'
+          retry: { attempts: 3, wait: 30s }
+        - stop: {}
+  - name: laptop
+    set:
+      asset: "{{ First(Filter(steps.ready As a, IsBlank(a.assigned_to))) }}"
+  - name: reserved
+    snipe_it:
+      action: update_asset
+      credential: snipe_it
+      asset_id: "{{ steps.laptop.asset.id }}"
+      fields: '{{ { status_id: steps.settings.reserved_status_id, notes: "Reserved for " & steps.starter.name & ", who starts on " & steps.starter.first_day } }}'
+    retry: { attempts: 3, wait: 30s }
+  - name: told_it
+    slack:
+      action: send
+      credential: slack
+      channel: "{{ steps.settings.channel }}"
+      text: >-
+        {{ ":computer: " & steps.laptop.asset.asset_tag & " (" & Coalesce(steps.laptop.asset.model.name, "laptop") & ", serial " &
+        Coalesce(steps.laptop.asset.serial, "-") & ") is set aside for " & steps.starter.name & ", " & Coalesce(steps.person.jobTitle, "new starter") &
+        If(IsBlank(steps.person.department), "", " in " & steps.person.department) & ", who starts on " & steps.starter.first_day &
+        ". Please get it ready; it is checked out to them that morning." }}
+    retry: { attempts: 3, wait: 30s }
+  # The run waits - through restarts - until the first day (at once when it has passed).
+  - name: first_day
+    wait:
+      until: '{{ steps.starter.first_day & "T" & steps.settings.checkout_hour & ":00Z" }}'
+  - name: known
+    snipe_it:
+      action: find_users
+      credential: snipe_it
+      email: "{{ If(IsBlank(steps.starter.email), Blank(), steps.starter.email) }}"
+      username: "{{ If(IsBlank(steps.starter.email), steps.login.username, Blank()) }}"
+    retry: { attempts: 3, wait: 30s }
+  - name: account
+    if:
+      when: "{{ CountRows(Coalesce(steps.known, [])) = 0 }}"
+      then:
+        - name: added
+          snipe_it:
+            action: create_user
+            credential: snipe_it
+            first_name: '{{ Coalesce(steps.person.preferredName, steps.person.firstName, steps.login.username) }}'
+            last_name: '{{ Coalesce(steps.person.lastName, "") }}'
+            username: "{{ steps.login.username }}"
+            # A password no one knows: they do not sign in to Snipe-IT (IT can give them one later).
+            password: '{{ uuid() & "-Aa1!" }}'
+            email: '{{ Coalesce(steps.starter.email, "") }}'
+            employee_num: '{{ Coalesce(steps.person.employeeNumber, "") }}'
+            jobtitle: '{{ Coalesce(steps.person.jobTitle, "") }}'
+            start_date: "{{ steps.starter.first_day }}"
+            activated: false
+          retry: { attempts: 3, wait: 30s }
+  - name: user
+    set:
+      id: "{{ Coalesce(First(Coalesce(steps.known, [])).id, steps.added.id) }}"
+  - name: checked_out
+    snipe_it:
+      action: checkout_asset
+      credential: snipe_it
+      asset_id: "{{ steps.laptop.asset.id }}"
+      to: "{{ steps.user.id }}"
+      status_id: "{{ steps.settings.ready_status_id }}"
+      checkout_at: "{{ steps.starter.first_day }}"
+      note: '{{ "New starter: " & steps.starter.name }}'
+    retry: { attempts: 3, wait: 30s }
+    on_error: continue
+  - name: done
+    slack:
+      action: send
+      credential: slack
+      channel: "{{ steps.settings.channel }}"
+      text: >-
+        {{ If(IsBlank(steps.checked_out.error),
+        ":white_check_mark: " & steps.laptop.asset.asset_tag & " is checked out to " & steps.starter.name & " in Snipe-IT. Welcome them!",
+        ":x: " & steps.laptop.asset.asset_tag & " could not be checked out to " & steps.starter.name & ": " & steps.checked_out.error & ". Please do it by hand.") }}
+    retry: { attempts: 3, wait: 30s }

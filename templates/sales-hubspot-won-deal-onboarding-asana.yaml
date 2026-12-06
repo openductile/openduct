@@ -1,0 +1,101 @@
+format: 2
+name: Start onboarding when a HubSpot deal is won - an Asana project with dated tasks and a welcome email
+description: >-
+  When a deal moves to won in HubSpot, the customer gets an onboarding project in Asana named after them, with your
+  onboarding steps as tasks - each given to the onboarding lead and due a set number of days after the deal closed -
+  and the deal's details in the project's notes. The deal's first contact gets your welcome email, with the link to
+  book the kickoff. Nothing is written by a model: the steps and the welcome are yours, set once in the first step.
+  Needs: a HubSpot private app's token called hubspot (deals and contacts, read), an Asana credential called asana,
+  and a Gmail sign-in called gmail.
+category: Sales
+trigger:
+  hubspot: { when: deal_won, credential: hubspot }
+# What a test runs on: a deal as the trigger gives it.
+sample:
+  id: "18820"
+  properties:
+    dealname: Nordfrakt - Fleet plan
+    amount: "24000"
+    deal_currency_code: EUR
+    dealstage: closedwon
+    closedate: "2026-12-02T15:00:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: Asana's workspace and team ids, who leads onboarding, the steps (days after the
+      # deal closed), the kickoff booking link, your company's name, and how the welcome is signed.
+      workspace: '{{ "1201234567890123" }}'
+      team: '{{ "1201234567890456" }}'
+      lead: '{{ "onboarding@harbourworks.example" }}'
+      steps: >-
+        {{ [ { name: "Kickoff call booked", days: 2 },
+             { name: "Accounts made and invitations sent", days: 3 },
+             { name: "Their data imported and checked", days: 7 },
+             { name: "Training session held", days: 10 },
+             { name: "First live use - check in with them", days: 14 },
+             { name: "30-day review: what works, what does not", days: 30 } ] }}
+      booking_link: '{{ "https://cal.example.com/harbourworks/kickoff" }}'
+      our_name: '{{ "Harbour Works" }}'
+      sign_off: '{{ "Sam Patel, Harbour Works" }}'
+  - name: deal
+    hubspot: { action: get_deal, credential: hubspot, deal_id: "{{ id }}" }
+    retry: { attempts: 3, wait: 30s }
+  - name: people
+    if:
+      when: "{{ CountRows(Coalesce(steps.deal.associations.contacts.results, [])) > 0 }}"
+      then:
+        - name: contacts
+          hubspot: { action: get_contacts, credential: hubspot, ids: "{{ ForAll(steps.deal.associations.contacts.results, id) }}" }
+          retry: { attempts: 3, wait: 30s }
+  - name: customer
+    set:
+      contact: '{{ First(Filter(Coalesce(steps.contacts, []), Not(IsBlank(properties.email)))) }}'
+      name: >-
+        {{ Coalesce(First(Filter(Coalesce(steps.contacts, []), Not(IsBlank(properties.company)))).properties.company,
+           Trim(First(Split(properties.dealname, " - "))), properties.dealname) }}
+      closed: '{{ Coalesce(properties.closedate, Now()) }}'
+  - name: project
+    asana:
+      action: create_project
+      credential: asana
+      workspace: "{{ steps.settings.workspace }}"
+      team: "{{ steps.settings.team }}"
+      name: '{{ steps.customer.name & " - onboarding" }}'
+      start_on: '{{ format_time(steps.customer.closed, "%Y-%m-%d") }}'
+      due_on: '{{ format_time(add_time(steps.customer.closed, Max(ForAll(steps.settings.steps, days)), "days"), "%Y-%m-%d") }}'
+      notes: >-
+        {{ "Won in HubSpot: " & properties.dealname & If(IsBlank(properties.amount), "", ", " & properties.amount & " " & Coalesce(properties.deal_currency_code, "")) &
+           " (deal " & id & ")." & If(IsBlank(steps.customer.contact), "",
+           Char(10) & "Contact: " & Trim(Coalesce(steps.customer.contact.properties.firstname, "") & " " & Coalesce(steps.customer.contact.properties.lastname, "")) &
+           " <" & steps.customer.contact.properties.email & ">" & If(IsBlank(steps.customer.contact.properties.phone), "", ", " & steps.customer.contact.properties.phone)) }}
+    retry: { attempts: 3, wait: 30s }
+  - name: tasks
+    for_each:
+      items: "{{ steps.settings.steps }}"
+      steps:
+        - name: task
+          asana:
+            action: create_task
+            credential: asana
+            project: "{{ steps.project.gid }}"
+            name: "{{ item.name }}"
+            assignee: "{{ steps.settings.lead }}"
+            due_on: '{{ format_time(add_time(steps.customer.closed, item.days, "days"), "%Y-%m-%d") }}'
+          retry: { attempts: 3, wait: 30s }
+  - name: welcome
+    if:
+      when: "{{ Not(IsBlank(steps.customer.contact)) }}"
+      then:
+        - name: email
+          gmail:
+            action: send_email
+            credential: gmail
+            to: "{{ steps.customer.contact.properties.email }}"
+            subject: '{{ "Welcome to " & steps.settings.our_name & ", " & steps.customer.name }}'
+            text: >-
+              {{ "Hello " & Coalesce(steps.customer.contact.properties.firstname, "there") & "," & Char(10) & Char(10) &
+                 "Thank you for choosing us - we are glad to have " & steps.customer.name & " on board." & Char(10) & Char(10) &
+                 "The first step is a short kickoff call, where we agree the plan and dates with you. Choose a time here:" & Char(10) &
+                 steps.settings.booking_link & Char(10) & Char(10) &
+                 "Until then, reply to this email with anything you would like us to know." & Char(10) & Char(10) & steps.settings.sign_off }}
+          retry: { attempts: 3, wait: 30s }

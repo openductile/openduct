@@ -1,0 +1,211 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# CompanyCam: written by hand from CompanyCam's developer portal, read 2026-12-04: https://developers.companycam.com/
+# (llms.txt: the Public API at https://api.companycam.com/public_api/v1 for new integrations, the /v2 API legacy until
+# September 2027), its OpenAPI https://developers.companycam.com/openapi/public_api_v1.yaml (GET, POST /projects,
+# GET /projects/search, GET, PATCH /projects/{id}, GET /projects/{project_id}/photos, GET /photos/{id},
+# POST /projects/{project_id}/comments, POST /webhooks {webhook: {url, scopes, token}}, DELETE /webhooks/{id}; answers
+# {data, errors: [{code, message}], meta: {next_cursor, has_next}}; limit up to 100), its OAuth 2.0 page
+# (https://app.companycam.com/oauth/authorize and /oauth/token, granular {resource}:{action} scopes), its access token
+# page (Personal Access Tokens at app.companycam.com/access-keys), and its webhooks page (a delivery is
+# {event_type, created_at, payload, webhook_id}; X-CompanyCam-Signature is the base64 HMAC-SHA1 of the raw body with
+# the webhook's token).
+format: 2
+app: companycam
+name: CompanyCam
+category: field service
+description: "Job site photos in CompanyCam: projects found, read, created and updated, their photos listed, comments added, and new photos and projects as they come."
+docs: https://developers.companycam.com/api-reference
+hosts: [api.companycam.com]
+base_url: https://api.companycam.com/public_api/v1
+sign_in:
+  - id: companycam
+    label: A personal access token
+    fields:
+      - { name: token, label: "The personal access token (app.companycam.com/access-keys)", secret: true }
+    headers:
+      Authorization: "Bearer {{ credential.token }}"
+  - id: companycam_oauth
+    label: Sign in with CompanyCam
+    oauth2:
+      authorize: https://app.companycam.com/oauth/authorize
+      token: https://app.companycam.com/oauth/token
+      scopes: ["projects:read", "projects:write", "photos:read", "comments:write", "webhooks:read", "webhooks:write", "webhooks:destroy"]
+    headers:
+      Authorization: "Bearer {{ credential.access_token }}"
+error: >-
+  status < 400 ? null
+  : (has(value.errors) && size(value.errors) > 0 ? value.errors.map(e, e.message).join('; ') : null)
+actions:
+  find_projects:
+    label: Find projects
+    description: >-
+      Projects whose name or address matches some words, or all projects (newest first), of a status, with labels, for
+      a customer.
+    method: GET
+    path: '{{ If(IsBlank(input.search), "/projects", "/projects/search") }}'
+    inputs:
+      - { name: search, label: "Words in the name or address" }
+      - { name: status, label: "A status, such as active" }
+      - { name: label_ids, label: "With one of these label ids", kind: list }
+      - { name: customer_id, label: "Only this customer's projects (not with words)" }
+      - { name: limit, label: "At most this many a page (up to 100)", kind: number }
+    query:
+      query: "{{ input.search }}"
+      status: "{{ input.status }}"
+      label_ids: '{{ If(CountRows(Coalesce(input.label_ids, [])) = 0, Blank(), Concat(input.label_ids, Text(Value), ",")) }}'
+      customer_id: '{{ If(IsBlank(input.search), input.customer_id, Blank()) }}'
+      limit: "{{ input.limit }}"
+    items: value.data
+    next: "has(value.meta) && has(value.meta.has_next) && value.meta.has_next ? {'after': value.meta.next_cursor} : null"
+    max_pages: 10
+    output: &project { id: text, name: text, status: text, archived: boolean, address: record, coordinates: record, primary_contact: record, photo_count: number, project_url: text, public_url: text, customer_id: text, description: text, labels: list, created_at: text, updated_at: text }
+  get_project:
+    label: Get a project
+    description: "One project: its name, address, coordinates, primary contact, number of photos, labels and links."
+    method: GET
+    path: "/projects/{{ input.project_id }}"
+    inputs:
+      - { name: project_id, label: "The project's id", required: true }
+    result: value.data
+    output: *project
+  create_project:
+    label: Create a project
+    description: "A new project at an address, with its primary contact if given."
+    write: true
+    method: POST
+    path: /projects
+    inputs:
+      - { name: name, label: "The project's name", required: true }
+      - { name: street, label: "Street address", required: true }
+      - { name: city, label: City, required: true }
+      - { name: state, label: "State or region", required: true }
+      - { name: postal_code, label: "Postcode", required: true }
+      - { name: country, label: "Country (such as US)", required: true }
+      - { name: contact_name, label: "Primary contact's name (with their email and phone)" }
+      - { name: contact_email, label: "Primary contact's email" }
+      - { name: contact_phone, label: "Primary contact's phone" }
+    send:
+      project:
+        name: "{{ input.name }}"
+        street_address_1: "{{ input.street }}"
+        city: "{{ input.city }}"
+        state: "{{ input.state }}"
+        postal_code: "{{ input.postal_code }}"
+        country: "{{ input.country }}"
+        primary_contact: '{{ If(IsBlank(input.contact_name), Blank(), { name: input.contact_name, email: Coalesce(input.contact_email, ""), phone_number: Coalesce(input.contact_phone, "") }) }}'
+    result: value.data
+    output: *project
+  update_project:
+    label: Update a project
+    description: "A project renamed, its address changed or its primary contact set; what is not given stays as it is."
+    write: true
+    method: PATCH
+    path: "/projects/{{ input.project_id }}"
+    inputs:
+      - { name: project_id, label: "The project's id", required: true }
+      - { name: name, label: "New name" }
+      - { name: street, label: "Street address" }
+      - { name: city, label: City }
+      - { name: state, label: "State or region" }
+      - { name: contact_name, label: "Primary contact's name" }
+      - { name: contact_email, label: "Primary contact's email" }
+      - { name: contact_phone, label: "Primary contact's phone" }
+    send:
+      project:
+        name: "{{ input.name }}"
+        street_address_1: "{{ input.street }}"
+        city: "{{ input.city }}"
+        state: "{{ input.state }}"
+        primary_contact: '{{ If(IsBlank(input.contact_name), Blank(), { name: input.contact_name, email: Coalesce(input.contact_email, ""), phone_number: Coalesce(input.contact_phone, "") }) }}'
+    result: value.data
+    output: *project
+  list_photos:
+    label: List a project's photos
+    description: >-
+      A project's photos, newest first, between two days if given: each with when it was taken, who took it, where,
+      its description, and links to the original, web and thumbnail sizes.
+    method: GET
+    path: "/projects/{{ input.project_id }}/photos"
+    inputs:
+      - { name: project_id, label: "The project's id", required: true }
+      - { name: start_date, label: "Taken from (such as 2026-12-01)" }
+      - { name: end_date, label: "Taken until (such as 2026-12-04)" }
+      - { name: tag_ids, label: "With one of these tag ids", kind: list }
+      - { name: limit, label: "At most this many a page (up to 100)", kind: number }
+    query:
+      start_date: "{{ input.start_date }}"
+      end_date: "{{ input.end_date }}"
+      tag_ids: '{{ If(CountRows(Coalesce(input.tag_ids, [])) = 0, Blank(), Concat(input.tag_ids, Text(Value), ",")) }}'
+      limit: "{{ input.limit }}"
+    items: &photos >-
+      value.data.map(p, {
+        'id': p.id, 'project_id': p.project_id, 'captured_at': has(p.captured_at) ? p.captured_at : '',
+        'creator_name': has(p.creator_name) ? p.creator_name : '',
+        'coordinates': has(p.coordinates) ? p.coordinates : {},
+        'description': has(p.description) && p.description != null && has(p.description.plain_text_content)
+          ? p.description.plain_text_content : '',
+        'original_url': has(p.uris) && p.uris.exists(u, u.type == 'original') ? p.uris.filter(u, u.type == 'original')[0].url : '',
+        'web_url': has(p.uris) && p.uris.exists(u, u.type == 'web') ? p.uris.filter(u, u.type == 'web')[0].url : '',
+        'photo_url': has(p.photo_url) ? p.photo_url : '',
+        'uris': has(p.uris) ? p.uris : []})
+    next: "has(value.meta) && has(value.meta.has_next) && value.meta.has_next ? {'after': value.meta.next_cursor} : null"
+    max_pages: 10
+    output: &photo { id: text, project_id: text, captured_at: text, creator_name: text, coordinates: record, description: text, original_url: text, web_url: text, photo_url: text, uris: list }
+  get_photo:
+    label: Get a photo
+    description: "One photo, as List a project's photos gives it, by its id."
+    method: GET
+    path: "/photos/{{ input.photo_id }}"
+    inputs:
+      - { name: photo_id, label: "The photo's id", required: true }
+    result: >-
+      [value.data].map(p, {
+        'id': p.id, 'project_id': p.project_id, 'captured_at': has(p.captured_at) ? p.captured_at : '',
+        'creator_name': has(p.creator_name) ? p.creator_name : '',
+        'coordinates': has(p.coordinates) ? p.coordinates : {},
+        'description': has(p.description) && p.description != null && has(p.description.plain_text_content)
+          ? p.description.plain_text_content : '',
+        'original_url': has(p.uris) && p.uris.exists(u, u.type == 'original') ? p.uris.filter(u, u.type == 'original')[0].url : '',
+        'web_url': has(p.uris) && p.uris.exists(u, u.type == 'web') ? p.uris.filter(u, u.type == 'web')[0].url : '',
+        'photo_url': has(p.photo_url) ? p.photo_url : '',
+        'uris': has(p.uris) ? p.uris : []})[0]
+    output: *photo
+  add_comment:
+    label: Comment on a project
+    description: "A comment on a project's feed."
+    write: true
+    method: POST
+    path: "/projects/{{ input.project_id }}/comments"
+    inputs:
+      - { name: project_id, label: "The project's id", required: true }
+      - { name: text, label: "The comment", required: true }
+    send:
+      comment: { content: "{{ input.text }}" }
+    result: value.data
+    output: { id: text, content: text, creator_name: text, created_at: text }
+triggers:
+  new_event:
+    label: A new photo or project
+    description: >-
+      Each event CompanyCam sends for the kinds asked for - photo.created (a photo taken and processed) when none are
+      named, or project.created, photo.updated, comment.created and the others - with the photo, project or comment
+      it is about.
+    inputs:
+      - { name: events, label: "Which events, with commas (photo.created when empty)" }
+    webhook:
+      signature: { header: x-companycam-signature, algorithm: hmac_sha1, encoding: base64 }
+      secret: webhook_token
+      id: "value.event_type + ' ' + string(value.created_at) + ' ' + string(value.webhook_id) + ' ' + (has(value.payload.id) ? string(value.payload.id) : '')"
+      event: "{'event_type': value.event_type, 'created_at': value.created_at, 'record': value.payload}"
+      register:
+        - method: POST
+          path: /webhooks
+          send:
+            webhook:
+              url: "{{ input.address }}"
+              scopes: '{{ If(IsBlank(input.events), ["photo.created"], ForAll(Split(input.events, ",") As e, Trim(e))) }}'
+              token: "{{ input.secret }}"
+      keep: { webhook_token: input.secret, webhook_id: value.data.id }
+      unregister:
+        - { method: DELETE, path: "/webhooks/{{ input.registered.webhook_id }}" }

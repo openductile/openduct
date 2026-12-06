@@ -4,6 +4,9 @@
 //! Every template the studio offers works as it comes: it carries a sample event for its trigger, every field it names
 //! of that event is in it, and a test run on it - `openduct workflow test`, with lookup files at hand - goes through
 //! without a step failing. Credentials the workspace does not have yet stand in, as they do in the studio.
+//!
+//! There are hundreds of templates, and each test run is a program started: they run as many at once as the machine
+//! has processors, and CI splits them between jobs (`OPENDUCT_TEMPLATE_SHARD=i/N`, see [`share`]).
 
 // A test file: a failed step should stop the test where it failed.
 #![allow(
@@ -14,23 +17,31 @@
 )]
 #![cfg(feature = "studio")]
 
+use std::num::NonZero;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use serde_json::Value;
 
 const OPENDUCT: &str = env!("CARGO_BIN_EXE_openduct");
 
 fn templates() -> Vec<PathBuf> {
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../templates");
-    let mut found: Vec<PathBuf> = std::fs::read_dir(&dir)
+    let mut found = templates_of("../../templates");
+    found.sort();
+    found
+}
+
+/// The template files of one folder, given from this crate.
+fn templates_of(folder: &str) -> Vec<PathBuf> {
+    std::fs::read_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join(folder))
         .unwrap()
         .flatten()
         .map(|e| e.path())
         .filter(|p| p.extension().is_some_and(|e| e == "yaml"))
-        .collect();
-    found.sort();
-    found
+        .collect()
 }
 
 /// Every text a template's steps hold.
@@ -44,7 +55,8 @@ fn texts(value: &Value, into: &mut Vec<String>) {
 }
 
 /// The paths of the event a text names - `value.data.object.amount`, `value.lines[0]` - leaving out a method called on
-/// one (`value.email.trim()`) and one only asked about (`has(value.x)`).
+/// one (`value.email.trim()`) and one only asked about (`has(value.x)`, or as a formula `IsMissing(value.x)` and
+/// `IsBlank(value.x)`).
 fn named(text: &str) -> Vec<Vec<String>> {
     let bytes = text.as_bytes();
     let ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
@@ -56,7 +68,11 @@ fn named(text: &str) -> Vec<Vec<String>> {
         if start > 0 && (ident(bytes[start - 1]) || bytes[start - 1] == b'.') {
             continue;
         }
-        if text[..start].trim_end().ends_with("has(") {
+        let before = text[..start].trim_end().to_ascii_lowercase();
+        if ["has(", "ismissing(", "isblank("]
+            .iter()
+            .any(|asked| before.ends_with(asked))
+        {
             continue;
         }
         let mut path = Vec::new();
@@ -111,68 +127,155 @@ fn found(sample: &Value, path: &[String]) -> bool {
     true
 }
 
+/// Which share of the templates this run checks: `OPENDUCT_TEMPLATE_SHARD=i/N`, the i-th of N (from 1); all of them
+/// when it is not set.
+fn shard() -> (usize, usize) {
+    let Ok(given) = std::env::var("OPENDUCT_TEMPLATE_SHARD") else {
+        return (1, 1);
+    };
+    let parsed = given
+        .split_once('/')
+        .and_then(|(i, n)| Some((i.trim().parse().ok()?, n.trim().parse().ok()?)));
+    match parsed {
+        Some((i, n)) if (1..=n).contains(&i) => (i, n),
+        _ => panic!("OPENDUCT_TEMPLATE_SHARD={given}: give i/N, the i-th of N shards, as 2/4"),
+    }
+}
+
+/// The templates (in file-name order) that shard `i` of `n` checks: one unbroken run of them, the runs of shards 1 to
+/// `n` one after another - so the shards together check every template, each once.
+fn share(total: usize, (i, n): (usize, usize)) -> Range<usize> {
+    total * (i - 1) / n..total * i / n
+}
+
+/// What is wrong with one template, in the order found; nothing when it works.
+fn problems_of(template: &Path, files: &Path) -> Vec<String> {
+    let text = std::fs::read_to_string(template).unwrap();
+    let json = openduct_flow::yaml_to_json(&text).unwrap();
+    let Some(sample) = json.get("sample") else {
+        return vec!["no sample: a test of it would run on an event it does not expect".to_owned()];
+    };
+    let mut problems = Vec::new();
+    let mut said = Vec::new();
+    texts(json.get("steps").unwrap_or(&Value::Null), &mut said);
+    for path in said.iter().flat_map(|t| named(t)) {
+        if !found(sample, &path) {
+            problems.push(format!(
+                "names value.{} - not in its sample",
+                path.join(".").replace(".[", "[")
+            ));
+        }
+    }
+    let out = Command::new(OPENDUCT)
+        .args(["workflow", "test"])
+        .arg(template)
+        .arg("--files-dir")
+        .arg(files)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    match stdout
+        .lines()
+        .next()
+        .and_then(|l| serde_json::from_str::<Value>(l).ok())
+    {
+        None => problems.push(format!(
+            "did not run: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        )),
+        Some(run) if run["status"] == "failed" => {
+            problems.push(format!("failed at {}: {}", run["at"], run["error"]));
+        }
+        Some(_) => {}
+    }
+    problems
+}
+
 #[test]
 fn every_template_runs_on_its_own_sample_and_names_only_fields_it_has() {
     let files = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/template_files");
-    let mut problems = Vec::new();
-    let mut ran = 0;
-    for template in templates() {
-        let name = template.file_name().unwrap().to_string_lossy().into_owned();
-        let text = std::fs::read_to_string(&template).unwrap();
-        let json = openduct_flow::yaml_to_json(&text).unwrap();
-        let Some(sample) = json.get("sample") else {
-            problems.push(format!(
-                "{name}: no sample: a test of it would run on an event it does not expect"
-            ));
-            continue;
-        };
-        let mut said = Vec::new();
-        texts(json.get("steps").unwrap_or(&Value::Null), &mut said);
-        for path in said.iter().flat_map(|t| named(t)) {
-            if !found(sample, &path) {
-                problems.push(format!(
-                    "{name}: names value.{} - not in its sample",
-                    path.join(".").replace(".[", "[")
-                ));
-            }
-        }
-        let out = Command::new(OPENDUCT)
-            .args(["workflow", "test"])
-            .arg(&template)
-            .arg("--files-dir")
-            .arg(&files)
-            .output()
-            .unwrap();
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        let Some(run) = stdout
-            .lines()
-            .next()
-            .and_then(|l| serde_json::from_str::<Value>(l).ok())
-        else {
-            problems.push(format!(
-                "{name}: did not run: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
-            ));
-            continue;
-        };
-        if run["status"] == "failed" {
-            problems.push(format!("{name}: failed at {}: {}", run["at"], run["error"]));
-        }
-        ran += 1;
-    }
-    assert!(
-        problems.is_empty(),
-        "{} problem(s):\n{}",
-        problems.len(),
-        problems.join("\n")
+    let all = templates();
+    assert!(all.len() >= 28, "only {} templates", all.len());
+    let (i, n) = shard();
+    let range = share(all.len(), (i, n));
+    let mine = all.get(range.clone()).unwrap_or_default();
+    let name = |t: &PathBuf| t.file_name().unwrap().to_string_lossy().into_owned();
+    // Said whether the test passes or not: the shards' ranges side by side show every template checked once.
+    eprintln!(
+        "templates shard {i}/{n}: {} of {}, numbers {} to {} in file-name order ({} to {})",
+        mine.len(),
+        all.len(),
+        range.start + 1,
+        range.end,
+        mine.first().map(name).unwrap_or_default(),
+        mine.last().map(name).unwrap_or_default(),
     );
-    assert!(ran >= 28, "only {ran} templates ran");
+    // As many test runs at once as the machine has processors: each is a program of its own.
+    let next = AtomicUsize::new(0);
+    let checked: Mutex<Vec<(usize, Vec<String>)>> = Mutex::new(Vec::new());
+    let workers = std::thread::available_parallelism().map_or(2, NonZero::get);
+    std::thread::scope(|scope| {
+        for _ in 0..workers.min(mine.len()) {
+            scope.spawn(|| {
+                loop {
+                    let at = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(template) = mine.get(at) else { break };
+                    let problems = problems_of(template, &files);
+                    if let Some(first) = problems.first() {
+                        eprintln!("{}: {first}", name(template));
+                    }
+                    checked.lock().unwrap().push((at, problems));
+                }
+            });
+        }
+    });
+    let mut checked = checked.into_inner().unwrap();
+    checked.sort_by_key(|(at, _)| *at);
+    assert_eq!(checked.len(), mine.len(), "every template of the share checked");
+    // Each template that fails, by name, with the first thing wrong with it.
+    let failing: Vec<String> = checked
+        .iter()
+        .filter_map(|(at, problems)| {
+            let first = problems.first()?;
+            let more = match problems.len() - 1 {
+                0 => String::new(),
+                more => format!(" (and {more} more)"),
+            };
+            Some(format!("{}: {first}{more}", name(&mine[*at])))
+        })
+        .collect();
+    assert!(
+        failing.is_empty(),
+        "{} of the {} templates of shard {i}/{n} fail:\n{}",
+        failing.len(),
+        mine.len(),
+        failing.join("\n")
+    );
+}
+
+#[test]
+fn the_shards_check_every_template_once() {
+    for total in [0, 1, 7, 28, 901, 1000] {
+        for n in 1..=8 {
+            let ranges: Vec<Range<usize>> = (1..=n).map(|i| share(total, (i, n))).collect();
+            assert_eq!(ranges.first().map(|r| r.start), Some(0));
+            assert_eq!(ranges.last().map(|r| r.end), Some(total));
+            assert!(
+                ranges.windows(2).all(|w| w[0].end == w[1].start),
+                "{total} in {n}: {ranges:?}"
+            );
+            assert!(
+                ranges.iter().all(|r| r.len() <= total / n + 1),
+                "{total} in {n}: {ranges:?}"
+            );
+        }
+    }
 }
 
 #[test]
 fn the_paths_a_text_names_are_read_as_written() {
     assert_eq!(
-        named("{{ value.data.object.amount / 100.0 }}"),
+        named("{{ value.data.object.amount / 100 }}"),
         vec![vec!["data", "object", "amount"]]
     );
     assert_eq!(named("value.email.trim().lowerAscii()"), vec![vec!["email"]]);

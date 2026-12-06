@@ -1,0 +1,330 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Affinity: made by `openduct app from-openapi` from Affinity's API description (API v2, version 2026-09-17),
+# https://developer.affinity.co/api-reference/openapi.json, fetched 2026-11-28, then finished by hand. The description
+# is proprietary (Affinity's terms of use), so every label and description here is in our own words.
+format: 2
+app: affinity
+name: Affinity
+category: crm
+description: 'Companies, people, opportunities, lists, notes and reminders in Affinity: records found and added, put on lists, notes and reminders added.'
+docs: https://developer.affinity.co/
+hosts: [api.affinity.co]
+base_url: https://api.affinity.co
+sign_in:
+- id: affinity
+  label: An API key
+  fields:
+  - {name: token, label: 'The API key (Settings, Manage Apps)', secret: true}
+  headers: {Authorization: 'Bearer {{ credential.token }}'}
+- id: affinity_oauth
+  label: Sign in with Affinity
+  oauth2:
+    authorize: https://login.affinity.co/auth/oauth2/authorize
+    token: https://login.affinity.co/auth/oauth2/token
+    scopes: [api, offline_access]
+  headers: {Authorization: 'Bearer {{ credential.access_token }}'}
+actions:
+  list_companies:
+    label: List companies
+    description: Every company, with its fields that belong to no list; every page.
+    method: GET
+    path: /v2/companies
+    query: {limit: '100'}
+    items: value.data
+    next: 'value.pagination.nextUrl == null || value.pagination.nextUrl == '''' ? null : (value.pagination.nextUrl.startsWith(''http'') ? value.pagination.nextUrl : ''https://api.affinity.co'' + value.pagination.nextUrl)'
+    output: {id: number, name: text, domain: text, domains: list, isGlobal: boolean, fields: list}
+  get_company:
+    label: Look up a company
+    description: One company, by id.
+    method: GET
+    path: '/v2/companies/{{ input.company_id }}'
+    inputs:
+    - {name: company_id, label: The company's id, required: true, kind: number}
+    output: {id: number, name: text, domain: text, domains: list, isGlobal: boolean, fields: list}
+  search_companies:
+    label: Search companies
+    description: Companies whose name or domain holds a word (three letters or more), or that fit a filter; up to
+      100.
+    method: POST
+    path: /v2/companies/search
+    inputs:
+    - {name: term, label: The word to look for (three letters or more)}
+    - {name: filters, label: 'A filter, as Affinity''s reference writes one: an operator (and, or) and a list of filters', kind: record}
+    - {name: limit, label: How many at most (100 when empty), kind: number}
+    query: {limit: '{{ If(And(Not(IsMissing(input.limit)), (input.limit <> Blank())), If(IsBlank(input.limit), Blank(), Text(Value(input.limit))), "100") }}'}
+    send: {search: '{{ If(And(Not(IsMissing(input.term)), (input.term <> Blank())), If(IsBlank(input.term), Blank(), { term: input.term }), Blank()) }}', filters: '{{ input.filters }}'}
+    result: value.data
+    output: {id: number, name: text, domain: text, domains: list, isGlobal: boolean, fields: list}
+  list_people:
+    label: List people
+    description: Every person, with the fields that belong to no list; every page.
+    method: GET
+    path: /v2/persons
+    query: {limit: '100'}
+    items: value.data
+    next: 'value.pagination.nextUrl == null || value.pagination.nextUrl == '''' ? null : (value.pagination.nextUrl.startsWith(''http'') ? value.pagination.nextUrl : ''https://api.affinity.co'' + value.pagination.nextUrl)'
+    output: {id: number, firstName: text, lastName: text, primaryEmailAddress: text, emailAddresses: list, type: text, contactStatus: text, fields: list, introductionSummary: record}
+  get_person:
+    label: Look up a person
+    description: One person, by id.
+    method: GET
+    path: '/v2/persons/{{ input.person_id }}'
+    inputs:
+    - {name: person_id, label: The person's id, required: true, kind: number}
+    output: {id: number, firstName: text, lastName: text, primaryEmailAddress: text, emailAddresses: list, type: text, contactStatus: text, fields: list, introductionSummary: record}
+  search_people:
+    label: Search people
+    description: People whose name or email holds a word (three letters or more), or who fit a filter; up to 100.
+    method: POST
+    path: /v2/persons/search
+    inputs:
+    - {name: term, label: The word to look for (three letters or more)}
+    - {name: filters, label: 'A filter, as Affinity''s reference writes one: an operator (and, or) and a list of filters', kind: record}
+    - {name: limit, label: How many at most (100 when empty), kind: number}
+    query: {limit: '{{ If(And(Not(IsMissing(input.limit)), (input.limit <> Blank())), If(IsBlank(input.limit), Blank(), Text(Value(input.limit))), "100") }}'}
+    send: {search: '{{ If(And(Not(IsMissing(input.term)), (input.term <> Blank())), If(IsBlank(input.term), Blank(), { term: input.term }), Blank()) }}', filters: '{{ input.filters }}'}
+    result: value.data
+    output: {id: number, firstName: text, lastName: text, primaryEmailAddress: text, emailAddresses: list, type: text, fields: list}
+  create_person:
+    label: Add a person
+    description: A new person, with a name and email addresses.
+    write: true
+    method: POST
+    path: /v2/persons
+    inputs:
+    - {name: first_name, label: First name, required: true}
+    - {name: last_name, label: Last name, required: true}
+    - {name: primary_email_address, label: Main email, required: true}
+    - {name: email_addresses, label: All email addresses, kind: list}
+    - {name: fields, label: 'Field values: each a field''s id and its value, as Affinity''s reference writes them', kind: list}
+    send: {firstName: '{{ input.first_name }}', lastName: '{{ input.last_name }}', primaryEmailAddress: '{{ input.primary_email_address }}', emailAddresses: '{{ input.email_addresses }}', fields: '{{ input.fields }}'}
+    output: {id: number, firstName: text, lastName: text, primaryEmailAddress: text, emailAddresses: list, type: text, contactStatus: text, fields: list, introductionSummary: record}
+  update_person:
+    label: Change a person
+    description: Changes the name, emails or fields given of a person.
+    write: true
+    method: POST
+    path: '/v2/persons/{{ input.person_id }}'
+    inputs:
+    - {name: person_id, label: The person's id, required: true, kind: number}
+    - {name: first_name, label: First name}
+    - {name: last_name, label: Last name}
+    - {name: primary_email_address, label: Main email}
+    - {name: email_addresses, label: All email addresses, kind: list}
+    - {name: fields, label: 'Field values: each a field''s id and its value, as Affinity''s reference writes them', kind: list}
+    send: {firstName: '{{ input.first_name }}', lastName: '{{ input.last_name }}', primaryEmailAddress: '{{ input.primary_email_address }}', emailAddresses: '{{ input.email_addresses }}', fields: '{{ input.fields }}'}
+    output: {id: number, firstName: text, lastName: text, primaryEmailAddress: text, emailAddresses: list, type: text, fields: list}
+  list_opportunities:
+    label: List opportunities
+    description: Every opportunity (deal), by name and list; every page.
+    method: GET
+    path: /v2/opportunities
+    query: {limit: '100'}
+    items: value.data
+    next: 'value.pagination.nextUrl == null || value.pagination.nextUrl == '''' ? null : (value.pagination.nextUrl.startsWith(''http'') ? value.pagination.nextUrl : ''https://api.affinity.co'' + value.pagination.nextUrl)'
+    output: {id: number, name: text, listId: number, listName: text, isRestricted: boolean, isRedacted: boolean}
+  get_opportunity:
+    label: Look up an opportunity
+    description: 'One opportunity, by id: its name and list (its values are fields of its list entry).'
+    method: GET
+    path: '/v2/opportunities/{{ input.opportunity_id }}'
+    inputs:
+    - {name: opportunity_id, label: The opportunity's id, required: true, kind: number}
+    output: {id: number, name: text, listId: number, listName: text, isRestricted: boolean, isRedacted: boolean}
+  create_opportunity:
+    label: Add an opportunity
+    description: A new opportunity (deal) on an opportunity list.
+    write: true
+    method: POST
+    path: /v2/opportunities
+    inputs:
+    - {name: name, label: Name, required: true}
+    - {name: list_id, label: The list's id, required: true, kind: number}
+    - {name: is_restricted, label: Only its owners may see it, kind: boolean}
+    send: {name: '{{ input.name }}', listId: '{{ input.list_id }}', isRestricted: '{{ input.is_restricted }}'}
+    output: {id: number, name: text, listId: number, listName: text, isRestricted: boolean, isRedacted: boolean}
+  update_opportunity:
+    label: Rename an opportunity
+    description: Changes an opportunity's name (its other values are fields of its list).
+    write: true
+    method: POST
+    path: '/v2/opportunities/{{ input.opportunity_id }}'
+    inputs:
+    - {name: opportunity_id, label: The opportunity's id, required: true, kind: number}
+    - {name: name, label: Name, required: true}
+    send: {name: '{{ input.name }}'}
+    output: {id: number, name: text, listId: number}
+  list_lists:
+    label: List lists
+    description: The account's lists (pipelines and other lists of companies, people or opportunities), with their
+      ids; every page.
+    method: GET
+    path: /v2/lists
+    inputs:
+    - {name: term, label: Only lists whose name holds this}
+    query: {term: '{{ input.term }}', limit: '100'}
+    items: value.data
+    next: 'value.pagination.nextUrl == null || value.pagination.nextUrl == '''' ? null : (value.pagination.nextUrl.startsWith(''http'') ? value.pagination.nextUrl : ''https://api.affinity.co'' + value.pagination.nextUrl)'
+    output: {id: number, name: text, creatorId: number, ownerId: number, isPublic: boolean, type: text, createdAt: text}
+  get_list:
+    label: Look up a list
+    description: One list, by id.
+    method: GET
+    path: '/v2/lists/{{ input.list_id }}'
+    inputs:
+    - {name: list_id, label: The list's id, required: true, kind: number}
+    output: {id: number, name: text, creatorId: number, ownerId: number, isPublic: boolean, type: text, createdAt: text}
+  list_list_entries:
+    label: List the rows of a list
+    description: Every row of a list - each a company, person or opportunity with the list's fields; every page.
+    method: GET
+    path: '/v2/lists/{{ input.list_id }}/list-entries'
+    inputs:
+    - {name: list_id, label: The list's id, required: true, kind: number}
+    query: {limit: '100'}
+    items: value.data
+    next: 'value.pagination.nextUrl == null || value.pagination.nextUrl == '''' ? null : (value.pagination.nextUrl.startsWith(''http'') ? value.pagination.nextUrl : ''https://api.affinity.co'' + value.pagination.nextUrl)'
+    output: {id: number, type: text, listId: number, createdAt: text, creatorId: number, entity: record}
+  add_to_list:
+    label: Add to a list
+    description: Puts a company or a person on a list, as a new row.
+    write: true
+    method: POST
+    path: '/v2/lists/{{ input.list_id }}/list-entries'
+    inputs:
+    - {name: list_id, label: The list's id, required: true, kind: number}
+    - {name: entity, label: 'What to add: the id of the company or person, as {"id": 123}', required: true, kind: record}
+    - {name: creator_id, label: Who adds it (a user's person id; you when empty), kind: number}
+    send: {entity: '{{ input.entity }}', creatorId: '{{ input.creator_id }}'}
+    output: {id: number, type: text, listId: number, createdAt: text, creatorId: number, entity: record}
+  list_notes:
+    label: List notes
+    description: Every note but replies, or those a filter keeps; every page.
+    method: GET
+    path: /v2/notes
+    inputs:
+    - {name: filter, label: 'A filter, in Affinity''s filter language (see its reference: Filtering)'}
+    query: {filter: '{{ input.filter }}', limit: '100'}
+    items: value.data
+    next: 'value.pagination.nextUrl == null || value.pagination.nextUrl == '''' ? null : (value.pagination.nextUrl.startsWith(''http'') ? value.pagination.nextUrl : ''https://api.affinity.co'' + value.pagination.nextUrl)'
+    output: {id: number, type: text, content: record, creator: record, mentions: list, createdAt: text, updatedAt: text}
+  get_note:
+    label: Look up a note
+    description: One note, by id.
+    method: GET
+    path: '/v2/notes/{{ input.note_id }}'
+    inputs:
+    - {name: note_id, label: The note's id, required: true, kind: number}
+    output: {id: number, type: text, content: record, creator: record, mentions: list, createdAt: text, updatedAt: text}
+  create_note:
+    label: Add a note
+    description: A note on people, companies or opportunities; its text is HTML.
+    write: true
+    method: POST
+    path: /v2/notes
+    inputs:
+    - {name: content, label: 'The note, as HTML (such as <p>Met at the fair</p>)', required: true}
+    - {name: person_ids, label: People's ids, kind: list}
+    - {name: company_ids, label: Companies' ids, kind: list}
+    - {name: opportunity_ids, label: Opportunities' ids, kind: list}
+    send:
+      type: entities
+      content: {html: '{{ input.content }}'}
+      persons: '{{ If(And(Not(IsMissing(input.person_ids)), (input.person_ids <> Blank())), If(IsBlank(input.person_ids), Blank(), ForAll(input.person_ids As i, { id: i })), Blank()) }}'
+      companies: '{{ If(And(Not(IsMissing(input.company_ids)), (input.company_ids <> Blank())), If(IsBlank(input.company_ids), Blank(), ForAll(input.company_ids As i, { id: i })), Blank()) }}'
+      opportunities: '{{ If(And(Not(IsMissing(input.opportunity_ids)), (input.opportunity_ids <> Blank())), If(IsBlank(input.opportunity_ids), Blank(), ForAll(input.opportunity_ids As i, { id: i })), Blank()) }}'
+    output: {id: number, type: text, content: record, creator: record, mentions: list, createdAt: text, updatedAt: text}
+  update_note:
+    label: Change a note
+    description: Changes a note's text, or the people, companies and opportunities it is on.
+    write: true
+    method: POST
+    path: '/v2/notes/{{ input.note_id }}'
+    inputs:
+    - {name: note_id, label: The note's id, required: true, kind: number}
+    - {name: content, label: 'The text, as {"html": "<p>...</p>"}', kind: record}
+    - {name: persons, label: 'The people it is on: each as {"id": 123}', kind: list}
+    - {name: companies, label: 'The companies it is on: each as {"id": 123}', kind: list}
+    - {name: opportunities, label: 'The opportunities it is on: each as {"id": 123}', kind: list}
+    send: {content: '{{ input.content }}', persons: '{{ input.persons }}', companies: '{{ input.companies }}', opportunities: '{{ input.opportunities }}'}
+    output: {id: number, type: text, content: record, creator: record, mentions: list, createdAt: text, updatedAt: text}
+  search_notes:
+    label: Search notes
+    description: Notes that fit a few words, the best first - all notes, or a company's.
+    method: POST
+    path: /v2/notes/search
+    inputs:
+    - {name: prompt, label: What to look for, required: true}
+    - {name: company_id, label: Only this company's notes (its id), kind: number}
+    - {name: limit, label: How many at most, kind: number}
+    send: {prompt: '{{ input.prompt }}', companyId: '{{ input.company_id }}', limit: '{{ input.limit }}'}
+    result: value.data
+    output: {note: record, preview: text}
+  list_company_notes:
+    label: List a company's notes
+    description: The notes on a company and on its people; every page.
+    method: GET
+    path: '/v2/companies/{{ input.company_id }}/notes'
+    inputs:
+    - {name: company_id, label: The company's id, required: true, kind: number}
+    - {name: filter, label: 'A filter, in Affinity''s filter language (see its reference: Filtering)'}
+    query: {filter: '{{ input.filter }}', limit: '100'}
+    items: value.data
+    next: 'value.pagination.nextUrl == null || value.pagination.nextUrl == '''' ? null : (value.pagination.nextUrl.startsWith(''http'') ? value.pagination.nextUrl : ''https://api.affinity.co'' + value.pagination.nextUrl)'
+    output: {id: number, type: text, content: record, creator: record, mentions: list, createdAt: text, updatedAt: text}
+  list_person_notes:
+    label: List a person's notes
+    description: The notes on a person, on meetings the person was at, and those that mention the person; every
+      page.
+    method: GET
+    path: '/v2/persons/{{ input.person_id }}/notes'
+    inputs:
+    - {name: person_id, label: The person's id, required: true, kind: number}
+    - {name: filter, label: 'A filter, in Affinity''s filter language (see its reference: Filtering)'}
+    query: {filter: '{{ input.filter }}', limit: '100'}
+    items: value.data
+    next: 'value.pagination.nextUrl == null || value.pagination.nextUrl == '''' ? null : (value.pagination.nextUrl.startsWith(''http'') ? value.pagination.nextUrl : ''https://api.affinity.co'' + value.pagination.nextUrl)'
+    output: {id: number, type: text, content: record, creator: record, mentions: list, createdAt: text, updatedAt: text}
+  list_reminders:
+    label: List reminders
+    description: The reminders you may see, or those a filter keeps; every page.
+    method: GET
+    path: /v2/reminders
+    inputs:
+    - {name: filter, label: 'A filter, in Affinity''s filter language (see its reference: Filtering)'}
+    query: {filter: '{{ input.filter }}', limit: '100'}
+    items: value.data
+    next: 'value.pagination.nextUrl == null || value.pagination.nextUrl == '''' ? null : (value.pagination.nextUrl.startsWith(''http'') ? value.pagination.nextUrl : ''https://api.affinity.co'' + value.pagination.nextUrl)'
+    output: {id: number, type: text, content: text, dueDate: text, creator: record, owner: record, company: record, person: record, opportunity: record, createdAt: text, updatedAt: text}
+  create_reminder:
+    label: Add a reminder
+    description: A reminder for a user, due at a time, on a company, a person or an opportunity.
+    write: true
+    method: POST
+    path: /v2/reminders
+    inputs:
+    - {name: owner_id, label: Whose reminder it is (a user's person id), required: true, kind: number}
+    - {name: due_date, label: 'Due (such as 2026-12-01T09:00:00Z)', required: true}
+    - {name: entity_type, label: 'What it is on: company, person or opportunity', required: true}
+    - {name: entity_id, label: Its id, required: true, kind: number}
+    - {name: content, label: What to be reminded of}
+    send:
+      type: one-time
+      dueDate: '{{ input.due_date }}'
+      owner: {id: '{{ input.owner_id }}'}
+      entity: {type: '{{ input.entity_type }}', id: '{{ input.entity_id }}'}
+      content: '{{ input.content }}'
+    output: {id: number, type: text, content: text, dueDate: text, creator: record, owner: record, company: record, person: record, opportunity: record, createdAt: text, updatedAt: text}
+triggers:
+  new_list_entry:
+    label: A new row on a list
+    description: Each company, person or opportunity put on a list (a new deal in a pipeline), asked for every few
+      minutes.
+    inputs:
+    - {name: list_id, label: The list's id (see List lists), required: true}
+    poll:
+      action: list_list_entries
+      input: {list_id: '{{ input.list_id }}'}
+      id: string(item.id)
+      every: 5m

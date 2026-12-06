@@ -26,6 +26,8 @@ pub(crate) struct Asked<'a> {
     pub model: &'a str,
     pub max_tokens: u64,
     pub temperature: Option<f64>,
+    /// How the service is told about thinking, when it refused the usual way (`crate::ai::refused_thinking`).
+    pub thinking: Option<&'a str>,
     pub conversation: &'a [Json],
     pub tools: &'a [ToolSpec],
     /// No tool may be called this time: the model is to answer.
@@ -71,6 +73,9 @@ pub(crate) fn request(a: &Asked<'_>) -> Result<HttpRequest, String> {
     fields.insert("max_tokens".to_owned(), Value::from_json(&json!(a.max_tokens)));
     if let Some(t) = a.temperature {
         fields.insert("temperature".to_owned(), Value::from_json(&json!(t)));
+    }
+    if let Some(mode) = a.thinking {
+        fields.insert("thinking".to_owned(), Value::text(mode));
     }
     // The ai step's request, its one message replaced by the conversation below.
     fields.insert("prompt".to_owned(), Value::text("."));
@@ -148,7 +153,14 @@ fn to_chat(conversation: &[Json]) -> Vec<Json> {
                     "tool_call_id": m.get("tool_call_id").cloned().unwrap_or(Json::Null),
                     "content": m.get("content").cloned().unwrap_or(Json::Null),
                 }),
-                other => json!({ "role": other, "content": m.get("content").cloned().unwrap_or(Json::Null) }),
+                other => {
+                    let mut out = json!({ "role": other, "content": m.get("content").cloned().unwrap_or(Json::Null) });
+                    // The run's input, marked to be given its files (crate::ai_media::fill_marked).
+                    if m.get(crate::ai_media::MARK).is_some() {
+                        put(&mut out, crate::ai_media::MARK, Json::Bool(true));
+                    }
+                    out
+                }
             }
         })
         .collect()
@@ -205,7 +217,13 @@ fn to_messages(conversation: &[Json]) -> (Vec<String>, Vec<Json>) {
                 }
                 user_block(&mut turns, block);
             }
-            _ => user_block(&mut turns, json!({ "type": "text", "text": text_of(m) })),
+            _ => {
+                let mut block = json!({ "type": "text", "text": text_of(m) });
+                if m.get(crate::ai_media::MARK).is_some() {
+                    put(&mut block, crate::ai_media::MARK, Json::Bool(true));
+                }
+                user_block(&mut turns, block);
+            }
         }
     }
     (system, turns)
@@ -409,6 +427,7 @@ mod tests {
             model: "",
             max_tokens: 300,
             temperature: Some(0.0),
+            thinking: None,
             conversation: &conversation,
             tools: &tools,
             answer_now: false,
@@ -445,6 +464,7 @@ mod tests {
             model: "big-2",
             max_tokens: 300,
             temperature: None,
+            thinking: None,
             conversation: &conversation,
             tools: &tools,
             answer_now: true,

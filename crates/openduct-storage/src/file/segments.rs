@@ -587,6 +587,20 @@ impl FilePartition {
         Ok(())
     }
 
+    /// As [`Self::move_start`], for a DeleteRecords on a single broker's store: when the records taken away reach into
+    /// the segment being written to, that segment is closed first, so they leave the disk too - at once when nothing
+    /// after them is left, else when a later delete passes that segment's end - instead of staying until it fills or
+    /// spans `segment.ms`. The next segment starts where the log ends, so its offsets go on across a restart. (A
+    /// cluster's copies roll only when their leader says, so they keep [`Self::move_start`]'s way.)
+    pub(super) fn forget_before(&mut self, start: i64) -> Result<(), StoreError> {
+        let start = start.min(self.index.next_offset);
+        if start > self.index.log_start && self.active.as_ref().is_some_and(|a| a.size > 0 && start > a.base)
+        {
+            self.start_segment()?;
+        }
+        self.move_start(start)
+    }
+
     pub(super) fn enforce_retention(&mut self, cutoff: i64) -> Result<usize, StoreError> {
         let active = self.active.as_ref().map(|a| a.base);
         let expired: Vec<i64> = self

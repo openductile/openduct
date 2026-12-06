@@ -1,0 +1,75 @@
+format: 2
+name: Resize uploaded images with Cloudinary and list them in Airtable
+description: >-
+  Each picture uploaded to your Cloudinary account - a product photo, a property shot, a team picture - gets a row in
+  an Airtable table at once: its name, folder, size and the date, the original's address, and the address of a copy
+  resized to 800 pixels wide with automatic quality, ready for a shop, a newsletter or a catalogue. Cloudinary makes
+  the copy the first time the address is opened; nothing is uploaded twice. Only images are listed, and only from the
+  folders you name when you name some. What a notification says is not taken on trust: the picture is read back from
+  Cloudinary by its id before its row is written. Nothing is sent to a model. Needs: a Cloudinary credential called
+  cloudinary (with this workflow's address and its ?token= added as a notification address in Cloudinary's settings,
+  or with Add a notification address), and an Airtable credential called airtable.
+category: Operations
+trigger:
+  # Left empty here: each workflow made from the template is given a token of its own, sent as ?token= in the address.
+  webhook: { token: "" }
+# What a test runs on: an upload notification as Cloudinary sends it.
+sample:
+  notification_type: upload
+  timestamp: "2026-12-04T09:00:02+00:00"
+  request_id: 799dd5d7c1d5a8d1f29da4cbd0a7f1b2
+  asset_id: be52027d24d3349b0e105c38f00ec597
+  public_id: "products/oak-table"
+  version: 1796380000
+  width: 1600
+  height: 1200
+  format: jpg
+  resource_type: image
+  created_at: "2026-12-04T09:00:00Z"
+  bytes: 284113
+  type: upload
+  asset_folder: products
+  display_name: oak-table
+  original_filename: oak-table-photo
+  secure_url: "https://res.cloudinary.com/harbour-shop/image/upload/v1796380000/products/oak-table.jpg"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the cloud's name, the width, the folders to list (empty for all), and the Airtable
+      # base (app..., in its address) and table.
+      cloud_name: '{{ "harbour-shop" }}'
+      width: '{{ 800 }}'
+      folders: '{{ ["products"] }}'
+      base_id: '{{ "appX1y2Z3a4B5c6D7" }}'
+      table: '{{ "Images" }}'
+  - name: wanted
+    where: >-
+      {{ And(value.notification_type = "upload", value.resource_type = "image",
+      Or(CountRows(steps.settings.folders) = 0, Coalesce(value.asset_folder, "") in steps.settings.folders)) }}
+  # Read back from Cloudinary: an unsigned notification is not trusted on its own.
+  - name: image
+    cloudinary: { action: get_asset, credential: cloudinary, public_id: "{{ value.public_id }}", resource_type: image }
+    retry: { attempts: 3, wait: 30s }
+  # Each step does one job: this one writes the resized copy's address.
+  - name: resized
+    set:
+      url: >-
+        {{ "https://res.cloudinary.com/" & steps.settings.cloud_name & "/image/upload/w_" & steps.settings.width &
+        ",c_limit,q_auto/" & steps.image.public_id & "." & steps.image.format }}
+  - name: listed
+    airtable:
+      action: add_record
+      credential: airtable
+      base_id: "{{ steps.settings.base_id }}"
+      table: "{{ steps.settings.table }}"
+      fields:
+        Name: '{{ Coalesce(steps.image.display_name, steps.image.public_id) }}'
+        Folder: '{{ Coalesce(steps.image.asset_folder, "") }}'
+        Public id: "{{ steps.image.public_id }}"
+        Resized: "{{ steps.resized.url }}"
+        Original: "{{ steps.image.secure_url }}"
+        Width: "{{ steps.image.width }}"
+        Height: "{{ steps.image.height }}"
+        Size KB: "{{ Round(steps.image.bytes / 1024, 0) }}"
+        Uploaded: "{{ steps.image.created_at }}"
+    retry: { attempts: 3, wait: 30s }

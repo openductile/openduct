@@ -1,0 +1,83 @@
+format: 2
+name: Each new blog post read aloud with ElevenLabs and the audio added to the post
+description: >-
+  When a post is published on your WordPress site, its title and text are read aloud in the voice you chose with
+  ElevenLabs, the MP3 is added to the site's media library (named after the post's address, such as
+  winter-opening-hours-read-aloud.mp3), and an audio player is put at the top of the post, so readers can listen on
+  the way to work. A post that already has the player is left as it is. A very long post is read up to the voice
+  model's limit (about 9,500 characters, a little over 20 minutes of reading), ending at a full sentence. Only the
+  post's own title and text go to ElevenLabs, nothing else, and nothing is sent to a model. Needs: a WordPress
+  credential called wordpress (a user who may edit posts and upload media), and an ElevenLabs credential called
+  elevenlabs.
+category: AI
+trigger:
+  wordpress: { when: new_post, credential: wordpress }
+# What a test runs on: a post as the trigger gives it.
+sample:
+  id: 42
+  title: Winter opening hours
+  excerpt: "<p>From 14 December the shop opens 10:00 to 16:00.</p>\n"
+  url: https://blog.example.com/2026/12/winter-opening-hours/
+  published_at: "2026-12-03T09:30:00Z"
+  categories: [4]
+  tags: [12]
+  image: null
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the voice (Voices → ID in ElevenLabs), its model, and the most characters read.
+      voice_id: '{{ "JBFqnCBsd6RMkjVDRZzb" }}'
+      model_id: '{{ "eleven_multilingual_v2" }}'
+      most: '{{ 9500 }}'
+      player_heading: '{{ "Listen to this post" }}'
+  - name: post
+    wordpress: { action: get_post, credential: wordpress, post_id: "{{ value.id }}", context: edit }
+    retry: { attempts: 3, wait: 30s }
+  - name: written
+    set:
+      content: '{{ Coalesce(steps.post.content.raw, steps.post.content.rendered, "") }}'
+      title: '{{ htmldecode(Coalesce(steps.post.title.raw, steps.post.title.rendered, value.title)) }}'
+      slug: '{{ Coalesce(steps.post.slug, "post-" & value.id) }}'
+  # The player this workflow puts in carries the class read-aloud: a post that has it is not read again.
+  - where: '{{ Not(IsMatch(steps.written.content, "read-aloud")) }}'
+  - name: plain
+    set:
+      text: >-
+        {{ Trim(regex_replace(regex_replace(htmldecode(regex_replace(regex_replace(steps.written.content, "(?s)<!--.*?-->", " "),
+        "<[^>]+>", " ")), "\s+", " "), " ([.,;:!?])", "$1")) }}
+  - where: '{{ Len(steps.plain.text) > 0 }}'
+  - name: spoken
+    set:
+      # The title, then the text, cut at the last full sentence before the limit.
+      text: >-
+        {{ If(Len(steps.written.title & ". " & steps.plain.text) <= steps.settings.most,
+        steps.written.title & ". " & steps.plain.text,
+        Coalesce(regex_extract(Left(steps.written.title & ". " & steps.plain.text, steps.settings.most), "(?s)^(.*[.!?])", 1),
+        Left(steps.written.title & ". " & steps.plain.text, steps.settings.most))) }}
+  - name: audio
+    elevenlabs:
+      action: text_to_speech
+      credential: elevenlabs
+      voice_id: "{{ steps.settings.voice_id }}"
+      model_id: "{{ steps.settings.model_id }}"
+      text: "{{ steps.spoken.text }}"
+    retry: { attempts: 3, wait: 1m }
+  - name: media
+    wordpress:
+      action: upload_media
+      credential: wordpress
+      file: "{{ steps.audio }}"
+      name: '{{ steps.written.slug & "-read-aloud.mp3" }}'
+      alt_text: '{{ steps.settings.player_heading & ": " & steps.written.title }}'
+    retry: { attempts: 3, wait: 30s }
+  - name: with_player
+    wordpress:
+      action: update_post
+      credential: wordpress
+      post_id: "{{ value.id }}"
+      content: >-
+        {{ "<!-- wp:audio {""id"":" & steps.media.id & ",""className"":""read-aloud""} -->" & Char(10) &
+        "<figure class=""wp-block-audio read-aloud""><audio controls src=""" & steps.media.source_url & """></audio>" &
+        "<figcaption class=""wp-element-caption"">" & htmlencode(steps.settings.player_heading) & "</figcaption></figure>" & Char(10) &
+        "<!-- /wp:audio -->" & Char(10) & Char(10) & steps.written.content }}
+    retry: { attempts: 3, wait: 30s }

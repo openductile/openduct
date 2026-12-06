@@ -1,0 +1,83 @@
+format: 2
+name: Each new long YouTube video clipped into shorts with OpusClip, saved to Google Drive
+description: >-
+  Every morning your YouTube channel's feed is read, and each long video published since the morning before (up to
+  three a day; Shorts are passed by) is sent to OpusClip, which picks its strongest moments and makes short portrait
+  clips with captions. When OpusClip says they are ready - usually within the hour - each clip is downloaded and
+  saved in a Google Drive folder, under a name that tells the day and the video it came from
+  (2026-12-04-tiling-a-bathroom-floor-1.mp4), so they are ready to post wherever you want. A video OpusClip
+  has not finished within a day is left out, and the others go on. The clips stay in Drive; only their names and
+  links travel between the steps. Nothing is sent to a model by the workflow (OpusClip's own AI picks the moments).
+  Needs: an OpusClip credential called opusclip (an API key, from a paid plan) and a Google Drive credential called
+  google_drive.
+category: Marketing
+trigger:
+  schedule: { every: day, at: "07:00", timezone: Europe/London }
+sample:
+  scheduled_at: "2026-12-05T07:00:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: your channel's feed (its id is in the channel's address), the Drive folder the clips
+      # go in (its id, the end of its address), how long the clips are (0-30, 30-60, 60-90 or 90-180 seconds), and
+      # how many clips of each video to keep.
+      channel_feed: '{{ "https://www.youtube.com/feeds/videos.xml?channel_id=UC0000000000000000000000" }}'
+      folder_id: '{{ "1AbCdEfGhIjKlMnOpQrStUvWxYz012345" }}'
+      clip_length: '{{ "30-60" }}'
+      clips_kept: '{{ 8 }}'
+  - name: feed
+    web: { action: feed, url: "{{ steps.settings.channel_feed }}", max_items: 15 }
+    retry: { attempts: 3, wait: 30s }
+  # Long videos published in the last day; Shorts' links say /shorts/.
+  - name: new
+    set:
+      videos: >-
+        {{ FirstN(Filter(Coalesce(steps.feed.items, []) As v, And(Not(IsBlank(v.link)), Not(IsMatch(v.link, ".*/shorts/.*")),
+        diff_time(Now(), v.date, "hours") <= 24)), 3) }}
+  - where: '{{ CountRows(steps.new.videos) > 0 }}'
+  - name: each_video
+    for_each:
+      items: '{{ steps.new.videos }}'
+      steps:
+        - name: slug
+          set:
+            text: '{{ Left(Substitute(Trim(regex_replace(Lower(item.title), "[^a-z0-9]+", " ")), " ", "-"), 60) }}'
+        - name: clip
+          opusclip:
+            action: create_project
+            credential: opusclip
+            video_url: '{{ item.link }}'
+            title: '{{ item.title }}'
+            clip_length: '{{ steps.settings.clip_length }}'
+            shape: portrait
+            # OpusClip calls this one-time address when the clips are ready (or have failed).
+            notify_url: '{{ links.ready }}'
+          retry: { attempts: 3, wait: 30s }
+        - name: ready
+          wait: { webhook: true, timeout: 1d, on_timeout: continue }
+        - name: done
+          if:
+            when: '{{ Not(steps.ready.timed_out = true) }}'
+            then:
+              - name: clips
+                opusclip: { action: list_clips, credential: opusclip, project_id: '{{ steps.clip.id }}' }
+                retry: { attempts: 3, wait: 30s }
+              - name: each_clip
+                for_each:
+                  items: '{{ FirstN(Filter(Coalesce(steps.clips, []) As c, Not(IsBlank(c.uriForExport))), steps.settings.clips_kept) }}'
+                  steps:
+                    - name: download
+                      http:
+                        url: '{{ item.uriForExport }}'
+                        response: file
+                        fail_on_status: true
+                        sample: "a short video"
+                      retry: { attempts: 3, wait: 30s }
+                    - name: save
+                      google_drive:
+                        action: upload_file
+                        credential: google_drive
+                        file: '{{ steps.download.body }}'
+                        name: '{{ format_time(Now(), "%Y-%m-%d") & "-" & steps.slug.text & "-" & (index + 1) & ".mp4" }}'
+                        folder_id: '{{ steps.settings.folder_id }}'
+                      retry: { attempts: 3, wait: 30s }

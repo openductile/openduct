@@ -1,0 +1,108 @@
+format: 2
+name: Turn last month's Kimai hours into a draft Xero invoice per customer
+description: >-
+  On the 1st of each month, every billable timesheet up to the end of last month in Kimai that is not yet exported is
+  added up by customer and project, and each customer gets one draft invoice in Xero: a line per project with its
+  hours, its dates and its amount (Kimai's own rates, to the cent), the month as the reference, in the customer's
+  currency. The customer is found in Xero by its company name - or added. Once its invoice is made, each timesheet is
+  marked exported in Kimai, so it is locked and never billed twice; hours whose invoice could not be made stay open
+  and are billed the next month. You check and send the drafts in Xero. Nothing is sent to a model. Needs: a Kimai
+  credential called kimai (a token whose user may see everyone's timesheets and export them) and a Xero sign-in called
+  xero.
+category: Finance
+trigger:
+  schedule: { every: month, on: [1], at: "06:00", timezone: Europe/Berlin }
+# What a test runs on: an event as this trigger gives it.
+sample:
+  scheduled_at: "2026-12-01T05:00:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: your Kimai's time zone, Xero's sales account, and days to pay.
+      timezone: '{{ "Europe/Berlin" }}'
+      account_code: '{{ "200" }}'
+      days_to_pay: "{{ 14 }}"
+  # Up to the end of last month, as Kimai's local time (the day before the 1st is its last day), and a year back
+  # for hours not billed before.
+  - name: month
+    set:
+      begin: '{{ format_time(add_time(parse_time(scheduled_at), -366, "days"), "%Y-%m-01T00:00:00", steps.settings.timezone) }}'
+      end: '{{ format_time(add_time(parse_time(scheduled_at), -1, "days"), "%Y-%m-%dT23:59:59", steps.settings.timezone) }}'
+      reference: '{{ "Kimai to " & format_time(add_time(parse_time(scheduled_at), -1, "days"), "%Y-%m", steps.settings.timezone) }}'
+      today: '{{ format_time(parse_time(scheduled_at), "%Y-%m-%d", steps.settings.timezone) }}'
+      due: '{{ format_time(add_time(parse_time(scheduled_at), steps.settings.days_to_pay, "days"), "%Y-%m-%d", steps.settings.timezone) }}'
+  - name: timesheets
+    kimai:
+      action: list_timesheets
+      credential: kimai
+      begin: "{{ steps.month.begin }}"
+      end: "{{ steps.month.end }}"
+      everyone: true
+      billable: true
+      exported: false
+    retry: { attempts: 3, wait: 30s }
+  # Only finished entries (a running one has no end yet) with a customer.
+  - name: done
+    set:
+      entries: >-
+        {{ Filter(Coalesce(steps.timesheets, []) As t, And(Not(IsBlank(t.end)), Not(IsBlank(t.project.customer.id)),
+        Coalesce(t.duration, 0) > 0)) }}
+      customers: "{{ Distinct(ForAll(Filter(Coalesce(steps.timesheets, []) As t, And(Not(IsBlank(t.end)), Not(IsBlank(t.project.customer.id)), Coalesce(t.duration, 0) > 0)) As t, t.project.customer.id)) }}"
+  - where: "{{ CountRows(steps.done.customers) > 0 }}"
+  - name: per_customer
+    for_each:
+      items: "{{ steps.done.customers }}"
+      steps:
+        - name: theirs
+          set:
+            entries: "{{ Filter(steps.done.entries As t, t.project.customer.id = item) }}"
+            customer: "{{ First(Filter(steps.done.entries As t, t.project.customer.id = item)).project.customer }}"
+        # One line per project: its hours, first and last day, and the sum of Kimai's amounts.
+        - name: bill
+          set:
+            name: '{{ Trim(Coalesce(steps.theirs.customer.company, steps.theirs.customer.name)) }}'
+            lines: >-
+              {{ ForAll(Distinct(ForAll(steps.theirs.entries As t, t.project.id)) As p,
+              With({ mine: Filter(steps.theirs.entries As t, t.project.id = p) },
+              { Description: First(mine).project.name & ": " & Text(Sum(mine, duration) / 3600, "0.00") & " hours, " &
+                Left(First(Sort(mine, begin)).begin, 10) & " to " & Left(First(Sort(mine, begin, "desc")).begin, 10),
+                Quantity: 1, UnitAmount: round(Sum(mine, rate), 2), AccountCode: steps.settings.account_code })) }}
+        - name: found
+          xero: { action: find_contacts, credential: xero, search: "{{ steps.bill.name }}" }
+          retry: { attempts: 3, wait: 30s }
+        - name: same_name
+          set:
+            contact: '{{ First(Filter(Coalesce(steps.found, []), Lower(Name) = Lower(steps.bill.name))) }}'
+        - name: new_contact
+          if:
+            when: "{{ IsBlank(steps.same_name.contact) }}"
+            then:
+              - name: added
+                xero: { action: add_contact, credential: xero, name: "{{ steps.bill.name }}" }
+                retry: { attempts: 3, wait: 30s }
+        - name: invoice
+          xero:
+            action: create_invoice
+            credential: xero
+            contact_id: "{{ Coalesce(steps.same_name.contact.ContactID, steps.added.ContactID) }}"
+            lines: "{{ steps.bill.lines }}"
+            date: "{{ steps.month.today }}"
+            due_date: "{{ steps.month.due }}"
+            reference: "{{ steps.month.reference }}"
+            currency: '{{ Coalesce(steps.theirs.customer.currency, "") }}'
+            status: DRAFT
+          retry: { attempts: 3, wait: 30s }
+          # An invoice Xero refuses: this customer's hours stay open for next month, the others go on.
+          on_error: continue
+        # Invoiced: each of the customer's timesheets is marked exported, and so locked in Kimai.
+        - name: invoiced
+          if:
+            when: "{{ Not(IsBlank(steps.invoice.InvoiceID)) }}"
+            then:
+              - name: lock
+                for_each:
+                  items: "{{ steps.theirs.entries }}"
+                  steps:
+                    - name: exported
+                      kimai: { action: toggle_exported, credential: kimai, timesheet_id: "{{ item.id }}" }
+                      retry: { attempts: 3, wait: 30s }

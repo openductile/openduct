@@ -1,0 +1,93 @@
+format: 2
+name: Facebook page comments that leave a phone number or email, turned into leads
+description: >-
+  Every 15 minutes the comments on your Facebook page's recent posts are read, and the ones where someone left an
+  email address or a phone number - "interested, call me on ...", "send the price list to ..." - are followed up the
+  same day: one with an email becomes a HubSpot contact with the comment as a note and the post it answered; one with
+  only a phone number goes to your sales channel in Slack to call. The
+  commenter is answered under their comment that someone will be in touch, and is asked to delete their details
+  from the public post. Each comment is taken once. Nothing is sent to a model. Needs: a Facebook credential called
+  facebook (a page token with pages_read_engagement and pages_read_user_content), a HubSpot credential called
+  hubspot, and a Slack credential called slack.
+category: Sales
+trigger:
+  schedule: { every: 15m }
+sample:
+  scheduled_at: "2026-12-04T09:15:00Z"
+steps:
+  - name: settings
+    set:
+      # Change this to your own: the page's id (Page settings, Page transparency).
+      page: '{{ "104857600000001" }}'
+  - name: seen
+    javascript:
+      state: true
+      code: |
+        return { ids: (state && state.ids) || [] };
+  - name: posts
+    facebook:
+      action: read
+      credential: facebook
+      path: '{{ steps.settings.page & "/posts" }}'
+      fields: "id,message,permalink_url,comments.limit(50){id,message,from,created_time}"
+    retry: { attempts: 3, wait: 1m }
+  - name: comments
+    set:
+      list: >-
+        {{ Filter(Flatten(ForAll(Coalesce(steps.posts.data, []) As p,
+        ForAll(Coalesce(p.comments.data, []) As c, Patch(c, { post: Coalesce(p.permalink_url, ""), post_text: Left(Coalesce(p.message, ""), 120) })))),
+        Not(id in steps.seen.ids)) }}
+  - name: with_details
+    set:
+      list: >-
+        {{ Filter(ForAll(steps.comments.list As c, Patch(c, {
+        email: Lower(Coalesce(regex_extract(c.message, "[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+[.][A-Za-z]{2,}", 0), "")),
+        phone: regex_replace(Coalesce(regex_extract(c.message, "[+]?[0-9][0-9 ()-]{7,}[0-9]", 0), ""), "[^0-9+]", "") })),
+        Or(Not(IsBlank(email)), Len(phone) >= 8)) }}
+  - name: leads
+    for_each:
+      items: "{{ steps.with_details.list }}"
+      steps:
+        - name: by_email
+          if:
+            when: "{{ Not(IsBlank(item.email)) }}"
+            then:
+              - name: contact
+                hubspot:
+                  action: upsert_contact
+                  credential: hubspot
+                  email: "{{ item.email }}"
+                  firstname: '{{ First(Split(Coalesce(item.from.name, ""), " ")) }}'
+                  lastname: '{{ Trim(Mid(Coalesce(item.from.name, ""), Len(First(Split(Coalesce(item.from.name, ""), " "))) + 1, 200)) }}'
+                  phone: "{{ item.phone }}"
+                retry: { attempts: 3, wait: 30s }
+              - name: note
+                hubspot:
+                  action: add_contact_note
+                  credential: hubspot
+                  contact_id: "{{ steps.contact.id }}"
+                  body: '{{ "Facebook comment: " & item.message & Char(10) & "On the post: " & item.post_text & " " & item.post }}'
+                retry: { attempts: 3, wait: 30s }
+            # HubSpot needs an email for a contact: a phone number alone goes to sales to call.
+            else:
+              - table: { name: phone_leads, action: insert, row: { name: "{{ item.from.name }}", phone: "{{ item.phone }}", comment: "{{ item.message }}", post: "{{ item.post }}", at: "{{ Now() }}" } }
+              - slack:
+                  action: send
+                  credential: slack
+                  channel: "#sales"
+                  text: '{{ ":telephone_receiver: " & Coalesce(item.from.name, "Someone") & " left a number on Facebook - " & item.phone & Char(10) & "> " & item.message & Char(10) & item.post }}'
+                retry: { attempts: 3, wait: 15s }
+        - name: answered
+          facebook:
+            action: reply_to_comment
+            credential: facebook
+            comment_id: "{{ item.id }}"
+            message: Thank you! Someone from our team will be in touch shortly. You may want to delete your contact details from this public comment now.
+          retry: { attempts: 3, wait: 30s }
+          on_error: continue
+  - name: remember
+    javascript:
+      state: true
+      code: |
+        state.ids = [...(state.ids || []), ...(steps.comments.list || []).map((c) => c.id)].slice(-5000);
+        return { leads: (steps.with_details.list || []).length };

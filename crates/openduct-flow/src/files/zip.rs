@@ -97,7 +97,7 @@ impl<'a> Archive<'a> {
     }
 
     /// The entry called `name` (or one whose name differs only in case), unpacked; `None` when there is none.
-    /// The entries' names and the sizes they unpack to, in the archive's order. // storage
+    /// The entries' names and the sizes they unpack to, in the archive's order.
     pub(crate) fn names(&self) -> Vec<(&str, usize)> {
         self.entries.iter().map(|e| (e.name.as_str(), e.size)).collect()
     }
@@ -157,21 +157,32 @@ impl<'a> Archive<'a> {
 
 /// An archive of these entries, each deflated.
 pub(crate) fn write(entries: &[(&str, Vec<u8>)]) -> Result<Vec<u8>, String> {
+    write_storing(entries, 0)
+}
+
+/// An archive of these entries, the first `stored` of them kept as they are (an OpenDocument file's `mimetype`
+/// must be), the rest deflated.
+pub(crate) fn write_storing(entries: &[(&str, Vec<u8>)], stored: usize) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
     let mut directory = Vec::new();
     let small = |n: usize| u32::try_from(n).map_err(|_| "a file too large to write".to_owned());
-    for (name, data) in entries {
-        let mut packer = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
-        packer.write_all(data).map_err(|e| e.to_string())?;
-        let packed = packer.finish().map_err(|e| e.to_string())?;
+    for (i, (name, data)) in entries.iter().enumerate() {
+        let method: u16 = if i < stored { 0 } else { 8 };
+        let packed = if method == 0 {
+            data.clone()
+        } else {
+            let mut packer = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
+            packer.write_all(data).map_err(|e| e.to_string())?;
+            packer.finish().map_err(|e| e.to_string())?
+        };
         let crc = crc32fast::hash(data);
         let offset = small(out.len())?;
         let name_len = u16::try_from(name.len()).map_err(|_| "a name too long".to_owned())?;
-        // Version 2.0, names in UTF-8, deflated, at 1980-01-01 00:00 (so the same rows make the same file).
+        // Version 2.0, names in UTF-8, stored or deflated, at 1980-01-01 00:00 (so the same rows make the same file).
         let common = |into: &mut Vec<u8>| -> Result<(), String> {
             into.extend_from_slice(&20u16.to_le_bytes());
             into.extend_from_slice(&0x0800u16.to_le_bytes());
-            into.extend_from_slice(&8u16.to_le_bytes());
+            into.extend_from_slice(&method.to_le_bytes());
             into.extend_from_slice(&0u16.to_le_bytes());
             into.extend_from_slice(&0x0021u16.to_le_bytes());
             into.extend_from_slice(&crc.to_le_bytes());
@@ -219,6 +230,17 @@ mod tests {
         let archive = Archive::open(&zip).unwrap();
         assert_eq!(archive.read("a.txt").unwrap().unwrap(), b"hello");
         assert_eq!(archive.read("/DIR/B.xml").unwrap().unwrap(), big);
+        // The first kept as it is: its bytes are in the archive, at 30 bytes and its name from the start.
+        let kept = write_storing(
+            &[("mimetype", b"application/x-test".to_vec()), ("b", big.clone())],
+            1,
+        )
+        .unwrap();
+        assert_eq!(&kept[30..38], b"mimetype");
+        assert_eq!(&kept[38..56], b"application/x-test");
+        let archive = Archive::open(&kept).unwrap();
+        assert_eq!(archive.read("mimetype").unwrap().unwrap(), b"application/x-test");
+        assert_eq!(archive.read("b").unwrap().unwrap(), big);
         assert!(archive.read("missing").unwrap().is_none());
         assert!(Archive::open(b"not a zip").is_err());
         let mut damaged = zip.clone();

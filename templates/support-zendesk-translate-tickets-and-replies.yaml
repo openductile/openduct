@@ -1,0 +1,137 @@
+format: 2
+name: Translate Zendesk tickets for your team, and your replies back into the customer's language
+description: >-
+  When a customer writes in a language other than your team's, their message is translated and added to the ticket
+  as an internal note. To answer, an agent writes an internal note starting with /reply in the team's language: it
+  is translated into the customer's language and sent as the public reply, and the note stays for the team. Email
+  addresses, phone numbers and links in a reply are held back from the model and put back after; a customer's
+  message reaches it without them, its greeting or its signature. Needs: a Zendesk credential called zendesk and an
+  AI credential called model.
+category: Support
+trigger:
+  zendesk: { when: updated_ticket, credential: zendesk }
+# What a test runs on: a ticket as the trigger gives it.
+sample:
+  id: 501
+  subject: Rechnungsadresse ändern
+  description: "Hallo,\nwie ändere ich die Adresse auf meinen Rechnungen?\nViele Grüße\nJonas"
+  requester_id: 900
+  status: open
+  updated_at: "2026-12-03T09:12:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the team's language (a two-letter code) and the word that starts a reply to translate.
+      team: '{{ "en" }}'
+      marker: '{{ "/reply" }}'
+  - name: comments
+    zendesk: { action: list_comments, credential: zendesk, ticket_id: "{{ id }}" }
+    retry: { attempts: 3, wait: 30s }
+  # The newest comment decides: a customer's message to translate in, an agent's /reply note to translate out.
+  - name: newest
+    javascript:
+      state: true
+      code: |
+        const s = state || {};
+        const done = s.done || [];
+        const langs = s.langs || {};
+        const c = (steps.comments || []).slice(-1)[0];
+        const marker = steps.settings.marker.toLowerCase();
+        let kind = "none";
+        if (c && !done.includes(c.id)) {
+          if (c.author_id === value.requester_id && c.public) kind = "incoming";
+          else if (!c.public && String(c.body || "").trim().toLowerCase().startsWith(marker)) kind = "reply";
+        }
+        const body = String((c && c.body) || "");
+        let held = [], i = 0;
+        const hold = (t) => t.replace(/https?:\/\/\S+|[\w.+-]+@[\w-]+(\.[\w-]+)+|\+?\d[\d\s().-]{7,}\d/g, (m) => { held.push(m); return "[[" + (++i) + "]]"; });
+        let lines = body.split(/\r?\n/).map((l) => l.trim()).filter((l) => l && !l.startsWith(">"));
+        if (kind === "incoming") {
+          if (lines.length && /^(hi|hello|dear|hey|hallo|bonjour|hola|ciao|olá|hej|guten (tag|morgen)|sehr geehrte)\b/i.test(lines[0])) lines = lines.slice(1);
+          const end = lines.findIndex((l) => /^(regards|best|thanks|thank you|cheers|viele grüße|mit freundlichen|grüße|cordialement|merci|saludos|un saludo|gracias|cordiali saluti|grazie|met vriendelijke|groeten|hälsningar|mvh)\b/i.test(l));
+          if (end > 0) lines = lines.slice(0, end);
+        }
+        const text = kind === "reply" ? hold(body.trim().slice(marker.length).trim()) : lines.join("\n").replace(/[\w.+-]+@[\w-]+(\.[\w-]+)+/g, "[email]").replace(/\+?\d[\d\s().-]{7,}\d/g, "[phone]");
+        return {
+          kind, id: c ? c.id : null, text: text.slice(0, 6000), held, lang: langs[String(value.id)] || "",
+          done_with: c ? [...done, c.id].slice(-3000) : done, langs,
+        };
+  - where: '{{ steps.newest.kind <> "none" }}'
+  - name: translate
+    if:
+      when: '{{ steps.newest.kind = "incoming" }}'
+      then:
+        - name: inward
+          ai:
+            credential: model
+            system: >-
+              {{ "Say which language the customer's message is in (its two-letter code), and translate it into the
+                 language with the code " & steps.settings.team & ". Keep its meaning and tone; keep [email] and [phone] as they are." }}
+            prompt: '{{ "Subject: " & subject & Char(10) & steps.newest.text }}'
+            schema:
+              type: object
+              properties: { language: { type: string, maxLength: 5 }, language_name: { type: string, maxLength: 40 }, translation: { type: string, maxLength: 8000 } }
+              required: [language, translation]
+            temperature: 0
+            max_tokens: 2500
+          retry: { attempts: 2, wait: 30s }
+        - name: foreign
+          if:
+            when: '{{ And(Not(IsBlank(steps.inward.json.language)), Lower(Left(steps.inward.json.language, 2)) <> Lower(steps.settings.team)) }}'
+            then:
+              - name: note_in
+                zendesk:
+                  action: answer_ticket
+                  credential: zendesk
+                  ticket_id: "{{ id }}"
+                  public: false
+                  text: >-
+                    {{ "Translated from " & Coalesce(steps.inward.json.language_name, steps.inward.json.language) & " by a model:" & Char(10) & Char(10) &
+                       steps.inward.json.translation & Char(10) & Char(10) & "To answer in their language, write a note starting with " &
+                       steps.settings.marker & " - without their name; a greeting is added." }}
+                retry: { attempts: 3, wait: 30s }
+      else:
+        - name: outward
+          ai:
+            credential: model
+            system: >-
+              {{ "Translate a support agent's reply into the language with the code " &
+                 If(IsBlank(steps.newest.lang), "the customer used (from the subject)", steps.newest.lang) &
+                 ". Start with a short friendly greeting in that language, without a name. Keep the meaning, tone and
+                 formatting; keep every [[n]] exactly as it is." }}
+            prompt: '{{ If(IsBlank(steps.newest.lang), "Subject: " & subject & Char(10), "") & steps.newest.text }}'
+            schema:
+              type: object
+              properties: { reply: { type: string, maxLength: 8000 } }
+              required: [reply]
+            temperature: 0
+            max_tokens: 2500
+          retry: { attempts: 2, wait: 30s }
+        - name: restored
+          javascript: |
+            const held = steps.newest.held;
+            const out = String(((steps.outward.json || {}).reply) || "");
+            const kept = held.every((_, i) => out.includes("[[" + (i + 1) + "]]"));
+            return { ok: out.trim().length > 0 && kept, text: out.replace(/\[\[(\d+)\]\]/g, (m, n) => held[Number(n) - 1] || m) };
+        - name: send
+          if:
+            when: "{{ steps.restored.ok }}"
+            then:
+              - name: reply_out
+                zendesk: { action: answer_ticket, credential: zendesk, ticket_id: "{{ id }}", public: true, text: "{{ steps.restored.text }}" }
+                retry: { attempts: 3, wait: 30s }
+            else:
+              - name: not_sent
+                zendesk: { action: answer_ticket, credential: zendesk, ticket_id: "{{ id }}", public: false, text: "The reply was not translated well enough to send (an address, number or link went missing) - please send it yourself." }
+  # Each ticket's language, so replies go back in it; the 2,000 newest kept.
+  - name: langs
+    javascript: |
+      const l = { ...steps.newest.langs };
+      const found = ((steps.inward || {}).json || {}).language;
+      if (found) { delete l[String(value.id)]; l[String(value.id)] = String(found).slice(0, 2).toLowerCase(); }
+      const keys = Object.keys(l);
+      for (const k of keys.slice(0, Math.max(0, keys.length - 2000))) delete l[k];
+      return l;
+  - name: remember
+    state:
+      set: { done: "{{ steps.newest.done_with }}", langs: "{{ steps.langs }}" }

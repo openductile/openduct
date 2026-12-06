@@ -1,0 +1,55 @@
+format: 2
+name: Each change in a Hasura table sent on to Slack as it happens
+description: >-
+  For a team whose app runs on Hasura: each row added, changed or deleted in a table you choose - orders, sign-ups,
+  refunds - is posted to a Slack channel the moment it happens: which table, what happened, the row's id, who did it
+  (the Hasura role), and for a change, which columns changed from what to what. Values of columns that look personal
+  or secret (email, phone, address, password, token) are not shown, only that they changed. Changes that touch only
+  the columns you list as noise (such as updated_at) post nothing. Nothing is sent to a model. Needs: a Hasura
+  credential called hasura (its admin secret; the trigger adds the event trigger itself), and a Slack credential
+  called slack.
+category: Engineering
+trigger:
+  hasura: { when: change, credential: hasura, table: orders, operations: "insert, update, delete" }
+# What a test runs on: a delivery as the trigger gives it.
+sample:
+  id: 85558393-c75d-4d2f-9c15-e80591b83894
+  created_at: "2026-12-04T10:00:00.123456Z"
+  trigger: { name: openduct_orders }
+  table: { schema: public, name: orders }
+  event:
+    op: UPDATE
+    session_variables: { x-hasura-role: staff, x-hasura-user-id: "17" }
+    data:
+      old: { id: 5012, total: 240.5, status: paid, customer_email: ana@shop.example, updated_at: "2026-12-04T09:00:00Z" }
+      new: { id: 5012, total: 240.5, status: shipped, customer_email: ana@shop.example, updated_at: "2026-12-04T10:00:00Z" }
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the channel, and the columns whose changes alone are not worth a message.
+      channel: '{{ "#orders-live" }}'
+      noise: '{{ ["updated_at", "last_seen_at"] }}'
+  - name: change
+    set:
+      row: '{{ If(event.op = "DELETE", event.data.old, event.data.new) }}'
+      changed: >-
+        {{ If(event.op <> "UPDATE", [],
+        Filter(keys(Coalesce(event.data.new, {})), And(Not(Value in steps.settings.noise),
+        Text(get(Coalesce(event.data.old, {}), Value, "")) <> Text(get(event.data.new, Value, ""))))) }}
+  - where: '{{ Or(event.op <> "UPDATE", CountRows(steps.change.changed) > 0) }}'
+  - name: posted
+    slack:
+      action: send
+      credential: slack
+      channel: "{{ steps.settings.channel }}"
+      text: >-
+        {{ Switch(event.op, "INSERT", "New row in ", "DELETE", "Deleted from ", "MANUAL", "Sent by hand from ", "Changed in ") &
+        "*" & table.schema & "." & table.name & "*" &
+        If(IsBlank(get(Coalesce(steps.change.row, {}), "id", Blank())), "", " - id " & Text(get(steps.change.row, "id", ""))) &
+        If(IsBlank(get(Coalesce(event.session_variables, {}), "x-hasura-role", Blank())), "", " by " & get(event.session_variables, "x-hasura-role", "")) &
+        ", " & format_time(parse_time(created_at), "%H:%M:%S UTC") &
+        If(event.op <> "UPDATE", "",
+          Char(10) & Concat(steps.change.changed As c, "- " & c & ": " &
+          If(IsMatch(Lower(c), ".*(email|phone|address|password|token|secret|iban|card).*"), "changed (not shown)",
+          Left(Text(get(event.data.old, c, "empty")), 60) & " -> " & Left(Text(get(event.data.new, c, "empty")), 60)), Char(10))) }}
+    retry: { attempts: 3, wait: 30s }

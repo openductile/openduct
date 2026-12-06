@@ -1,0 +1,60 @@
+format: 2
+name: Reply by DM to Instagram comments that ask for the price
+description: >-
+  When someone comments on one of your Instagram posts or reels asking what something costs - "price?", "how much
+  is the oak table?", "what does it cost" - they get a direct message from your account at once with the price and
+  a link to buy, and their comment gets a short public answer so others see they were helped. Each post can have its
+  own price text; others get your general one. Other comments, replies inside a thread and your own comments are left
+  alone. Instagram allows one such private reply per comment, within seven days of it. Nothing is sent to a model.
+  Needs: an Instagram credential called instagram (a system user's token for the account, your app's secret and the
+  comments webhook pointed at this workflow).
+category: Marketing
+trigger:
+  instagram: { when: new_comment, credential: instagram }
+# What a test runs on: a comment as the trigger gives it.
+sample:
+  comment_id: "17900000000000011"
+  text: "How much is the oak table?"
+  from_id: "6243000000000001"
+  username: lena.home.example
+  media_id: "17950000000000021"
+  media_product_type: FEED
+  parent_id: null
+  account_id: "17841400000000001"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the words that ask for a price, a price text for each post (by the post's id) and
+      # the one for the rest, and the public answer.
+      asks_price: '{{ "price|prices|cost|how much|how expensive|preis|precio|prix" }}'
+      prices: >-
+        {{ [
+        {media_id: "17950000000000021", text: "The oak table is 1,290 EUR, made to order in 4 weeks: https://shop.example/oak-table"}
+        ] }}
+      general: '{{ "Thanks for asking! All our prices are here: https://shop.example/prices" }}'
+      public_answer: '{{ "Sent you a message with the price." }}'
+  # The formula picks the comments that ask for a price; the rest stop here.
+  - name: asks
+    where: >-
+      {{ And(regex_match(lower(value.text), steps.settings.asks_price), value.from_id <> value.account_id,
+      IsBlank(value.parent_id)) }}
+  - name: price
+    set:
+      text: >-
+        {{ Coalesce(First(ForAll(Filter(steps.settings.prices, media_id = value.media_id) As p, p.text)),
+        steps.settings.general) }}
+  - name: dm
+    instagram:
+      action: send_private_reply
+      credential: instagram
+      comment_id: "{{ value.comment_id }}"
+      text: "{{ steps.price.text }}"
+    retry: { attempts: 3, wait: 30s }
+  - name: answered
+    instagram:
+      action: reply_to_comment
+      credential: instagram
+      comment_id: "{{ value.comment_id }}"
+      message: "{{ steps.settings.public_answer }}"
+    retry: { attempts: 3, wait: 30s }
+    on_error: continue

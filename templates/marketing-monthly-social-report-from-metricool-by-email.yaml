@@ -1,0 +1,81 @@
+format: 2
+name: A monthly social report across your accounts from Metricool
+description: >-
+  On the 1st of each month you get an e-mail with how your social accounts did the month before: for each network -
+  Instagram, Facebook, Threads, X - how many posts went out, their likes, comments, shares and views added up, and
+  the post people engaged with most, with its link; then the totals across all of them. Numbers come from Metricool,
+  for the brand your credential is for. Each network counts views its own way (impressions on some, views on others), so
+  compare a network with itself month by month rather than with the others. Nothing is sent to a model. Needs: a
+  Metricool credential called metricool (its API is part of the Advanced and Custom plans) and a Gmail sign-in called
+  gmail.
+category: Marketing
+trigger:
+  schedule: { every: month, on: [1], at: "08:00", timezone: Europe/Madrid }
+sample:
+  scheduled_at: "2026-12-01T07:00:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the networks connected to your Metricool brand (facebook, instagram, threads,
+      # twitter), who gets the report, and your time zone.
+      networks: '{{ ["instagram", "facebook", "threads"] }}'
+      to: '{{ "ana@shop.example" }}'
+      timezone: '{{ "Europe/Madrid" }}'
+  - name: last_month
+    set:
+      last_day: '{{ format_time(add_time(parse_time(format_time(Now(), "%Y-%m-01")), -1, "days"), "%Y-%m-%d") }}'
+  - name: period
+    set:
+      first_day: '{{ Left(steps.last_month.last_day, 8) & "01" }}'
+      name: '{{ format_time(parse_time(steps.last_month.last_day & "T12:00:00Z"), "%B %Y") }}'
+  - name: each_network
+    for_each:
+      items: "{{ steps.settings.networks }}"
+      steps:
+        - name: posts
+          metricool:
+            action: list_published_posts
+            credential: metricool
+            network: "{{ item }}"
+            from: '{{ steps.period.first_day & "T00:00:00" }}'
+            to: '{{ steps.last_month.last_day & "T23:59:59" }}'
+            timezone: "{{ steps.settings.timezone }}"
+          retry: { attempts: 3, wait: 30s }
+          on_error: continue
+        - name: sums
+          set:
+            posts: "{{ CountRows(Coalesce(steps.posts, [])) }}"
+            likes: "{{ Sum(ForAll(Coalesce(steps.posts, []) As p, p.likes)) }}"
+            comments: "{{ Sum(ForAll(Coalesce(steps.posts, []) As p, p.comments)) }}"
+            shares: "{{ Sum(ForAll(Coalesce(steps.posts, []) As p, p.shares)) }}"
+            views: "{{ Sum(ForAll(Coalesce(steps.posts, []) As p, p.views)) }}"
+            best: "{{ First(Sort(Coalesce(steps.posts, []), likes + comments + shares, \"desc\")) }}"
+        - name: line
+          set:
+            text: >-
+              {{ Upper(Left(item, 1)) & Mid(item, 2, 20) & ": " &
+                 If(Not(IsBlank(steps.posts.error)), "Metricool did not answer (" & Left(steps.posts.error, 120) & ")",
+                 If(steps.sums.posts = 0, "no posts",
+                 steps.sums.posts & " posts, " & steps.sums.likes & " likes, " & steps.sums.comments & " comments, " &
+                 steps.sums.shares & " shares, " & steps.sums.views & " views" & Char(10) &
+                 "  Most engaging: " & Left(Substitute(steps.sums.best.text, Char(10), " "), 90) & " - " & steps.sums.best.link)) }}
+  - name: totals
+    set:
+      posts: "{{ Sum(ForAll(steps.each_network As n, n.sums.posts)) }}"
+      likes: "{{ Sum(ForAll(steps.each_network As n, n.sums.likes)) }}"
+      comments: "{{ Sum(ForAll(steps.each_network As n, n.sums.comments)) }}"
+      shares: "{{ Sum(ForAll(steps.each_network As n, n.sums.shares)) }}"
+      views: "{{ Sum(ForAll(steps.each_network As n, n.sums.views)) }}"
+  - name: report
+    gmail:
+      action: send_email
+      credential: gmail
+      to: "{{ steps.settings.to }}"
+      subject: '{{ "Your social accounts in " & steps.period.name }}'
+      text: >-
+        {{ "How your social accounts did in " & steps.period.name & ":" & Char(10) & Char(10) &
+           Concat(steps.each_network, line.text, Char(10) & Char(10)) & Char(10) & Char(10) &
+           "All together: " & steps.totals.posts & " posts, " & steps.totals.likes & " likes, " & steps.totals.comments &
+           " comments, " & steps.totals.shares & " shares, " & steps.totals.views & " views." & Char(10) & Char(10) &
+           "From Metricool. Each network counts views its own way: compare a network with itself, month by month." }}
+    retry: { attempts: 3, wait: 30s }

@@ -1,0 +1,76 @@
+format: 2
+name: Summarise saved Wallabag articles with a local model
+description: >-
+  Every half hour the articles you saved in Wallabag since the day before and have not read yet are summarised by a
+  model running in Ollama on your own server: a few sentences on what each one says, sent as a push notification on
+  ntfy with its minutes to read, that opens the article in Wallabag when tapped - so you know which ones deserve the
+  time. Each article is tagged summarised in Wallabag, so it is never summarised twice; very short pages are skipped.
+  Wallabag cannot call a workflow when an article is saved, so the workflow looks every half hour. Only each article's
+  text goes to the model, with e-mail addresses and phone numbers in it masked, and the model is your own. Needs: a
+  Wallabag credential called wallabag (its address, an API client's id and secret, and your user name and password),
+  an AI credential called local_model with Ollama's address (http://<server>:11434/v1), and an ntfy credential called
+  ntfy.
+category: AI
+trigger:
+  schedule: { every: 30m }
+# What a test runs on: the time the schedule was due.
+sample:
+  scheduled_at: "2026-12-04T08:30:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: Wallabag's address (for the links), the ntfy topic, the Ollama model, and the tag
+      # that marks an article summarised.
+      wallabag: '{{ "https://wallabag.example.com" }}'
+      topic: '{{ "reading" }}'
+      model: '{{ "llama3.1:8b" }}'
+      done_tag: '{{ "summarised" }}'
+  - name: entries
+    wallabag:
+      action: list_entries
+      credential: wallabag
+      archived: false
+      since: '{{ to_unix(add_time(Now(), -1, "days")) }}'
+      per_page: 30
+    retry: { attempts: 3, wait: 30s }
+  - name: todo
+    set:
+      list: >-
+        {{ Filter(Coalesce(steps.entries, []) As e,
+        And(Not(steps.settings.done_tag in ForAll(Coalesce(e.tags, []) As t, t.label)), Len(Coalesce(e.content, "")) > 500)) }}
+  - where: '{{ CountRows(steps.todo.list) > 0 }}'
+  - name: each
+    for_each:
+      items: '{{ steps.todo.list }}'
+      steps:
+        # The article's text without its HTML, with no e-mail addresses or phone numbers, at most 8,000 characters.
+        - name: plain
+          set:
+            text: >-
+              {{ Left(regex_replace(regex_replace(regex_replace(regex_replace(item.content, "<[^>]+>", " "), "\s+", " "),
+              "[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+[.][A-Za-z]{2,}", "[e-mail]"),
+              "[+]?[(]?[0-9]{2,4}[)]?([ -]?[0-9]{3,5}){2,3}", "[phone]"), 8000) }}
+        - name: summary
+          summarise:
+            credential: local_model
+            model: "{{ steps.settings.model }}"
+            text: "{{ steps.plain.text }}"
+            length: 4 to 6 sentences
+            style: plain prose
+            instructions: Say what the article says and argues, with its main figures; nothing it does not say.
+          retry: { attempts: 2, wait: 30s }
+        - name: tell
+          ntfy:
+            action: send
+            credential: ntfy
+            topic: "{{ steps.settings.topic }}"
+            title: '{{ Coalesce(item.title, item.domain_name, "A saved article") }}'
+            message: >-
+              {{ steps.summary.summary & Char(10) & Coalesce(item.reading_time, 1) & " min to read" &
+              If(IsBlank(item.domain_name), "", ", on " & item.domain_name) }}
+            click: '{{ steps.settings.wallabag & "/view/" & item.id }}'
+            tags: [books]
+          retry: { attempts: 3, wait: 30s }
+        - name: done
+          wallabag: { action: update_entry, credential: wallabag, entry_id: "{{ item.id }}", tags: "{{ steps.settings.done_tag }}" }
+          retry: { attempts: 3, wait: 30s }

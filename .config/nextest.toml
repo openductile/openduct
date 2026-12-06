@@ -1,0 +1,43 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+#
+# CI runs the tests with cargo-nextest (`cargo nextest run --profile ci`). `cargo test` runs the test programs one
+# after another, and each waits for its own slowest test before the next starts. nextest runs every test as its own process and starts the next one, from whichever
+# program, as soon as one ends, as many at a time as the machine has threads. Doc tests are not nextest's: CI runs
+# them with `cargo test --doc`.
+#
+# The tests that start clusters of brokers are the exception. They are heavy, they time out when the machine is
+# busy, and a timeout on a loaded runner says nothing about the code. They keep to a few
+# at a time, and one that fails is tried again on its own - never the whole run again. A test that passes only on a
+# second try is reported as flaky, by name, in the run's summary.
+
+[profile.ci]
+fail-fast = false
+failure-output = "immediate-final"
+# Named in the log every two minutes it runs, and stopped after ten as failed: no test takes that long when it works
+# (the longest, a three-node studio, took under three minutes on a slow runner), and one that hangs held a shard for
+# the job's whole time. A cluster test stopped so is tried again.
+slow-timeout = { period = "120s", terminate-after = 5 }
+
+[test-groups]
+# openduct-raft's restart drills each take a cluster through its restarts, one drill at a time
+# (tests/restarts.rs, ONE_DRILL - a lock that keeps them apart only inside one process, which nextest does not share).
+one-drill = { max-threads = 1 }
+# The other tests that start clusters: two at a time.
+clusters = { max-threads = 2 }
+
+# The first override that matches a test decides each of its settings.
+
+# The templates test is one test that runs a shard's templates, a few hundred programs: up to an hour.
+[[profile.ci.overrides]]
+filter = "binary_id(openduct::templates)"
+slow-timeout = { period = "120s", terminate-after = 30 }
+[[profile.ci.overrides]]
+filter = "package(openduct-raft) & binary(restarts)"
+test-group = "one-drill"
+retries = 2
+
+[[profile.ci.overrides]]
+filter = "(package(openduct-raft) & kind(test)) | binary(cluster) | binary(studio_cluster) | binary(metrics) | (package(openduct-broker) & binary(transactions))"
+test-group = "clusters"
+retries = 2

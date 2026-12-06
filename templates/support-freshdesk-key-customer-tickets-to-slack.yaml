@@ -1,0 +1,68 @@
+format: 2
+name: Post new Freshdesk tickets from your key customers to a Slack channel
+description: >-
+  Freshdesk is asked every few minutes for new tickets. A ticket from one of your key customers - their company in
+  Freshdesk is on your list, or their email address is at one of your key customers' domains - is posted to your key
+  accounts channel in Slack at once: the customer, the subject, how urgent and a link to the ticket, so the account's
+  owner can step in. Other tickets go to a second channel if you name one, or stay in Freshdesk. Needs: a Freshdesk
+  credential called freshdesk, and a Slack credential called slack (a bot in the channels).
+category: Support
+trigger:
+  freshdesk: { when: new_ticket, credential: freshdesk, every: 5m }
+# What a test runs on: a ticket as this trigger gives it.
+sample:
+  id: 813
+  subject: Invoices for November are missing
+  status: 2
+  priority: 3
+  requester_id: 5002
+  company_id: 7001
+  created_at: "2026-12-03T09:40:12Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: your key customers (their company names in Freshdesk) and their email domains,
+      # your Freshdesk's address, and the channels - key customers' tickets, and the others (none when empty).
+      companies: '{{ ["Nordfrakt AS", "Harbourworks"] }}'
+      domains: '{{ ["nordfrakt.example", "harbourworks.example"] }}'
+      helpdesk: '{{ "https://harbourworks.freshdesk.com" }}'
+      key_channel: '{{ "#key-accounts" }}'
+      other_channel: '{{ "" }}'
+  - name: has_company
+    if:
+      when: "{{ Not(IsBlank(company_id)) }}"
+      then:
+        - name: company
+          freshdesk: { action: get_company, credential: freshdesk, company_id: "{{ company_id }}" }
+          on_error: continue
+  - name: requester
+    freshdesk: { action: get_contact, credential: freshdesk, contact_id: "{{ requester_id }}" }
+    on_error: continue
+  - name: who
+    set:
+      company: '{{ Coalesce(steps.company.name, "") }}'
+      domain: '{{ Lower(Last(Split(Coalesce(steps.requester.email, ""), "@"))) }}'
+  - name: route
+    set:
+      key: >-
+        {{ Or(CountRows(Filter(steps.settings.companies, Lower(Value) = Lower(steps.who.company))) > 0,
+              CountRows(Filter(steps.settings.domains, Lower(Value) = steps.who.domain)) > 0) }}
+      text: >-
+        {{ If(IsBlank(steps.who.company), Coalesce(steps.requester.name, "A customer"), steps.who.company) & ": <" & steps.settings.helpdesk & "/a/tickets/" & Text(id) & "|#" & Text(id) & " " &
+           Substitute(Substitute(Coalesce(subject, "(no subject)"), "<", "‹"), ">", "›") & ">" &
+           Switch(priority, 4, " - urgent", 3, " - high", "") & If(IsBlank(steps.requester.name), "", " - from " & steps.requester.name) }}
+  - name: post
+    if:
+      when: "{{ steps.route.key }}"
+      then:
+        - name: to_key
+          slack: { action: send, credential: slack, channel: "{{ steps.settings.key_channel }}", text: '{{ ":star: Key customer - " & steps.route.text }}' }
+          retry: { attempts: 3, wait: 30s }
+      else:
+        - name: others
+          if:
+            when: "{{ Not(IsBlank(steps.settings.other_channel)) }}"
+            then:
+              - name: to_others
+                slack: { action: send, credential: slack, channel: "{{ steps.settings.other_channel }}", text: "{{ steps.route.text }}" }
+                retry: { attempts: 3, wait: 30s }

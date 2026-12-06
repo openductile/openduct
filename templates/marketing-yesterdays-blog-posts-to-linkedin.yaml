@@ -1,0 +1,46 @@
+format: 2
+name: Yesterday's blog posts, shared on your LinkedIn page each morning
+description: >-
+  Every morning at 9:00 the posts published on your WordPress site in the last day are read from the site's public
+  address, and each is shared on your company's LinkedIn page: the title as the post's text, with the article's link
+  under it. A morning after a day without posts shares nothing. Needs: linkedin (signed in as someone who may post
+  for the page); reading published posts needs no credential.
+category: Marketing
+trigger:
+  schedule: { every: day, at: "09:00", timezone: Europe/Amsterdam }
+# What a test runs on: an event as this trigger gives it.
+sample:
+  scheduled_at: '2026-11-27T08:00:00Z'
+steps:
+  # WordPress takes the time without a zone, in the site's own time.
+  - name: since
+    datetime: { value: '{{ value.scheduled_at }}', subtract: 1d, timezone: Europe/Amsterdam, format: "%Y-%m-%dT%H:%M:%S" }
+  - name: posts
+    http:
+      # Your site's address, then WordPress's own path for posts.
+      url: https://blog.example.com/wp-json/wp/v2/posts
+      query: { status: publish, after: '{{ steps.since.formatted }}', per_page: "20", orderby: date, order: asc, _fields: "id,date,link,title" }
+      sample:
+        - id: 812
+          date: '2026-11-26T14:30:00'
+          link: https://blog.example.com/2026/11/five-ways-to-store-winter-bulbs/
+          title: { rendered: Five ways to store winter bulbs }
+        - id: 815
+          date: '2026-11-26T17:05:00'
+          link: https://blog.example.com/2026/11/our-december-opening-hours/
+          title: { rendered: "Our December opening hours" }
+    retry: { attempts: 3, wait: 30s }
+  - name: share
+    for_each:
+      items: '{{ steps.posts.body }}'
+      steps:
+        - name: post
+          linkedin:
+            action: post
+            credential: linkedin
+            # Your company page's organization id (the number in the page's admin address).
+            organization_id: "5515715"
+            text: 'New on our blog: {{ item.title.rendered }}'
+            link: '{{ item.link }}'
+            link_title: '{{ item.title.rendered }}'
+          retry: { attempts: 3, wait: 30s }

@@ -1,3 +1,4 @@
+format: 2
 name: Watch rivals' prices and tell Slack when they change
 description: >-
   For shops that price against others: list the rival product pages to watch in a Watch sheet (your product in column A,
@@ -15,8 +16,8 @@ steps:
   - name: settings
     set:
       # Change these to your own.
-      spreadsheet: "'your-spreadsheet-id'"
-      channel: "'#pricing'"
+      spreadsheet: '{{ "your-spreadsheet-id" }}'
+      channel: '{{ "#pricing" }}'
   - name: watch
     google_sheets:
       credential: sheets
@@ -26,13 +27,13 @@ steps:
     retry: { attempts: 3, wait: 10s }
   - name: each_page
     for_each:
-      items: steps.watch
+      items: '{{ steps.watch }}'
       steps:
         - name: row
           set:
-            product: "size(item) > 0 ? string(item[0]) : ''"
-            page: "size(item) > 1 ? string(item[1]).trim() : ''"
-            before: "size(item) > 2 ? string(item[2]) : ''"
+            product: '{{ If(Len(item) > 0, Text(item[0]), "") }}'
+            page: '{{ If(Len(item) > 1, TrimEnds(Text(item[1])), "") }}'
+            before: '{{ If(Len(item) > 2, Text(item[2]), "") }}'
         - name: page
           http:
             method: GET
@@ -85,14 +86,14 @@ steps:
             };
         - name: keep
           if:
-            when: steps.price.read
+            when: '{{ steps.price.read }}'
             then:
               - name: write
                 google_sheets:
                   credential: sheets
                   action: set_rows
                   spreadsheet_id: "{{ steps.settings.spreadsheet }}"
-                  range: "Watch!C{{ index + 2 }}:D{{ index + 2 }}"
+                  range: "Watch!C{{ (index + 2) }}:D{{ (index + 2) }}"
                   rows: "[[steps.price.price, string(value.scheduled_at).substring(0, 10)]]"
                 retry: { attempts: 3, wait: 10s }
   - name: report
@@ -101,20 +102,20 @@ steps:
       const moved = [], unread = [];
       steps.each_page.forEach(r => {
         if (!r.row.page) return;
-        if (!r.price.read) { unread.push(`${r.row.product}: ${r.row.page}`); return; }
+        if (!r.price.read) { unread.push(r.row.product + ": " + r.row.page); return; }
         if (r.price.changed) {
           const up = r.price.price > r.price.before;
           const pct = r.price.before ? Math.round(1000 * (r.price.price - r.price.before) / r.price.before) / 10 : 0;
-          moved.push(`${up ? "UP" : "DOWN"} ${r.row.product}: ${r.price.before} -> ${r.price.price} ${r.price.currency} (${pct > 0 ? "+" : ""}${pct}%) ${r.row.page}`);
+          moved.push((up ? "UP" : "DOWN") + " " + r.row.product + ": " + r.price.before + " -> " + r.price.price + " " + r.price.currency + " (" + (pct > 0 ? "+" : "") + pct + "%) " + r.row.page);
         }
       });
       const parts = [];
-      if (moved.length) parts.push(`Rival prices that changed:\n${moved.join("\n")}`);
-      if (unread.length) parts.push(`No price found on:\n${unread.join("\n")}`);
+      if (moved.length) parts.push("Rival prices that changed:\n" + moved.join("\n"));
+      if (unread.length) parts.push("No price found on:\n" + unread.join("\n"));
       return { text: parts.join("\n\n"), any: parts.length > 0 };
   - name: tell
     if:
-      when: steps.report.any
+      when: '{{ steps.report.any }}'
       then:
         - name: post
           slack:

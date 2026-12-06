@@ -1,0 +1,72 @@
+format: 2
+name: Changes on the pages you watch with Visualping, summed up in Slack each morning
+description: >-
+  Every weekday morning, the changes Visualping found in the last day on the pages you watch - a rival's prices, a
+  supplier's terms, a marketplace's rules - are summed up in one Slack message: one line for each page that really
+  changed, saying what it is (a price, a new product, a policy, something else) and what changed, with a link to the
+  page. Small changes Visualping rates as minor, checks with no change and failed checks are left out, and a morning
+  with nothing new posts nothing. Only the pages' names and addresses and Visualping's own summaries of each change
+  go to the model. Needs: a Visualping credential called visualping, an AI credential called model, and a Slack
+  credential called slack.
+category: AI
+trigger:
+  schedule: { every: weekday, at: "08:30", timezone: Europe/Berlin }
+# What a test runs on: an event as this trigger gives it.
+sample:
+  scheduled_at: "2026-12-04T07:30:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the Visualping workspace (from Your account and workspaces), the channel, and how
+      # many hours back to look (72 on Mondays covers the weekend).
+      workspace_id: '{{ 4348 }}'
+      channel: '{{ "#market-watch" }}'
+      hours: '{{ If(format_time(parse_time(value.scheduled_at), "%u") = "1", 72, 24) }}'
+  - name: checks
+    visualping: { action: list_changes, credential: visualping, workspace_id: "{{ steps.settings.workspace_id }}" }
+    retry: { attempts: 3, wait: 1m }
+  - name: real
+    set:
+      list: >-
+        {{ With({ since: add_time(parse_time(value.scheduled_at), 0 - steps.settings.hours, "hours") },
+        Filter(Coalesce(steps.checks, []), And(changeDetectionLevel in ["important", "regular"],
+        parse_time(screenshotLogCreated) >= since, Not(IsBlank(aiOutput.changeSummary))))) }}
+  - where: '{{ CountRows(steps.real.list) > 0 }}'
+  - name: lines
+    ai:
+      credential: model
+      system: >-
+        You sum up changes found on web pages a business watches. For each change, give its number, what kind of change
+        it is - price, new product, policy, or other - and one short line, under 140 characters, saying what changed,
+        with the figures when the summary gives them. Only what the summary says; nothing invented.
+      prompt: >-
+        {{ Concat(ForAll(Sequence(CountRows(steps.real.list)) As n, n & ". " & Index(steps.real.list, n).description &
+        " (" & regex_extract(Index(steps.real.list, n).url, "^https?://([^/]+)", 1) & "): " &
+        Index(steps.real.list, n).aiOutput.changeSummary), Value, Char(10)) }}
+      schema:
+        type: object
+        properties:
+          changes:
+            type: array
+            items:
+              type: object
+              properties:
+                n: { type: integer }
+                kind: { type: string, enum: [price, new product, policy, other] }
+                line: { type: string, maxLength: 160 }
+              required: [n, kind, line]
+        required: [changes]
+      max_tokens: 900
+    retry: { attempts: 2, wait: 30s }
+  - name: posted
+    slack:
+      action: send
+      credential: slack
+      channel: "{{ steps.settings.channel }}"
+      text: >-
+        {{ "Changes on the pages you watch, the last " & steps.settings.hours & " hours:" & Char(10) &
+        Concat(ForAll(Sequence(CountRows(steps.real.list)) As k,
+        With({ said: First(Filter(Coalesce(steps.lines.json.changes, []), n = k)), page: Index(steps.real.list, k) },
+        "- " & Proper(Coalesce(said.kind, "change")) & " - <" & page.url & "|" & page.description & ">: " &
+        Coalesce(said.line, page.aiOutput.changeSummary))), Value, Char(10)) }}
+    retry: { attempts: 3, wait: 30s }

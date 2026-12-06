@@ -52,5 +52,6 @@ Written by hand from Brevo's OpenAPI description, <https://api.brevo.com/v3/swag
 
 ## Tested
 
-Recorded exchanges from Brevo's documented requests and answers (`tests/`), with made-up contacts and messages. Not
-run against a live Brevo account.
+Not run against a live account; tested against recorded exchanges.
+
+Recorded exchanges from Brevo's documented requests and answers (`tests/`), with made-up contacts and messages.

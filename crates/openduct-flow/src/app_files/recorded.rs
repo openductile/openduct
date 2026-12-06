@@ -13,11 +13,14 @@
 //!   - sent:                               # each part optional: what is given must match
 //!       method: POST
 //!       url: https://api.shop.example/v1/customers
-//!       headers: { authorization: Bearer sk_test_1 }
+//!       headers: { authorization: Bearer sk_test_1, x-debug: null }   # null: not sent at all
 //!       body: { email: a@b.example }      # JSON, or a form read as names and values
 //!     answer: { status: 200, body: { id: cus_1 } }
 //! result: { id: cus_1 }                    # or `error:` - words the refusal must hold
 //! ```
+//!
+//! `at:` (seconds since 1970) is the time the requests are made at, for a sign-in that signs them with it (AWS's):
+//! their signatures can then be recorded.
 
 use std::collections::BTreeMap;
 
@@ -42,6 +45,8 @@ struct Recorded {
     credential: BTreeMap<String, String>,
     #[serde(default)]
     input: Option<Json>,
+    #[serde(default)]
+    at: Option<i64>,
     exchanges: Vec<Exchange>,
     #[serde(default)]
     result: Option<Json>,
@@ -65,9 +70,11 @@ pub(super) struct Sent {
     #[serde(default)]
     url: Option<String>,
     #[serde(default)]
-    query: Option<BTreeMap<String, String>>,
+    /// Each name's value; a name sent more than once has the list of them.
+    query: Option<serde_json::Map<String, Json>>,
+    /// Each header's value; null for one that must not be sent.
     #[serde(default)]
-    headers: BTreeMap<String, String>,
+    headers: BTreeMap<String, Option<String>>,
     #[serde(default)]
     body: Option<Json>,
 }
@@ -151,10 +158,10 @@ pub(super) fn compare(r: &HttpRequest, sent: &Sent, at: &str) -> Result<(), Stri
         return differ("url", &r.url, u);
     }
     if let Some(q) = &sent.query {
-        let got: BTreeMap<String, String> = r.query.iter().cloned().collect();
-        // A name sent twice (page=1&page=2) is not the query recorded, whatever the last one says.
-        if got.len() != r.query.len() || &got != q {
-            return differ("query", &format!("{got:?}"), &format!("{q:?}"));
+        // A name sent twice (page=1&page=2) is the list of both: not a query recorded with one of them.
+        let got = super::query::shown(&r.query);
+        if &got != q {
+            return differ("query", &Json::Object(got), &Json::Object(q.clone()));
         }
     }
     for (name, want) in &sent.headers {
@@ -163,8 +170,12 @@ pub(super) fn compare(r: &HttpRequest, sent: &Sent, at: &str) -> Result<(), Stri
             .iter()
             .find(|(k, _)| k.eq_ignore_ascii_case(name))
             .map(|(_, v)| v.as_str());
-        if got != Some(want.as_str()) {
-            return differ(&format!("headers.{name}"), &got.unwrap_or("nothing"), want);
+        if got != want.as_deref() {
+            return differ(
+                &format!("headers.{name}"),
+                &got.unwrap_or("nothing"),
+                &want.as_deref().unwrap_or("nothing"),
+            );
         }
     }
     if let Some(want) = &sent.body {
@@ -180,7 +191,7 @@ pub(super) fn compare(r: &HttpRequest, sent: &Sent, at: &str) -> Result<(), Stri
 /// refusal) as recorded. What differs is said, with where.
 pub fn check(app: &AppDef, text: &str, source: &str) -> Result<(), String> {
     let json = crate::yaml::to_json(text).map_err(|e| format!("{source}: {e}"))?;
-    // G3 app triggers: a recording of a trigger's poll, delivery or registration.
+    // app triggers: a recording of a trigger's poll, delivery or registration.
     if json.get("trigger").is_some() {
         return super::recorded_triggers::check(app, json, source);
     }
@@ -232,6 +243,8 @@ pub fn check(app: &AppDef, text: &str, source: &str) -> Result<(), String> {
     // messaging: the request at hand - the action's own, then each that follows it - and what it reads.
     let (first, mut step, mut inputs) = (action, 0usize, inputs);
     let (original, mut answers) = (inputs.clone(), Vec::new());
+    // Too many requests: a run waits and sends the same request again, so the next exchange is that request.
+    let mut tries = 0;
     for (i, ex) in t.exchanges.iter().enumerate() {
         let at = format!("{source}: exchanges[{i}]");
         if let Some(done) = result.take_if(|_| step < first.then.len()) {
@@ -246,20 +259,41 @@ pub fn check(app: &AppDef, text: &str, source: &str) -> Result<(), String> {
         if result.is_some() {
             return Err(format!("{at}: the action had finished: there was no request {i}"));
         }
-        let request = match super::request(app, action, &credential, &inputs, &page) {
+        let now = match t.at {
+            Some(at) => chrono::DateTime::from_timestamp(at, 0)
+                .ok_or_else(|| format!("{source}: at: {at} is no time"))?,
+            None => chrono::Utc::now(),
+        };
+        let request = match super::engine::request_at(app, action, &credential, &inputs, &page, now) {
             Ok(r) => r,
             Err(e) => return refused(e),
         };
         compare(&request, &ex.sent, &at)?;
+        // A file's answer is the file a run keeps: its name, type and size (its bytes, the recorded body).
+        let body = if action.file && ex.answer.status < 400 {
+            kept_file(&request.url, &ex.answer.headers, &ex.answer.body)
+        } else {
+            ex.answer.body.clone()
+        };
         let answered = Value::from_json(&json!({
-            "status": ex.answer.status, "headers": ex.answer.headers, "body": ex.answer.body,
+            "status": ex.answer.status, "headers": ex.answer.headers, "body": body,
         }));
-        let got = match super::answer(app, action, &credential, &answered, &page) {
+        if super::again::wait_before_again(&answered, tries).is_some() {
+            tries += 1;
+            continue;
+        }
+        tries = 0;
+        let got = match super::answer(app, action, &credential, &inputs, &answered, &page) {
             Ok(g) => g,
             Err(e) => return refused(e),
         };
         if action.items.is_none() {
-            result = Some(got.result);
+            // A request that waits on a job is asked again - the next exchange - until its result says it is done.
+            match super::follow_ups::done(action, &got.result) {
+                Ok(true) => result = Some(got.result),
+                Ok(false) => {}
+                Err(e) => return refused(e),
+            }
             continue;
         }
         items.extend(got.items);
@@ -271,7 +305,7 @@ pub fn check(app: &AppDef, text: &str, source: &str) -> Result<(), String> {
     }
     let Some(result) = result else {
         return Err(format!(
-            "{source}: the action asked for another page: the recording has no answer for it"
+            "{source}: the action asked again (another page, or work not yet done): the recording has no answer for it"
         ));
     };
     // messaging: every request that follows the action's own is recorded too.
@@ -295,4 +329,26 @@ pub fn check(app: &AppDef, text: &str, source: &str) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// The file a run keeps of a recorded answer: named as its answer or address names it, typed as it says, sized by
+/// its recorded body.
+fn kept_file(url: &str, headers: &BTreeMap<String, String>, body: &Json) -> Json {
+    let header = |name: &str| {
+        headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.clone())
+            .unwrap_or_default()
+    };
+    let name = crate::files::steps::file_name(&header("content-disposition"), url);
+    let mut kind = header("content-type");
+    if kind.is_empty() {
+        kind = crate::files::steps::guess_type(&name).to_owned();
+    }
+    let size = match body {
+        Json::String(t) => t.len(),
+        other => other.to_string().len(),
+    };
+    json!({ "name": name, "type": kind, "size": size })
 }

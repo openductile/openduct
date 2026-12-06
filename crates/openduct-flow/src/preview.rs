@@ -52,11 +52,9 @@ impl Preview {
     }
 }
 
-impl Effects for Preview {
-    fn http<'a>(&'a self, mut request: HttpRequest) -> Pending<'a> {
-        if request.read {
-            return self.live.http(request);
-        }
+impl Preview {
+    /// A request that would change something: shown, its secrets hidden, and not sent.
+    fn shown_request<'a>(&'a self, mut request: HttpRequest) -> Pending<'a> {
         request.url = self.hidden(&request.url);
         for (_, value) in &mut request.headers {
             *value = self.hidden(value);
@@ -69,9 +67,31 @@ impl Effects for Preview {
         }
         self.shown.http(request)
     }
+}
+
+impl Effects for Preview {
+    fn http<'a>(&'a self, request: HttpRequest) -> Pending<'a> {
+        if request.read {
+            return self.live.http(request);
+        }
+        self.shown_request(request)
+    }
+
+    /// The studio's API as an HTTP call: what only reads is asked for real; a run started or a workflow turned on or
+    /// off is shown.
+    fn studio<'a>(&'a self, request: HttpRequest) -> Pending<'a> {
+        if request.read {
+            return self.live.studio(request);
+        }
+        self.shown_request(request)
+    }
 
     fn write<'a>(&'a self, topic: &'a str, key: Option<String>, value: String) -> Pending<'a> {
         self.shown.write(topic, key, value)
+    }
+
+    fn model_calls_masked(&self) -> bool {
+        self.live.model_calls_masked()
     }
 
     fn credential(&self, name: &str) -> Result<Credential, String> {
@@ -137,7 +157,7 @@ impl Effects for Preview {
         })
     }
 
-    /// SQL that only reads runs for real, to read only; SQL that writes is shown. // sql databases
+    /// SQL that only reads runs for real, to read only; SQL that writes is shown.
     fn database<'a>(&'a self, request: crate::databases::DatabaseRequest) -> Pending<'a> {
         Box::pin(
             async move { crate::databases::preview(self.live.as_ref(), request, &|t| self.hidden(t)).await },
@@ -148,7 +168,7 @@ impl Effects for Preview {
         Box::pin(async {})
     }
 
-    // G2 AI agents: an agent's memory is read (a read), and what it would keep only shown.
+    // AI agents: an agent's memory is read (a read), and what it would keep only shown.
     fn recall<'a>(&'a self, key: &'a str) -> Pending<'a> {
         self.live.recall(key)
     }
@@ -158,7 +178,7 @@ impl Effects for Preview {
         self.live.memory_prefix()
     }
 
-    // G2 AI agents: an agent's memory is read (a read), and what it would keep only shown.
+    // AI agents: an agent's memory is read (a read), and what it would keep only shown.
     fn remember<'a>(&'a self, key: &'a str, turns: Option<Value>, _: Duration) -> Pending<'a> {
         Box::pin(async move { Ok(crate::agent::not_kept(key, turns.as_ref())) })
     }
@@ -182,12 +202,16 @@ impl Effects for Preview {
         self.live.keep_credential(name, fields)
     }
 
-    /// Tables are read for real; a change to one is worked out and shown, not written. // data tables
+    /// Tables are read for real; a change to one is worked out and shown, not written.
     fn tables(&self) -> crate::tables::Access<'_> {
         self.live.tables().read_only()
     }
 
-    // G6 files: a read's answer as it came; a write only shown. Files it makes are held by the preview alone, and
+    fn variables<'a>(&'a self) -> Pending<'a> {
+        self.live.variables()
+    }
+
+    // files: a read's answer as it came; a write only shown. Files it makes are held by the preview alone, and
     // files kept by real runs (an upload the last event brought) are read.
     fn http_bytes<'a>(
         &'a self,

@@ -1,0 +1,85 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Browser Use: written by hand from Browser Use Cloud's API V4 reference (https://docs.browser-use.com/cloud/api-v4,
+# its pages Create Run, Get Run, Get Run Status and Cancel Run, and the guides Sessions, Human in the loop, Profiles
+# and EU deployment, read 2026-12-04). Labels and descriptions are our own words.
+format: 2
+app: browser_use
+name: Browser Use
+category: ai
+description: "Browser Use Cloud's agent at work in a browser of its own: a task given in words, a run followed until it ends, and its answer."
+docs: https://docs.browser-use.com/cloud/api-v4/runs/create-run
+hosts: [api.browser-use.com, api.eu.browser-use.com]
+base_url: https://api.browser-use.com/api/v4
+sign_in:
+  - id: browser_use
+    label: An API key (US)
+    fields:
+      - { name: api_key, label: "The API key (cloud.browser-use.com, Settings, API Keys; it starts with bu_)", secret: true }
+    headers: { X-Browser-Use-API-Key: "{{ credential.api_key }}" }
+  - id: browser_use_eu
+    label: An API key of the EU deployment
+    base_url: https://api.eu.browser-use.com/api/v4
+    fields:
+      - { name: api_key, label: "The API key (cloud.eu.browser-use.com, API Keys)", secret: true }
+    headers: { X-Browser-Use-API-Key: "{{ credential.api_key }}" }
+default_action: start_run
+# A refusal's detail is a text, a list of what did not fit (422), or a record with a message (402).
+error: >-
+  status < 400 || !(type(value) == map && has(value.detail)) ? null :
+  type(value.detail) == string ? value.detail :
+  type(value.detail) == list ? value.detail.map(d, type(d) == map && has(d.msg) ? string(d.msg) : string(d)).join('; ') :
+  type(value.detail) == map && has(value.detail.message) ? value.detail.message : null
+actions:
+  start_run:
+    label: Start a run
+    description: >-
+      Gives the agent a task in words, in a new session or as a follow-up in one it has (the same conversation, and the
+      same page when its browser is still open). It answers at once with the run's id and status; follow it with Get a
+      run's status. A run spends the project's credit.
+    write: true
+    method: POST
+    path: /runs
+    inputs:
+      - { name: task, label: "What the agent should do", required: true }
+      - { name: session_id, label: "A session to continue (empty: a new session)" }
+      - { name: profile_id, label: "A browser profile to start with, such as one signed in to a site" }
+      - { name: keep_alive, label: "Seconds the browser stays open after the run, for a follow-up on the same page (120 to 14400)", kind: number }
+      - { name: output_schema, label: "A JSON Schema for the answer, to have it as a record", kind: record }
+      - { name: model, label: "The model, such as bu-4.0 (empty: the project's default)" }
+      - { name: max_cost_usd, label: "Spend at most this many US dollars on the session's model and searches", kind: number }
+    send:
+      task: "{{ input.task }}"
+      sessionId: "{{ input.session_id }}"
+      keepAlive: "{{ input.keep_alive }}"
+      outputSchema: "{{ input.output_schema }}"
+      model: "{{ input.model }}"
+      maxCostUsd: "{{ input.max_cost_usd }}"
+      browserSettings: { profileId: "{{ input.profile_id }}" }
+    output: { id: text, status: text, model: text, sessionId: text, workspaceId: text, eventsUrl: text }
+  get_run_status:
+    label: Get a run's status
+    description: "Only its status: queued, dispatching, running, completed, failed or cancelled. Cheap to ask again and again."
+    method: GET
+    path: "/runs/{{ input.run_id }}/status"
+    inputs:
+      - { name: run_id, label: "The run's id", required: true }
+    output: { status: text }
+  get_run:
+    label: Get a run
+    description: "A run with its status, its answer in words (result), the record its output schema asked for (output), its error, and what it cost."
+    method: GET
+    path: "/runs/{{ input.run_id }}"
+    inputs:
+      - { name: run_id, label: "The run's id", required: true }
+    output: &run { id: text, task: text, title: text, model: text, status: text, result: text, output: record, error: text, sessionId: text, workspaceId: text, totalCostUsd: text, createdAt: text, updatedAt: text }
+  cancel_run:
+    label: Cancel a run
+    description: "Stops a run that has not ended; one that has is given as it is."
+    write: true
+    method: POST
+    path: "/runs/{{ input.run_id }}/cancel"
+    body: none
+    inputs:
+      - { name: run_id, label: "The run's id", required: true }
+    output: *run

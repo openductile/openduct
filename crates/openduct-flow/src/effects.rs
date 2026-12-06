@@ -24,9 +24,10 @@ use openduct_connect::postgres::sql::{Database, Refusal, query};
 use crate::apps::Credential;
 use crate::run::{Effects, HttpRequest, SqlRequest, WRITES};
 
-mod stream; // chat trigger (G8): an answer read as it comes
+mod stream; // chat trigger: an answer read as it comes
+mod unpack; // an answer packed with gzip, deflate or br
 
-/// The largest answer an HTTP step reads.
+/// The largest answer an HTTP step reads - once unpacked, for one that came packed.
 pub const MAX_ANSWER: usize = 10 * 1024 * 1024;
 type Pending<'a> = std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value, String>> + Send + 'a>>;
 
@@ -44,6 +45,13 @@ pub trait Secrets: Send + Sync + std::fmt::Debug {
         let _ = (name, fields);
         Box::pin(async { Err("credentials cannot be changed here".to_owned()) })
     }
+}
+
+/// A workspace's variables: named values its workflows read as `vars` (`{{ vars.region }}`), set by its editors. Not
+/// secrets - a key or a password is a credential's.
+pub trait Variables: Send + Sync + std::fmt::Debug {
+    /// Every variable, by name, as text.
+    fn values(&self) -> crate::variables::Values<'_>;
 }
 
 /// Where a run's lookup files come from: its workspace's.
@@ -64,7 +72,7 @@ pub trait Scripts: Send + Sync + std::fmt::Debug {
     fn run<'a>(&'a self, request: crate::run::ScriptRequest) -> Pending<'a>;
 }
 
-// G2 AI agents: where agents' memories are kept.
+// AI agents: where agents' memories are kept.
 /// Where agents' conversations are kept between runs: [`crate::LogMemory`], on the broker.
 pub trait Memory: Send + Sync + std::fmt::Debug {
     /// The conversation under `key`: its turns, or null.
@@ -78,26 +86,54 @@ pub trait Memory: Send + Sync + std::fmt::Debug {
 pub struct Live {
     http: reqwest::Client,
     allow_private: bool,
+    /// Personal data and secrets masked in what its models are sent: on unless the installation turned it off.
+    model_calls_masked: bool,
     broker: String,
     client: Mutex<Option<Routed>>,
     secrets: Option<Arc<dyn Secrets>>,
     files: Option<Arc<dyn Files>>,
     scripts: Option<Arc<dyn Scripts>>,
     workflows: Option<Arc<dyn Workflows>>,
+    /// The studio the runs are in, for the openduct step.
+    studio: Option<Arc<dyn crate::own_api::Studio>>,
     tables: Option<Arc<dyn crate::tables::Tables>>, // data tables
+    variables: Option<Arc<dyn Variables>>,
     /// What the topics a run names are named on the broker: a workspace's own, kept apart from every other's.
     topic_prefix: String,
     /// The node's connections, shared: a topic step borrows one instead of keeping its own.
     shared: Option<Arc<openduct_broker::client::Shared>>,
-    // G2 AI agents: where agents' memories are kept.
+    // AI agents: where agents' memories are kept.
     memory: Option<Arc<dyn Memory>>,
     // forms-and-resume: where its runs that wait are kept.
     waits: Option<Arc<crate::waits::Waits>>,
-    /// Where its runs' files are kept. // G6 files
+    /// The desktops the admin gave, and the workspace these effects are of.
+    desktops: Arc<crate::computer::Desktops>,
+    workspace: String,
+    /// Where its runs' files are kept.
     file_store: Option<Arc<dyn crate::files::FileStore>>,
-    /// The folders its storage steps may reach, and whether servers on this machine's network may be. // storage
+    /// The folders its storage steps may reach, and whether servers on this machine's network may be.
     storage: crate::storage::Places,
+    /// The browser the installation's admin gave.
+    browser: crate::browser::Browser,
     web: crate::web::Net, // web
+    /// Who approves an agent's calls that need a person's yes.
+    approver: Option<Arc<dyn crate::approval::Approver>>,
+    /// What its `command` and `ssh` steps may use.
+    shell: crate::shell::Local,
+    /// Clients for the HTTP steps whose requests go another way (a certificate unchecked, a proxy), by that way.
+    ways: std::sync::Mutex<Vec<(crate::http_step::way::Way, reqwest::Client)>>,
+}
+
+/// The most clients kept for HTTP steps' other ways; past it, the oldest is let go.
+const MAX_WAYS: usize = 16;
+
+/// How every HTTP request is sent: a time to connect, OpenDuct's name, and the guard against this machine's network.
+fn http_builder(allow_private: bool) -> reqwest::ClientBuilder {
+    let builder = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .user_agent(concat!("openduct/", env!("CARGO_PKG_VERSION")));
+    // The same rules as pipelines' connectors: names, addresses and redirects to this machine's network refused.
+    openduct_connect::reach::guard(builder, allow_private, "workflows")
 }
 
 /// The name on the broker of a workspace's topic `name`: its topics kept apart from every other workspace's, so two
@@ -116,35 +152,50 @@ impl Live {
     pub fn new(broker: &str, allow_private: bool) -> Result<Self, String> {
         // rustls needs a cryptography provider chosen once per process; a second call finds it chosen already.
         let _ = rustls::crypto::ring::default_provider().install_default();
-        let builder = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(10))
-            .user_agent(concat!("openduct/", env!("CARGO_PKG_VERSION")));
-        // The same rules as pipelines' connectors: names, addresses and redirects to this machine's network refused.
-        let builder = openduct_connect::reach::guard(builder, allow_private, "workflows");
+        let builder = http_builder(allow_private);
         Ok(Self {
+            ways: std::sync::Mutex::default(),
+            // computer use
+            desktops: Arc::default(),
+            workspace: String::new(),
             http: builder.build().map_err(|e| format!("cannot set up HTTP: {e}"))?,
             allow_private,
+            model_calls_masked: true,
             broker: broker.to_owned(),
             client: Mutex::new(None),
             secrets: None,
             files: None,
             scripts: None,
             workflows: None,
+            studio: None, // the openduct step
             tables: None, // data tables
+            variables: None,
             topic_prefix: String::new(),
             shared: None,
-            memory: None,     // G2 AI agents
+            memory: None,     // AI agents
             waits: None,      // forms-and-resume
-            file_store: None, // G6 files
+            file_store: None, // files
             storage: crate::storage::Places {
                 roots: Arc::default(),
                 allow_private,
             }, // storage
+            // browser: none until the admin gives one.
+            browser: crate::browser::Browser {
+                address: None,
+                allow_private,
+            },
             web: crate::web::Net::new(allow_private), // web
+            // approvals
+            approver: None,
+            // command and SSH: nothing runs until the admin's list is given.
+            shell: crate::shell::Local {
+                allow_private,
+                ..Default::default()
+            },
         })
     }
 
-    // G2 AI agents: where agents' memories are kept.
+    // AI agents: where agents' memories are kept.
     /// These effects, with agents' memories kept in `memory` - each workspace's apart, under its own keys.
     #[must_use]
     pub fn with_memory(mut self, memory: Arc<dyn Memory>) -> Self {
@@ -153,24 +204,53 @@ impl Live {
     }
 
     /// These effects, with their runs that wait kept in `waits`.
-    // forms-and-resume
     #[must_use]
     pub fn with_waits(mut self, waits: Arc<crate::waits::Waits>) -> Self {
         self.waits = Some(waits);
         self
     }
 
-    /// These effects, with their runs' files kept in `store`. // G6 files
+    /// These effects, with the desktops the installation's admin gave for computer steps.
+    #[must_use]
+    pub fn with_desktops(mut self, desktops: Arc<crate::computer::Desktops>) -> Self {
+        self.desktops = desktops;
+        self
+    }
+
+    /// These effects, with their runs' files kept in `store`.
     #[must_use]
     pub fn with_file_store(mut self, store: Arc<dyn crate::files::FileStore>) -> Self {
         self.file_store = Some(store);
         self
     }
 
-    /// These effects, with the folders of this machine the admin allows for storage steps. // storage
+    /// These effects, with the browser at the DevTools address the installation's admin gave.
+    #[must_use]
+    pub fn with_browser(mut self, address: Option<crate::browser::Address>) -> Self {
+        self.browser.address = address;
+        self
+    }
+
+    /// These effects, with the folders of this machine the admin allows for storage steps.
     #[must_use]
     pub fn with_storage_roots(mut self, roots: Arc<crate::storage::Roots>) -> Self {
+        self.shell.roots = Arc::clone(&roots); // command and SSH
         self.storage.roots = roots;
+        self
+    }
+
+    /// These effects, with what the installation's admin allows of commands; a command works in the folders
+    /// storage steps reach.
+    #[must_use]
+    pub fn with_commands(mut self, commands: Arc<crate::shell::Commands>) -> Self {
+        self.shell.commands = commands;
+        self
+    }
+
+    /// These effects, with the people who approve an agent's calls asked through `approver`.
+    #[must_use]
+    pub fn with_approver(mut self, approver: Arc<dyn crate::approval::Approver>) -> Self {
+        self.approver = Some(approver);
         self
     }
 
@@ -192,6 +272,7 @@ impl Live {
     #[must_use]
     pub fn in_workspace(mut self, workspace: &str) -> Self {
         self.topic_prefix = workspace_prefix(workspace);
+        self.workspace = workspace.to_owned(); // computer use
         self
     }
 
@@ -202,7 +283,22 @@ impl Live {
         self
     }
 
-    /// These effects, with their runs' data tables and workflow state kept in `tables`. // data tables
+    /// These effects, with what their models are sent masked (`true`, as they start) or not: the installation's
+    /// choice ([`crate::masking`]).
+    #[must_use]
+    pub fn with_model_calls_masked(mut self, masked: bool) -> Self {
+        self.model_calls_masked = masked;
+        self
+    }
+
+    /// These effects, with the studio their runs are in: what an openduct step asks.
+    #[must_use]
+    pub fn with_studio(mut self, studio: Arc<dyn crate::own_api::Studio>) -> Self {
+        self.studio = Some(studio);
+        self
+    }
+
+    /// These effects, with their runs' data tables and workflow state kept in `tables`.
     #[must_use]
     pub fn with_tables(mut self, tables: Arc<dyn crate::tables::Tables>) -> Self {
         self.tables = Some(tables);
@@ -216,6 +312,13 @@ impl Live {
         self
     }
 
+    /// These effects, with their runs' variables (`vars`) read from `variables`.
+    #[must_use]
+    pub fn with_variables(mut self, variables: Arc<dyn Variables>) -> Self {
+        self.variables = Some(variables);
+        self
+    }
+
     /// These effects, with their runs' credentials read from `secrets`.
     #[must_use]
     pub fn with_secrets(mut self, secrets: Arc<dyn Secrets>) -> Self {
@@ -224,7 +327,7 @@ impl Live {
     }
 
     async fn send(&self, r: HttpRequest) -> Result<Value, String> {
-        // G6 files: the request is sent by send_raw; its answer read as before.
+        // files: the request is sent by send_raw; its answer read as before.
         let raw = self.send_raw(r).await?;
         let (status, headers, body) = raw;
         let body = crate::files::body_value(&headers, &body);
@@ -233,7 +336,7 @@ impl Live {
         ))
     }
 
-    /// Sends a request; answers its status, its headers and its body's bytes as they came. // G6 files
+    /// Sends a request; answers its status, its headers and its body's bytes as they came.
     async fn send_raw(
         &self,
         r: HttpRequest,
@@ -254,19 +357,51 @@ impl Live {
             ));
         }
         let method = reqwest::Method::from_bytes(r.method.as_bytes()).map_err(|e| e.to_string())?;
-        let mut request = self.http.request(method, url).timeout(r.timeout);
+        let client = match crate::http_step::way::current() {
+            Some(way) => self.client_for(&way)?,
+            None => self.http.clone(),
+        };
+        let mut request = client.request(method, url).timeout(r.timeout);
         for (name, value) in &r.headers {
             request = request.header(name, value);
         }
+        // Answers packed the ways OpenDuct unpacks, and unpacked - unless the request names its own Accept-Encoding
+        // (storage's `identity`: an object's bytes as they are kept), or asks for a part of an answer (a range of
+        // packed bytes cannot be unpacked): its answer is then as it came.
+        let unpacks = !r
+            .headers
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("accept-encoding") || k.eq_ignore_ascii_case("range"));
+        if unpacks {
+            request = request.header(reqwest::header::ACCEPT_ENCODING, unpack::ACCEPTED);
+        }
         if let Some((kind, bytes)) = r.body {
-            request = request.header(reqwest::header::CONTENT_TYPE, kind).body(bytes);
+            // A Content-Type the request gives itself (an app's `application/x-amz-json-1.0`) is the body's: one is
+            // sent, not two.
+            if !r
+                .headers
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+            {
+                request = request.header(reqwest::header::CONTENT_TYPE, kind);
+            }
+            crate::usage::sent(bytes.len());
+            request = request.body(bytes);
         }
         let mut answer = request.send().await.map_err(|e| describe(&e))?;
         let status = answer.status().as_u16();
         let mut headers = serde_json::Map::new();
         for (name, value) in answer.headers() {
             if let Ok(v) = value.to_str() {
-                headers.insert(name.as_str().to_owned(), Json::String(v.to_owned()));
+                // Every challenge kept, one after another: a service may offer several ways to sign in, each in a
+                // header of its own, and the one answered (a digest) need not be the last.
+                let v = match headers.get(name.as_str()) {
+                    Some(Json::String(before)) if name == reqwest::header::WWW_AUTHENTICATE => {
+                        format!("{before}, {v}")
+                    }
+                    _ => v.to_owned(),
+                };
+                headers.insert(name.as_str().to_owned(), Json::String(v));
             }
         }
         let mut body = Vec::new();
@@ -276,7 +411,28 @@ impl Live {
             }
             body.extend_from_slice(&chunk);
         }
+        crate::usage::received(body.len()); // as it came over the network
+        let body = if unpacks {
+            unpack::unpacked(&mut headers, body, MAX_ANSWER)?
+        } else {
+            body
+        };
         Ok((status, headers, body))
+    }
+
+    /// The client for an HTTP step's requests that go `way`: made once, kept for the next.
+    fn client_for(&self, way: &crate::http_step::way::Way) -> Result<reqwest::Client, String> {
+        let mut ways = self.ways.lock().map_err(|_| "HTTP is not set up".to_owned())?;
+        if let Some((_, client)) = ways.iter().find(|(w, _)| w == way) {
+            return Ok(client.clone());
+        }
+        let client =
+            crate::http_step::way::client(way, http_builder(self.allow_private), self.allow_private)?;
+        if ways.len() >= MAX_WAYS {
+            ways.remove(0);
+        }
+        ways.push((way.clone(), client.clone()));
+        Ok(client)
     }
 
     async fn produce(&self, topic: &str, key: Option<String>, value: String) -> Result<Value, String> {
@@ -397,14 +553,37 @@ impl Effects for Live {
         self.waits.clone()
     }
 
+    // computer use
+    fn computer(&self) -> crate::computer::Reach<'_> {
+        crate::computer::Reach::Live(&self.desktops, &self.workspace)
+    }
+
     // storage
     fn storage(&self) -> crate::storage::Reach<'_> {
         crate::storage::Reach::Live(&self.storage)
     }
 
+    // browser
+    fn browser(&self) -> crate::browser::Reach<'_> {
+        crate::browser::Reach::Live(&self.browser)
+    }
+
     // web
     fn web(&self) -> crate::web::Reach<'_> {
         crate::web::Reach::Live(&self.web)
+    }
+
+    // command and SSH
+    fn shell(&self) -> crate::shell::Reach<'_> {
+        crate::shell::Reach::Live(&self.shell)
+    }
+
+    // approvals
+    fn approve<'a>(&'a self, ask: crate::approval::Ask) -> Pending<'a> {
+        match &self.approver {
+            Some(approver) => approver.ask(ask),
+            None => Box::pin(async { Err("nobody can be asked here".to_owned()) }),
+        }
     }
 
     fn sql<'a>(&'a self, request: SqlRequest) -> Pending<'a> {
@@ -417,6 +596,15 @@ impl Effects for Live {
 
     fn email<'a>(&'a self, request: crate::run::EmailRequest) -> Pending<'a> {
         Box::pin(crate::email::send(request, self.allow_private))
+    }
+
+    fn studio<'a>(&'a self, request: HttpRequest) -> Pending<'a> {
+        match &self.studio {
+            Some(s) => s.call(request),
+            None => Box::pin(async {
+                Err("this run is not in a studio: an openduct step runs in openduct start".to_owned())
+            }),
+        }
     }
 
     fn workflow<'a>(&'a self, id: &'a str) -> Pending<'a> {
@@ -437,7 +625,7 @@ impl Effects for Live {
         Box::pin(self.send(request))
     }
 
-    // chat trigger (G8): a model's answer handed over as it is made
+    // chat trigger: a model's answer handed over as it is made
     fn http_parts<'a>(&'a self, request: HttpRequest, part: crate::chat::Parts<'a>) -> Pending<'a> {
         Box::pin(self.send_parts(request, part))
     }
@@ -454,6 +642,10 @@ impl Effects for Live {
             Some(files) => files.rows(path),
             None => Box::pin(async move { Err(format!("there is no file {path} here")) }),
         }
+    }
+
+    fn model_calls_masked(&self) -> bool {
+        self.model_calls_masked
     }
 
     fn credential(&self, name: &str) -> Result<Credential, String> {
@@ -474,6 +666,10 @@ impl Effects for Live {
             .map_or(crate::tables::Access::None, crate::tables::Access::Write)
     }
 
+    fn variables<'a>(&'a self) -> Pending<'a> {
+        Box::pin(async move { crate::variables::of(self.variables.as_deref()).await })
+    }
+
     fn keep_credential<'a>(&'a self, name: &'a str, fields: BTreeMap<String, String>) -> Pending<'a> {
         match &self.secrets {
             Some(s) => s.keep(name, fields),
@@ -481,7 +677,7 @@ impl Effects for Live {
         }
     }
 
-    // G2 AI agents: a memory's keys are the workspace's own (`w.<workspace>.<workflow>/<step>/<key>`).
+    // AI agents: a memory's keys are the workspace's own (`w.<workspace>.<workflow>/<step>/<key>`).
     fn recall<'a>(&'a self, key: &'a str) -> Pending<'a> {
         match &self.memory {
             Some(m) => Box::pin(async move { m.recall(&format!("{}{key}", self.topic_prefix)).await }),
@@ -489,7 +685,7 @@ impl Effects for Live {
         }
     }
 
-    // G2 AI agents: a memory's keys are the workspace's own.
+    // AI agents: a memory's keys are the workspace's own.
     fn remember<'a>(&'a self, key: &'a str, turns: Option<Value>, keep: Duration) -> Pending<'a> {
         match &self.memory {
             Some(m) => Box::pin(async move {
@@ -505,7 +701,7 @@ impl Effects for Live {
         self.topic_prefix.clone()
     }
 
-    // G6 files: an answer's bytes as they came; files kept in the store, and read back from it.
+    // files: an answer's bytes as they came; files kept in the store, and read back from it.
     fn http_bytes<'a>(
         &'a self,
         request: HttpRequest,

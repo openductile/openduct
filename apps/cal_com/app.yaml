@@ -1,0 +1,155 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Cal.com: written by hand from Cal.com's API v2 description, https://cal.com/docs/api-reference/v2/openapi.json, and
+# its webhooks help page, https://cal.com/help/webhooks.md (both read 2026-12-04): the API key as a Bearer token,
+# each endpoint's cal-api-version (bookings list 2026-05-01, one booking 2026-02-25, event types 2026-06-12, slots
+# 2024-09-04), GET /v2/bookings (status, attendeeEmail, eventTypeId, afterStart, beforeEnd, afterUpdatedAt,
+# sortStart, cursor and limit; pagination.nextCursor and hasMore), GET /v2/bookings/{uid}, POST .../cancel and
+# .../mark-absent, GET /v2/event-types, GET /v2/slots, GET /v2/me, POST and DELETE /v2/webhooks (subscriberUrl,
+# triggers, active, secret), and the webhooks' X-Cal-Signature-256 (a hex HMAC-SHA256 of the body with the secret)
+# and {triggerEvent, createdAt, payload} body.
+format: 2
+app: cal_com
+name: Cal.com
+category: productivity
+description: "Bookings in Cal.com - listed, read, cancelled, no-shows marked - event types and free times, and each booking made, rescheduled, cancelled or missed as a trigger."
+docs: https://cal.com/docs/api-reference/v2
+hosts: [api.cal.com]
+base_url: https://api.cal.com/v2
+sign_in:
+  - id: cal_com
+    label: An API key
+    fields:
+      - { name: api_key, label: "The API key (Cal.com's Settings - Developer - API keys; it starts cal_)", secret: true }
+    headers: { Authorization: "Bearer {{ credential.api_key }}" }
+error: >-
+  status < 400 ? null
+  : (has(value.error) && type(value.error) == map && has(value.error.message) ? string(value.error.message)
+    : (has(value.message) ? string(value.message) : null))
+actions:
+  list_bookings:
+    label: List bookings
+    description: "Bookings - upcoming, past, cancelled, unconfirmed or recurring - of one attendee or event type, or starting or changed within times; each with its title, times, status, location, hosts, attendees (and whether they were absent) and answers; up to 1,000."
+    method: GET
+    path: /bookings
+    headers: { cal-api-version: "2026-05-01" }
+    inputs:
+      - { name: status, label: "Only upcoming, past, cancelled, unconfirmed or recurring" }
+      - { name: attendee_email, label: "Only those of this attendee (their email)" }
+      - { name: event_type_id, label: "Only of this event type (its id)" }
+      - { name: starts_after, label: "Starting after (such as 2026-12-01T00:00:00Z)" }
+      - { name: ends_before, label: "Ending before (such as 2026-12-31T23:59:59Z)" }
+      - { name: changed_after, label: "Changed after (such as 2026-12-03T00:00:00Z)" }
+      - { name: sort, label: "By start time: asc or desc" }
+    query:
+      status: "{{ input.status }}"
+      attendeeEmail: "{{ input.attendee_email }}"
+      eventTypeId: "{{ input.event_type_id }}"
+      afterStart: "{{ input.starts_after }}"
+      beforeEnd: "{{ input.ends_before }}"
+      afterUpdatedAt: "{{ input.changed_after }}"
+      sortStart: "{{ input.sort }}"
+      limit: "100"
+    items: "has(value.data) ? value.data : []"
+    next: "has(value.pagination) && value.pagination.hasMore == true && value.pagination.nextCursor != null ? {'cursor': value.pagination.nextCursor} : null"
+    max_pages: 10
+    output: &booking { id: number, uid: text, title: text, description: text, status: text, start: text, end: text, duration: number, eventType: record, location: text, hosts: list, attendees: list, guests: list, bookingFieldsResponses: record, absentHost: boolean, cancellationReason: text, rescheduledFromUid: text, rescheduledToUid: text, metadata: record, createdAt: text, updatedAt: text }
+  get_booking:
+    label: Get a booking
+    description: "One booking by its uid, with its attendees (their names, emails, phone numbers and whether they were absent), hosts, location and answers."
+    method: GET
+    path: "/bookings/{{ input.uid }}"
+    headers: { cal-api-version: "2026-02-25" }
+    inputs:
+      - &uid { name: uid, label: "The booking's uid", required: true }
+    result: value.data
+    output: *booking
+  cancel_booking:
+    label: Cancel a booking
+    description: "A booking cancelled, with the reason the attendees are told."
+    write: true
+    method: POST
+    path: "/bookings/{{ input.uid }}/cancel"
+    headers: { cal-api-version: "2026-02-25" }
+    inputs:
+      - *uid
+      - { name: reason, label: "Why (the attendees are told)" }
+    send: { cancellationReason: "{{ input.reason }}" }
+    result: value.data
+    output: *booking
+  mark_absent:
+    label: Mark a no-show
+    description: "After a booking: its host, or one of its attendees (by email), marked as absent - or as there after all."
+    write: true
+    method: POST
+    path: "/bookings/{{ input.uid }}/mark-absent"
+    headers: { cal-api-version: "2026-02-25" }
+    inputs:
+      - *uid
+      - { name: attendee_email, label: "The attendee who did not come (their email)" }
+      - { name: absent, label: "Absent (no to say they came after all)", kind: boolean, description: "Yes when empty" }
+      - { name: host_absent, label: "The host did not come", kind: boolean }
+    send:
+      host: "{{ input.host_absent }}"
+      attendees: '{{ If(IsBlank(input.attendee_email), Blank(), [{ email: input.attendee_email, absent: Coalesce(input.absent, true) }]) }}'
+    result: value.data
+    output: *booking
+  list_event_types:
+    label: List event types
+    description: "The kinds of booking one offers (such as a 30-minute call): each one's id, title, slug, length and booking questions - yours, or another user's by their username."
+    method: GET
+    path: /event-types
+    headers: { cal-api-version: "2026-06-12" }
+    inputs:
+      - { name: username, label: "Another user's (their username)" }
+    query: { username: "{{ input.username }}" }
+    items: "has(value.data) ? value.data : []"
+    output: { id: number, title: text, slug: text, description: text, lengthInMinutes: number, bookingUrl: text, hidden: boolean, bookingFields: list, locations: list }
+  get_available_slots:
+    label: Find free times
+    description: "The free times of an event type between two times, by day, in a time zone - to offer someone a new time."
+    method: GET
+    path: /slots
+    headers: { cal-api-version: "2024-09-04" }
+    inputs:
+      - { name: event_type_id, label: "The event type's id", required: true }
+      - { name: start, label: "From (such as 2026-12-05T00:00:00Z)", required: true }
+      - { name: end, label: "Until (such as 2026-12-12T00:00:00Z)", required: true }
+      - { name: time_zone, label: "In this time zone (such as Europe/London; UTC when empty)" }
+    query: { eventTypeId: "{{ input.event_type_id }}", start: "{{ input.start }}", end: "{{ input.end }}", timeZone: "{{ input.time_zone }}" }
+    result: "{'days': has(value.data) ? value.data : {}}"
+    output: { days: record }
+  get_me:
+    label: Who the key belongs to
+    description: "The Cal.com user the API key belongs to: their id, username, name, email and time zone."
+    method: GET
+    path: /me
+    result: value.data
+    output: { id: number, username: text, name: text, email: text, timeZone: text, weekStart: text }
+triggers:
+  booking_event:
+    label: A booking made, changed, cancelled or missed
+    description: "Each booking event Cal.com sends - made, rescheduled, cancelled, requested, a no-show marked, a meeting ended - signed with a key of the workflow's own. Turning the workflow on subscribes its address; turning it off ends the subscription."
+    inputs:
+      - { name: events, label: "Which, with commas: BOOKING_CREATED, BOOKING_RESCHEDULED, BOOKING_CANCELLED, BOOKING_REQUESTED, BOOKING_NO_SHOW_UPDATED, MEETING_ENDED ...", description: "BOOKING_CREATED when empty" }
+    webhook:
+      signature: { header: x-cal-signature-256, encoding: hex }
+      secret: webhook_secret
+      id: >-
+        value.triggerEvent + '/' + (has(value.payload) && has(value.payload.uid) ? value.payload.uid
+        : (has(value.payload) && has(value.payload.bookingUid) ? value.payload.bookingUid : (has(value.uid) ? value.uid : ''))) + '/' + value.createdAt
+      only: "(input.events == null || input.events == '' ? ['BOOKING_CREATED'] : input.events.split(',').map(e, e.trim())).exists(e, e == value.triggerEvent)"
+      event: "{'event': value.triggerEvent, 'at': value.createdAt, 'booking': has(value.payload) ? value.payload : value}"
+      register:
+        - method: POST
+          path: /webhooks
+          send:
+            subscriberUrl: "{{ input.address }}"
+            triggers: '{{ If(IsBlank(input.events), ["BOOKING_CREATED"], ForAll(Split(input.events, ",") As e, TrimEnds(e))) }}'
+            active: true
+            secret: "{{ input.secret }}"
+      keep:
+        webhook_secret: input.secret
+        webhook_id: "string(value.data.id)"
+      unregister:
+        - { method: DELETE, path: "/webhooks/{{ input.registered.webhook_id }}" }

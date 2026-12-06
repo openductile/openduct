@@ -1,0 +1,203 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Chatwoot: written by hand from its API reference (https://developers.chatwoot.com/api-reference, the OpenAPI
+# description in chatwoot/chatwoot swagger/swagger.json, read 2026-12-04): Authorization: Bearer (4.19 and later) or
+# the api_access_token header; GET /contacts/search (q, page; meta.has_more), POST /contacts (inbox_id), GET
+# /contacts/{id}/conversations, GET /conversations, POST /conversations (source_id, inbox_id, contact_id), POST
+# /conversations/{id}/messages, /toggle_status, /assignments; POST and DELETE /webhooks, whose deliveries carry
+# X-Chatwoot-Timestamp and X-Chatwoot-Signature: sha256= and the hex HMAC-SHA256 of "{timestamp}.{body}" with the
+# webhook's secret. The answers' shapes ({payload: {contact}}, {payload: {webhook}}, a conversation's id being its
+# display id) and the errors ({error} or {message}) are from Chatwoot's code (app/views/api/v1 and
+# app/controllers/concerns/request_exception_handler.rb, read the same day); the webhook events from
+# chatwoot.com/hc/user-guide/articles/1677693021-how-to-use-webhooks.
+format: 2
+app: chatwoot
+name: Chatwoot
+category: support
+description: "Chatwoot, the open-source customer support inbox, on its cloud or your own server: contacts found and added, conversations opened, answered, assigned and resolved, and a run for each new message or conversation."
+docs: https://developers.chatwoot.com/api-reference/introduction
+hosts: [app.chatwoot.com]
+base_url: https://app.chatwoot.com
+# A Chatwoot of your own, given in the credential, takes the place of app.chatwoot.com.
+base_url_field: address
+sign_in:
+  - id: chatwoot
+    label: An access token (Chatwoot 4.19 and later, and Chatwoot Cloud)
+    fields:
+      - &account { name: account_id, label: "The account's number (in the address after /app/accounts/)" }
+      - { name: token, label: "Your access token (Profile Settings → Access Token)", secret: true }
+      - &address { name: address, label: "Your own Chatwoot's address, such as https://chat.example.com (app.chatwoot.com when empty)", optional: true }
+    headers: { Authorization: "Bearer {{ credential.token }}" }
+  - id: chatwoot_header
+    label: An access token, sent the older way (Chatwoot before 4.19)
+    fields:
+      - *account
+      - { name: token, label: "Your access token (Profile Settings → Access Token)", secret: true }
+      - *address
+    headers: { api_access_token: "{{ credential.token }}" }
+# Chatwoot refuses with {error}, {message} or {description, errors}.
+error: >-
+  status < 400 || type(value) != map ? null
+  : (has(value.error) ? string(value.error) : (has(value.message) ? string(value.message)
+  : (has(value.description) ? string(value.description) : null)))
+actions:
+  search_contacts:
+    label: Find contacts
+    description: "Contacts whose name, email address, phone number or identifier holds the words given, each with the inboxes they are reachable in (and their source id there); up to 300."
+    method: GET
+    path: "/api/v1/accounts/{{ credential.account_id }}/contacts/search"
+    inputs:
+      - { name: query, label: "A name, email address, phone number or identifier", required: true }
+    query: { q: "{{ input.query }}" }
+    items: value.payload
+    next: "has(value.meta) && value.meta.has_more ? {'page': string(int(value.meta.current_page) + 1)} : null"
+    max_pages: 20
+    output: &contact { id: number, name: text, email: text, phone_number: text, identifier: text, blocked: boolean, thumbnail: text, additional_attributes: record, custom_attributes: record, contact_inboxes: list, last_activity_at: number, created_at: number }
+  create_contact:
+    label: Add a contact
+    description: "A new contact in an inbox: name, email address, phone number (+ and country code), identifier and custom attributes; gives the contact and its source id in that inbox."
+    write: true
+    method: POST
+    path: "/api/v1/accounts/{{ credential.account_id }}/contacts"
+    inputs:
+      - &inbox_id { name: inbox_id, label: "The inbox's id (Settings → Inboxes, in its address)", kind: number, required: true }
+      - { name: name, label: Name }
+      - { name: email, label: Email address }
+      - { name: phone_number, label: "Phone number, such as +4915100000000" }
+      - { name: identifier, label: "Its id in another system" }
+      - { name: custom_attributes, label: "Custom attributes (a record)", kind: record }
+    send:
+      inbox_id: "{{ input.inbox_id }}"
+      name: "{{ input.name }}"
+      email: "{{ input.email }}"
+      phone_number: "{{ input.phone_number }}"
+      identifier: "{{ input.identifier }}"
+      custom_attributes: "{{ input.custom_attributes }}"
+    result: >-
+      {'id': value.payload.contact.id, 'name': value.payload.contact.name, 'email': value.payload.contact.email,
+      'phone_number': value.payload.contact.phone_number, 'identifier': value.payload.contact.identifier,
+      'custom_attributes': value.payload.contact.custom_attributes, 'created_at': value.payload.contact.created_at,
+      'source_id': has(value.payload.contact_inbox) && value.payload.contact_inbox != null ? value.payload.contact_inbox.source_id : null}
+    output: { id: number, name: text, email: text, phone_number: text, identifier: text, source_id: text, custom_attributes: record, created_at: number }
+  list_contact_conversations:
+    label: List a contact's conversations
+    description: "Every conversation of one contact, each with its number, inbox, status (open, resolved, pending, snoozed), labels, who it is assigned to and its last message."
+    method: GET
+    path: "/api/v1/accounts/{{ credential.account_id }}/contacts/{{ input.contact_id }}/conversations"
+    inputs:
+      - { name: contact_id, label: "The contact's id", kind: number, required: true }
+    result: value.payload
+    output: &conversation { id: number, uuid: text, inbox_id: number, status: text, labels: list, meta: record, messages: list, additional_attributes: record, custom_attributes: record, can_reply: boolean, created_at: number, timestamp: number }
+  list_conversations:
+    label: List conversations
+    description: "Conversations of the account - open, resolved, pending, snoozed or all; mine, unassigned or assigned; of one inbox; with messages holding the words given - one page, the page given."
+    method: GET
+    path: "/api/v1/accounts/{{ credential.account_id }}/conversations"
+    inputs:
+      - { name: status, label: "open (by default), resolved, pending, snoozed or all" }
+      - { name: assignee_type, label: "all (by default), me, unassigned or assigned" }
+      - { name: inbox_id, label: "Only this inbox's (its id)", kind: number }
+      - { name: query, label: "Only those with a message holding these words" }
+      - { name: page, label: "Which page (1 when empty)", kind: number }
+    query:
+      status: "{{ input.status }}"
+      assignee_type: '{{ If(IsBlank(input.assignee_type), "all", input.assignee_type) }}'
+      inbox_id: "{{ input.inbox_id }}"
+      q: "{{ input.query }}"
+      page: "{{ input.page }}"
+    result: value.data.payload
+    output: *conversation
+  create_conversation:
+    label: Open a conversation
+    description: "A new conversation with a contact in an inbox (an API or website inbox): its source id there, status, the agent or team it goes to, and attributes; gives its number. An inbox that keeps one conversation per contact gives the one already open."
+    write: true
+    method: POST
+    path: "/api/v1/accounts/{{ credential.account_id }}/conversations"
+    inputs:
+      - *inbox_id
+      - { name: contact_id, label: "The contact's id", kind: number, required: true }
+      - { name: source_id, label: "The contact's id in that inbox, such as their phone number (one is made when empty)" }
+      - { name: status, label: "open (by default), pending or resolved" }
+      - { name: assignee_id, label: "To this agent (their id)", kind: number }
+      - { name: team_id, label: "To this team (its id)", kind: number }
+      - { name: custom_attributes, label: "Custom attributes (a record)", kind: record }
+    send:
+      inbox_id: "{{ input.inbox_id }}"
+      contact_id: "{{ input.contact_id }}"
+      source_id: "{{ input.source_id }}"
+      status: "{{ input.status }}"
+      assignee_id: "{{ input.assignee_id }}"
+      team_id: "{{ input.team_id }}"
+      custom_attributes: "{{ input.custom_attributes }}"
+    output: *conversation
+  create_message:
+    label: Add a message
+    description: "A message in a conversation: a reply to the contact (outgoing), one from the contact (incoming, in an API inbox), or a private note only agents see."
+    write: true
+    method: POST
+    path: "/api/v1/accounts/{{ credential.account_id }}/conversations/{{ input.conversation_id }}/messages"
+    inputs:
+      - &conversation_id { name: conversation_id, label: "The conversation's number (as in its address)", kind: number, required: true }
+      - { name: content, label: "The message", required: true }
+      - { name: message_type, label: "outgoing (a reply, by default) or incoming (from the contact)" }
+      - { name: private, label: "A private note, for agents only", kind: boolean }
+    send:
+      content: "{{ input.content }}"
+      message_type: "{{ input.message_type }}"
+      private: "{{ input.private }}"
+    output: { id: number, content: text, message_type: number, private: boolean, conversation_id: number, inbox_id: number, created_at: number, status: text, sender: record }
+  set_status:
+    label: Resolve, reopen or snooze a conversation
+    description: "Sets a conversation open, resolved, pending or snoozed (until a time, or the contact's next message)."
+    write: true
+    method: POST
+    path: "/api/v1/accounts/{{ credential.account_id }}/conversations/{{ input.conversation_id }}/toggle_status"
+    inputs:
+      - *conversation_id
+      - { name: status, label: "open, resolved, pending or snoozed", required: true }
+      - { name: snoozed_until, label: "Snoozed until (seconds since 1970)", kind: number }
+    send: { status: "{{ input.status }}", snoozed_until: "{{ input.snoozed_until }}" }
+    result: value.payload
+    output: { success: boolean, conversation_id: number, current_status: text, snoozed_until: text }
+  assign_conversation:
+    label: Assign a conversation
+    description: "Gives a conversation to an agent, or to a team when no agent is named."
+    write: true
+    method: POST
+    path: "/api/v1/accounts/{{ credential.account_id }}/conversations/{{ input.conversation_id }}/assignments"
+    inputs:
+      - *conversation_id
+      - { name: assignee_id, label: "The agent's id", kind: number }
+      - { name: team_id, label: "Or the team's id", kind: number }
+    send: { assignee_id: "{{ input.assignee_id }}", team_id: "{{ input.team_id }}" }
+    output: { id: number, name: text, email: text, available_name: text, role: text }
+triggers:
+  event:
+    label: A new message or conversation
+    description: >-
+      Each event Chatwoot sends for the account - by default a new message (message_created), or those named:
+      conversation_created, conversation_status_changed, conversation_updated, message_updated, contact_created,
+      contact_updated... A message carries content, message_type (incoming from the contact, outgoing from an agent),
+      private, sender, conversation and inbox. Turning the workflow on adds a webhook to the account, and turning it
+      off removes it.
+    inputs:
+      - { name: events, label: "Which, separated by commas: message_created, conversation_created, conversation_status_changed, conversation_updated, contact_created...", description: "message_created when empty" }
+    webhook:
+      signature: { header: x-chatwoot-signature, prefix: "sha256=", time_header: x-chatwoot-timestamp, signed: "{time}.{body}", encoding: hex }
+      secret: webhook_secret
+      id: >-
+        value.event + ':' + (has(value.id) ? string(value.id) : '') + ':'
+        + (has(value.updated_at) ? string(value.updated_at) : (has(value.created_at) ? string(value.created_at) : ''))
+      only: "value.event in (input.events == null ? ['message_created'] : input.events.split(',').map(e, e.trim()))"
+      register:
+        - method: POST
+          path: "/api/v1/accounts/{{ credential.account_id }}/webhooks"
+          send:
+            url: "{{ input.address }}"
+            name: OpenDuct workflow
+            subscriptions: '{{ If(IsBlank(input.events), ["message_created"], ForAll(Split(input.events, ",") As e, TrimEnds(e))) }}'
+      keep:
+        webhook_secret: "has(value.payload) ? value.payload.webhook.secret : value.secret"
+        webhook_id: "string(has(value.payload) ? value.payload.webhook.id : value.id)"
+      unregister:
+        - { method: DELETE, path: "/api/v1/accounts/{{ credential.account_id }}/webhooks/{{ input.registered.webhook_id }}" }

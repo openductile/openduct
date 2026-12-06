@@ -1,5 +1,6 @@
 # Copyright 2026 Ductile AI, Inc
 # SPDX-License-Identifier: Apache-2.0
+format: 2
 app: supabase
 name: Supabase
 category: data
@@ -16,7 +17,7 @@ sign_in:
     headers:
       apikey: "{{ credential.api_key }}"
       # An older key is a token, read from Authorization too; a new one goes in apikey alone.
-      Authorization: "{{ credential.api_key.startsWith('eyJ') ? 'Bearer ' + credential.api_key : '' }}"
+      Authorization: '{{ If(IsBlank(credential.api_key), Blank(), If(StartsWith(credential.api_key, "eyJ"), If(IsBlank(credential.api_key), Blank(), "Bearer " & credential.api_key), "")) }}'
 error: "status >= 400 ? value.message : null"
 default_action: add_row
 # Conditions are sent as one: and=(email.eq."ann@example.com",total.gt.100). A value is quoted, so a comma or a
@@ -46,14 +47,11 @@ actions:
       - { name: order, label: "In the order of a column: created_at.desc" }
       - { name: limit, label: "At most this many rows (under 1,000)", kind: number }
     query:
-      select: "{{ has(input.columns) && input.columns != null ? input.columns : '*' }}"
+      select: '{{ If(And(Not(IsMissing(input.columns)), (input.columns <> Blank())), input.columns, "*") }}'
       and: >-
-        {{ (has(input.match) && input.match != null && size(input.match) > 0) || (has(input.where) && input.where != null)
-        ? '(' + ((has(input.match) && input.match != null
-        ? input.match.map(k, input.match[k] == null ? k + '.is.null' : k + '.eq."' + string(input.match[k]).replace('"', '\\"') + '"')
-        : []) + (has(input.where) && input.where != null ? [input.where] : [])).join(',') + ')' : null }}
+        {{ If(Or(And(And(Not(IsMissing(input.match)), (input.match <> Blank())), (Len(input.match) > 0)), And(Not(IsMissing(input.where)), (input.where <> Blank()))), (("(" & Concat((If(And(Not(IsMissing(input.match)), (input.match <> Blank())), If(IsBlank(input.match), Blank(), ForAll(input.match As k, If((input.match[k] = Blank()), If(IsBlank(k), Blank(), k & ".is.null"), If(Or(IsBlank(k), IsBlank(input.match)), Blank(), ((k & ".eq.""") & Substitute(Text(input.match[k]), """", "\""")) & """")))), []) + If(And(Not(IsMissing(input.where)), (input.where <> Blank())), If(IsBlank(input.where), Blank(), [input.where]), [])), Value, ",")) & ")"), Blank()) }}
       order: "{{ input.order }}"
-      limit: "{{ has(input.limit) && input.limit != null ? input.limit : 1000 }}"
+      limit: "{{ If(And(Not(IsMissing(input.limit)), (input.limit <> Blank())), input.limit, 1000) }}"
     items: value
     # Supabase gives at most 1,000 rows at a time: a full page means there may be more.
     next: "size(value) < 1000 ? null : {'offset': (page == null ? 0 : int(page.offset)) + 1000}"
@@ -72,8 +70,7 @@ actions:
     query:
       # Never every row: no condition at all is sent as (), which Supabase refuses.
       and: >-
-        {{ '(' + (input.match.map(k, input.match[k] == null ? k + '.is.null' : k + '.eq."' + string(input.match[k]).replace('"', '\\"') + '"')
-        + (has(input.where) && input.where != null ? [input.where] : [])).join(',') + ')' }}
+        {{ If(IsBlank(input.match), Blank(), ("(" & Concat((ForAll(input.match As k, If((input.match[k] = Blank()), If(IsBlank(k), Blank(), k & ".is.null"), If(Or(IsBlank(k), IsBlank(input.match)), Blank(), ((k & ".eq.""") & Substitute(Text(input.match[k]), """", "\""")) & """"))) + If(And(Not(IsMissing(input.where)), (input.where <> Blank())), If(IsBlank(input.where), Blank(), [input.where]), [])), Value, ",")) & ")") }}
     send: "{{ input.set }}"
     items: value
   delete_rows:
@@ -89,6 +86,17 @@ actions:
       - { name: where, label: "And other conditions, as column.operator.value with commas" }
     query:
       and: >-
-        {{ '(' + (input.match.map(k, input.match[k] == null ? k + '.is.null' : k + '.eq."' + string(input.match[k]).replace('"', '\\"') + '"')
-        + (has(input.where) && input.where != null ? [input.where] : [])).join(',') + ')' }}
+        {{ If(IsBlank(input.match), Blank(), ("(" & Concat((ForAll(input.match As k, If((input.match[k] = Blank()), If(IsBlank(k), Blank(), k & ".is.null"), If(Or(IsBlank(k), IsBlank(input.match)), Blank(), ((k & ".eq.""") & Substitute(Text(input.match[k]), """", "\""")) & """"))) + If(And(Not(IsMissing(input.where)), (input.where <> Blank())), If(IsBlank(input.where), Blank(), [input.where]), [])), Value, ",")) & ")") }}
     items: value
+  call_function:
+    label: Run a database function
+    description: >-
+      A function of the project's database, run with the values given by name, and its answer. One call is one
+      transaction: what the function writes is kept whole, or - when it fails or raises an error - not at all.
+    write: true
+    method: POST
+    path: "/rest/v1/rpc/{{ input.function }}"
+    inputs:
+      - { name: function, label: "The function's name", required: true }
+      - { name: args, label: "Its values, by the names the function gives them", kind: record }
+    send: "{{ If(IsBlank(input.args), {}, input.args) }}"

@@ -1,0 +1,114 @@
+format: 2
+name: This week's LinkedIn posts, drafted from your own ideas in Notion and posted on your yes
+description: >-
+  Every Monday morning the three oldest ideas in your Notion ideas database - tagged idea and not used yet - are
+  turned into LinkedIn posts by a model, in your voice (from a few posts of yours you paste in once). You get an
+  email with a link to a page showing the three drafts: change any word, untick the ones you do not want, and
+  send. Each one you keep goes out on its own day - Tuesday, Wednesday and Thursday at 9:00 unless you change
+  them - and its idea is marked used in Notion, so it is not drafted again. Nothing is posted without your yes; an
+  answer not given by Wednesday posts nothing. Only your ideas' titles and notes, and your sample posts, go to the
+  model. Needs: a Notion credential called notion (the ideas database shared with it, with a Tags multi-select, a
+  Used checkbox and a Notes text property), an AI credential called model, a LinkedIn sign-in called linkedin, and
+  a Gmail sign-in called gmail.
+category: AI
+trigger:
+  schedule: { every: week, on: [monday], at: "07:30", timezone: Europe/Berlin }
+sample:
+  scheduled_at: "2026-12-07T06:30:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own.
+      ideas_database: '{{ "your-notion-database-id" }}'
+      my_email: '{{ "ana@studio.example" }}'
+      time_zone: '{{ "Europe/Berlin" }}'
+      # The days after Monday the posts go out (1 = Tuesday), and the time.
+      post_days: "{{ [1, 2, 3] }}"
+      post_time: '{{ "09:00" }}'
+      # Two or three posts of yours, so the drafts sound like you.
+      my_posts: >-
+        {{ "We quoted a client four weeks for a website. It took six. Not because of the code - because nobody had
+        decided who signs off the copy. Now that is the first question we ask." & Char(10) & "---" & Char(10) &
+        "Small thing that changed our week: no meetings before 11. The mornings are for the work itself." }}
+  - name: ideas
+    notion:
+      action: query_database
+      credential: notion
+      database_id: "{{ steps.settings.ideas_database }}"
+      filter:
+        and:
+          - { property: Tags, multi_select: { contains: idea } }
+          - { property: Used, checkbox: { equals: false } }
+    retry: { attempts: 3, wait: 30s }
+  - name: picked
+    set:
+      notes: >-
+        {{ ForAll(FirstN(Sort(Coalesce(steps.ideas, []) As i, Coalesce(i.created_time, "")), 3) As n,
+        { id: n.id,
+          title: Concat(Coalesce(n.properties.Name.title, []) As t, t.plain_text, ""),
+          notes: Left(Concat(Coalesce(n.properties.Notes.rich_text, []) As r, r.plain_text, ""), 1500) }) }}
+  - where: "{{ CountRows(steps.picked.notes) > 0 }}"
+  - name: drafts
+    ai:
+      credential: model
+      system: >-
+        You write LinkedIn posts for a small business owner, in their own voice - as the sample posts show it: their
+        length, their words, how they open. One post for each idea given, in the same order. Plain text, short
+        paragraphs, no hashtag walls (at most two), no emojis unless the samples use them, nothing the idea does not
+        say - no made-up numbers, clients or results. Each post at most 1,300 characters.
+      prompt: >-
+        {{ "Sample posts:" & Char(10) & steps.settings.my_posts & Char(10) & Char(10) & "Ideas:" & Char(10) &
+        Concat(steps.picked.notes As n, "- " & n.title & If(IsBlank(n.notes), "", ": " & n.notes), Char(10)) }}
+      schema:
+        type: object
+        properties:
+          posts: { type: array, items: { type: string, maxLength: 1500 }, maxItems: 3 }
+        required: [posts]
+      max_tokens: 2000
+    retry: { attempts: 2, wait: 30s }
+  - name: tell_me
+    gmail:
+      action: send_email
+      credential: gmail
+      to: "{{ steps.settings.my_email }}"
+      subject: '{{ "This week''s LinkedIn drafts (" & CountRows(steps.picked.notes) & ")" }}'
+      text: >-
+        {{ "Your drafts for this week are ready. Read them, change anything, untick what should not go out, and send:" &
+        Char(10) & links.review & Char(10) & Char(10) & "Nothing is posted until you answer; after Wednesday the drafts are dropped." }}
+    retry: { attempts: 3, wait: 30s }
+  - name: review
+    form:
+      title: This week's LinkedIn posts
+      description: '{{ "From your ideas: " & Concat(steps.picked.notes As n, n.title, "; ") }}'
+      fields:
+        - { name: post_1, label: Tuesday's post, type: long_text, max_length: 3000, default: '{{ Coalesce(Index(Coalesce(steps.drafts.json.posts, []), 1), "") }}' }
+        - { name: post_2, label: Wednesday's post, type: long_text, max_length: 3000, default: '{{ If(CountRows(Coalesce(steps.drafts.json.posts, [])) >= 2, Index(steps.drafts.json.posts, 2), "") }}' }
+        - { name: post_3, label: Thursday's post, type: long_text, max_length: 3000, default: '{{ If(CountRows(Coalesce(steps.drafts.json.posts, [])) >= 3, Index(steps.drafts.json.posts, 3), "") }}' }
+        - { name: go, label: Post these, type: checkbox, options: ["1", "2", "3"] }
+      timeout: 2d
+      on_timeout: continue
+  - where: "{{ Not(steps.review.timed_out) }}"
+  - name: chosen
+    set:
+      posts: >-
+        {{ Filter(ForAll(Sequence(CountRows(steps.picked.notes)) As k,
+        { n: k, page: Index(steps.picked.notes, k).id,
+          text: Trim(Switch(k, 1, steps.review.post_1, 2, steps.review.post_2, steps.review.post_3)),
+          at: parse_time(format_time(add_time(trunc_time(scheduled_at, "week", steps.settings.time_zone), Index(steps.settings.post_days, k), "days"), "%Y-%m-%d", steps.settings.time_zone) & " " & steps.settings.post_time, "%Y-%m-%d %H:%M", steps.settings.time_zone) }) As p,
+        And(Text(p.n) in Coalesce(steps.review.go, []), Not(IsBlank(p.text)))) }}
+  - name: each
+    for_each:
+      items: "{{ steps.chosen.posts }}"
+      steps:
+        - name: its_day
+          wait: { until: "{{ format_time(item.at) }}" }
+        - name: posted
+          linkedin: { action: post, credential: linkedin, text: "{{ item.text }}" }
+          retry: { attempts: 3, wait: 1m }
+        - name: used
+          notion:
+            action: update_page
+            credential: notion
+            page_id: "{{ item.page }}"
+            properties: { Used: { checkbox: true } }
+          retry: { attempts: 3, wait: 30s }

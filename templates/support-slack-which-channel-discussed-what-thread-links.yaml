@@ -1,0 +1,110 @@
+format: 2
+name: Find where something was discussed in your Slack channels, with links to the threads
+description: >-
+  Ask your Slack app in a direct message - "where did we talk about moving the warehouse?" - and it looks through the
+  last six months of the public channels you choose, thread by thread, and answers with the five threads that match
+  best: the channel, the day, how the thread starts, how many replies it has, and a link straight to it. Threads are
+  matched here, word by word, and the closest are read whole with their replies before they are ranked again - no
+  model reads your messages. Only public channels are searched, so an answer never shows a private channel's
+  messages; a channel you named that is private is left out. Needs: a Slack credential called slack (the app, with
+  its signing secret, reading direct messages and channels:history and channels:read, a member of the channels).
+category: Productivity
+trigger:
+  slack: { when: message, credential: slack }
+# What a test runs on: a direct message as Slack sends it.
+sample:
+  type: message
+  channel: D024BE91L
+  channel_type: im
+  user: U024BE7LH
+  text: Where did we talk about the price list for 2027?
+  ts: "1796300000.000500"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the channels to look through (their ids, C...), your workspace's address, and how
+      # many days back.
+      channels: '{{ ["C012AB3CD", "C0OPS00042", "C0SALES017"] }}'
+      workspace: '{{ "https://harbourworks.slack.com" }}'
+      days: "{{ 180 }}"
+  - where: '{{ And(channel_type = "im", IsBlank(bot_id), IsBlank(subtype)) }}'
+  # The question's words, each cut to its stem (price, prices and pricing alike).
+  - name: question
+    javascript: |
+      const stop = new Set("a an and are as at be by can could did do does for from had has have how i if in is it its me my of on or our the to was we were what when where which who why will with you your about talk talked discuss discussed discussion said say mention mentioned anyone someone thread threads channel channels slack".split(" "));
+      const stem = (w) => { const v = w.length > 4 ? w.replace(/(ings|ing|ions|ion|ments|ment|ed|es|e|s|ly)$/, "") : w; return (v.length > 3 ? v.replace(/[es]$/, "") : v).slice(0, 6); };
+      const text = String(value.text || "").replace(/<[^>]+>/g, " ").trim().slice(0, 500);
+      const words = [...new Set(text.toLowerCase().split(/[^\p{L}\p{N}]+/u).filter((w) => w.length > 2 && !stop.has(w)).map(stem))];
+      return { text, words };
+  - name: asked
+    if:
+      when: "{{ CountRows(steps.question.words) = 0 }}"
+      then:
+        - name: how
+          slack: { action: reply, credential: slack, channel: "{{ channel }}", thread_ts: "{{ ts }}", text: "Tell me what it was about - a few words, such as: the 2027 price list." }
+        - stop: {}
+  # Only the public channels among those chosen.
+  - name: public
+    slack: { action: list_channels, credential: slack, types: public_channel }
+    retry: { attempts: 2, wait: 10s }
+  - name: chosen
+    javascript: |
+      const open = new Map((steps.public || []).filter((c) => !c.is_private).map((c) => [c.id, c.name]));
+      return steps.settings.channels.filter((id) => open.has(id)).map((id) => ({ id, name: open.get(id) }));
+  - name: history
+    for_each:
+      items: "{{ steps.chosen }}"
+      steps:
+        - name: messages
+          slack: { action: list_messages, credential: slack, channel: "{{ item.id }}", since: '{{ format_time(add_time(Now(), -steps.settings.days, "days"), "%Y-%m-%dT%H:%M:%SZ") }}' }
+          retry: { attempts: 3, wait: 30s }
+          on_error: continue
+  # Each thread's first message scored by the question's words it holds; the closest ten go on to be read whole.
+  - name: first_pass
+    javascript: |
+      const stem = (w) => { const v = w.length > 4 ? w.replace(/(ings|ing|ions|ion|ments|ment|ed|es|e|s|ly)$/, "") : w; return (v.length > 3 ? v.replace(/[es]$/, "") : v).slice(0, 6); };
+      const q = new Set(steps.question.words);
+      const score = (t) => [...new Set(String(t || "").toLowerCase().split(/[^\p{L}\p{N}]+/u).map(stem))].filter((w) => q.has(w)).length;
+      const all = [];
+      (steps.history || []).forEach((h, i) => {
+        const c = steps.chosen[i];
+        for (const m of ((h || {}).messages || [])) {
+          if (m.subtype && m.subtype !== "thread_broadcast") continue;
+          all.push({ channel: c.id, name: c.name, ts: m.ts, text: String(m.text || ""), replies: Number(m.reply_count || 0), score: score(m.text) });
+        }
+      });
+      return all.filter((t) => t.score > 0).sort((a, b) => b.score - a.score || b.replies - a.replies).slice(0, 10);
+  - name: threads
+    for_each:
+      items: "{{ Filter(steps.first_pass, replies > 0) }}"
+      steps:
+        - name: replies
+          slack: { action: list_replies, credential: slack, channel: "{{ item.channel }}", ts: "{{ item.ts }}" }
+          retry: { attempts: 2, wait: 15s }
+          on_error: continue
+  # Ranked again on the whole thread: the words matched (most count), then how many messages hold them.
+  - name: ranked
+    javascript: |
+      const stem = (w) => { const v = w.length > 4 ? w.replace(/(ings|ing|ions|ion|ments|ment|ed|es|e|s|ly)$/, "") : w; return (v.length > 3 ? v.replace(/[es]$/, "") : v).slice(0, 6); };
+      const q = new Set(steps.question.words);
+      const has = (t) => [...new Set(String(t || "").toLowerCase().split(/[^\p{L}\p{N}]+/u).map(stem))].filter((w) => q.has(w));
+      const read = steps.first_pass.filter((t) => t.replies > 0);
+      return steps.first_pass.map((t) => {
+        const i = read.indexOf(t);
+        const msgs = i >= 0 ? (((steps.threads || [])[i] || {}).replies || []) : [];
+        const texts = msgs.length ? msgs.map((m) => m.text) : [t.text];
+        const words = new Set(texts.flatMap(has));
+        return { ...t, words: words.size, hits: texts.filter((x) => has(x).length).length, count: Math.max(t.replies, msgs.length - 1) };
+      }).sort((a, b) => b.words - a.words || b.hits - a.hits || b.count - a.count).slice(0, 5);
+  - name: reply
+    javascript: |
+      const base = String(steps.settings.workspace).replace(/\/+$/, "");
+      if (!steps.chosen.length) return { text: "None of the channels chosen is a public channel the app can read." };
+      if (!steps.ranked.length) return { text: "Nothing in " + steps.chosen.map((c) => "#" + c.name).join(", ") + " over the last " + steps.settings.days + " days matches that. Try other words." };
+      const day = (ts) => new Date(Number(String(ts).split(".")[0]) * 1000).toISOString().slice(0, 10);
+      const first = (t) => { const l = t.replace(/<(https?:[^|>]+)\|([^>]+)>/g, "$2").replace(/<[^>]+>/g, "").replace(/\s+/g, " ").trim(); return l.length > 110 ? l.slice(0, 110).replace(/\s+\S*$/, "") + "…" : l; };
+      const lines = steps.ranked.map((t) => "• #" + t.name + ", " + day(t.ts) + ": \"" + first(t.text) + "\" - " + t.count + " " + (t.count === 1 ? "reply" : "replies") + " - <" + base + "/archives/" + t.channel + "/p" + String(t.ts).replace(".", "") + "|open the thread>");
+      return { text: "Where it came up, the closest first:\n" + lines.join("\n") };
+  - name: answered
+    slack: { action: reply, credential: slack, channel: "{{ channel }}", thread_ts: "{{ ts }}", text: "{{ steps.reply.text }}" }
+    retry: { attempts: 3, wait: 10s }

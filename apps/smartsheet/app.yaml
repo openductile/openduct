@@ -1,0 +1,149 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Smartsheet: written by hand from Smartsheet's API reference, https://developers.smartsheet.com/api/smartsheet
+# (read 2026-12-04): Base URL (api.smartsheet.com, api.smartsheet.eu, api.smartsheet.au, /2.0), Authentication (an
+# access token as a Bearer token), OAuth (app.smartsheet.com/b/authorize, POST /2.0/token, READ_SHEETS and
+# WRITE_SHEETS), List sheets, Get sheet (rowsModifiedSince, columnIds, page and pageSize), List columns, Get row
+# (include=columns), Add rows and Update rows (cells of columnId and value; toTop or toBottom), and Error Codes
+# ({errorCode, message, refId}). A row's cells name their column by its id: actions here read and write them by the
+# column's title, looking the ids up first.
+format: 2
+app: smartsheet
+name: Smartsheet
+category: productivity
+description: "Sheets and their rows in Smartsheet - rows read (by column title), added and changed - and new or changed rows as a trigger."
+docs: https://developers.smartsheet.com/api/smartsheet
+hosts: [api.smartsheet.com, api.smartsheet.eu, api.smartsheet.au]
+base_url: https://api.smartsheet.com/2.0
+sign_in:
+  - id: smartsheet
+    label: An API access token
+    fields:
+      - &token { name: token, label: "The access token (Smartsheet's Account - Apps & Integrations - API Access)", secret: true }
+    headers: &headers { Authorization: "Bearer {{ credential.token }}" }
+  - id: smartsheet_eu
+    label: An API access token (Smartsheet Regions Europe)
+    base_url: https://api.smartsheet.eu/2.0
+    fields: [*token]
+    headers: *headers
+  - id: smartsheet_au
+    label: An API access token (Smartsheet Regions Australia)
+    base_url: https://api.smartsheet.au/2.0
+    fields: [*token]
+    headers: *headers
+  - id: smartsheet_oauth
+    label: Sign in with Smartsheet
+    oauth2:
+      authorize: https://app.smartsheet.com/b/authorize
+      token: https://api.smartsheet.com/2.0/token
+      scopes: [READ_SHEETS, WRITE_SHEETS]
+    headers: { Authorization: "Bearer {{ credential.access_token }}" }
+error: "status < 400 ? null : (has(value.message) ? string(value.message) + (has(value.errorCode) ? ' (' + string(value.errorCode) + ')' : '') : null)"
+actions:
+  list_sheets:
+    label: List sheets
+    description: "The sheets one can open, each with its id, name, access level, link and when it last changed."
+    method: GET
+    path: /sheets
+    query: { pageSize: "100" }
+    items: "has(value.data) ? value.data : []"
+    next: "has(value.pageNumber) && has(value.totalPages) && value.pageNumber < value.totalPages ? {'page': string(int(value.pageNumber) + 1)} : null"
+    max_pages: 20
+    output: { id: number, name: text, accessLevel: text, permalink: text, createdAt: text, modifiedAt: text }
+  list_columns:
+    label: List columns
+    description: "A sheet's columns: each one's id, title, type (TEXT_NUMBER, DATE, PICKLIST, CONTACT_LIST ...), its choices and whether it is the primary column."
+    method: GET
+    path: "/sheets/{{ input.sheet_id }}/columns"
+    inputs:
+      - &sheet { name: sheet_id, label: "The sheet's id", required: true }
+    query: { includeAll: "true" }
+    items: "has(value.data) ? value.data : []"
+    output: { id: number, index: number, title: text, type: text, primary: boolean, options: list, hidden: boolean }
+  list_rows:
+    label: List rows
+    description: "A sheet's rows - all, or only those changed since a time - each with its id, number, times and its cells by column title ({column, value, display}); up to 5,000."
+    method: GET
+    path: "/sheets/{{ input.sheet_id }}"
+    inputs:
+      - *sheet
+      - { name: changed_since, label: "Only rows changed since (such as 2026-12-01T00:00:00Z)" }
+    query: { rowsModifiedSince: "{{ input.changed_since }}", pageSize: "500" }
+    items: &rows >-
+      has(value.rows) ? value.rows.map(r, {'id': r.id, 'rowNumber': r.rowNumber, 'parentId': has(r.parentId) ? r.parentId : null,
+      'createdAt': has(r.createdAt) ? r.createdAt : null, 'modifiedAt': has(r.modifiedAt) ? r.modifiedAt : null,
+      'cells': r.cells.map(c, {'column': value.columns.exists(k, k.id == c.columnId) ? value.columns.filter(k, k.id == c.columnId)[0].title : string(c.columnId),
+      'value': has(c.value) ? c.value : null, 'display': has(c.displayValue) ? c.displayValue : null})}) : []
+    next: "has(value.rows) && size(value.rows) == 500 ? {'page': string((page == null ? 1 : int(page.page)) + 1)} : null"
+    max_pages: 10
+    output: &row { id: number, rowNumber: number, parentId: number, createdAt: text, modifiedAt: text, cells: list }
+  get_row:
+    label: Get a row
+    description: "One row of a sheet with its cells by column title."
+    method: GET
+    path: "/sheets/{{ input.sheet_id }}/rows/{{ input.row_id }}"
+    inputs:
+      - *sheet
+      - &row_id { name: row_id, label: "The row's id", required: true }
+    query: { include: columns }
+    result: >-
+      {'id': value.id, 'rowNumber': value.rowNumber, 'parentId': has(value.parentId) ? value.parentId : null,
+      'createdAt': has(value.createdAt) ? value.createdAt : null, 'modifiedAt': has(value.modifiedAt) ? value.modifiedAt : null,
+      'cells': value.cells.map(c, {'column': has(value.columns) && value.columns.exists(k, k.id == c.columnId) ? value.columns.filter(k, k.id == c.columnId)[0].title : string(c.columnId),
+      'value': has(c.value) ? c.value : null, 'display': has(c.displayValue) ? c.displayValue : null})}
+    output: *row
+  add_row:
+    label: Add a row
+    description: "A row added to a sheet, at its bottom or top, its values given by column title (such as {Task: Order labels, Status: Open}); titles the sheet does not have are left out."
+    write: true
+    method: GET
+    path: "/sheets/{{ input.sheet_id }}/columns"
+    query: { includeAll: "true" }
+    inputs:
+      - *sheet
+      - &values { name: values, label: "Its values by column title (such as {Task: Order labels, Status: Open})", kind: record, required: true }
+      - { name: to_top, label: "At the top (the bottom when not)", kind: boolean }
+    then:
+      - method: POST
+        path: "/sheets/{{ input.sheet_id }}/rows"
+        send:
+          - toTop: '{{ If(input.to_top = true, true, Blank()) }}'
+            toBottom: '{{ If(input.to_top = true, Blank(), true) }}'
+            cells: &cells '{{ Filter(ForAll(input.answers[0].data As c, { columnId: c.id, value: get(input.values, c.title) }), !IsBlank(value)) }}'
+        result: "value.result[0]"
+    output: &written { id: number, rowNumber: number, sheetId: number, createdAt: text, modifiedAt: text, cells: list }
+  update_row:
+    label: Change a row
+    description: "A row's values changed by column title; the other cells are left as they are."
+    write: true
+    method: GET
+    path: "/sheets/{{ input.sheet_id }}/columns"
+    query: { includeAll: "true" }
+    inputs:
+      - *sheet
+      - *row_id
+      - *values
+    then:
+      - method: PUT
+        path: "/sheets/{{ input.sheet_id }}/rows"
+        send:
+          - id: "{{ input.row_id }}"
+            cells: *cells
+        result: "value.result[0]"
+    output: *written
+triggers:
+  row_changed:
+    label: A row added or changed
+    description: "Each row of a sheet added or changed, asked for every 5 minutes (rows changed in the day before each poll); a row runs again each time it changes. The first poll notes what is there and runs nothing."
+    inputs:
+      - *sheet
+    poll:
+      method: GET
+      path: "/sheets/{{ input.sheet_id }}"
+      query:
+        rowsModifiedSince: '{{ format_time(add_time(Coalesce(input.now, Now()), -1, "days"), "%Y-%m-%dT%H:%M:%SZ") }}'
+        pageSize: "500"
+      items: *rows
+      id: "string(item.id)"
+      version: item.modifiedAt
+      every: 5m

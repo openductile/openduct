@@ -136,7 +136,7 @@ async fn poll_once(
                 pending: true,
                 ..Seen::default()
             });
-            let said: String = error.chars().take(500).collect();
+            let said = crate::keep_values::failing(&error);
             if seen.failing.as_deref() != Some(said.as_str()) {
                 say_failed(shared, topics, workflow, slot, "poll", &error, started).await;
             }
@@ -204,10 +204,15 @@ async fn say_failed(
     });
     let message = Outgoing {
         key: Some(Bytes::from(id.into_bytes())),
-        value: Some(Bytes::from(history.to_string().into_bytes())),
+        value: Some(Bytes::from(
+            crate::keep_values::in_history(history).to_string().into_bytes(),
+        )),
         headers: Vec::new(),
     };
-    if let Err(e) = shared.produce(&topics.runs, 0, vec![message]).await {
-        tracing::warn!(workflow = workflow.id, error = %e, "a failed poll could not be kept in the history");
+    match shared.produce(&topics.runs, 0, vec![message]).await {
+        Ok(_) => crate::usage::written(topics.id()),
+        Err(e) => {
+            tracing::warn!(workflow = workflow.id, error = %e, "a failed poll could not be kept in the history");
+        }
     }
 }

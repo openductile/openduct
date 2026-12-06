@@ -1,0 +1,88 @@
+format: 2
+name: '"On my way" texts with a live arrival time from the map'
+description: >-
+  A technician leaving for a ServiceM8 job opens a short form on the phone - the job number, their first name and
+  where they are now - and the customer gets a text from your Twilio number: "Hi Ana, Bo from Harbour Plumbing is on
+  the way and should be there around 10:40 AM." The arrival time is Google Maps' drive from where the technician is to
+  the job's address in the traffic right now, and five minutes to park, not a guess. A note on the ServiceM8 job keeps the time the text went and
+  the arrival time given. Customers wait at home knowing when to open the door, and fewer call the office to ask. The
+  text goes to the job's contact (the primary one first) with a mobile number; numbers written without a country code
+  take yours. Nothing is sent to a model. Needs: a ServiceM8 credential called servicem8, a Google Maps credential
+  called google_maps, and a Twilio credential called twilio.
+category: Operations
+trigger:
+  form:
+    title: On my way
+    fields:
+      - { name: job, label: "Job number", type: text, required: true, max_length: 20, placeholder: "1042" }
+      - { name: technician, label: "Your first name", type: text, required: true, max_length: 40 }
+      - { name: from, label: "Where you are now (a street and town, or the last job's address)", type: text, required: true, max_length: 200 }
+    thanks: Thank you - the customer is told when you will be there.
+# What a test runs on: an answer as the form gives it.
+sample:
+  job: "1042"
+  technician: Bo
+  from: 8 Oak Street, Springfield
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the business name customers know, your Twilio number, your country's calling code
+      # (for numbers written without one), your time zone, and whether times are written 10:40 AM (true) or 10:40.
+      business: '{{ "Harbour Plumbing" }}'
+      from_number: '{{ "+15550100000" }}'
+      calling_code: '{{ "+1" }}'
+      zone: '{{ "America/Chicago" }}'
+      clock_12h: "{{ true }}"
+  - name: found
+    servicem8:
+      action: list_jobs
+      credential: servicem8
+      filter: '{{ "generated_job_id eq " & Char(39) & regex_replace(Trim(job), "[^A-Za-z0-9-]", "") & Char(39) }}'
+    retry: { attempts: 3, wait: 30s }
+  - name: the_job
+    set:
+      job: '{{ First(Filter(Coalesce(steps.found, []) As j, Lower(j.generated_job_id) = Lower(Trim(value.job)))) }}'
+  - where: '{{ Not(IsBlank(steps.the_job.job.job_address)) }}'
+  - name: contacts
+    servicem8: { action: list_job_contacts, credential: servicem8, job_uuid: "{{ steps.the_job.job.uuid }}" }
+    retry: { attempts: 3, wait: 30s }
+  - name: person
+    javascript: |
+      const s = steps.settings;
+      const list = (steps.contacts || []).filter((c) => c.mobile || c.phone);
+      list.sort((a, b) => (b.is_primary_contact === "1") - (a.is_primary_contact === "1") || (a.type === "JOB" ? -1 : 0));
+      const c = list[0] || {};
+      let n = String(c.mobile || c.phone || "").replace(/[\s().-]/g, "");
+      if (n.startsWith("00")) n = "+" + n.slice(2);
+      else if (n && !n.startsWith("+")) n = s.calling_code + n.replace(/^0/, "");
+      const ok = /^\+/.test(n) && !/\D/.test(n.slice(1)) && n.length >= 9 && n.length <= 16;
+      return { to: ok ? n : "", first: c.first || "" };
+  - where: '{{ Not(IsBlank(steps.person.to)) }}'
+  - name: drive
+    google_maps:
+      action: route
+      credential: google_maps
+      origin: "{{ from }}"
+      destination: "{{ steps.the_job.job.job_address }}"
+      traffic: TRAFFIC_AWARE
+    retry: { attempts: 3, wait: 30s }
+  - name: arrival
+    set:
+      at: '{{ format_time(add_time(Now(), Coalesce(steps.drive.duration_minutes, 0) + 5, "minutes"), If(steps.settings.clock_12h, "%-I:%M %p", "%H:%M"), steps.settings.zone) }}'
+  - name: sms
+    twilio:
+      action: send_sms
+      credential: twilio
+      to: "{{ steps.person.to }}"
+      from: "{{ steps.settings.from_number }}"
+      text: >-
+        {{ If(IsBlank(steps.person.first), "Hello", "Hi " & steps.person.first) & ", " & Trim(technician) & " from " & steps.settings.business &
+        " is on the way and should be there around " & steps.arrival.at & "." }}
+    retry: { attempts: 3, wait: 30s }
+  - name: noted
+    servicem8:
+      action: add_note
+      credential: servicem8
+      job_uuid: "{{ steps.the_job.job.uuid }}"
+      note: '{{ "On-my-way text sent to " & steps.person.to & " for " & Trim(technician) & ": arrival around " & steps.arrival.at & " (" & Coalesce(steps.drive.duration_minutes, 0) & " min drive from " & from & ")." }}'
+    retry: { attempts: 3, wait: 30s }

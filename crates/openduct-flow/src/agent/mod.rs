@@ -32,10 +32,14 @@ use crate::model::Step;
 use crate::run::Effects;
 use crate::template::Template;
 
+pub mod kits; // the think tool, an MCP server's tools
 mod memory;
+pub mod memory_step; // the memory step: a conversation read, added to or cleared on purpose
+mod mongo_memory; // memory kept in a MongoDB collection
 mod schema;
 pub(crate) mod stores; // vector stores: memory kept in PostgreSQL, Redis or a data table
-mod wire;
+mod turn; // a turn's request: files, streaming, fallback models
+pub(crate) mod wire;
 
 pub use memory::{LogMemory, MAX_CONVERSATIONS, MEMORY_TOPIC};
 pub(crate) use schema::check as check_schema;
@@ -78,7 +82,74 @@ pub struct Agent {
     pub memory: Option<MemoryDef>,
     pub output: Output,
     pub limits: Limits,
+    /// Limits given as formulas, worked out when the step runs - a run's own budget - and checked as fixed ones are;
+    /// each takes the place of its fixed one.
+    pub limits_from: Vec<(Limit, Template)>,
     pub temperature: Option<f64>,
+    /// The run's files given to the model with the run's input (a file, or a list of them).
+    pub files: Option<crate::model::Tree>,
+    /// The models asked, in order, when the one before fails for its own reasons.
+    pub fallback: Vec<crate::ai_fallback::Fallback>,
+    /// Its input checked before the model reads it, and its answer before it is given.
+    pub guard: Option<Box<crate::guard::GuardDef>>,
+}
+
+/// A limit an agent may be given as a formula.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Limit {
+    Turns,
+    ToolCalls,
+    TotalTokens,
+}
+
+impl Limit {
+    pub const ALL: [Self; 3] = [Self::Turns, Self::ToolCalls, Self::TotalTokens];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Turns => "max_turns",
+            Self::ToolCalls => "max_tool_calls",
+            Self::TotalTokens => "max_total_tokens",
+        }
+    }
+
+    /// The whole numbers it may be.
+    pub fn range(self) -> (u64, u64) {
+        match self {
+            Self::Turns => (1, 50),
+            Self::ToolCalls => (0, 100),
+            Self::TotalTokens => (1, 10_000_000),
+        }
+    }
+}
+
+/// The agent with its formula limits worked out for this run.
+fn with_limits(agent: &Agent, env: &Env<'_>) -> Result<Agent, String> {
+    let mut resolved = agent.clone();
+    resolved.limits_from.clear();
+    for (limit, formula) in &agent.limits_from {
+        let (low, high) = limit.range();
+        let shown = formula
+            .render(env)
+            .map_err(|e| format!("{}: {e}", limit.name()))?;
+        let n = shown
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|n| n.fract() == 0.0 && *n >= low as f64 && *n <= high as f64)
+            .ok_or_else(|| {
+                format!(
+                    "{}: {shown:?} in this run - a whole number, {low} to {high}",
+                    limit.name()
+                )
+            })? as u64;
+        match limit {
+            Limit::Turns => resolved.limits.max_turns = u32::try_from(n).unwrap_or(u32::MAX),
+            Limit::ToolCalls => resolved.limits.max_tool_calls = u32::try_from(n).unwrap_or(u32::MAX),
+            Limit::TotalTokens => resolved.limits.max_total_tokens = n,
+        }
+    }
+    Ok(resolved)
 }
 
 /// One tool of an agent: what the model is told about it, and what it does.
@@ -102,6 +173,12 @@ pub enum ToolKind {
     /// A step of the workflow's own kinds, run with the model's arguments as `args`. For an app's action, the inputs
     /// in `fills` are the model's arguments of the same names, as they are.
     Step { step: Box<Step>, fills: Vec<String> },
+    /// A browser the model reads and acts in, one session for the step's turns (see [`crate::browser::tool`]).
+    Browse(Box<crate::browser::tool::BrowseDef>), // browser
+    /// A place to write its reasoning down ([`kits`]).
+    Think,
+    /// Every tool of an MCP server (or those named), listed when the run starts ([`kits`]).
+    McpServer(Box<kits::McpServerDef>),
 }
 
 /// A tool as an agent's turns call it: the interface every kind of tool implements.
@@ -130,7 +207,7 @@ pub struct MemoryDef {
     pub clear: Option<Compiled>,
     /// How long a conversation is kept after its last turn.
     pub forget_after: Duration,
-    /// Where it is kept: the broker unless the step names another store. // vector stores
+    /// Where it is kept: the broker unless the step names another store.
     pub store: MemoryStore,
 }
 
@@ -210,18 +287,6 @@ struct Kept {
     calls_made: u32,
 }
 
-/// Runs an agent: its turns, its tools' calls, its memory. `scope` names its memory apart from every other step's
-/// (`<workflow>/<step>`).
-pub(crate) async fn converse(
-    effects: &dyn Effects,
-    agent: &Agent,
-    env: &Env<'_>,
-    tools: &[&dyn Tool],
-    scope: &str,
-) -> Result<Value, String> {
-    converse_with(effects, agent, env, tools, scope, &Hooks::default()).await
-}
-
 // agent hooks
 /// What a caller of the loop may add to it: a word after each turn and each tool call (the record's own entry), and a
 /// check of a final answer - its value, or what is wrong with it, said to the model, which answers again in the next
@@ -230,12 +295,19 @@ pub(crate) async fn converse(
 pub(crate) struct Hooks<'h> {
     pub progress: Option<&'h (dyn Fn(&Json) + Send + Sync)>,
     pub answer: Option<&'h AnswerCheck<'h>>,
+    /// The run's files, given to the model with the run's input.
+    pub files: &'h [crate::ai_media::Given],
+    /// The chat reply each turn is streamed to, as the model writes it.
+    pub stream: Option<&'h str>,
+    /// The input as worked out already (by the agent's guard): in the place of its own.
+    pub input: Option<&'h str>,
 }
 
 /// A check of a final answer: its value, or what is wrong with it.
 pub(crate) type AnswerCheck<'a> = dyn Fn(&str) -> Result<Json, String> + Send + Sync + 'a;
 
-/// [`converse`], with the caller's [`Hooks`].
+/// Runs an agent: its turns, its tools' calls, its memory, with the caller's [`Hooks`]. `scope` names its memory apart
+/// from every other step's (`<workflow>/<step>`).
 pub(crate) async fn converse_with(
     effects: &dyn Effects,
     agent: &Agent,
@@ -244,20 +316,31 @@ pub(crate) async fn converse_with(
     scope: &str,
     hooks: &Hooks<'_>,
 ) -> Result<Value, String> {
+    let resolved;
+    let agent = if agent.limits_from.is_empty() {
+        agent
+    } else {
+        resolved = with_limits(agent, env)?;
+        &resolved
+    };
     let started = Instant::now();
     let deadline = started + agent.limits.timeout;
-    let credential = effects.credential(&agent.credential)?;
-    if credential.kind != "test" && credential.kind != "ai" {
-        return Err(format!(
-            "{} is a {} credential: an agent takes an ai one",
-            agent.credential, credential.kind
-        ));
-    }
     let model = match &agent.model {
         Some(m) => m.render(env).map_err(|e| format!("model: {e}"))?,
         None => String::new(),
     };
-    let input = agent.input.render(env).map_err(|e| format!("input: {e}"))?;
+    let mut asker = turn::Asker::new(
+        models(effects, agent, &model)?,
+        agent.temperature,
+        agent.limits.max_tokens,
+        matches!(agent.output, Output::Json(_)),
+    );
+    asker.given = hooks.files;
+    asker.stream = hooks.stream;
+    let input = match hooks.input {
+        Some(given) => given.to_owned(),
+        None => agent.input.render(env).map_err(|e| format!("input: {e}"))?,
+    };
     if input.trim().is_empty() {
         return Err("input: the agent's goal is empty in this run".to_owned());
     }
@@ -295,9 +378,17 @@ pub(crate) async fn converse_with(
         crate::apps::put(&mut shown, "remembered", Json::Bool(true));
         kept.transcript.push(shown);
     }
-    conversation.push(json!({ "role": "user", "content": input }));
-    kept.transcript
-        .push(json!({ "role": "user", "content": cut(&input, SHOWN_IN_RECORD) }));
+    let mut said = json!({ "role": "user", "content": input });
+    let mut shown_said = json!({ "role": "user", "content": cut(&input, SHOWN_IN_RECORD) });
+    if !hooks.files.is_empty() {
+        // The run's files go with its input, in each turn's request (turn.rs).
+        crate::apps::put(&mut said, crate::ai_media::MARK, Json::Bool(true));
+        crate::apps::put(&mut shown_said, "files", crate::ai_media::described(hooks.files));
+    }
+    conversation.push(said);
+    // What this run adds after its input: the calls among it are kept with the turn (memory.rs).
+    let said_from = conversation.len();
+    kept.transcript.push(shown_said);
     let allowed = |name: &str| agent.allow.as_ref().is_none_or(|a| a.iter().any(|n| n == name));
     let offered: Vec<&dyn Tool> = tools
         .iter()
@@ -305,7 +396,6 @@ pub(crate) async fn converse_with(
         .filter(|t| allowed(&t.spec().name))
         .collect();
     let specs: Vec<ToolSpec> = offered.iter().map(|t| t.spec().clone()).collect();
-    let mut temperature = agent.temperature;
     let mut turn: u32 = 0;
     let mut repairing = false;
     let mut last = None;
@@ -332,33 +422,16 @@ pub(crate) async fn converse_with(
             ));
         }
         let answer_now = repairing || kept.calls_made >= agent.limits.max_tool_calls;
-        let ask = |temperature: Option<f64>| {
-            wire::request(&wire::Asked {
-                credential: &credential,
-                model: &model,
-                max_tokens: agent.limits.max_tokens,
-                temperature,
-                conversation: &conversation,
-                tools: &specs,
-                answer_now,
-                json: matches!(agent.output, Output::Json(_)),
-                timeout: left,
-            })
-        };
         let asked = Instant::now();
-        let mut answer = effects.http(ask(temperature)?).await?;
-        // A model that refuses an optional setting is asked again without it, as the ai step does.
-        if crate::ai::refused_settings(&answer).contains(&"temperature") && temperature.is_some() {
-            temperature = None;
-            answer = effects.http(ask(None)?).await?;
-        }
-        let answer = as_json(&answer);
+        let answer = asker
+            .ask(effects, &conversation, &specs, answer_now, left)
+            .await?;
         // A test run sends nothing: it shows the first request, and answers as a real run would, saying so.
         if answer.get("test").is_some() {
             return Ok(stand_in(answer, agent, &specs));
         }
         let ms = millis(asked.elapsed());
-        let mut reply = wire::reply(&credential, &answer)?;
+        let mut reply = wire::reply(&asker.model().credential, &answer)?;
         crate::meters::ai_call(reply.prompt_tokens, reply.completion_tokens);
         kept.prompt_tokens += reply.prompt_tokens.unwrap_or(0);
         kept.completion_tokens += reply.completion_tokens.unwrap_or(0);
@@ -448,8 +521,9 @@ pub(crate) async fn converse_with(
     let model_used = last
         .as_ref()
         .and_then(|r| r.model.clone())
-        .unwrap_or_else(|| model.clone());
-    let remembered = memory.keep(effects, agent, &input, &text).await;
+        .unwrap_or_else(|| asker.model().model.clone());
+    let said = conversation.get(said_from..).unwrap_or_default();
+    let remembered = memory.keep(effects, agent, &input, said, &text).await;
     let total = kept.prompt_tokens + kept.completion_tokens;
     let mut result = json!({
         "text": text,
@@ -463,9 +537,12 @@ pub(crate) async fn converse_with(
             "latency_ms": millis(started.elapsed()),
             "turns": turn,
             "tool_calls": kept.calls_made,
-            "api": if wire::messages_api(&credential) { "messages" } else { "chat_completions" },
+            "api": if wire::messages_api(&asker.model().credential) { "messages" } else { "chat_completions" },
         },
     });
+    if !asker.fell_back.is_empty() {
+        crate::apps::put(&mut result, "fallback", Json::Array(asker.fell_back));
+    }
     if let Some(parsed) = parsed {
         crate::apps::put(&mut result, "json", parsed);
     }
@@ -473,6 +550,30 @@ pub(crate) async fn converse_with(
         crate::apps::put(&mut result, "memory", remembered);
     }
     Ok(Value::from_json(&result))
+}
+
+/// The models an agent asks: its own, then its fallbacks, each credential checked to be one a model is asked with.
+fn models(effects: &dyn Effects, agent: &Agent, model: &str) -> Result<Vec<turn::Model>, String> {
+    let credential = effects.credential(&agent.credential)?;
+    if credential.kind != "test" && credential.kind != "ai" {
+        return Err(format!(
+            "{} is a {} credential: an agent takes an ai one",
+            agent.credential, credential.kind
+        ));
+    }
+    let mut models = vec![turn::Model {
+        name: agent.credential.clone(),
+        credential,
+        model: model.to_owned(),
+    }];
+    for fallback in &agent.fallback {
+        models.push(turn::Model {
+            name: fallback.credential.clone(),
+            credential: crate::ai_fallback::credential(effects, fallback)?,
+            model: fallback.model.clone().unwrap_or_default(),
+        });
+    }
+    Ok(models)
 }
 
 /// One tool call: refused, or run with its arguments checked; its result (or `{error}`) and whether it failed.

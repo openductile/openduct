@@ -1,0 +1,83 @@
+format: 2
+name: Turn review comments on a Frame.io video into Asana tasks for the editor
+description: >-
+  Each time a reviewer comments on a video in your Frame.io workspace, the comment becomes a task in your Asana
+  project, given to your editor - "00:00:12:05 - colour too warm in this shot" - with the video's name, who asked, the
+  whole comment and a link to the video. A comment that lists several points, one per line (with dashes, bullets or
+  numbers), becomes one task for each point. When the comment is marked done in Frame.io, its tasks are marked done in
+  Asana. The editor's own comments and replies make no tasks. Nothing is sent to a model. Needs: a Frame.io
+  credential called frameio, an Asana credential called asana, and a data table called frameio_comment_tasks
+  (comment_id, task_id, video, point).
+category: Productivity
+trigger:
+  frameio: { when: event, credential: frameio, workspace_id: 378fcbf7-6f88-4224-8139-6a743ed940b2, events: "comment.created,comment.completed" }
+# What a test runs on: an event as Frame.io's webhook sends it.
+sample:
+  account:
+    id: 6f70f1bd-7e89-4a7e-b4d3-7e576585a181
+  project:
+    id: 7e46e495-4444-4555-8649-bee4d391a997
+  resource:
+    id: 9b1c2d3e-4f5a-4b6c-8d7e-0f1a2b3c4d5e
+    type: comment
+  type: comment.created
+  user:
+    id: 56556a3f-859f-4b38-b6c6-e8625b5da8a5
+  workspace:
+    id: 378fcbf7-6f88-4224-8139-6a743ed940b2
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the Asana project the tasks go in (its id, from its address), and the editor (their
+      # email in Asana, the same as in Frame.io).
+      asana_project: '{{ "1204000000000042" }}'
+      editor: '{{ "editor@studio.example" }}'
+  - name: completed
+    if:
+      when: '{{ value.type = "comment.completed" }}'
+      then:
+        - name: kept
+          table: { name: frameio_comment_tasks, action: get, where: { comment_id: "{{ value.resource.id }}" } }
+        - name: done
+          for_each:
+            items: "{{ steps.kept }}"
+            steps:
+              - asana: { action: complete_task, credential: asana, task_id: "{{ item.task_id }}" }
+                retry: { attempts: 3, wait: 30s }
+        - stop: true
+  - name: comment
+    frameio: { action: get_comment, credential: frameio, account_id: "{{ value.account.id }}", comment_id: "{{ value.resource.id }}" }
+    retry: { attempts: 3, wait: 30s }
+  - where: '{{ Lower(Coalesce(steps.comment.owner.email, "")) <> Lower(steps.settings.editor) }}'
+  - name: video
+    frameio: { action: get_file, credential: frameio, account_id: "{{ value.account.id }}", file_id: "{{ steps.comment.file_id }}" }
+    retry: { attempts: 3, wait: 30s }
+  - name: split
+    # One comment, one task for each point it lists.
+    set:
+      points: >-
+        {{ With({ lines: Filter(ForAll(Split(Coalesce(steps.comment.text, ""), Char(10)) As l, Trim(l)) As l, Len(l) > 0) },
+        With({ listed: Filter(lines As l, regex_match(l, "^([-*•]|[0-9]+[.)])\s*\S")) },
+        If(CountRows(listed) >= 2, ForAll(listed As l, regex_replace(l, "^([-*•]|[0-9]+[.)])\s*", "")), [TrimEnds(Coalesce(steps.comment.text, ""))]))) }}
+      at: '{{ If(IsBlank(steps.comment.timestamp), "", Text(steps.comment.timestamp) & " - ") }}'
+      who: '{{ Coalesce(steps.comment.owner.name, steps.comment.owner.email, "A reviewer") }}'
+  - where: '{{ Len(TrimEnds(First(steps.split.points))) > 0 }}'
+  - name: tasks
+    for_each:
+      items: "{{ steps.split.points }}"
+      steps:
+        - name: task
+          asana:
+            action: create_task
+            credential: asana
+            project: "{{ steps.settings.asana_project }}"
+            assignee: "{{ steps.settings.editor }}"
+            name: "{{ Left(steps.split.at & item, 200) }}"
+            notes: >-
+              {{ steps.video.name & Char(10) & steps.split.who & " commented" & If(IsBlank(steps.comment.timestamp), "", " at " & Text(steps.comment.timestamp)) & ":" &
+              Char(10) & steps.comment.text & Char(10) & Char(10) & steps.video.view_url }}
+          retry: { attempts: 3, wait: 30s }
+        - table:
+            name: frameio_comment_tasks
+            action: insert
+            row: { comment_id: "{{ steps.comment.id }}", task_id: "{{ steps.task.gid }}", video: "{{ steps.video.name }}", point: "{{ Left(item, 200) }}" }

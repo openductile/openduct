@@ -49,9 +49,10 @@ activity** (`new_activity`).
 
 ## Tested
 
+Not run against a live account; tested against recorded exchanges.
+
 Recorded exchanges (`tests/`): those made from the descriptions' schemas, and by hand the searches over two pages, a
-refusal in Pipedrive's words, and the five triggers (a first poll, new items, a deal changed). Not run against a live
-Pipedrive company.
+refusal in Pipedrive's words, and the five triggers (a first poll, new items, a deal changed).
 
 ```sh
 openduct app check apps/pipedrive --bar 80

@@ -1,0 +1,77 @@
+format: 2
+name: The day's takings by item, in a Google Sheet at closing time
+description: >-
+  Every evening at 9:00 the day's completed Square orders are read, their lines totalled by item - how many sold and
+  how much they took - and one row an item is added to the Daily Takings sheet in Google Sheets, with the day. Needs:
+  square (a bearer credential holding a Square access token, for Square's order search), sheets (google_sheets).
+category: Operations
+trigger:
+  # Choose your own time zone: the day is the day there.
+  schedule: { every: day, at: "21:00", timezone: America/Denver }
+# What a test runs on: an event as this trigger gives it.
+sample:
+  scheduled_at: '2026-11-28T04:00:00Z'
+steps:
+  - name: day
+    datetime: { value: '{{ value.scheduled_at }}', timezone: America/Denver, format: "%Y-%m-%d" }
+  - name: opened
+    datetime: { value: '{{ value.scheduled_at }}', subtract: 21h }
+  # Square's order search: completed orders closed since the day began (21 hours before 21:00).
+  - name: orders
+    http:
+      method: POST
+      url: https://connect.squareup.com/v2/orders/search
+      credential: square
+      headers: { Square-Version: "2025-01-23" }
+      json:
+        # Your location's id: Square's dashboard, under Locations.
+        location_ids: [your-location-id]
+        limit: 500
+        query:
+          filter:
+            state_filter: { states: [COMPLETED] }
+            date_time_filter: { closed_at: { start_at: '{{ steps.opened.iso }}' } }
+          sort: { sort_field: CLOSED_AT, sort_order: ASC }
+      sample:
+        orders:
+          - id: ord-1
+            state: COMPLETED
+            line_items:
+              - { name: Flat white, quantity: "2", total_money: { amount: 900, currency: USD } }
+              - { name: Almond croissant, quantity: "1", total_money: { amount: 425, currency: USD } }
+          - id: ord-2
+            state: COMPLETED
+            line_items:
+              - { name: Flat white, quantity: "1", total_money: { amount: 450, currency: USD } }
+    retry: { attempts: 3, wait: 30s }
+  # Every line of every order, as one list: the item, how many, and its money in whole units (Square counts cents).
+  - name: lines
+    javascript: |
+      const lines = [];
+      for (const order of (steps.orders.body && steps.orders.body.orders) || []) {
+        for (const line of order.line_items || []) {
+          lines.push({
+            item: line.name || "Custom amount",
+            quantity: Number(line.quantity) || 0,
+            amount: ((line.total_money && line.total_money.amount) || 0) / 100,
+          });
+        }
+      }
+      return lines;
+  - name: by_item
+    group:
+      items: '{{ steps.lines }}'
+      by: '{{ item.item }}'
+      sum: { quantity: '{{ item.quantity }}', amount: '{{ item.amount }}' }
+  - name: rows
+    for_each:
+      items: '{{ steps.by_item }}'
+      steps:
+        - name: row
+          google_sheets:
+            action: add_row
+            credential: sheets
+            spreadsheet_id: your-spreadsheet-id
+            sheet: Daily Takings
+            values: ['{{ steps.day.formatted }}', '{{ item.key }}', '{{ item.quantity }}', '{{ Round(item.amount, 2) }}']
+          retry: { attempts: 3, wait: 30s }

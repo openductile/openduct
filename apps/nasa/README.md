@@ -54,8 +54,10 @@ Written by hand; every label is in our own words.
 
 ## Tested
 
+Not run against a live account; tested against recorded exchanges.
+
 Recorded exchanges (`tests/`) for every action and the trigger, and a refused key - made-up values in the shapes the
-sources above give (DONKI as an empty week). Not run against NASA.
+sources above give (DONKI as an empty week).
 
 ```sh
 openduct app check apps/nasa --bar 80

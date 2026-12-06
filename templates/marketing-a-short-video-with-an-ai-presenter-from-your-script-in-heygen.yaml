@@ -1,0 +1,114 @@
+format: 2
+name: A short video with an AI presenter from your script in HeyGen, saved to Google Drive
+description: >-
+  A form for making a short presenter video - a welcome for a new customer, a product tip, an update for the team -
+  without filming anything. Write the script yourself, or leave it empty and write a few notes: a model then drafts a
+  script of about a minute from them, in your words' language. HeyGen's AI presenter (the one you chose once in the
+  settings, in its own voice) speaks it, in portrait for phones, landscape or square; when HeyGen says the video is
+  ready, it is downloaded and saved in your Google Drive folder under the title you gave, with its subtitles beside it
+  when you asked for them. A video HeyGen has not finished within six hours, or one it could not make, is reported
+  in the run instead. Only the notes' text goes to the model (email addresses and phone numbers in them are taken out
+  first), and only when there is no script. Needs: a HeyGen credential called heygen (an API key), an AI credential
+  called model, and a Google Drive credential called google_drive.
+category: Marketing
+trigger:
+  form:
+    title: Make a presenter video
+    fields:
+      - { name: title, label: The video's title, type: text, required: true, max_length: 80, placeholder: Welcome to the studio }
+      - { name: script, label: "The script, word for word (or leave it empty and write notes below)", type: long_text, max_length: 4500 }
+      - { name: notes, label: "Or notes for a script of about a minute", type: long_text, max_length: 3000 }
+      - { name: format, label: Shape, type: dropdown, required: true, options: [vertical, landscape, square] }
+      - { name: subtitles, label: Subtitles, type: checkbox }
+    thanks: Thank you - the video is being made; it lands in your Drive folder when it is ready.
+# What a test runs on: an answer as the form gives it.
+sample:
+  title: Welcome to the studio
+  script: ""
+  notes: "New members: free intro class this week, bring water and a towel, classes at 7am and 6pm, ask Ana at the desk for a locker."
+  format: vertical
+  subtitles: true
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the presenter (a look's id, from HeyGen's avatar list), a voice of your own (empty
+      # for the presenter's own) and the Drive folder (the end of its address).
+      avatar_id: '{{ "Ana_Office_Front_public" }}'
+      voice_id: '{{ "" }}'
+      folder_id: '{{ "1AbCdEfGhIjKlMnOpQrStUvWxYz012345" }}'
+  - name: drafted
+    if:
+      when: '{{ And(IsBlank(Trim(Coalesce(value.script, ""))), Not(IsBlank(Trim(Coalesce(value.notes, ""))))) }}'
+      then:
+        - name: draft
+          ai:
+            credential: model
+            system: >-
+              You write scripts for a presenter speaking to camera, about a minute long (130 to 160 words), in the
+              notes' language. Warm, plain and direct; short sentences; no stage directions, headings or emoji. Use
+              only what the notes say. Answer with the script alone.
+            prompt: >-
+              {{ "Title: " & value.title & Char(10) & "Notes: " &
+              regex_replace(regex_replace(value.notes, "[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+[.][A-Za-z]{2,}", "[email]"),
+              "[+]?[0-9][0-9 ()-]{7,}[0-9]", "[phone]") }}
+            max_tokens: 400
+          retry: { attempts: 2, wait: 30s }
+  # What HeyGen is sent: the title, the script, and the shape.
+  - name: video
+    set:
+      request: >-
+        {{ {title: Left(value.title, 80),
+            input_text: Left(Trim(If(IsBlank(Trim(Coalesce(value.script, ""))), Coalesce(steps.draft.text, ""), value.script)), 4500),
+            aspect_ratio: Switch(value.format, "vertical", "9:16", "square", "1:1", "16:9")} }}
+  - where: '{{ Not(IsBlank(steps.video.request.input_text)) }}'
+  - name: make
+    heygen:
+      action: create_video
+      credential: heygen
+      avatar_id: '{{ steps.settings.avatar_id }}'
+      voice_id: '{{ If(IsBlank(steps.settings.voice_id), Blank(), steps.settings.voice_id) }}'
+      title: '{{ steps.video.request.title }}'
+      script: '{{ steps.video.request.input_text }}'
+      aspect_ratio: '{{ steps.video.request.aspect_ratio }}'
+      captions: '{{ value.subtitles = true }}'
+      # HeyGen calls this one-time address when the video is done; the video is then read back from HeyGen.
+      callback_url: '{{ links.ready }}'
+    retry: { attempts: 3, wait: 30s }
+  - name: ready
+    wait: { webhook: true, timeout: 6h, on_timeout: continue }
+  - name: made
+    heygen: { action: get_video, credential: heygen, video_id: '{{ steps.make.video_id }}' }
+    retry: { attempts: 3, wait: 30s }
+  - name: finished
+    if:
+      when: '{{ steps.made.status = "completed" }}'
+      then:
+        - name: download
+          http: { url: '{{ steps.made.video_url }}', response: file, fail_on_status: true, sample: "a presenter video" }
+          retry: { attempts: 3, wait: 30s }
+        - name: save
+          google_drive:
+            action: upload_file
+            credential: google_drive
+            file: '{{ steps.download.body }}'
+            name: '{{ Trim(regex_replace(steps.video.request.title, "[/\\:*?<>|]+", " ")) & ".mp4" }}'
+            folder_id: '{{ steps.settings.folder_id }}'
+          retry: { attempts: 3, wait: 30s }
+        - name: subtitles
+          if:
+            when: '{{ And(value.subtitles = true, Not(IsBlank(steps.made.subtitle_url))) }}'
+            then:
+              - name: download_subtitles
+                http: { url: '{{ steps.made.subtitle_url }}', response: file, fail_on_status: true, sample: "1\n00:00:00,000 --> 00:00:03,000\nWelcome to the studio." }
+                retry: { attempts: 3, wait: 30s }
+              - name: save_subtitles
+                google_drive:
+                  action: upload_file
+                  credential: google_drive
+                  file: '{{ steps.download_subtitles.body }}'
+                  name: '{{ Trim(regex_replace(steps.video.request.title, "[/\\:*?<>|]+", " ")) & ".srt" }}'
+                  folder_id: '{{ steps.settings.folder_id }}'
+                retry: { attempts: 3, wait: 30s }
+      else:
+        - name: not_made
+          stop: { error: '{{ "HeyGen did not finish the video " & steps.make.video_id & ": " & Coalesce(steps.made.failure_message, steps.made.status) }}' }

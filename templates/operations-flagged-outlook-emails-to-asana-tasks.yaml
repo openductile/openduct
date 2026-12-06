@@ -1,0 +1,44 @@
+format: 2
+name: Emails flagged in Outlook become Asana tasks
+description: >-
+  Outlook lists every email you flag in Microsoft To Do, in the list called Flagged email. Every 15 minutes this
+  workflow reads the open items of that list, makes an Asana task for each with the email's subject, assigned to you,
+  and marks the item complete in To Do - which is how Outlook shows a flag as done - so no email becomes a task
+  twice. The task carries the subject, not a link to the email: To Do's list gives none. Needs: work
+  (microsoft_365), asana.
+category: Operations
+trigger:
+  schedule: { every: 15m }
+# What a test runs on: an event as this trigger gives it.
+sample:
+  scheduled_at: '2026-11-27T14:15:00Z'
+steps:
+  - name: flagged
+    microsoft_365:
+      action: list_tasks
+      credential: work
+      # The Flagged email list's id: the List To Do lists action gives it.
+      list_id: your-flagged-email-list-id
+      filter: "status ne 'completed'"
+    retry: { attempts: 3, wait: 30s }
+  - name: each
+    for_each:
+      items: '{{ steps.flagged }}'
+      steps:
+        - name: task
+          asana:
+            action: create_task
+            credential: asana
+            name: '{{ item.title }}'
+            # The project the tasks go in.
+            project: your-project-id
+            assignee: me
+            notes: 'From an email flagged in Outlook on {{ Mid(item.createdDateTime, 1, 10) }}.'
+          retry: { attempts: 3, wait: 15s }
+        - name: done
+          microsoft_365:
+            action: complete_task
+            credential: work
+            list_id: your-flagged-email-list-id
+            task_id: '{{ item.id }}'
+          retry: { attempts: 3, wait: 15s }

@@ -1,5 +1,6 @@
 # Copyright 2026 Ductile AI, Inc
 # SPDX-License-Identifier: Apache-2.0
+format: 2
 app: jira
 name: Jira
 category: development
@@ -37,11 +38,9 @@ actions:
       fields:
         project: { key: "{{ input.project }}" }
         summary: "{{ input.summary }}"
-        issuetype: { name: "{{ has(input.issue_type) && input.issue_type != null ? input.issue_type : 'Task' }}" }
+        issuetype: { name: '{{ If(And(Not(IsMissing(input.issue_type)), (input.issue_type <> Blank())), input.issue_type, "Task") }}' }
         description: >-
-          {{ !has(input.description) || input.description == null ? null
-          : {'type': 'doc', 'version': 1, 'content': input.description.split('\n').map(p,
-          p == '' ? {'type': 'paragraph', 'content': []} : {'type': 'paragraph', 'content': [{'type': 'text', 'text': p}]})} }}
+          {{ If(Or(Not(Not(IsMissing(input.description))), (input.description = Blank())), Blank(), If(IsBlank(input.description), Blank(), { type: "doc", version: 1, content: ForAll(Split(input.description, Char(10)) As p, If((p = ""), { type: "paragraph", content: [] }, If(IsBlank(p), Blank(), { type: "paragraph", content: [{ type: "text", text: p }] }))) })) }}
         labels: "{{ input.labels }}"
         priority: { name: "{{ input.priority }}" }
         assignee: { id: "{{ input.assignee_id }}" }
@@ -65,10 +64,28 @@ actions:
       - { name: fields, label: "Their fields, with commas (summary, status, assignee, priority, type and dates when empty)" }
     query:
       jql: "{{ input.jql }}"
-      fields: "{{ has(input.fields) && input.fields != null ? input.fields : 'summary,status,assignee,priority,issuetype,created,updated' }}"
+      fields: '{{ If(And(Not(IsMissing(input.fields)), (input.fields <> Blank())), input.fields, "summary,status,assignee,priority,issuetype,created,updated") }}'
       maxResults: "100"
     items: value.issues
     next: "has(value.nextPageToken) && value.nextPageToken != null ? {'nextPageToken': value.nextPageToken} : null"
+  list_sprints:
+    label: List a board's sprints
+    description: >-
+      The sprints of a Scrum board - the active ones unless said - each with its name, goal, state and start, end and
+      completion times (from Jira's Agile API); its issues are found with sprint = <id>.
+    method: GET
+    path: /
+    by:
+      jira: { url: "https://{{ credential.site }}.atlassian.net/rest/agile/1.0/board/{{ input.board_id }}/sprint" }
+    inputs:
+      - { name: board_id, label: "The board's id (the number in its address, rapidView or boards/)", required: true }
+      - { name: state, label: "active (the default), future or closed; several with commas" }
+    query:
+      state: '{{ If(IsBlank(input.state), "active", input.state) }}'
+      maxResults: "50"
+    items: value.values
+    next: "value.isLast == false ? {'startAt': string(value.startAt + value.maxResults)} : null"
+    output: { id: number, name: text, state: text, goal: text, startDate: text, endDate: text, completeDate: text, originBoardId: number }
   update_issue:
     label: Change an issue
     description: Only the fields given change.
@@ -86,9 +103,7 @@ actions:
       fields:
         summary: "{{ input.summary }}"
         description: >-
-          {{ !has(input.description) || input.description == null ? null
-          : {'type': 'doc', 'version': 1, 'content': input.description.split('\n').map(p,
-          p == '' ? {'type': 'paragraph', 'content': []} : {'type': 'paragraph', 'content': [{'type': 'text', 'text': p}]})} }}
+          {{ If(Or(Not(Not(IsMissing(input.description))), (input.description = Blank())), Blank(), If(IsBlank(input.description), Blank(), { type: "doc", version: 1, content: ForAll(Split(input.description, Char(10)) As p, If((p = ""), { type: "paragraph", content: [] }, If(IsBlank(p), Blank(), { type: "paragraph", content: [{ type: "text", text: p }] }))) })) }}
         labels: "{{ input.labels }}"
         priority: { name: "{{ input.priority }}" }
         assignee: { id: "{{ input.assignee_id }}" }
@@ -104,8 +119,7 @@ actions:
       - { name: text, label: "The comment (plain text)", required: true }
     send:
       body: >-
-        {{ {'type': 'doc', 'version': 1, 'content': input.text.split('\n').map(p,
-        p == '' ? {'type': 'paragraph', 'content': []} : {'type': 'paragraph', 'content': [{'type': 'text', 'text': p}]})} }}
+        {{ If(IsBlank(input.text), Blank(), { type: "doc", version: 1, content: ForAll(Split(input.text, Char(10)) As p, If((p = ""), { type: "paragraph", content: [] }, If(IsBlank(p), Blank(), { type: "paragraph", content: [{ type: "text", text: p }] }))) }) }}
     result: "{'id': value.id, 'created': value.created}"
   list_comments:
     label: List an issue's comments

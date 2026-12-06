@@ -56,6 +56,7 @@ pub(crate) fn run(ended: Ended, took: Duration) {
 
 /// An AI call answered, with the tokens the model reported (none when it reported none).
 pub(crate) fn ai_call(prompt_tokens: Option<u64>, completion_tokens: Option<u64>) {
+    crate::usage::ai_call(prompt_tokens, completion_tokens); // the run's own usage, when in a run
     AI_CALLS.fetch_add(1, Ordering::Relaxed);
     AI_PROMPT_TOKENS.fetch_add(prompt_tokens.unwrap_or(0), Ordering::Relaxed);
     AI_COMPLETION_TOKENS.fetch_add(completion_tokens.unwrap_or(0), Ordering::Relaxed);

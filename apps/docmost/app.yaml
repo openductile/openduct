@@ -1,0 +1,113 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Docmost: written by hand from its API reference (https://docmost.com/api-docs, the OpenAPI description it shows:
+# registry.scalar.com/@docmost/apis/docmost-api, version 1.1.0, read 2026-12-04): an API key as Authorization:
+# Bearer; every call a POST with a JSON body; answers {data, success, status}; lists {items, meta {nextCursor,
+# hasNextPage}} paged by cursor; POST /spaces, /pages/recent, /pages/info (includeContent, format markdown),
+# /pages/create (content with format markdown), /search; errors {statusCode, message, error}. The recent pages are
+# the newest changed first (updatedAt desc: apps/server/src/database/repos/page/page.repo.ts in docmost/docmost).
+# API keys come with Docmost's paid editions (docmost.com/pricing: "API keys & management").
+format: 2
+app: docmost
+name: Docmost
+category: documents
+description: "Your own Docmost wiki: spaces, the pages changed most recently, one page read as Markdown, a full-text search, pages added, and a run for each page added or changed."
+docs: https://docmost.com/api-docs
+base_url_field: address
+sign_in:
+  - id: docmost
+    label: "Your Docmost's address and an API key"
+    fields:
+      - { name: address, label: "Your Docmost's address, such as https://docs.example.com" }
+      - { name: api_key, label: "An API key (Settings → API keys)", secret: true }
+    headers: { Authorization: "Bearer {{ credential.api_key }}" }
+# Docmost refuses with {statusCode, message, error}; message may be a list.
+error: >-
+  status >= 400 && type(value) == map && has(value.message)
+  ? (type(value.message) == list ? value.message.join('; ') : string(value.message)) : null
+actions:
+  list_spaces:
+    label: List spaces
+    description: "The spaces you belong to, each with its id, name, slug, description and member count - for the space the other actions ask for."
+    method: POST
+    path: /api/spaces
+    send: { limit: 100 }
+    items: value.data.items
+    next: "value.data.meta.hasNextPage ? {'cursor': value.data.meta.nextCursor} : null"
+    page_in: body
+    max_pages: 5
+    output: { id: text, name: text, slug: text, description: text, visibility: text, isPersonal: boolean, memberCount: number, createdAt: text, updatedAt: text }
+  list_recent_pages:
+    label: List recently changed pages
+    description: "Pages of one space, or of every space you belong to, the most recently changed first: each with its id, title, space and when it was made and last changed (not its content); up to 500."
+    method: POST
+    path: /api/pages/recent
+    inputs:
+      - { name: space_id, label: "Only this space's (its id; every space of yours when empty)" }
+    send: { spaceId: "{{ input.space_id }}", limit: 100 }
+    items: value.data.items
+    next: "value.data.meta.hasNextPage ? {'cursor': value.data.meta.nextCursor} : null"
+    page_in: body
+    max_pages: 5
+    output: &page_row { id: text, slugId: text, title: text, icon: text, parentPageId: text, spaceId: text, space: record, creatorId: text, lastUpdatedById: text, createdAt: text, updatedAt: text }
+  get_page:
+    label: Get a page
+    description: "One page with its content as Markdown (or HTML), its title, space, who made and last changed it, and when."
+    method: POST
+    path: /api/pages/info
+    inputs:
+      - { name: page_id, label: "The page's id (or the slug id in its address)", required: true }
+      - { name: format, label: "markdown (by default) or html" }
+    send:
+      pageId: "{{ input.page_id }}"
+      includeContent: true
+      includeSpace: true
+      format: '{{ If(IsBlank(input.format), "markdown", input.format) }}'
+    result: value.data
+    output: { id: text, slugId: text, title: text, content: text, parentPageId: text, spaceId: text, space: record, creator: record, lastUpdatedBy: record, createdAt: text, updatedAt: text }
+  search:
+    label: Search pages
+    description: "Pages whose title or content match the words given, best first, in one space or every space you belong to: each with its id, title, a highlighted extract and its space."
+    method: POST
+    path: /api/search
+    inputs:
+      - { name: query, label: "What to look for", required: true }
+      - { name: space_id, label: "Only in this space (its id)" }
+      - { name: limit, label: "At most this many (25 when empty)", kind: number }
+    send: { query: "{{ input.query }}", spaceId: "{{ input.space_id }}", limit: "{{ Coalesce(input.limit, 25) }}" }
+    result: value.data.items
+    output: { id: text, title: text, highlight: text, rank: number, parentPageId: text, space: record, createdAt: text, updatedAt: text }
+  create_page:
+    label: Add a page
+    description: "A new page in a space - at its top, or under another page - with a title and content written in Markdown."
+    write: true
+    method: POST
+    path: /api/pages/create
+    inputs:
+      - { name: space_id, label: "The space's id", required: true }
+      - { name: title, label: Title }
+      - { name: markdown, label: "Its content, in Markdown" }
+      - { name: parent_page_id, label: "Under this page (its id)" }
+    send:
+      spaceId: "{{ input.space_id }}"
+      title: "{{ input.title }}"
+      parentPageId: "{{ input.parent_page_id }}"
+      content: "{{ input.markdown }}"
+      format: '{{ If(IsBlank(input.markdown), Blank(), "markdown") }}'
+    result: value.data
+    output: *page_row
+triggers:
+  page_changed:
+    label: A page added or changed
+    description: "Each page added or changed in one space, or in every space you belong to, asked for every 15 minutes, the most recently changed first: its id, title, space and when it changed. Docmost sends no webhooks."
+    inputs:
+      - { name: space_id, label: "Only this space's (its id; every space of yours when empty)" }
+    poll:
+      method: POST
+      path: /api/pages/recent
+      send: { spaceId: "{{ input.space_id }}", limit: 100 }
+      items: value.data.items
+      id: item.id
+      version: item.updatedAt
+      newest_first: true
+      every: 15m

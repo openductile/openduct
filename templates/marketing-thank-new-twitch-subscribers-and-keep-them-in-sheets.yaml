@@ -1,0 +1,62 @@
+format: 2
+name: Thank new Twitch subscribers and keep them in Google Sheets
+description: >-
+  When someone subscribes to your Twitch channel - or moves up a tier - your chat thanks them by name within ten
+  minutes (and thanks whoever gifted it, for a gift), and a row goes into your Google Sheet: the date, their name, the
+  tier and the gift, so you have your own list of supporters to thank on stream or send a perk to. Twitch is asked
+  every ten minutes; the first time only notes who already subscribes. The same subscriber at the same tier is thanked
+  once a month at most, however often they show up. Nothing is sent to a model. Needs: a Twitch sign-in called twitch
+  (your own channel, an affiliate or partner one) and a Google Sheets sign-in called sheets. Make the sheet first, with
+  the header Date, Name, Login, Tier, Gift, Gifted by.
+category: Marketing
+trigger:
+  twitch: { when: new_subscriber, credential: twitch }
+# What a test runs on: a subscriber as the trigger gives it.
+sample:
+  user_id: "141981764"
+  user_login: bo_plays
+  user_name: Bo_Plays
+  tier: "1000"
+  plan_name: Channel Subscription (anabuilds)
+  is_gift: true
+  gifter_name: CarlaCrafts
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the spreadsheet (its id is in its address) and the sheet's name.
+      spreadsheet: '{{ "your-spreadsheet-id" }}'
+      sheet: '{{ "Subscribers" }}'
+  - name: thanks_key
+    set:
+      # One thanks a subscriber, tier and month.
+      key: '{{ value.user_id & "-" & value.tier & "-" & format_time(Now(), "%Y-%m") }}'
+      tier: '{{ Switch(value.tier, "1000", "Tier 1", "2000", "Tier 2", "3000", "Tier 3", value.tier) }}'
+      gift: "{{ And(Not(IsBlank(value.is_gift)), value.is_gift = true) }}"
+  - name: thanked_before
+    table: { name: twitch_thanks, action: get, where: { key: "{{ steps.thanks_key.key }}" }, limit: 1 }
+  - where: "{{ CountRows(Coalesce(steps.thanked_before, [])) = 0 }}"
+  - name: claimed
+    table:
+      name: twitch_thanks
+      action: insert
+      row: { key: "{{ steps.thanks_key.key }}", login: "{{ value.user_login }}", thanked_at: "{{ Now() }}" }
+  - name: chat
+    twitch:
+      action: send_chat_message
+      credential: twitch
+      message: >-
+        {{ If(steps.thanks_key.gift,
+           "Welcome @" & value.user_name & " - and thank you @" & value.gifter_name & " for the gift sub! <3",
+           "Thank you for the " & steps.thanks_key.tier & " sub, @" & value.user_name & "! <3") }}
+    retry: { attempts: 3, wait: 30s }
+    on_error: continue
+  - name: row
+    google_sheets:
+      action: add_row
+      credential: sheets
+      spreadsheet_id: "{{ steps.settings.spreadsheet }}"
+      sheet: "{{ steps.settings.sheet }}"
+      values: >-
+        {{ [format_time(Now(), "%Y-%m-%d"), value.user_name, value.user_login, steps.thanks_key.tier,
+            If(steps.thanks_key.gift, "yes", "no"), If(steps.thanks_key.gift, value.gifter_name, "")] }}
+    retry: { attempts: 3, wait: 30s }

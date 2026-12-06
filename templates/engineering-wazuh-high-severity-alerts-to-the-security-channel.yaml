@@ -1,0 +1,88 @@
+format: 2
+name: High-severity Wazuh alerts posted to the security channel, and a ticket for the worst
+description: >-
+  Wazuh hands each alert of level 12 or above to this workflow the moment it is raised. Each one is posted to your
+  security channel in Slack - the level, the rule and its description, the agent (the machine) it came from, the
+  MITRE technique when the rule names one, and the log line - and an alert of level 15 (the highest) also opens a
+  Jira ticket with all of it, linked from the post, so it is followed up and not only seen. Anything below level 12
+  is answered and left alone. Wazuh sends the alerts through a five-line integration script you add once (its text
+  is at the top of this template). Nothing is sent to a model. Needs: the integration in Wazuh with this workflow's
+  address and token, a Slack credential called slack, and a Jira credential called jira.
+category: Engineering
+# The integration, on the Wazuh server. The script, as /var/ossec/integrations/custom-openduct (owner root, group
+# wazuh, chmod 750) - Wazuh gives it the alert's file, the api_key and the hook_url:
+#
+#   #!/bin/sh
+#   curl -s -m 10 -H "content-type: application/json" -H "x-openduct-token: $2" --data-binary "@$1" "$3"
+#
+# And in /var/ossec/etc/ossec.conf, then restart the manager:
+#
+#   <integration>
+#     <name>custom-openduct</name>
+#     <hook_url>this workflow's address</hook_url>
+#     <api_key>this workflow's token</api_key>
+#     <level>12</level>
+#     <alert_format>json</alert_format>
+#   </integration>
+trigger:
+  webhook: { token: "" }
+# What a test runs on: an alert as Wazuh writes it.
+sample:
+  timestamp: "2026-12-04T03:17:52.381+0000"
+  id: "1796440672.4418230"
+  rule:
+    level: 15
+    description: Multiple authentication failures followed by a success.
+    id: "40112"
+    groups: [authentication_failures, authentication_success]
+    mitre: { id: [T1110], tactic: [Credential Access], technique: [Brute Force] }
+    firedtimes: 1
+  agent: { id: "007", name: web-prod-2, ip: 10.20.4.17 }
+  manager: { name: wazuh-manager }
+  decoder: { name: sshd }
+  location: /var/log/auth.log
+  full_log: "Dec  4 03:17:52 web-prod-2 sshd[21877]: Accepted password for deploy from 203.0.113.50 port 51922 ssh2"
+steps:
+  - name: settings
+    set:
+      # Change these to your own.
+      channel: '{{ "#security" }}'
+      jira_project: '{{ "SEC" }}'
+      wazuh_dashboard: '{{ "https://wazuh.harbourworks.example" }}'
+  - name: route
+    set:
+      to: '{{ If(rule.level >= 15, "ticket", If(rule.level >= 12, "channel", "ignore")) }}'
+      technique: >-
+        {{ If(IsBlank(rule.mitre.id), "", Concat(rule.mitre.id, Value, ", ") & " " & Concat(Coalesce(rule.mitre.technique, []), Value, ", ")) }}
+  - where: '{{ steps.route.to <> "ignore" }}'
+  - name: ticket
+    if:
+      when: '{{ steps.route.to = "ticket" }}'
+      then:
+        - name: opened
+          jira:
+            action: open_issue
+            credential: jira
+            project: "{{ steps.settings.jira_project }}"
+            issue_type: Task
+            priority: Highest
+            labels: [wazuh, '{{ "level-" & rule.level }}']
+            summary: '{{ Left("Wazuh level " & rule.level & " on " & agent.name & ": " & rule.description, 250) }}'
+            description: >-
+              {{ "Rule " & rule.id & " (level " & rule.level & "): " & rule.description & Char(10) &
+              "Agent: " & agent.name & " (" & agent.id & If(IsBlank(agent.ip), "", ", " & agent.ip) & ")" & Char(10) &
+              "When: " & timestamp & Char(10) & If(IsBlank(steps.route.technique), "", "MITRE: " & steps.route.technique & Char(10)) &
+              "Groups: " & Concat(Coalesce(rule.groups, []), Value, ", ") & Char(10) & "Where: " & Coalesce(location, "") & Char(10) & Char(10) &
+              "Log:" & Char(10) & Left(Coalesce(full_log, ""), 4000) & Char(10) & Char(10) & "Alert id " & id & " - " & steps.settings.wazuh_dashboard }}
+          retry: { attempts: 3, wait: 30s }
+  - name: posted
+    slack:
+      action: send
+      credential: slack
+      channel: "{{ steps.settings.channel }}"
+      text: >-
+        {{ If(rule.level >= 15, ":rotating_light:", ":warning:") & " *Wazuh level " & rule.level & "* on `" & agent.name & "`: " & rule.description &
+        Char(10) & "Rule " & rule.id & If(IsBlank(steps.route.technique), "", " - MITRE " & steps.route.technique) & " - " & timestamp &
+        If(IsBlank(full_log), "", Char(10) & "```" & Left(full_log, 1500) & "```") &
+        If(steps.route.to = "ticket", Char(10) & "Ticket: " & Coalesce(steps.opened.key, ""), "") }}
+    retry: { attempts: 3, wait: 15s }

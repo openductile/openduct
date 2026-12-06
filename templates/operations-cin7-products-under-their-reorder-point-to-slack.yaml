@@ -1,0 +1,56 @@
+format: 2
+name: Warn in Slack each weekday morning about Cin7 Core products under their reorder point
+description: >-
+  Every weekday at 7:30 the stock in Cin7 Core is checked against each product's reorder point (its "minimum before
+  reorder"), and the team's Slack channel gets one message listing what has fallen below it: the SKU, the name, how
+  many are available (on hand less what is allocated to orders, across your locations or the one you choose), the
+  reorder point and the quantity Cin7 suggests ordering - with what is already on order shown, so nobody orders twice.
+  Products without a reorder point are left out, and a morning with nothing low says nothing. Nothing is sent to a
+  model. Needs: a Cin7 Core credential called cin7_core (the account id and an application key) and a Slack credential
+  called slack.
+category: Operations
+trigger:
+  schedule: { every: weekday, at: "07:30", timezone: America/Chicago }
+# What a test runs on: the time the schedule was due.
+sample:
+  scheduled_at: "2026-12-04T13:30:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own.
+      channel: '{{ "#purchasing" }}'
+      # Only one location's stock (its name in Cin7 Core); every location when empty.
+      location: '{{ "Main Warehouse" }}'
+      # true counts what is already on order as on its way, so a product with enough coming is not listed.
+      count_on_order: "{{ false }}"
+  - name: products
+    cin7_core: { action: list_products, credential: cin7_core }
+    retry: { attempts: 3, wait: 30s }
+  - name: stock
+    cin7_core: { action: list_stock, credential: cin7_core, location: "{{ steps.settings.location }}" }
+    retry: { attempts: 3, wait: 30s }
+  # Each product with a reorder point, and how many are available (and on order) at the location(s) checked.
+  - name: levels
+    set:
+      rows: >-
+        {{ ForAll(Filter(steps.products As p, And(Coalesce(p.MinimumBeforeReorder, 0) > 0, p.Status = "Active")) As p,
+        { sku: p.SKU, name: p.Name, point: p.MinimumBeforeReorder, order_qty: Coalesce(p.ReorderQuantity, 0),
+          available: Sum(Filter(steps.stock As s, s.SKU = p.SKU) As s, Coalesce(s.Available, 0)),
+          on_order: Sum(Filter(steps.stock As s, s.SKU = p.SKU) As s, Coalesce(s.OnOrder, 0)) }) }}
+  - name: low
+    set:
+      rows: >-
+        {{ Sort(Filter(steps.levels.rows As r,
+        r.available + If(steps.settings.count_on_order, r.on_order, 0) < r.point) As r, r.available - r.point) }}
+  - where: "{{ CountRows(steps.low.rows) > 0 }}"
+  - name: warn
+    slack:
+      action: send
+      credential: slack
+      channel: "{{ steps.settings.channel }}"
+      text: >-
+        {{ ":package: " & CountRows(steps.low.rows) & " product" & If(CountRows(steps.low.rows) = 1, " is", "s are") &
+        " under the reorder point" & If(IsBlank(steps.settings.location), "", " at " & steps.settings.location) & ":" & Char(10) &
+        Concat(steps.low.rows As r, "- *" & r.sku & "* " & r.name & ": " & r.available & " available, reorder point " & r.point &
+        If(r.order_qty > 0, ", order " & r.order_qty, "") & If(r.on_order > 0, " (" & r.on_order & " already on order)", ""), Char(10)) }}
+    retry: { attempts: 3, wait: 30s }

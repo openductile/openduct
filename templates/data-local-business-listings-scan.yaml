@@ -1,3 +1,4 @@
+format: 2
 name: A monthly scan of local businesses on Google Maps
 description: >-
   On the first of each month at 6:00 (Chicago time), Apify's Google Maps scraper lists the businesses of one kind in
@@ -5,6 +6,8 @@ description: >-
   and drops repeats, a data table remembers every place already seen, and only the new ones are added to your Places
   sheet: a growing list for market research or prospecting. Make the table places under Tables (place_id, name,
   first_seen). Needs: apify, sheets (google_sheets).
+  Before you use it: Google's terms for Maps do not allow its listings to be collected by a scraper (its own Places
+  API is the allowed way) - check them, and Apify's, and what you may do with the data where you are.
 category: Data
 trigger:
   schedule: { every: month, on: [1], at: "06:00", timezone: America/Chicago }
@@ -35,7 +38,7 @@ steps:
         const name = String(p.title || p.name || "").replace(/\s+/g, " ").trim();
         if (!name) continue;
         const address = String(p.address || "").trim();
-        const id = String(p.placeId || p.cid || `${name}|${address}`.toLowerCase());
+        const id = String(p.placeId || p.cid || (name + "|" + address).toLowerCase());
         if (seen.has(id)) continue;
         seen.add(id);
         places.push({
@@ -49,17 +52,17 @@ steps:
           maps: p.url || "",
         });
       }
-      console.log(`${places.length} places from ${(steps.scrape || []).length} records`);
+      console.log(places.length + " places from " + (steps.scrape || []).length + " records");
       return { places };
   - name: each
     for_each:
-      items: steps.places.places
+      items: '{{ steps.places.places }}'
       steps:
         - name: known
           table: { name: places, action: get, where: { place_id: "{{ item.place_id }}" }, limit: 1 }
         - name: new_one
           if:
-            when: size(steps.known) == 0
+            when: '{{ Len(steps.known) = 0 }}'
             then:
               - name: remember
                 table:
@@ -73,7 +76,7 @@ steps:
                   spreadsheet_id: your-spreadsheet-id
                   sheet: Places
                   values:
-                    - "{{ value.scheduled_at.substring(0, 10) }}"
+                    - "{{ Mid(value.scheduled_at, 1, 10) }}"
                     - "{{ item.name }}"
                     - "{{ item.category }}"
                     - "{{ item.address }}"

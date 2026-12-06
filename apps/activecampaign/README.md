@@ -47,8 +47,10 @@ offered. The triggers poll instead.
 
 ## Tested
 
-Recorded exchanges from the requests and answers the description documents (`tests/`), with made-up values: refusals
-in ActiveCampaign's two error shapes, the triggers' polls. Not run against a live account.
+Not run against a live account; tested against recorded exchanges.
+
+Recorded exchanges from the requests and answers the description documents (`tests/`), with made-up values: refusals in
+ActiveCampaign's two error shapes, the triggers' polls.
 
 ```sh
 openduct app check apps/activecampaign --bar 80

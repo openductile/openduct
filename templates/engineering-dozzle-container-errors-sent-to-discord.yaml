@@ -1,0 +1,73 @@
+format: 2
+name: Send container errors from Dozzle to Discord
+description: >-
+  Dozzle watches the logs of your Docker containers; with an alert set up there, each log line it picks is sent to
+  this workflow, which keeps only those that say error, panic or fatal and posts them to a Discord channel: the
+  container, the host, the image and the line itself, cut to a readable length. The same line from the same container
+  is posted once in ten minutes, not a hundred times while a service crashes in a loop. Nothing is sent to a model.
+  Needs: a Discord credential called discord (a webhook of the channel), and in Dozzle (version 10 or later) a webhook
+  destination with this workflow's address, the header x-openduct-token holding its token, and the Custom payload
+  template below; then an alert with a container expression (all, or name contains "api") and a log expression
+  (level == "error" || stream == "stderr") sending to it.
+category: Engineering
+# The payload template for the Dozzle destination (Notifications, Add destination, Webhook, Custom):
+#
+#   {
+#     "container": "{{ .Container.Name }}",
+#     "host": "{{ .Container.HostName }}",
+#     "image": "{{ .Container.Image }}",
+#     "alert": "{{ .Subscription.Name }}",
+#     "line": "{{ .Detail }}",
+#     "level": "{{ with .Log }}{{ .Level }}{{ end }}",
+#     "stream": "{{ with .Log }}{{ .Stream }}{{ end }}",
+#     "at": "{{ .Timestamp.UTC.Format `2006-01-02T15:04:05Z07:00` }}"
+#   }
+trigger:
+  webhook: { token: "" }
+# What a test runs on: a log alert as Dozzle sends it with the payload template above.
+sample:
+  container: billing-api
+  host: docker-1
+  image: shop/billing:2.4.1
+  alert: Errors in production
+  line: "panic: runtime error: invalid memory address or nil pointer dereference"
+  level: error
+  stream: stderr
+  at: "2026-12-04T10:21:07Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the words that make a line worth posting (in any case), and how many minutes the
+      # same line from the same container stays quiet.
+      words: '{{ "error|panic|fatal" }}'
+      quiet_minutes: '{{ 10 }}'
+  - name: pick
+    set:
+      line: '{{ Trim(Coalesce(value.line, "")) }}'
+  - where: '{{ IsMatch(Lower(steps.pick.line), steps.settings.words, "Contains") }}'
+  - name: once
+    javascript:
+      # Given the state: when each container's line was last posted (kept for an hour).
+      state: true
+      code: |
+        const now = Date.now();
+        const sent = state.sent || {};
+        for (const k of Object.keys(sent)) if (now - sent[k] > 3600000) delete sent[k];
+        const key = String(value.container || "") + "|" + steps.pick.line.replace(/[0-9a-f]{8,}|[0-9]+/gi, "#").slice(0, 300);
+        const quiet = steps.settings.quiet_minutes * 60000;
+        const post = !(key in sent) || now - sent[key] >= quiet;
+        if (post) sent[key] = now;
+        state.sent = sent;
+        return { post: post };
+  - where: '{{ steps.once.post }}'
+  - name: post
+    discord:
+      action: send
+      credential: discord
+      username: Dozzle
+      text: >-
+        {{ ":rotating_light: **" & Coalesce(value.container, "a container") & "** on " & Coalesce(value.host, "your Docker host") &
+        If(IsBlank(value.image), "", " (" & value.image & ")") & Char(10) &
+        "```" & Char(10) & If(Len(steps.pick.line) > 1500, Left(steps.pick.line, 1500) & " ...", steps.pick.line) & Char(10) & "```" &
+        If(IsBlank(value.alert), "", Char(10) & "Alert: " & value.alert) }}
+    retry: { attempts: 3, wait: 30s }

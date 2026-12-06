@@ -42,9 +42,11 @@ account's quota, so those actions are writes: a preview shows them and does not 
 
 ## Tested
 
+Not run against a live account; tested against recorded exchanges.
+
 Recorded exchanges (`tests/`), first made from the API description's schemas and then written by hand with made-up
-values: every action, an account in the Australian region, the files made over two pages, a template refused (400)
-and an answer of 200 that says `status: error`. Not run against a live APITemplate.io account.
+values: every action, an account in the Australian region, the files made over two pages, a template refused (400) and
+an answer of 200 that says `status: error`.io account.
 
 ```sh
 openduct app check apps/apitemplate --bar 80

@@ -10,7 +10,17 @@ to test) into a Square credential.
 ## Actions
 
 - **Add a customer** (`create_customer`).
-- **List payments** (`list_payments`), from a time on: every page.
+- **List payments** (`list_payments`), from a time on, before a time, at one location: every page (100 a page).
+- **Find orders** (`search_orders`): the orders of up to ten locations, made between two times, in the states chosen
+  (`OPEN`, `COMPLETED`, `CANCELED`, `DRAFT`), the newest first, every page. The token needs `ORDERS_READ`.
+- **Look up an order** (`get_order`): by its id.
+- **List locations** (`list_locations`): each with its id, name, time zone and currency. Tested with a recorded
+  exchange only (added 2026-12-03).
+- **List the catalog's items** (`list_catalog`): what you sell, each item with its variations, their ids and prices;
+  categories, modifiers or taxes when asked for. Every page.
+- **Create a payment link for a pickup order** (`create_payment_link`): catalog items by their variation's id,
+  priced by Square, for someone to collect; the buyer pays at the link, and the paid order shows in your Square orders.
+  The same key never makes a second one. Both tested with recorded exchanges only (added 2026-12-04).
 
 ## Triggers
 
@@ -21,8 +31,13 @@ to test) into a Square credential.
 
 ## Tested
 
+Run against a live test account on 2026-11-16 (Square's sandbox): List payments and Add a customer worked. The actions
+added since, and the triggers, are tested against recorded exchanges only.
+
 Recorded exchanges from Square's documented requests and answers (`tests/`).
 
-Run against Square's sandbox on 2026-11-16: List payments and Add a customer worked.
+Find orders and Look up an order were added on 2026-11-28 from Square's API description
+(<https://github.com/square/connect-api-specification/blob/master/api.json>, Apache 2.0, read that day; the reference:
+<https://developer.squareup.com/reference/square/orders-api/search-orders>) with recorded exchanges only.
 
-Triggers are tested with recorded exchanges and signed deliveries (`tests/trigger_*.yaml`), signatures made as the app documents them; none was run against a live account.
+Triggers are tested with recorded exchanges and signed deliveries (`tests/trigger_*.yaml`), signatures made as the app documents them.

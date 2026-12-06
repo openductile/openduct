@@ -1,0 +1,141 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Google Maps: written by hand from Google's Routes API and Geocoding API pages, read 2026-12-04:
+# https://developers.google.com/maps/documentation/routes/compute_route_directions and its computeRoutes reference
+# (POST https://routes.googleapis.com/directions/v2:computeRoutes, the X-Goog-Api-Key and X-Goog-FieldMask headers,
+# waypoints by address, travelMode, routingPreference, departureTime, optimizeWaypointOrder and
+# optimizedIntermediateWaypointIndex, durations such as "165s"),
+# https://developers.google.com/maps/documentation/routes/compute_route_matrix (POST
+# https://routes.googleapis.com/distanceMatrix/v2:computeRouteMatrix, answered with a list of elements by origin and
+# destination index, condition ROUTE_EXISTS), and
+# https://developers.google.com/maps/documentation/geocoding/requests-geocoding (GET
+# https://maps.googleapis.com/maps/api/geocode/json with address, components, region, language and key; a status
+# other than OK or ZERO_RESULTS, with error_message, on an answer of 200). Refusals of the Routes API come as
+# {error: {code, message, status}}.
+format: 2
+app: google_maps
+name: Google Maps
+category: data
+description: "Addresses found on the map, routes with travel times (in traffic, too) and the best order for several stops, and travel times between many places at once."
+docs: https://developers.google.com/maps/documentation/routes
+hosts: [routes.googleapis.com, maps.googleapis.com]
+base_url: https://routes.googleapis.com
+sign_in:
+  - id: google_maps
+    label: An API key
+    fields:
+      - { name: api_key, label: "The API key (Google Cloud console → Google Maps Platform → Keys & Credentials)", secret: true }
+    headers:
+      X-Goog-Api-Key: "{{ credential.api_key }}"
+actions:
+  geocode:
+    label: Find an address on the map
+    description: >-
+      The places Google Maps finds for an address: the address written out in full, its latitude and longitude, its
+      place id, and its parts (street, town, postcode, country). Nothing found gives an empty list.
+    method: GET
+    path: /
+    by: { google_maps: { url: "https://maps.googleapis.com/maps/api/geocode/json" } }
+    inputs:
+      - { name: address, label: "The address, as a person would write it", required: true }
+      - { name: components, label: "Only places in, such as country:US or postal_code:94043|country:US" }
+      - { name: region, label: "Prefer places in this country (two letters, such as us or gb)" }
+      - { name: language, label: "The language of the answer (such as en or de)" }
+    query:
+      address: "{{ input.address }}"
+      components: "{{ input.components }}"
+      region: "{{ input.region }}"
+      language: "{{ input.language }}"
+      key: "{{ credential.api_key }}"
+    # The Geocoding API answers 200 even when it refuses: its status says so.
+    error: >-
+      has(value.status) && value.status != 'OK' && value.status != 'ZERO_RESULTS'
+        ? value.status + (has(value.error_message) ? ': ' + value.error_message : '') : null
+    items: >-
+      has(value.results) ? value.results.map(r, {
+        'address': r.formatted_address,
+        'lat': r.geometry.location.lat,
+        'lng': r.geometry.location.lng,
+        'place_id': r.place_id,
+        'types': r.types,
+        'partial_match': has(r.partial_match) && r.partial_match,
+        'postal_code': r.address_components.exists(c, 'postal_code' in c.types)
+          ? r.address_components.filter(c, 'postal_code' in c.types)[0].long_name : '',
+        'country': r.address_components.exists(c, 'country' in c.types)
+          ? r.address_components.filter(c, 'country' in c.types)[0].short_name : '',
+        'parts': r.address_components}) : []
+    output: { address: text, lat: number, lng: number, place_id: text, types: list, partial_match: boolean, postal_code: text, country: text, parts: list }
+  route:
+    label: Get a route
+    description: >-
+      The route from one place to another, through stops in between if given: its length, how long it takes (in
+      traffic, when asked), each part's length and time, the line to draw it or to find places along it, and - when
+      asked - the best order for the stops.
+    method: POST
+    path: /directions/v2:computeRoutes
+    headers:
+      X-Goog-FieldMask: "routes.distanceMeters,routes.duration,routes.staticDuration,routes.polyline.encodedPolyline,routes.optimizedIntermediateWaypointIndex,routes.legs.distanceMeters,routes.legs.duration,routes.legs.staticDuration"
+    inputs:
+      - { name: origin, label: "From: an address, a place name or a plus code", required: true }
+      - { name: destination, label: "To: an address, a place name or a plus code", required: true }
+      - { name: stops, label: "Stops in between, in order (up to 25)", kind: list }
+      - { name: best_order, label: "Put the stops in the best order", kind: boolean }
+      - { name: travel_mode, label: "DRIVE (when empty), BICYCLE, WALK, TWO_WHEELER or TRANSIT" }
+      - { name: traffic, label: "Driving only: TRAFFIC_UNAWARE (when empty), TRAFFIC_AWARE or TRAFFIC_AWARE_OPTIMAL" }
+      - { name: departure_time, label: "When to leave (such as 2026-12-07T08:00:00Z), now when empty; never in the past" }
+      - { name: language, label: "The language of the answer (such as en-US)" }
+    send:
+      origin: { address: "{{ input.origin }}" }
+      destination: { address: "{{ input.destination }}" }
+      intermediates: '{{ If(CountRows(Coalesce(input.stops, [])) = 0, Blank(), ForAll(input.stops As s, { address: s })) }}'
+      optimizeWaypointOrder: '{{ If(input.best_order = true, true, Blank()) }}'
+      travelMode: "{{ input.travel_mode }}"
+      routingPreference: "{{ input.traffic }}"
+      departureTime: "{{ input.departure_time }}"
+      languageCode: "{{ input.language }}"
+    result: >-
+      !has(value.routes) || size(value.routes) == 0 ? null : {
+        'distance_meters': has(value.routes[0].distanceMeters) ? value.routes[0].distanceMeters : 0,
+        'distance_km': (has(value.routes[0].distanceMeters) ? double(value.routes[0].distanceMeters) : 0.0) / 1000.0,
+        'duration_seconds': int(double(value.routes[0].duration.replace('s', ''))),
+        'duration_minutes': int(double(value.routes[0].duration.replace('s', '')) / 60.0 + 0.5),
+        'without_traffic_minutes': has(value.routes[0].staticDuration)
+          ? int(double(value.routes[0].staticDuration.replace('s', '')) / 60.0 + 0.5) : 0,
+        'polyline': has(value.routes[0].polyline) ? value.routes[0].polyline.encodedPolyline : '',
+        'stop_order': has(value.routes[0].optimizedIntermediateWaypointIndex)
+          ? value.routes[0].optimizedIntermediateWaypointIndex : [],
+        'legs': has(value.routes[0].legs) ? value.routes[0].legs.map(l, {
+          'distance_meters': has(l.distanceMeters) ? l.distanceMeters : 0,
+          'duration_minutes': has(l.duration) ? int(double(l.duration.replace('s', '')) / 60.0 + 0.5) : 0}) : []}
+    output: { distance_meters: number, distance_km: number, duration_seconds: number, duration_minutes: number, without_traffic_minutes: number, polyline: text, stop_order: list, legs: list }
+  drive_times:
+    label: Travel times between many places
+    description: >-
+      How far and how long from each of several places to each of several others, in one request: up to 625 pairs
+      (50 when the places are addresses, 100 with TRAFFIC_AWARE_OPTIMAL). Each answer says which from and which to
+      by their place in the lists, counted from 0.
+    method: POST
+    path: /distanceMatrix/v2:computeRouteMatrix
+    headers:
+      X-Goog-FieldMask: "originIndex,destinationIndex,status,condition,distanceMeters,duration,staticDuration"
+    inputs:
+      - { name: origins, label: "From these places (addresses, place names or plus codes)", kind: list, required: true }
+      - { name: destinations, label: "To these places", kind: list, required: true }
+      - { name: travel_mode, label: "DRIVE (when empty), BICYCLE, WALK, TWO_WHEELER or TRANSIT" }
+      - { name: traffic, label: "Driving only: TRAFFIC_UNAWARE (when empty), TRAFFIC_AWARE or TRAFFIC_AWARE_OPTIMAL" }
+      - { name: departure_time, label: "When to leave (such as 2026-12-07T08:00:00Z), now when empty; never in the past" }
+    send:
+      origins: '{{ ForAll(input.origins As o, { waypoint: { address: o } }) }}'
+      destinations: '{{ ForAll(input.destinations As d, { waypoint: { address: d } }) }}'
+      travelMode: "{{ input.travel_mode }}"
+      routingPreference: "{{ input.traffic }}"
+      departureTime: "{{ input.departure_time }}"
+    items: >-
+      value.map(e, {
+        'origin_index': has(e.originIndex) ? e.originIndex : 0,
+        'destination_index': has(e.destinationIndex) ? e.destinationIndex : 0,
+        'found': has(e.condition) && e.condition == 'ROUTE_EXISTS',
+        'distance_meters': has(e.distanceMeters) ? e.distanceMeters : 0,
+        'duration_seconds': has(e.duration) ? int(double(e.duration.replace('s', ''))) : 0,
+        'duration_minutes': has(e.duration) ? int(double(e.duration.replace('s', '')) / 60.0 + 0.5) : 0})
+    output: { origin_index: number, destination_index: number, found: boolean, distance_meters: number, duration_seconds: number, duration_minutes: number }

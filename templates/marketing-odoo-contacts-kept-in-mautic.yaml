@@ -1,0 +1,49 @@
+format: 2
+name: Keep your Odoo contacts in Mautic, mapped field by field
+description: >-
+  Each contact added or changed in Odoo is added to Mautic - or, when Mautic has that email already, changed there -
+  with its fields mapped: the name split into first and last, the email in small letters, the company it belongs to,
+  phone and mobile, city and country. Companies themselves and contacts with no email are left out. Your campaigns in
+  Mautic always reach the people your team keeps up to date in Odoo, and both can run on your own servers. Nothing
+  is sent to a model. Needs: an Odoo credential called odoo, and a Mautic credential called mautic.
+category: Marketing
+trigger:
+  odoo: { when: changed_record, credential: odoo, model: res.partner, fields: "name,email,phone,mobile,parent_id,city,country_id,is_company" }
+# What a test runs on: a contact as this trigger gives it (Odoo gives a link to another record as [id, name]).
+sample:
+  id: 4471
+  name: Lena Vogel
+  email: " L.Vogel@Harbour-Works.example "
+  phone: "+49 40 555 0123"
+  mobile: false
+  parent_id: [312, Harbour Works GmbH]
+  city: Hamburg
+  country_id: [57, Germany]
+  is_company: false
+steps:
+  - where: '{{ And(Not(is_company), Not(IsBlank(email)), email <> false) }}'
+  - name: mapped
+    set:
+      email: "{{ Lower(Trim(email)) }}"
+      first_name: '{{ First(Split(Trim(name), " ")) }}'
+      last_name: '{{ Trim(Mid(Trim(name), Len(First(Split(Trim(name), " "))) + 1, 200)) }}'
+      # A link Odoo leaves empty is false, not blank.
+      # Left empty, a field is not sent, so Mautic keeps what it has.
+      company: '{{ If(Or(IsBlank(parent_id), parent_id = false), Blank(), Last(parent_id)) }}'
+      country: '{{ If(Or(IsBlank(country_id), country_id = false), Blank(), Last(country_id)) }}'
+      phone: '{{ If(Or(IsBlank(phone), phone = false), Blank(), phone) }}'
+      mobile: '{{ If(Or(IsBlank(mobile), mobile = false), Blank(), mobile) }}'
+      city: '{{ If(Or(IsBlank(city), city = false), Blank(), city) }}'
+  - name: in_mautic
+    mautic:
+      action: create_contact
+      credential: mautic
+      email: "{{ steps.mapped.email }}"
+      first_name: "{{ steps.mapped.first_name }}"
+      last_name: "{{ steps.mapped.last_name }}"
+      company: "{{ steps.mapped.company }}"
+      phone: "{{ steps.mapped.phone }}"
+      mobile: "{{ steps.mapped.mobile }}"
+      city: "{{ steps.mapped.city }}"
+      country: "{{ steps.mapped.country }}"
+    retry: { attempts: 3, wait: 30s }

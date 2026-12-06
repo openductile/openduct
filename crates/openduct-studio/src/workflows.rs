@@ -20,8 +20,7 @@ use crate::model::{PRODUCTION, Role, SCHEMA, Version, WorkflowRecord, new_id, no
 pub(crate) async fn route(state: &State, call: &Call) -> Option<Answer> {
     let segments: Vec<&str> = call.path.trim_matches('/').split('/').collect();
     Some(match (&call.method, segments.as_slice()) {
-        (&Method::POST, ["hooks", hook, ..]) => crate::hooks::deliver(state, call, hook).await,
-        (&Method::GET, ["hooks", hook, ..]) => crate::app_hooks::confirm(state, call, hook).await, // G3 app triggers
+        (&Method::GET, ["hooks", hook, ..]) => crate::app_hooks::confirm(state, call, hook).await, // app triggers
         (&Method::POST, ["api", "check"]) => check(state, call).await,
         // cron-schedules
         (&Method::POST, ["api", "schedule"]) => crate::schedules::next(state, call).await,
@@ -38,13 +37,30 @@ pub(crate) async fn route(state: &State, call: &Call) -> Option<Answer> {
         (&Method::GET, ["api", "workflows", id, "runs"]) => crate::history::runs(state, call, id).await,
         (&Method::GET, ["api", "workflows", id, "metrics"]) => crate::history::metrics(state, call, id).await,
         (&Method::GET, ["api", "workflows", id, "failed"]) => crate::history::failed(state, call, id).await,
+        (&Method::GET, ["api", "workflows", id, "hook"]) => hook_refusals(state, call, id).await, // webhook guards
         (&Method::POST, ["api", "workflows", id, "failed", "run"]) => {
             crate::history::run_failed(state, call, id).await
         }
         (&Method::GET, ["api", "triggers"]) => crate::manager::triggers(state, call).await,
-        (&Method::POST, ["api", "workflows", id, "chat"]) => crate::chat::try_it(state, call, id).await, // chat trigger (G8)
+        (&Method::POST, ["api", "workflows", id, "chat"]) => crate::chat::try_it(state, call, id).await, // chat trigger
         _ => return None,
     })
+}
+
+/// webhook guards: the calls this node refused a workflow's webhook - from an address it does not allow, signed in
+/// wrong, in a cool-off - and the addresses in a cool-off now.
+async fn hook_refusals(state: &State, call: &Call, id: &str) -> Answer {
+    let access = match access(state, call, Role::Viewer).await {
+        Ok(a) => a,
+        Err(answer) => return answer,
+    };
+    if let Err(answer) = workflow_in(state, &access, id).await {
+        return answer;
+    }
+    json(
+        StatusCode::OK,
+        &state.hook_guard.shown(id, std::time::Instant::now()),
+    )
 }
 
 pub(crate) fn trigger_name(trigger: &Trigger) -> &'static str {
@@ -54,11 +70,11 @@ pub(crate) fn trigger_name(trigger: &Trigger) -> &'static str {
         Trigger::Calendar(_) => "schedule", // cron-schedules
         Trigger::Topic { .. } => "topic",
         Trigger::Manual => "manual",
-        Trigger::Failed { .. } => "failed",
-        Trigger::Chat(_) => "chat", // chat trigger (G8)
+        Trigger::Failed { .. } | Trigger::FailedRuns => "failed",
+        Trigger::Chat(_) => "chat", // chat trigger
         // forms-and-resume
         Trigger::Form(_) => "form",
-        Trigger::App(_) => "app", // G3 app triggers
+        Trigger::App(_) => "app", // app triggers
         // sql databases
         Trigger::Rows(_) => "database",
         // storage
@@ -73,8 +89,12 @@ pub(crate) fn trigger_name(trigger: &Trigger) -> &'static str {
 fn checked(workspace: &str, definition: Option<&Value>, id: &str) -> Result<Workflow, Answer> {
     let definition =
         definition.ok_or_else(|| problem(StatusCode::UNPROCESSABLE_ENTITY, "definition: the workflow"))?;
-    crate::custom_apps::workflow(workspace, definition, Some(id)) // app generator
-        .map_err(|e| problem(StatusCode::UNPROCESSABLE_ENTITY, &e))
+    let workflow = crate::custom_apps::workflow(workspace, definition, Some(id)) // app generator
+        .map_err(|e| problem(StatusCode::UNPROCESSABLE_ENTITY, &e))?;
+    // Keep nothing: what keeps values between runs is refused, saying it needs Keep run data and tables.
+    openduct_flow::keep_values::needs::check(&workflow)
+        .map_err(|e| problem(StatusCode::UNPROCESSABLE_ENTITY, &e))?;
+    Ok(workflow)
 }
 
 /// The workflow `id` of the asker's workspace; a 404 for any other.
@@ -135,10 +155,17 @@ async fn check(state: &State, call: &Call) -> Answer {
         Err(answer) => return answer,
     };
     match checked(&workspace, call.body.get("definition"), "check") {
-        Ok(w) => json(
-            StatusCode::OK,
-            &json!({ "ok": true, "trigger": trigger_name(&w.trigger), "steps": w.steps.len() }),
-        ),
+        Ok(w) => {
+            let look = call
+                .body
+                .get("definition")
+                .map(|d| openduct_flow::preflight::warnings(&w, d))
+                .unwrap_or_default();
+            json(
+                StatusCode::OK,
+                &json!({ "ok": true, "trigger": trigger_name(&w.trigger), "steps": w.steps.len(), "look": look }),
+            )
+        }
         Err(answer) => answer,
     }
 }
@@ -167,16 +194,24 @@ async fn list(state: &State, call: &Call) -> Answer {
 /// A workflow as the API shows it: its record, the newest definition, and its webhook's address when it has one.
 async fn shown(state: &State, w: &WorkflowRecord) -> Value {
     let definition = definition_of(state, w).await;
-    let webhook = crate::custom_apps::workflow(&w.workspace, &definition, Some(&w.id)).is_ok_and(|f| {
+    let read = crate::custom_apps::workflow(&w.workspace, &definition, Some(&w.id)).ok();
+    let webhook = read.as_ref().is_some_and(|f| {
         matches!(f.trigger, Trigger::Webhook { .. }) || crate::app_hooks::takes_deliveries(&f.trigger)
-    }); // G3 app triggers
+    }); // app triggers
     // forms-and-resume: a form trigger's page.
-    let form = crate::custom_apps::workflow(&w.workspace, &definition, Some(&w.id))
-        .is_ok_and(|f| matches!(f.trigger, Trigger::Form(_)));
+    let form = read
+        .as_ref()
+        .is_some_and(|f| matches!(f.trigger, Trigger::Form(_)));
+    // What to look at before it goes live: reminders, shown beside the switch that turns it on.
+    let look = read
+        .as_ref()
+        .map(|f| openduct_flow::preflight::warnings(f, &definition))
+        .unwrap_or_default();
     json!({
+        "look": look,
         "id": w.id, "name": w.name, "active": w.active, "version": w.version, "definition": definition,
         "hook": webhook.then(|| format!("/hooks/{}", w.hook)),
-        "chat": crate::chat::address(&definition, w), // chat trigger (G8)
+        "chat": crate::chat::address(&definition, w), // chat trigger
         "form": form.then(|| format!("/forms/{}", w.hook)),
         "created": w.created, "updated": w.updated,
     })
@@ -195,6 +230,9 @@ async fn create(state: &State, call: &Call) -> Answer {
         Ok(w) => w,
         Err(answer) => return answer,
     };
+    if let Err(answer) = crate::run_views::check_on_failure(state, &access.workspace.id, &workflow).await {
+        return answer;
+    }
     let definition = call.body.get("definition").cloned().unwrap_or(Value::Null);
     let hash = match state
         .model
@@ -235,6 +273,8 @@ async fn create(state: &State, call: &Call) -> Answer {
     if let Err(e) = kept.await {
         return problem(StatusCode::SERVICE_UNAVAILABLE, &e);
     }
+    // Its steps' packages, installed now on this node: never during a run.
+    crate::packages::ensure(state, &definition);
     json(StatusCode::CREATED, &shown(state, &record).await)
 }
 
@@ -266,6 +306,9 @@ async fn update(state: &State, call: &Call, id: &str) -> Answer {
         Ok(w) => w,
         Err(answer) => return answer,
     };
+    if let Err(answer) = crate::run_views::check_on_failure(state, &access.workspace.id, &workflow).await {
+        return answer;
+    }
     let definition = call.body.get("definition").cloned().unwrap_or(Value::Null);
     let hash = match state
         .model
@@ -304,6 +347,8 @@ async fn save(state: &State, record: &WorkflowRecord) -> Answer {
     if let Err(e) = state.model.workflows.put(&record.id, record).await {
         return problem(StatusCode::SERVICE_UNAVAILABLE, &e);
     }
+    // Its steps' packages, installed now on this node: never during a run.
+    crate::packages::ensure(state, &definition_of(state, record).await);
     state.manager.sync(state).await;
     json(StatusCode::OK, &shown(state, record).await)
 }
@@ -320,7 +365,7 @@ async fn delete(state: &State, call: &Call, id: &str) -> Answer {
         Ok(w) => w,
         Err(answer) => return answer,
     };
-    // G3 app triggers: a workflow deleted takes its address away from the app, as one turned off does.
+    // app triggers: a workflow deleted takes its address away from the app, as one turned off does.
     let _ = crate::app_hooks::turned(state, call, &record, false).await;
     record.active = false;
     record.deleted = Some(now());
@@ -367,7 +412,7 @@ async fn activate(state: &State, call: &Call, id: &str) -> Answer {
     {
         return answer;
     }
-    // G3 app triggers: the address registered with the app as the workflow is turned on, taken away as it is off.
+    // app triggers: the address registered with the app as the workflow is turned on, taken away as it is off.
     if let Err(answer) = crate::app_hooks::turned(state, call, &record, active).await {
         return answer;
     }
@@ -405,6 +450,7 @@ async fn test(state: &State, call: &Call, id: &str) -> Answer {
         scripts: Some(state.scripts_for()),
         workflows: Some(state.workflows_for(&access.workspace.id)),
         tables: Some(state.tables_for(&access.workspace.id)), // data tables
+        variables: Some(state.variables_for(&access.workspace.id)),
     };
     let ran = openduct_flow::run(&workflow, &event, &test).await;
     json(StatusCode::OK, &json!({ "run": ran.to_json() }))
@@ -430,6 +476,18 @@ async fn preview(state: &State, call: &Call, id: &str) -> Answer {
         Err(answer) => return answer,
     };
     let (value, details) = if call.body.get("from").and_then(Value::as_str) == Some("last") {
+        if !openduct_flow::keep_values::keeps() {
+            return problem(
+                StatusCode::CONFLICT,
+                "this installation keeps no record values: preview the sample input instead",
+            );
+        }
+        if crate::run_views::hides(&definition_of(state, &record).await) {
+            return problem(
+                StatusCode::CONFLICT,
+                "this workflow hides its runs' values: preview the sample input instead",
+            );
+        }
         match crate::history::last_event(state, id).await {
             Some(found) => found,
             None => {
@@ -483,6 +541,11 @@ async fn run_now(state: &State, call: &Call, id: &str) -> Answer {
 /// An event written to the workflow's topic, for a run: kept before it is answered.
 pub(crate) async fn queue(state: &State, id: &str, value: &Value, details: &Value) -> Answer {
     match queued(state, id, value, details).await {
+        // installation: kept while runs are held, and said so.
+        Ok(run) if state.installation.is_held() => json(
+            StatusCode::ACCEPTED,
+            &json!({ "accepted": true, "run": run, "held": true, "note": crate::installation::KEPT_WORDS }),
+        ),
         Ok(run) => json(StatusCode::ACCEPTED, &json!({ "accepted": true, "run": run })),
         Err(e) => problem(StatusCode::SERVICE_UNAVAILABLE, &e),
     }

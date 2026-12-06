@@ -1,0 +1,123 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Memberstack: written by hand from Memberstack's Admin REST API pages (https://developers.memberstack.com/admin-rest-api/
+# quick-start and member-actions, read as markdown 2026-12-04): the secret key in the x-api-key header, the base
+# address admin.memberstack.com, GET /members (first up to 100, after an endCursor, order ASC or DESC, hasNextPage),
+# GET /members/{id or URL-encoded email} (data null when there is none), POST /members (email, password, plans
+# [{planId}], customFields, metaData), PATCH /members/{id}, POST /members/{id}/add-plan and /remove-plan ({planId},
+# free plans only, answering the text OK), plan connection statuses ACTIVE, TRIALING, REQUIRES_PAYMENT,
+# REQUIRES_AUTHENTICATION and CANCELED (only ACTIVE and TRIALING grant access), and refusals {code, message}.
+# Labels and descriptions are our own words.
+format: 2
+app: memberstack
+name: Memberstack
+category: marketing
+description: "Members of a Memberstack site: listed, found by email, added and changed, free plans given and taken back, and members whose plans change as a trigger."
+docs: https://developers.memberstack.com/admin-rest-api/quick-start
+hosts: [admin.memberstack.com]
+base_url: https://admin.memberstack.com
+sign_in:
+  - id: memberstack
+    label: A secret key
+    fields:
+      - { name: secret_key, label: "Secret key (Dev Tools in the Memberstack dashboard: sk_sb_... for test mode, sk_... for live)", secret: true }
+    headers: { x-api-key: "{{ credential.secret_key }}" }
+error: "type(value) == map && has(value.message) ? (has(value.code) && value.code != 'generic-message' ? value.code + ': ' : '') + string(value.message) : null"
+default_action: get_member
+actions:
+  list_members:
+    label: List members
+    description: "Every member, oldest first (or newest first), each with their email, custom fields, and plans with each one's status; every page."
+    method: GET
+    path: /members
+    query: { first: "100", order: '{{ If(Upper(Coalesce(input.order, "")) = "DESC", "DESC", "ASC") }}' }
+    inputs:
+      - { name: order, label: "ASC (oldest first, the default) or DESC (newest first)" }
+    items: value.data
+    next: "value.hasNextPage ? {'after': string(value.endCursor)} : null"
+    max_pages: 50
+    output: &member { id: text, auth: record, createdAt: text, lastLogin: text, verified: boolean, customFields: record, metaData: record, planConnections: list, permissions: list }
+  get_member:
+    label: Get a member
+    description: "One member by their id (mem_...) or email, with their custom fields and plans; null when there is none."
+    method: GET
+    path: '/members/{{ url_encode(input.id_or_email) }}'
+    inputs:
+      - { name: id_or_email, label: "Their id (mem_...) or email", required: true }
+    result: value.data
+    output: *member
+  create_member:
+    label: Add a member
+    description: "A new member with an email, a password (not needed when the site signs in without one), free plans and custom fields."
+    write: true
+    method: POST
+    path: /members
+    inputs:
+      - { name: email, label: Email, required: true }
+      - { name: password, label: "Password (8 characters or more; leave empty for a site that signs in without one)" }
+      - { name: plan_ids, label: "Free plans to give (their ids, pln_...)", kind: list }
+      - { name: custom_fields, label: "Custom fields, by each field's key", kind: record }
+    send:
+      email: "{{ input.email }}"
+      password: "{{ input.password }}"
+      plans: "{{ If(IsBlank(input.plan_ids), Blank(), ForAll(input.plan_ids As p, { planId: p })) }}"
+      customFields: "{{ input.custom_fields }}"
+    result: value.data
+    output: *member
+  update_member:
+    label: Change a member
+    description: "A member's email, custom fields (those given; the rest stay), or whether their email is verified."
+    write: true
+    method: PATCH
+    path: "/members/{{ input.member_id }}"
+    inputs:
+      - { name: member_id, label: "Their id (mem_...)", required: true }
+      - { name: email, label: New email }
+      - { name: custom_fields, label: "Custom fields to change, by key", kind: record }
+      - { name: verified, label: "Email verified (true or false)" }
+    send:
+      email: "{{ input.email }}"
+      customFields: "{{ input.custom_fields }}"
+      verified: '{{ If(IsBlank(input.verified), Blank(), Lower(Text(input.verified)) = "true") }}'
+    result: value.data
+    output: *member
+  add_free_plan:
+    label: Give a free plan
+    description: "A free plan added to a member (a paid plan is refused: members buy those at checkout)."
+    write: true
+    method: POST
+    path: "/members/{{ input.member_id }}/add-plan"
+    inputs:
+      - { name: member_id, label: "The member's id (mem_...)", required: true }
+      - { name: plan_id, label: "The free plan's id (pln_...)", required: true }
+    send: { planId: "{{ input.plan_id }}" }
+    result: "{'added': true}"
+    output: { added: boolean }
+  remove_free_plan:
+    label: Take back a free plan
+    description: A free plan removed from a member.
+    write: true
+    method: POST
+    path: "/members/{{ input.member_id }}/remove-plan"
+    inputs:
+      - { name: member_id, label: "The member's id (mem_...)", required: true }
+      - { name: plan_id, label: "The free plan's id (pln_...)", required: true }
+    send: { planId: "{{ input.plan_id }}" }
+    result: "{'removed': true}"
+    output: { removed: boolean }
+triggers:
+  member_changed:
+    label: A new member, or a member's plans changed
+    description: >-
+      Each new member, and each member whose plans changed (one added, cancelled, trialling, needing payment), asked
+      every 10 minutes: the member with their plans, and `has_access` - the ids of the plans they may use now.
+    poll:
+      action: list_members
+      id: item.id
+      version: "item.planConnections.map(c, c.planId + ':' + c.status)"
+      event: >-
+        {'id': item.id, 'email': item.auth.email, 'customFields': has(item.customFields) ? item.customFields : {},
+         'planConnections': item.planConnections,
+         'has_access': item.planConnections.filter(c, c.status == 'ACTIVE' || c.status == 'TRIALING').map(c, c.planId),
+         'createdAt': item.createdAt}
+      every: 10m

@@ -1,0 +1,97 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Facebook Custom Audiences: written by hand from Meta's Marketing API pages (read 2026-12-04): the Custom Audiences
+# guide (https://developers.facebook.com/docs/marketing-api/audiences/guides/custom-audiences, Graph API v27.0:
+# POST act_<AD_ACCOUNT_ID>/customaudiences with name, subtype CUSTOM, description and customer_file_source
+# USER_PROVIDED_ONLY, PARTNER_PROVIDED_ONLY or BOTH_USER_AND_PARTNER_PROVIDED; POST /<AUDIENCE_ID>/users with
+# payload {schema, data}, and the same with method DELETE to remove; SHA-256 in lower-case hex of emails trimmed and in
+# lower case and of phones as digits with their country code; up to 10,000 people a request), the Custom Audience
+# reference (its fields: name, description, subtype, approximate_count_lower_bound and _upper_bound,
+# operation_status, delivery_status, time_updated), the users edge reference (its answer: audience_id, session_id,
+# num_received, num_invalid_entries, invalid_entry_samples), the ad account's customaudiences edge (data and paging),
+# and the permissions reference (ads_management). Labels and descriptions are our own words.
+format: 2
+app: facebook_custom_audiences
+name: Facebook Custom Audiences
+category: marketing
+description: "Customer-list audiences in a Meta ad account: listed, added, and people put in or taken out by the SHA-256 hashes of their emails and phones, never the addresses themselves."
+docs: https://developers.facebook.com/docs/marketing-api/audiences/guides/custom-audiences
+hosts: [graph.facebook.com]
+base_url: 'https://graph.facebook.com/{{ If(And(Not(IsBlank(credential.api_version)), IsMatch(credential.api_version, "^v[0-9]+\.[0-9]$", "Contains")), credential.api_version, "v27.0") }}'
+sign_in:
+  - id: facebook_custom_audiences
+    label: A system user's access token and an ad account
+    fields:
+      - { name: access_token, label: "A system user's access token with ads_management (Business settings - System users - Generate new token)", secret: true }
+      - { name: ad_account_id, label: "The ad account's id (the number after act_)" }
+      - { name: api_version, label: "The Graph API version, such as v27.0 (v27.0 when empty)", optional: true }
+    headers: { Authorization: "Bearer {{ credential.access_token }}" }
+error: "type(value) == map && has(value.error) && has(value.error.message) ? string(value.error.message) : null"
+default_action: add_people
+actions:
+  list_audiences:
+    label: List audiences
+    description: "The ad account's custom audiences, each with its id, name, kind, about how many people it matches, and whether it can be used."
+    method: GET
+    path: "/act_{{ credential.ad_account_id }}/customaudiences"
+    query: { fields: "id,name,description,subtype,approximate_count_lower_bound,approximate_count_upper_bound,operation_status,delivery_status,time_updated", limit: "100" }
+    items: value.data
+    next: "has(value.paging) && has(value.paging.next) ? value.paging.next : null"
+    max_pages: 10
+    output: { id: text, name: text, description: text, subtype: text, approximate_count_lower_bound: number, approximate_count_upper_bound: number, operation_status: record, delivery_status: record, time_updated: number }
+  create_audience:
+    label: Add a customer-list audience
+    description: "An empty audience for people from your own records (customers, members), to fill with Put people in an audience."
+    write: true
+    method: POST
+    path: "/act_{{ credential.ad_account_id }}/customaudiences"
+    body: form
+    inputs:
+      - { name: name, label: "Its name, such as Paying customers", required: true }
+      - { name: description, label: "What it holds" }
+      - { name: source, label: "Where the people come from: USER_PROVIDED_ONLY (from them, the default), PARTNER_PROVIDED_ONLY or BOTH_USER_AND_PARTNER_PROVIDED" }
+    send:
+      name: "{{ input.name }}"
+      subtype: CUSTOM
+      description: "{{ input.description }}"
+      customer_file_source: '{{ Coalesce(input.source, "USER_PROVIDED_ONLY") }}'
+    output: { id: text }
+  add_people:
+    label: Put people in an audience
+    description: >-
+      People added to a customer-list audience by the SHA-256 hashes of their email and phone, worked out before
+      this step (up to 10,000 a time). Anything that is not a hash is left out, so no plain address is sent.
+    write: true
+    method: POST
+    path: "/{{ input.audience_id }}/users"
+    body: form
+    inputs:
+      - { name: audience_id, label: "The audience's id", required: true }
+      - { name: people, label: "People: a list of { email_sha256, phone_sha256 }, each SHA-256 in lower-case hex", kind: list, required: true }
+    send: &payload
+      payload: >-
+        {{ With({ rows: Filter(ForAll(FirstN(Coalesce(input.people, []), 10000) As p,
+             { e: If(regex_match(Lower(Trim(Text(Coalesce(p.email_sha256, "")))), "^[0-9a-f]{64}$"), Lower(Trim(Text(p.email_sha256))), ""),
+               t: If(regex_match(Lower(Trim(Text(Coalesce(p.phone_sha256, "")))), "^[0-9a-f]{64}$"), Lower(Trim(Text(p.phone_sha256))), "") }),
+             Or(e <> "", t <> "")) },
+           JSON({ schema: ["EMAIL", "PHONE"], data: ForAll(rows As r, [r.e, r.t]) })) }}
+    output: &added { audience_id: text, session_id: number, num_received: number, num_invalid_entries: number, invalid_entry_samples: record }
+  remove_people:
+    label: Take people out of an audience
+    description: "People taken out of a customer-list audience by the same SHA-256 hashes (up to 10,000 a time)."
+    write: true
+    method: POST
+    path: "/{{ input.audience_id }}/users"
+    body: form
+    inputs:
+      - { name: audience_id, label: "The audience's id", required: true }
+      - { name: people, label: "People: a list of { email_sha256, phone_sha256 }, each SHA-256 in lower-case hex", kind: list, required: true }
+    send:
+      method: DELETE
+      payload: >-
+        {{ With({ rows: Filter(ForAll(FirstN(Coalesce(input.people, []), 10000) As p,
+             { e: If(regex_match(Lower(Trim(Text(Coalesce(p.email_sha256, "")))), "^[0-9a-f]{64}$"), Lower(Trim(Text(p.email_sha256))), ""),
+               t: If(regex_match(Lower(Trim(Text(Coalesce(p.phone_sha256, "")))), "^[0-9a-f]{64}$"), Lower(Trim(Text(p.phone_sha256))), "") }),
+             Or(e <> "", t <> "")) },
+           JSON({ schema: ["EMAIL", "PHONE"], data: ForAll(rows As r, [r.e, r.t]) })) }}
+    output: *added

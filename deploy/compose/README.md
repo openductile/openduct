@@ -12,7 +12,14 @@ cp .env.example .env    # set every value: openssl rand -hex 32 makes a good sec
 docker compose up -d --build
 ```
 
-Then open <http://localhost:5480> and make the first account. Everything listens on this machine only.
+Then open <http://localhost:5480> and make the first account. The page asks for a setup token, because inside its
+container the studio listens for other machines; OpenDuct wrote it to its output:
+
+```sh
+docker compose logs openduct | grep 'Setup token'
+```
+
+Everything listens on this machine only ([what that leaves open](../../docs/security.md#the-studio)).
 
 ## What runs
 

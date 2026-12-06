@@ -1,0 +1,66 @@
+format: 2
+name: Let only genuine, live Stripe payments go on to fulfilment
+description: >-
+  Each successful Stripe payment (its signature checked by the trigger) is let through to fulfilment only when it
+  really is one to act on: made in live mode, in a currency you sell in, for more than nothing, fully paid, and not
+  seen before. Anything else stops here with the reason kept in a review table - a test payment someone made against
+  the live webhook, a delivery Stripe sent twice, an unpaid checkout - so your fulfilment, licence or shipping
+  workflow, which starts on the payments.confirmed topic, never acts twice or on a test. Nothing is sent to a model.
+  Needs: a Stripe credential called stripe.
+category: Finance
+trigger:
+  stripe: { when: event, credential: stripe, events: "checkout.session.completed, payment_intent.succeeded" }
+# What a test runs on: an event as Stripe sends it.
+sample:
+  id: evt_1QfA2b3C4d5E6f7G
+  type: checkout.session.completed
+  livemode: true
+  data:
+    object:
+      id: cs_live_a1B2c3D4e5F6
+      object: checkout.session
+      currency: eur
+      amount_total: 26490
+      payment_status: paid
+      customer_details: { email: ana.berg@example.com, name: Ana Berg }
+      payment_intent: pi_3QfA2b2eZvKYlo2C0xYz9876
+      metadata: { order: WEB-10442 }
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the currencies you sell in.
+      currencies: '{{ ["eur", "gbp", "usd"] }}'
+  - name: payment
+    set:
+      ref: "{{ Coalesce(data.object.payment_intent, data.object.id) }}"
+      amount: "{{ Coalesce(data.object.amount_total, data.object.amount_received, data.object.amount, 0) }}"
+      paid: '{{ If(data.object.object = "checkout.session", data.object.payment_status = "paid", data.object.status = "succeeded") }}'
+  - name: before
+    table: { name: payments_seen, action: get, where: { ref: "{{ steps.payment.ref }}" }, limit: 1 }
+  - name: reasons
+    set:
+      list: >-
+        {{ Filter([If(livemode, "", "test mode"),
+        If(CountRows(Filter(steps.settings.currencies, Value = Lower(data.object.currency))) > 0, "", "currency " & data.object.currency),
+        If(steps.payment.amount > 0, "", "no amount"), If(steps.payment.paid, "", "not paid"),
+        If(CountRows(steps.before) = 0, "", "seen before")], Value <> "") }}
+  - name: decided
+    if:
+      when: "{{ CountRows(steps.reasons.list) = 0 }}"
+      then:
+        - name: seen
+          table: { name: payments_seen, action: insert, row: { ref: "{{ steps.payment.ref }}", event: "{{ id }}" } }
+        - name: confirmed
+          topic:
+            name: payments.confirmed
+            key: "{{ steps.payment.ref }}"
+            value: >-
+              {{ { ref: steps.payment.ref, event: id, order: Coalesce(data.object.metadata.order, ""),
+              email: Lower(Coalesce(data.object.customer_details.email, data.object.receipt_email, "")),
+              amount: steps.payment.amount / 100, currency: Upper(data.object.currency) } }}
+      else:
+        - name: held
+          table:
+            name: payments_held
+            action: insert
+            row: { ref: "{{ steps.payment.ref }}", event: "{{ id }}", type: "{{ type }}", reasons: '{{ Concat(steps.reasons.list, Value, ", ") }}' }

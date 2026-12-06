@@ -1,0 +1,133 @@
+format: 2
+name: Permit inspection dates from email onto the job and the calendar
+description: >-
+  When the building department emails an inspection date - "Permit # BP-2291: the framing inspection is scheduled for
+  12/10/2026 at 9:00 AM at 12 Harbour Road" - the permit number, the day, the time and the kind of inspection are read
+  from the email, the open Workiz job at that address is found, and the job gets a note with the inspection, while
+  your Google Calendar gets an event for it (a morning slot when the email gives no time). The crew knows to have the
+  site open, and nobody copies dates from emails by hand. When no job matches the address, the office gets an email
+  to place it. Dates written 12/10/2026 are read month first, as in the US. Set the department's address in the
+  trigger. Nothing is sent to a model. Needs: a Gmail credential called gmail, a Workiz credential called workiz, and a
+  Google Calendar credential called calendar.
+category: Operations
+trigger:
+  gmail: { when: new_email, credential: gmail, q: "from:permits@springfield.example subject:inspection", every: 5m }
+# What a test runs on: an email as this trigger gives it.
+sample:
+  id: 18c6b3c4d5e6f7a8
+  thread_id: 18c6b3c4d5e6f7a8
+  from: Building Department <permits@springfield.example>
+  to: office@harbourbuild.example
+  subject: Inspection scheduled - permit BP-2291
+  date: "Fri, 4 Dec 2026 10:02:00 -0600"
+  snippet: "Permit # BP-2291: the framing inspection is scheduled for 12/10/2026 at 9:00 AM at 12 Harbour Road, Springfield."
+  labels: [INBOX, UNREAD]
+  message:
+    id: 18c6b3c4d5e6f7a8
+    payload:
+      mimeType: text/plain
+      body: { data: SGVsbG8sCgpQZXJtaXQgIyBCUC0yMjkxOiB0aGUgZnJhbWluZyBpbnNwZWN0aW9uIGlzIHNjaGVkdWxlZCBmb3IgMTIvMTAvMjAyNiBhdCA5OjAwIEFNIGF0IDEyIEhhcmJvdXIgUm9hZCwgU3ByaW5nZmllbGQuClBsZWFzZSBtYWtlIHN1cmUgdGhlIHNpdGUgaXMgb3BlbiBhbmQgdGhlIHBlcm1pdCBjYXJkIGlzIHBvc3RlZC4KCkNpdHkgb2YgU3ByaW5nZmllbGQgQnVpbGRpbmcgRGVwYXJ0bWVudA }
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the calendar inspections go in (primary for your own, or its id), your time zone,
+      # the slot used when the email gives no time, and the office address told about emails that match no job.
+      calendar_id: '{{ "primary" }}'
+      zone: '{{ "America/Chicago" }}'
+      default_time: '{{ "08:00" }}'
+      office: '{{ "office@harbourbuild.example" }}'
+  # The email's text, and the permit, day, time and kind of inspection in it.
+  - name: email
+    javascript: |
+      const b64 = (s) => {
+        const A = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+        const bytes = []; let buf = 0, bits = 0;
+        for (const ch of String(s || "").replace(/[+]/g, "-").replace(/[/]/g, "_")) {
+          const v = A.indexOf(ch); if (v < 0) continue;
+          buf = (buf << 6) | v; bits += 6;
+          if (bits >= 8) { bits -= 8; bytes.push((buf >> bits) & 255); }
+        }
+        let out = "", i = 0;
+        while (i < bytes.length) {
+          const c = bytes[i++];
+          if (c < 128) out += String.fromCharCode(c);
+          else if (c < 224) out += String.fromCharCode(((c & 31) << 6) | (bytes[i++] & 63));
+          else if (c < 240) out += String.fromCharCode(((c & 15) << 12) | ((bytes[i++] & 63) << 6) | (bytes[i++] & 63));
+          else { i += 3; out += "?"; }
+        }
+        return out;
+      };
+      const find = (p) => {
+        if (!p) return "";
+        if (p.mimeType === "text/plain" && p.body && p.body.data) return b64(p.body.data);
+        for (const q of p.parts || []) { const t = find(q); if (t) return t; }
+        if (p.mimeType === "text/html" && p.body && p.body.data) return b64(p.body.data).replace(/<br\s*\/?>|<\/(p|div)>/gi, "\n").replace(/<[^>]+>/g, " ");
+        return "";
+      };
+      const text = (value.subject || "") + "\n" + (find((value.message || {}).payload) || value.snippet || "");
+      const months = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"];
+      const two = (n) => String(n).padStart(2, "0");
+      let date = "";
+      const us = text.match(/\b(\d{1,2})\/(\d{1,2})\/(\d{4})\b/);
+      const iso = text.match(/\b(\d{4})-(\d{2})-(\d{2})\b/);
+      const words = text.match(/\b(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?\s+(\d{1,2})(?:st|nd|rd|th)?,?\s+(\d{4})\b/i);
+      if (us) date = us[3] + "-" + two(us[1]) + "-" + two(us[2]);
+      else if (iso) date = iso[0];
+      else if (words) date = words[3] + "-" + two(months.indexOf(words[1].toLowerCase().slice(0, 3)) + 1) + "-" + two(words[2]);
+      const tm = text.match(/\b(\d{1,2})(?::(\d{2}))?\s*([ap])\.?m\.?\b/i);
+      const time = tm ? two((Number(tm[1]) % 12) + (tm[3].toLowerCase() === "p" ? 12 : 0)) + ":" + (tm[2] || "00") : "";
+      const permit = ((text.match(/permit\s*(?:no\.?|number|#)?\s*:?\s*#?\s*([A-Z0-9][A-Z0-9-]{2,})/i) || [])[1] || "").toUpperCase();
+      const kind = ((text.match(/\b([a-z]+(?:\s[a-z]+)?)\s+inspection\b/i) || [])[1] || "").replace(/^(the|an?|your)\s+/i, "");
+      return { text: text.toLowerCase().replace(/\s+/g, " "), date, time, permit, kind };
+  - where: '{{ Not(IsBlank(steps.email.date)) }}'
+  - name: jobs
+    workiz:
+      action: list_jobs
+      credential: workiz
+      from: '{{ format_time(add_time(Now(), -60, "days"), "%Y-%m-%d") }}'
+      to: '{{ format_time(add_time(Now(), 120, "days"), "%Y-%m-%d") }}'
+      open: true
+    retry: { attempts: 3, wait: 30s }
+  - name: match
+    set:
+      job: >-
+        {{ First(Filter(Coalesce(steps.jobs, []) As j,
+          Or(And(Not(IsBlank(j.clientInfo.addressDetails.address)), contains(steps.email.text, Lower(Trim(j.clientInfo.addressDetails.address)))),
+             And(Not(IsBlank(steps.email.permit)), contains(Lower(Coalesce(j.description, "") & " " & Coalesce(j.name, "")), Lower(steps.email.permit)))))) }}
+      at: '{{ parse_time(steps.email.date & " " & Coalesce(steps.email.time, steps.settings.default_time), "%Y-%m-%d %H:%M", steps.settings.zone) }}'
+  - name: title
+    set:
+      text: >-
+        {{ Proper(Coalesce(steps.email.kind, "")) & If(IsBlank(steps.email.kind), "Inspection", " inspection") &
+        If(IsBlank(steps.email.permit), "", " (permit " & steps.email.permit & ")") &
+        If(IsBlank(steps.match.job.clientInfo.addressDetails.address), "", ": " & steps.match.job.clientInfo.addressDetails.address) }}
+  - name: placed
+    if:
+      when: '{{ Not(IsBlank(steps.match.job.id)) }}'
+      then:
+        - name: job_note
+          workiz:
+            action: add_job_note
+            credential: workiz
+            job_id: "{{ steps.match.job.id }}"
+            note: '{{ steps.title.text & " on " & format_time(steps.match.at, "%A %-d %B %Y", steps.settings.zone) & If(IsBlank(steps.email.time), " (no time given)", " at " & format_time(steps.match.at, "%-I:%M %p", steps.settings.zone)) & ". From the email: " & subject }}'
+          retry: { attempts: 3, wait: 30s }
+      else:
+        - name: office_told
+          gmail:
+            action: send_email
+            credential: gmail
+            to: "{{ steps.settings.office }}"
+            subject: '{{ "No Workiz job found for: " & subject }}'
+            text: '{{ "An inspection on " & steps.email.date & If(IsBlank(steps.email.permit), "", " for permit " & steps.email.permit) & " matched no open Workiz job by address or permit number. It is on the calendar; add it to the right job." }}'
+          retry: { attempts: 3, wait: 30s }
+  - name: on_calendar
+    google_calendar:
+      action: add_event
+      credential: calendar
+      calendar_id: "{{ steps.settings.calendar_id }}"
+      title: "{{ steps.title.text }}"
+      start: '{{ format_time(steps.match.at, "%Y-%m-%dT%H:%M:%S%:z", steps.settings.zone) }}'
+      end: '{{ format_time(add_time(steps.match.at, If(IsBlank(steps.email.time), 4, 1), "hours"), "%Y-%m-%dT%H:%M:%S%:z", steps.settings.zone) }}'
+      description: '{{ "From the email: " & subject & If(IsBlank(steps.match.job.id), "", Char(10) & "Workiz job " & steps.match.job.serialId & " - " & steps.match.job.name) }}'
+    retry: { attempts: 3, wait: 30s }

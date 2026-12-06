@@ -55,8 +55,10 @@ id.
 
 ## Tested
 
+Not run against a live account; tested against recorded exchanges.
+
 Recorded exchanges built from Google's documented requests and answers (`tests/`), with made-up people on reserved
-domains. Not run against a live Google account.
+domains.
 
 ```sh
 openduct app check apps/google_contacts

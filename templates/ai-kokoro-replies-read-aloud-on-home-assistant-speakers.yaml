@@ -1,0 +1,46 @@
+format: 2
+name: Read replies aloud with Kokoro TTS in Home Assistant
+description: >-
+  Any text sent to this workflow's address - an assistant's reply, a reminder, "the washing machine is done", an order
+  that came in - is read aloud on a speaker in your house, shop or office, in a natural voice made by Kokoro on your
+  own server, through Home Assistant. Send {"text": "...", "speaker": "media_player.kitchen"} from a Home Assistant
+  automation (a rest_command), a chat assistant or any other system; without a speaker, your default one is used. Long
+  texts are cut to their first 500 characters, so an announcement stays short. Kokoro keeps its newest spoken files
+  for an hour, long enough to play them. The text goes only to your own Kokoro server; nothing is sent to a model
+  elsewhere. Needs: a Kokoro TTS credential called kokoro (its address on your network), a Home Assistant credential
+  called home, and - as both are on your local network - OpenDuct started with --allow-private-network.
+category: AI
+trigger:
+  # Left empty here: each workflow made from the template is given a token of its own, for the caller to send.
+  webhook: { token: "" }
+# What a test runs on: a request as Home Assistant's rest_command sends it.
+sample:
+  text: "The washing machine is done. Please hang the laundry before the rain starts at four."
+  speaker: media_player.kitchen
+steps:
+  - name: settings
+    set:
+      # Change these to your own: Kokoro's address as the speakers reach it, the voice, and the default speaker.
+      kokoro_address: '{{ "http://kokoro.home.example:8880" }}'
+      voice: '{{ "af_heart" }}'
+      default_speaker: '{{ "media_player.living_room" }}'
+  - name: has_text
+    where: '{{ Not(IsBlank(trim(Coalesce(value.text, "")))) }}'
+  # The formula turns the request into what Kokoro and the speaker need.
+  - name: shaped
+    set:
+      text: '{{ left(trim(value.text), 500) }}'
+      speaker: '{{ If(IsBlank(value.speaker), steps.settings.default_speaker, value.speaker) }}'
+  - name: spoken
+    kokoro: { action: speak_to_link, credential: kokoro, text: "{{ steps.shaped.text }}", voice: "{{ steps.settings.voice }}", format: mp3 }
+    retry: { attempts: 3, wait: 30s }
+  - name: played
+    home_assistant:
+      action: call_service
+      credential: home
+      domain: media_player
+      service: play_media
+      data: >-
+        {{ { entity_id: steps.shaped.speaker, media_content_id: steps.settings.kokoro_address & steps.spoken.path,
+        media_content_type: "music" } }}
+    retry: { attempts: 3, wait: 30s }

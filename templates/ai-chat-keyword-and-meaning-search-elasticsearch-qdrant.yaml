@@ -1,0 +1,106 @@
+format: 2
+name: Answer from your documents with keyword and meaning search together, for codes and questions
+description: >-
+  A chat on your own servers, with a password, over passages kept both in Elasticsearch and in Qdrant (the same
+  passages, with the same ids). Part numbers, error codes and order numbers are found by keyword, where meaning
+  search misses them; loose questions by meaning, where keywords miss them. Each message is searched both ways and
+  the two rankings merged here (reciprocal rank fusion, keywords weighted up when the message holds a code); a
+  message that is only a code is looked up by keyword alone. A model answers from the best passages only, citing
+  each with its document and link, and says so when they do not answer it. Needs: an Elasticsearch credential
+  called search, a Qdrant credential called vectors, an AI credential called model (with an embedding model too),
+  and OpenDuct started with --allow-private-network if they are on your network.
+category: AI
+trigger:
+  chat:
+    texts:
+      title: Ask the documentation
+      welcome: Ask anything, or give a part number or error code.
+      placeholder: E-4021 on the HX-200 pump, or a question
+    origins: []
+    # Set a password of your own.
+    password: change-this-password
+    history: 4
+    stream: answer
+    limits: { message: 800, per_session: 30, per_address: 60 }
+# What a test runs on: a message as this trigger gives it.
+sample:
+  message: What does error E-4021 mean on the HX-200 pump, and how do I clear it?
+  session: 45c48cce2e2d7fbdea1afc51c7c6ad26
+  history: []
+  person: {}
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the Elasticsearch index and its fields (the passage's text, its title, its
+      # document's link). The Qdrant collection is the search step's, documents.
+      index: '{{ "documents" }}'
+      text_field: '{{ "text" }}'
+      title_field: '{{ "title" }}'
+      link_field: '{{ "url" }}'
+  - name: query
+    javascript: |
+      const text = String(value.message).replace(/[\w.+-]+@[\w-]+(\.[\w-]+)+/g, "[email]").trim();
+      // Codes: words of capitals, digits and dashes, five or longer, with a digit in them.
+      const codes = [...new Set(text.split(/[\s,;()?!]+/).map((w) => w.replace(/[.:]+$/, ""))
+        .filter((w) => /^[A-Z0-9-]{5,}$/.test(w) && /\d/.test(w)))];
+      const only = /^[A-Z0-9-]{5,}$/.test(text) && /\d/.test(text);
+      // The words of the message, and each code as a phrase of its own, weighted up.
+      const s = steps.settings, fields = [s.text_field, s.title_field + "^2"];
+      const es = { bool: { should: [{ multi_match: { query: text, fields } }, ...codes.map((c) => ({ multi_match: { query: c, fields, type: "phrase", boost: 5 } }))] } };
+      return { text, codes, es, mode: only ? "keyword" : codes.length ? "both, codes first" : "both" };
+  - name: keyword
+    elasticsearch:
+      action: search
+      credential: search
+      index: "{{ steps.settings.index }}"
+      size: 10
+      query: "{{ steps.query.es }}"
+    retry: { attempts: 2, wait: 5s }
+  - name: meaning
+    if:
+      when: '{{ steps.query.mode <> "keyword" }}'
+      then:
+        - name: near
+          vector_store: { action: search, store: qdrant, credential: vectors, collection: documents, embed_with: model, query: "{{ steps.query.text }}", top_k: 10 }
+          retry: { attempts: 2, wait: 5s }
+  # Both rankings merged: each passage scores 1 / (60 + its rank) in each list it is in, keywords counted twice when
+  # the message holds a code.
+  - name: merged
+    javascript: |
+      const s = steps.settings;
+      const kw = steps.query.codes.length ? 2 : 1;
+      const byId = new Map();
+      const add = (id, p, score) => { const x = byId.get(id) || { ...p, score: 0, found: [] }; x.score += score; byId.set(id, x); return x; };
+      (((steps.keyword || {}).hits || {}).hits || []).forEach((h, i) => {
+        const src = h._source || {};
+        add(String(h._id), { id: String(h._id), title: String(src[s.title_field] || ""), link: String(src[s.link_field] || ""), text: String(src[s.text_field] || "") }, kw / (60 + i + 1)).found.push("keyword");
+      });
+      ((steps.near || {}).matches || []).forEach((m, i) => {
+        const md = m.metadata || {};
+        add(String(m.id || m.source + "#" + m.position), { id: String(m.id), title: String(md.title || m.source || ""), link: String(md.url || md.link || ""), text: String(m.text || "") }, 1 / (60 + i + 1)).found.push("meaning");
+      });
+      return [...byId.values()].filter((p) => p.text.trim()).sort((a, b) => b.score - a.score).slice(0, 6)
+        .map((p, i) => ({ n: i + 1, title: p.title, link: p.link, found: p.found.join(" and "), text: p.text.slice(0, 1500) }));
+  - name: answer
+    ai:
+      credential: model
+      system: >-
+        You answer from the documentation passages given, numbered, and nothing else. Give codes, part numbers and
+        values exactly as the passages write them. Answer briefly, in steps when it is a procedure, and end each
+        point with the passage numbers it rests on in brackets, like [2]. If the passages do not answer it, say only:
+        The documentation I can see does not cover this. [none]
+      messages: "{{ value.history }}"
+      prompt: '{{ If(CountRows(steps.merged) = 0, "(Nothing was found.)", Concat(steps.merged, "Passage " & n & " (" & title & "):" & Char(10) & text, Char(10) & Char(10))) & Char(10) & Char(10) & "Question: " & steps.query.text }}'
+      temperature: 0
+      max_tokens: 700
+    retry: { attempts: 2, wait: 10s }
+  - name: reply
+    javascript: |
+      const said = String((steps.answer || {}).text || "").trim();
+      if (!steps.merged.length || /\[none\]/i.test(said)) return { text: "The documentation I can see does not cover this." + (steps.query.codes.length ? " Nothing holds " + steps.query.codes.join(", ") + "." : "") };
+      const used = [...new Set([...said.matchAll(/\[(\d+)\]/g)].map((x) => Number(x[1])))];
+      const cited = steps.merged.filter((p) => used.includes(p.n)).map((p) => "[" + p.n + "] " + p.title + (p.link ? " - " + p.link : ""));
+      return { text: said + (cited.length ? "\n\n" + cited.join("\n") : "") };
+  - name: respond
+    respond:
+      body: { text: "{{ steps.reply.text }}" }

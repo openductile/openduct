@@ -1,0 +1,79 @@
+format: 2
+name: Intercom chats closed without an answer, opened as Freshdesk tickets
+description: >-
+  Every hour Intercom is searched for conversations closed in the last hour. One that no teammate ever replied to is
+  read in full and opened as a Freshdesk ticket for the customer, with what was said as its text, so nothing said in
+  chat is lost. A conversation without the customer's e-mail address is left out, since Freshdesk needs one. Needs:
+  intercom, freshdesk.
+category: Support
+trigger:
+  schedule: { every: 1h }
+# What a test runs on: an event as this trigger gives it.
+sample:
+  scheduled_at: '2026-11-27T15:00:00Z'
+steps:
+  - name: since
+    datetime: { value: '{{ value.scheduled_at }}', subtract: 1h }
+  - name: closed
+    intercom:
+      action: search_conversation
+      credential: intercom
+      query:
+        operator: AND
+        value:
+          - { field: state, operator: "=", value: closed }
+          - { field: updated_at, operator: ">", value: '{{ Value(DateTimeValue(steps.since.iso)) }}' }
+    retry: { attempts: 3, wait: 30s }
+  # Never answered by us: Intercom's statistics hold no first reply by a teammate.
+  - name: unanswered
+    list:
+      items: '{{ steps.closed.conversations }}'
+      filter: >-
+        {{ And(item.statistics <> Blank(), Or(IsMissing(item.statistics.first_admin_reply_at),
+        item.statistics.first_admin_reply_at = Blank())) }}
+  - name: each
+    for_each:
+      items: '{{ steps.unanswered }}'
+      steps:
+        - name: chat
+          intercom:
+            action: get_conversation
+            credential: intercom
+            conversation_id: '{{ item.id }}'
+            display_as: plaintext
+          retry: { attempts: 3, wait: 15s }
+        # Who wrote, and what was said: the first message, then every part that has text.
+        - name: said
+          javascript: |
+            const chat = steps.chat || {};
+            const source = chat.source || {};
+            const author = source.author || {};
+            const lines = [];
+            if (source.body) lines.push((author.name || author.email || "Customer") + ": " + source.body);
+            const parts = (chat.conversation_parts && chat.conversation_parts.conversation_parts) || [];
+            for (const part of parts) {
+              if (!part.body) continue;
+              const who = (part.author && (part.author.name || part.author.email)) || part.author?.type || "Someone";
+              lines.push(who + ": " + part.body);
+            }
+            return {
+              email: String(author.email || "").trim().toLowerCase(),
+              name: author.name || "",
+              subject: source.subject || chat.title || "Chat " + chat.id + " closed without an answer",
+              transcript: lines.join("\n"),
+            };
+        - name: open
+          if:
+            when: '{{ "@" exactin steps.said.email }}'
+            then:
+              - name: ticket
+                freshdesk:
+                  action: create_ticket
+                  credential: freshdesk
+                  email: '{{ steps.said.email }}'
+                  name: '{{ steps.said.name }}'
+                  subject: '{{ steps.said.subject }}'
+                  description: "Closed in Intercom without an answer (conversation {{ item.id }}).\n\n{{ steps.said.transcript }}"
+                  priority: medium
+                  tags: [intercom, unanswered]
+                retry: { attempts: 3, wait: 15s }

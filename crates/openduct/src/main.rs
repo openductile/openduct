@@ -39,6 +39,8 @@ mod codec;
 mod messages;
 mod metrics_http;
 mod otel_log;
+#[cfg(feature = "studio")]
+mod packages_cmd; // steps on this machine's Python and Node.js
 #[cfg(feature = "pipelines")]
 mod pipeline;
 #[cfg(any(feature = "pipelines", feature = "studio"))]
@@ -75,6 +77,11 @@ enum Command {
     #[cfg(feature = "studio")]
     #[command(subcommand)]
     App(app_cmd::AppCommand),
+    /// The packages of steps that run on this machine's Python and Node.js: install them ahead of runs, list them,
+    /// forget one.
+    #[cfg(feature = "studio")]
+    #[command(subcommand)]
+    Packages(packages_cmd::PackagesCommand),
     /// Run the broker alone until it is stopped (Ctrl-C or SIGTERM).
     Serve(Box<serve::ServeArgs>),
     /// Create, list and delete topics.
@@ -104,11 +111,12 @@ enum Command {
 const THREAD_STACK: usize = 16 * 1024 * 1024;
 
 fn main() -> ExitCode {
-    // A workflow's script, in a process of its own: before anything else of the program starts.
+    // A workflow's script, in a process of its own - or a step's own interpreter, confined first: before anything
+    // else of the program starts.
     #[cfg(feature = "studio")]
     if std::env::args_os()
         .nth(1)
-        .is_some_and(|a| a == openduct_script::CHILD_ARG)
+        .is_some_and(|a| a == openduct_script::CHILD_ARG || a == openduct_script::RUNTIME_ARG)
     {
         return openduct_script::child::main();
     }
@@ -132,6 +140,8 @@ fn main() -> ExitCode {
             Command::Workflow(command) => workflow::command(command).await,
             #[cfg(feature = "studio")]
             Command::App(command) => app_cmd::command(command).await,
+            #[cfg(feature = "studio")]
+            Command::Packages(command) => packages_cmd::command(command).await,
             Command::Serve(args) => serve::run(*args).await,
             Command::Topic(command) => admin::topic(command).await,
             Command::Cluster(command) => cluster_cmd::run(command).await,

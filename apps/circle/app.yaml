@@ -1,0 +1,171 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Circle: written by hand from Circle's Admin API V2 description, https://api-headless.circle.so/api/admin/v2/swagger.yaml
+# (shown at https://api-headless.circle.so/?urls.primaryName=Admin+API+V2, read 2026-12-04), and the Admin API quick
+# start, https://api.circle.so/apis/admin-api/quick-start (the token from Settings -> Developers -> API tokens, sent as
+# Authorization: Bearer): GET and POST /posts, GET /posts/{id}, GET /comments, GET /spaces, GET and POST
+# /community_members, GET /community_members/search, their page/per_page/has_next_page pages, and the
+# {success: false, message} refusals.
+format: 2
+app: circle
+name: Circle
+category: community
+description: A Circle community's posts, comments, spaces and members - read, posted and invited - with the Admin API.
+docs: https://api.circle.so/apis/admin-api
+hosts: [app.circle.so]
+base_url: https://app.circle.so/api/admin/v2
+sign_in:
+  - id: circle
+    label: An Admin API token
+    fields:
+      - { name: token, label: "The Admin V2 API token (Settings → Developers → API tokens)", secret: true }
+    headers:
+      Authorization: "Bearer {{ credential.token }}"
+error: "status >= 400 && has(value.message) ? value.message : null"
+default_action: list_posts
+actions:
+  list_posts:
+    label: List posts
+    description: >-
+      The community's posts - or one space's - newest first, or by likes, oldest or latest changed; published ones
+      unless a status is given; each with its title, author, likes, comments, space and link. Every page, up to 1,000.
+    method: GET
+    path: /posts
+    inputs:
+      - { name: space_id, label: "Only in this space (its id)", kind: number }
+      - { name: sort, label: "latest (the default), oldest, likes, alphabetical, latest_updated or oldest_updated" }
+      - { name: status, label: "published (the default), draft, scheduled or all" }
+      - { name: search_text, label: "Only those whose title has these words" }
+    query:
+      space_id: "{{ input.space_id }}"
+      sort: '{{ If(IsBlank(input.sort), "latest", input.sort) }}'
+      status: "{{ input.status }}"
+      search_text: "{{ input.search_text }}"
+      per_page: "100"
+    items: value.records
+    next: "value.has_next_page == true ? {'page': string(int(value.page) + 1)} : null"
+    max_pages: 10
+    output: &post { id: number, name: text, status: text, url: text, published_at: text, created_at: text, likes_count: number, comments_count: number, space_id: number, space_name: text, user_id: number, user_name: text, body: record, topics: list }
+  get_post:
+    label: Get a post
+    description: One post by its id, with its body, likes, comments, space and author.
+    method: GET
+    path: "/posts/{{ input.post_id }}"
+    inputs:
+      - { name: post_id, label: "The post's id", kind: number, required: true }
+    output: *post
+  create_post:
+    label: Write a post
+    description: >-
+      A post in a space (a posts space), its title and text in paragraphs - published at once unless it is saved as a
+      draft - by the member whose email is given, or the token's owner.
+    write: true
+    method: POST
+    path: /posts
+    inputs:
+      - { name: space_id, label: "In this space (its id)", kind: number, required: true }
+      - { name: title, label: Title, required: true }
+      - { name: text, label: "The text (each line a paragraph)", required: true }
+      - { name: status, label: "published (the default), or draft" }
+      - { name: author_email, label: "Posted as the member with this email" }
+      - { name: quiet, label: "Send no notifications about it", kind: boolean }
+    send:
+      space_id: "{{ input.space_id }}"
+      name: "{{ input.title }}"
+      status: "{{ input.status }}"
+      user_email: "{{ input.author_email }}"
+      skip_notifications: "{{ input.quiet }}"
+      tiptap_body:
+        body:
+          type: doc
+          content: '{{ ForAll(Filter(Split(input.text, Char(10)) As l, Not(IsBlank(Trim(l)))) As p, { type: "paragraph", content: [{ type: "text", text: p }] }) }}'
+    result: value.post
+    output: *post
+  list_comments:
+    label: List comments
+    description: The comments on a post, or in a space, each with its text, author, likes and link; every page, up to 1,000.
+    method: GET
+    path: /comments
+    inputs:
+      - { name: post_id, label: "On this post (its id)", kind: number }
+      - { name: space_id, label: "Or in this space (its id)", kind: number }
+    query: { post_id: "{{ input.post_id }}", space_id: "{{ input.space_id }}", per_page: "100" }
+    items: value.records
+    next: "value.has_next_page == true ? {'page': string(int(value.page) + 1)} : null"
+    max_pages: 10
+    output: { id: number, parent_comment_id: number, created_at: text, body: record, user: record, post: record, space: record, url: text, likes_count: number }
+  list_spaces:
+    label: List spaces
+    description: The community's spaces, each with its id, name, type and link; every page.
+    method: GET
+    path: /spaces
+    inputs:
+      - { name: space_type, label: "Only of this type: basic (posts), event, members, image, course or chat" }
+    query: { space_type: "{{ input.space_type }}", per_page: "100" }
+    items: value.records
+    next: "value.has_next_page == true ? {'page': string(int(value.page) + 1)} : null"
+    max_pages: 10
+    output: { id: number, name: text, slug: text, space_type: text, is_private: boolean, url: text, space_group: record }
+  list_members:
+    label: List members
+    description: >-
+      The community's members - those who finished signing up, or every one - each with name, email, join date and
+      how many posts and comments; every page, up to 10,000.
+    method: GET
+    path: /community_members
+    inputs:
+      - { name: status, label: "active (the default: signed up), inactive or all" }
+    query: { status: "{{ input.status }}", include_profile_fields: "false", per_page: "100" }
+    items: value.records
+    next: "value.has_next_page == true ? {'page': string(int(value.page) + 1)} : null"
+    max_pages: 100
+    output: &member { id: number, name: text, first_name: text, last_name: text, email: text, headline: text, member_since: text, created_at: text, last_seen_at: text, posts_count: number, comments_count: number, active: boolean, profile_url: text, member_tags: list }
+  find_member:
+    label: Find a member by email
+    description: The member with an email address, with their profile.
+    method: GET
+    path: /community_members/search
+    inputs:
+      - { name: email, label: Their email, required: true }
+    query: { email: "{{ input.email }}", include_profile_fields: "false" }
+    output: *member
+  invite_member:
+    label: Invite a member
+    description: >-
+      A person added to the community by email - invited with Circle's welcome email unless told not to - into the
+      spaces and space groups named, with member tags.
+    write: true
+    method: POST
+    path: /community_members
+    inputs:
+      - { name: email, label: Their email, required: true }
+      - { name: name, label: Their name }
+      - { name: space_ids, label: "Into these spaces (their ids)", kind: list }
+      - { name: space_group_ids, label: "Into these space groups (their ids)", kind: list }
+      - { name: member_tag_ids, label: "With these member tags (their ids)", kind: list }
+      - { name: skip_invitation, label: "Send no invitation email", kind: boolean }
+    query: { include_profile_fields: "false" }
+    send:
+      email: "{{ input.email }}"
+      name: "{{ input.name }}"
+      space_ids: "{{ input.space_ids }}"
+      space_group_ids: "{{ input.space_group_ids }}"
+      member_tag_ids: "{{ input.member_tag_ids }}"
+      skip_invitation: "{{ input.skip_invitation }}"
+    result: value.community_member
+    output: *member
+triggers:
+  new_post:
+    label: A new post
+    description: Each post published in the community, or in one space, the newest asked for every few minutes.
+    inputs:
+      - { name: space_id, label: "Only in this space (its id)" }
+    poll:
+      method: GET
+      path: /posts
+      query: { space_id: "{{ input.space_id }}", sort: latest, per_page: "100" }
+      items: value.records
+      next: "value.has_next_page == true ? {'page': string(int(value.page) + 1)} : null"
+      newest_first: true
+      id: string(item.id)
+      every: 5m

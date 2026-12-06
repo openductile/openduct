@@ -1,0 +1,121 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# JobTread: written by hand from JobTread's API documentation (https://app.jobtread.com/docs, read 2026-12-04) and the
+# schema its API Explorer reads (POST https://api.jobtread.com/pave with {"query": {"schema": {}}}, read 2026-12-04):
+# Pave queries POSTed to /pave with the grant key in query.$.grantKey, fields chosen with {}, where/sortBy/size on
+# lists, currentGrant.organization, document (type, status, price, priceWithTax, costItems, job, account), job and
+# account, and the plain-text refusal. Webhooks are made in JobTread's own pages and carry no signature: changes are
+# asked for. Labels and descriptions are our own words.
+format: 2
+app: jobtread
+name: JobTread
+category: crm
+description: "Jobs, customers and documents in JobTread, the construction management software: estimates and change orders with their cost items, invoices, and each document approved."
+docs: https://app.jobtread.com/docs
+hosts: [api.jobtread.com]
+base_url: https://api.jobtread.com
+sign_in:
+  - id: jobtread
+    label: A grant key
+    fields:
+      - { name: grant_key, label: "The grant key (app.jobtread.com/profile/grants; shown once)", secret: true }
+# Pave answers a request it refuses with plain text and 400.
+error: "status >= 400 ? string(value) : null"
+actions:
+  find_documents:
+    label: Find documents
+    description: "Estimates and change orders (customerOrder), invoices (customerInvoice), purchase orders, bills and bid requests, by status and job, newest first; each with its number, status, prices, job and customer; up to 100."
+    method: POST
+    path: /pave
+    body: raw
+    headers: { Content-Type: application/json }
+    inputs:
+      - { name: type, label: "Which kind: customerOrder (estimates and change orders, the default), customerInvoice, vendorOrder, vendorBill, bidRequest" }
+      - { name: status, label: "Only of this status: draft, pending, approved, denied" }
+      - { name: job_id, label: "Only this job's (its id)" }
+    send: >-
+      {{ to_json({ query: { "$": { grantKey: credential.grant_key }, currentGrant: { id: {}, organization: { id: {},
+      documents: { "$": { where: { and: Filter([["type", "=", Coalesce(input.type, "customerOrder")],
+      If(IsBlank(input.status), Blank(), ["status", "=", input.status]),
+      If(IsBlank(input.job_id), Blank(), [["job", "id"], "=", input.job_id])] As c, Not(IsBlank(c))) },
+      sortBy: [{ field: "createdAt", order: "desc" }], size: 100 },
+      nodes: { id: {}, name: {}, number: {}, type: {}, status: {}, subject: {}, issueDate: {}, dueDate: {},
+      createdAt: {}, closedAt: {}, signedAt: {}, price: {}, cost: {}, tax: {}, taxRate: {}, priceWithTax: {},
+      amountPaid: {}, balance: {}, includeInBudget: {}, toName: {}, toEmailAddress: {},
+      job: { id: {}, name: {}, number: {} }, account: { id: {}, name: {} } } } } } } }) }}
+    items: value.currentGrant.organization.documents.nodes
+    output: &document { id: text, name: text, number: number, type: text, status: text, subject: text, issueDate: text, dueDate: text, createdAt: text, closedAt: text, signedAt: text, price: number, cost: number, tax: number, taxRate: number, priceWithTax: number, amountPaid: number, balance: number, includeInBudget: boolean, toName: text, toEmailAddress: text, job: record, account: record }
+  get_document:
+    label: Get a document
+    description: "One estimate, change order, invoice or order, with its cost items (name, description, quantity, unit, unit price, price, unit cost, cost, taxable), its job (and the job's address) and its customer."
+    method: POST
+    path: /pave
+    body: raw
+    headers: { Content-Type: application/json }
+    inputs:
+      - { name: document_id, label: "The document's id", required: true }
+    send: >-
+      {{ to_json({ query: { "$": { grantKey: credential.grant_key }, document: { "$": { id: input.document_id },
+      id: {}, name: {}, number: {}, type: {}, status: {}, subject: {}, description: {}, issueDate: {}, dueDate: {},
+      createdAt: {}, closedAt: {}, signedAt: {}, price: {}, cost: {}, tax: {}, taxName: {}, taxRate: {},
+      priceWithTax: {}, amountPaid: {}, balance: {}, includeInBudget: {}, toName: {}, toEmailAddress: {},
+      jobLocationFormattedAddress: {}, job: { id: {}, name: {}, number: {} }, account: { id: {}, name: {} },
+      costItems: { "$": { size: 100 }, nodes: { id: {}, name: {}, description: {}, quantity: {}, unitPrice: {},
+      price: {}, unitCost: {}, cost: {}, isTaxable: {}, unit: { name: {} }, costCode: { name: {} } } } } } }) }}
+    result: value.document
+    output: { id: text, name: text, number: number, type: text, status: text, description: text, issueDate: text, price: number, tax: number, taxName: text, priceWithTax: number, balance: number, toName: text, toEmailAddress: text, jobLocationFormattedAddress: text, job: record, account: record, costItems: record }
+  find_jobs:
+    label: Find jobs
+    description: "Jobs by name or number, newest first; each with its number, name, description, when it was closed, its address and customer; up to 100."
+    method: POST
+    path: /pave
+    body: raw
+    headers: { Content-Type: application/json }
+    inputs:
+      - { name: name, label: "Only the job of this name" }
+      - { name: number, label: "Only the job of this number" }
+    send: >-
+      {{ to_json({ query: { "$": { grantKey: credential.grant_key }, currentGrant: { id: {}, organization: { id: {},
+      jobs: { "$": { where: If(IsBlank(input.number), If(IsBlank(input.name), Blank(), ["name", "=", input.name]),
+      ["number", "=", input.number]), sortBy: [{ field: "createdAt", order: "desc" }], size: 100 },
+      nodes: { id: {}, name: {}, number: {}, description: {}, createdAt: {}, closedOn: {},
+      location: { id: {}, name: {}, address: {}, account: { id: {}, name: {} } } } } } } } }) }}
+    items: value.currentGrant.organization.jobs.nodes
+    output: { id: text, name: text, number: text, description: text, createdAt: text, closedOn: text, location: record }
+  find_customers:
+    label: Find customers
+    description: "Customers (or vendors) by name, each with its primary contact's name; up to 100."
+    method: POST
+    path: /pave
+    body: raw
+    headers: { Content-Type: application/json }
+    inputs:
+      - { name: name, label: "Only the account of this name" }
+      - { name: type, label: "customer (the default) or vendor" }
+    send: >-
+      {{ to_json({ query: { "$": { grantKey: credential.grant_key }, currentGrant: { id: {}, organization: { id: {},
+      accounts: { "$": { where: { and: Filter([["type", "=", Coalesce(input.type, "customer")],
+      If(IsBlank(input.name), Blank(), ["name", "=", input.name])] As c, Not(IsBlank(c))) }, size: 100 },
+      nodes: { id: {}, name: {}, type: {}, primaryContact: { id: {}, name: {} } } } } } } }) }}
+    items: value.currentGrant.organization.accounts.nodes
+    output: { id: text, name: text, type: text, primaryContact: record }
+triggers:
+  document_approved:
+    label: A document approved
+    description: "Each estimate or change order (or another kind named) the customer approves, asked for every few minutes, read in full with its cost items."
+    inputs:
+      - { name: type, label: "Which kind: customerOrder (estimates and change orders, the default), customerInvoice, vendorOrder, vendorBill" }
+    poll:
+      method: POST
+      path: /pave
+      body: raw
+      headers: { Content-Type: application/json }
+      send: >-
+        {{ to_json({ query: { "$": { grantKey: credential.grant_key }, currentGrant: { id: {}, organization: { id: {},
+        documents: { "$": { where: { and: [["type", "=", Coalesce(input.type, "customerOrder")], ["status", "=", "approved"]] },
+        sortBy: [{ field: "createdAt", order: "desc" }], size: 100 },
+        nodes: { id: {}, number: {}, status: {} } } } } } }) }}
+      items: value.currentGrant.organization.documents.nodes
+      id: item.id
+      each: { action: get_document, input: { document_id: "{{ item.id }}" } }
+      every: 5m

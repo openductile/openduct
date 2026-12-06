@@ -9,6 +9,10 @@
 //! is given it. Started by a chat's first message (reading back the last [`BACKLOG`] runs), it stops after
 //! [`IDLE`] without one. What it keeps is bounded: [`TURNS`] turns and [`SESSION_BYTES`] a conversation,
 //! [`MAX_SESSIONS`] conversations and [`MAX_BYTES`] in all, a conversation unheard of for [`TTL`] forgotten.
+//!
+//! In an installation that keeps no record values, a chat's runs are kept as outlines: a finished run's turn is taken
+//! from the node's memory ([`openduct_flow::keep_values::held`]), so a conversation is this node's alone, forgotten
+//! after [`TTL_KEEPING_NOTHING`] without a message, and gone at a restart.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
@@ -29,6 +33,8 @@ const BACKLOG_BYTES: usize = 32 * 1024 * 1024;
 const IDLE: Duration = Duration::from_secs(15 * 60);
 /// How long a conversation is remembered after its last turn.
 const TTL: Duration = Duration::from_secs(24 * 3600);
+/// The same, in an installation that keeps no record values.
+pub(crate) const TTL_KEEPING_NOTHING: Duration = Duration::from_secs(30 * 60);
 const TURNS: usize = openduct_flow::chat::MAX_HISTORY;
 const SESSION_BYTES: usize = 48 * 1024;
 /// The longest message, and answer, a turn keeps (in characters).
@@ -45,6 +51,17 @@ pub(super) struct Conversations {
 }
 
 impl Conversations {
+    /// Forgets every conversation of every chat this node follows.
+    pub(super) async fn forget_all(&self) {
+        let held = self.followers.lock().await;
+        for follower in held.values() {
+            if let Ok(mut kept) = follower.kept.lock() {
+                kept.sessions.clear();
+                kept.bytes = 0;
+            }
+        }
+    }
+
     /// The follower of workflow `id`'s chat, started (and its recent conversations read back) if it is not going.
     pub(super) async fn follower(&self, shared: &Arc<Shared>, id: &str) -> Result<Arc<Follower>, String> {
         let mut held = self.followers.lock().await;
@@ -114,7 +131,12 @@ fn now_ms() -> i64 {
 }
 
 fn ttl_ms() -> i64 {
-    i64::try_from(TTL.as_millis()).unwrap_or(i64::MAX)
+    let ttl = if openduct_flow::keep_values::keeps() {
+        TTL
+    } else {
+        TTL_KEEPING_NOTHING
+    };
+    i64::try_from(ttl.as_millis()).unwrap_or(i64::MAX)
 }
 
 impl Follower {
@@ -249,7 +271,8 @@ impl Follower {
                 if let Some(value) = &record.value
                     && let Ok(run) = serde_json::from_slice::<Json>(value)
                 {
-                    self.take(run);
+                    // Keep nothing: the whole run, from this node's memory.
+                    self.take(openduct_flow::keep_values::held::whole(&self.topic, run));
                 }
             }
         }
@@ -263,9 +286,13 @@ impl Follower {
             return;
         }
         let at = run.get("at").and_then(Json::as_i64).unwrap_or_else(now_ms);
+        // chat during a run: a run that went on from a question answers what the person last wrote.
+        let reply = openduct_flow::chat::during::last_reply(&run);
         let turn = match (
             trigger.get("session").and_then(Json::as_str),
-            run.pointer("/event/message").and_then(Json::as_str),
+            reply
+                .as_deref()
+                .or_else(|| run.pointer("/event/message").and_then(Json::as_str)),
             answer_of(&run),
         ) {
             (Some(session), Some(message), Answer::Said { text, .. }) => Some((

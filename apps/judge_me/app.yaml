@@ -1,0 +1,140 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Judge.me: written by hand from Judge.me's API description, https://judge.me/api/docs.yaml (the reference at
+# https://judge.me/api/docs, read 2026-12-04): the private API key in X-Api-Token with shop_domain in the query,
+# Reviews (index with product_id, reviewer_id, rating, page and per_page; get; count; publish or hide), Reviewers (get,
+# with id -1 and email or external_id to find one), Replies and Private replies, Shops (info), and the {error}
+# refusal. Judge.me's API has no call that sends a review request, and its webhooks carry no signature for a key
+# set by the shop, so new reviews are asked for every few minutes.
+format: 2
+app: judge_me
+name: Judge.me
+category: e-commerce
+description: "Product and store reviews in Judge.me - read, counted, published or hidden, answered in public or by private email - and the reviewers who wrote them."
+docs: https://judge.me/api/docs
+hosts: [api.judge.me]
+base_url: https://api.judge.me/api/v1
+sign_in:
+  - id: judge_me
+    label: A private API key
+    fields:
+      - { name: api_token, label: "The private API key (Judge.me's Settings - Integrations - View API tokens)", secret: true }
+      - { name: shop_domain, label: "The shop's domain (such as your-shop.myshopify.com)" }
+    headers: { X-Api-Token: "{{ credential.api_token }}" }
+    query: { shop_domain: "{{ credential.shop_domain }}" }
+error: "status < 400 ? null : (has(value.error) ? string(value.error) : (has(value.message) ? value.message : null))"
+actions:
+  list_reviews:
+    label: List reviews
+    description: "Reviews of the store - or of one product or reviewer, or with one rating - each with its title, text, rating, product, reviewer, pictures and whether it is published; up to 1,000."
+    method: GET
+    path: /reviews
+    inputs:
+      - { name: product_id, label: "Only this product's (its Judge.me id)" }
+      - { name: reviewer_id, label: "Only this reviewer's (their Judge.me id)" }
+      - { name: rating, label: "Only this rating (1 to 5)", kind: number }
+    query: { product_id: "{{ input.product_id }}", reviewer_id: "{{ input.reviewer_id }}", rating: "{{ input.rating }}", per_page: "100" }
+    items: "has(value.reviews) ? value.reviews : []"
+    next: "has(value.reviews) && size(value.reviews) == 100 ? {'page': string((has(value.current_page) ? int(value.current_page) : 1) + 1)} : null"
+    max_pages: 10
+    output: &review { id: number, title: text, body: text, rating: number, product_external_id: number, product_title: text, product_handle: text, reviewer: record, source: text, curated: text, hidden: boolean, verified: text, pinned: boolean, has_published_pictures: boolean, has_published_videos: boolean, pictures: list, created_at: text, updated_at: text }
+  get_review:
+    label: Get a review
+    description: "One review with its reviewer and pictures."
+    method: GET
+    path: "/reviews/{{ input.review_id }}"
+    inputs:
+      - &review_id { name: review_id, label: "The review's Judge.me id", required: true }
+    result: value.review
+    output: *review
+  count_reviews:
+    label: Count reviews
+    description: "How many reviews the store has - or one product or reviewer, or of one rating."
+    method: GET
+    path: /reviews/count
+    inputs:
+      - { name: product_id, label: "Only this product's (its Judge.me id)" }
+      - { name: reviewer_id, label: "Only this reviewer's (their Judge.me id)" }
+      - { name: rating, label: "Only this rating (1 to 5)", kind: number }
+    query: { product_id: "{{ input.product_id }}", reviewer_id: "{{ input.reviewer_id }}", rating: "{{ input.rating }}" }
+    result: "{'count': has(value.count) ? value.count : 0}"
+    output: { count: number }
+  find_reviewer:
+    label: Find a reviewer
+    description: "A reviewer by their email address or their customer id in the shop: their Judge.me id, name, email, tags and whether they accept marketing."
+    method: GET
+    path: /reviewers/-1
+    inputs:
+      - { name: email, label: "Their email address" }
+      - { name: external_id, label: "Or their customer id in the shop (such as Shopify's)" }
+    query: { email: "{{ input.email }}", external_id: "{{ input.external_id }}" }
+    result: "has(value.reviewer) ? value.reviewer : null"
+    output: &reviewer { id: number, external_id: number, email: text, name: text, phone: text, tags: list, accepts_marketing: boolean, unsubscribed_at: text }
+  get_reviewer:
+    label: Get a reviewer
+    description: "One reviewer by their Judge.me id."
+    method: GET
+    path: "/reviewers/{{ input.reviewer_id }}"
+    inputs:
+      - { name: reviewer_id, label: "The reviewer's Judge.me id", required: true }
+    result: value.reviewer
+    output: *reviewer
+  set_review_visibility:
+    label: Publish or hide a review
+    description: "A review published (ok) or hidden as spam, or archived; Judge.me does not let a review's words be changed."
+    write: true
+    method: PUT
+    path: "/reviews/{{ input.review_id }}"
+    inputs:
+      - *review_id
+      - { name: curated, label: "ok to publish it, spam to hide it" }
+      - { name: hidden, label: "Archive it (never shown)", kind: boolean }
+    send: { curated: "{{ input.curated }}", hidden: "{{ input.hidden }}" }
+    result: "{'done': true, 'message': has(value.message) ? value.message : null}"
+    output: { done: boolean, message: text }
+  reply_to_review:
+    label: Reply to a review in public
+    description: "A reply shown under a review on the shop's review widget, the reviewer emailed about it unless asked not to."
+    write: true
+    method: POST
+    path: /replies
+    inputs:
+      - *review_id
+      - { name: text, label: The reply, required: true }
+      - { name: email_reviewer, label: "Email the reviewer about it", kind: boolean, description: "Yes when empty" }
+    send: { review_id: "{{ input.review_id }}", send_reply_email: "{{ input.email_reviewer }}", reply: { content: "{{ input.text }}" } }
+    result: "{'done': true}"
+    output: { done: boolean }
+  reply_privately:
+    label: Reply to a review by private email
+    description: "An email to the reviewer about their review, sent by Judge.me and not shown on the shop."
+    write: true
+    method: POST
+    path: /private_replies
+    inputs:
+      - *review_id
+      - { name: subject, label: Subject, required: true }
+      - { name: text, label: The email, required: true }
+    send: { review_id: "{{ input.review_id }}", private_reply: { email_subject: "{{ input.subject }}", email_body: "{{ input.text }}" } }
+    result: "{'done': true}"
+    output: { done: boolean }
+  get_shop:
+    label: "Get the shop's details"
+    description: "The shop as Judge.me knows it: its name, domain, platform, owner and Judge.me plan."
+    method: GET
+    path: /shops/info
+    result: "has(value.shop) ? value.shop : value"
+    output: { name: text, domain: text, platform: text, plan: text, owner: text, email: text }
+triggers:
+  new_review:
+    label: A new review
+    description: "Each new review of the store, asked for every 15 minutes (the newest 100 each time), each once; the first poll notes what is there and runs nothing."
+    inputs:
+      - { name: rating, label: "Only this rating (1 to 5)", kind: number }
+    poll:
+      method: GET
+      path: /reviews
+      query: { rating: "{{ input.rating }}", per_page: "100", page: "1" }
+      items: "has(value.reviews) ? value.reviews : []"
+      id: "string(item.id)"
+      every: 15m

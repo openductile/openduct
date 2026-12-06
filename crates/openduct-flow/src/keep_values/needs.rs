@@ -1,0 +1,124 @@
+// Copyright 2026 Ductile AI, Inc
+// SPDX-License-Identifier: Apache-2.0
+
+//! What in a workflow keeps values from one run to the next inside OpenDuct - a data table's rows, the workflow's
+//! state, an agent's memory kept by OpenDuct, the items an `only_new` step remembers - and what is started by another
+//! workflow's set-aside failures: none of it can be in an installation that keeps no record values. A workflow that
+//! has any is refused when it is saved, checked or turned on, and does not run, saying what needs "Keep run data and
+//! tables". Stores of the customer's own (a database, Redis, a vector store) are theirs to keep and are not refused.
+//!
+//! This is the one list of what needs keeping: a new step that keeps values between runs is added here.
+
+use crate::agent::MemoryStore;
+use crate::model::{Kind, Step, Trigger, Workflow};
+
+/// What in `workflow` keeps values between its runs, in words (`step "count": the workflow's state`); none when
+/// nothing does.
+pub fn what_keeps(workflow: &Workflow) -> Option<String> {
+    if let Trigger::Failed { workflow: other } = &workflow.trigger {
+        return Some(format!(
+            "its trigger: the failures workflow {other:?} sets aside (send them with on_failure in that workflow \
+             instead)"
+        ));
+    }
+    let mut found = None;
+    crate::tables::wanted::walk(&workflow.steps, 0, &mut |step| {
+        if found.is_none()
+            && let Some(what) = keeps(step)
+        {
+            found = Some(format!("step {:?}: {what}", step.name));
+        }
+    });
+    found
+}
+
+/// What one step keeps between runs, if anything (its branches are walked by the caller).
+fn keeps(step: &Step) -> Option<&'static str> {
+    match &step.kind {
+        Kind::Table(_) => Some("a data table"),
+        Kind::State(_) | Kind::Script { state: true, .. } => Some("the workflow's state"),
+        Kind::Agent(agent) => agent
+            .memory
+            .as_ref()
+            .filter(|m| kept_by_openduct(&m.store))
+            .map(|_| "the agent's memory"),
+        Kind::Memory(step) => step
+            .memory
+            .as_ref()
+            .filter(|m| kept_by_openduct(&m.store))
+            .map(|_| "an agent's memory"),
+        Kind::Data(data) if matches!(**data, crate::data::DataStep::OnlyNew(_)) => {
+            Some("the items it remembers as seen")
+        }
+        _ => None,
+    }
+}
+
+/// Whether an agent's memory is kept by OpenDuct itself: on its broker, or in a data table.
+fn kept_by_openduct(store: &MemoryStore) -> bool {
+    matches!(store, MemoryStore::Broker | MemoryStore::Table { .. })
+}
+
+/// `workflow`, as an installation that keeps no record values takes it: refused, saying why, when something in it
+/// keeps values between runs. Any workflow, when the installation keeps values.
+pub fn check(workflow: &Workflow) -> Result<(), String> {
+    if super::keeps() {
+        return Ok(());
+    }
+    match what_keeps(workflow) {
+        Some(what) => Err(format!(
+            "{what} {}: this installation keeps no record values",
+            super::NEEDS
+        )),
+        None => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use serde_json::{Value as Json, json};
+
+    use super::*;
+
+    fn workflow(steps: Json) -> Workflow {
+        Workflow::from_json(
+            &json!({ "name": "Kept", "trigger": "manual", "steps": steps }),
+            None,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn what_keeps_values_between_runs_is_found_wherever_it_is() {
+        for (steps, said) in [
+            (
+                json!([{ "name": "add", "table": { "name": "orders", "action": "insert", "row": { "id": "{{ value.id }}" } } }]),
+                "step \"add\": a data table",
+            ),
+            (
+                json!([{ "name": "count", "state": { "set": { "runs": "{{ 1 }}" } } }]),
+                "step \"count\": the workflow's state",
+            ),
+            (
+                json!([{ "name": "when", "if": { "when": "{{ true }}", "then": [
+                    { "name": "seen", "only_new": { "items": "{{ value.items }}" } }
+                ] } }]),
+                "step \"seen\": the items it remembers as seen",
+            ),
+        ] {
+            let w = workflow(steps.clone());
+            assert_eq!(what_keeps(&w).as_deref(), Some(said), "{steps}");
+        }
+    }
+
+    #[test]
+    fn steps_that_keep_nothing_between_runs_are_not_refused() {
+        let w = workflow(json!([
+            { "name": "shape", "set": { "id": "{{ value.id }}" } },
+            { "name": "label", "run_data": { "order": "{{ value.id }}" } },
+        ]));
+        assert_eq!(what_keeps(&w), None);
+    }
+}

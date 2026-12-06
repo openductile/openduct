@@ -1,0 +1,50 @@
+format: 2
+name: Search case files by meaning - passages ranked, with client, matter, file and page - on your servers
+description: >-
+  Run it with what you are looking for - "water damage reported to the landlord before November" - and, if you
+  like, a client and a matter. The passages kept by "Keep case files in Nextcloud indexed by meaning" are searched by
+  what they mean, not only their words, and the closest come back ranked, each with its client, matter, file, page
+  and score. The search is made into a vector by the same embedding model in Ollama on your own server; no other
+  model reads anything, and nothing leaves your network. Needs: a PostgreSQL credential called cases_db, an AI
+  credential called local_model (the one the index uses), and OpenDuct started with --allow-private-network.
+category: Legal
+trigger: manual
+# What a test runs on: what you give when you press Run.
+sample:
+  search: water damage reported to the landlord before November
+  client: Harbour Bakery
+  matter: ""
+steps:
+  - name: settings
+    set:
+      # Change these to your own: how many passages to give, and the least score worth showing (0 to 1).
+      results: "{{ 10 }}"
+      least: "{{ 0.3 }}"
+  - where: '{{ Len(TrimEnds(Coalesce(search, ""))) > 2 }}'
+  # Fifty near passages, then the client and matter asked for kept here.
+  - name: near
+    vector_store:
+      action: search
+      store: postgres
+      credential: cases_db
+      table: case_pieces
+      embed_with: local_model
+      query: "{{ value.search }}"
+      top_k: 50
+    retry: { attempts: 2, wait: 10s }
+  - name: found
+    javascript: |
+      const want = (v) => String(v || "").trim().toLowerCase();
+      const client = want(value.client), matter = want(value.matter);
+      return (steps.near.matches || []).filter((p) => {
+        const m = p.metadata || {};
+        return (!client || want(m.client) === client) && (!matter || want(m.matter) === matter) && Number(p.score || 0) >= steps.settings.least;
+      }).slice(0, steps.settings.results).map((p, i) => ({
+        rank: i + 1, score: Math.round(Number(p.score || 0) * 1000) / 1000, client: (p.metadata || {}).client, matter: (p.metadata || {}).matter,
+        file: (p.metadata || {}).file, page: (p.metadata || {}).page, path: p.source, passage: String(p.text || "").slice(0, 1200),
+      }));
+  - name: result
+    set:
+      search: "{{ value.search }}"
+      found: "{{ CountRows(steps.found) }}"
+      passages: "{{ steps.found }}"

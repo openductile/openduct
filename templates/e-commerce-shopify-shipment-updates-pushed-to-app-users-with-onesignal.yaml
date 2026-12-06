@@ -1,0 +1,73 @@
+format: 2
+name: Tell your app's users by push notification from OneSignal when their Shopify order moves
+description: >-
+  Each time the carrier's tracking of a Shopify order changes - on its way, out for delivery, ready to pick up,
+  delivered, or a delivery attempt that failed - the customer gets a push notification on their phone from your app,
+  through OneSignal: "Order #1042 is out for delivery today", which opens the tracking page when tapped. The customer
+  is reached by the user id your app gives OneSignal when they sign in - their Shopify customer id, or their email
+  address if your app uses that. A newer notice about the same order replaces the older one on the phone, and the same
+  change is never sent twice. Customers who have not allowed notifications are passed over. Nothing is sent to a
+  model. Needs: a Shopify credential called shopify (that may read orders), and a OneSignal credential called
+  onesignal (the App ID and an App API key).
+category: E-commerce
+trigger:
+  shopify: { when: shipment_update, credential: shopify }
+# What a test runs on: a shipment as Shopify's webhook sends it.
+sample:
+  id: 4568213045
+  order_id: 820982911946154509
+  status: success
+  name: '#1042.1'
+  email: mia.chen@guest.example
+  tracking_company: Royal Mail
+  tracking_number: RN123456785GB
+  tracking_url: https://www.royalmail.com/track-your-item#/tracking-results/RN123456785GB
+  shipment_status: out_for_delivery
+  updated_at: '2026-12-04T08:12:00+00:00'
+  line_items:
+  - title: Oak desk lamp
+    quantity: 1
+steps:
+  - name: settings
+    set:
+      # Change these to your own: how your app names its users to OneSignal (customer_id or email), and the text for
+      # each tracking status (a status left out sends nothing; "confirmed" and "failure" send nothing by default).
+      user_id_is: '{{ "customer_id" }}'
+      texts: >-
+        {{ { in_transit: "is on its way", out_for_delivery: "is out for delivery today", ready_for_pickup: "is ready to pick up",
+        delivered: "was delivered", attempted_delivery: "could not be delivered - the tracking page says what happens next" } }}
+  - name: change
+    set:
+      status: '{{ Lower(Coalesce(value.shipment_status, "")) }}'
+      said: '{{ get(steps.settings.texts, Lower(Coalesce(value.shipment_status, ""))) }}'
+  # Only the tracking changes you have a text for.
+  - where: "{{ And(value.status <> \"cancelled\", Not(IsBlank(steps.change.said))) }}"
+  - name: order
+    shopify: { action: get_order, credential: shopify, order_id: "{{ Text(value.order_id) }}" }
+    retry: { attempts: 3, wait: 30s }
+  - name: who
+    set:
+      # The id that reaches the customer in OneSignal.
+      user_id: >-
+        {{ If(steps.settings.user_id_is = "email", Lower(Trim(Coalesce(steps.order.email, steps.order.customer.email, value.email, ""))),
+        If(IsBlank(steps.order.customer.id), "", Text(steps.order.customer.id))) }}
+      order_name: '{{ Coalesce(steps.order.name, regex_replace(Coalesce(value.name, ""), "[.][0-9]+$", "")) }}'
+      # The same change of the same shipment always makes the same key, so OneSignal sends it once.
+      key: >-
+        {{ With({ h: sha256(Text(value.id) & ":" & steps.change.status) },
+        Mid(h, 1, 8) & "-" & Mid(h, 9, 4) & "-8" & Mid(h, 14, 3) & "-a" & Mid(h, 18, 3) & "-" & Mid(h, 21, 12)) }}
+  - where: "{{ Not(IsBlank(steps.who.user_id)) }}"
+  - name: push
+    onesignal:
+      action: send_push
+      credential: onesignal
+      user_ids: "{{ [steps.who.user_id] }}"
+      title: '{{ "Order " & steps.who.order_name }}'
+      text: '{{ "Order " & steps.who.order_name & " " & steps.change.said & "." }}'
+      link: "{{ Coalesce(value.tracking_url, steps.order.order_status_url) }}"
+      data: '{{ { order_id: Text(value.order_id), shipment_status: steps.change.status } }}'
+      key: "{{ steps.who.key }}"
+      collapse_id: '{{ "order-" & Text(value.order_id) }}'
+      name: '{{ "Order " & steps.who.order_name & ": " & steps.change.status }}'
+    # Someone who has not allowed notifications is passed over.
+    on_error: continue

@@ -20,13 +20,15 @@ Two things are needed: the install's registration with Google, and a **developer
    Ads**. The permission asked for is `https://www.googleapis.com/auth/adwords`.
 2. **A developer token**: in a Google Ads *manager* account, **Admin → API Center**. A new token works only with test
    accounts until Google grants it Basic or Standard access. Google ties a token to the Google Cloud project that
-   first uses it, so it belongs to the install, beside the registration above.
+   first uses it, so it belongs to the install: enter it beside the client id and secret, under **Settings → App
+   sign-ins → Google Ads**. It is kept sealed with the registration, in no workspace's credential, and sent as the
+   `developer-token` header on every call.
 3. **A workspace connects its account**: under Credentials, **Connect** sends the person to Google's sign-in.
 
 Each action then takes:
 
-- `developer_token` - sent as the `developer-token` header. **Until a sign-in can carry it** (see Not done), it is an
-  input of each step: keep it out of shared workflow files.
+- `developer_token` - only to use another developer token than the install's for that step: it takes the place of
+  the install's in the `developer-token` header. Keep it out of shared workflow files.
 - `customer_id` - the account to act on, as Google Ads shows it (`123-456-7890`; the dashes are taken out).
 - `login_customer_id` - only when the person reaches the account through a manager account: the manager's id, sent as
   the `login-customer-id` header.
@@ -52,19 +54,17 @@ Each action then takes:
 
 ## Not done
 
-- **The developer token in the sign-in.** A Google sign-in (OAuth) keeps only the tokens Google gives, so the
-  developer token cannot be a field of the credential, and the install's registration holds only a client id and
-  secret. An engine change - a registration (or an OAuth credential) holding more values, readable in a sign-in's
-  headers - would move it out of the steps.
 - Customer Match lists (offline user data jobs), the other 150 services (assets, experiments, reach planning,
   recommendations, billing, account links), streamed search, and media uploads.
 - A trigger: Google Ads sends no webhooks; a scheduled workflow with Campaign results does the same.
 
 ## Tested
 
-Recorded exchanges (`tests/`) for every action - paging by token, a manager account, the default period, words or a
-page as keyword seeds - and a refusal in Google's words, with made-up ids and values in the shapes the discovery
-document gives. Not run against a live Google Ads account.
+Not run against a live account; tested against recorded exchanges.
+
+Recorded exchanges (`tests/`) for every action - paging by token, a manager account, the default period, words or a page
+as keyword seeds - and a refusal in Google's words, with made-up ids and values in the shapes the discovery document
+gives.
 
 ```sh
 openduct app check apps/google_ads --bar 80

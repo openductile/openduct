@@ -1,0 +1,200 @@
+format: 2
+name: Personal-data requests under the GDPR, gathered and answered within the month
+description: >-
+  Each email to your privacy address is read by a model, in whatever EU language it is written, and sorted: a request
+  for a copy of one's data, to have it erased, corrected, or something else - with a short summary in English and a
+  reply drafted in the person's own language. The sender is looked up in HubSpot by their email address, and you get
+  one email with what is asked, the date it must be answered by (a month from today), what HubSpot holds on them,
+  and a link to a page where you decide. Nothing is deleted or sent until you say so there: on your yes, a copy of
+  their HubSpot record is sent to them, or their contact is deleted for good (HubSpot's GDPR deletion), with your
+  reply. With no answer by three days before the date, you are told again. Every request is kept in a data table
+  with its dates and what was done. Only the email's text goes to the model, with email addresses, phone numbers and
+  long numbers hidden; the sender's address is never sent. Needs: a Gmail sign-in called gmail for the privacy
+  address, a HubSpot credential called hubspot (crm.objects.contacts.read and write), and an AI credential called
+  model.
+category: Legal
+trigger:
+  gmail: { when: new_email, credential: gmail, q: "to:privacy@harbourworks.example in:inbox" }
+# What a test runs on: an email as the trigger gives it.
+sample:
+  id: 18c40b1e7a2d9f03
+  thread_id: 18c40b1e7a2d9f03
+  from: Lena Vogt <lena.vogt@mailbox.example>
+  to: privacy@harbourworks.example
+  subject: Löschung meiner Daten
+  date: Fri, 4 Dec 2026 08:41:00 +0100
+  snippet: Guten Tag, bitte löschen Sie alle Daten, die Sie über mich gespeichert haben, gemäß Art. 17 DSGVO. Meine Kundennummer ist 448812.
+  labels: [INBOX, UNREAD]
+  message:
+    id: 18c40b1e7a2d9f03
+    payload:
+      mimeType: text/plain
+      headers: [{ name: From, value: Lena Vogt <lena.vogt@mailbox.example> }, { name: Subject, value: Löschung meiner Daten }]
+      body: { data: R3V0ZW4gVGFnLCBiaXR0ZSBsw7ZzY2hlbiBTaWUgYWxsZSBEYXRlbiwgZGllIFNpZSDDvGJlciBtaWNoIGdlc3BlaWNoZXJ0IGhhYmVuLCBnZW3DpMOfIEFydC4gMTcgRFNHVk8uIE1laW5lIEt1bmRlbm51bW1lciBpc3QgNDQ4ODEyLg }
+steps:
+  - name: settings
+    set:
+      # Change these to your own.
+      me: '{{ "sam@harbourworks.example" }}'
+      company: '{{ "Harbour Works" }}'
+  # Automatic replies and bounces are not requests.
+  - where: '{{ Not(IsMatch(Lower(subject), "(automatic reply|auto:|out of office|abwesenheit|undeliverable|delivery status).*")) }}'
+  - name: email
+    javascript: |
+      const b64 = (s) => {
+        const A = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+        const bytes = []; let buf = 0, bits = 0;
+        for (const ch of String(s || "").replace(/[+]/g, "-").replace(/[/]/g, "_")) {
+          const v = A.indexOf(ch); if (v < 0) continue;
+          buf = (buf << 6) | v; bits += 6;
+          if (bits >= 8) { bits -= 8; bytes.push((buf >> bits) & 255); }
+        }
+        let out = "", i = 0;
+        while (i < bytes.length) {
+          const c = bytes[i++];
+          if (c < 128) out += String.fromCharCode(c);
+          else if (c < 224) out += String.fromCharCode(((c & 31) << 6) | (bytes[i++] & 63));
+          else if (c < 240) out += String.fromCharCode(((c & 15) << 12) | ((bytes[i++] & 63) << 6) | (bytes[i++] & 63));
+          else { i += 3; out += "?"; }
+        }
+        return out;
+      };
+      const find = (p) => {
+        if (!p) return "";
+        if (p.mimeType === "text/plain" && p.body && p.body.data) return b64(p.body.data);
+        for (const q of p.parts || []) { const t = find(q); if (t) return t; }
+        if (p.mimeType === "text/html" && p.body && p.body.data) return b64(p.body.data).replace(/<br\s*\/?>|<\/(p|div)>/gi, "\n").replace(/<[^>]+>/g, " ");
+        return "";
+      };
+      const address = ((value.from.match(/<([^>]+)>/) || [])[1] || value.from).trim().toLowerCase();
+      return { address, text: (find((value.message || {}).payload) || value.snippet || "").slice(0, 6000) };
+  - name: request
+    set:
+      # Addresses, phone numbers and long numbers (customer numbers, IBANs) are hidden from the model.
+      masked: >-
+        {{ regex_replace(regex_replace(regex_replace(steps.email.text,
+        "[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+[.][A-Za-z]{2,}", "[email]"),
+        "[+]?[0-9][0-9 ()/-]{7,}[0-9]", "[number]"),
+        "[A-Z]{2}[0-9]{2}[A-Z0-9]{10,30}", "[account]") }}
+      asked: '{{ format_time(Now(), "%Y-%m-%d") }}'
+      answer_by: '{{ format_time(add_time(Now(), 30, "days"), "%Y-%m-%d") }}'
+      # Words that say what is asked, when the model cannot.
+      guess: >-
+        {{ If(regex_match(Lower(steps.email.text), "delete|erase|forget|löschen|supprimer|effacer|cancella|borrar|verwijder|usuń"), "erase",
+        If(regex_match(Lower(steps.email.text), "copy|access|auskunft|kopie|accès|accesso|acceso|inzage|dostęp"), "access", "other")) }}
+  - name: read
+    ai:
+      credential: model
+      system: >-
+        You read emails sent to a company's privacy address. Say what the person asks under the GDPR: "access" (a copy
+        of their data, or what is held), "erase" (to be deleted or forgotten), "correct" (data to be put right), "object"
+        (to stop marketing or a use of their data), or "other" (not a data-protection request). Give the email's
+        language as an ISO code, a summary in English in at most two sentences, and a short, polite reply in the
+        person's own language saying the request was received and is being handled within a month. Do not invent
+        names or details; the reply opens with a greeting that names no one.
+      prompt: "{{ steps.request.masked }}"
+      schema:
+        type: object
+        properties:
+          kind: { type: string, enum: [access, erase, correct, object, other] }
+          language: { type: string, maxLength: 5 }
+          summary: { type: string, maxLength: 400 }
+          reply: { type: string, maxLength: 1500 }
+        required: [kind, language, summary, reply]
+      max_tokens: 800
+    retry: { attempts: 2, wait: 30s }
+    on_error: continue
+  - name: kind
+    set:
+      is: "{{ Coalesce(steps.read.json.kind, steps.request.guess) }}"
+  - name: found
+    hubspot: { action: find_contact, credential: hubspot, email: "{{ steps.email.address }}" }
+    retry: { attempts: 3, wait: 30s }
+  - name: record
+    set:
+      contact: "{{ First(Coalesce(steps.found, [])) }}"
+      held: >-
+        {{ If(CountRows(Coalesce(steps.found, [])) = 0, "No contact in HubSpot has this address.",
+        Concat(Filter(ForAll(keys(First(steps.found).properties) As k,
+        { name: k, v: get(First(steps.found).properties, k) }) As f, Not(IsBlank(f.v))) As p, p.name & ": " & p.v, Char(10))) }}
+  - name: kept
+    table:
+      name: privacy_requests
+      action: insert
+      row:
+        email_id: "{{ id }}"
+        from: "{{ steps.email.address }}"
+        kind: "{{ steps.kind.is }}"
+        asked: "{{ steps.request.asked }}"
+        answer_by: "{{ steps.request.answer_by }}"
+        contact_id: '{{ Coalesce(steps.record.contact.id, "") }}'
+        status: open
+  - name: tell_me
+    gmail:
+      action: send_email
+      credential: gmail
+      to: "{{ steps.settings.me }}"
+      subject: '{{ "Privacy request (" & steps.kind.is & ") - answer by " & steps.request.answer_by }}'
+      text: >-
+        {{ "From: " & from & Char(10) & "Asked: " & steps.kind.is & " - " & Coalesce(steps.read.json.summary, subject) & Char(10) &
+        "Answer by: " & steps.request.answer_by & Char(10) & Char(10) & "What HubSpot holds:" & Char(10) & steps.record.held & Char(10) & Char(10) &
+        "Decide here - nothing is sent or deleted before you do:" & Char(10) & links.decide }}
+    retry: { attempts: 3, wait: 30s }
+  - name: decide
+    form:
+      title: '{{ "Privacy request from " & steps.email.address }}'
+      description: '{{ steps.kind.is & ": " & Coalesce(steps.read.json.summary, subject) & " Answer by " & steps.request.answer_by & "." }}'
+      fields:
+        - name: action
+          label: What to do
+          type: dropdown
+          required: true
+          options: [Send them a copy of their HubSpot record, Delete their HubSpot contact for good, Only send the reply, I will answer myself]
+          default: >-
+            {{ Switch(steps.kind.is, "access", "Send them a copy of their HubSpot record", "erase", "Delete their HubSpot contact for good", "I will answer myself") }}
+        - { name: reply, label: "The reply to them", type: long_text, max_length: 4000, default: '{{ Coalesce(steps.read.json.reply, "") }}' }
+      timeout: 27d
+      on_timeout: continue
+  - name: outcome
+    if:
+      when: "{{ steps.decide.timed_out }}"
+      then:
+        - name: reminder
+          gmail:
+            action: send_email
+            credential: gmail
+            to: "{{ steps.settings.me }}"
+            subject: '{{ "Three days left: the privacy request from " & steps.email.address }}'
+            text: '{{ "The request of " & steps.request.asked & " (" & steps.kind.is & ") must be answered by " & steps.request.answer_by & ", and nothing has been done yet. Answer it yourself from the privacy mailbox." }}'
+          retry: { attempts: 3, wait: 30s }
+        - table: { name: privacy_requests, action: update, where: { email_id: "{{ id }}" }, set: { status: reminded } }
+      else:
+        - name: what
+          set:
+            copy: '{{ And(steps.decide.action = "Send them a copy of their HubSpot record", Not(IsBlank(steps.record.contact.id))) }}'
+            erase: '{{ And(steps.decide.action = "Delete their HubSpot contact for good", Not(IsBlank(steps.record.contact.id))) }}'
+            answer: '{{ steps.decide.action <> "I will answer myself" }}'
+        - name: forgotten
+          if:
+            when: "{{ steps.what.erase }}"
+            then:
+              - hubspot: { action: forget_contact, credential: hubspot, contact_id: "{{ steps.record.contact.id }}" }
+                retry: { attempts: 3, wait: 30s }
+        - name: replied
+          if:
+            when: "{{ steps.what.answer }}"
+            then:
+              - gmail:
+                  action: send_email
+                  credential: gmail
+                  to: "{{ steps.email.address }}"
+                  subject: '{{ "Re: " & subject }}'
+                  thread_id: "{{ thread_id }}"
+                  text: >-
+                    {{ Trim(steps.decide.reply) & If(steps.what.copy, Char(10) & Char(10) & steps.settings.company & " holds this about you:" & Char(10) & steps.record.held, "") }}
+                retry: { attempts: 3, wait: 30s }
+        - table:
+            name: privacy_requests
+            action: update
+            where: { email_id: "{{ id }}" }
+            set: { status: '{{ If(steps.what.answer, "answered", "left to me") & If(steps.what.erase, ", contact deleted", "") }}', done: "{{ Now() }}" }

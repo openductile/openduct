@@ -12,6 +12,7 @@ credential.
 - **Who I am** (`me`): your user's address, which the next one asks for.
 - **List bookings** (`list_bookings`): active or canceled, from a time on; every page.
 - **Who booked a booking** (`list_invitees`): every page.
+- **Make a one-time booking link** (`create_link`): for one event of a type, used once.
 
 ## Triggers
 
@@ -21,8 +22,9 @@ credential.
 
 ## Tested
 
+Run against a live test account on 2026-11-16 (a Calendly account): Who I am, List bookings and Who booked a booking
+worked. Triggers are tested against recorded exchanges only.
+
 Recorded exchanges from Calendly's documented requests and answers (`tests/`).
 
-Run against a Calendly account on 2026-11-16: Who I am, List bookings and Who booked a booking worked.
-
-Triggers are tested with recorded exchanges and signed deliveries (`tests/trigger_*.yaml`), signatures made as the app documents them; none was run against a live account.
+Triggers are tested with recorded exchanges and signed deliveries (`tests/trigger_*.yaml`), signatures made as the app documents them.

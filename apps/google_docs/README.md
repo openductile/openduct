@@ -33,6 +33,7 @@ Google Drive's copy).
 
 ## Tested
 
+Not run against a live account; tested against recorded exchanges.
+
 Recorded exchanges built from Google's documented requests and answers (`tests/`).
 
-Not run against a live Google account.

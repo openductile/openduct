@@ -1,0 +1,81 @@
+format: 2
+name: Run a FAQ bot on Telegram from a Google Sheet - your own answers, word for word
+description: >-
+  People message your Telegram bot a question in their own words - "do you deliver on Saturdays?" - and the
+  questions in your FAQ sheet are searched by what they mean. When one is close enough, the bot replies with that
+  question's answer from the sheet, word for word: no model writes it, so it never says what the sheet does not.
+  When none is, the bot says the question is not in the FAQ yet, and the question is added to a tab of the sheet
+  for you to answer and move into the FAQ. The sheet is read for each message, so a change is used at once.
+  Needs: a Telegram credential called telegram (your bot's token), a Google Sheets credential called sheets, and an
+  AI credential called model with an embedding model.
+category: Support
+trigger:
+  telegram: { when: new_message, credential: telegram }
+# What a test runs on: a message as Telegram gives it.
+sample:
+  message_id: 77
+  date: 1796300000
+  chat: { id: 50123456, type: private }
+  from: { id: 50123456, is_bot: false }
+  text: do you deliver on saturdays?
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the spreadsheet, its FAQ (question, answer - from row 2), the tab unanswered
+      # questions go to, how close a question must be (0 to 1; try your own questions to set it), and what the bot
+      # says when the FAQ does not have it.
+      spreadsheet: '{{ "1AbCdEfGhIjKlMnOpQrStUvWxYz0123456789abcdef" }}'
+      faq: '{{ "FAQ!A2:B" }}'
+      unanswered: '{{ "Not in the FAQ" }}'
+      least: "{{ 0.6 }}"
+      unknown: '{{ "That is not in our FAQ yet - we have noted your question and will add the answer soon. To talk to us now, write to hello@harbourworks.example." }}'
+  # Questions in private chats with the bot. A command such as /start is answered with the FAQ's first answer:
+  # make the first row a welcome (question: start, answer: what the bot can help with).
+  - where: '{{ And(chat.type = "private", Not(Coalesce(from.is_bot, false)), Len(TrimEnds(Coalesce(text, ""))) > 1) }}'
+  - name: faq
+    google_sheets: { action: read_rows, credential: sheets, spreadsheet_id: "{{ steps.settings.spreadsheet }}", range: "{{ steps.settings.faq }}" }
+    retry: { attempts: 2, wait: 10s }
+  - name: entries
+    javascript: |
+      return (steps.faq || []).map((r, i) => ({ q: String(r[0] || "").trim(), a: String(r[1] || "").trim(), row: i + 2 }))
+        .filter((e) => e.q && e.a).slice(0, 2000)
+        .map((e) => ({ source: "row-" + e.row, position: 0, text: e.q, metadata: { question: e.q, answer: e.a } }));
+  - where: "{{ CountRows(steps.entries) > 0 }}"
+  - name: question
+    set:
+      text: '{{ If(StartsWith(text, "/"), "", Left(TrimEnds(text), 500)) }}'
+  - name: kept
+    vector_store: { action: add, store: memory, collection: faq, embed_with: model, pieces: "{{ steps.entries }}" }
+    retry: { attempts: 2, wait: 10s }
+  - name: hits
+    if:
+      when: "{{ Not(IsBlank(steps.question.text)) }}"
+      then:
+        - name: near
+          vector_store: { action: search, store: memory, collection: faq, embed_with: model, query: "{{ steps.question.text }}", top_k: 3 }
+          retry: { attempts: 2, wait: 10s }
+  # The closest FAQ answer, word for word - or, below the least score, the words for a question not in the FAQ.
+  - name: pick
+    set:
+      known: '{{ And(Not(IsBlank(steps.question.text)), CountRows(Coalesce(steps.near.matches, [])) > 0, Coalesce(First(steps.near.matches).score, 0) >= steps.settings.least) }}'
+      answer: >-
+        {{ If(IsBlank(steps.question.text), First(steps.entries).metadata.answer,
+              If(Or(CountRows(Coalesce(steps.near.matches, [])) = 0, Coalesce(First(steps.near.matches).score, 0) < steps.settings.least),
+                 steps.settings.unknown, First(steps.near.matches).metadata.answer)) }}
+  - name: reply
+    telegram: { action: send, credential: telegram, chat_id: "{{ chat.id }}", text: "{{ steps.pick.answer }}" }
+    retry: { attempts: 3, wait: 10s }
+  - name: noted
+    if:
+      when: "{{ And(Not(IsBlank(steps.question.text)), Not(steps.pick.known)) }}"
+      then:
+        - name: add
+          google_sheets:
+            action: add_row
+            credential: sheets
+            spreadsheet_id: "{{ steps.settings.spreadsheet }}"
+            sheet: "{{ steps.settings.unanswered }}"
+            values: >-
+              {{ [format_time(Now(), "%Y-%m-%d %H:%M"), Substitute(Substitute(steps.question.text, Char(10), " "), Char(13), " "),
+                  If(CountRows(Coalesce(steps.near.matches, [])) = 0, "", "closest: " & First(steps.near.matches).metadata.question & " (" & Round(First(steps.near.matches).score, 2) & ")")] }}
+          retry: { attempts: 3, wait: 30s }

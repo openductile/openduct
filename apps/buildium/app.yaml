@@ -1,0 +1,237 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Buildium: written by hand from Buildium's Open API reference, https://developer.buildium.com (its OpenAPI 3.0
+# description, read 2026-12-04): the x-buildium-client-id and x-buildium-client-secret headers, the sandbox, limit and
+# offset paging, the {UserMessage, ErrorCode, Errors} refusals, Leases, Lease outstanding balances, Lease tenants,
+# Rental units, Listings, Tasks and Resident requests, and Webhooks (events, the buildium-webhook-signature check).
+format: 2
+app: buildium
+name: Buildium
+category: property management
+description: "Leases, tenants, rent owed, units, listings and resident requests in Buildium, the property management software - and its webhook events."
+docs: https://developer.buildium.com/
+hosts: [api.buildium.com, apisandbox.buildium.com]
+base_url: https://api.buildium.com/v1
+sign_in:
+  - id: buildium
+    label: An API key
+    fields:
+      - { name: client_id, label: "The API key's client ID (Settings → Developer Tools)" }
+      - { name: client_secret, label: "The API key's secret", secret: true }
+      - { name: webhook_secret, label: "A webhook's secret key, for the trigger (Settings → Developer Tools → Webhooks)", secret: true, optional: true }
+    headers: &keys { x-buildium-client-id: "{{ credential.client_id }}", x-buildium-client-secret: "{{ credential.client_secret }}" }
+  - id: buildium_sandbox
+    label: A sandbox API key
+    fields:
+      - { name: client_id, label: "The sandbox API key's client ID" }
+      - { name: client_secret, label: "The sandbox API key's secret", secret: true }
+      - { name: webhook_secret, label: "A webhook's secret key, for the trigger", secret: true, optional: true }
+    base_url: https://apisandbox.buildium.com/v1
+    headers: *keys
+# Buildium's refusals: {UserMessage, ErrorCode, Errors: [{Key, Value}]}.
+error: >-
+  status < 400 ? null
+  : (type(value) == map && has(value.UserMessage) && value.UserMessage != null
+    ? string(value.UserMessage) + (has(value.Errors) && type(value.Errors) == list && size(value.Errors) > 0 ? ': ' + value.Errors.map(e, string(e.Key) + ' - ' + string(e.Value)).join('; ') : '')
+    : null)
+actions:
+  list_leases:
+    label: List leases
+    description: "Leases - active, past or future, ending by a date, starting from one, of a property, a unit or a tenant's name - each with its dates, rent, the day rent is due and its current tenants; every page."
+    method: GET
+    path: /leases
+    inputs:
+      - { name: status, label: "Active, Past or Future" }
+      - { name: ending_by, label: "Ending on or before (such as 2027-03-04)" }
+      - { name: starting_from, label: "Starting on or after (such as 2026-12-01)" }
+      - { name: property_id, label: "Of this property (its id)", kind: number }
+      - { name: unit_number, label: "Unit numbers holding this" }
+      - { name: tenant_name, label: "Current tenants' names holding this" }
+      - { name: changed_since, label: "Changed since (such as 2026-12-01T00:00:00Z)" }
+    query:
+      leasestatuses: "{{ input.status }}"
+      leasedateto: "{{ input.ending_by }}"
+      leasedatefrom: "{{ input.starting_from }}"
+      propertyids: "{{ input.property_id }}"
+      unitnumber: "{{ input.unit_number }}"
+      tenantname: "{{ input.tenant_name }}"
+      lastupdatedfrom: "{{ input.changed_since }}"
+      orderby: Id asc
+      limit: "500"
+    items: value
+    # The next page while X-Total-Count says there are more (or, without it, while a page is full).
+    next: &pages >-
+      size(value) == 0 ? null
+      : ('x-total-count' in headers
+        ? ((page == null || !has(page.offset) ? 0 : int(page.offset)) + size(value) < int(headers['x-total-count'])
+          ? {'offset': string((page == null || !has(page.offset) ? 0 : int(page.offset)) + size(value))} : null)
+        : (size(value) < 500 ? null : {'offset': string((page == null || !has(page.offset) ? 0 : int(page.offset)) + 500)}))
+    max_pages: 10
+    output: &lease { Id: number, PropertyId: number, UnitId: number, UnitNumber: text, LeaseFromDate: text, LeaseToDate: text, LeaseType: text, LeaseStatus: text, TermType: text, RenewalOfferStatus: text, PaymentDueDay: number, AccountDetails: record, CurrentTenants: list, IsEvictionPending: boolean }
+  get_lease:
+    label: Get a lease
+    description: "One lease: its dates, rent and deposit, the day rent is due, its current tenants with their emails and phones, and its renewal offer's status."
+    method: GET
+    path: "/leases/{{ input.lease_id }}"
+    inputs:
+      - &lease_id { name: lease_id, label: "The lease's id", kind: number, required: true }
+    output: *lease
+  list_outstanding_balances:
+    label: List rent owed
+    description: "The leases that owe money - by how long it has been owed (0-30, 31-60, 61-90, over 90 days) and in all; leases with nothing owed or a credit are left out; every page."
+    method: GET
+    path: /leases/outstandingbalances
+    inputs:
+      - { name: status, label: "Of leases that are Active, Past or Future" }
+      - { name: lease_id, label: "Only this lease (its id)", kind: number }
+    query:
+      leasestatuses: "{{ input.status }}"
+      leaseids: "{{ input.lease_id }}"
+      limit: "500"
+    items: value
+    next: *pages
+    max_pages: 10
+    output: { LeaseId: number, PropertyId: number, UnitId: number, Balance0To30Days: number, Balance31To60Days: number, Balance61To90Days: number, BalanceOver90Days: number, TotalBalance: number, PastDueEmailSentDate: text }
+  list_tenants:
+    label: Find tenants
+    description: "Rental tenants by name, phone, email or unit number, and by their lease's status - each with emails, phones, address, SMS consent and leases; every page."
+    method: GET
+    path: /leases/tenants
+    inputs:
+      - { name: name, label: "Names holding this" }
+      - { name: phone, label: "Phone numbers holding this" }
+      - { name: email, label: "Emails holding this" }
+      - { name: unit_number, label: "Unit numbers holding this" }
+      - { name: lease_status, label: "With a lease that is Active, Past or Future" }
+    query:
+      name: "{{ input.name }}"
+      phone: "{{ input.phone }}"
+      email: "{{ input.email }}"
+      unitnumber: "{{ input.unit_number }}"
+      leasetermstatuses: "{{ input.lease_status }}"
+      limit: "500"
+    items: value
+    next: *pages
+    max_pages: 10
+    output: &tenant { Id: number, FirstName: text, LastName: text, Email: text, AlternateEmail: text, PhoneNumbers: list, SMSOptInStatus: text, Address: record, Leases: list }
+  get_tenant:
+    label: Get a tenant
+    description: "One rental tenant: name, emails, phones (by kind), address, SMS consent and leases."
+    method: GET
+    path: "/leases/tenants/{{ input.tenant_id }}"
+    inputs:
+      - { name: tenant_id, label: "The tenant's id", kind: number, required: true }
+    output: *tenant
+  get_unit:
+    label: Get a unit
+    description: "One rental unit: its number, address, bedrooms, bathrooms, size, market rent and whether it is listed or occupied."
+    method: GET
+    path: "/rentals/units/{{ input.unit_id }}"
+    inputs:
+      - &unit_id { name: unit_id, label: "The unit's id", kind: number, required: true }
+    output: { Id: number, PropertyId: number, BuildingName: text, UnitNumber: text, Description: text, MarketRent: number, Address: record, UnitBedrooms: text, UnitBathrooms: text, UnitSize: number, IsUnitListed: boolean, IsUnitOccupied: boolean }
+  list_listings:
+    label: List listings
+    description: "The units listed for rent - asking rent, deposit, lease terms, when each is available, the online application's address, the contact, the property and the unit; every page."
+    method: GET
+    path: /rentals/units/listings
+    inputs:
+      - { name: property_id, label: "Only this property's (its id)", kind: number }
+    query:
+      entitytype: "{{ If(IsBlank(input.property_id), Blank(), \"Property\") }}"
+      entityid: "{{ input.property_id }}"
+      limit: "500"
+    items: value
+    next: *pages
+    max_pages: 10
+    output: &listing { ListingDate: text, Rent: number, Deposit: number, LeaseTerms: text, AvailableDate: text, RentalApplicationUrl: text, Contact: record, Property: record, Unit: record }
+  get_listing:
+    label: Get a unit's listing
+    description: "The listing of one unit: asking rent, deposit, lease terms, available date, application address, contact, property and unit."
+    method: GET
+    path: "/rentals/units/{{ input.unit_id }}/listing"
+    inputs:
+      - *unit_id
+    output: *listing
+  get_task:
+    label: Get a task
+    description: "Any task - a resident request, a contact request, a rental owner request or a to do: its kind, title, description, category, property, unit, who asked, status, priority and due date."
+    method: GET
+    path: "/tasks/{{ input.task_id }}"
+    inputs:
+      - { name: task_id, label: "The task's id", kind: number, required: true }
+    output: &task { Id: number, TaskType: text, Title: text, Description: text, Category: record, Property: record, UnitId: number, UnitAgreement: record, RequestedByUserEntity: record, AssignedToUserId: number, TaskStatus: text, Priority: text, DueDate: text, CreatedDateTime: text }
+  list_resident_requests:
+    label: List resident requests
+    description: "Requests from residents - by status, priority, unit or lease, changed since a date - each with its title, description, category, who asked, status, priority and due date; every page."
+    method: GET
+    path: /tasks/residentrequests
+    inputs:
+      - { name: status, label: "New, InProgress, Completed, Deferred or Closed" }
+      - { name: priority, label: "Low, Normal or High" }
+      - { name: unit_id, label: "Of this unit (its id)", kind: number }
+      - { name: lease_id, label: "Of this lease (its id)", kind: number }
+      - { name: changed_since, label: "Changed on or after (such as 2026-12-01)" }
+    query:
+      statuses: "{{ input.status }}"
+      priorities: "{{ input.priority }}"
+      unitid: "{{ input.unit_id }}"
+      unitagreementid: "{{ input.lease_id }}"
+      lastupdatedfrom: "{{ input.changed_since }}"
+      limit: "500"
+    items: value
+    next: *pages
+    max_pages: 10
+    output: *task
+  create_resident_request:
+    label: Open a resident request
+    description: "A maintenance or other request for a tenant's lease: title, description, category, priority, due date, who it is assigned to, and whether the resident allows entry and has pets."
+    write: true
+    method: POST
+    path: /tasks/residentrequests
+    inputs:
+      - { name: lease_id, label: "The tenant's lease (its id)", kind: number, required: true }
+      - { name: tenant_id, label: "The tenant who asks (their id)", kind: number, required: true }
+      - { name: title, label: "Title (up to 127 characters)", required: true }
+      - { name: description, label: What is wrong }
+      - { name: priority, label: "Low, Normal (by default) or High" }
+      - { name: category_id, label: "The category's id" }
+      - { name: assigned_to_user_id, label: "Assign to this staff user (their id)", kind: number }
+      - { name: due_date, label: "Due on (such as 2026-12-06)" }
+      - { name: entry_permitted, label: "The resident allows entry", kind: boolean }
+      - { name: has_pets, label: "The resident has pets", kind: boolean }
+      - { name: entry_notes, label: "The resident's notes on getting in" }
+    send:
+      UnitAgreementId: "{{ input.lease_id }}"
+      RequestedByEntityId: "{{ input.tenant_id }}"
+      Title: "{{ Left(input.title, 127) }}"
+      Description: "{{ input.description }}"
+      Priority: '{{ Coalesce(input.priority, "Normal") }}'
+      TaskStatus: New
+      CategoryId: "{{ If(IsBlank(input.category_id), Blank(), Value(input.category_id)) }}"
+      AssignedToUserId: "{{ input.assigned_to_user_id }}"
+      DueDate: "{{ input.due_date }}"
+      IsEntryPermittedByResident: "{{ input.entry_permitted }}"
+      DoesResidentHavePets: "{{ input.has_pets }}"
+      ResidentEntryNotes: "{{ input.entry_notes }}"
+    output: *task
+triggers:
+  event:
+    label: Something changes in Buildium
+    description: >-
+      Each event a Buildium webhook sends - such as Task.Created, Lease.Created, Listing.Created or
+      LeaseTransaction.Created - with the ids of what changed; read it in full with the matching action.
+    inputs:
+      - { name: events, label: "Which events, with commas (such as Task.Created,Listing.Created)", required: true }
+    webhook:
+      setup: >-
+        In Buildium, Settings → Developer Tools → Webhooks → Add webhook: this address as the URL and the events the
+        workflow names. Put the webhook's secret key in the Buildium credential's webhook secret.
+      signature: { header: buildium-webhook-signature, time_header: buildium-webhook-timestamp, signed: "{time}.{body}", encoding: base64 }
+      secret: webhook_secret
+      # What changed is named by an id of its kind (TaskId, LeaseId, UnitId, ...): those most used, beside the time.
+      id: >-
+        string(value.EventName) + '|' + string(value.EventDateTime) + '|' + string(value.AccountId)
+        + (has(value.TaskId) ? '|' + string(value.TaskId) : '') + (has(value.LeaseId) ? '|' + string(value.LeaseId) : '')
+        + (has(value.UnitId) ? '|' + string(value.UnitId) : '') + (has(value.TransactionId) ? '|' + string(value.TransactionId) : '')
+      only: "has(value.EventName) && value.EventName in input.events.split(',').map(e, e.trim())"

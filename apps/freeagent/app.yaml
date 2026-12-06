@@ -1,0 +1,240 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# FreeAgent: written by hand from FreeAgent's API reference, https://dev.freeagent.com/docs (read 2026-12-04):
+# OAuth (approve_app, token_endpoint, client id and secret as HTTP basic), Introduction (Accept and Content-Type JSON,
+# a User-Agent, page and per_page up to 100, the Link header), VAT Returns (list, get), Bank Accounts (list), Bank
+# Transactions (list with from_date, to_date, updated_since and view; the JSON statement upload), Bank Transaction
+# Explanations (create) and Bank Transaction Explanation Attachments (POST .../attachments, X-Api-Version 2026-09-01,
+# the default since 1 December 2026), Invoices (list, get, create) and Contacts (list, create). FreeAgent's pages show
+# no error body; the refusal read here takes the {errors: [{message}]} shape FreeAgent answers with.
+format: 2
+app: freeagent
+name: FreeAgent
+category: accounting
+description: "VAT returns, bank accounts and transactions (explained, with receipts attached), invoices and contacts in FreeAgent, the accounting app."
+docs: https://dev.freeagent.com/docs
+hosts: [api.freeagent.com, api.sandbox.freeagent.com]
+base_url: https://api.freeagent.com/v2
+sign_in:
+  - id: freeagent
+    label: Sign in with FreeAgent
+    oauth2:
+      authorize: https://api.freeagent.com/v2/approve_app
+      token: https://api.freeagent.com/v2/token_endpoint
+      scopes: []
+      client_auth: basic
+    headers: &headers
+      Authorization: "Bearer {{ credential.access_token }}"
+      Accept: application/json
+      User-Agent: OpenDuct
+      X-Api-Version: "2026-09-01"
+  - id: freeagent_sandbox
+    label: Sign in with FreeAgent (a sandbox account)
+    base_url: https://api.sandbox.freeagent.com/v2
+    oauth2:
+      authorize: https://api.sandbox.freeagent.com/v2/approve_app
+      token: https://api.sandbox.freeagent.com/v2/token_endpoint
+      scopes: []
+      client_auth: basic
+    headers: *headers
+error: >-
+  status < 400 ? null
+  : (has(value.errors) && type(value.errors) == list && size(value.errors) > 0 ? value.errors.map(e, has(e.message) ? e.message : string(e)).join('; ')
+    : (has(value.errors) && has(value.errors.error) && has(value.errors.error.message) ? value.errors.error.message : null))
+actions:
+  list_vat_returns:
+    label: List VAT returns
+    description: "The company's VAT returns: each period, when it is due to be filed, its filing status (unfiled, pending, rejected, filed, marked_as_filed) and the payments due."
+    method: GET
+    path: /vat_returns
+    items: "has(value.vat_returns) ? value.vat_returns : []"
+    output: &vat_return { url: text, period_starts_on: text, period_ends_on: text, filing_due_on: text, filing_status: text, filed_at: text, filed_reference: text, payments: list }
+  get_vat_return:
+    label: Get a VAT return
+    description: "One VAT return by the last day of its period, with its boxes (each box's number, title and value)."
+    method: GET
+    path: "/vat_returns/{{ input.period_ends_on }}"
+    inputs:
+      - { name: period_ends_on, label: "The last day of its period (such as 2026-12-31)", required: true }
+    result: value.vat_return
+    output: { url: text, period_starts_on: text, period_ends_on: text, filing_due_on: text, filing_status: text, payments: list, breakdown: record }
+  list_bank_accounts:
+    label: List bank accounts
+    description: "The company's bank accounts - their addresses in FreeAgent, names, currencies and balances."
+    method: GET
+    path: /bank_accounts
+    inputs:
+      - { name: view, label: "Only standard_bank_accounts, credit_card_accounts or paypal_accounts" }
+    query: { view: "{{ input.view }}", per_page: "100" }
+    items: "has(value.bank_accounts) ? value.bank_accounts : []"
+    next: links.next
+    max_pages: 5
+    output: { url: text, type: text, name: text, bank_name: text, currency: text, current_balance: text, status: text, is_personal: boolean }
+  list_bank_transactions:
+    label: List bank transactions
+    description: "A bank account's transactions - between two dates, changed since a time, or only those unexplained, explained or marked for review; up to 1,000."
+    method: GET
+    path: /bank_transactions
+    inputs:
+      - { name: bank_account, label: "The bank account's address in FreeAgent (its url)", required: true }
+      - { name: from_date, label: "From (such as 2026-12-01)" }
+      - { name: to_date, label: "Until (such as 2026-12-31)" }
+      - { name: updated_since, label: "Changed since (such as 2026-12-01T00:00:00.000Z)" }
+      - { name: view, label: "all, unexplained, explained, manual, imported or marked_for_review" }
+    query:
+      bank_account: "{{ input.bank_account }}"
+      from_date: "{{ input.from_date }}"
+      to_date: "{{ input.to_date }}"
+      updated_since: "{{ input.updated_since }}"
+      view: "{{ input.view }}"
+      per_page: "100"
+    items: "has(value.bank_transactions) ? value.bank_transactions : []"
+    next: links.next
+    max_pages: 10
+    output: { url: text, bank_account: text, dated_on: text, amount: text, unexplained_amount: text, description: text, full_description: text, transaction_id: text, is_manual: boolean, uploaded_at: text, updated_at: text, bank_transaction_explanations: list }
+  upload_statement:
+    label: Add bank transactions
+    description: "Transactions added to a bank account as a statement (each its date, amount, description and an id of its own); FreeAgent leaves out those it already has with the same date, amount and description."
+    write: true
+    method: POST
+    path: /bank_transactions/statement
+    inputs:
+      - { name: bank_account, label: "The bank account's address in FreeAgent (its url)", required: true }
+      - { name: transactions, label: "The transactions: each with dated_on, amount, description, and fitid (an id of its own)", kind: list, required: true }
+    query: { bank_account: "{{ input.bank_account }}" }
+    send: { statement: "{{ input.transactions }}" }
+    result: "{'uploaded': true}"
+    output: { uploaded: boolean }
+  explain_bank_transaction:
+    label: Explain a bank transaction
+    description: "A bank transaction explained - what it was, its category and VAT rate - or, given only a bank account, a transaction added with its explanation."
+    write: true
+    method: POST
+    path: /bank_transaction_explanations
+    inputs:
+      - { name: bank_transaction, label: "The bank transaction's address in FreeAgent (its url)" }
+      - { name: bank_account, label: "Or a bank account's address, to add the transaction with it" }
+      - { name: dated_on, label: "Its date (such as 2026-12-03)", required: true }
+      - { name: description, label: What it was }
+      - { name: gross_value, label: "Its amount, money out below zero (such as -42.50)", required: true }
+      - { name: category, label: "The category's address in FreeAgent (such as https://api.freeagent.com/v2/categories/285)" }
+      - { name: sales_tax_rate, label: "The VAT rate in percent (such as 20.0)" }
+    send:
+      bank_transaction_explanation:
+        bank_transaction: "{{ input.bank_transaction }}"
+        bank_account: "{{ input.bank_account }}"
+        dated_on: "{{ input.dated_on }}"
+        description: "{{ input.description }}"
+        gross_value: "{{ input.gross_value }}"
+        category: "{{ input.category }}"
+        sales_tax_rate: "{{ input.sales_tax_rate }}"
+    result: value.bank_transaction_explanation
+    output: { url: text, bank_transaction: text, bank_account: text, dated_on: text, description: text, category: text, gross_value: text, sales_tax_rate: text, sales_tax_value: text, marked_for_review: boolean, is_deletable: boolean }
+  add_explanation_attachment:
+    label: Attach a receipt to an explanation
+    description: "A file - a receipt's photo or PDF, as Base64 - attached to a bank transaction's explanation (up to 10 a call, 50 an explanation)."
+    write: true
+    method: POST
+    path: '/bank_transaction_explanations/{{ regex_replace(input.explanation, "^.*/", "") }}/attachments'
+    inputs:
+      - { name: explanation, label: "The explanation's address in FreeAgent (its url), or its id", required: true }
+      - { name: data, label: "The file's content, in Base64", required: true }
+      - { name: file_name, label: "The file's name (such as receipt.jpg)", required: true }
+      - { name: content_type, label: "Its type: image/png, image/jpeg, image/gif or application/x-pdf", required: true }
+      - { name: description, label: "What it is (such as Receipt)" }
+    send:
+      attachments:
+        - data: "{{ input.data }}"
+          file_name: "{{ input.file_name }}"
+          content_type: "{{ input.content_type }}"
+          description: "{{ input.description }}"
+    result: "{'attachments': has(value.attachments) ? value.attachments : []}"
+    output: { attachments: list }
+  list_invoices:
+    label: List invoices
+    description: "Invoices - all, open, overdue, open or overdue, draft, paid, or of the last few months - of one contact or changed since a time, newest changed first; up to 1,000."
+    method: GET
+    path: /invoices
+    inputs:
+      - { name: view, label: "all, open, overdue, open_or_overdue, draft, paid, or last_3_months (any number)" }
+      - { name: contact, label: "Only this contact's (its address in FreeAgent)" }
+      - { name: updated_since, label: "Changed since (such as 2026-12-01T00:00:00.000Z)" }
+    query: { view: "{{ input.view }}", contact: "{{ input.contact }}", updated_since: "{{ input.updated_since }}", sort: "-updated_at", per_page: "100" }
+    items: "has(value.invoices) ? value.invoices : []"
+    next: links.next
+    max_pages: 10
+    output: &invoice { url: text, reference: text, contact: text, status: text, long_status: text, dated_on: text, due_on: text, paid_on: text, currency: text, net_value: text, sales_tax_value: text, total_value: text, paid_value: text, due_value: text, payment_terms_in_days: number, comments: text, updated_at: text }
+  get_invoice:
+    label: Get an invoice
+    description: "One invoice with its lines: reference, contact, status, dates and amounts due and paid."
+    method: GET
+    path: '/invoices/{{ regex_replace(input.invoice, "^.*/", "") }}'
+    inputs:
+      - { name: invoice, label: "The invoice's address in FreeAgent (its url), or its id", required: true }
+    result: value.invoice
+    output: *invoice
+  create_invoice:
+    label: Create an invoice
+    description: "A draft invoice for a contact, dated and with its payment terms, its lines each with a description, quantity, price and unit."
+    write: true
+    method: POST
+    path: /invoices
+    inputs:
+      - { name: contact, label: "The contact's address in FreeAgent (its url)", required: true }
+      - { name: dated_on, label: "Its date (such as 2026-12-04)", required: true }
+      - { name: payment_terms_in_days, label: "Days to pay (0 for due on receipt)", kind: number, required: true }
+      - { name: currency, label: "Its currency, when not the company's (such as EUR)" }
+      - { name: comments, label: "A note on the invoice" }
+      - { name: items, label: "Its lines: each with description, quantity, price and item_type (Hours, Days, Products, Services ...)", kind: list }
+    send:
+      invoice:
+        contact: "{{ input.contact }}"
+        dated_on: "{{ input.dated_on }}"
+        payment_terms_in_days: "{{ input.payment_terms_in_days }}"
+        currency: "{{ input.currency }}"
+        comments: "{{ input.comments }}"
+        invoice_items: "{{ input.items }}"
+    result: value.invoice
+    output: *invoice
+  list_contacts:
+    label: List contacts
+    description: "Contacts - active, all, clients, suppliers or hidden - changed since a time when asked, by name; up to 1,000."
+    method: GET
+    path: /contacts
+    inputs:
+      - { name: view, label: "active (the default), all, clients, suppliers, open_clients, open_suppliers or hidden" }
+      - { name: updated_since, label: "Changed since (such as 2026-12-01T00:00:00.000Z)" }
+    query: { view: "{{ input.view }}", updated_since: "{{ input.updated_since }}", per_page: "100" }
+    items: "has(value.contacts) ? value.contacts : []"
+    next: links.next
+    max_pages: 10
+    output: &contact { url: text, organisation_name: text, first_name: text, last_name: text, email: text, billing_email: text, phone_number: text, town: text, postcode: text, country: text, status: text, account_balance: text, updated_at: text }
+  create_contact:
+    label: Add a contact
+    description: "A client or supplier: an organisation's name, or a person's first and last names, with email address, phone and address."
+    write: true
+    method: POST
+    path: /contacts
+    inputs:
+      - { name: organisation_name, label: "The organisation's name" }
+      - { name: first_name, label: "First name (with the last name, when no organisation)" }
+      - { name: last_name, label: Last name }
+      - { name: email, label: Email address }
+      - { name: phone_number, label: Phone number }
+      - { name: address1, label: "Address, first line" }
+      - { name: town, label: Town }
+      - { name: postcode, label: Postcode }
+      - { name: country, label: "Country (such as United Kingdom)" }
+    send:
+      contact:
+        organisation_name: "{{ input.organisation_name }}"
+        first_name: "{{ input.first_name }}"
+        last_name: "{{ input.last_name }}"
+        email: "{{ input.email }}"
+        phone_number: "{{ input.phone_number }}"
+        address1: "{{ input.address1 }}"
+        town: "{{ input.town }}"
+        postcode: "{{ input.postcode }}"
+        country: "{{ input.country }}"
+    result: value.contact
+    output: *contact

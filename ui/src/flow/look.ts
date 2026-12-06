@@ -6,10 +6,18 @@
 
 import type { Step } from "../api";
 import { scheduleLine } from "../scheduleWords"; // cron-schedules
-import { catalogApp } from "../StepsApps"; // G3 app triggers
+import { catalogApp } from "../StepsApps"; // app triggers
 import { storageSummary, storageTriggerLine } from "../storageWords"; // storage
 import { feedTriggerLine, webSummary } from "../webWords"; // web
+import { browserSummary } from "../StepsBrowser"; // browser
+import { computerSummary } from "../StepsComputer"; // computer use
 import { mailboxSummary, mailboxTriggerLine } from "../mailboxWords"; // messaging
+import { commandSummary } from "../StepsCommands"; // command and SSH
+import { dataSummary } from "../StepsData"; // data steps
+import { chatSummary } from "../StepsChat"; // chat during a run
+import { ownApiSummary } from "../StepsOwnApi"; // the studio's own API
+import { memorySummary } from "../StepsMemory"; // the memory step
+import { guardSummary } from "../StepsGuard"; // guards
 
 export type Family = "start" | "logic" | "data" | "ai" | "call" | "message" | "code" | "control";
 
@@ -31,11 +39,16 @@ export const FAMILY: Record<string, Family> = {
   run_workflow: "control",
   ai: "ai",
   embed: "ai",
-  classify: "ai", // G7 more AI steps
+  classify: "ai", // more AI steps
   sentiment: "ai",
   extract: "ai",
   summarise: "ai",
-  agent: "ai", // G2 AI agents
+  agent: "ai", // AI agents
+  transcribe: "ai",
+  make_image: "ai",
+  speak: "ai",
+  memory: "ai",
+  guard: "ai",
   split_text: "data", // retrieval
   vector_store: "data", // retrieval
   ask_documents: "ai", // retrieval
@@ -58,16 +71,26 @@ export const FAMILY: Record<string, Family> = {
   approval: "control",
   table: "data", // data tables
   state: "data", // data tables
-  // G6 files
+  // files
   extract_file: "data",
   convert: "data",
   file_details: "data",
+  computer: "ai", // computer use
   // storage
   storage: "data",
   compress: "data",
   redis: "data",
+  browser: "call", // browser
   web: "call", // web
   mailbox: "message", // messaging
+  command: "call", // command and SSH
+  ssh: "call", // command and SSH
+  jwt: "data", // data steps
+  markdown: "data", // data steps
+  compare: "data", // data steps
+  only_new: "data", // data steps
+  run_data: "data", // a run's own data
+  chat_message: "control", // chat during a run
 };
 
 /** Each icon is SVG path data on a 24x24 grid, drawn with a stroke. */
@@ -78,7 +101,7 @@ export const ICON: Record<string, string> = {
   topic: "M4 6h16M4 12h10M4 18h13",
   manual: "M8 5v14l11-7z",
   failed: "M12 3 2 20h20zM12 9v5M12 17h.01",
-  chat: "M4 5h16v11H9l-5 4z", // chat trigger (G8)
+  chat: "M4 5h16v11H9l-5 4z", // chat trigger
   database: "M4 6c0-2 16-2 16 0s-16 2-16 0zM4 6v12c0 2 16 2 16 0V6M4 12c0 2 16 2 16 0", // sql databases
   mysql: "M4 6c0-2 16-2 16 0s-16 2-16 0zM4 6v12c0 2 16 2 16 0V6M4 12c0 2 16 2 16 0", // sql databases
   sqlserver: "M4 6c0-2 16-2 16 0s-16 2-16 0zM4 6v12c0 2 16 2 16 0V6M4 12c0 2 16 2 16 0", // sql databases
@@ -97,12 +120,17 @@ export const ICON: Record<string, string> = {
   for_each: "M17 2l3 3-3 3M4 11V9a4 4 0 0 1 4-4h12M7 22l-3-3 3-3M20 13v2a4 4 0 0 1-4 4H4",
   ai: "M12 3l1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8zM19 16l.8 2.2L22 19l-2.2.8L19 22l-.8-2.2L16 19l2.2-.8z",
   embed: "M4 12h4M16 12h4M12 4v4M12 16v4M8 8l8 8M16 8l-8 8",
-  // G7 more AI steps
+  // more AI steps
   classify: "M4 5h7v6H4zM13 13h7v6h-7zM4 15h5M15 7h5M11 8h2a2 2 0 0 1 2 2v3",
   sentiment: "M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18zM8 14s1.5 2 4 2 4-2 4-2M9 9h.01M15 9h.01",
   extract: "M4 4h10l6 6v10H4zM14 4v6h6M8 13h8M8 17h5",
   summarise: "M4 5h16M4 10h16M4 15h10M4 20h6",
-  agent: "M8 4h8v6H8zM12 10v3M5 20v-3a3 3 0 0 1 3-3h8a3 3 0 0 1 3 3v3M10 7h.01M14 7h.01", // G2 AI agents
+  agent: "M8 4h8v6H8zM12 10v3M5 20v-3a3 3 0 0 1 3-3h8a3 3 0 0 1 3 3v3M10 7h.01M14 7h.01", // AI agents
+  transcribe: "M9 3h6v9a3 3 0 0 1-6 0zM5 11a7 7 0 0 0 14 0M12 18v3M15 21h6M17 17h4",
+  make_image: "M4 5h16v14H4zM4 16l5-5 4 4 3-3 4 4M15 9h.01",
+  speak: "M4 9h4l5-4v14l-5-4H4zM16 9a4 4 0 0 1 0 6M19 6a8 8 0 0 1 0 12",
+  guard: "M12 3l8 3v6c0 4.5-3.4 8.3-8 9-4.6-.7-8-4.5-8-9V6zM9 12l2 2 4-4",
+  memory: "M8 4h8a4 4 0 0 1 4 4v6a4 4 0 0 1-4 4h-5l-4 3v-3H8a4 4 0 0 1-4-4V8a4 4 0 0 1 4-4zM9 10h6M9 13h4",
   split_text: "M6 4h9l3 3v13H6zM4 12h16M9 9h4M9 16h6", // retrieval
   vector_store: "M4 6c0-2 16-2 16 0s-16 2-16 0zM4 6v12c0 2 16 2 16 0V6M9 12h.01M12 14h.01M15 11h.01", // retrieval
   ask_documents: "M5 3h10l4 4v14H5zM10 10a2 2 0 1 1 3 1.7c-.6.4-1 .8-1 1.5M12 17h.01", // retrieval
@@ -126,7 +154,7 @@ export const ICON: Record<string, string> = {
   approval: "M9 11l3 3 8-8M20 12v7H4V5h11",
   table: "M3 5h18v14H3zM3 10h18M3 15h18M9 10v9M15 10v9", // data tables
   state: "M12 3a9 9 0 1 0 9 9M12 7v5l3 2M17 3h4v4", // data tables
-  // G6 files: a page with rows coming out, a page made of rows, a page with a tag.
+  // files: a page with rows coming out, a page made of rows, a page with a tag.
   extract_file: "M6 3h8l4 4v14H6zM14 3v4h4M9 12h6M9 16h6",
   convert: "M6 3h8l4 4v14H6zM14 3v4h4M12 10v8M9 15l3 3 3-3",
   file_details: "M6 3h8l4 4v14H6zM14 3v4h4M12 11h.01M12 14v4",
@@ -135,10 +163,19 @@ export const ICON: Record<string, string> = {
   compress: "M5 4h14v16H5zM12 4v3M12 9v2M12 13v2M10 17h4v-2h-4z",
   redis: "M4 7c0-1.7 3.6-3 8-3s8 1.3 8 3-3.6 3-8 3-8-1.3-8-3zM4 7v5c0 1.7 3.6 3 8 3s8-1.3 8-3V7M4 12v5c0 1.7 3.6 3 8 3s8-1.3 8-3v-5",
   // web: a globe for a page; a feed's waves.
+  browser: "M3 5h18v14H3zM3 9h18M6 7h.01M9 7h.01", // browser
   web: "M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18zM3 12h18M12 3c2.5 2.5 3.5 5.5 3.5 9s-1 6.5-3.5 9M12 3c-2.5 2.5-3.5 5.5-3.5 9s1 6.5 3.5 9",
   feed: "M5 19h.01M5 12a7 7 0 0 1 7 7M5 5a14 14 0 0 1 14 14",
   // messaging: a tray with a letter in it
   mailbox: "M3 13h5l1 2h6l1-2h5M3 13l2-8h14l2 8v6H3zM8 8h8M9 11h6",
+  command: "M4 5h16v14H4zM7 10l3 2-3 2M12 15h5", // command and SSH
+  ssh: "M4 5h16v14H4zM7 10l3 2-3 2M12 15h5", // command and SSH
+  jwt: "M8 15a4 4 0 1 1 0-8 4 4 0 0 1 0 8zM12 11h9M18 11v4M15 11v3", // data steps: a key
+  markdown: "M3 6h18v12H3zM6 15V9l2.5 3L11 9v6M16 9v6M14 13l2 2 2-2", // data steps: M and a down arrow
+  compare: "M4 4h6v16H4zM14 4h6v16h-6zM6 8h2M6 12h2M16 8h2M16 16h2", // data steps: two lists side by side
+  only_new: "M4 6h10M4 12h10M4 18h6M16 15l2 2 4-4", // data steps: a list, the new one ticked
+  run_data: "M4 4h10l6 6v10H4zM8 12h8M8 16h5", // a run's own data: a label
+  chat_message: "M4 5h16v11H9l-5 4zM8 9h8M8 12h5", // chat during a run: a speech bubble
 };
 
 export function iconOf(kind: string): string {
@@ -178,7 +215,22 @@ export function summaryOf(kind: string, step: Step): string {
       return `${short(f.items, 18)} by ${short(f.by, 18)}`;
     case "merge": {
       const n = Array.isArray(f.of) ? f.of.length : 0;
-      return f.mode === "key" ? `${n} lists joined on ${short(f.key, 14)}` : f.mode === "fields" ? `${n} records as one` : `${n} lists as one`;
+      switch (f.mode) {
+        case "key":
+          return `${n} lists joined on ${short(f.key, 14)}`;
+        case "fields":
+          return `${n} records as one`;
+        case "match":
+          return `matched on ${short(typeof f.on === "string" ? f.on : Array.isArray(f.on) ? f.on.join(", ") : Object.keys((f.on as object) ?? {}).join(", "), 14)}${f.join && f.join !== "inner" ? `, ${f.join}` : ""}`;
+        case "position":
+          return `${n} lists paired by place`;
+        case "combinations":
+          return `every combination of ${n}`;
+        case "choose":
+          return typeof f.take === "number" ? `number ${f.take} of ${n}` : `the first of ${n} with something`;
+        default:
+          return `${n} lists as one`;
+      }
     }
     case "datetime":
       return [f.value ? short(f.value, 18) : "now", f.add && `+ ${short(f.add)}`, f.subtract && `- ${short(f.subtract)}`, f.timezone && `in ${short(f.timezone, 16)}`]
@@ -194,7 +246,7 @@ export function summaryOf(kind: string, step: Step): string {
       return short(f.model) || "a model's answer";
     case "embed":
       return short(f.model) || "vectors";
-    // G7 more AI steps
+    // more AI steps
     case "classify": {
       const n = Array.isArray(f.categories) ? f.categories.length : 0;
       return `${n} categor${n === 1 ? "y" : "ies"}${f.other === false ? "" : " or other"}`;
@@ -207,12 +259,22 @@ export function summaryOf(kind: string, step: Step): string {
     }
     case "summarise":
       return f.length ? `a summary, ${short(f.length, 30)}` : "a summary";
-    case "agent": { // G2 AI agents
+    case "transcribe":
+      return f.timestamps ? `words, by ${String(f.timestamps).replace(/s$/, "")}` : "a recording's words";
+    case "make_image":
+      return typeof f.count === "number" && f.count > 1 ? `${f.count} pictures` : "a picture";
+    case "speak":
+      return f.voice ? `read aloud by ${short(f.voice, 24)}` : "read aloud";
+    case "memory":
+      return memorySummary(f);
+    case "guard":
+      return guardSummary(f);
+    case "agent": { // AI agents
       const n = Array.isArray(f.tools) ? f.tools.length : 0;
       return `${n} tool${n === 1 ? "" : "s"}${f.memory ? ", with memory" : ""}`;
     }
     case "split_text": // retrieval
-      return `by ${String(f.by ?? "paragraphs")}, ${typeof f.size === "number" ? f.size : 1000} characters`;
+      return `by ${String(f.by ?? "paragraphs")}, ${typeof f.size === "number" ? f.size : 1000} ${f.by === "tokens" ? "tokens" : "characters"}`;
     case "vector_store": // retrieval
       return `${f.action === "search" ? "find in" : f.action === "delete" ? "delete from" : "add to"} ${short(f.table ?? f.collection, 28)}`; // vector stores
     case "ask_documents": // retrieval
@@ -238,7 +300,11 @@ export function summaryOf(kind: string, step: Step): string {
     case "python": {
       const code = typeof body === "string" ? body : String(f.code ?? "");
       const lines = code.split("\n").filter((l) => l.trim()).length;
-      return `${lines} line${lines === 1 ? "" : "s"} of code`;
+      const said = `${lines} line${lines === 1 ? "" : "s"} of code`;
+      // this machine's Python and Node.js: where it runs, and how many packages it uses.
+      if (f.runtime !== "node" && f.runtime !== "python") return said;
+      const count = Array.isArray(f.packages) ? f.packages.length : 0;
+      return `${said} on ${f.runtime === "node" ? "Node.js" : "Python"}${count ? `, ${count} package${count === 1 ? "" : "s"}` : ""}`;
     }
     case "wait":
       // forms-and-resume
@@ -256,21 +322,38 @@ export function summaryOf(kind: string, step: Step): string {
       return `${String(f.action ?? "get")} ${short(f.name, 30) || "a table"}`;
     case "state": // data tables
       return "set" in f ? `keep ${Object.keys((f.set ?? {}) as object).join(", ")}` : "delete" in f ? "forget values" : "clear" in f ? "forget all" : "read what it keeps";
-    // G6 files
+    // files
     case "extract_file":
       return `${f.format ? `${short(f.format, 8)} ` : ""}from ${short(f.file, 30)}`;
     case "convert":
       return `${short(f.format, 8)} file${f.name ? ` ${short(f.name, 28)}` : ""}`;
     case "file_details":
       return `of ${short(typeof body === "string" ? body : f.file, 34)}`;
+    case "computer": // computer use
+      return computerSummary(f);
     case "storage": // storage
     case "compress":
     case "redis":
       return storageSummary(kind, f);
+    case "browser": // browser
+      return browserSummary(f);
     case "web": // web
       return webSummary(f);
     case "mailbox": // messaging
       return mailboxSummary(f);
+    case "command": // command and SSH
+    case "ssh":
+      return commandSummary(kind, f);
+    case "jwt": // data steps
+    case "markdown":
+    case "compare":
+    case "only_new":
+    case "run_data":
+      return dataSummary(kind, f);
+    case "chat_message": // chat during a run
+      return chatSummary(f);
+    case "openduct": // the studio's own API
+      return ownApiSummary(f);
     default:
       return "";
   }
@@ -294,7 +377,7 @@ export function triggerSummary(trigger: unknown): { kind: string; line: string }
       return { kind, line: `a message reaches ${String(s.name ?? "?")}` };
     case "failed":
       return { kind, line: "another workflow's run fails" };
-    case "chat": // chat trigger (G8)
+    case "chat": // chat trigger
       return { kind, line: "someone writes in its chat" };
     case "storage": // storage
     case "redis":
@@ -311,7 +394,7 @@ export function triggerSummary(trigger: unknown): { kind: string; line: string }
     case "postgres":
       return { kind, line: `a row ${s.key || !/^id$/i.test(String(s.cursor ?? "")) ? "is added or changed in" : "is added to"} ${String(s.table ?? "?")}` };
     default: {
-      // G3 app triggers: an app's own, in its trigger's words.
+      // app triggers: an app's own, in its trigger's words.
       const app = catalogApp(kind);
       const t = app?.triggers?.find((x) => x.name === s.when) ?? app?.triggers?.[0];
       if (app && t) return { kind, line: t.label.charAt(0).toLowerCase() + t.label.slice(1) };

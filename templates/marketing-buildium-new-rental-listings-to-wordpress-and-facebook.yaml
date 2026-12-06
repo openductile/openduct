@@ -1,0 +1,89 @@
+format: 2
+name: Post each new Buildium rental listing to your website and Facebook Page
+description: >-
+  When a unit is listed for rent in Buildium, the listing goes out to two places at once: a post on your WordPress site
+  with the unit's description, rent, deposit, size, lease terms, the date it is free, the address and the link to apply,
+  and a post on your Facebook Page with one short line - "2 bed / 2 bath in Cary - 1595 USD a month. Available 01 January."
+  - and the same link. The listing is read back from Buildium by the unit's id, so the posts always show what is in
+  Buildium. The WordPress post is published at once, or kept as a draft to look over first when you set that. Nothing
+  is sent to a model. Needs: a Buildium credential called buildium (an API key's client id and secret with read access
+  to rentals, with the webhook's signing secret), a Buildium webhook for Listing.Created pointed at this workflow, a
+  WordPress credential called wordpress and a Facebook credential called facebook (a Page access token).
+category: Marketing
+trigger:
+  buildium: { when: event, credential: buildium, events: Listing.Created }
+# What a test runs on: an event as Buildium's webhook sends it.
+sample:
+  EventName: Listing.Created
+  EventDateTime: "2026-12-03T15:02:11.5512Z"
+  AccountId: 123456
+  UnitId: 3110
+steps:
+  - name: settings
+    set:
+      # Change these to your own: your Facebook Page's id, whether the website post is published at once or kept as a
+      # draft, the WordPress category ids for listings, and the currency.
+      facebook_page: '{{ "104857600000001" }}'
+      website_status: '{{ "publish" }}'
+      categories: "{{ [7] }}"
+      currency: '{{ "USD" }}'
+  - name: listing
+    buildium:
+      action: get_listing
+      credential: buildium
+      unit_id: "{{ value.UnitId }}"
+    retry: { attempts: 3, wait: 30s }
+  - name: words
+    set:
+      beds: >-
+        {{ Switch(Coalesce(steps.listing.Unit.UnitBedrooms, "NotSet"), "Studio", "Studio", "OneBed", "1 bed", "TwoBed", "2 bed",
+        "ThreeBed", "3 bed", "FourBed", "4 bed", "FiveBed", "5 bed", "SixBed", "6 bed", "SevenBed", "7 bed", "EightBed", "8 bed",
+        "NineBedPlus", "9+ bed", "") }}
+      baths: >-
+        {{ Switch(Coalesce(steps.listing.Unit.UnitBathrooms, "NotSet"), "OneBath", "1 bath", "OnePointFiveBath", "1.5 bath",
+        "TwoBath", "2 bath", "TwoPointFiveBath", "2.5 bath", "ThreeBath", "3 bath", "ThreePointFiveBath", "3.5 bath",
+        "FourBath", "4 bath", "FourPointFiveBath", "4.5 bath", "FiveBath", "5 bath", "FivePlusBath", "5+ bath", "") }}
+      city: "{{ steps.listing.Property.Address.City }}"
+      available: >-
+        {{ If(IsBlank(steps.listing.AvailableDate), "now", format_time(parse_time(Left(steps.listing.AvailableDate, 10) & "T12:00:00Z"), "%d %B")) }}
+      link: "{{ steps.listing.RentalApplicationUrl }}"
+  - name: text
+    set:
+      # The one line both posts share.
+      line: >-
+        {{ If(And(Not(IsBlank(steps.words.beds)), Not(IsBlank(steps.words.baths))), steps.words.beds & " / " & steps.words.baths,
+          If(IsBlank(steps.words.beds), If(IsBlank(steps.words.baths), "A home", steps.words.baths), steps.words.beds)) &
+        If(IsBlank(steps.words.city), "", " in " & steps.words.city) & " - " & fixed(Coalesce(steps.listing.Rent, 0), 0) & " " &
+        steps.settings.currency & " a month. Available " & steps.words.available & "." }}
+      title: >-
+        {{ "For rent: " & Trim(Coalesce(steps.listing.Property.Name, "") & " " & Coalesce(steps.listing.Unit.UnitNumber, "")) &
+        If(IsBlank(steps.words.city), "", ", " & steps.words.city) }}
+  - name: website
+    wordpress:
+      action: add_post
+      credential: wordpress
+      title: "{{ steps.text.title }}"
+      status: "{{ steps.settings.website_status }}"
+      categories: "{{ steps.settings.categories }}"
+      excerpt: "{{ steps.text.line }}"
+      content: >-
+        {{ "<p>" & steps.text.line & "</p>" &
+        If(IsBlank(steps.listing.Unit.Description), "", "<p>" & htmlencode(steps.listing.Unit.Description) & "</p>") &
+        "<ul><li>Rent: " & fixed(Coalesce(steps.listing.Rent, 0), 0) & " " & steps.settings.currency & " a month</li>" &
+        If(IsBlank(steps.listing.Deposit), "", "<li>Deposit: " & fixed(steps.listing.Deposit, 0) & " " & steps.settings.currency & "</li>") &
+        If(IsBlank(steps.listing.Unit.UnitSize), "", "<li>Size: " & steps.listing.Unit.UnitSize & " sq ft</li>") &
+        If(IsBlank(steps.listing.LeaseTerms), "", "<li>Lease: " & htmlencode(steps.listing.LeaseTerms) & "</li>") &
+        "<li>Available: " & steps.words.available & "</li>" &
+        If(IsBlank(steps.listing.Property.Address.AddressLine1), "", "<li>Address: " & htmlencode(steps.listing.Property.Address.AddressLine1 & ", " & steps.words.city) & "</li>") &
+        "</ul>" &
+        If(IsBlank(steps.words.link), "", "<p><a href=""" & steps.words.link & """>Apply online</a></p>") }}
+    retry: { attempts: 3, wait: 30s }
+  - name: facebook_post
+    facebook:
+      action: post_to_page
+      credential: facebook
+      page_id: "{{ steps.settings.facebook_page }}"
+      message: '{{ steps.text.line & If(IsBlank(steps.words.link), "", " Apply here:") }}'
+      link: "{{ steps.words.link }}"
+    retry: { attempts: 3, wait: 30s }
+    on_error: continue

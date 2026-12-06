@@ -1,0 +1,150 @@
+format: 2
+name: Check each new supplier's risk before the first order and note it in Airtable
+description: >-
+  When a supplier is added to your Airtable suppliers table, it is checked against the sanctions and watch lists of
+  OpenSanctions, and an agent reads the news of the last two years, the supplier's own site and, for a UK company,
+  the Companies House register (status, age, filings overdue). It writes a risk note with a level - low, medium or
+  high - and every finding with its source, on the supplier's row, for procurement to read before the first order.
+  A sanctions match is always written as found, whatever the agent says. Needs: an Airtable credential called
+  airtable; a header credential called opensanctions (Authorization: ApiKey ...); a bearer credential called
+  firecrawl; a basic credential called companies_house (the API key as user name, no password); and an AI
+  credential called model. The table needs fields Name, Website, Country, Risk level, Risk note and Risk checked.
+category: Operations
+trigger:
+  airtable: { when: new_record, credential: airtable, base_id: appX7k2mQ9pLr4sTn, table: Suppliers }
+# What a test runs on: a row as the trigger gives it.
+sample:
+  id: rec8Hq2mZ0pXyW1a
+  createdTime: "2026-12-03T09:20:00.000Z"
+  fields: { Name: Brightline Packaging Ltd, Website: "https://brightline-packaging.example", Country: United Kingdom }
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the same base and table as the trigger's.
+      base: '{{ "appX7k2mQ9pLr4sTn" }}'
+      table: '{{ "Suppliers" }}'
+  - where: "{{ Not(IsBlank(fields.Name)) }}"
+  - name: lists
+    http:
+      method: POST
+      url: https://api.opensanctions.org/match/default
+      credential: opensanctions
+      json:
+        queries:
+          q1:
+            schema: Company
+            properties: { name: ["{{ fields.Name }}"], country: '{{ If(IsBlank(fields.Country), [], [fields.Country]) }}' }
+      fail_on_status: true
+      sample:
+        responses:
+          q1:
+            results:
+              - { id: NK-x1, caption: Brightline Packing LLC, score: 0.62, match: false, datasets: [us_ofac_sdn] }
+    retry: { attempts: 3, wait: 30s }
+    on_error: continue
+  - name: matches
+    set:
+      list: '{{ Filter(Coalesce(steps.lists.body.responses.q1.results, []), Or(match, score >= 0.7)) }}'
+      near: '{{ Filter(Coalesce(steps.lists.body.responses.q1.results, []), And(Not(match), score >= 0.5, score < 0.7)) }}'
+  - name: agent
+    agent:
+      credential: model
+      instructions: >-
+        You check a new supplier's risk for a procurement team. Read the supplier's website, search the news of the
+        last two years (insolvency, fraud, sanctions, safety, environmental or labour problems, lawsuits, data
+        breaches), and for a UK company look it up in Companies House: its status, when it was made, and whether
+        accounts or confirmation statements are overdue. Report only what a source says, each finding with its
+        address; say when you found nothing. Then give a level: high when something could stop the order, medium when
+        it needs a question to the supplier, low otherwise.
+      input: >-
+        {{ "Supplier: " & fields.Name & Char(10) & "Website: " & Coalesce(fields.Website, "not given") & Char(10) &
+           "Country: " & Coalesce(fields.Country, "not given") & Char(10) & "Sanctions and watch lists: " &
+           If(Not(IsBlank(steps.lists.error)), "not checked (the check failed)",
+             If(CountRows(steps.matches.list) > 0, "matched " & Concat(steps.matches.list, caption & " (" & Concat(datasets, Value, ", ") & ")", "; "),
+               If(CountRows(steps.matches.near) > 0, "no match; similar names: " & Concat(steps.matches.near, caption, "; "), "no match"))) }}
+      tools:
+        - name: search_news
+          description: Web search results (title, address, a line) for words such as a company's name and a topic.
+          parameters: { type: object, properties: { query: { type: string } }, required: [query] }
+          http:
+            method: POST
+            url: https://api.firecrawl.dev/v2/search
+            credential: firecrawl
+            json: { query: "{{ args.query }}", limit: 6, tbs: "qdr:y2" }
+            timeout: 60s
+            sample:
+              data:
+                web:
+                  - { url: "https://news.example.com/brightline-expands", title: Brightline Packaging opens a second plant, description: The packaging maker adds 40 jobs in Leeds. }
+        - name: read_page
+          description: The text of one web page, by its address.
+          parameters: { type: object, properties: { url: { type: string } }, required: [url] }
+          http:
+            method: POST
+            url: https://api.firecrawl.dev/v2/scrape
+            credential: firecrawl
+            json: { url: "{{ args.url }}", formats: [markdown], onlyMainContent: true }
+            timeout: 60s
+            sample: { data: { markdown: "Brightline Packaging - corrugated boxes and mailers, made in Leeds since 2009." } }
+        - name: uk_company_search
+          description: UK companies on Companies House whose names match words - with each one's number, status and date made.
+          parameters: { type: object, properties: { name: { type: string } }, required: [name] }
+          http:
+            url: https://api.company-information.service.gov.uk/search/companies
+            credential: companies_house
+            query: { q: "{{ args.name }}", items_per_page: "5" }
+            sample:
+              items:
+                - { company_number: "06812345", title: BRIGHTLINE PACKAGING LTD, company_status: active, date_of_creation: "2009-02-11" }
+        - name: uk_company
+          description: One UK company's record on Companies House by its number - status, accounts and confirmation statement due dates, and whether they are overdue.
+          parameters: { type: object, properties: { number: { type: string } }, required: [number] }
+          http:
+            url: "https://api.company-information.service.gov.uk/company/{{ args.number }}"
+            credential: companies_house
+            sample:
+              company_name: BRIGHTLINE PACKAGING LTD
+              company_status: active
+              date_of_creation: "2009-02-11"
+              accounts: { overdue: false, next_due: "2027-09-30" }
+              confirmation_statement: { overdue: false, next_due: "2027-02-25" }
+      allow: [search_news, read_page, uk_company_search, uk_company]
+      output:
+        schema:
+          type: object
+          properties:
+            level: { type: string, enum: [low, medium, high] }
+            summary: { type: string, maxLength: 500 }
+            findings:
+              type: array
+              maxItems: 8
+              items: { type: object, properties: { what: { type: string, maxLength: 300 }, source: { type: string } }, required: [what, source] }
+            ask_supplier: { type: array, items: { type: string, maxLength: 200 }, maxItems: 4 }
+          required: [level, summary, findings]
+      max_turns: 10
+    retry: { attempts: 2, wait: 1m }
+    on_error: continue
+  # A sanctions match is high whatever the agent says.
+  - name: note
+    set:
+      level: >-
+        {{ If(CountRows(steps.matches.list) > 0, "high", Coalesce(steps.agent.json.level, "not checked")) }}
+      text: >-
+        {{ If(CountRows(steps.matches.list) > 0, "SANCTIONS / WATCH LIST MATCH: " & Concat(steps.matches.list, caption & " (" & Concat(datasets, Value, ", ") & ", score " & fixed(score, 2) & ")", "; ") & Char(10) & Char(10), "") &
+           If(IsBlank(steps.agent.json.summary), "The research did not finish - check by hand." & If(IsBlank(steps.agent.error), "", " (" & Left(steps.agent.error, 200) & ")"),
+             steps.agent.json.summary & Char(10) & Char(10) & "Findings:" & Char(10) &
+             If(CountRows(Coalesce(steps.agent.json.findings, [])) = 0, "- nothing found", Concat(steps.agent.json.findings, "- " & what & " (" & source & ")", Char(10))) &
+             If(CountRows(Coalesce(steps.agent.json.ask_supplier, [])) = 0, "", Char(10) & Char(10) & "Ask the supplier:" & Char(10) & Concat(steps.agent.json.ask_supplier, "- " & Value, Char(10)))) &
+           Char(10) & Char(10) & "Written by a model from the sources named; the sanctions check is OpenSanctions'." }}
+  - name: save
+    airtable:
+      action: update_record
+      credential: airtable
+      base_id: "{{ steps.settings.base }}"
+      table: "{{ steps.settings.table }}"
+      record_id: "{{ id }}"
+      fields:
+        Risk level: "{{ steps.note.level }}"
+        Risk note: "{{ Left(steps.note.text, 90000) }}"
+        Risk checked: '{{ format_time(Now(), "%Y-%m-%d") }}'
+    retry: { attempts: 3, wait: 30s }

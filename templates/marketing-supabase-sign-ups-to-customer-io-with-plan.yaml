@@ -1,0 +1,51 @@
+format: 2
+name: Send new app sign-ups from Supabase to Customer.io with their plan and first step
+description: >-
+  Each new row in your app's profiles table in Supabase - a person who just signed up - becomes a person in
+  Customer.io with their email, name, plan (free when none), language and the day they joined, and a signed_up
+  event with how they came and what they did first. Your onboarding emails in Customer.io start from that event and
+  can differ by plan and by first step, with no code in your app. A row sent twice is counted once. Nothing is sent
+  to a model. Needs: in Supabase, a database webhook on INSERT into public.profiles to this workflow's address with
+  its token, and a Customer.io credential called customerio (a Track API site id and key).
+category: Marketing
+trigger:
+  webhook: { token: "" }
+# What a test runs on: a new row as Supabase's database webhook sends it.
+sample:
+  type: INSERT
+  table: profiles
+  schema: public
+  record:
+    id: 7f3c2a9e-4b1d-4e8a-9c2f-1a2b3c4d5e6f
+    email: Mei.Tanaka@Kumo-Design.example
+    full_name: Mei Tanaka
+    plan: null
+    locale: ja
+    signup_source: google
+    first_action: created_project
+    created_at: "2026-12-04T09:14:03.120Z"
+  old_record: null
+steps:
+  - where: '{{ And(type = "INSERT", Not(IsBlank(record.email))) }}'
+  - name: person
+    set:
+      id: "{{ record.id }}"
+      attributes: >-
+        {{ { email: Lower(Trim(record.email)), first_name: First(Split(Coalesce(record.full_name, ""), " ")),
+        plan: Coalesce(record.plan, "free"), language: Coalesce(record.locale, "en"),
+        created_at: to_unix(DateTimeValue(record.created_at)) } }}
+  - name: saved
+    customer_io: { action: save_person, credential: customerio, person: "{{ steps.person.id }}", attributes: "{{ steps.person.attributes }}" }
+    retry: { attempts: 3, wait: 30s }
+  - name: signed_up
+    customer_io:
+      action: track_event
+      credential: customerio
+      person: "{{ steps.person.id }}"
+      name: signed_up
+      data: '{{ { plan: Coalesce(record.plan, "free"), came_from: Coalesce(record.signup_source, "direct"), first_step: Coalesce(record.first_action, "none") } }}'
+      # The same row gives the same id, so a delivery sent twice is one event.
+      id: '{{ Upper(Left(sha256("signed_up:" & record.id), 26)) }}'
+      timestamp: "{{ to_unix(DateTimeValue(record.created_at)) }}"
+    retry: { attempts: 3, wait: 30s }
+  - respond: { status: 200, body: { ok: true } }

@@ -1,0 +1,80 @@
+format: 2
+name: Check each new BambooHR application against the job's must-haves and comment a summary
+description: >-
+  For hiring teams with more applications than time. Each new application in BambooHR is read - the job, the
+  applicant's answers to its questions and the pay they ask - and a model checks it against the must-haves you keep
+  for that job, then the application gets a comment for the hiring team: each must-have met, not met or not shown,
+  and a suggested next step. Only the job and the answers go to the model - not the applicant's name, email or
+  source - and nobody is moved or rejected: the team decides. Needs: a BambooHR credential called bamboohr, an AI
+  credential called model, and a data table called must_haves (columns job - the job's title as in BambooHR - and
+  must_haves, one a line).
+category: HR
+trigger:
+  bamboohr: { when: new_application, credential: bamboohr }
+# What a test runs on: an application as the trigger gives it.
+sample:
+  id: 5001
+  appliedDate: "2026-11-14T21:40:00Z"
+  status: { id: 1, label: New }
+  applicant: { id: 900, firstName: Cleo, lastName: Candidate, email: cleo@example.com, source: Careers page }
+  job: { id: 21, title: { id: 3, label: Barista } }
+steps:
+  - name: application
+    bamboohr: { action: get_application, credential: bamboohr, application_id: "{{ id }}" }
+    retry: { attempts: 3, wait: 30s }
+  - name: job
+    set:
+      title: '{{ Coalesce(steps.application.job.title.label, job.title.label, "") }}'
+  - name: wanted
+    table: { name: must_haves, action: get, where: { job: "{{ steps.job.title }}" }, limit: 1 }
+  - name: screen
+    if:
+      when: "{{ CountRows(steps.wanted) = 0 }}"
+      then:
+        - name: no_list
+          bamboohr:
+            action: comment_on_application
+            credential: bamboohr
+            application_id: "{{ id }}"
+            comment: '{{ "Not screened: there are no must-haves for " & steps.job.title & " in the must_haves table yet." }}'
+          retry: { attempts: 3, wait: 30s }
+      else:
+        - name: check
+          ai:
+            credential: model
+            system: >-
+              You help a hiring team read applications fairly. For each must-have, say met, not met or not shown,
+              quoting the answer that shows it; judge only what the application says, never guess. Then suggest one
+              next step: a phone screen, ask a question first, or not a match for this job - with one line why.
+            prompt: >-
+              {{ "Job: " & steps.job.title & Char(10) & "Must-haves:" & Char(10) & First(steps.wanted).must_haves & Char(10) & Char(10) &
+              "Pay asked: " & Coalesce(steps.application.desiredSalary, "not given") & Char(10) & "Answers:" & Char(10) &
+              Concat(Coalesce(steps.application.questionsAndAnswers, []), "- " & question.label & ": " & Coalesce(answer.label, ""), Char(10)) }}
+            schema:
+              type: object
+              properties:
+                checks:
+                  type: array
+                  items:
+                    type: object
+                    properties:
+                      must_have: { type: string }
+                      result: { enum: [met, not met, not shown] }
+                      evidence: { type: string }
+                    required: [must_have, result]
+                next_step: { enum: [phone screen, ask a question first, not a match] }
+                why: { type: string, maxLength: 300 }
+              required: [checks, next_step, why]
+            temperature: 0
+            max_tokens: 900
+          retry: { attempts: 2, wait: 30s }
+        - name: comment
+          bamboohr:
+            action: comment_on_application
+            credential: bamboohr
+            application_id: "{{ id }}"
+            comment: >-
+              {{ "Screening against the must-haves (by a model - check before deciding):" & Char(10) &
+              Concat(Coalesce(steps.check.json.checks, []), "- " & must_have & ": " & result & If(IsBlank(evidence), "", " (" & evidence & ")"), Char(10)) &
+              Char(10) & "Suggested next step: " & Coalesce(steps.check.json.next_step, "-") & ". " & Coalesce(steps.check.json.why, "") }}
+          retry: { attempts: 3, wait: 30s }

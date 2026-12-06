@@ -1,0 +1,83 @@
+format: 2
+name: Warn on ntfy before certificates behind Caddy expire
+description: >-
+  Caddy renews its sites' certificates by itself, about a month before they run out - unless something stops it: a
+  DNS change, a port closed, a rate limit. Every morning this workflow reads the sites Caddy serves from its admin
+  API, looks at the certificate each one shows to visitors, and when one expires within 14 days - so the renewal has
+  been failing for two weeks - a push notification on ntfy names the site, the date and the days left, while there
+  is still time to fix it before visitors see a warning. A site that cannot be reached is named too. Wildcard and
+  local names are skipped. Nothing is sent to a model. Needs: a Caddy credential called caddy (its admin address;
+  see the Caddy app's README for reaching it from another machine), an ntfy credential called ntfy, and OpenDuct
+  started with --allow-commands --command openssl=/usr/bin/openssl, so the workflow can read the certificates.
+category: Engineering
+trigger:
+  schedule: { every: day, at: "07:00", timezone: Europe/London }
+# What a test runs on: the time the schedule was due.
+sample:
+  scheduled_at: "2026-12-04T07:00:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: Caddy's HTTP server (srv0 for a Caddyfile), the ntfy topic, and the days of warning.
+      server: '{{ "srv0" }}'
+      topic: '{{ "web-sites" }}'
+      warn_days: '{{ 14 }}'
+  - name: sites
+    caddy: { action: list_sites, credential: caddy, server: "{{ steps.settings.server }}" }
+    retry: { attempts: 3, wait: 30s }
+  - name: hosts
+    set:
+      list: >-
+        {{ Filter(Distinct(Flatten(ForAll(Coalesce(steps.sites, []) As s, Coalesce(s.hosts, [])))) As h,
+        And(Not(StartsWith(h, "*")), IsMatch(h, "[.]", "Contains"), Not(EndsWith(h, ".localhost")), Not(EndsWith(h, ".internal")))) }}
+  - name: each
+    for_each:
+      items: '{{ steps.hosts.list }}'
+      steps:
+        - name: shown
+          command:
+            program: openssl
+            args: ["s_client", "-connect", "{{ item }}:443", "-servername", "{{ item }}"]
+            input: ""
+            timeout: 20s
+            fail_on_exit: false
+            sample:
+              exit_code: 0
+              stdout: "CONNECTED(00000003)\n-----BEGIN CERTIFICATE-----\nMIIDtzCCAz2gAwIBAgISA...\n-----END CERTIFICATE-----\n"
+              stderr: ""
+              ms: 180
+        - name: dates
+          command:
+            program: openssl
+            args: ["x509", "-noout", "-enddate"]
+            input: "{{ steps.shown.stdout }}"
+            timeout: 10s
+            fail_on_exit: false
+            sample: { exit_code: 0, stdout: "notAfter=Dec 15 08:12:01 2026 GMT\n", stderr: "", ms: 12 }
+        - name: cert
+          set:
+            host: '{{ item }}'
+            expires: >-
+              {{ If(steps.dates.exit_code = 0,
+              parse_time(regex_replace(Trim(regex_replace(steps.dates.stdout, "notAfter=", "")), " +", " "), "%b %d %H:%M:%S %Y GMT", "UTC"), Blank()) }}
+        - name: days
+          set:
+            left: '{{ If(IsBlank(steps.cert.expires), Blank(), diff_time(steps.cert.expires, Now(), "days")) }}'
+            line: >-
+              {{ If(IsBlank(steps.cert.expires), item & ": no certificate could be read",
+              item & ": expires " & format_time(steps.cert.expires, "%Y-%m-%d") & ", in " & diff_time(steps.cert.expires, Now(), "days") & " days") }}
+  - name: soon
+    set:
+      lines: >-
+        {{ ForAll(Filter(Coalesce(steps.each, []) As r, Or(IsBlank(r.days.left), r.days.left <= steps.settings.warn_days)) As r2, r2.days.line) }}
+  - where: '{{ CountRows(steps.soon.lines) > 0 }}'
+  - name: tell
+    ntfy:
+      action: send
+      credential: ntfy
+      topic: "{{ steps.settings.topic }}"
+      title: '{{ CountRows(steps.soon.lines) & If(CountRows(steps.soon.lines) = 1, " certificate needs", " certificates need") & " a look" }}'
+      message: '{{ Concat(steps.soon.lines, Value, Char(10)) & Char(10) & "Caddy renews about 30 days ahead: look at its log for why it could not." }}'
+      priority: 4
+      tags: [lock, warning]
+    retry: { attempts: 3, wait: 30s }

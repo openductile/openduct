@@ -1,0 +1,120 @@
+format: 2
+name: Answer a person's data request - what HubSpot and Zendesk hold about them, where and why
+description: >-
+  A chat for whoever handles data requests, with a password. Write a person's email address and every record about
+  them is found: their HubSpot contact with every property that has a value (your own properties too), the deals
+  and notes linked to it, and their Zendesk user with their details and every ticket they raised. The answer lists
+  what is held in each system with links to the records, and why it is held there and for how long - in your own
+  words, set below - ready for the reply to the person. Nothing is sent to a model: the records are read and the
+  answer written here. Needs: a HubSpot credential called hubspot (a private app with crm.objects.contacts.read,
+  crm.objects.deals.read and crm.schemas.contacts.read), and a Zendesk credential called zendesk.
+category: Legal
+trigger:
+  chat:
+    texts:
+      title: Data requests
+      welcome: Write the email address of the person who asked what is held about them.
+      placeholder: sam.okafor@example.com
+    origins: []
+    # Set a password of your own: the chat shows what your systems hold about people.
+    password: change-this-password
+    limits: { message: 300, per_session: 40, per_address: 80 }
+# What a test runs on: a message as this trigger gives it.
+sample:
+  message: sam.okafor@example.com
+  session: 3c59dc048e8850243be8079a5c74d079
+  history: []
+  person: {}
+steps:
+  - name: settings
+    set:
+      # Change these to your own: why each system holds what it does and for how long, as you tell people, your
+      # HubSpot account's number (from its address) and your Zendesk subdomain.
+      why: >-
+        {{ { hubspot: "Sales and marketing: to answer enquiries, send offers you agreed to receive, and manage our agreements with you (your consent, and our legitimate interest in running our business). Kept for 3 years after our last contact.",
+             zendesk: "Customer support: to answer your requests and fix problems with what you bought (performing our contract with you). Kept for 2 years after your last ticket is solved." } }}
+      hubspot_account: '{{ "4812290" }}'
+      zendesk: '{{ "harbourworks" }}'
+  - name: asked
+    javascript: |
+      const m = String(value.message || "").match(/[\w.+-]+@[\w-]+(\.[\w-]+)+/);
+      return { email: m ? m[0].toLowerCase() : "" };
+  - name: has_email
+    if:
+      when: "{{ IsBlank(steps.asked.email) }}"
+      then:
+        - name: how
+          respond: { body: { text: "Write the person's email address - such as sam.okafor@example.com." } }
+        - stop: {}
+  - name: properties
+    hubspot: { action: list_properties, credential: hubspot, object: contacts }
+    retry: { attempts: 2, wait: 10s }
+  - name: contacts
+    hubspot:
+      action: search_contacts
+      credential: hubspot
+      filters: '{{ [ { propertyName: "email", operator: "EQ", value: steps.asked.email } ] }}'
+      properties: "{{ Concat(steps.properties, name, \",\") }}"
+    retry: { attempts: 2, wait: 10s }
+  - name: linked
+    if:
+      when: "{{ CountRows(Coalesce(steps.contacts, [])) > 0 }}"
+      then:
+        - name: deals
+          hubspot: { action: search_deals, credential: hubspot, filters: '{{ [ { propertyName: "associations.contact", operator: "EQ", value: Text(First(steps.contacts).id) } ] }}' }
+          retry: { attempts: 2, wait: 10s }
+        - name: notes
+          hubspot: { action: contact_notes, credential: hubspot, contact_id: "{{ First(steps.contacts).id }}" }
+          retry: { attempts: 2, wait: 10s }
+  - name: users
+    zendesk: { action: find_user, credential: zendesk, query: "{{ steps.asked.email }}" }
+    retry: { attempts: 2, wait: 10s }
+  - name: user
+    set:
+      found: '{{ First(Filter(Coalesce(steps.users, []), Lower(Coalesce(email, "")) = steps.asked.email)) }}'
+  - name: raised
+    if:
+      when: "{{ Not(IsBlank(steps.user.found)) }}"
+      then:
+        - name: tickets
+          zendesk: { action: search_tickets, credential: zendesk, query: '{{ "requester:" & steps.asked.email }}' }
+          retry: { attempts: 2, wait: 10s }
+  # The answer: what each system holds, with links, and why - written here from the records.
+  - name: answer
+    javascript: |
+      const s = steps.settings, email = steps.asked.email;
+      const at = new Date().toISOString().slice(0, 16).replace("T", " ");
+      const plain = (h) => String(h || "").replace(/<[^>]+>/g, " ").replace(/&nbsp;/g, " ").replace(/&amp;/g, "&").replace(/\s+/g, " ").trim();
+      const cut = (t, n) => (t.length > n ? t.slice(0, n).replace(/\s+\S*$/, "") + "…" : t);
+      const day = (t) => String(t || "").slice(0, 10);
+      const out = ["What is held about " + email + ", as of " + at + " UTC."];
+      const none = [];
+      const c = (steps.contacts || [])[0];
+      if (c) {
+        const labels = Object.fromEntries((steps.properties || []).map((p) => [p.name, p.label || p.name]));
+        const held = Object.entries(c.properties || {}).filter(([, v]) => v !== null && v !== undefined && String(v).trim() !== "")
+          .map(([k, v]) => "- " + (labels[k] || k) + ": " + cut(String(v), 200));
+        const deals = steps.deals || [], notes = steps.notes || [];
+        out.push("", "HUBSPOT - contact " + c.id + ": https://app.hubspot.com/contacts/" + s.hubspot_account + "/record/0-1/" + c.id, "Why: " + s.why.hubspot,
+          "Properties with a value (" + held.length + "):", ...held,
+          "Deals linked (" + deals.length + "):", ...deals.map((d) => { const p = d.properties || {}; return "- " + (p.dealname || "(no name)") + [p.dealstage, p.createdate ? "created " + day(p.createdate) : ""].filter(Boolean).map((x) => " - " + x).join(""); }),
+          "Notes (" + notes.length + "):", ...notes.slice(0, 50).map((n) => "- " + day((n.properties || {}).hs_timestamp) + ": " + cut(plain((n.properties || {}).hs_note_body), 160)),
+          ...(notes.length > 50 ? ["- and " + (notes.length - 50) + " more"] : []));
+      } else none.push("HubSpot");
+      const u = steps.user.found;
+      if (u) {
+        const details = [["Name", u.name], ["Email", u.email], ["Phone", u.phone], ["Role", u.role], ["Organization", u.organization_id], ["Created", day(u.created_at)],
+          ["Last signed in", day(u.last_login_at)], ["Time zone", u.time_zone], ["Language", u.locale], ["Tags", (u.tags || []).join(", ")], ["Notes", u.notes], ["Details", u.details]]
+          .concat(Object.entries(u.user_fields || {}).map(([k, v]) => [k, v]))
+          .filter(([, v]) => v !== null && v !== undefined && String(v).trim() !== "").map(([k, v]) => "- " + k + ": " + cut(String(v), 200));
+        const tickets = steps.tickets || [];
+        out.push("", "ZENDESK - user " + u.id + ": https://" + s.zendesk + ".zendesk.com/agent/users/" + u.id, "Why: " + s.why.zendesk,
+          "Details (" + details.length + "):", ...details,
+          "Tickets raised (" + tickets.length + "):", ...tickets.slice(0, 100).map((t) => "- #" + t.id + " " + cut(String(t.subject || "(no subject)"), 90) + " - " + [t.status, day(t.created_at)].filter(Boolean).join(", ") + ": https://" + s.zendesk + ".zendesk.com/agent/tickets/" + t.id),
+          ...(tickets.length > 100 ? ["- and " + (tickets.length - 100) + " more"] : []));
+      } else none.push("Zendesk");
+      if (none.length) out.push("", "Nothing found in " + none.join(" or ") + " for this address.");
+      return { text: out.join("\n") };
+  - name: reply
+    respond:
+      body: { text: "{{ steps.answer.text }}" }

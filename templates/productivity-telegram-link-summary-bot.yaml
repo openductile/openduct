@@ -1,3 +1,4 @@
+format: 2
 name: A Telegram bot that sums up any link you send it
 description: >-
   Send your Telegram bot a link - an article, a report, a competitor's announcement - and it reads the page, has a
@@ -15,13 +16,13 @@ sample:
   date: 1795770000
   text: "worth reading? https://news.example.com/2026/11/small-shops-and-ai"
 steps:
-  - where: value.text != null
+  - where: '{{ value.text <> Blank() }}'
   - name: asked
     set:
-      url: "regex.extract(value.text, 'https?://[^\\\\s<>\"]+')"
+      url: '{{ regex_extract(value.text, "https?://[^\s<>""]+") }}'
   - name: no_link
     if:
-      when: steps.asked.url == null
+      when: '{{ steps.asked.url = Blank() }}'
       then:
         - name: how_to
           telegram:
@@ -44,7 +45,7 @@ steps:
     retry: { attempts: 2, wait: 5s }
   - name: readable
     if:
-      when: steps.page.status >= 400
+      when: '{{ steps.page.status >= 400 }}'
       then:
         - telegram:
             credential: bot
@@ -52,16 +53,16 @@ steps:
             text: "I could not read that page (it answered {{ steps.page.status }}). It may need a sign-in."
         - stop: {}
   - name: html
-    convert: { format: html, text: "{{ string(steps.page.body) }}", name: page.html }
+    convert: { format: html, text: "{{ Text(steps.page.body) }}", name: page.html }
   - name: words
-    extract_file: { file: steps.html, format: html }
+    extract_file: { file: '{{ steps.html }}', format: html }
   - name: summary
     ai:
       credential: model
       system: >-
         You sum up a web page for a busy person: three short points of what it says, then one line on who would
         care and why. Keep to what the page says; no opinions of your own.
-      prompt: "{{ steps.words.title }}\n\n{{ steps.words.text.substring(0, math.least(size(steps.words.text), 20000)) }}"
+      prompt: "{{ steps.words.title }}\n\n{{ Mid(steps.words.text, 1, Min(Len(steps.words.text), 20000) - 0) }}"
       max_tokens: 350
   - name: reply
     telegram:

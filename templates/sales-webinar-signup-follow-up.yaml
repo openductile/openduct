@@ -1,3 +1,4 @@
+format: 2
 name: Webinar sign-ups to a sheet, with a nudge when nobody follows up
 description: >-
   Your landing page sends each sign-up to this workflow's address ({"name", "email", "company", "job_title",
@@ -19,10 +20,11 @@ sample:
 steps:
   - name: who
     set:
-      email: "has(value.email) ? value.email.trim().lowerAscii() : ''"
+      email: '{{ If(Not(IsMissing(value.email)), Lower(TrimEnds(value.email)), "") }}'
       decides: >-
-        has(value.job_title) && value.job_title.lowerAscii().matches(r'owner|founder|ceo|chief|head|director|vp|president|partner|manager')
-  - where: steps.who.email.matches(r'^[^@\s]+@[^@\s]+\.[^@\s]+$')
+        {{ And(Not(IsMissing(value.job_title)), IsMatch(Lower(value.job_title),
+        "owner|founder|ceo|chief|head|director|vp|president|partner|manager", "Contains")) }}
+  - where: '{{ IsMatch(steps.who.email, "^[^@\s]+@[^@\s]+\.[^@\s]+$", "Contains") }}'
   - name: now
     datetime: {}
   - name: row
@@ -33,12 +35,12 @@ steps:
       sheet: Sign-ups
       values: ["{{ value.name }}", "{{ steps.who.email }}", "{{ value.company }}", "{{ value.job_title }}", "{{ value.webinar }}", "{{ steps.now.date }}", ""]
     retry: { attempts: 3, wait: 10s }
-  - where: steps.who.decides == true
+  - where: '{{ steps.who.decides = true }}'
   - name: tell
     slack:
       credential: slack
       channel: "#sales"
-      text: "{{ value.name }} ({{ value.job_title }}, {{ value.company }}) signed up for \"{{ value.webinar }}\" - {{ steps.who.email }}"
+      text: '{{ value.name }} ({{ value.job_title }}, {{ value.company }}) signed up for "{{ value.webinar }}" - {{ steps.who.email }}'
     retry: { attempts: 3, wait: 10s }
   # The run waits on the log for two days - through restarts - then looks again.
   - name: later
@@ -58,7 +60,7 @@ steps:
       if (e < 0 || c < 0) return { done: false, note: "the sheet needs Email and Contacted columns" };
       const row = rows.slice(1).find((r) => String(r[e] || "").trim().toLowerCase() === steps.who.email);
       return { done: Boolean(row && String(row[c] || "").trim()) };
-  - where: steps.contacted.done == false
+  - where: '{{ steps.contacted.done = false }}'
   - name: nudge
     slack:
       credential: slack

@@ -1,0 +1,65 @@
+format: 2
+name: A Google Chat space for each new client, with the account team added
+description: >-
+  When a deal is won in HubSpot, a Google Chat space is made for the new client - named after the deal - with the
+  deal's owner and your account team in it (onboarding, support, finance: the people you list), and a first message
+  saying what was won, for how much, when it closed and where the deal is in HubSpot. The space's link is added to
+  the deal as a note, so anyone opening the deal finds the team's conversation. A deal is given one space, even if it
+  is won again. Nothing is sent to a model. Needs: a HubSpot credential called hubspot, and a Google Chat sign-in
+  called googlechat made with "Sign in with Google, to make spaces too".
+category: Sales
+trigger:
+  hubspot: { when: deal_won, credential: hubspot }
+# What a test runs on: a deal as the trigger gives it.
+sample:
+  id: "18820"
+  properties:
+    dealname: Nordfrakt - Fleet plan
+    amount: "24000"
+    deal_currency_code: EUR
+    dealstage: closedwon
+    closedate: "2026-12-02T15:00:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: who is in every client's space (their Google emails), and your HubSpot account's id.
+      team: '{{ ["onboarding@harbourworks.example", "support-lead@harbourworks.example", "finance@harbourworks.example"] }}'
+      hubspot_account: '{{ "12345678" }}'
+  - name: deal
+    hubspot: { action: get_deal, credential: hubspot, deal_id: "{{ id }}", properties: "dealname,amount,deal_currency_code,closedate,hubspot_owner_id" }
+    retry: { attempts: 3, wait: 30s }
+  - name: owners
+    hubspot: { action: list_owners, credential: hubspot }
+    retry: { attempts: 3, wait: 30s }
+  - name: people
+    set:
+      owner: '{{ Coalesce(First(Filter(Coalesce(steps.owners, []), id = steps.deal.properties.hubspot_owner_id)).email, "") }}'
+      link: '{{ "https://app.hubspot.com/contacts/" & steps.settings.hubspot_account & "/deal/" & id }}'
+  - name: space
+    google_chat:
+      action: setup_space
+      credential: googlechat
+      name: '{{ Left("Client: " & Coalesce(steps.deal.properties.dealname, properties.dealname), 128) }}'
+      members: '{{ Distinct(Filter(Flatten([ForAll(steps.settings.team As t, Lower(Trim(t))), If(IsBlank(steps.people.owner), [], [Lower(steps.people.owner)])]), Not(IsBlank(Value)))) }}'
+      description: '{{ Left("The account team for " & Coalesce(steps.deal.properties.dealname, properties.dealname), 150) }}'
+      key: '{{ "hubspot-deal-" & id }}'
+    retry: { attempts: 3, wait: 30s }
+  - name: welcome
+    google_chat:
+      action: send
+      credential: googlechat
+      space: "{{ steps.space.name }}"
+      text: >-
+        {{ "*Won:* " & Coalesce(steps.deal.properties.dealname, properties.dealname) & " - " &
+        Text(Value(Coalesce(steps.deal.properties.amount, properties.amount, "0")), "#,##0") & " " & Coalesce(steps.deal.properties.deal_currency_code, properties.deal_currency_code, "") &
+        ", closed " & Left(Coalesce(steps.deal.properties.closedate, properties.closedate, ""), 10) & Char(10) &
+        "This space is the account team's for this client: onboarding, questions and handovers here." & Char(10) & steps.people.link }}
+    retry: { attempts: 3, wait: 30s }
+  - name: noted
+    hubspot:
+      action: add_note
+      credential: hubspot
+      deal_id: "{{ id }}"
+      body: '{{ "The account team talks about this client in Google Chat: " & steps.space.url }}'
+    retry: { attempts: 3, wait: 30s }
+    on_error: continue

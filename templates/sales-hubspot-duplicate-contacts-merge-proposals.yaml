@@ -1,0 +1,106 @@
+format: 2
+name: Find likely duplicate HubSpot contacts each week and merge the ones a person ticks
+description: >-
+  Every Monday the contacts added to HubSpot in the last week are checked against everyone with the same first and
+  last name. A pair is proposed when something else agrees too - the company, the phone number, the email's domain
+  or the part before the @ - or marked "same name only" when nothing does. The older contact is the one kept. You get
+  an email with the proposals and a form to tick the merges you want; only those are made, and the rest are left as
+  they are. A merge cannot be undone, so nothing is merged without a tick. Needs: a HubSpot private app's token called
+  hubspot (crm.objects.contacts read and write) and a Gmail sign-in called gmail.
+category: Sales
+trigger:
+  schedule: { every: week, on: [monday], at: "08:00", timezone: America/New_York }
+# What a test runs on: an event as this trigger gives it.
+sample:
+  scheduled_at: "2026-11-30T13:00:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own.
+      send_to: '{{ "crm.admin@example.com" }}'
+      since: '{{ format_time(add_time(scheduled_at, -7, "days"), "%Y-%m-%dT%H:%M:%SZ") }}'
+  - name: new
+    hubspot:
+      action: search_contacts
+      credential: hubspot
+      # HubSpot compares times in milliseconds.
+      filters: '{{ [ { propertyName: "createdate", operator: "GTE", value: Text(to_unix(steps.settings.since) * 1000) } ] }}'
+    retry: { attempts: 3, wait: 1m }
+  - name: matches
+    for_each:
+      items: '{{ FirstN(Filter(Coalesce(steps.new, []), And(Not(IsBlank(properties.firstname)), Not(IsBlank(properties.lastname)))), 150) }}'
+      steps:
+        - name: same_name
+          hubspot:
+            action: search_contacts
+            credential: hubspot
+            filters: >-
+              {{ [ { propertyName: "firstname", operator: "EQ", value: Trim(item.properties.firstname) },
+                   { propertyName: "lastname", operator: "EQ", value: Trim(item.properties.lastname) } ] }}
+          retry: { attempts: 3, wait: 30s }
+        - name: pair
+          set:
+            contact: "{{ item }}"
+            others: "{{ Filter(Coalesce(steps.same_name, []), id <> item.id) }}"
+  # A pair needs the same name and one more thing that agrees; the older contact is kept.
+  - name: proposals
+    javascript: |
+      const personal = /^(gmail|googlemail|outlook|hotmail|live|yahoo|icloud|me|aol|proton|protonmail|gmx|web)\./;
+      const low = (s) => String(s || "").trim().toLowerCase();
+      const digits = (s) => String(s || "").replace(/\D/g, "").slice(-9);
+      const firm = (s) => low(s).replace(/[.,]/g, "").replace(/\s+(inc|llc|ltd|gmbh|ag|ab|as|oy|aps|sa|sas|sarl|srl|spa|bv|nv|plc|co|corp|limited|pty|pvt|kk)$/, "");
+      const show = (c) => {
+        const q = c.properties || {};
+        return ("#" + c.id + " " + (q.firstname || "") + " " + (q.lastname || "")).trim() + (q.email ? " <" + q.email + ">" : "") +
+          (q.company ? ", " + q.company : "") + (" (added " + String(q.createdate || "").slice(0, 10) + ")");
+      };
+      const seen = new Set();
+      const out = [];
+      for (const r of steps.matches || []) {
+        const a = r.pair.contact;
+        for (const b of r.pair.others || []) {
+          const key = [a.id, b.id].sort().join("-");
+          if (seen.has(key)) continue;
+          seen.add(key);
+          const pa = a.properties || {}, pb = b.properties || {};
+          const [ua, da] = low(pa.email).split("@"), [ub, db] = low(pb.email).split("@");
+          const why = [];
+          if (firm(pa.company) && firm(pa.company) === firm(pb.company)) why.push("same company");
+          if (digits(pa.phone).length >= 7 && digits(pa.phone) === digits(pb.phone)) why.push("same phone");
+          if (da && da === db && !personal.test(da)) why.push("same email domain");
+          if (ua && ua === ub && da !== db) why.push("same name before the @");
+          const [keep, merge] = String(pa.createdate || "") <= String(pb.createdate || "") ? [a, b] : [b, a];
+          const label = "Keep " + show(keep) + " - merge " + show(merge) + " into it: same name" + (why.length ? ", " + why.join(", ") : " only");
+          out.push({ keep_id: keep.id, merge_id: merge.id, strong: why.length > 0, label: label.slice(0, 300) });
+        }
+      }
+      out.sort((x, y) => Number(y.strong) - Number(x.strong));
+      return out.slice(0, 40);
+  - where: "{{ CountRows(steps.proposals) > 0 }}"
+  - name: tell
+    gmail:
+      action: send_email
+      credential: gmail
+      to: "{{ steps.settings.send_to }}"
+      subject: '{{ CountRows(steps.proposals) & " possible duplicate contacts in HubSpot this week" }}'
+      text: >-
+        {{ "Contacts added since " & Left(steps.settings.since, 10) & " that share a name with another:" & Char(10) & Char(10) &
+           Concat(steps.proposals, "- " & label, Char(10)) & Char(10) & Char(10) &
+           "Tick the merges to make here (nothing is merged otherwise; a merge cannot be undone): " & links.pick }}
+    retry: { attempts: 3, wait: 30s }
+  - name: pick
+    form:
+      title: Merge duplicate contacts in HubSpot
+      description: Each ticked line merges the second contact into the first. A merge cannot be undone.
+      fields:
+        - { name: merge, label: Merge these, type: checkbox, options: "{{ ForAll(steps.proposals, label) }}" }
+      timeout: 7d
+      on_timeout: continue
+  - name: merged
+    for_each:
+      items: '{{ Filter(steps.proposals, And(Not(steps.pick.timed_out), label in Coalesce(steps.pick.merge, []))) }}'
+      steps:
+        - name: merge
+          hubspot: { action: merge_contacts, credential: hubspot, keep_id: "{{ item.keep_id }}", merge_id: "{{ item.merge_id }}" }
+          # One already merged, or deleted since, does not stop the others.
+          on_error: continue

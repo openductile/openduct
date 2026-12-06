@@ -1,0 +1,67 @@
+format: 2
+name: New Zillow buyer leads sent to the agent who covers the area
+description: >-
+  Zillow sends its leads into Follow Up Boss through its own connection; this workflow takes each new one from there
+  within minutes and gives it to the agent who covers the area: the zip code of the home the lead asked about (or, when
+  none, of the lead's own address) is looked up in your list of agents by zip code, the lead is assigned to that agent
+  in Follow Up Boss and the agent gets a task to call within the hour. A zip code nobody covers goes to the next agent
+  in turn. Leads that already have an agent, and leads from other sources, are left as they are (change the source to
+  route Realtor.com or your website's leads the same way). Nothing is sent to a model. Needs: a Follow Up Boss
+  credential called follow_up_boss.
+category: Sales
+trigger:
+  follow_up_boss: { when: new_person, credential: follow_up_boss, source: Zillow }
+# What a test runs on: a person as Follow Up Boss's API gives one.
+sample:
+  id: 16044
+  created: "2026-12-04T15:20:00Z"
+  name: Bo Lind
+  firstName: Bo
+  lastName: Lind
+  stage: Lead
+  source: Zillow
+  price: 405000
+  assignedUserId: 0
+  tags: [Buyer]
+  addresses: []
+  phones: [{ value: "+15550104455", type: mobile, isPrimary: 1 }]
+steps:
+  - name: settings
+    set:
+      # Change these to your own.
+      # Each agent's Follow Up Boss user id and the zip codes they cover.
+      agent_by_zip: >-
+        {{ [{ user_id: 3, name: "Sam", zips: ["62704", "62707"] },
+            { user_id: 4, name: "Kim", zips: ["62702", "62703"] }] }}
+      # Who shares the leads from zip codes nobody covers.
+      rotation: '{{ [{ user_id: 3, name: "Sam" }, { user_id: 4, name: "Kim" }, { user_id: 9, name: "Dee" }] }}'
+      # How long the agent has to call, in minutes.
+      call_within: "{{ 60 }}"
+  - where: '{{ And(Coalesce(stage, "Lead") = "Lead", Coalesce(assignedUserId, 0) = 0) }}'
+  - name: asked
+    follow_up_boss: { action: find_events, credential: follow_up_boss, person_id: "{{ id }}", has_property: true }
+    retry: { attempts: 3, wait: 30s }
+    on_error: continue
+  - name: area
+    set:
+      zip: >-
+        {{ Left(regex_replace(Coalesce(First(Sort(Filter(Coalesce(steps.asked, []) As e, Not(IsBlank(e.property))), created, "desc")).property.code,
+        First(Coalesce(addresses, [])).code, ""), "[^0-9]", ""), 5) }}
+  - name: route
+    set:
+      agent: >-
+        {{ Coalesce(First(Filter(steps.settings.agent_by_zip As a, And(Not(IsBlank(steps.area.zip)), steps.area.zip in a.zips))),
+        Index(steps.settings.rotation, Mod(id, CountRows(steps.settings.rotation)) + 1)) }}
+  - name: assigned
+    follow_up_boss: { action: update_person, credential: follow_up_boss, person_id: "{{ id }}", assigned_user_id: "{{ steps.route.agent.user_id }}" }
+    retry: { attempts: 3, wait: 30s }
+  - name: task
+    follow_up_boss:
+      action: create_task
+      credential: follow_up_boss
+      person_id: "{{ id }}"
+      assigned_user_id: "{{ steps.route.agent.user_id }}"
+      name: '{{ "Call " & Coalesce(firstName, "the new lead") & " - new Zillow lead" & If(IsBlank(steps.area.zip), "", " in " & steps.area.zip) }}'
+      type: Call
+      due_date_time: '{{ format_time(add_time(Now(), steps.settings.call_within, "minutes"), "%Y-%m-%dT%H:%M:%SZ") }}'
+    retry: { attempts: 3, wait: 30s }

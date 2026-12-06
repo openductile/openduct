@@ -1,3 +1,4 @@
+format: 2
 name: Answer help e-mails from your own documents, with sources
 description: >-
   Each new e-mail to your help address in Gmail is read in full, and its question answered from your own documents -
@@ -29,8 +30,8 @@ sample:
 steps:
   # No answering machines, and no answering ourselves.
   - where: >-
-      !value.from.lowerAscii().contains('no-reply') && !value.from.lowerAscii().contains('noreply')
-      && !value.from.lowerAscii().contains('mailer-daemon')
+      {{ And(Not(contains(Lower(value.from), "no-reply")), Not(contains(Lower(value.from), "noreply")),
+      Not(contains(Lower(value.from), "mailer-daemon"))) }}
   - name: body
     python: |
       import base64, re
@@ -63,11 +64,13 @@ steps:
       max_tokens: 500
   - name: sure
     set:
-      yes: "steps.answer.answered && size(steps.answer.cited) > 0 && !steps.answer.text.contains('NOT COVERED')"
-      sources: "steps.answer.sources.filter(s, s.cited).map(s, '- ' + s.source).join('\\n')"
+      yes: >-
+        {{ And(steps.answer.answered, Len(steps.answer.cited) > 0, Not(contains(steps.answer.text, "NOT COVERED"))) }}
+      sources: >-
+        {{ Concat(ForAll(Filter(steps.answer.sources As s, s.cited) As s, "- " & s.source), Value, Char(10)) }}
   - name: send
     if:
-      when: steps.sure.yes
+      when: '{{ steps.sure.yes }}'
       then:
         - name: reply
           gmail:
@@ -75,7 +78,7 @@ steps:
             credential: gmail
             to: "{{ value.from }}"
             subject: "Re: {{ value.subject }}"
-            text: "{{ regex.replace(steps.answer.text, ' ?\\\\[[0-9, ]+\\\\]', '') }}\n\nThis answer comes from:\n{{ steps.sure.sources }}\n\nIf it does not help, just reply and a person will answer.\nThe team at Example Home"
+            text: "{{ RegexReplace(steps.answer.text, \" ?\\[[0-9, ]+\\]\", \"\") }}\n\nThis answer comes from:\n{{ steps.sure.sources }}\n\nIf it does not help, just reply and a person will answer.\nThe team at Example Home"
           retry: { attempts: 3, wait: 30s }
       else:
         - name: to_team
@@ -84,5 +87,5 @@ steps:
             credential: gmail
             to: team@example.com
             subject: "Needs a person: {{ value.subject }}"
-            text: "{{ value.from }} wrote:\n\n{{ steps.body.text }}\n\nOur documents did not answer it with confidence. Closest passages:\n{{ steps.answer.sources.map(s, '- ' + s.source + ' (' + string(s.score) + ')').join('\\n') }}"
+            text: "{{ value.from }} wrote:\n\n{{ steps.body.text }}\n\nOur documents did not answer it with confidence. Closest passages:\n{{ Concat(ForAll(steps.answer.sources As s, ((((\"- \" & s.source) & \" (\") & Text(s.score)) & \")\")), Value, Char(10)) }}"
           retry: { attempts: 3, wait: 30s }

@@ -1,0 +1,107 @@
+format: 2
+name: One address for all your shop's webhooks, sorted by who sent them
+description: >-
+  Stripe, Shopify and WooCommerce all send their events to this one address. Each delivery is answered at once,
+  sorted by who sent it - read from the headers each of them adds - and kept in one table of your PostgreSQL
+  database with its sender, its kind (payment_intent.succeeded, orders/paid, order.updated...), the order or payment
+  it is about, and the whole event, once each even when it is sent again. Your other workflows and reports read
+  that table instead of each needing an address of its own. A Stripe event is looked up in Stripe to confirm it is
+  real, a Shopify one must come from your shop, a WooCommerce one from your site; anything else is kept but marked
+  as not trusted, for a look. The address's token keeps strangers out (add it to each address you give the apps, as
+  ?token=...). Nothing is sent to a model. Needs: a Stripe credential called stripe (a restricted key that reads
+  events is enough), and a PostgreSQL credential called db (the table below).
+category: E-commerce
+trigger:
+  webhook: { token: "change-me-to-a-long-random-token" }
+# What a test runs on: a Stripe event as Stripe posts it. The table, once:
+#   CREATE TABLE shop_webhooks (source text, kind text, delivery_id text, object_id text, trusted boolean,
+#     note text, payload jsonb, received_at timestamptz DEFAULT now(), PRIMARY KEY (source, delivery_id));
+sample:
+  id: evt_1QxExampleA1b2C3d4
+  object: event
+  type: payment_intent.succeeded
+  created: 1796461200
+  livemode: false
+  data:
+    object: { id: pi_3QxExampleE5f6G7h8, object: payment_intent, amount: 4500, currency: eur, status: succeeded }
+steps:
+  - name: settings
+    set:
+      # Change these to your own: your Shopify shop's address and your WooCommerce site, as they send them.
+      shopify_shop: '{{ "harbour-home.myshopify.com" }}'
+      woocommerce_site: '{{ "https://shop.harbourhome.example" }}'
+  # Who sent it: each adds headers of its own (a Stripe event also says so in its body).
+  - name: who
+    set:
+      source: >-
+        {{ If(Or(Not(IsBlank(trigger.headers.'stripe-signature')), And(object = "event", StartsWith(Text(id), "evt_"))), "stripe",
+        If(Not(IsBlank(trigger.headers.'x-shopify-topic')), "shopify",
+        If(Not(IsBlank(trigger.headers.'x-wc-webhook-topic')), "woocommerce", "unknown"))) }}
+  - name: event
+    set:
+      kind: >-
+        {{ Switch(steps.who.source, "stripe", Text(type), "shopify", trigger.headers.'x-shopify-topic',
+        "woocommerce", trigger.headers.'x-wc-webhook-topic', "") }}
+      delivery: >-
+        {{ Switch(steps.who.source, "stripe", Text(id),
+        "shopify", Coalesce(trigger.headers.'x-shopify-webhook-id', trigger.headers.'x-shopify-event-id', sha256(to_json(value))),
+        "woocommerce", Coalesce(trigger.headers.'x-wc-webhook-delivery-id', sha256(to_json(value))),
+        sha256(to_json(value))) }}
+      object_id: '{{ If(steps.who.source = "stripe", Text(data.object.id), Text(id)) }}'
+  - name: checked
+    switch:
+      cases:
+        - label: stripe
+          when: '{{ steps.who.source = "stripe" }}'
+          steps:
+            - name: in_stripe
+              stripe: { action: get_event, credential: stripe, event_id: "{{ id }}" }
+              retry: { attempts: 3, wait: 30s }
+              on_error: continue
+            - name: stripe_says
+              set:
+                trusted: "{{ And(steps.in_stripe.id = id, steps.in_stripe.type = type) }}"
+                note: '{{ If(And(steps.in_stripe.id = id, steps.in_stripe.type = type), "confirmed in Stripe", "Stripe does not know this event") }}'
+        - label: shopify
+          when: '{{ steps.who.source = "shopify" }}'
+          steps:
+            - name: shopify_says
+              set:
+                trusted: >-
+                  {{ And(Not(IsBlank(trigger.headers.'x-shopify-shop-domain')), Lower(trigger.headers.'x-shopify-shop-domain') = Lower(steps.settings.shopify_shop)) }}
+                note: '{{ "from " & Coalesce(trigger.headers.''x-shopify-shop-domain'', "no shop") }}'
+        - label: woocommerce
+          when: '{{ steps.who.source = "woocommerce" }}'
+          steps:
+            - name: woocommerce_says
+              set:
+                trusted: >-
+                  {{ And(Not(IsBlank(trigger.headers.'x-wc-webhook-source')), StartsWith(Lower(trigger.headers.'x-wc-webhook-source'), Lower(steps.settings.woocommerce_site))) }}
+                note: '{{ "from " & Coalesce(trigger.headers.''x-wc-webhook-source'', "no site") }}'
+      default:
+        - name: unknown_says
+          set:
+            trusted: "{{ false }}"
+            note: '{{ "no sender recognised" }}'
+  - name: verdict
+    set:
+      trusted: >-
+        {{ Coalesce(steps.stripe_says.trusted, steps.shopify_says.trusted, steps.woocommerce_says.trusted, false) }}
+      note: >-
+        {{ Coalesce(steps.stripe_says.note, steps.shopify_says.note, steps.woocommerce_says.note, steps.unknown_says.note) }}
+  - name: kept
+    postgres:
+      credential: db
+      sql: >-
+        INSERT INTO shop_webhooks (source, kind, delivery_id, object_id, trusted, note, payload)
+        VALUES (:source, :kind, :delivery, :object_id, :trusted, :note, :payload::jsonb)
+        ON CONFLICT (source, delivery_id) DO NOTHING
+      params:
+        source: "{{ steps.who.source }}"
+        kind: "{{ steps.event.kind }}"
+        delivery: "{{ steps.event.delivery }}"
+        object_id: "{{ steps.event.object_id }}"
+        trusted: "{{ steps.verdict.trusted }}"
+        note: "{{ steps.verdict.note }}"
+        payload: "{{ to_json(value) }}"
+    retry: { attempts: 5, wait: 30s }

@@ -1,0 +1,108 @@
+format: 2
+name: Open a change request in Jira when NetBox IP addresses or prefixes change
+description: >-
+  When an IP address or a prefix is added, assigned, changed or released in NetBox, a change request is opened in
+  Jira for the firewall team, with what it was and what it is now - field by field - who made the change in
+  NetBox, when, and a link to it there. Rules that allow or block traffic by address then follow the address plan
+  instead of finding out from an outage. Only the fields that matter to the firewall team are compared (status, the
+  address or prefix, its VRF, tenant, role, DNS name and what it is assigned to); a change to a description alone
+  opens nothing. Nothing is sent to a model. Needs: a Jira credential called jira, and a NetBox event rule on IPAM >
+  IP address and IPAM > Prefix (created, updated, deleted) whose webhook calls this workflow's address with the
+  header "Authorization: Bearer <this workflow's token>".
+category: Engineering
+trigger:
+  webhook: { token: "" }
+# What a test runs on: NetBox's own webhook body for an address made active and assigned to an interface.
+sample:
+  event: updated
+  timestamp: "2026-12-04T09:12:41.503186+00:00"
+  object_type: ipam.ipaddress
+  data:
+    id: 412
+    url: /api/ipam/ip-addresses/412/
+    display_url: /ipam/ip-addresses/412/
+    display: 10.20.4.17/24
+    address: 10.20.4.17/24
+    vrf: { id: 2, name: prod, display: prod }
+    tenant: { id: 5, name: Payments, display: Payments }
+    status: { value: active, label: Active }
+    role: null
+    assigned_object_type: dcim.interface
+    assigned_object: { id: 1881, name: eth0, display: eth0, device: { id: 77, name: pay-api-03, display: pay-api-03 } }
+    dns_name: pay-api-03.prod.example.com
+    description: Payments API, third node
+  request:
+    id: 17af32f0-852a-46ca-a7d4-33ecd0c13de6
+    method: POST
+    path: /ipam/ip-addresses/412/edit/
+    user: bo.network
+  snapshots:
+    prechange:
+      address: 10.20.4.17/24
+      vrf: 2
+      tenant: 5
+      status: reserved
+      role: ""
+      assigned_object_type: null
+      assigned_object_id: null
+      dns_name: ""
+      description: Kept for the third payments node
+    postchange:
+      address: 10.20.4.17/24
+      vrf: 2
+      tenant: 5
+      status: active
+      role: ""
+      assigned_object_type: 7
+      assigned_object_id: 1881
+      dns_name: pay-api-03.prod.example.com
+      description: Payments API, third node
+  object_change_ids: [9031]
+steps:
+  - name: settings
+    set:
+      # Change these to your own.
+      netbox_url: '{{ "https://netbox.example.com" }}'
+      project: '{{ "FW" }}'
+      issue_type: '{{ "Task" }}'
+      labels: '{{ ["netbox", "firewall-change"] }}'
+      # The fields that matter to the firewall team.
+      watched: >-
+        {{ ["address", "prefix", "status", "vrf", "tenant", "role", "dns_name", "assigned_object_type",
+        "assigned_object_id", "scope_type", "scope_id", "vlan"] }}
+  - where: '{{ value.object_type in ["ipam.ipaddress", "ipam.prefix"] }}'
+  - name: change
+    set:
+      thing: '{{ Coalesce(data.address, data.prefix, snapshots.prechange.address, snapshots.prechange.prefix, data.display) }}'
+      kind: '{{ If(value.object_type = "ipam.prefix", "Prefix", "IP address") }}'
+      before: "{{ Coalesce(snapshots.prechange, {}) }}"
+      after: "{{ Coalesce(snapshots.postchange, {}) }}"
+  - name: diff
+    set:
+      fields: >-
+        {{ Filter(steps.settings.watched As f, to_json(get(steps.change.before, f)) <> to_json(get(steps.change.after, f))) }}
+      status: >-
+        {{ steps.change.thing & ": " & Switch(value.event, "created", "new", "deleted", Coalesce(steps.change.before.status, "") & " -> released",
+        Coalesce(steps.change.before.status, "new") & " -> " & Coalesce(steps.change.after.status, "")) }}
+  # A change to a description or a comment alone opens nothing.
+  - where: '{{ Or(value.event <> "updated", CountRows(steps.diff.fields) > 0) }}'
+  - name: request
+    jira:
+      action: open_issue
+      credential: jira
+      project: "{{ steps.settings.project }}"
+      issue_type: "{{ steps.settings.issue_type }}"
+      labels: "{{ steps.settings.labels }}"
+      summary: '{{ Left(steps.change.kind & " " & steps.diff.status, 250) }}'
+      description: >-
+        {{ steps.change.kind & " " & steps.change.thing & " was " & value.event & " in NetBox by " & Coalesce(request.user, "an unknown user") &
+        " at " & timestamp & "." & Char(10) & Char(10) &
+        If(CountRows(steps.diff.fields) = 0, "No field the firewall team watches is different.",
+        Concat(steps.diff.fields, Value & ": " & If(IsBlank(get(steps.change.before, Value)), "(none)", to_text(get(steps.change.before, Value))) &
+        " -> " & If(IsBlank(get(steps.change.after, Value)), "(none)", to_text(get(steps.change.after, Value))), Char(10))) &
+        Char(10) & Char(10) &
+        If(IsBlank(data.assigned_object.device.name), "", "Assigned to: " & data.assigned_object.device.name & " " & data.assigned_object.name & Char(10)) &
+        If(IsBlank(data.tenant.name), "", "Tenant: " & data.tenant.name & Char(10)) &
+        If(IsBlank(data.vrf.name), "", "VRF: " & data.vrf.name & Char(10)) &
+        If(IsBlank(data.display_url), "", "In NetBox: " & steps.settings.netbox_url & data.display_url) }}
+    retry: { attempts: 3, wait: 30s }

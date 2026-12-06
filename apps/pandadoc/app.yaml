@@ -1,0 +1,81 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# PandaDoc: written by hand from PandaDoc's API reference, https://developers.pandadoc.com/ (read 2026-12-04): API Key
+# Authentication (Authorization: API-Key), Create Document (from a template: template_uuid, recipients, tokens,
+# pricing_tables with data_merge, metadata, tags), Get Document Details, Search Catalog Items (v2), and the
+# {type, detail} refusals.
+format: 2
+app: pandadoc
+name: PandaDoc
+category: documents
+description: "Quotes and proposals in PandaDoc: drafted from a template with their prices, read back once signed, and the product catalogue searched."
+docs: https://developers.pandadoc.com/reference/
+hosts: [api.pandadoc.com]
+base_url: https://api.pandadoc.com/public
+sign_in:
+  - id: pandadoc
+    label: An API key
+    fields:
+      - { name: api_key, label: "The API key (Dev Center → Configuration; a Production key for real documents)", secret: true }
+    headers: { Authorization: "API-Key {{ credential.api_key }}" }
+# PandaDoc says what is wrong in detail: a sentence, or the fields with what is wrong with each.
+error: >-
+  status < 400 ? null
+  : (has(value.detail)
+    ? (type(value.detail) == map
+      ? value.detail.map(k, k + ': ' + (type(value.detail[k]) == list ? value.detail[k].map(x, string(x)).join(' ') : string(value.detail[k]))).join('; ')
+      : string(value.detail))
+    : (has(value.type) ? value.type : null))
+actions:
+  create_document:
+    label: Draft a document from a template
+    description: >-
+      A new document from a PandaDoc template, kept as a draft to look over and send: its recipients by role, its
+      variables (tokens, such as Client.Company), its pricing tables' rows and its metadata. PandaDoc finishes making
+      it a few seconds later.
+    write: true
+    method: POST
+    path: /v1/documents
+    inputs:
+      - { name: template_uuid, label: "The template's id (from its address in PandaDoc)", required: true }
+      - { name: name, label: "The document's name" }
+      - { name: recipients, label: "Recipients: each with email, first_name, last_name and the template's role", kind: list, required: true }
+      - { name: tokens, label: "Variables: each with name and value", kind: list }
+      - { name: pricing_tables, label: "Pricing tables: each with name, data_merge, options and sections of rows", kind: list }
+      - { name: metadata, label: "Your own keys and values, kept on the document", kind: record }
+      - { name: tags, label: Tags, kind: list }
+      - { name: owner_email, label: "The workspace member who owns it (their email); the key's user when not given" }
+    send:
+      template_uuid: "{{ input.template_uuid }}"
+      name: "{{ input.name }}"
+      recipients: "{{ input.recipients }}"
+      tokens: "{{ input.tokens }}"
+      pricing_tables: "{{ input.pricing_tables }}"
+      metadata: "{{ input.metadata }}"
+      tags: "{{ input.tags }}"
+      owner: '{{ If(IsBlank(input.owner_email), Blank(), { email: input.owner_email }) }}'
+    output: { id: text, name: text, status: text, date_created: text }
+  get_document:
+    label: Get a document's details
+    description: >-
+      Everything about one document: its status (document.draft, document.sent, document.completed ...), recipients,
+      variables, fields, pricing, grand total, metadata and dates.
+    method: GET
+    path: "/v1/documents/{{ input.document_id }}/details"
+    inputs:
+      - { name: document_id, label: "The document's id", required: true }
+    output: { id: text, name: text, status: text, date_created: text, date_completed: text, grand_total: record, tokens: list, metadata: record, recipients: list, template: record }
+  search_catalog:
+    label: Search the product catalogue
+    description: "Items of the product catalogue - title, SKU, price, currency, description - matching words in their title, SKU, description or category; every item when no words are given."
+    method: GET
+    path: /v2/product-catalog/items/search
+    inputs:
+      - { name: query, label: "Words to look for (all items when blank)" }
+    query:
+      query: "{{ input.query }}"
+      per_page: "100"
+    items: value.items
+    next: "value.has_more_items ? {'page': string((page == null ? 1 : int(page.page)) + 1)} : null"
+    max_pages: 10
+    output: { uuid: text, title: text, sku: text, price: number, currency: text, description: text, category_name: text, type: text }

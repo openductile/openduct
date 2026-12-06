@@ -1,0 +1,63 @@
+format: 2
+name: Addresses CrowdSec bans, blocked at Cloudflare too, for as long as the ban lasts
+description: >-
+  When your own CrowdSec bans an address - someone guessing passwords, probing your site - Cloudflare blocks it too,
+  across your whole account, so it is stopped before it reaches any of your sites, not only the server that caught
+  it. Each block carries a note saying which scenario caught it and until when, and is taken away again when the ban
+  ends, so nobody stays blocked for good by mistake. Captchas and other kinds of decision, and ranges Cloudflare
+  cannot block (only /16 and /24 for IPv4, /32, /48 and /64 for IPv6), are left to CrowdSec. Nothing is sent to a
+  model. Needs: a CrowdSec credential called crowdsec (its alert trigger, with the HTTP notification plugin pointed at
+  the workflow), and a Cloudflare credential called cloudflare (a token with Account Firewall Access Rules Edit, and
+  the account's id).
+category: Engineering
+trigger:
+  crowdsec: { when: alert, credential: crowdsec }
+# What a test runs on: an alert as the trigger gives it.
+sample:
+  scenario: crowdsecurity/ssh-bf
+  message: "Ip 198.51.100.23 performed 'crowdsecurity/ssh-bf' (6 events over 3.2s) at 2026-12-04 10:00:03 +0000 UTC"
+  events_count: 6
+  start_at: "2026-12-04T10:00:00Z"
+  stop_at: "2026-12-04T10:00:03Z"
+  simulated: false
+  source: { scope: Ip, value: 198.51.100.23, ip: 198.51.100.23, range: 198.51.100.0/24, cn: NL, as_name: EXAMPLE-NET }
+  decisions:
+    - { duration: "4h", origin: crowdsec, scenario: crowdsecurity/ssh-bf, scope: Ip, type: ban, value: 198.51.100.23 }
+steps:
+  - name: bans
+    set:
+      # Bans of an address, or of a range Cloudflare can block; how long each lasts, in seconds, from CrowdSec's
+      # duration (such as 3h59m30s).
+      list: >-
+        {{ ForAll(Filter(Coalesce(decisions, []), And(Lower(type) = "ban", Coalesce(simulated, false) = false,
+        Or(Lower(scope) = "ip", And(Lower(scope) = "range", IsMatch(value, ".*/(16|24|32|48|64)$"))))) As d,
+        { value: d.value, scenario: Coalesce(d.scenario, scenario),
+        seconds: Value(Coalesce(regex_extract(d.duration, "([0-9]+)h", 1), "0")) * 3600 + Value(Coalesce(regex_extract(d.duration, "([0-9]+)m(?:[0-9]|$)", 1), "0")) * 60 +
+        Value(Coalesce(regex_extract(d.duration, "([0-9.]+)s$", 1), "0")) }) }}
+  - where: '{{ CountRows(steps.bans.list) > 0 }}'
+  - name: each
+    for_each:
+      items: "{{ steps.bans.list }}"
+      steps:
+        - name: ends
+          set:
+            at: '{{ format_time(add_time(Now(), Max(60, Round(item.seconds, 0)), "seconds"), "%Y-%m-%dT%H:%M:%SZ") }}'
+        - name: blocked
+          cloudflare:
+            action: block_address
+            credential: cloudflare
+            value: "{{ item.value }}"
+            mode: block
+            notes: '{{ Left("crowdsec " & item.scenario & " until " & steps.ends.at, 500) }}'
+          # Cloudflare refuses an address it already has a rule for: that rule stays as it is.
+          on_error: continue
+          retry: { attempts: 3, wait: 30s }
+        - name: lasts
+          if:
+            when: '{{ And(IsBlank(steps.blocked.error), Not(IsBlank(steps.blocked.id))) }}'
+            then:
+              - name: until_the_ban_ends
+                wait: { until: "{{ steps.ends.at }}" }
+              - name: unblocked
+                cloudflare: { action: delete_access_rule, credential: cloudflare, rule_id: "{{ steps.blocked.id }}" }
+                retry: { attempts: 5, wait: 5m }

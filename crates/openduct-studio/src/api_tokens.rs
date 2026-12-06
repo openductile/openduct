@@ -261,6 +261,19 @@ fn people_only(path: &str) -> bool {
 
 /// A request made with an API token, checked: `None` when it carries none (a session's, then), else who it acts as
 /// in the token's workspace, or why it is refused.
+/// The token a request carries, for the audit log: what names it and its maker, and its workspace. Nothing is
+/// counted or refused here - whether the request may be made is `access`'s to say, and its answer is in the entry.
+pub(crate) async fn named(state: &State, call: &Call) -> Option<(serde_json::Value, String)> {
+    let given = bearer(call).filter(|g| well_formed(g))?;
+    let token = state.cicd.tokens.table.get(&hash(given)).await?;
+    Some((
+        serde_json::json!({
+            "kind": "token", "id": token.id, "name": token.name, "hint": token.hint, "made_by": token.by_email,
+        }),
+        token.workspace,
+    ))
+}
+
 pub(crate) async fn access(state: &State, call: &Call, need: Role) -> Option<Result<Access, Answer>> {
     let given = bearer(call)?;
     Some(checked(state, call, given, need).await)

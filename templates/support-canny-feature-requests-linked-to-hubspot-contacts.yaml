@@ -1,0 +1,112 @@
+format: 2
+name: Link each Canny feature request to the HubSpot contact who asked for it
+description: >-
+  Each time a customer posts a feature request on your Canny board, or votes for one, the request is noted on their
+  contact in HubSpot - "Asked for in Canny: Export invoices as CSV (open, 3 votes)" with a link to the post - so
+  whoever talks to the customer next sees what they are waiting for, and sales can see which requests matter to
+  which accounts. The person is matched by their email address, written the same way on both sides. Each person is
+  noted once per request: the vote Canny adds for a post's own author makes no second note. People who are not in
+  HubSpot yet are passed over, or added as contacts when you turn that on. The post is read back from Canny before
+  anything is written. Nothing is sent to a model. Needs: a Canny credential called canny (its secret API key, and a
+  webhook token, with Canny's webhook pointed at this workflow's address followed by ?token= and that token), a
+  HubSpot credential called hubspot, and a data table called canny_requests_linked (key, post_id, email, contact_id,
+  linked_at).
+category: Support
+trigger:
+  canny: { when: event, credential: canny, events: "post.created,vote.created" }
+# What a test runs on: an event as Canny's webhook sends it.
+sample:
+  created: '2026-12-04T08:40:01.000Z'
+  object:
+    id: 6a2889c586d7b8843bf4cf05
+    author:
+      id: 6a2889c586d7b8843bf4cf07
+      created: '2026-10-02T09:00:00.000Z'
+      email: ana@client.example
+      isAdmin: false
+      name: Ana Lind
+      url: https://shop-example.canny.io/admin/users/ana-lind
+      userID: cust-1042
+    board:
+      id: 6a2889c586d7b8843bf4cf01
+      created: '2026-01-10T08:00:00.000Z'
+      name: Feature Requests
+      postCount: 87
+      url: https://shop-example.canny.io/admin/board/feature-requests
+    by: null
+    category: null
+    commentCount: 2
+    created: '2026-12-04T08:40:00.000Z'
+    details: We would like to export invoices as CSV every month.
+    eta: null
+    imageURLs: []
+    owner: null
+    score: 3
+    status: open
+    statusChangedAt: '2026-12-04T08:40:00.000Z'
+    tags:
+    - id: 6a2889c586d7b8843bf4cf10
+      name: Billing
+      postCount: 12
+      url: https://shop-example.canny.io/admin/board/feature-requests?tags=billing
+    title: Export invoices as CSV
+    url: https://shop-example.canny.io/admin/board/feature-requests/p/export-invoices-as-csv
+  objectType: post
+  type: post.created
+steps:
+  - name: settings
+    set:
+      # Change these to your own: only these boards (their names; every board when empty), and whether people not in
+      # HubSpot yet are added as contacts.
+      boards: "{{ [] }}"
+      add_missing: "{{ false }}"
+  - name: event
+    set:
+      post_id: '{{ If(value.objectType = "vote", get(get(value.object, "post", {}), "id", null), value.object.id) }}'
+      person: '{{ If(value.objectType = "vote", get(value.object, "voter", null), value.object.author) }}'
+      asked: '{{ If(value.objectType = "vote", "Voted for", "Asked for") }}'
+  - name: post
+    canny: { action: get_post, credential: canny, post_id: "{{ steps.event.post_id }}" }
+    retry: { attempts: 3, wait: 30s }
+  - name: who
+    set:
+      # The id that ties the two records together.
+      email: '{{ Lower(Trim(Coalesce(steps.event.person.email, ""))) }}'
+      name: '{{ Trim(Coalesce(steps.event.person.name, "")) }}'
+      key: '{{ steps.event.post_id & ":" & Lower(Trim(Coalesce(steps.event.person.email, ""))) }}'
+  - where: '{{ And(Len(steps.who.email) > 3, Or(CountRows(steps.settings.boards) = 0, steps.post.board.name in steps.settings.boards)) }}'
+  - name: linked
+    table: { name: canny_requests_linked, action: get, where: { key: "{{ steps.who.key }}" }, limit: 1 }
+  - where: "{{ CountRows(steps.linked) = 0 }}"
+  - name: found
+    hubspot: { action: find_contact, credential: hubspot, email: "{{ steps.who.email }}" }
+    retry: { attempts: 3, wait: 30s }
+  - name: missing
+    if:
+      when: "{{ And(CountRows(steps.found) = 0, steps.settings.add_missing) }}"
+      then:
+        - name: added
+          hubspot:
+            action: upsert_contact
+            credential: hubspot
+            email: "{{ steps.who.email }}"
+            firstname: '{{ regex_replace(steps.who.name, " .*$", "") }}'
+            lastname: '{{ If(regex_match(steps.who.name, " "), regex_replace(steps.who.name, "^[^ ]+ ", ""), Blank()) }}'
+          retry: { attempts: 3, wait: 30s }
+  - name: contact
+    set:
+      id: "{{ Coalesce(First(steps.found).id, steps.added.id) }}"
+  - where: "{{ Not(IsBlank(steps.contact.id)) }}"
+  - name: note
+    hubspot:
+      action: add_contact_note
+      credential: hubspot
+      contact_id: "{{ steps.contact.id }}"
+      body: >-
+        {{ steps.event.asked & " in Canny: " & steps.post.title & " (" & steps.post.status & ", " & Coalesce(steps.post.score, 0) &
+        If(Coalesce(steps.post.score, 0) = 1, " vote", " votes") & ", board " & steps.post.board.name & ")" & Char(10) & steps.post.url }}
+    retry: { attempts: 3, wait: 30s }
+  - table:
+      name: canny_requests_linked
+      action: insert
+      row: { key: "{{ steps.who.key }}", post_id: "{{ steps.event.post_id }}", email: "{{ steps.who.email }}", contact_id: "{{ steps.contact.id }}", linked_at: "{{ Now() }}" }

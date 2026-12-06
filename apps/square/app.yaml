@@ -1,5 +1,6 @@
 # Copyright 2026 Ductile AI, Inc
 # SPDX-License-Identifier: Apache-2.0
+format: 2
 app: square
 name: Square
 category: payments
@@ -29,6 +30,7 @@ error: value.errors[0].detail
 actions:
   create_customer:
     label: Add a customer
+    description: A new customer in the seller's directory, with an email and, when given, a name and a phone number.
     write: true
     method: POST
     path: /customers
@@ -43,15 +45,142 @@ actions:
       family_name: "{{ input.family_name }}"
       phone_number: "{{ input.phone }}"
     result: value.customer
+    output: { id: text, email_address: text, given_name: text, family_name: text, phone_number: text, created_at: text, updated_at: text }
+  list_catalog:
+    label: List the catalog's items
+    description: >-
+      What you sell (a menu, a price list): each item with its name, description and variations - each variation's
+      id, name and price; every page. Categories, modifiers or taxes instead when asked for.
+    method: GET
+    path: /catalog/list
+    inputs:
+      - { name: types, label: "What, with commas: ITEM (when empty), CATEGORY, MODIFIER_LIST, TAX, DISCOUNT" }
+    query: { types: '{{ If(IsBlank(input.types), "ITEM", input.types) }}' }
+    items: "has(value.objects) ? value.objects : []"
+    next: "has(value.cursor) && value.cursor != '' ? {'cursor': value.cursor} : null"
+    max_pages: 20
+  create_payment_link:
+    label: Create a payment link for a pickup order
+    description: >-
+      An order of catalog items for pickup, priced by Square (with the taxes and discounts set up for them), and a
+      link where the buyer pays for it; once paid, the order shows in your Square orders with who collects it. The same
+      key never makes a second one.
+    write: true
+    method: POST
+    path: /online-checkout/payment-links
+    inputs:
+      - { name: location_id, label: "The location's id", required: true }
+      - { name: lines, label: "The items: a list of { variation_id, quantity, note }", required: true, kind: list }
+      - { name: name, label: "Who collects it", required: true }
+      - { name: phone, label: "Their phone, with the country code (+4915...)" }
+      - { name: note, label: "A note for whoever prepares it" }
+      - { name: ready_in, label: "Minutes it takes to prepare", kind: number }
+      - { name: reference, label: "Your own reference for it" }
+      - { name: idempotency_key, label: "A key of this order's own: the same key never makes a second one", required: true }
+    send:
+      idempotency_key: "{{ input.idempotency_key }}"
+      order:
+        location_id: "{{ input.location_id }}"
+        reference_id: "{{ If(IsBlank(input.reference), Blank(), input.reference) }}"
+        line_items: >-
+          {{ ForAll(input.lines As l, { catalog_object_id: l.variation_id, quantity: Text(l.quantity),
+          note: If(IsBlank(l.note), Blank(), l.note) }) }}
+        fulfillments:
+          - type: PICKUP
+            state: PROPOSED
+            pickup_details:
+              recipient: >-
+                {{ { display_name: input.name, phone_number: If(IsBlank(input.phone), Blank(), input.phone) } }}
+              schedule_type: ASAP
+              prep_time_duration: '{{ If(IsBlank(input.ready_in), Blank(), "PT" & Text(input.ready_in) & "M") }}'
+              note: "{{ If(IsBlank(input.note), Blank(), input.note) }}"
+      pre_populated_data: "{{ If(IsBlank(input.phone), Blank(), { buyer_phone_number: input.phone }) }}"
+    result: >-
+      {'id': value.payment_link.id, 'url': value.payment_link.url, 'order_id': value.payment_link.order_id,
+      'total': has(value.related_resources) && has(value.related_resources.orders) && size(value.related_resources.orders) > 0 ? value.related_resources.orders[0].total_money : null}
+    output: { id: text, url: text, order_id: text, total: record }
   list_payments:
     label: List payments
+    description: >-
+      Payments taken from a time, or between two, at one location or all - each with its amount, tip, total,
+      processing fees, what was refunded, its status and location; every page.
     method: GET
     path: /payments
     inputs:
       - { name: begin_time, label: "From (RFC 3339, such as 2026-11-01T00:00:00Z)" }
-    query: { begin_time: "{{ input.begin_time }}" }
+      - { name: end_time, label: "Before (RFC 3339)" }
+      - { name: location_id, label: "Only this location's" }
+    query: { begin_time: "{{ input.begin_time }}", end_time: "{{ input.end_time }}", location_id: "{{ input.location_id }}", limit: "100" }
     items: value.payments
     next: "value.cursor == null ? null : {'cursor': value.cursor}"
+    output:
+      id: text
+      status: text
+      created_at: text
+      updated_at: text
+      amount_money: record
+      total_money: record
+      source_type: text
+      location_id: text
+      order_id: text
+      customer_id: text
+      buyer_email_address: text
+      receipt_url: text
+  search_orders:
+    label: Find orders
+    description: >-
+      The orders of one or more locations (up to ten), made between two times and in the states given, the newest
+      first, every page.
+    method: POST
+    path: /orders/search
+    inputs:
+      - { name: location_ids, label: "The locations' ids, separated by commas (up to ten)", required: true }
+      - { name: start_at, label: "Made from (RFC 3339, such as 2026-11-01T00:00:00Z)" }
+      - { name: end_at, label: "Made until (RFC 3339)" }
+      - { name: states, label: "Only these, separated by commas: OPEN, COMPLETED, CANCELED, DRAFT" }
+    send:
+      location_ids: '{{ ForAll(Split(input.location_ids, ",") As e, TrimEnds(e)) }}'
+      query:
+        filter:
+          date_time_filter: { created_at: { start_at: "{{ input.start_at }}", end_at: "{{ input.end_at }}" } }
+          state_filter: { states: '{{ If(IsBlank(input.states), Blank(), ForAll(Split(input.states, ",") As e, TrimEnds(e))) }}' }
+        # Square wants orders filtered by a time sorted by the same time.
+        sort: { sort_field: CREATED_AT, sort_order: DESC }
+      limit: 500
+    # Square leaves the list out when nothing matches.
+    items: "has(value.orders) ? value.orders : []"
+    next: "has(value.cursor) && value.cursor != null ? {'cursor': value.cursor} : null"
+    page_in: body
+    output: &order
+      id: text
+      location_id: text
+      reference_id: text
+      customer_id: text
+      state: text
+      created_at: text
+      updated_at: text
+      closed_at: text
+      line_items: list
+      tenders: list
+      total_money: record
+      total_tax_money: record
+      total_discount_money: record
+  get_order:
+    label: Look up an order
+    description: One order by its id, with its lines and totals.
+    method: GET
+    path: "/orders/{{ input.order_id }}"
+    inputs:
+      - { name: order_id, label: "The order's id", required: true }
+    result: value.order
+    output: *order
+  list_locations:
+    label: List locations
+    description: The business's locations, each with its id, name, address, time zone, currency and status (ACTIVE or INACTIVE).
+    method: GET
+    path: /locations
+    items: value.locations
+    output: { id: text, name: text, address: record, timezone: text, currency: text, status: text }
 triggers:
   payment:
     label: A payment made (or changed)
@@ -74,7 +203,7 @@ triggers:
             idempotency_key: "openduct-{{ input.workflow }}-{{ input.secret }}"
             subscription:
               name: "OpenDuct workflow {{ input.workflow }}"
-              event_types: "{{ input.events == null ? ['payment.created'] : input.events.split(',').map(e, e.trim()) }}"
+              event_types: '{{ If((input.events = Blank()), ["payment.created"], If(IsBlank(input.events), Blank(), ForAll(Split(input.events, ",") As e, TrimEnds(e)))) }}'
               notification_url: "{{ input.address }}"
       keep: { webhook_secret: value.subscription.signature_key, webhook_id: value.subscription.id }
       unregister:

@@ -1,5 +1,6 @@
 # Copyright 2026 Ductile AI, Inc
 # SPDX-License-Identifier: Apache-2.0
+format: 2
 app: github
 name: GitHub
 category: development
@@ -25,6 +26,8 @@ default_action: open_issue
 actions:
   open_issue:
     label: Open an issue
+    description: >-
+      A new issue in a repository, with its title, text, labels and who it is for; its number and link come back.
     write: true
     method: POST
     path: "/repos/{{ input.owner }}/{{ input.repo }}/issues"
@@ -41,6 +44,7 @@ actions:
       body: "{{ input.body }}"
       labels: "{{ input.labels }}"
       assignees: "{{ input.assignees }}"
+    output: { number: number, title: text, body: text, state: text, state_reason: text, html_url: text, user: record, labels: list, assignees: list, comments: number, pull_request: record, created_at: text, updated_at: text, closed_at: text }
   update_issue:
     label: Change an issue
     description: Its title, text or labels, or close it. Labels and assignees given take the place of those it had.
@@ -65,8 +69,10 @@ actions:
       state_reason: "{{ input.state_reason }}"
       labels: "{{ input.labels }}"
       assignees: "{{ input.assignees }}"
+    output: { number: number, title: text, body: text, state: text, state_reason: text, html_url: text, user: record, labels: list, assignees: list, comments: number, pull_request: record, created_at: text, updated_at: text, closed_at: text }
   comment_on_issue:
     label: Comment on an issue or pull request
+    description: A comment added to an issue or a pull request (they share numbers); its id and link come back.
     write: true
     method: POST
     path: "/repos/{{ input.owner }}/{{ input.repo }}/issues/{{ input.number }}/comments"
@@ -77,8 +83,11 @@ actions:
       - { name: number, label: "The issue's or pull request's number", required: true }
       - { name: body, label: "The comment (Markdown)", required: true }
     send: { body: "{{ input.body }}" }
+    output: { id: number, body: text, html_url: text, user: record, created_at: text, updated_at: text }
   get_issue:
     label: Look up an issue
+    description: >-
+      One issue (or pull request) by its number: title, text, state, labels, who opened it and who it is for.
     method: GET
     path: "/repos/{{ input.owner }}/{{ input.repo }}/issues/{{ input.number }}"
     headers: { Accept: application/vnd.github+json, X-GitHub-Api-Version: "2026-03-10" }
@@ -86,6 +95,7 @@ actions:
       - { name: owner, label: "Whose repository: the user or organization", required: true }
       - { name: repo, label: "The repository's name", required: true }
       - { name: number, label: "The issue's number", required: true }
+    output: { number: number, title: text, body: text, state: text, state_reason: text, html_url: text, user: record, labels: list, assignees: list, comments: number, pull_request: record, created_at: text, updated_at: text, closed_at: text }
   list_issues:
     label: List issues
     description: A repository's issues (pull requests among them, with a pull_request field); every page, up to 1,000.
@@ -101,6 +111,7 @@ actions:
     query: { state: "{{ input.state }}", labels: "{{ input.labels }}", since: "{{ input.since }}", per_page: "100" }
     items: value
     next: links.next
+    output: { number: number, title: text, body: text, state: text, state_reason: text, html_url: text, user: record, labels: list, assignees: list, comments: number, pull_request: record, created_at: text, updated_at: text, closed_at: text }
   read_file:
     label: Read a file
     description: A text file of a repository, with its sha (needed to change it).
@@ -117,10 +128,12 @@ actions:
     result: >-
       {'path': value.path, 'sha': value.sha, 'size': value.size, 'url': value.html_url,
        'text': value.encoding == 'base64' ? string(base64.decode(value.content.replace('\n', ''))) : null}
+    output: { path: text, sha: text, size: number, url: text, text: text }
   list_files:
     label: List a folder's files
+    description: What a folder of a repository holds - files and folders - with each one's path, kind, size and sha.
     method: GET
-    path: "/repos/{{ input.owner }}/{{ input.repo }}/contents/{{ has(input.folder) && input.folder != null ? input.folder : '' }}"
+    path: '/repos/{{ input.owner }}/{{ input.repo }}/contents/{{ If(And(Not(IsMissing(input.folder)), (input.folder <> Blank())), input.folder, "") }}'
     headers: { Accept: application/vnd.github+json, X-GitHub-Api-Version: "2026-03-10" }
     inputs:
       - { name: owner, label: "Whose repository: the user or organization", required: true }
@@ -129,6 +142,7 @@ actions:
       - { name: ref, label: "On this branch, tag or commit" }
     query: { ref: "{{ input.ref }}" }
     items: "value.map(f, {'name': f.name, 'path': f.path, 'type': f.type, 'size': f.size, 'sha': f.sha})"
+    output: { name: text, path: text, type: text, size: number, sha: text }
   save_file:
     label: Save a file
     description: >-
@@ -148,12 +162,16 @@ actions:
       - { name: branch, label: "On this branch (the default branch when empty)" }
     send:
       message: "{{ input.message }}"
-      content: "{{ base64.encode(bytes(input.text)) }}"
+      content: "{{ If(IsBlank(input.text), Blank(), Base64Encode(input.text)) }}"
       sha: "{{ input.sha }}"
       branch: "{{ input.branch }}"
     result: "{'path': value.content.path, 'sha': value.content.sha, 'url': value.content.html_url, 'commit': value.commit.sha}"
+    output: { path: text, sha: text, url: text, commit: text }
   delete_file:
     label: Remove a file
+    description: >-
+      A file removed from a repository as a commit; GitHub asks for the file's sha so a newer version is never
+      removed by mistake.
     write: true
     method: DELETE
     path: "/repos/{{ input.owner }}/{{ input.repo }}/contents/{{ input.path }}"
@@ -167,8 +185,10 @@ actions:
       - { name: branch, label: "On this branch (the default branch when empty)" }
     send: { message: "{{ input.message }}", sha: "{{ input.sha }}", branch: "{{ input.branch }}" }
     result: "{'commit': value.commit.sha}"
+    output: { commit: text }
   list_pull_requests:
     label: List pull requests
+    description: A repository's pull requests, open by default, newest first; every page.
     method: GET
     path: "/repos/{{ input.owner }}/{{ input.repo }}/pulls"
     headers: { Accept: application/vnd.github+json, X-GitHub-Api-Version: "2026-03-10" }
@@ -179,8 +199,10 @@ actions:
     query: { state: "{{ input.state }}", per_page: "100" }
     items: value
     next: links.next
+    output: { number: number, title: text, body: text, state: text, draft: boolean, html_url: text, user: record, head: record, base: record, labels: list, created_at: text, updated_at: text, merged_at: text }
   list_releases:
     label: List releases
+    description: A repository's releases, newest first, with each one's tag, name, notes and files; every page.
     method: GET
     path: "/repos/{{ input.owner }}/{{ input.repo }}/releases"
     headers: { Accept: application/vnd.github+json, X-GitHub-Api-Version: "2026-03-10" }
@@ -190,3 +212,206 @@ actions:
     query: { per_page: "100" }
     items: value
     next: links.next
+    output: { id: number, tag_name: text, name: text, body: text, draft: boolean, prerelease: boolean, html_url: text, assets: list, created_at: text, published_at: text }
+  search_issues:
+    label: Search issues
+    description: >-
+      Issues and pull requests a GitHub search finds - such as repo:acme/shop is:issue is:open login error - best
+      first, up to 100.
+    method: GET
+    path: /search/issues
+    inputs:
+      - { name: q, label: "The search, as GitHub's: words and qualifiers such as repo:, is:issue, is:open, label:", required: true }
+      - { name: limit, label: "How many at most (20 by default, at most 100)", kind: number }
+    query: { q: "{{ input.q }}", per_page: "{{ If(IsBlank(input.limit), 20, Min(input.limit, 100)) }}" }
+    result: value.items
+    output: { number: number, title: text, body: text, state: text, state_reason: text, html_url: text, user: record, labels: list, assignees: list, comments: number, pull_request: record, created_at: text, updated_at: text, closed_at: text, score: number }
+  search_discussions:
+    label: Search discussions
+    description: >-
+      Discussions a GitHub search finds - such as self-hosted is:unanswered created:>=2026-12-01 - best first, up to
+      100: each one's title, text, link, repository, category, author, answer and upvotes.
+    method: POST
+    path: /graphql
+    inputs:
+      - { name: q, label: "The search, as GitHub's: words and qualifiers such as repo:, org:, is:unanswered, created:>=", required: true }
+      - { name: limit, label: "How many at most (20 by default, at most 100)", kind: number }
+    send:
+      query: "query($q: String!, $n: Int!) { search(query: $q, type: DISCUSSION, first: $n) { nodes { ... on Discussion { number title body url createdAt updatedAt upvoteCount isAnswered closed author { login } category { name } repository { nameWithOwner } comments { totalCount } } } } }"
+      variables: { q: "{{ input.q }}", n: "{{ If(IsBlank(input.limit), 20, Min(input.limit, 100)) }}" }
+    # GraphQL answers a query it refuses with 200 and a list of errors.
+    error: "status >= 400 ? value.message : (type(value) == map && has(value.errors) && type(value.errors) == list && size(value.errors) > 0 ? value.errors[0].message : null)"
+    result: >-
+      value.data.search.nodes.filter(d, has(d.number)).map(d, {'number': d.number, 'title': d.title, 'body': d.body,
+      'url': d.url, 'created_at': d.createdAt, 'updated_at': d.updatedAt, 'upvotes': d.upvoteCount,
+      'answered': d.isAnswered, 'closed': d.closed, 'author': d.author == null ? null : d.author.login,
+      'category': d.category.name, 'repository': d.repository.nameWithOwner, 'comments': d.comments.totalCount})
+    output: { number: number, title: text, body: text, url: text, created_at: text, updated_at: text, upvotes: number, answered: boolean, closed: boolean, author: text, category: text, repository: text, comments: number }
+  search_code:
+    label: Search code and docs
+    description: >-
+      Files on repositories' default branches that a GitHub code search finds - such as org:acme extension:md
+      refund - best first, up to 100: each one's repository, path and link. GitHub allows a few such searches a minute.
+    method: GET
+    path: /search/code
+    inputs:
+      - { name: q, label: "The search, as GitHub's: words and qualifiers such as org:, repo:, path:, extension:", required: true }
+      - { name: limit, label: "How many at most (20 by default, at most 100)", kind: number }
+    query: { q: "{{ input.q }}", per_page: "{{ If(IsBlank(input.limit), 20, Min(input.limit, 100)) }}" }
+    result: "value.items.map(f, {'name': f.name, 'path': f.path, 'repo': f.repository.name, 'owner': f.repository.owner.login, 'url': f.html_url})"
+    output: { name: text, path: text, repo: text, owner: text, url: text }
+  list_labels:
+    label: List a repository's labels
+    description: The labels a repository has, with each one's name, colour and description; every page.
+    method: GET
+    path: "/repos/{{ input.owner }}/{{ input.repo }}/labels"
+    inputs:
+      - { name: owner, label: "Whose repository: the user or organization", required: true }
+      - { name: repo, label: "The repository's name", required: true }
+    query: { per_page: "100" }
+    items: value
+    next: links.next
+    output: { id: number, name: text, color: text, description: text, default: boolean }
+  add_labels:
+    label: Add labels to an issue
+    description: The labels given are added; the issue keeps those it had. A label the repository lacks is made.
+    write: true
+    method: POST
+    path: "/repos/{{ input.owner }}/{{ input.repo }}/issues/{{ input.number }}/labels"
+    inputs:
+      - { name: owner, label: "Whose repository: the user or organization", required: true }
+      - { name: repo, label: "The repository's name", required: true }
+      - { name: number, label: "The issue's number", required: true }
+      - { name: labels, label: The labels, required: true, kind: list }
+    send: { labels: "{{ input.labels }}" }
+    items: value
+    output: { id: number, name: text, color: text, description: text, default: boolean }
+triggers:
+  new_issue:
+    label: A new issue
+    description: >-
+      Each issue opened in a repository (not pull requests), as GitHub sends it, signed. Turning the workflow on adds
+      a webhook to the repository, and turning it off deletes it; the token needs the repository's webhooks
+      (admin:repo_hook, or Webhooks read and write).
+    inputs:
+      - { name: owner, label: "Whose repository: the user or organization", required: true }
+      - { name: repo, label: "The repository's name", required: true }
+    webhook:
+      signature: { header: x-hub-signature-256, prefix: "sha256=", signed: "{body}", encoding: hex }
+      secret: webhook_secret
+      id: "has(value.issue) ? string(value.issue.id) + '#' + value.action : 'ping'"
+      only: "has(value.action) && value.action == 'opened' && has(value.issue) && !has(value.issue.pull_request)"
+      event: >-
+        {'number': value.issue.number, 'title': value.issue.title, 'body': value.issue.body == null ? '' : value.issue.body,
+         'labels': value.issue.labels.map(l, l.name), 'author': value.issue.user.login, 'url': value.issue.html_url,
+         'owner': value.repository.owner.login, 'repo': value.repository.name, 'created_at': value.issue.created_at}
+      register:
+        - method: POST
+          path: "/repos/{{ input.owner }}/{{ input.repo }}/hooks"
+          send:
+            name: web
+            active: true
+            events: [issues]
+            config: { url: "{{ input.address }}", content_type: json, secret: "{{ input.secret }}", insecure_ssl: "0" }
+      keep: { webhook_secret: input.secret, webhook_id: value.id }
+      unregister:
+        - { method: DELETE, path: "/repos/{{ input.owner }}/{{ input.repo }}/hooks/{{ input.registered.webhook_id }}" }
+  issue_closed:
+    label: An issue closed
+    description: >-
+      Each issue closed in a repository (not pull requests), as GitHub sends it, signed: its number, title, text,
+      labels, who closed it, when, and whether it was completed or closed as not planned. Turning the workflow on adds
+      a webhook to the repository, and turning it off deletes it; the token needs the repository's webhooks
+      (admin:repo_hook, or Webhooks read and write).
+    inputs:
+      - { name: owner, label: "Whose repository: the user or organization", required: true }
+      - { name: repo, label: "The repository's name", required: true }
+    webhook:
+      signature: { header: x-hub-signature-256, prefix: "sha256=", signed: "{body}", encoding: hex }
+      secret: webhook_secret
+      id: "has(value.issue) ? string(value.issue.id) + '#closed#' + string(value.issue.closed_at) : 'ping'"
+      only: "has(value.action) && value.action == 'closed' && has(value.issue) && !has(value.issue.pull_request)"
+      event: >-
+        {'number': value.issue.number, 'title': value.issue.title, 'body': value.issue.body == null ? '' : value.issue.body,
+         'labels': value.issue.labels.map(l, l.name),
+         'reason': has(value.issue.state_reason) && value.issue.state_reason != null ? value.issue.state_reason : 'completed',
+         'closed_by': has(value.sender) ? value.sender.login : '', 'closed_at': value.issue.closed_at,
+         'url': value.issue.html_url, 'owner': value.repository.owner.login, 'repo': value.repository.name}
+      register:
+        - method: POST
+          path: "/repos/{{ input.owner }}/{{ input.repo }}/hooks"
+          send:
+            name: web
+            active: true
+            events: [issues]
+            config: { url: "{{ input.address }}", content_type: json, secret: "{{ input.secret }}", insecure_ssl: "0" }
+      keep: { webhook_secret: input.secret, webhook_id: value.id }
+      unregister:
+        - { method: DELETE, path: "/repos/{{ input.owner }}/{{ input.repo }}/hooks/{{ input.registered.webhook_id }}" }
+  release_published:
+    label: A release published
+    description: >-
+      Each release published in a repository, as GitHub sends it, signed: its tag, name, notes (Markdown), whether it is
+      a pre-release, who published it, when, and its address. Drafts start nothing until published. Turning the
+      workflow on adds a webhook to the repository, and turning it off deletes it; the token needs the repository's
+      webhooks (admin:repo_hook, or Webhooks read and write).
+    inputs:
+      - { name: owner, label: "Whose repository: the user or organization", required: true }
+      - { name: repo, label: "The repository's name", required: true }
+    webhook:
+      signature: { header: x-hub-signature-256, prefix: "sha256=", signed: "{body}", encoding: hex }
+      secret: webhook_secret
+      id: "has(value.release) ? string(value.release.id) + '#published' : 'ping'"
+      only: "has(value.action) && value.action == 'published' && has(value.release)"
+      event: >-
+        {'tag': value.release.tag_name,
+         'name': value.release.name == null || value.release.name == '' ? value.release.tag_name : value.release.name,
+         'body': value.release.body == null ? '' : value.release.body,
+         'prerelease': value.release.prerelease, 'author': value.release.author.login,
+         'published_at': value.release.published_at, 'url': value.release.html_url,
+         'owner': value.repository.owner.login, 'repo': value.repository.name}
+      register:
+        - method: POST
+          path: "/repos/{{ input.owner }}/{{ input.repo }}/hooks"
+          send:
+            name: web
+            active: true
+            events: [release]
+            config: { url: "{{ input.address }}", content_type: json, secret: "{{ input.secret }}", insecure_ssl: "0" }
+      keep: { webhook_secret: input.secret, webhook_id: value.id }
+      unregister:
+        - { method: DELETE, path: "/repos/{{ input.owner }}/{{ input.repo }}/hooks/{{ input.registered.webhook_id }}" }
+  pull_request_merged:
+    label: A pull request merged
+    description: >-
+      Each pull request merged in a repository, as GitHub sends it, signed: its number, title, text, branch and the
+      branch it went into, labels, who opened and who merged it, and when. One closed without merging starts nothing.
+      Turning the workflow on adds a webhook to the repository, and turning it off deletes it; the token needs the
+      repository's webhooks (admin:repo_hook, or Webhooks read and write).
+    inputs:
+      - { name: owner, label: "Whose repository: the user or organization", required: true }
+      - { name: repo, label: "The repository's name", required: true }
+    webhook:
+      signature: { header: x-hub-signature-256, prefix: "sha256=", signed: "{body}", encoding: hex }
+      secret: webhook_secret
+      id: "has(value.pull_request) ? string(value.pull_request.id) + '#merged' : 'ping'"
+      only: "has(value.action) && value.action == 'closed' && has(value.pull_request) && value.pull_request.merged == true"
+      event: >-
+        {'number': value.pull_request.number, 'title': value.pull_request.title,
+         'body': value.pull_request.body == null ? '' : value.pull_request.body,
+         'branch': value.pull_request.head.ref, 'into': value.pull_request.base.ref,
+         'labels': value.pull_request.labels.map(l, l.name), 'author': value.pull_request.user.login,
+         'merged_by': value.pull_request.merged_by == null ? '' : value.pull_request.merged_by.login,
+         'merged_at': value.pull_request.merged_at, 'url': value.pull_request.html_url,
+         'owner': value.repository.owner.login, 'repo': value.repository.name}
+      register:
+        - method: POST
+          path: "/repos/{{ input.owner }}/{{ input.repo }}/hooks"
+          send:
+            name: web
+            active: true
+            events: [pull_request]
+            config: { url: "{{ input.address }}", content_type: json, secret: "{{ input.secret }}", insecure_ssl: "0" }
+      keep: { webhook_secret: input.secret, webhook_id: value.id }
+      unregister:
+        - { method: DELETE, path: "/repos/{{ input.owner }}/{{ input.repo }}/hooks/{{ input.registered.webhook_id }}" }

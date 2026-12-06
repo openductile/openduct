@@ -8,6 +8,7 @@ import { Files } from "./Files";
 import { Tables } from "./Tables"; // data tables
 import { Apps } from "./Apps"; // app generator: the workspace's own apps
 import { Members } from "./Members";
+import { Audit } from "./Audit"; // audit log
 import { Sidebar, useFolded, useNarrow } from "./Sidebar";
 import { Editor } from "./Editor";
 import { Settings } from "./Settings";
@@ -16,10 +17,14 @@ import { Logs, Runs } from "./Watch";
 import { AllWorkspaces, Dashboard } from "./Dashboard";
 import { Pipelines } from "./Pipelines";
 import { Bell } from "./Bell";
+import { KeepingBadge } from "./KeepingBadge"; // Keep nothing
+import { Approvals } from "./Approvals"; // approvals
+import { HoldNotice } from "./HoldNotice"; // the installation's hold
+import { ComputerSessions } from "./StepsComputer"; // computer use
 import { TabBar, useTabs } from "./Tabs";
 import { Templates, Workflows } from "./Workflows";
 
-type View = { kind: "loading" } | { kind: "setup" } | { kind: "sign-in" } | { kind: "studio"; session: Session };
+type View = { kind: "loading" } | { kind: "setup"; token: boolean } | { kind: "sign-in" } | { kind: "studio"; session: Session };
 
 export function App() {
   const [view, setView] = useState<View>({ kind: "loading" });
@@ -29,7 +34,7 @@ export function App() {
     (async () => {
       try {
         const status = await api.status();
-        if (status.setup) return setView({ kind: "setup" });
+        if (status.setup) return setView({ kind: "setup", token: status.setup_token === true });
         const session = await api.session();
         setView(session ? { kind: "studio", session } : { kind: "sign-in" });
       } catch (e) {
@@ -43,7 +48,7 @@ export function App() {
     case "loading":
       return null;
     case "setup":
-      return <Setup onDone={(session) => setView({ kind: "studio", session })} />;
+      return <Setup token={view.token} onDone={(session) => setView({ kind: "studio", session })} />;
     case "sign-in":
       return <SignIn onDone={(session) => setView({ kind: "studio", session })} />;
     case "studio":
@@ -85,11 +90,13 @@ function useSend(send: () => Promise<Session>, onDone: (s: Session) => void) {
   return { busy, error, submit };
 }
 
-function Setup(props: { onDone: (s: Session) => void }) {
+function Setup(props: { token: boolean; onDone: (s: Session) => void }) {
   const [name, setName] = useState("");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
-  const { busy, error, submit } = useSend(() => api.setup(name, email, password), props.onDone);
+  // A studio other machines reach: its first account is made with the token OpenDuct wrote where it was started.
+  const [token, setToken] = useState("");
+  const { busy, error, submit } = useSend(() => api.setup(name, email, password, props.token ? token : undefined), props.onDone);
   return (
     <Card title="Welcome" lead="Make the owner's account. You sign in with it from now on.">
       <form onSubmit={submit}>
@@ -114,6 +121,14 @@ function Setup(props: { onDone: (s: Session) => void }) {
             required
           />
         </label>
+        {props.token && (
+          <label>
+            <span className="label-line">
+              Setup token <span className="hint">in OpenDuct's output, where it was started</span>
+            </span>
+            <input value={token} onChange={(e) => setToken(e.target.value)} autoComplete="off" spellCheck={false} required />
+          </label>
+        )}
         {error && <p className="error">{error}</p>}
         <button className="primary" disabled={busy}>
           {busy ? "Making the account…" : "Make the account"}
@@ -160,7 +175,7 @@ function SignIn(props: { onDone: (s: Session) => void }) {
   );
 }
 
-type Page = "dashboard" | "overview" | "workflows" | "pipelines" | "templates" | "runs" | "logs" | "credentials" | "files" | "tables" | "members" | "settings" | "apps"; // app generator: apps
+type Page = "dashboard" | "overview" | "workflows" | "pipelines" | "templates" | "runs" | "logs" | "credentials" | "files" | "tables" | "members" | "audit" | "settings" | "apps"; // app generator: apps; audit log
 
 const PAGE_TITLES: Record<Page, string> = {
   dashboard: "Dashboard",
@@ -175,6 +190,7 @@ const PAGE_TITLES: Record<Page, string> = {
   tables: "Tables", // data tables
   apps: "Apps", // app generator
   members: "Members",
+  audit: "Audit log",
   settings: "Settings",
 };
 
@@ -186,7 +202,7 @@ function routeOf(address: string): { page: Page; id: string | null } {
   if (workflow) return { page: "workflows", id: workflow[1] ?? null };
   const page = path.split("/")[1] as Page;
   // The dashboard is home: where the studio opens, and where an address it does not know leads.
-  return { page: ["overview", "workflows", "pipelines", "templates", "runs", "logs", "credentials", "files", "tables", "members", "settings", "apps"].includes(page) ? page : "dashboard", id: null };
+  return { page: ["overview", "workflows", "pipelines", "templates", "runs", "logs", "credentials", "files", "tables", "members", "audit", "settings", "apps"].includes(page) ? page : "dashboard", id: null };
 }
 
 /** The workspace last shown in this browser, if the user still has it. */
@@ -244,7 +260,7 @@ function Studio(props: { session: Session; onSignedOut: () => void }) {
   const folded = chosenFold || narrow;
   const newWorkflow = async () => {
     try {
-      const made = await api.create({ name: "New workflow", trigger: { webhook: {} }, steps: [] });
+      const made = await api.create({ format: 2, name: "New workflow", trigger: { webhook: {} }, steps: [] });
       go(`/workflows/${made.id}`);
     } catch {
       go("/workflows");
@@ -295,7 +311,10 @@ function Studio(props: { session: Session; onSignedOut: () => void }) {
         onNewWorkflow={newWorkflow}
       />
       <div className="work">
-        <TabBar tabs={tabs.tabs} current={here} onGo={go} onClose={close} end={<Bell key={workspace} onOpenAt={openAt} />} />
+        <TabBar tabs={tabs.tabs} current={here} onGo={go} onClose={close} end={<><KeepingBadge keeping={session.keeping} /><Bell key={workspace} onOpenAt={openAt} /></>} />
+        <HoldNotice /> {/* the installation's hold */}
+        <Approvals key={`approvals/${workspace}`} /> {/* approvals */}
+        <ComputerSessions key={`computer/${workspace}`} /> {/* computer use */}
           {kept.map((id) => (
             <div key={`${workspace}/${id}`} className="kept" hidden={route.id !== id}>
               <Editor
@@ -322,6 +341,8 @@ function Studio(props: { session: Session; onSignedOut: () => void }) {
         <Apps key={workspace} canEdit={canEdit} />
       ) : route.page === "members" ? (
         <Members key={workspace} workspace={workspace} me={session.account.id} />
+      ) : route.page === "audit" ? ( // audit log
+        <Audit key={workspace} installationAdmin={session.account.admin} />
       ) : route.page === "pipelines" ? (
         <Pipelines key={workspace} canEdit={canEdit} />
       ) : route.page === "overview" ? (

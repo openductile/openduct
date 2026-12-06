@@ -1,0 +1,73 @@
+format: 2
+name: The day after an online event, tag who came and who missed it
+description: >-
+  Every morning at 10:00, yesterday's Zoom meetings that had registration are read: the people who registered, and
+  who joined. Each registrant in your Mailchimp audience is tagged event-attended or event-missed, so the
+  Mailchimp automation you start from each tag sends attendees the recording and the others the replay link. A
+  registrant who is not in the audience is passed over. This works on Zoom meetings with registration (the Zoom app
+  does not reach Zoom Webinars), and Zoom gives who joined to paid accounts. Needs: zoom, mailchimp_api (a basic
+  credential: any user name, the Mailchimp API key as its password).
+category: Marketing
+trigger:
+  schedule: { every: day, at: "10:00", timezone: America/Toronto }
+# What a test runs on: an event as this trigger gives it.
+sample:
+  scheduled_at: '2026-12-02T15:00:00Z'
+steps:
+  - name: yesterday
+    datetime: { value: '{{ value.scheduled_at }}', subtract: 1d, timezone: America/Toronto, format: "%Y-%m-%d" }
+  - name: meetings
+    zoom:
+      action: list_meetings
+      credential: zoom
+      which: previous_meetings
+      from: '{{ steps.yesterday.formatted }}'
+      to: '{{ steps.yesterday.formatted }}'
+    retry: { attempts: 3, wait: 30s }
+  - name: each_meeting
+    for_each:
+      items: '{{ steps.meetings }}'
+      steps:
+        # A meeting without registration is refused here: the run goes on to the next meeting.
+        - name: registered
+          zoom:
+            action: list_registrants
+            credential: zoom
+            meeting_id: '{{ item.id }}'
+            status: approved
+          retry: { attempts: 2, wait: 15s }
+          on_error: continue
+        - name: joined
+          zoom:
+            action: list_past_participants
+            credential: zoom
+            meeting_id: '{{ item.id }}'
+          retry: { attempts: 2, wait: 15s }
+          on_error: continue
+        # Registrants with attendance: who joined is matched by e-mail address.
+        - name: people
+          set:
+            came: >-
+              {{ If(IsTable(steps.joined), ForAll(Filter(steps.joined As p, p.user_email <> Blank()) As p,
+              Lower(TrimEnds(p.user_email))), []) }}
+            registrants: >-
+              {{ If(IsTable(steps.registered), Filter(steps.registered As r, r.email <> Blank()), []) }}
+        - name: follow_up
+          set:
+            list: >-
+              {{ ForAll(steps.people.registrants As r, { email: Lower(TrimEnds(r.email)), tag:
+              If(Lower(TrimEnds(r.email)) exactin steps.people.came, "event-attended", "event-missed") }) }}
+        - name: tag_each
+          for_each:
+            items: '{{ steps.follow_up.list }}'
+            steps:
+              # "us21" is your account's data centre, the end of your API key; the audience's id is under Audience
+              # settings. Mailchimp refuses someone who is not in the audience: the run goes on.
+              - name: tag
+                http:
+                  method: POST
+                  url: 'https://us21.api.mailchimp.com/3.0/lists/your-audience-id/members/{{ item.email }}/tags'
+                  credential: mailchimp_api
+                  json: { tags: [{ name: '{{ item.tag }}', status: active }] }
+                retry: { attempts: 2, wait: 15s }
+                on_error: continue

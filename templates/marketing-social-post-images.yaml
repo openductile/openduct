@@ -1,3 +1,4 @@
+format: 2
 name: Captions and pictures for today's social posts
 description: >-
   For small marketing teams planning posts in a Google Sheet (the day in column A, the topic in B): every weekday at
@@ -17,8 +18,8 @@ steps:
   - name: settings
     set:
       # Change these to your own: the spreadsheet, and the brand's voice for the captions.
-      spreadsheet: "'your-spreadsheet-id'"
-      voice: "'friendly and plain, no hashtags in the text, at most two emoji'"
+      spreadsheet: '{{ "your-spreadsheet-id" }}'
+      voice: '{{ "friendly and plain, no hashtags in the text, at most two emoji" }}'
   - name: plan
     google_sheets:
       credential: sheets
@@ -33,10 +34,10 @@ steps:
       return (steps.plan || [])
         .map((r, i) => ({ row: i + 2, day: String(r[0] || "").trim(), topic: String(r[1] || "").trim(), picture: String(r[3] || "").trim() }))
         .filter(p => p.day === today && p.topic && !p.picture);
-  - where: size(steps.todays) > 0
+  - where: '{{ Len(steps.todays) > 0 }}'
   - name: each_post
     for_each:
-      items: steps.todays
+      items: '{{ steps.todays }}'
       steps:
         - name: words
           ai:
@@ -60,7 +61,7 @@ steps:
             credential: openai
             json:
               model: gpt-image-1
-              prompt: "{{ steps.words.json.picture != null ? steps.words.json.picture : item.topic }}"
+              prompt: "{{ If((steps.words.json.picture <> Blank()), steps.words.json.picture, item.topic) }}"
               size: 1024x1024
               n: 1
             timeout: 120s
@@ -72,14 +73,14 @@ steps:
         - name: png
           convert:
             format: base64
-            base64: steps.image.body.data[0].b64_json
+            base64: '{{ steps.image.body.data[0].b64_json }}'
             name: "post-{{ item.day }}-row{{ item.row }}.png"
         - name: keep
           storage:
             action: write
             credential: media_s3
             path: "social/{{ item.day }}/row{{ item.row }}.png"
-            file: steps.png
+            file: '{{ steps.png }}'
             overwrite: true
           retry: { attempts: 3, wait: 10s }
         - name: link
@@ -99,5 +100,5 @@ steps:
   - name: tell
     discord:
       credential: discord
-      text: "{{ size(steps.todays) }} posts for today have a caption and a picture, waiting for review in the Posts sheet."
+      text: "{{ Len(steps.todays) }} posts for today have a caption and a picture, waiting for review in the Posts sheet."
     retry: { attempts: 3, wait: 10s }

@@ -1,0 +1,54 @@
+format: 2
+name: The table your Appsmith screens share, tidied after each edit
+description: >-
+  When several Appsmith screens - the office's job board, the technicians' phone view, the manager's report - read and
+  write the same PostgreSQL table, a status typed as "Done", "DONE " or "In  progress" on one screen goes missing from
+  the others, which look for "done" and "in progress". Every minute this workflow takes each row saved since the last
+  look whose status is not written the one way, writes it back in lower case with single spaces, and stamps
+  updated_at with the time it did so, so every screen's filters and "recently changed" lists find it. Only those rows
+  are touched, and only the status and updated_at columns; a row saved twice between two looks is tidied once. A
+  status that is not one of your list is written in lower case all the same and noted in the run, so you see what
+  people type. Nothing is sent to a model. Needs: a PostgreSQL credential called app_db (a user that can read and
+  update the table), and the table's updated_at set when a row is saved - its default now() for new rows, and
+  updated_at = now() in the Appsmith screens' update queries.
+category: Operations
+trigger:
+  # The table the screens share, the rows saved since the last look (by updated_at, told apart by id), and only those
+  # whose status is not written the one way.
+  postgres: { credential: app_db, table: work_orders, cursor: updated_at, key: id, where: "status IS NOT NULL AND status <> lower(regexp_replace(btrim(status), '\\s+', ' ', 'g'))", every: 1m }
+# What a test runs on: a row as this trigger gives it.
+sample:
+  id: 2291
+  title: Replace the kitchen tap
+  customer: Bo Jensen
+  assigned_to: Ana
+  status: "In  Progress "
+  updated_at: "2026-12-04T09:41:12Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the statuses your screens filter on, as they should be written.
+      statuses: '{{ ["new", "scheduled", "in progress", "waiting for parts", "done", "cancelled"] }}'
+  # The formula picks what changes: the status in lower case with single spaces, and the time now.
+  - name: tidy
+    set:
+      row: '{{ {id: value.id, status: Lower(Trim(regex_replace(Coalesce(value.status, ""), "\s+", " "))), updated_at: format_time(Now())} }}'
+  - where: '{{ And(Not(IsBlank(steps.tidy.row.status)), steps.tidy.row.status <> value.status) }}'
+  - name: saved
+    postgres:
+      credential: app_db
+      sql: >-
+        UPDATE work_orders SET status = :status, updated_at = CAST(:updated_at AS timestamptz)
+        WHERE id = :id AND status = :was
+      params:
+        id: '{{ steps.tidy.row.id }}'
+        status: '{{ steps.tidy.row.status }}'
+        updated_at: '{{ steps.tidy.row.updated_at }}'
+        was: '{{ value.status }}'
+    retry: { attempts: 3, wait: 30s }
+  - name: noted
+    set:
+      known: '{{ steps.tidy.row.status in steps.settings.statuses }}'
+      note: >-
+        {{ If(steps.tidy.row.status in steps.settings.statuses, "",
+        "Row " & value.id & " has the status """ & steps.tidy.row.status & """, which is not one of your list.") }}

@@ -1,0 +1,130 @@
+format: 2
+name: A monthly website report in plain words from Google Analytics and Search Console
+description: >-
+  On the 4th of each month you get an e-mail that says, in plain words, how your website did the month before and
+  what changed: visits, visitors and page views against the month before, where visitors came from (search, social,
+  e-mail, ads, direct), the pages read most, and from Google search the clicks, views and the searches that brought
+  people in. A model writes it from those numbers - what went up or down, and the likely reasons the numbers point to
+  (it says when they do not say why) - followed by the numbers themselves, so it is easy to check. Search Console's
+  numbers settle after two or three days, hence the 4th. Only these totals, page addresses and search terms go to
+  the model. Needs: a Google Analytics credential called analytics (a user who may read the property), a Google Search
+  Console sign-in called search_console, an AI credential called model, and a Gmail sign-in called gmail.
+category: Marketing
+trigger:
+  schedule: { every: month, on: [4], at: "08:00", timezone: Europe/London }
+sample:
+  scheduled_at: "2026-12-04T08:00:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the Analytics property's number, the site as Search Console names it, and who gets
+      # the report.
+      property: '{{ "312345678" }}'
+      site: '{{ "https://www.shop.example/" }}'
+      to: '{{ "ana@shop.example" }}'
+  - name: months
+    set:
+      # Last month (its first and last day, its name) and the month before it.
+      start: '{{ format_time(add_time(parse_time(format_time(Now(), "%Y-%m-01")), -1, "days"), "%Y-%m-01") }}'
+      end: '{{ format_time(add_time(parse_time(format_time(Now(), "%Y-%m-01")), -1, "days"), "%Y-%m-%d") }}'
+      name: '{{ format_time(add_time(parse_time(format_time(Now(), "%Y-%m-01")), -1, "days"), "%B %Y") }}'
+      before_start: '{{ format_time(add_time(parse_time(format_time(add_time(parse_time(format_time(Now(), "%Y-%m-01")), -1, "days"), "%Y-%m-01")), -1, "days"), "%Y-%m-01") }}'
+      before_end: '{{ format_time(add_time(parse_time(format_time(add_time(parse_time(format_time(Now(), "%Y-%m-01")), -1, "days"), "%Y-%m-01")), -1, "days"), "%Y-%m-%d") }}'
+  # Traffic for both months, by month and by where visitors came from; the pages read most last month.
+  - name: traffic
+    google_analytics:
+      action: run_report
+      credential: analytics
+      property_id: "{{ steps.settings.property }}"
+      metrics: sessions,totalUsers,screenPageViews
+      dimensions: yearMonth
+      start_date: "{{ steps.months.before_start }}"
+      end_date: "{{ steps.months.end }}"
+    retry: { attempts: 3, wait: 30s }
+  - name: channels
+    google_analytics:
+      action: run_report
+      credential: analytics
+      property_id: "{{ steps.settings.property }}"
+      metrics: sessions
+      dimensions: yearMonth,sessionDefaultChannelGroup
+      start_date: "{{ steps.months.before_start }}"
+      end_date: "{{ steps.months.end }}"
+      limit: 40
+    retry: { attempts: 3, wait: 30s }
+  - name: pages
+    google_analytics:
+      action: run_report
+      credential: analytics
+      property_id: "{{ steps.settings.property }}"
+      metrics: screenPageViews
+      dimensions: pagePath
+      start_date: "{{ steps.months.start }}"
+      end_date: "{{ steps.months.end }}"
+      sort_by: screenPageViews
+      limit: 10
+    retry: { attempts: 3, wait: 30s }
+  # Google search: the totals of both months, and last month's top searches.
+  - name: search_last
+    google_search_console:
+      action: query_search_analytics
+      credential: search_console
+      site: "{{ steps.settings.site }}"
+      start_date: "{{ steps.months.start }}"
+      end_date: "{{ steps.months.end }}"
+    retry: { attempts: 3, wait: 30s }
+  - name: search_before
+    google_search_console:
+      action: query_search_analytics
+      credential: search_console
+      site: "{{ steps.settings.site }}"
+      start_date: "{{ steps.months.before_start }}"
+      end_date: "{{ steps.months.before_end }}"
+    retry: { attempts: 3, wait: 30s }
+  - name: searches
+    google_search_console:
+      action: query_search_analytics
+      credential: search_console
+      site: "{{ steps.settings.site }}"
+      start_date: "{{ steps.months.start }}"
+      end_date: "{{ steps.months.end }}"
+      group_by: query
+      limit: 10
+    retry: { attempts: 3, wait: 30s }
+  - name: numbers
+    set:
+      text: >-
+        {{ "Visits by month (yearMonth, sessions, users, page views):" & Char(10) &
+           Concat(Coalesce(steps.traffic, []), yearMonth & ": " & sessions & " visits, " & totalUsers & " visitors, " & screenPageViews & " page views", Char(10)) &
+           Char(10) & Char(10) & "Visits by where they came from, by month:" & Char(10) &
+           Concat(Sort(Coalesce(steps.channels, []), yearMonth & sessionDefaultChannelGroup), yearMonth & " " & sessionDefaultChannelGroup & ": " & sessions, Char(10)) &
+           Char(10) & Char(10) & "Pages read most in " & steps.months.name & ":" & Char(10) &
+           Concat(Coalesce(steps.pages, []), pagePath & ": " & screenPageViews & " views", Char(10)) &
+           Char(10) & Char(10) & "Google search, " & steps.months.name & ": " &
+           Coalesce(First(steps.search_last).clicks, 0) & " clicks, " & Coalesce(First(steps.search_last).impressions, 0) & " views, average position " &
+           Text(Coalesce(First(steps.search_last).position, 0), "0.0") & Char(10) &
+           "Google search, the month before: " & Coalesce(First(steps.search_before).clicks, 0) & " clicks, " &
+           Coalesce(First(steps.search_before).impressions, 0) & " views, average position " & Text(Coalesce(First(steps.search_before).position, 0), "0.0") &
+           Char(10) & Char(10) & "Top searches in " & steps.months.name & " (clicks, views, position):" & Char(10) &
+           Concat(Coalesce(steps.searches, []), key & ": " & clicks & ", " & impressions & ", " & Text(position, "0.0"), Char(10)) }}
+  - name: written
+    ai:
+      credential: model
+      system: >-
+        You write a short monthly website report for a business owner who is not technical. From the numbers given,
+        say in plain words, in at most 200 words: how the month went against the month before (visits, visitors,
+        Google search clicks), which sources and pages grew or fell most, and the likely reasons the numbers point to.
+        Only say what the numbers show; when they do not explain a change, say so. No jargon, no headings, no tables.
+      prompt: '{{ "The month: " & steps.months.name & Char(10) & Char(10) & steps.numbers.text }}'
+      max_tokens: 700
+    retry: { attempts: 2, wait: 30s }
+  - name: report
+    gmail:
+      action: send_email
+      credential: gmail
+      to: "{{ steps.settings.to }}"
+      subject: '{{ "Your website in " & steps.months.name }}'
+      text: >-
+        {{ Coalesce(steps.written.text, "(The summary could not be written this month.)") & Char(10) & Char(10) &
+           "The numbers" & Char(10) & "-----------" & Char(10) & steps.numbers.text }}
+    retry: { attempts: 3, wait: 30s }

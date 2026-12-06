@@ -1,0 +1,53 @@
+format: 2
+name: Email each Jotform submission as a tidy summary
+description: >-
+  Each new submission of your Jotform form - a booking request, a quote request, an application - arrives in your
+  inbox as one short, readable email: the form's questions in their order with the answers beside them, empty ones
+  and buttons left out, and a subject that says which submission it is and when it came, such as "Submission
+  6012345678901234567 - 04 Dec 2026", with the person's email address at the end when the form asks for one. The
+  form is looked at every five minutes; the first look only notes what is already there. Nothing is sent to a model.
+  Needs: a Jotform credential called jotform (an API key; the form's id set in the trigger) and a Gmail
+  credential called gmail.
+category: Operations
+trigger:
+  # Set form_id to your form's id: the number at the end of its address.
+  jotform: { when: new_submission, credential: jotform, form_id: "253381234567890" }
+# What a test runs on: a submission as the trigger gives it.
+sample:
+  id: "6012345678901234567"
+  form_id: "253381234567890"
+  created_at: "2026-12-04 09:15:02"
+  updated_at: null
+  status: ACTIVE
+  new: true
+  answers:
+    - { id: "3", name: yourName, label: "Your name", type: control_fullname, value: "Lena Ostrova" }
+    - { id: "4", name: email, label: Email, type: control_email, value: lena@example.com }
+    - { id: "5", name: services, label: "Which services?", type: control_checkbox, value: "Cleaning; Windows" }
+    - { id: "6", name: submit, label: Submit, type: control_button, value: null }
+steps:
+  - name: settings
+    set:
+      # Change these to your own: who gets the email, and what the form is called in it.
+      to: '{{ "office@cleaning.example" }}'
+      form_name: '{{ "Quote requests" }}'
+  - name: summary
+    set:
+      # The answers in the form's order; buttons, headings and empty answers left out.
+      filled: >-
+        {{ Filter(value.answers, And(Not(IsBlank(value)), Not(type in ["control_button", "control_head", "control_text",
+        "control_divider", "control_image", "control_pagebreak"]))) }}
+      reply_to: >-
+        {{ First(ForAll(Filter(value.answers, And(type = "control_email", Not(IsBlank(value)))) As a, a.value)) }}
+      subject: '{{ concat("Submission ", value.id, " - ", format_time(Now(), "%d %b %Y")) }}'
+  - name: send
+    gmail:
+      action: send_email
+      credential: gmail
+      to: "{{ steps.settings.to }}"
+      subject: '{{ steps.settings.form_name & ": " & steps.summary.subject }}'
+      text: >-
+        {{ "A new submission of " & steps.settings.form_name & ", sent " & value.created_at & "." & Char(10) & Char(10) &
+        Concat(steps.summary.filled, label & ": " & value, Char(10)) &
+        If(IsBlank(steps.summary.reply_to), "", Char(10) & Char(10) & "Their email: " & steps.summary.reply_to) }}
+    retry: { attempts: 3, wait: 30s }

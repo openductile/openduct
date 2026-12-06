@@ -1,0 +1,64 @@
+format: 2
+name: Text each new Follow Up Boss lead to the next agent
+description: >-
+  Each new lead in Follow Up Boss - from Zillow, your website, an open house or any other source - is given to an
+  agent within minutes and the agent gets a text message with what they need to call at once: the lead's first name,
+  where they came from, the price they are looking at, and their phone number. Leads at or above your luxury price go
+  to the luxury team's agent; the rest are shared evenly among your other agents. Leads Follow Up Boss has already
+  given to someone (by its own lead flow) are left as they are. Nothing is sent to a model. Needs: a Follow Up Boss
+  credential called follow_up_boss and a Twilio credential called twilio.
+category: Sales
+trigger:
+  follow_up_boss: { when: new_person, credential: follow_up_boss }
+# What a test runs on: a person as Follow Up Boss's API gives one.
+sample:
+  id: 16020
+  created: "2026-12-04T13:02:11Z"
+  name: Cy Moss
+  firstName: Cy
+  lastName: Moss
+  stage: Lead
+  source: Zillow
+  price: 1250000
+  assignedUserId: 0
+  assignedTo: null
+  tags: [Buyer]
+  emails: [{ value: cy.moss@mailbox.example, type: home, isPrimary: 1 }]
+  phones: [{ value: "+15550107788", type: mobile, isPrimary: 1 }]
+steps:
+  - name: settings
+    set:
+      # Change these to your own.
+      # From this price up, the lead goes to the luxury team's agent.
+      luxury_price: "{{ 1000000 }}"
+      luxury: '{{ { user_id: 7, name: "Lee", phone: "+15550107777" } }}'
+      # The other agents, who share the rest (their user ids in Follow Up Boss and their mobile numbers).
+      agents: >-
+        {{ [{ user_id: 3, name: "Sam", phone: "+15550101111" },
+            { user_id: 4, name: "Kim", phone: "+15550102222" },
+            { user_id: 9, name: "Dee", phone: "+15550103333" }] }}
+      # Your Twilio number the texts come from.
+      from: '{{ "+15550100000" }}'
+  # Only leads nobody has yet.
+  - where: '{{ And(Coalesce(stage, "Lead") = "Lead", Coalesce(assignedUserId, 0) = 0) }}'
+  - name: route
+    set:
+      # Luxury by price; otherwise one of the agents in turn (the lead's number spreads them evenly).
+      agent: >-
+        {{ If(Coalesce(price, 0) >= steps.settings.luxury_price, steps.settings.luxury,
+        Index(steps.settings.agents, Mod(id, CountRows(steps.settings.agents)) + 1)) }}
+      phone: '{{ Coalesce(First(Coalesce(phones, [])).value, "no phone given") }}'
+  - name: assigned
+    follow_up_boss: { action: update_person, credential: follow_up_boss, person_id: "{{ id }}", assigned_user_id: "{{ steps.route.agent.user_id }}" }
+    retry: { attempts: 3, wait: 30s }
+  - name: texted
+    twilio:
+      action: send_sms
+      credential: twilio
+      to: "{{ steps.route.agent.phone }}"
+      from: "{{ steps.settings.from }}"
+      text: >-
+        {{ "New lead for you, " & steps.route.agent.name & ": " & Coalesce(firstName, "no name") & " from " & Coalesce(source, "an unknown source") &
+        If(Coalesce(price, 0) > 0, ", looking at " & Text(price, "#,##0"), "") & ". Call now: " & steps.route.phone &
+        " (Follow Up Boss person " & id & ")" }}
+    retry: { attempts: 3, wait: 30s }

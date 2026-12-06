@@ -1,0 +1,71 @@
+format: 2
+name: Tutor learners from your Moodle courses, with the lesson each answer comes from
+description: >-
+  A tutor chat on your Moodle site that answers learners' questions from the course itself - its pages, section
+  summaries and activities, kept by "Keep your Moodle courses' pages ready for the course tutor" - and says which
+  lesson each answer comes from, with a link: "From: Food Safety Level 2 > Lesson 1: Temperatures > Fridges and
+  freezers". When the course does not cover a question it says so and points to the teacher rather than guessing,
+  and for what looks like a quiz or assignment question it helps the learner work it out instead of giving the
+  answer. The learner's question, with email addresses and phone numbers hidden, and the passages found go to the
+  model; nothing about the learner does. Needs: an AI credential called model (with an embedding model, the one the
+  passages were kept with), and a PostgreSQL credential called course_db where the passages are kept. Add the chat to
+  Moodle with its script in Site administration - Appearance - Additional HTML, or in an HTML block on a course.
+category: AI
+trigger:
+  chat:
+    texts:
+      title: Course tutor
+      welcome: "Hi! Ask me anything about your course - I'll answer from the course material and tell you which lesson to look at."
+      placeholder: How cold should the fridge be?
+    # Your Moodle site's address, where the chat is shown.
+    origins: ["https://learn.harbourworks.example"]
+    history: 6
+    limits: { message: 1500, per_session: 30, per_address: 120 }
+# What a test runs on: a message as this trigger gives it.
+sample:
+  message: How cold should the fridge be, and how often do I check it?
+  session: 5b8e2f0c9d1a4e7b8c6d3f2a1e0b9c8d
+  history: []
+  person: {}
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the course this tutor answers about (empty: every course kept), and its teacher.
+      course_id: '{{ "12" }}'
+      teacher: '{{ "your course teacher (Messages in Moodle)" }}'
+  - name: asked
+    set:
+      question: >-
+        {{ regex_replace(regex_replace(value.message, "[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+[.][A-Za-z]{2,}", "[email]"),
+        "[+]?[0-9][0-9 ()/-]{7,}[0-9]", "[number]") }}
+  - name: answer
+    ask_documents:
+      credential: course_db
+      table: course_pieces
+      embed_with: model
+      question: "{{ steps.asked.question }}"
+      filter: '{{ If(IsBlank(steps.settings.course_id), Blank(), { course: steps.settings.course_id }) }}'
+      top_k: 5
+      min_score: 0.3
+      max_tokens: 600
+      instructions: >-
+        You are a patient tutor for learners on an online course. Explain in plain, friendly words, in a few
+        sentences, using only the passages. When the passages do not cover the question, say that the course
+        material does not answer it and suggest asking {{ steps.settings.teacher }} - never guess. When the question
+        looks like a quiz or assignment question, do not give the answer: give a hint and point to the lesson
+        that explains it.
+    retry: { attempts: 2, wait: 5s }
+    on_error: continue
+  - name: lessons
+    set:
+      # The lessons the answer cited, each once, with its link.
+      list: >-
+        {{ Distinct(ForAll(Filter(Coalesce(steps.answer.sources, []) As s, s.cited) As s,
+        s.metadata.lesson & If(IsBlank(s.metadata.url), "", " (" & s.metadata.url & ")"))) }}
+  - respond:
+      body:
+        text: >-
+          {{ If(IsBlank(steps.answer.text),
+          "Sorry - I could not look that up just now. Please try again in a moment.",
+          steps.answer.text & If(CountRows(steps.lessons.list) = 0, "",
+          Char(10) & Char(10) & "From: " & Concat(steps.lessons.list As l, l, Char(10) & "From: "))) }}

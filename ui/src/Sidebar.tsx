@@ -7,6 +7,7 @@
 
 import { useEffect, useMemo, useRef, useState } from "react";
 import { api, type WorkflowSummary } from "./api";
+import { Wordmark } from "./Wordmark";
 
 const PATHS: Record<string, string> = {
   workflows: "M4 6h6v4H4zM14 14h6v4h-6zM10 8h2a2 2 0 0 1 2 2v4",
@@ -17,6 +18,7 @@ const PATHS: Record<string, string> = {
   pipelines: "M3 8h12l-3-3M15 8l-3 3M21 16H9l3-3M9 16l3 3M19 8h2M3 16h2",
   runs: "M3 12h4l3-8 4 16 3-8h4",
   logs: "M4 4h16v16H4zM8 9l3 3-3 3M13 15h4",
+  audit: "M6 3h9l4 4v14H6zM14 3v5h5M9 13l2 2 4-4M9 18h6", // audit log
   settings:
     "M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6zM19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z",
   credentials: "M15 7a4 4 0 1 1-3.9 4.9L4 19v-3h2v-2h2l1.1-1.1A4 4 0 0 1 15 7zM16 10h.01",
@@ -170,8 +172,14 @@ export function Sidebar(props: {
   return (
     <nav className={`side${props.folded ? " folded" : ""}`} aria-label="Studio">
       <div className="brand-row">
-        <img src="/favicon.svg" alt="" width={24} height={24} />
-        <span className="label">OpenDuct</span>
+        {/* The name with the mark as its D; folded, there is room for the mark alone. */}
+        {props.folded ? (
+          <img src="/favicon.svg" alt="OpenDuct" width={24} height={24} />
+        ) : (
+          <span className="label">
+            <Wordmark height={32} />
+          </span>
+        )}
         {!props.narrow && (
           <button
             className="fold"
@@ -219,6 +227,7 @@ export function Sidebar(props: {
         <div className="group">
           <span className="heading label">Team</span>
           {item("members", "Members")}
+          {item("audit", "Audit log") /* audit log */}
         </div>
       )}
       <Workspaces {...props} />
@@ -386,6 +395,7 @@ function Find(props: { admin: boolean; onGo: (path: string) => void; onClose: ()
       { label: "Tables", hint: "page", path: "/tables" }, // data tables
       { label: "Apps", hint: "page", path: "/apps" }, // app generator
       ...(props.admin ? [{ label: "Members", hint: "page", path: "/members" }] : []),
+      ...(props.admin ? [{ label: "Audit log", hint: "page", path: "/audit" }] : []), // audit log
       { label: "Settings", hint: "page", path: "/settings" },
     ];
     return [...pages, ...workflows.map((w) => ({ label: w.name, hint: w.active ? "workflow, on" : "workflow", path: `/workflows/${w.id}` }))];

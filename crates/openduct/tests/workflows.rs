@@ -460,3 +460,133 @@ fn set_times_start_runs_and_the_studio_says_when_a_schedule_runs_next() {
     );
     stop(running);
 }
+
+/// A JWT of the test's own, signed with `secret` (HS256).
+fn jwt(secret: &str, claims: &Value) -> String {
+    use base64::Engine as _;
+    let b64 = |b: &[u8]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b);
+    let signed = format!(
+        "{}.{}",
+        b64(br#"{"alg":"HS256","typ":"JWT"}"#),
+        b64(claims.to_string().as_bytes())
+    );
+    let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, secret.as_bytes());
+    let tag = ring::hmac::sign(&key, signed.as_bytes());
+    format!("{signed}.{}", b64(tag.as_ref()))
+}
+
+#[test]
+fn a_webhook_s_callers_sign_in_with_a_user_name_and_password_or_a_jwt() {
+    use base64::Engine as _;
+    let data = tempfile::tempdir().unwrap();
+    let running = start(data.path());
+    let studio = running.studio.clone();
+    let signed = owner(&studio);
+    let keep = |name: &str, kind: &str, fields: Value| {
+        let kept = call(
+            &studio,
+            &signed,
+            "POST",
+            "/api/credentials",
+            Some(&json!({ "name": name, "kind": kind, "fields": fields }).to_string()),
+        );
+        assert_eq!(kept.status, 201, "{}", kept.body);
+    };
+    keep(
+        "shop-hook",
+        "basic",
+        json!({ "username": "shop", "password": "made-up pass" }),
+    );
+    keep(
+        "id-hook",
+        "jwt",
+        json!({ "secret": "made-up jwt secret", "audience": "orders-hook" }),
+    );
+    keep(
+        "key-hook",
+        "header",
+        json!({ "name": "X-Shop-Key", "value": "made-up-key" }),
+    );
+    let made = |credential: &str| {
+        let id = make(
+            &studio,
+            &signed,
+            &json!({ "name": format!("Signed in {credential}"), "trigger": { "webhook": { "credential": credential } },
+                     "steps": [{ "name": "seen", "set": { "id": "value.id" } }] }),
+        );
+        (id.clone(), hook_of(&studio, &signed, &id))
+    };
+
+    let (basic_id, hook) = made("shop-hook");
+    let pair = |p: &str| {
+        format!(
+            "authorization: Basic {}",
+            base64::engine::general_purpose::STANDARD.encode(p)
+        )
+    };
+    let right = pair("shop:made-up pass");
+    let answer = http(&studio, "POST", &hook, &[JSON, &right], Some(r#"{"id": 1}"#));
+    assert_eq!(answer.status, 202, "{}", answer.body);
+    let wrong = pair("shop:guess");
+    let answer = http(&studio, "POST", &hook, &[JSON, &wrong], Some(r#"{"id": 2}"#));
+    assert_eq!(answer.status, 401, "{}", answer.body);
+    assert!(
+        answer
+            .headers
+            .to_ascii_lowercase()
+            .contains("www-authenticate: basic realm=\"webhook\""),
+        "{}",
+        answer.headers
+    );
+    assert_eq!(http(&studio, "POST", &hook, &[JSON], Some("{}")).status, 401);
+
+    let (jwt_id, hook) = made("id-hook");
+    let now = chrono::Utc::now().timestamp();
+    let token = jwt(
+        "made-up jwt secret",
+        &json!({ "sub": "shop-7", "aud": "orders-hook", "exp": now + 300 }),
+    );
+    let bearer = format!("authorization: Bearer {token}");
+    let answer = http(&studio, "POST", &hook, &[JSON, &bearer], Some(r#"{"id": 3}"#));
+    assert_eq!(answer.status, 202, "{}", answer.body);
+    for token in [
+        jwt("another secret", &json!({ "aud": "orders-hook" })),
+        jwt("made-up jwt secret", &json!({ "aud": "billing" })),
+        jwt(
+            "made-up jwt secret",
+            &json!({ "aud": "orders-hook", "exp": now - 600 }),
+        ),
+    ] {
+        let bearer = format!("authorization: Bearer {token}");
+        let answer = http(&studio, "POST", &hook, &[JSON, &bearer], Some("{}"));
+        assert_eq!(answer.status, 401, "{}", answer.body);
+    }
+
+    let (key_id, hook) = made("key-hook");
+    let answer = http(
+        &studio,
+        "POST",
+        &hook,
+        &[JSON, "x-shop-key: made-up-key"],
+        Some(r#"{"id": 4}"#),
+    );
+    assert_eq!(answer.status, 202, "{}", answer.body);
+    assert_eq!(
+        http(&studio, "POST", &hook, &[JSON, "x-shop-key: nope"], Some("{}")).status,
+        401
+    );
+
+    // One run each, from the callers let in; the JWT's claims given to the run, no secret kept in its record.
+    until(30, "a run of each", || {
+        [&basic_id, &jwt_id, &key_id]
+            .iter()
+            .all(|id| runs(&studio, &signed, id).len() == 1)
+    });
+    let run = &runs(&studio, &signed, &jwt_id)[0];
+    assert_eq!(run["trigger"]["jwt"]["sub"], "shop-7", "{run}");
+    assert_eq!(run["trigger"]["headers"].get("authorization"), None, "{run}");
+    let run = &runs(&studio, &signed, &key_id)[0];
+    assert_eq!(run["trigger"]["headers"].get("x-shop-key"), None, "{run}");
+    assert!(!run.to_string().contains("made-up-key"), "{run}");
+    stop(running);
+}

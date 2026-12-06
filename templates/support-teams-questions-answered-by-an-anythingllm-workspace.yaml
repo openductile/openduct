@@ -1,0 +1,62 @@
+format: 2
+name: Answer team questions in Microsoft Teams from an AnythingLLM workspace
+description: >-
+  Your AnythingLLM workspace already holds the documents your team asks about - the handbook, the price lists, the
+  how-tos. This puts it in a Teams channel: each new question posted there is sent to the workspace, answered from
+  its documents only, and the answer comes back in the question's thread with the documents it came from listed by
+  name. When the documents do not hold the answer, AnythingLLM's own refusal is passed on rather than a guess. Only
+  the question's text goes to AnythingLLM, with email addresses and phone numbers hidden - never who asked; it is
+  answered by whatever model your workspace uses. Needs: a Microsoft Teams credential called teams, and an
+  AnythingLLM credential called anythingllm.
+category: Support
+trigger:
+  teams:
+    when: new_message
+    credential: teams
+    # Change these to your own: the team and the channel people ask in.
+    team_id: fbe2bf47-16c8-47cf-b4a5-4b9b187c508b
+    channel_id: "19:4a95f7d8db4c4e7fae857bcebe0623e6@thread.tacv2"
+# What a test runs on: a new message as the trigger gives it.
+sample:
+  kind: channel
+  team_id: fbe2bf47-16c8-47cf-b4a5-4b9b187c508b
+  channel_id: "19:4a95f7d8db4c4e7fae857bcebe0623e6@thread.tacv2"
+  chat_id: ""
+  message_id: "1612293113399"
+  reply_id: ""
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the workspace's slug.
+      workspace: '{{ "handbook" }}'
+  # New questions only - not replies in a thread, the answers among them.
+  - where: "{{ IsBlank(reply_id) }}"
+  - name: posted
+    teams: { action: read_message, credential: teams, team_id: "{{ team_id }}", channel_id: "{{ channel_id }}", message_id: "{{ message_id }}" }
+    retry: { attempts: 3, wait: 15s }
+  - name: question
+    javascript: |
+      const html = String(((steps.posted || {}).body || {}).content || "");
+      const plain = html.replace(/<at[^>]*>.*?<\/at>/gi, " ").replace(/<br\s*\/?>/gi, "\n").replace(/<\/(p|div|li)>/gi, "\n")
+        .replace(/<[^>]+>/g, " ").replace(/&nbsp;/g, " ").replace(/&amp;/g, "&").replace(/&lt;/g, "<").replace(/&gt;/g, ">")
+        .replace(/[ \t]+/g, " ").trim();
+      return { text: plain.replace(/[\w.+-]+@[\w-]+(\.[\w-]+)+/g, "[email]").replace(/\+?\d[\d\s().\/-]{7,}\d/g, "[phone]").slice(0, 2000) };
+  - where: "{{ Len(steps.question.text) > 3 }}"
+  - name: answer
+    anythingllm:
+      action: chat
+      credential: anythingllm
+      workspace: "{{ steps.settings.workspace }}"
+      message: "{{ steps.question.text }}"
+      mode: query
+      session_id: '{{ "teams-" & message_id }}'
+    retry: { attempts: 2, wait: 30s }
+  - name: reply
+    javascript: |
+      const esc = (t) => String(t).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+      const text = String((steps.answer || {}).textResponse || "The workspace gave no answer.");
+      const titles = [...new Set(((steps.answer || {}).sources || []).map((s) => s && s.title).filter((t) => t))];
+      return { html: "<p>" + esc(text).replace(/\n/g, "<br>") + "</p>" + (titles.length ? "<p><i>From: " + titles.map(esc).join(", ") + "</i></p>" : "") };
+  - name: in_thread
+    teams: { action: reply_in_thread, credential: teams, team_id: "{{ team_id }}", channel_id: "{{ channel_id }}", message_id: "{{ message_id }}", text: "{{ steps.reply.html }}", format: html }
+    retry: { attempts: 3, wait: 15s }

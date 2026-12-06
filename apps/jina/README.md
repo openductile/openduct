@@ -38,9 +38,11 @@ These change nothing anywhere, so a preview runs them for real (and spends a few
 
 ## Tested
 
-Recorded exchanges written from the API reference with made-up values (`tests/`): a page read with a selector and
-its links, a PDF read as text, a search on one site without reading the pages, a search that reads them, a news
-search, and a key with no balance left refused (402). Not run against a live Jina AI account.
+Not run against a live account; tested against recorded exchanges.
+
+Recorded exchanges written from the API reference with made-up values (`tests/`): a page read with a selector and its
+links, a PDF read as text, a search on one site without reading the pages, a search that reads them, a news search, and
+a key with no balance left refused (402).
 
 ```sh
 openduct app check apps/jina --bar 80

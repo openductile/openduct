@@ -1,0 +1,125 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# DocuSeal: written by hand from DocuSeal's API description, https://www.docuseal.com/docs/api (its OpenAPI document,
+# read 2026-12-04; servers api.docuseal.com and api.docuseal.eu, X-Auth-Token): List templates, Create a submission
+# (template_id and submitters with name, role, email, phone, values and metadata; send_email, message, expire_at),
+# List and Get submissions (template_id, status, q, limit up to 100, after; pagination.next), Get submission documents
+# (merge), Get a submitter; and the webhook pages (https://www.docuseal.com/docs/webhooks): Submission Webhook and
+# Form Webhook ({event_type, timestamp, data}), and Use webhooks (a secret key-value pair added to every request's
+# headers; an X-Docuseal-Signature of "timestamp.signature", whose positional form a trigger here cannot read, so the
+# key-value secret is what is checked).
+format: 2
+app: docuseal
+name: DocuSeal
+category: documents
+description: "Documents sent for signature with DocuSeal - from a template, to one or more signers - their progress and signed files, and signing events as a trigger."
+docs: https://www.docuseal.com/docs/api
+hosts: [api.docuseal.com, api.docuseal.eu]
+base_url: https://api.docuseal.com
+sign_in:
+  - id: docuseal
+    label: An API key (docuseal.com)
+    fields:
+      - &key { name: api_key, label: "The API key (DocuSeal's Settings - API)", secret: true }
+      - &secret { name: webhook_secret, label: "The webhook secret's value, for signing events (the webhook's Security - Secret)", secret: true, optional: true }
+    headers: &headers { X-Auth-Token: "{{ credential.api_key }}" }
+  - id: docuseal_eu
+    label: An API key (docuseal.eu)
+    base_url: https://api.docuseal.eu
+    fields: [*key, *secret]
+    headers: *headers
+error: "status < 400 ? null : (has(value.error) ? string(value.error) : (has(value.message) ? string(value.message) : null))"
+actions:
+  list_templates:
+    label: List templates
+    description: "The document templates to send for signing - by words in their names or by folder - each with its id, name, signer roles (submitters) and fields."
+    method: GET
+    path: /templates
+    inputs:
+      - { name: q, label: "Words in the name" }
+      - { name: folder, label: "Only in this folder" }
+    query: { q: "{{ input.q }}", folder: "{{ input.folder }}", limit: "100" }
+    items: "has(value.data) ? value.data : []"
+    next: &next "has(value.pagination) && has(value.pagination.next) && value.pagination.next != null ? {'after': string(value.pagination.next)} : null"
+    max_pages: 10
+    output: { id: number, name: text, slug: text, folder_name: text, external_id: text, submitters: list, fields: list, created_at: text, updated_at: text }
+  create_submission:
+    label: Send a document for signing
+    description: "A template sent to its signers - each with name, email, role (as the template names them), and values to fill in beforehand - DocuSeal emailing each one their link unless told not to; each signer's id, status and signing link come back."
+    write: true
+    method: POST
+    path: /submissions
+    inputs:
+      - { name: template_id, label: "The template's id", required: true, kind: number }
+      - { name: submitters, label: "The signers: each with email, name, role (such as First Party), and values (a record of field names and values)", kind: list, required: true }
+      - { name: send_email, label: "Email the signers their links", kind: boolean, description: "Yes when empty" }
+      - { name: subject, label: "The email's subject (DocuSeal's own when empty)" }
+      - { name: message, label: "The email's text (DocuSeal's own when empty); DocuSeal puts the link where submitter.link stands in double braces" }
+      - { name: order, label: "preserved (one after another) or random (all at once)" }
+      - { name: expire_at, label: "Expires at (such as 2026-12-31 23:59:59 UTC)" }
+    send:
+      template_id: "{{ input.template_id }}"
+      submitters: "{{ input.submitters }}"
+      send_email: "{{ input.send_email }}"
+      order: "{{ input.order }}"
+      expire_at: "{{ input.expire_at }}"
+      message: '{{ If(IsBlank(input.subject) && IsBlank(input.message), Blank(), { subject: input.subject, body: input.message }) }}'
+    result: "type(value) == list ? {'submission_id': size(value) > 0 ? value[0].submission_id : null, 'submitters': value} : value"
+    output: { submission_id: number, submitters: list }
+  get_submission:
+    label: Get a submission
+    description: "A document sent for signing: its status (pending, completed, declined, expired), its signers and their progress and values, and the links to the signed file and audit log once complete."
+    method: GET
+    path: "/submissions/{{ input.id }}"
+    inputs:
+      - &sub_id { name: id, label: "The submission's id", required: true }
+    output: &submission { id: number, name: text, slug: text, status: text, source: text, submitters: list, template: record, documents: list, combined_document_url: text, audit_log_url: text, created_at: text, completed_at: text, expire_at: text, archived_at: text }
+  list_submissions:
+    label: List submissions
+    description: "Documents sent for signing - of a template, of one status, or by a signer's name, email or phone - newest first; up to 1,000."
+    method: GET
+    path: /submissions
+    inputs:
+      - { name: template_id, label: "Only of this template (its id)" }
+      - { name: status, label: "Only pending, completed, declined or expired" }
+      - { name: q, label: "A signer's name, email or phone (or part of it)" }
+    query: { template_id: "{{ input.template_id }}", status: "{{ input.status }}", q: "{{ input.q }}", limit: "100" }
+    items: "has(value.data) ? value.data : []"
+    next: *next
+    max_pages: 10
+    output: *submission
+  get_documents:
+    label: "Get a submission's signed files"
+    description: "The signed (or so far filled in) documents of a submission, each with its name and a link to download it - or all of them merged into one PDF."
+    method: GET
+    path: "/submissions/{{ input.id }}/documents"
+    inputs:
+      - *sub_id
+      - { name: merge, label: "All in one PDF", kind: boolean }
+    query: { merge: "{{ input.merge }}" }
+    result: "{'id': value.id, 'documents': has(value.documents) ? value.documents : []}"
+    output: { id: number, documents: list }
+  get_submitter:
+    label: Get a signer
+    description: "One signer of a submission: their name, email, status (awaiting, sent, opened, completed, declined), the values they entered, and their signed documents."
+    method: GET
+    path: "/submitters/{{ input.id }}"
+    inputs:
+      - { name: id, label: "The signer's (submitter's) id", required: true }
+    output: { id: number, submission_id: number, name: text, email: text, phone: text, role: text, status: text, values: list, documents: list, metadata: record, external_id: text, sent_at: text, opened_at: text, completed_at: text, declined_at: text }
+triggers:
+  signing_event:
+    label: A document signed, declined or sent
+    description: "Each event DocuSeal sends - a signer finished (form.completed), opened or declined, a submission completed by everyone (submission.completed), created or expired - checked against the webhook's secret."
+    inputs:
+      - { name: events, label: "Which, with commas: submission.completed, form.completed, form.declined, form.viewed, submission.created, submission.expired ...", description: "submission.completed when empty" }
+    webhook:
+      setup: >-
+        In DocuSeal's Webhooks page, add this address as a webhook and tick the events wanted. Then, under the
+        webhook's Security - Secret, enter the key x-webhook-secret and a long random value, and put the same value in
+        the DocuSeal credential's webhook secret.
+      signature: { header: x-webhook-secret, algorithm: token }
+      secret: webhook_secret
+      id: "value.event_type + '/' + string(value.data.id) + '/' + value.timestamp"
+      only: "(input.events == null || input.events == '' ? ['submission.completed'] : input.events.split(',').map(e, e.trim())).exists(e, e == value.event_type)"
+      event: "{'event': value.event_type, 'at': value.timestamp, 'data': value.data}"

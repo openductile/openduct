@@ -1,0 +1,158 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Toggl Track: written by hand from Toggl's Track API v9 description (the Swagger file on
+# https://engineering.toggl.com/docs/track/openapi/, read 2026-12-04) - HTTP basic sign-in with the API token as the
+# user name and "api_token" as the password ("Authentication"); GET /me, /me/workspaces, /me/time_entries (start_date,
+# end_date, meta), /me/time_entries/current, /workspaces/{id}/clients and /projects; POST /workspaces/{id}/time_entries
+# and /clients; PATCH .../time_entries/{id}/stop; refusals as plain text - and its Webhooks guides: event filters by
+# entity (client, project, time_entry) and action, X-Webhook-Signature-256 (sha256= and the HMAC-SHA256 hex of the
+# body), and the PING whose validation_code is answered back as {"validation_code": ...} ("URL Endpoint Validation").
+format: 2
+app: toggl_track
+name: Toggl Track
+category: productivity
+description: "Time tracking in Toggl Track: you and your workspaces, clients (with their notes) and projects listed, your time entries found with their client and project, the running one read, time added, a timer started and stopped, clients added, and a run for each change to time entries, projects or clients."
+docs: https://engineering.toggl.com/docs/track/authentication/
+hosts: [api.track.toggl.com]
+base_url: "https://api.track.toggl.com/api/v9"
+sign_in:
+  - id: toggl_track
+    label: Your API token
+    fields:
+      - { name: api_token, label: "API token (Toggl Track: Profile settings → API Token)", secret: true }
+      - { name: webhook_secret, label: "A secret of your choice for webhooks, entered as the webhook's secret in Toggl (only for the trigger)", secret: true, optional: true }
+    basic: { username: "{{ credential.api_token }}", password: api_token }
+# Toggl refuses in plain text ("Incorrect username and/or password"), sometimes as a JSON string.
+error: "status >= 400 ? (type(value) == string && value != '' ? value : (type(value) == map && has(value.message) ? string(value.message) : null)) : null"
+actions:
+  me:
+    label: Who you are
+    description: "The person the token is for: id, name, email, time zone, the day their week starts on (0 is Sunday) and their default workspace's id."
+    method: GET
+    path: /me
+    output: { id: number, fullname: text, email: text, timezone: text, beginning_of_week: number, default_workspace_id: number }
+  list_workspaces:
+    label: List workspaces
+    description: "Your workspaces: each one's id (the one other actions need), name and organization."
+    method: GET
+    path: /me/workspaces
+    items: value
+    output: { id: number, name: text, organization_id: number, premium: boolean, default_currency: text }
+  list_clients:
+    label: List clients
+    description: "A workspace's clients - active, archived or both, or those whose name holds the words given - each with its id, name and notes (where a retainer can be written down)."
+    method: GET
+    path: "/workspaces/{{ input.workspace_id }}/clients"
+    inputs:
+      - &ws { name: workspace_id, label: "The workspace's id (from List workspaces, or Who you are)", required: true }
+      - { name: status, label: "active (when empty), archived or both" }
+      - { name: name, label: "Only those whose name holds this" }
+    query: { status: "{{ input.status }}", name: "{{ input.name }}" }
+    items: "type(value) == list ? value : []"
+    output: { id: number, name: text, notes: text, archived: boolean, external_reference: text, at: text }
+  add_client:
+    label: Add a client
+    description: "A new client in a workspace, with notes."
+    write: true
+    method: POST
+    path: "/workspaces/{{ input.workspace_id }}/clients"
+    inputs:
+      - *ws
+      - { name: name, label: "Its name", required: true }
+      - { name: notes, label: "Notes (such as: retainer 20 hours a week)" }
+    send: { name: "{{ input.name }}", notes: "{{ input.notes }}", wid: "{{ Value(input.workspace_id) }}" }
+    output: { id: number, name: text, notes: text, wid: number }
+  list_projects:
+    label: List projects
+    description: "A workspace's projects - active ones, or all - each with its id, name, client, whether it is billable, its estimate and the hours tracked on it in all; every page, up to 2,000."
+    method: GET
+    path: "/workspaces/{{ input.workspace_id }}/projects"
+    inputs:
+      - *ws
+      - { name: all, label: "Archived ones too", kind: boolean }
+      - { name: name, label: "Only those whose name holds this" }
+    query: { active: '{{ If(Coalesce(input.all, false), "both", "true") }}', name: "{{ input.name }}", per_page: "200", page: "1" }
+    items: "type(value) == list ? value : []"
+    next: "type(value) == list && size(value) == 200 ? {'page': string((page == null ? 1 : int(page.page)) + 1)} : null"
+    max_pages: 10
+    output: { id: number, name: text, client_id: number, client_name: text, active: boolean, billable: boolean, estimated_hours: number, actual_hours: number, actual_seconds: number, rate: number, currency: text }
+  find_time_entries:
+    label: Find your time entries
+    description: >-
+      Your time entries that started between two days or times - each with its description, start, stop, duration
+      in seconds (below 0 while it runs), whether it is billable, tags, and its project and client by id and name.
+    method: GET
+    path: /me/time_entries
+    inputs:
+      - { name: from, label: "Started on or after (2026-11-30, or 2026-11-30T00:00:00Z)", required: true }
+      - { name: until, label: "Started before (2026-12-07)", required: true }
+    query: { start_date: "{{ input.from }}", end_date: "{{ input.until }}", meta: "true" }
+    items: "type(value) == list ? value : []"
+    output: &entry { id: number, workspace_id: number, project_id: number, project_name: text, client_id: number, client_name: text, task_id: number, description: text, start: text, stop: text, duration: number, billable: boolean, tags: list, user_id: number }
+  current_time_entry:
+    label: Your running timer
+    description: "The time entry running now, or nothing when no timer runs."
+    method: GET
+    path: /me/time_entries/current
+    query: { meta: "true" }
+    result: "type(value) == map ? value : null"
+    output: *entry
+  add_time_entry:
+    label: Add time, or start a timer
+    description: "Time worked, in a workspace: from a start, for so many minutes (or to a stop), with a description, project, tags and whether it is billable - or, with no length and no stop, a timer started now."
+    write: true
+    method: POST
+    path: "/workspaces/{{ input.workspace_id }}/time_entries"
+    inputs:
+      - *ws
+      - { name: start, label: "When it started (2026-12-04T09:00:00Z; now when empty)" }
+      - { name: minutes, label: "How long, in minutes (a timer runs when neither this nor stop is given)", kind: number }
+      - { name: stop, label: "When it stopped" }
+      - { name: description, label: "What was done" }
+      - { name: project_id, label: "The project's id", kind: number }
+      - { name: tags, label: "Tags, by name (made when new)", kind: list }
+      - { name: billable, label: "Billable", kind: boolean }
+    query: { meta: "true" }
+    send:
+      created_with: OpenDuct
+      workspace_id: "{{ Value(input.workspace_id) }}"
+      start: '{{ Coalesce(input.start, format_time(Now(), "%Y-%m-%dT%H:%M:%SZ")) }}'
+      duration: '{{ If(Not(IsBlank(input.minutes)), Round(input.minutes * 60, 0), If(IsBlank(input.stop), -1, Blank())) }}'
+      stop: "{{ input.stop }}"
+      description: "{{ input.description }}"
+      project_id: "{{ input.project_id }}"
+      tags: "{{ input.tags }}"
+      billable: "{{ input.billable }}"
+    output: *entry
+  stop_time_entry:
+    label: Stop a timer
+    description: "A running time entry stopped now."
+    write: true
+    method: PATCH
+    path: "/workspaces/{{ input.workspace_id }}/time_entries/{{ input.time_entry_id }}/stop"
+    inputs:
+      - *ws
+      - { name: time_entry_id, label: "The time entry's id", required: true }
+    output: *entry
+triggers:
+  change:
+    label: A time entry, project or client changed
+    description: >-
+      Each change Toggl Track's webhooks send - a time entry, project or client created, updated or deleted (as the
+      webhook's event filters say), signed with the secret you gave it. A run gets metadata (model, action, workspace)
+      and payload (the time entry, project or client). Toggl's check of the address (a PING) is answered with its
+      validation code, and runs nothing.
+    inputs:
+      - { name: models, label: "Only these, separated by commas: time_entry, project, client", description: "all when empty" }
+    webhook:
+      signature: { header: x-webhook-signature-256, prefix: "sha256=", encoding: hex }
+      secret: webhook_secret
+      challenge:
+        when: "has(value.payload) && type(value.payload) == string && value.payload == 'ping' && has(value.validation_code)"
+        answer: "{'validation_code': value.validation_code}"
+      id: "has(value.event_id) ? string(value.event_id) : ''"
+      only: "has(value.payload) && type(value.payload) == map && has(value.metadata) && has(value.metadata.model) && (input.models == null || value.metadata.model in input.models.split(',').map(m, m.trim()))"
+      setup: >-
+        In Toggl Track, as a workspace admin, Integrations → Webhooks → Create Webhook: a name, the events (time entries,
+        projects or clients; created, updated, deleted), this address as the URL, and as the secret the one in the
+        credential. Toggl checks the address at once; it is answered here, and the webhook shows as validated.

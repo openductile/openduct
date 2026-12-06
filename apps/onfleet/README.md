@@ -47,7 +47,8 @@ A task's `state` is 0 waiting, 1 assigned, 2 under way, 3 done; its times are mi
 
 ## Tested
 
-Recorded exchanges from Onfleet's documented requests and answers (`tests/`), with made-up data. Not run against a
-live Onfleet account.
+Not run against a live account; tested against recorded exchanges.
 
-Triggers are tested with recorded exchanges (`tests/trigger_*.yaml`); none was run against a live account.
+Recorded exchanges from Onfleet's documented requests and answers (`tests/`), with made-up data.
+
+Triggers are tested with recorded exchanges (`tests/trigger_*.yaml`).

@@ -1,0 +1,195 @@
+format: 2
+name: A maintenance chat for tenants that opens each request in Buildium and sends emergencies on at once
+description: >-
+  A chat on your residents' page where tenants describe what needs fixing in their own words. The chat finds the
+  tenant's current lease in Buildium from the email the residents' page gives it. Emergencies - gas, fire, flooding,
+  sparks, no heat - are opened in Buildium at once as high-priority resident requests, and the on-call technician gets
+  a text message with the address, the tenant's first name and phone, and what they wrote; the tenant is told help is
+  on the way and to call the emergency services first if anyone is in danger. For everything else a model asks one
+  short question at a time - what is wrong, where, since when, may staff go in, any pets - then the request is opened
+  in Buildium in the right category (plumbing, electrical or general maintenance), assigned to the right person, and
+  the tenant gets its number. Only the conversation's text goes to the model, with email addresses and phone numbers
+  masked; never the tenant's name, lease or address. The chat takes text only, not photos. Needs: a Buildium credential
+  called buildium (an API key's client id and secret with access to tenants, rentals and tasks), a Twilio credential
+  called twilio, an AI credential called model, and the chat placed on your residents' page with the signed-in
+  tenant's email (data-email).
+category: Support
+trigger:
+  chat:
+    texts:
+      title: Maintenance requests
+      welcome: "Hi! Tell us what needs fixing at home, in your own words."
+      placeholder: The kitchen sink is leaking...
+    # The residents' page that shows the chat: it passes the signed-in tenant's email.
+    origins: ["https://residents.lettings.example"]
+    history: 12
+    limits: { message: 2000, per_session: 15, per_address: 40 }
+    wait: 1m
+# What a test runs on: a message as the chat gives it.
+sample:
+  message: Water is pouring through the bathroom ceiling, it is a flood!
+  session: 7c1e9a3b5d2f4e6a8b0c1d2e3f4a5b6c
+  history: []
+  person: { email: ana.moreno@mailbox.example }
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the Twilio number texts come from, the on-call technician's mobile, the office's
+      # phone, and for each kind of request its Buildium category id and the staff user it is assigned to.
+      from_number: '{{ "+4915100000000" }}'
+      on_call: '{{ "+4915100000001" }}'
+      office_phone: '{{ "+4915100000002" }}'
+      plumbing: "{{ { category_id: 12, assign_to: 701 } }}"
+      electrical: "{{ { category_id: 13, assign_to: 702 } }}"
+      general: "{{ { category_id: 10, assign_to: 703 } }}"
+      emergency_words: '{{ "gas|fire|smoke|flood|sparks|sparking|no heat|burst" }}'
+  - name: tenants
+    buildium:
+      action: list_tenants
+      credential: buildium
+      email: "{{ value.person.email }}"
+      lease_status: Active
+    retry: { attempts: 3, wait: 30s }
+  - name: who
+    set:
+      tenant: >-
+        {{ With({ wanted: Lower(Trim(Coalesce(value.person.email, "-"))), all: Coalesce(steps.tenants, []) },
+          First(Filter(all As t, Lower(Coalesce(t.Email, "")) = wanted))) }}
+  - name: lease
+    set:
+      it: '{{ First(Filter(Coalesce(steps.who.tenant.Leases, []) As l, l.LeaseStatus = "Active")) }}'
+      phone: '{{ First(Coalesce(steps.who.tenant.PhoneNumbers, [])).Number }}'
+  - name: unknown
+    if:
+      when: "{{ IsBlank(steps.lease.it) }}"
+      then:
+        - respond:
+            body:
+              text: '{{ "Sorry, I could not find a current lease for you. Please call the office on " & steps.settings.office_phone & "." }}'
+        - stop: {}
+  - name: kind
+    set:
+      text: "{{ Lower(value.message) }}"
+      # An emergency is sent on once in a conversation.
+      told: >-
+        {{ CountRows(Filter(Coalesce(value.history, []) As h,
+          And(h.role = "assistant", Not(IsBlank(regex_extract(Coalesce(h.content, ""), "(on-call technician)", 1)))))) > 0 }}
+  - name: route
+    set:
+      emergency: '{{ And(Not(steps.kind.told), Not(IsBlank(regex_extract(steps.kind.text, "(" & steps.settings.emergency_words & ")", 1)))) }}'
+      plumbing: '{{ Not(IsBlank(regex_extract(steps.kind.text, "(leak|water|flood|burst|toilet|sink|drain|tap|faucet|shower|pipe)", 1))) }}'
+  - name: urgent
+    if:
+      when: "{{ steps.route.emergency }}"
+      then:
+        - name: unit
+          buildium:
+            action: get_unit
+            credential: buildium
+            unit_id: "{{ steps.lease.it.UnitId }}"
+          retry: { attempts: 3, wait: 30s }
+          on_error: continue
+        - name: place
+          set:
+            unit: '{{ Trim(Coalesce(steps.unit.BuildingName, "") & " " & Coalesce(steps.lease.it.UnitNumber, "")) }}'
+            address: '{{ Coalesce(steps.unit.Address.AddressLine1, "") & If(IsBlank(steps.unit.Address.City), "", ", " & steps.unit.Address.City) }}'
+        - name: emergency_request
+          buildium:
+            action: create_resident_request
+            credential: buildium
+            lease_id: "{{ steps.lease.it.Id }}"
+            tenant_id: "{{ steps.who.tenant.Id }}"
+            title: '{{ "EMERGENCY: " & Left(value.message, 110) }}'
+            description: "{{ value.message }}"
+            priority: High
+            category_id: "{{ If(steps.route.plumbing, steps.settings.plumbing.category_id, steps.settings.general.category_id) }}"
+            assigned_to_user_id: "{{ If(steps.route.plumbing, steps.settings.plumbing.assign_to, steps.settings.general.assign_to) }}"
+            due_date: '{{ format_time(Now(), "%Y-%m-%d") }}'
+          retry: { attempts: 3, wait: 30s }
+        - name: on_call_text
+          twilio:
+            action: send_sms
+            credential: twilio
+            from: "{{ steps.settings.from_number }}"
+            to: "{{ steps.settings.on_call }}"
+            text: >-
+              {{ "EMERGENCY at " & steps.place.unit & If(IsBlank(steps.place.address), "", ", " & steps.place.address) & ": " &
+              Left(value.message, 300) & " - Tenant " & Coalesce(steps.who.tenant.FirstName, "") &
+              If(IsBlank(steps.lease.phone), "", ", " & steps.lease.phone) & ". Buildium request " & steps.emergency_request.Id & "." }}
+          retry: { attempts: 3, wait: 30s }
+        - respond:
+            body:
+              text: >-
+                {{ "This sounds urgent: the on-call technician has been told and will contact you" &
+                If(IsBlank(steps.lease.phone), "", " on " & steps.lease.phone) & ". If anyone is in danger - a gas smell, fire or sparks - " &
+                "leave the home and call the emergency services first. Your request number is " & steps.emergency_request.Id & "." }}
+        - stop: {}
+  # Everything else: the model asks what it needs, from the conversation's text only, masked.
+  - name: masked
+    set:
+      message: >-
+        {{ regex_replace(regex_replace(value.message, "[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+[.][A-Za-z]{2,}", "[email]"),
+        "[+]?[0-9][0-9 ()/-]{7,}[0-9]", "[number]") }}
+      history: >-
+        {{ ForAll(Coalesce(value.history, []) As h, { role: h.role, content:
+        regex_replace(regex_replace(Coalesce(h.content, ""), "[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+[.][A-Za-z]{2,}", "[email]"), "[+]?[0-9][0-9 ()/-]{7,}[0-9]", "[number]") }) }}
+  - name: intake
+    ai:
+      credential: model
+      system: >-
+        You take maintenance requests from tenants of a rented home, kindly and in few words. Before a request can be
+        opened you need: what is wrong, where in the home, since when, whether staff may go in when nobody is home, and
+        whether there are pets. Ask ONE short question at a time for what is missing (ready = false, question = your
+        question). When you know enough, answer ready = true with a short title (up to 100 characters), the details in
+        a few sentences, entry_permitted and has_pets. Requests already opened show in the conversation as "Your
+        request number is"; only open a request for a problem not opened yet. Never promise a time or a cost.
+      messages: "{{ steps.masked.history }}"
+      prompt: "{{ steps.masked.message }}"
+      schema:
+        type: object
+        properties:
+          ready: { type: boolean }
+          question: { type: string, maxLength: 400 }
+          title: { type: string, maxLength: 100 }
+          details: { type: string, maxLength: 1500 }
+          entry_permitted: { type: boolean }
+          has_pets: { type: boolean }
+        required: [ready]
+      max_tokens: 600
+    retry: { attempts: 2, wait: 15s }
+  - name: open
+    if:
+      when: '{{ And(steps.intake.json.ready = true, Not(IsBlank(steps.intake.json.title))) }}'
+      then:
+        - name: sorted
+          set:
+            all: '{{ Lower(steps.intake.json.title & " " & Coalesce(steps.intake.json.details, "")) }}'
+        - name: team
+          set:
+            route: >-
+              {{ If(Not(IsBlank(regex_extract(steps.sorted.all, "(leak|water|toilet|sink|drain|tap|faucet|shower|pipe|boiler)", 1))), steps.settings.plumbing,
+                If(Not(IsBlank(regex_extract(steps.sorted.all, "(light|outlet|socket|power|switch|fuse|breaker|electric)", 1))), steps.settings.electrical,
+                  steps.settings.general)) }}
+        - name: request
+          buildium:
+            action: create_resident_request
+            credential: buildium
+            lease_id: "{{ steps.lease.it.Id }}"
+            tenant_id: "{{ steps.who.tenant.Id }}"
+            title: "{{ steps.intake.json.title }}"
+            description: "{{ steps.intake.json.details }}"
+            priority: Normal
+            category_id: "{{ steps.team.route.category_id }}"
+            assigned_to_user_id: "{{ steps.team.route.assign_to }}"
+            entry_permitted: "{{ steps.intake.json.entry_permitted }}"
+            has_pets: "{{ steps.intake.json.has_pets }}"
+          retry: { attempts: 3, wait: 30s }
+        - respond:
+            body:
+              text: >-
+                {{ "Thank you - your request is opened: " & steps.intake.json.title & ". Your request number is " & steps.request.Id &
+                ". The team will be in touch to arrange a time." }}
+      else:
+        - respond:
+            body:
+              text: '{{ Coalesce(steps.intake.json.question, "Could you tell me a little more about what needs fixing, and where in your home?") }}'

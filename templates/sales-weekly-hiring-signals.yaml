@@ -1,0 +1,118 @@
+format: 2
+name: A weekly look at what your target accounts are hiring for
+description: >-
+  Every Monday at 8:00 New York time, read the open jobs of each company you sell to from its public careers board
+  (Greenhouse, Lever and Ashby each publish a board's jobs as plain data, with no key and no scraping), and work out
+  what the hiring says: which tools and topics the jobs name (data warehouse, AI, security, cloud, sales tools),
+  whether a VP, a director or a head of something is being hired, how many jobs are new this week, and a score from 0
+  to 100. The accounts scoring 50 or more go to Slack, and every account is kept as a row in a Google Sheet so you
+  can see it move week by week. List your accounts in the first step, with the board each one uses and its name
+  there (the last part of its careers page's address). Needs: Slack (team) and Google Sheets (sheets).
+category: Sales
+trigger:
+  schedule: { every: week, on: [monday], at: "08:00", timezone: America/New_York }
+# What a test runs on: an event as this trigger gives it.
+sample:
+  scheduled_at: '2026-11-30T13:00:00Z'
+steps:
+  - name: accounts
+    set:
+      # Each company, the careers board it uses (greenhouse, lever or ashby) and its name on that board.
+      list: >-
+        {{ [{ company: "Northwind Freight", board: "greenhouse", id: "northwindfreight" }, { company:
+        "Lakeside Health", board: "lever", id: "lakesidehealth" }, { company: "Brightline Robotics", board: "ashby",
+        id: "brightline" }] }}
+  - name: boards
+    for_each:
+      items: '{{ steps.accounts.list }}'
+      steps:
+        - name: jobs
+          http:
+            url: >-
+              {{ If((item.board = "greenhouse"), (("https://boards-api.greenhouse.io/v1/boards/" & item.id) & "/jobs?content=true"), If((item.board = "lever"), (("https://api.lever.co/v0/postings/" & item.id) & "?mode=json"), ("https://api.ashbyhq.com/posting-api/job-board/" & item.id))) }}
+            headers: { Accept: application/json }
+            # A company that closed its board, or a name written wrong, is not a failure: it shows as "no board".
+            fail_on_status: false
+            timeout: 30s
+            sample:
+              jobs:
+                - title: VP of Data Platform
+                  location: { name: "Chicago, IL" }
+                  first_published: '2026-11-25T10:00:00-05:00'
+                  content: "Own our move to Snowflake and dbt. You will lead a team of 12 and our SOC 2 programme."
+                - title: Senior Machine Learning Engineer
+                  location: { name: Remote }
+                  first_published: '2026-10-02T09:00:00-05:00'
+                  content: "Build retrieval (RAG) features on our LLM platform, on AWS and Kubernetes."
+                - title: Account Executive, Mid-Market
+                  location: { name: "Austin, TX" }
+                  first_published: '2026-11-27T12:00:00-05:00'
+                  content: "Sell to operations leaders. Experience with Salesforce and Outreach helps."
+          retry: { attempts: 3, wait: 20s }
+  - name: signals
+    javascript: |
+      // What a job's words say the company is working with. Add your own: a label, and the words that mean it.
+      const TOPICS = {
+        "data warehouse": ["snowflake", "bigquery", "redshift", "databricks", "dbt"],
+        "AI": ["llm", "rag", "machine learning", "generative ai", "openai", "anthropic"],
+        "security": ["soc 2", "iso 27001", "hipaa", "penetration", "zero trust"],
+        "cloud": ["aws", "azure", "gcp", "kubernetes", "terraform"],
+        "sales tools": ["salesforce", "hubspot", "outreach", "gong"],
+        "automation": ["workflow automation", "no-code automation", "integration platform", "rpa"],
+      };
+      const SENIOR = /\b(vp|vice president|director|head of|chief)\b/i;
+      const week = Date.parse(value.scheduled_at) - 7 * 24 * 3600 * 1000;
+      // One shape for the three boards: a title, its text, when it was put up.
+      const read = body => {
+        const list = Array.isArray(body) ? body : (body && Array.isArray(body.jobs) ? body.jobs : []);
+        return list.map(j => ({
+          title: j.title || j.text || "",
+          text: String(j.content || j.descriptionPlain || "").replace(/<[^>]+>/g, " ").toLowerCase(),
+          at: Date.parse(j.first_published || j.publishedAt || "") || (typeof j.createdAt === "number" ? j.createdAt : 0),
+        }));
+      };
+      const rows = steps.accounts.list.map((a, i) => {
+        const answer = (steps.boards[i] || {}).jobs || {};
+        const found = answer.status < 300;
+        const jobs = found ? read(answer.body) : [];
+        // Whole words only: "aws" is not in "laws", nor "rag" in "storage".
+        const named = (j, w) => new RegExp("\\b" + w.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + "\\b")
+          .test(j.title.toLowerCase() + " " + j.text);
+        const topics = Object.keys(TOPICS).filter(t => jobs.some(j => TOPICS[t].some(w => named(j, w))));
+        const senior = jobs.filter(j => SENIOR.test(j.title)).map(j => j.title);
+        const fresh = jobs.filter(j => j.at >= week).length;
+        // Up to 30 for how much they hire, 30 for what they name, 25 for a senior hire, 15 for jobs new this week.
+        const score = Math.min(30, jobs.length * 2) + Math.min(30, topics.length * 10) +
+          (senior.length ? 25 : 0) + Math.min(15, fresh * 5);
+        return { company: a.company, found, jobs: jobs.length, fresh, topics, senior: senior.slice(0, 3), score };
+      }).sort((x, y) => y.score - x.score);
+      const day = value.scheduled_at.slice(0, 10);
+      const hot = rows.filter(r => r.score >= 50);
+      const line = r => "*" + r.company + "* - " + r.score + ": " + r.jobs + " open (" + r.fresh + " new)" +
+        (r.topics.length ? ", naming " + r.topics.join(", ") : "") +
+        (r.senior.length ? "; hiring " + r.senior.join(", ") : "");
+      return {
+        day, hot: hot.length,
+        text: hot.length ? hot.map(line).join("\n") : "No account scored 50 or more this week.",
+        missing: rows.filter(r => !r.found).map(r => r.company),
+        rows: rows.map(r => [day, r.company, r.score, r.jobs, r.fresh, r.topics.join(", "), r.senior.join(", "),
+          r.found ? "" : "no board found"]),
+      };
+  - name: keep
+    for_each:
+      items: '{{ steps.signals.rows }}'
+      steps:
+        - name: row
+          google_sheets:
+            action: add_row
+            credential: sheets
+            spreadsheet_id: your-sheet-id
+            sheet: Hiring
+            values: "{{ item }}"
+          retry: { attempts: 3, wait: 30s }
+  - name: tell
+    slack:
+      credential: team
+      channel: "#sales"
+      text: "Hiring signals for the week of {{ steps.signals.day }}\n{{ steps.signals.text }}"
+    retry: { attempts: 3, wait: 20s }

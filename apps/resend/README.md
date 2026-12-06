@@ -45,7 +45,9 @@ Made by `openduct app from-openapi` from https://github.com/resend/resend-openap
 
 ## Tested
 
-Recorded exchanges made from the API description's schemas (`tests/`): what each request must send, and an answer that fits. Not run against a live Resend account.
+Not run against a live account; tested against recorded exchanges.
+
+Recorded exchanges made from the API description's schemas (`tests/`): what each request must send, and an answer that fits.
 
 ```sh
 openduct app check apps/resend

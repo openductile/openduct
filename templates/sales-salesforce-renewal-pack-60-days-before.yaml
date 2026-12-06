@@ -1,0 +1,122 @@
+format: 2
+name: Prepare a renewal pack in Salesforce 60 days before each contract ends
+description: >-
+  Every weekday morning the active contracts ending in exactly 60 days are found in Salesforce. For each, the
+  account's last year of cases and its won deals are gathered and counted here - open and urgent cases, what they
+  were about, revenue won - with the usage fields you name on the account. A model drafts the renewal summary:
+  health, risks, what to raise, and a next step. It becomes a task for the contract's owner, due in a week, linked
+  to the contract. The model reads the account's name and industry, the counts, and case subjects with email
+  addresses and phone numbers taken out - no contact's name. Needs: a Salesforce credential called salesforce and
+  an AI credential called model.
+category: Sales
+trigger:
+  schedule: { every: week, on: [monday, tuesday, wednesday, thursday, friday], at: "07:00", timezone: America/Chicago }
+# What a test runs on: an event as this trigger gives it.
+sample:
+  scheduled_at: "2026-12-03T13:00:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: usage fields on the Account (API names, with commas; empty for none), and how many
+      # days before the end the pack is made.
+      usage_fields: '{{ "" }}'
+      days_before: "{{ 60 }}"
+  - name: ending
+    salesforce:
+      action: query
+      credential: salesforce
+      soql: >-
+        {{ "SELECT Id, ContractNumber, AccountId, Account.Name, Account.Industry, OwnerId, StartDate, EndDate, ContractTerm
+           FROM Contract WHERE Status = 'Activated' AND EndDate = " & format_time(add_time(scheduled_at, steps.settings.days_before, "days"), "%Y-%m-%d") }}
+    retry: { attempts: 3, wait: 1m }
+  - where: "{{ CountRows(Coalesce(steps.ending, [])) > 0 }}"
+  - name: packs
+    for_each:
+      items: "{{ steps.ending }}"
+      steps:
+        - name: safe
+          set: { account: '{{ If(IsMatch(Coalesce(item.AccountId, ""), "[A-Za-z0-9]{15}([A-Za-z0-9]{3})?"), item.AccountId, "000000000000000") }}' }
+        - name: cases
+          salesforce:
+            action: query
+            credential: salesforce
+            soql: >-
+              {{ "SELECT Subject, Status, Priority, IsClosed, CreatedDate FROM Case WHERE AccountId = '" & steps.safe.account &
+                 "' AND CreatedDate = LAST_N_DAYS:365 ORDER BY CreatedDate DESC LIMIT 200" }}
+          retry: { attempts: 3, wait: 30s }
+        - name: deals
+          salesforce:
+            action: query
+            credential: salesforce
+            soql: >-
+              {{ "SELECT Amount, CloseDate, Type FROM Opportunity WHERE AccountId = '" & steps.safe.account &
+                 "' AND IsWon = true AND CloseDate = LAST_N_DAYS:730" }}
+          retry: { attempts: 3, wait: 30s }
+        - name: usage
+          if:
+            when: "{{ Not(IsBlank(steps.settings.usage_fields)) }}"
+            then:
+              - name: account
+                salesforce:
+                  action: query
+                  credential: salesforce
+                  soql: '{{ "SELECT " & regex_replace(steps.settings.usage_fields, "[^A-Za-z0-9_,]", "") & " FROM Account WHERE Id = ''" & steps.safe.account & "''" }}'
+                retry: { attempts: 3, wait: 30s }
+        - name: facts
+          javascript: |
+            const clean = (t) => String(t || "").replace(/[\w.+-]+@[\w-]+(\.[\w-]+)+/g, "[email]").replace(/\+?\d[\d\s().-]{7,}\d/g, "[phone]").slice(0, 120);
+            const cases = steps.cases || [];
+            const open = cases.filter((c) => !c.IsClosed);
+            const urgent = open.filter((c) => /high|urgent|critical/i.test(c.Priority || ""));
+            const won = (steps.deals || []).reduce((a, d) => a + Number(d.Amount || 0), 0);
+            const usage = ((steps.account || [])[0]) || {};
+            const fields = String(steps.settings.usage_fields || "").split(",").map((f) => f.trim()).filter(Boolean);
+            return {
+              cases: cases.length, open: open.length, urgent: urgent.length, won: Math.round(won), deals: (steps.deals || []).length,
+              subjects: cases.slice(0, 25).map((c) => (c.IsClosed ? "closed" : "open") + ", " + (c.Priority || "no priority") + ": " + clean(c.Subject)),
+              usage: fields.map((f) => f + ": " + (usage[f] === undefined || usage[f] === null ? "not set" : usage[f])),
+            };
+        - name: draft
+          ai:
+            credential: model
+            system: >-
+              You prepare an account manager for a contract renewal. From the facts given only, write: health (good,
+              watch or at risk) with one sentence why; up to three risks; up to three things to raise in the renewal
+              conversation; and one next step. Plain, short sentences; no figures that are not in the facts.
+            prompt: >-
+              {{ "Account: " & item.Account.Name & " (" & Coalesce(item.Account.Industry, "industry not set") & ")" & Char(10) &
+                 "Contract " & item.ContractNumber & ": " & item.StartDate & " to " & item.EndDate & ", " & Coalesce(item.ContractTerm, "?") & " months" & Char(10) &
+                 "Cases in the last year: " & steps.facts.cases & ", open " & steps.facts.open & ", open and urgent " & steps.facts.urgent & Char(10) &
+                 "Won deals in two years: " & steps.facts.deals & ", total " & steps.facts.won & Char(10) &
+                 If(CountRows(steps.facts.usage) = 0, "", "Usage: " & Concat(steps.facts.usage, Value, "; ") & Char(10)) &
+                 "Recent cases:" & Char(10) & Concat(steps.facts.subjects, Value, Char(10)) }}
+            schema:
+              type: object
+              properties:
+                health: { type: string, enum: [good, watch, at risk] }
+                why: { type: string, maxLength: 300 }
+                risks: { type: array, items: { type: string, maxLength: 200 }, maxItems: 3 }
+                raise: { type: array, items: { type: string, maxLength: 200 }, maxItems: 3 }
+                next_step: { type: string, maxLength: 200 }
+              required: [health, why]
+            temperature: 0.2
+            max_tokens: 800
+          retry: { attempts: 2, wait: 30s }
+        - name: task
+          salesforce:
+            action: create_task
+            credential: salesforce
+            subject: '{{ "Renewal pack: " & item.Account.Name & ", contract ends " & item.EndDate }}'
+            owner_id: "{{ item.OwnerId }}"
+            what_id: "{{ item.Id }}"
+            due_date: '{{ format_time(add_time(scheduled_at, 7, "days"), "%Y-%m-%d") }}'
+            priority: '{{ If(steps.draft.json.health = "at risk", "High", "Normal") }}'
+            description: >-
+              {{ "Health: " & Coalesce(steps.draft.json.health, "not judged") & " - " & Coalesce(steps.draft.json.why, "the draft did not finish; the facts are below.") & Char(10) & Char(10) &
+                 If(CountRows(Coalesce(steps.draft.json.risks, [])) = 0, "", "Risks:" & Char(10) & Concat(steps.draft.json.risks, "- " & Value, Char(10)) & Char(10) & Char(10)) &
+                 If(CountRows(Coalesce(steps.draft.json.raise, [])) = 0, "", "To raise:" & Char(10) & Concat(steps.draft.json.raise, "- " & Value, Char(10)) & Char(10) & Char(10)) &
+                 If(IsBlank(steps.draft.json.next_step), "", "Next step: " & steps.draft.json.next_step & Char(10) & Char(10)) &
+                 "The facts (counted from Salesforce): " & steps.facts.cases & " cases in a year, " & steps.facts.open & " open (" & steps.facts.urgent & " urgent); " &
+                 steps.facts.deals & " won deals in two years, " & steps.facts.won & " in all" &
+                 If(CountRows(steps.facts.usage) = 0, ".", "; " & Concat(steps.facts.usage, Value, "; ") & ".") & Char(10) & "Drafted by a model - check it." }}
+          retry: { attempts: 3, wait: 30s }

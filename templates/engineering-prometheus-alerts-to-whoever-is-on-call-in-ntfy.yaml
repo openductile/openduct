@@ -1,0 +1,73 @@
+format: 2
+name: Prometheus alerts sent to whoever is on call today, in ntfy
+description: >-
+  Alertmanager hands each group of Prometheus alerts to this workflow, and the notification goes to the phone of
+  whoever is on call today - from a simple rota by weekday, with a fallback person - through ntfy. Critical alerts
+  ring at the highest priority, warnings quietly, and a resolved group says so, so nobody keeps looking at a
+  problem that is gone. Each notification says what is firing, where, and the alert's summary, and opens the
+  alert's graph when tapped. Change the rota in one place when the week changes. Nothing is sent to a model.
+  Needs: a webhook receiver in Alertmanager pointed at this workflow's address with its token as a bearer token,
+  and an ntfy credential called ntfy (ntfy.sh or your own server).
+category: Engineering
+# In alertmanager.yml:
+#   receivers:
+#     - name: openduct
+#       webhook_configs:
+#         - url: <this workflow's address>
+#           send_resolved: true
+#           http_config: { authorization: { credentials: <this workflow's token> } }
+trigger:
+  webhook: { token: "" }
+# What a test runs on: a group of alerts as Alertmanager sends it.
+sample:
+  version: "4"
+  groupKey: '{}:{alertname="HighErrorRate", service="checkout"}'
+  truncatedAlerts: 0
+  status: firing
+  receiver: openduct
+  groupLabels: { alertname: HighErrorRate, service: checkout }
+  commonLabels: { alertname: HighErrorRate, service: checkout, severity: critical }
+  commonAnnotations: { summary: More than 5% of checkout requests fail }
+  externalURL: "http://alertmanager.internal:9093"
+  alerts:
+    - status: firing
+      labels: { alertname: HighErrorRate, service: checkout, severity: critical, instance: "api-2:8080" }
+      annotations: { summary: More than 5% of checkout requests fail, description: "7.4% of requests to /checkout answered 5xx in the last 5 minutes." }
+      startsAt: "2026-12-04T21:14:30Z"
+      endsAt: "0001-01-01T00:00:00Z"
+      generatorURL: "http://prometheus.internal:9090/graph?g0.expr=job%3Aerrors%3Aratio5m+%3E+0.05"
+      fingerprint: 5c9b3f1e2d7a8c40
+steps:
+  - name: settings
+    set:
+      # Change these to your own: who is on call each weekday, who takes it when nobody is, and each person's topic.
+      on_call: '{{ { Mon: "ana", Tue: "ana", Wed: "bo", Thu: "bo", Fri: "chen", Sat: "chen", Sun: "ana" } }}'
+      owner: '{{ "ana" }}'
+      topics: '{{ { ana: "oncall-ana-7f3k", bo: "oncall-bo-2m9q", chen: "oncall-chen-x4p1" } }}'
+      time_zone: '{{ "Europe/Berlin" }}'
+  - name: who
+    set:
+      person: '{{ get(steps.settings.on_call, format_time(Now(), "%a", steps.settings.time_zone), steps.settings.owner) }}'
+      severity: '{{ Coalesce(commonLabels.severity, First(alerts).labels.severity, "warning") }}'
+      # Which way it goes: resolved, critical or the rest.
+      kind: '{{ If(status = "resolved", "resolved", If(Coalesce(commonLabels.severity, First(alerts).labels.severity) = "critical", "critical", "other")) }}'
+  - name: words
+    set:
+      title: >-
+        {{ If(steps.who.kind = "resolved", "Resolved: ", "[" & Upper(steps.who.severity) & "] ") & Coalesce(groupLabels.alertname, commonLabels.alertname, "Alert") &
+        If(IsBlank(groupLabels.service), "", " - " & groupLabels.service) & If(CountRows(alerts) > 1, " (" & CountRows(alerts) & ")", "") }}
+      message: >-
+        {{ Concat(FirstN(alerts, 10) As a,
+        Coalesce(a.labels.instance, a.labels.job, "") & ": " & Coalesce(a.annotations.summary, a.annotations.description, a.labels.alertname), Char(10)) &
+        If(CountRows(alerts) > 10, Char(10) & "... and " & (CountRows(alerts) - 10) & " more", "") }}
+  - name: sent
+    ntfy:
+      action: send
+      credential: ntfy
+      topic: '{{ get(steps.settings.topics, steps.who.person, get(steps.settings.topics, steps.settings.owner)) }}'
+      title: "{{ steps.words.title }}"
+      message: "{{ steps.words.message }}"
+      priority: '{{ Switch(steps.who.kind, "critical", 5, "resolved", 2, 3) }}'
+      tags: '{{ Switch(steps.who.kind, "critical", ["rotating_light"], "resolved", ["white_check_mark"], ["warning"]) }}'
+      click: "{{ Coalesce(First(alerts).generatorURL, externalURL) }}"
+    retry: { attempts: 3, wait: 10s }

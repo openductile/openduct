@@ -13,6 +13,7 @@ mod content;
 mod filters;
 mod fonts;
 mod lex;
+mod place;
 
 use lex::{Lexer, Object, white};
 
@@ -298,15 +299,29 @@ impl<'a> Document<'a> {
     }
 }
 
-/// A PDF's text, page after page (a blank line between pages), and how many pages it has.
-pub(super) fn text(bytes: &[u8]) -> Result<(String, usize), String> {
+/// A PDF's text, page after page (a blank line between pages, a page with none left out of it).
+pub(super) fn joined(pages: &[String]) -> String {
+    let mut out = String::new();
+    for page in pages.iter().filter(|p| !p.is_empty()) {
+        if !out.is_empty() {
+            out.push_str("\n\n");
+        }
+        out.push_str(page);
+    }
+    out
+}
+
+/// A PDF's text, each page's - with a tab between a table's columns when `columns` is asked for.
+pub(super) fn pages(bytes: &[u8], columns: bool) -> Result<Vec<String>, String> {
     let mut doc = Document::open(bytes)?;
     let pages = doc.pages();
     if pages.is_empty() {
         return Err("the PDF has no pages to read".to_owned());
     }
     let mut reader = content::Reader::default();
-    let mut out = String::new();
+    reader.columns = columns;
+    let mut out = Vec::with_capacity(pages.len());
+    let mut size = 0;
     for (page, resources) in &pages {
         let contents = match page.get(b"Contents") {
             Some(Object::Array(list)) => list.clone(),
@@ -326,16 +341,14 @@ pub(super) fn text(bytes: &[u8]) -> Result<(String, usize), String> {
         let mut page_text = String::new();
         reader.run(&mut doc, &bytes, resources, &mut page_text, 0);
         let page_text: Vec<&str> = page_text.lines().map(str::trim).collect();
-        let page_text = page_text.join("\n");
-        if !out.is_empty() {
-            out.push_str("\n\n");
-        }
-        out.push_str(page_text.trim());
-        if out.len() > MAX_TEXT {
+        let page_text = page_text.join("\n").trim().to_owned();
+        size += page_text.len() + 2;
+        if size > MAX_TEXT {
             return Err(format!("a PDF of more than {MAX_TEXT} bytes of text"));
         }
+        out.push(page_text);
     }
-    Ok((out, pages.len()))
+    Ok(out)
 }
 
 #[cfg(test)]

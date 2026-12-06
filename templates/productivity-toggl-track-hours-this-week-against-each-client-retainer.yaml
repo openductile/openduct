@@ -1,0 +1,78 @@
+format: 2
+name: Hours tracked this week in Toggl Track against each client's retainer, by email
+description: >-
+  Every Friday afternoon you get one email with the hours tracked this week for each client against their retainer:
+  how many hours were tracked, how many the retainer holds, how many are left - or how far over it is - with the
+  clients over their retainer first, then those nearly there. Each client's retainer is read from its notes in Toggl
+  Track (write "Retainer: 10 hours a week" there), or from the list below; clients with neither are listed apart,
+  as are hours not on any client. A timer still running is counted up to now. Hours are those tracked by the person
+  whose API token it is. Needs: a Toggl Track credential called toggl, a Gmail credential called gmail, your
+  workspace's id and the address to send it to below.
+category: Productivity
+trigger:
+  schedule: { every: week, on: [friday], at: "16:00", timezone: Europe/London }
+# What a test runs on: the Friday the email is due.
+sample:
+  scheduled_at: "2026-12-04T16:00:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the workspace (Who you are gives its default_workspace_id), who gets the email,
+      # your time zone (the schedule's too), and retainers not written in a client's notes (hours a week, by the client's name).
+      workspace_id: '{{ "4100001" }}'
+      to: '{{ "you@your-studio.example" }}'
+      time_zone: '{{ "Europe/London" }}'
+      retainers: "{{ { 'Mill Lane Dental': 8 } }}"
+  - name: week
+    set:
+      start: '{{ trunc_time(scheduled_at, "week", steps.settings.time_zone) }}'
+  - name: clients
+    toggl_track:
+      action: list_clients
+      credential: toggl
+      workspace_id: "{{ steps.settings.workspace_id }}"
+    retry: { attempts: 3, wait: 30s }
+  - name: entries
+    toggl_track:
+      action: find_time_entries
+      credential: toggl
+      from: '{{ format_time(steps.week.start, "%Y-%m-%dT%H:%M:%SZ") }}'
+      until: '{{ format_time(add_time(steps.week.start, 7, "days"), "%Y-%m-%dT%H:%M:%SZ") }}'
+    retry: { attempts: 3, wait: 30s }
+  # Each client's hours this week - a running timer counted up to now - against its retainer.
+  - name: tally
+    set:
+      list: >-
+        {{ With({ hours: ForAll(steps.entries As e, { client_id: e.client_id,
+            hours: If(e.duration >= 0, e.duration, diff_time(Now(), parse_time(e.start), "seconds")) / 3600 }) },
+          ForAll(steps.clients As c, With({
+              retainer: If(regex_match(Coalesce(c.notes, ""), "(?i)retainer\D{0,20}[0-9]"),
+                Value(regex_replace(Coalesce(c.notes, ""), "(?is)^.*?retainer\D{0,20}?([0-9]+([.][0-9]+)?).*$", "$1")),
+                get(steps.settings.retainers, c.name)),
+              tracked: Round(Sum(Filter(hours As h, h.client_id = c.id), hours), 1) },
+            { client: c.name, retainer: retainer, hours: tracked,
+              left: If(IsBlank(retainer), Blank(), Round(retainer - tracked, 1)),
+              used: If(Or(IsBlank(retainer), retainer = 0), Blank(), tracked / retainer) }))) }}
+      no_client: >-
+        {{ Round(Sum(Filter(steps.entries As e, IsBlank(e.client_id)),
+          If(duration >= 0, duration, diff_time(Now(), parse_time(start), "seconds")) / 3600), 1) }}
+  - name: report
+    set:
+      with_retainer: '{{ Sort(Filter(steps.tally.list As r, Not(IsBlank(r.retainer))), used, "desc") }}'
+      without: '{{ Filter(steps.tally.list As r, And(IsBlank(r.retainer), r.hours > 0)) }}'
+      over: '{{ CountRows(Filter(steps.tally.list As r, And(Not(IsBlank(r.retainer)), r.left < 0))) }}'
+  - gmail:
+      action: send_email
+      credential: gmail
+      to: "{{ steps.settings.to }}"
+      subject: >-
+        {{ "Retainer hours, week of " & format_time(steps.week.start, "%d %B", steps.settings.time_zone) &
+        If(steps.report.over > 0, ": " & steps.report.over & " client" & If(steps.report.over = 1, "", "s") & " over", "") }}
+      text: >-
+        {{ "Hours tracked this week (from " & format_time(steps.week.start, "%A %d %B", steps.settings.time_zone) & "), against each client's retainer:" & Char(10) & Char(10) &
+        If(CountRows(steps.report.with_retainer) = 0, "No client has a retainer yet - write one in a client's notes in Toggl Track, such as Retainer: 10 hours a week.",
+          Concat(steps.report.with_retainer, "- " & client & ": " & fixed(hours, 1) & " of " & fixed(retainer, 1) & " h, " &
+            If(left < 0, fixed(-left, 1) & " h OVER", fixed(left, 1) & " h left") & If(And(left >= 0, used >= 0.8), " (nearly there)", ""), Char(10))) &
+        If(CountRows(steps.report.without) = 0, "", Char(10) & Char(10) & "Without a retainer: " & Concat(steps.report.without, client & " " & fixed(hours, 1) & " h", ", ") & ".") &
+        If(steps.tally.no_client > 0, Char(10) & Char(10) & "Not on any client: " & fixed(steps.tally.no_client, 1) & " h.", "") }}
+    retry: { attempts: 3, wait: 30s }

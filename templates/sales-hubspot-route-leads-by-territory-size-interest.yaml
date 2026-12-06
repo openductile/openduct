@@ -1,0 +1,93 @@
+format: 2
+name: Route new HubSpot leads to the right seller by country, company size and interest, with the reason
+description: >-
+  Each new contact in HubSpot without an owner is given one by your rules: the territory its country is in, the
+  enterprise seller of that territory when the company is large, and a product specialist when it asked about a
+  product that needs one. The owner is set, and a note on the contact says which rules decided it, so anyone can see
+  why. The rules are applied here, in order - no model guesses. Contacts with no country go to the person you name
+  for them. Needs: a HubSpot credential called hubspot (a private app with crm.objects.contacts.read and write,
+  crm.objects.owners.read, and notes).
+category: Sales
+trigger:
+  hubspot: { when: new_contact, credential: hubspot }
+# What a test runs on: a contact as the trigger gives it.
+sample:
+  id: "5101"
+  properties: { email: buyer@nordfrakt.example, firstname: Jonas, company: Nordfrakt, createdate: "2026-12-03T09:12:00Z" }
+steps:
+  - name: settings
+    set:
+      # Change these to your own: each territory's countries (names or two-letter codes) and its sellers' HubSpot
+      # emails, the company size from which a lead is enterprise, the contact property holding the product asked
+      # about, the products that go to a specialist, and who gets leads with no country.
+      territories: >-
+        {{ [ { name: "DACH", countries: ["Germany", "DE", "Austria", "AT", "Switzerland", "CH"], owner: "lena@harbourworks.example", enterprise: "max@harbourworks.example" },
+             { name: "Nordics", countries: ["Sweden", "SE", "Norway", "NO", "Denmark", "DK", "Finland", "FI"], owner: "tom@harbourworks.example", enterprise: "max@harbourworks.example" },
+             { name: "UK and Ireland", countries: ["United Kingdom", "UK", "GB", "Ireland", "IE"], owner: "amira@harbourworks.example", enterprise: "amira@harbourworks.example" } ] }}
+      enterprise_from: "{{ 500 }}"
+      interest_property: '{{ "product_interest" }}'
+      specialists: '{{ [ { product: "Fleet API", owner: "devi@harbourworks.example" } ] }}'
+      no_territory: '{{ "sales-desk@harbourworks.example" }}'
+  - name: contact
+    hubspot:
+      action: get_contacts
+      credential: hubspot
+      ids: "{{ [id] }}"
+      properties: '{{ "country,numemployees,company,hubspot_owner_id," & steps.settings.interest_property }}'
+    retry: { attempts: 3, wait: 30s }
+  # Only contacts no one owns yet.
+  - where: "{{ IsBlank(First(steps.contact).properties.hubspot_owner_id) }}"
+  - name: route
+    javascript: |
+      const s = steps.settings;
+      const p = ((steps.contact || [])[0] || {}).properties || {};
+      const country = String(p.country || "").trim();
+      const c = country.toLowerCase();
+      const territory = c ? s.territories.find((t) => t.countries.some((x) => String(x).toLowerCase() === c)) : null;
+      // HubSpot's company sizes are ranges ("25-50", "1000+"); the lower end decides.
+      const size = Number((String(p.numemployees || "").match(/\d[\d,]*/) || ["0"])[0].replace(/,/g, ""));
+      const interest = String(p[s.interest_property] || "").trim();
+      const specialist = interest ? s.specialists.find((x) => x.product.toLowerCase() === interest.toLowerCase()) : null;
+      const why = [];
+      let owner;
+      if (!territory) {
+        owner = s.no_territory;
+        why.push(country ? "the country \"" + country + "\" is in no territory" : "the contact has no country");
+      } else {
+        owner = territory.owner;
+        why.push(country + " is in " + territory.name);
+        if (size >= Number(s.enterprise_from) && territory.enterprise) {
+          owner = territory.enterprise;
+          why.push("the company has " + p.numemployees + " employees, " + s.enterprise_from + " or more, so it goes to " + territory.name + "'s enterprise seller");
+        }
+      }
+      if (specialist) {
+        owner = specialist.owner;
+        why.push("it asked about " + specialist.product + ", which a specialist handles");
+      }
+      return { owner: owner.toLowerCase(), why, territory: territory ? territory.name : "" };
+  - name: owners
+    hubspot: { action: list_owners, credential: hubspot, email: "{{ steps.route.owner }}" }
+    retry: { attempts: 3, wait: 30s }
+  - name: chosen
+    set:
+      id: '{{ Coalesce(First(Filter(Coalesce(steps.owners, []), Lower(email) = steps.route.owner)).id, "") }}'
+      name: >-
+        {{ Coalesce(TrimEnds(First(Filter(Coalesce(steps.owners, []), Lower(email) = steps.route.owner)).firstName & " " &
+                    First(Filter(Coalesce(steps.owners, []), Lower(email) = steps.route.owner)).lastName), steps.route.owner) }}
+  # An owner's email that is not a HubSpot user stops here, said in the run's record, rather than a wrong owner.
+  - where: "{{ Not(IsBlank(steps.chosen.id)) }}"
+  - name: assign
+    hubspot:
+      action: update_contact
+      credential: hubspot
+      contact_id: "{{ id }}"
+      properties: "{{ { hubspot_owner_id: steps.chosen.id } }}"
+    retry: { attempts: 3, wait: 30s }
+  - name: explain
+    hubspot:
+      action: add_contact_note
+      credential: hubspot
+      contact_id: "{{ id }}"
+      body: '{{ "Assigned to " & steps.chosen.name & " by the lead routing rules: " & Concat(steps.route.why, Value, "; ") & "." }}'
+    retry: { attempts: 3, wait: 30s }

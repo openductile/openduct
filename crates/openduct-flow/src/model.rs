@@ -12,22 +12,34 @@ use serde_json::{Map, Value as Json};
 
 use crate::template::Template;
 
-mod agent; // G2 AI agents
-mod ai_steps; // G7 more AI steps
-mod app_trigger; // G3 app triggers
-mod files; // G6 files
+mod agent; // AI agents
+mod ai_steps; // more AI steps
+mod app_trigger; // app triggers
+mod browser; // browser
+mod computer; // computer use
+mod data; // data steps: jwt, markdown, compare, only_new
+mod files; // files
+mod guard; // guards
+mod hook_stream; // a webhook's answer as it is written
+mod http;
 mod kinds;
 mod mailbox; // messaging
 pub(crate) use kinds::KINDS;
 mod mcp; // MCP
+mod merge;
 mod more;
+pub use hook_stream::HookStream;
+pub use more::{MAX_RESPOND_WITHIN, RESPOND_WITHIN, Respond};
 mod retrieval; // retrieval
+mod shell; // command and SSH
 mod storage; // storage
 pub(crate) mod tables; // data tables
 mod waits; // forms-and-resume
 mod web; // web
 
-pub use app_trigger::AppTrigger; // G3 app triggers
+pub use app_trigger::AppTrigger; // app triggers
+pub(crate) use merge::{Join, Merge, MergeMode, Prefer};
+pub use more::duration;
 
 /// The most steps a workflow has, branches and loops included.
 pub const MAX_STEPS: usize = 200;
@@ -47,13 +59,25 @@ pub struct Workflow {
     pub runs_at_once: u32,
     /// MCP: offered as a tool (`tool:`), to AI assistants through the studio's MCP server and to agents.
     pub tool: Option<crate::tool::Tool>,
+    /// How long a run may take (`timeout: 10m`, at most 3 hours, the most any run takes): one that takes longer is
+    /// stopped where it is and fails. Time spent waiting for a form, an approval or a time to come is not counted.
+    pub timeout: Option<Duration>,
+    /// Where its failed runs go, what its history keeps and shows, the time each run saves (see [`crate::runs`]).
+    pub runs: crate::runs::RunSettings,
 }
 
 /// What starts a run.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Trigger {
-    /// A request to `/hooks/<workflow id>`; a token, when given, must come with it.
-    Webhook { token: Option<String> },
+    /// A request to `/hooks/<workflow id>`; a token, when given, must come with it - or the caller signs in as the
+    /// credential says (a `basic`, `bearer`, `header` or `jwt` one); from one of `allow_from`, when it lists any; its
+    /// answer sent as a step writes it, when it says `stream`.
+    Webhook {
+        token: Option<String>,
+        credential: Option<String>,
+        allow_from: Vec<crate::ip_range::IpRange>,
+        stream: Option<HookStream>,
+    },
     /// A run at each interval, counted from midnight UTC (`every: 15m` runs at :00, :15, :30, :45).
     Every(Duration),
     // cron-schedules
@@ -66,21 +90,22 @@ pub enum Trigger {
     Manual,
     /// A run for each record another workflow sends to CatchErr: that record, with why its run failed.
     Failed { workflow: String },
+    /// A run for each failed run another workflow sends here, naming this one in its `on_failure`.
+    FailedRuns,
     /// A run for each message of a conversation, on the studio's chat page, a site's or a front end's: see
-    /// [`crate::chat`]. // chat trigger (G8)
+    /// [`crate::chat`].
     Chat(Box<crate::chat::Chat>),
     /// A run for each answer to a form the studio serves at `/forms/<hook>`: the answers, by field.
-    // forms-and-resume
     Form(Box<crate::forms::Form>),
-    /// A trigger of an app's: a poll for new items, or the app's own webhook deliveries. // G3 app triggers
+    /// A trigger of an app's: a poll for new items, or the app's own webhook deliveries.
     App(AppTrigger),
-    /// A table's new or changed rows, polled by a cursor column. // sql databases
+    /// A table's new or changed rows, polled by a cursor column.
     Rows(Box<crate::databases::trigger::RowsTrigger>),
-    /// New files in a folder, polled, or a Redis channel's messages (see [`crate::storage::Watch`]). // storage
+    /// New files in a folder, polled, or a Redis channel's messages (see [`crate::storage::Watch`]).
     Storage(Box<crate::storage::Watch>),
-    /// A feed's new items, polled (see [`crate::web::FeedTrigger`]). // web
+    /// A feed's new items, polled (see [`crate::web::FeedTrigger`]).
     Feed(Box<crate::web::FeedTrigger>),
-    /// New messages in a folder of any mailbox, over IMAP (see [`crate::mailbox::MailWatch`]). // messaging
+    /// New messages in a folder of any mailbox, over IMAP (see [`crate::mailbox::MailWatch`]).
     Mailbox(Box<crate::mailbox::MailWatch>),
 }
 
@@ -135,8 +160,11 @@ pub enum Kind {
         language: &'static str,
         code: String,
         time: Duration,
-        /// It is given the workflow's state (`state`), and what it leaves there is kept. // data tables
+        /// It is given the workflow's state (`state`), and what it leaves there is kept.
         state: bool,
+        /// It runs on this machine's Python or Node.js, with packages (see [`crate::script_runtime`]); none: on the
+        /// built-in engine.
+        runtime: Option<Box<crate::script_runtime::OnMachine>>,
     },
     /// An e-mail, through the mail server a credential names.
     Email(Email),
@@ -145,22 +173,14 @@ pub enum Kind {
         cases: Vec<Case>,
         otherwise: Vec<Step>,
     },
-    /// Lists, or records, made one.
-    Merge {
-        of: Vec<Compiled>,
-        mode: MergeMode,
-        key: Option<String>,
-    },
+    /// Lists, or records, made one: appended, joined, paired, matched, or the one input that has something.
+    Merge(Box<Merge>),
     /// A list's items kept, ordered, made unique and cut short, in that order (each an expression over `item`).
     List(ListOps),
     /// A list's items grouped by a key, each group counted and summed, averaged, its least and greatest found.
     Group(GroupOps),
-    /// The answer a webhook's caller gets.
-    Respond {
-        status: u16,
-        headers: Vec<(String, Template)>,
-        body: Tree,
-    },
+    /// The answer a webhook's caller gets: a body, or a file.
+    Respond(Box<Respond>),
     /// Another workflow of the same workspace, run for a record and its result given back.
     RunWorkflow {
         workflow: String,
@@ -179,9 +199,9 @@ pub enum Kind {
     Stop {
         error: Option<Template>,
     },
-    /// An AI step with a task of its own: classify, sentiment, extract, summarise, or `ai` with a schema. // G7
+    /// An AI step with a task of its own: classify, sentiment, extract, summarise, or `ai` with a schema.
     Ai(Box<crate::ai_steps::AiStep>),
-    // G2 AI agents
+    // AI agents
     /// A model that chooses tools to reach a goal, over several turns (see [`crate::agent`]).
     Agent(Box<crate::agent::Agent>),
     /// MCP: a tool of an MCP server called, or its tools listed (see [`crate::mcp`]).
@@ -189,25 +209,41 @@ pub enum Kind {
     /// Text split into pieces, a vector store's pieces added, found or deleted, an answer from documents.
     Retrieval(crate::retrieval::Retrieval), // retrieval
     /// The run stops here until an answer comes - a form, an approval, a call, a time - and goes on from here.
-    // forms-and-resume
     Pause(crate::waits::Pause),
-    /// Rows of a workspace's data table: got, counted, added, changed, taken away. // data tables
+    /// Rows of a workspace's data table: got, counted, added, changed, taken away.
     Table(tables::TableStep),
-    /// The workflow's own values, kept between its runs. // data tables
+    /// The workflow's own values, kept between its runs.
     State(tables::StateAction),
-    /// Rows, a value or text read from a file. // G6 files
+    /// Rows, a value or text read from a file.
     Extract(crate::files::Extract),
-    /// A file made of rows, a value, text or Base64. // G6 files
+    /// A file made of rows, a value, text or Base64.
     Convert(crate::files::Convert),
-    /// A file's details, and the file again - renamed when asked. // G6 files
+    /// A file's details, and the file again - renamed when asked.
     FileDetails(crate::files::Details),
+    /// A text checked: personal data masked; words, patterns, links, topics refused (see [`crate::guard`]).
+    Guard(Box<crate::guard::GuardStep>),
+    /// An agent's conversation read, added to or cleared (see [`crate::agent::memory_step`]).
+    Memory(Box<crate::agent::memory_step::MemoryStep>),
+    /// A model works a desktop the admin runs, from pictures of it (see [`crate::computer`]).
+    Computer(Box<crate::computer::ComputerStep>),
     Database(Box<crate::databases::Query>), // sql databases: MySQL, SQL Server, newer PostgreSQL
-    /// Files in a folder or on a server, an archive, or Redis's keys (see [`crate::storage`]). // storage
+    /// Files in a folder or on a server, an archive, or Redis's keys (see [`crate::storage`]).
     Storage(crate::storage::StorageStep),
-    /// A page fetched, fields picked out of it, a site crawled, a sitemap or a feed read (see [`crate::web`]). // web
+    /// A page of a real browser opened, acted on and read (see [`crate::browser`]).
+    Browser(Box<crate::browser::BrowserStep>),
+    /// A page fetched, fields picked out of it, a site crawled, a sitemap or a feed read (see [`crate::web`]).
     Web(Box<crate::web::WebStep>),
-    /// A mailbox's messages over IMAP: listed, read, marked, moved, deleted (see [`crate::mailbox`]). // messaging
+    /// A mailbox's messages over IMAP: listed, read, marked, moved, deleted (see [`crate::mailbox`]).
     Mailbox(Box<crate::mailbox::MailboxStep>),
+    /// A program run on this machine, or a command on a server over SSH (see [`crate::shell`]).
+    Shell(crate::shell::ShellStep),
+    /// A JSON Web Token signed, checked or read; Markdown written as HTML and back; two lists compared; only the
+    /// items not seen before (see [`crate::data`]).
+    Data(Box<crate::data::DataStep>),
+    /// A few named values saved with the run, to find its runs by (see [`crate::runs::data`]).
+    RunData(crate::runs::data::RunData),
+    /// A step of a module of its own: a message in the chat (see [`crate::extra_steps`]).
+    Extra(Box<crate::extra_steps::ExtraStep>),
 }
 
 /// One case of a switch: its label, its condition, its steps.
@@ -216,17 +252,6 @@ pub struct Case {
     pub label: String,
     pub when: Compiled,
     pub steps: Vec<Step>,
-}
-
-/// How a merge makes one of several.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MergeMode {
-    /// The lists one after another.
-    Append,
-    /// The records' fields in one record, a later one's winning.
-    Fields,
-    /// The lists' records joined on a key: records with the same key made one.
-    Key,
 }
 
 #[derive(Debug, Clone)]
@@ -275,7 +300,7 @@ pub struct Email {
     pub subject: Template,
     pub text: Option<Template>,
     pub html: Option<Template>,
-    /// Files it carries: each expression a file or a list of files. // G6 files
+    /// Files it carries: each expression a file or a list of files.
     pub attachments: Vec<Compiled>,
 }
 
@@ -286,7 +311,7 @@ pub struct App {
     pub app: &'static str,
     /// The credential it uses, by name.
     pub credential: String,
-    /// Its fields: text with `{{ }}` in it, or JSON with it in its texts (`messages`).
+    /// Its fields: text or a formula, or JSON with them as its texts (`messages`).
     pub fields: Vec<(String, Tree)>,
 }
 
@@ -301,7 +326,7 @@ pub struct Defined {
 
 #[derive(Debug, Clone)]
 pub struct Http {
-    /// A credential added to the request (bearer, header or basic), by name.
+    /// A credential added to the request, by name: bearer, header or basic, or an app's (to that app's hosts only).
     pub credential: Option<String>,
     pub method: String,
     pub url: Template,
@@ -311,9 +336,15 @@ pub struct Http {
     pub timeout: Duration,
     /// An answer of 400 or above fails the step (unless false: the answer is the result either way).
     pub fail_on_status: bool,
-    /// What its answer's body is made: a file when it is one (auto), always a file, or always text. // G6 files
+    /// What its answer's body is made: a file when it is one (auto), always a file, or always text.
     pub response: crate::files::Response,
     pub sample: Option<Json>, // test runs: the answer's body a test run gives, sending nothing
+    /// A list read page after page, and a pause after each batch of its requests (see `crate::http_step::pages`).
+    pub pages: Option<Box<crate::http_step::pages::Pages>>,
+    pub batch: Option<crate::http_step::pages::Batch>,
+    /// The server's certificate taken unchecked (`certificate: unchecked`), and a proxy (see `crate::http_step::way`).
+    pub certificate_unchecked: bool,
+    pub proxy: Option<crate::http_step::way::ProxySetting>,
 }
 
 #[derive(Debug, Clone)]
@@ -322,9 +353,9 @@ pub enum Body {
     Json(Tree),
     Text(Template),
     Form(Vec<(String, Template)>),
-    /// A file's bytes, with its media type. // G6 files
+    /// A file's bytes, with its media type.
     File(Compiled),
-    /// A multipart form: text fields and files. // G6 files
+    /// A multipart form: text fields and files.
     Multipart(Vec<(String, crate::files::Part)>),
 }
 
@@ -355,17 +386,22 @@ impl Workflow {
                 "name"
                     | "id"
                     | "language"
+                    | "format"
                     | "trigger"
                     | "steps"
                     | "description"
                     | "category"
                     | "runs_at_once"
+                    | "expect_run_every"
                     | "sample"
+                    | "timeout"
                     | "tool" // MCP
-            ) {
+            ) && !crate::runs::SETTINGS.contains(&key.as_str())
+            {
                 return Err(format!(
-                    "{key:?} is not a workflow setting: name, trigger, steps, description, category, language, \
-                     runs_at_once, sample"
+                    "{key:?} is not a workflow setting: name, trigger, steps, description, category, format, language, \
+                     runs_at_once, expect_run_every, timeout, sample, {}",
+                    crate::runs::SETTINGS.join(", ")
                 ));
             }
         }
@@ -391,19 +427,23 @@ impl Workflow {
             .to_owned();
         openduct_expr::language(&language).map_err(|e| format!("language: {e}"))?;
         let trigger = trigger(top.get("trigger")).map_err(|e| format!("trigger: {e}"))?;
+        crate::watch::expected(top.get("expect_run_every"))?;
         if matches!(&trigger, Trigger::Failed { workflow } if *workflow == id) {
             return Err("trigger: failed.workflow: another workflow, not this one".to_owned());
         }
         let mut reader = Reader {
             language,
+            format: crate::template::Format::read(top.get("format"))?,
             names: HashSet::new(),
             count: 0,
         };
-        let steps = reader.steps(top.get("steps"), "steps")?;
+        let mut steps = reader.steps(top.get("steps"), "steps")?;
+        crate::agent::memory_step::link(&mut steps)?; // memory step: the agent's memory it reaches
         let tool = crate::tool::offered(top.get("tool"), &name, &trigger)?; // MCP
         if let Trigger::Chat(chat) = &trigger {
-            chat.check(&steps)?; // chat trigger (G8)
+            chat.check(&steps)?; // chat trigger
         }
+        hook_stream::check(&trigger, &steps)?; // a webhook's answer as it is written
         // forms-and-resume
         crate::waits::check(&trigger, &steps)?;
         let runs_at_once = match top.get("runs_at_once") {
@@ -419,6 +459,21 @@ impl Workflow {
                     )
                 })?,
         };
+        let timeout = match top.get("timeout") {
+            None | Some(Json::Null) => None,
+            given => Some(
+                text(given)
+                    .and_then(duration)
+                    .filter(|d| !d.is_zero() && *d <= crate::run::MAX_RUN)
+                    .ok_or("timeout: how long a run may take before it is stopped and failed, as 30s, 10m or 2h: at most 3h")?,
+            ),
+        };
+        let runs = crate::runs::read(top, &id)?;
+        if runs.keep.keeps_steps_only() && answers_from_history(&trigger, tool.as_ref()) {
+            return Err("keep_runs: a chat's and a tool's answers are read from their runs: keep its successful runs \
+                        whole (all)"
+                .to_owned());
+        }
         Ok(Self {
             id,
             name,
@@ -426,8 +481,15 @@ impl Workflow {
             steps,
             runs_at_once,
             tool, // MCP
+            timeout,
+            runs,
         })
     }
+}
+
+/// Whether a workflow's answers to those who call it are read from its runs' history: a chat's, a tool's.
+pub(crate) fn answers_from_history(trigger: &Trigger, tool: Option<&crate::tool::Tool>) -> bool {
+    matches!(trigger, Trigger::Chat(_)) || tool.is_some()
 }
 
 fn text(v: Option<&Json>) -> Option<&str> {
@@ -451,7 +513,7 @@ fn trigger(value: Option<&Json>) -> Result<Trigger, String> {
     let Some(value) = value else {
         return Ok(Trigger::Manual);
     };
-    if value.as_str() == Some("manual") || value.as_str() == Some("webhook") {
+    if matches!(value.as_str(), Some("manual" | "webhook" | "failed")) {
         return trigger(Some(
             &serde_json::json!({ value.as_str().unwrap_or_default(): {} }),
         ));
@@ -478,9 +540,22 @@ fn trigger(value: Option<&Json>) -> Result<Trigger, String> {
     };
     match kind.as_str() {
         "webhook" => {
-            only(&["token"])?;
+            only(&["token", "credential", "allow_from", "stream"])?;
+            let allow_from = crate::ip_range::list(settings.get("allow_from"), "webhook.allow_from")?;
+            let stream = hook_stream::read(settings.get("stream"))?;
+            let token = text(settings.get("token")).map(str::to_owned);
+            // A credential not chosen yet: none.
+            let credential = text(settings.get("credential"))
+                .map(|c| c.trim().to_owned())
+                .filter(|c| !c.is_empty());
+            if token.is_some() && credential.is_some() {
+                return Err("webhook: a token or a credential - callers sign in one way".to_owned());
+            }
             Ok(Trigger::Webhook {
-                token: text(settings.get("token")).map(str::to_owned),
+                token,
+                credential,
+                allow_from,
+                stream,
             })
         }
         "schedule" => {
@@ -517,19 +592,24 @@ fn trigger(value: Option<&Json>) -> Result<Trigger, String> {
         "form" => Ok(Trigger::Form(Box::new(crate::forms::trigger(&settings, "form")?))),
         "failed" => {
             only(&["workflow"])?;
-            let workflow = text(settings.get("workflow"))
-                .filter(|w| !w.trim().is_empty())
-                .ok_or("failed.workflow: the workflow whose failed runs start this one")?;
-            Ok(Trigger::Failed {
-                workflow: workflow.to_owned(),
-            })
+            // Without a workflow: the failed runs every workflow naming this one in its `on_failure` sends.
+            match settings.get("workflow") {
+                None | Some(Json::Null) => Ok(Trigger::FailedRuns),
+                Some(Json::String(w)) if w.trim().is_empty() => Ok(Trigger::FailedRuns),
+                Some(Json::String(w)) => Ok(Trigger::Failed {
+                    workflow: w.trim().to_owned(),
+                }),
+                Some(_) => {
+                    Err("failed.workflow: the id of the workflow whose failed runs start this one".to_owned())
+                }
+            }
         }
-        "chat" => Ok(Trigger::Chat(Box::new(crate::chat::Chat::parse(&settings)?))), // chat trigger (G8)
+        "chat" => Ok(Trigger::Chat(Box::new(crate::chat::Chat::parse(&settings)?))), // chat trigger
         "postgres" | "mysql" | "sqlserver" => crate::databases::trigger::read(kind, &settings), // sql databases
         "storage" | "redis" => crate::storage::watch::trigger(kind, &settings),                 // storage
         "feed" => crate::web::trigger::read(&settings),                                         // web
         "mailbox" => crate::mailbox::watch::trigger(&settings),                                 // messaging
-        // G3 app triggers: an app's own trigger, as `gmail: {when: new_email, credential: ...}`.
+        // app triggers: an app's own trigger, as `gmail: {when: new_email, credential: ...}`.
         app if crate::app_files::find(app).is_some() => {
             app_trigger::read(app, &settings).unwrap_or_else(|| Err(format!("{app:?} is not an app")))
         }
@@ -537,22 +617,6 @@ fn trigger(value: Option<&Json>) -> Result<Trigger, String> {
             "{other:?} is not a trigger: webhook, schedule, topic, manual, form or failed"
         )),
     }
-}
-
-/// `500ms`, `30s`, `5m`, `1h`, `1d`.
-pub fn duration(text: &str) -> Option<Duration> {
-    let text = text.trim();
-    let digits: String = text.chars().take_while(char::is_ascii_digit).collect();
-    let n: u64 = digits.parse().ok()?;
-    let millis = match text.get(digits.len()..)?.trim() {
-        "ms" => n,
-        "s" | "" => n.checked_mul(1_000)?,
-        "m" => n.checked_mul(60_000)?,
-        "h" => n.checked_mul(3_600_000)?,
-        "d" => n.checked_mul(86_400_000)?,
-        _ => return None,
-    };
-    Some(Duration::from_millis(millis))
 }
 
 /// The longest script, and how long one runs: by default and at most.
@@ -565,6 +629,8 @@ const COMMON: &[&str] = &["name", "retry", "on_error"];
 
 struct Reader {
     language: String,
+    /// What is between a field's `{{` and `}}`.
+    format: crate::template::Format,
     names: HashSet<String>,
     count: usize,
 }
@@ -581,7 +647,9 @@ impl Reader {
 
     fn template(&self, source: &Json, at: &str) -> Result<Template, String> {
         match source {
-            Json::String(s) => Template::compile(s, &self.language).map_err(|e| format!("{at}: {e}")),
+            Json::String(s) => {
+                Template::read(s, &self.language, self.format).map_err(|e| format!("{at}: {e}"))
+            }
             Json::Bool(_) | Json::Number(_) => Ok(Template::text(&source.to_string())),
             _ => Err(format!("{at}: text")),
         }
@@ -698,7 +766,7 @@ impl Reader {
             Some(other) => return Err(format!("{at}.on_error: stop or continue, not {other:?}")),
         };
         let body = fields.get(kind.as_str()).unwrap_or(&Json::Null);
-        let kind = self.kind(kind, body, &format!("{at}.{kind}"))?;
+        let kind = self.kind(kind, &name, body, &format!("{at}.{kind}"))?;
         Ok(Step {
             name,
             kind,
@@ -708,7 +776,7 @@ impl Reader {
         })
     }
 
-    fn kind(&mut self, kind: &str, body: &Json, at: &str) -> Result<Kind, String> {
+    fn kind(&mut self, kind: &str, name: &str, body: &Json, at: &str) -> Result<Kind, String> {
         let settings = || body.as_object().ok_or_else(|| format!("{at}: a set of settings"));
         Ok(match kind {
             "set" => {
@@ -751,13 +819,16 @@ impl Reader {
             "respond" => self.respond(body, at)?,
             "run_workflow" => self.run_workflow(body, at)?,
             "datetime" => self.datetime(body, at)?,
-            // G7 more AI steps
+            // more AI steps
             "classify" | "extract" | "summarise" | "sentiment" => self.ai_step(kind, body, at)?,
             "ai" if body.get("schema").is_some() => self.ai_step(kind, body, at)?,
             "mcp" => self.mcp(body, at)?, // MCP
             "split_text" | "vector_store" | "ask_documents" => self.retrieval(kind, body, at)?, // retrieval
             "table" => self.table(body, at)?, // data tables
             "state" => self.state(body, at)?, // data tables
+            "memory" => self.memory_step(body, at)?,
+            "guard" => self.guard(body, at)?,
+            "computer" => self.computer(body, at)?, // computer use
             "mysql" | "sqlserver" => self.database(kind, body, at)?, // sql databases
             "topic" => {
                 let s = settings()?;
@@ -800,11 +871,17 @@ impl Reader {
                     .map(|e| self.template(e, &format!("{at}.error")))
                     .transpose()?,
             },
-            "agent" => self.agent(body, at)?, // G2 AI agents
-            "extract_file" | "convert" | "file_details" => self.file_step(kind, body, at)?, // G6 files
+            "agent" => self.agent(body, at)?, // AI agents
+            "extract_file" | "convert" | "file_details" => self.file_step(kind, body, at)?, // files
             "storage" | "compress" | "redis" => self.storage(kind, body, at)?, // storage
+            "browser" => self.browser(body, at)?, // browser
             "web" => self.web(body, at)?,     // web
             "mailbox" => self.mailbox(body, at)?, // messaging
+            "command" | "ssh" => self.shell(kind, body, at)?, // command and SSH
+            "jwt" | "markdown" | "compare" | "only_new" => self.data_step(kind, name, body, at)?, // data steps
+            "run_data" => Kind::RunData(crate::runs::data::read(body, at, |v, a| self.template(v, a))?),
+            "chat_message" => self.chat_step(body, at)?, // chat during a run
+            "openduct" => self.own_api(body, at)?,       // the studio's own API
             other => match (crate::app_files::find(other), crate::apps::app(other)) {
                 (Some(def), _) => Kind::Defined(self.defined(def, settings()?, at)?),
                 (None, Some(spec)) => Kind::App(self.app(spec, settings()?, at)?),
@@ -836,15 +913,7 @@ impl Reader {
                 ),
             });
         };
-        let kinds: Vec<&str> = def.sign_ins.iter().map(|s| s.id.as_str()).collect();
-        let credential = text(s.get("credential"))
-            .ok_or_else(|| {
-                format!(
-                    "{at}.credential: the credential to use (a {} one)",
-                    kinds.join(" or ")
-                )
-            })?
-            .to_owned();
+        let credential = crate::app_files::credential_named(def, text(s.get("credential")), at)?;
         let known: Vec<&str> = action.inputs.iter().map(|i| i.name.as_str()).collect();
         let mut inputs = Vec::new();
         for (k, v) in s {
@@ -903,6 +972,7 @@ impl Reader {
                     known.join(", ")
                 ));
             }
+            crate::apps::check_field(spec.kind, k, v, &format!("{at}.{k}"))?; // a fallback's form, a choice's
             fields.push((k.clone(), self.tree(v, &format!("{at}.{k}"))?));
         }
         for required in spec.fields.iter().filter(|f| !f.ends_with('?')) {
@@ -914,84 +984,6 @@ impl Reader {
             app: spec.kind,
             credential,
             fields,
-        })
-    }
-
-    fn http(&self, s: &Map<String, Json>, at: &str) -> Result<Http, String> {
-        const SETTINGS: &[&str] = &[
-            "credential",
-            "method",
-            "url",
-            "headers",
-            "query",
-            "json",
-            "body",
-            "form",
-            "timeout",
-            "fail_on_status",
-            // G6 files
-            "file",
-            "multipart",
-            "response",
-            "sample", // test runs
-        ];
-        if let Some(k) = s.keys().find(|k| !SETTINGS.contains(&k.as_str())) {
-            return Err(format!(
-                "{at}.{k}: not a setting of http ({})",
-                SETTINGS.join(", ")
-            ));
-        }
-        let method = text(s.get("method")).unwrap_or("GET").to_ascii_uppercase();
-        if !matches!(
-            method.as_str(),
-            "GET" | "POST" | "PUT" | "PATCH" | "DELETE" | "HEAD"
-        ) {
-            return Err(format!(
-                "{at}.method: GET, POST, PUT, PATCH, DELETE or HEAD, not {method:?}"
-            ));
-        }
-        let url = self.template(
-            s.get("url")
-                .ok_or_else(|| format!("{at}.url: the address to call"))?,
-            &format!("{at}.url"),
-        )?;
-        let bodies = ["json", "body", "form", "file", "multipart"] // G6 files: a file or multipart body
-            .iter()
-            .filter(|b| s.contains_key(**b))
-            .count();
-        if bodies > 1 {
-            return Err(format!("{at}: one of json, body, form, file or multipart"));
-        }
-        let (file_body, response) = self.http_files(s, at)?; // G6 files
-        let body = if let Some(b) = file_body {
-            b
-        } else if let Some(j) = s.get("json") {
-            Body::Json(self.tree(j, &format!("{at}.json"))?)
-        } else if let Some(b) = s.get("body") {
-            Body::Text(self.template(b, &format!("{at}.body"))?)
-        } else if s.contains_key("form") {
-            Body::Form(self.pairs(s.get("form"), &format!("{at}.form"))?)
-        } else {
-            Body::None
-        };
-        let timeout = match text(s.get("timeout")) {
-            None => Duration::from_secs(30),
-            Some(t) => duration(t)
-                .filter(|d| *d <= Duration::from_secs(300))
-                .ok_or_else(|| format!("{at}.timeout: as 30s, at most 5m"))?,
-        };
-        Ok(Http {
-            credential: text(s.get("credential")).map(str::to_owned),
-            method,
-            url,
-            headers: self.pairs(s.get("headers"), &format!("{at}.headers"))?,
-            query: self.pairs(s.get("query"), &format!("{at}.query"))?,
-            body,
-            timeout,
-            fail_on_status: s.get("fail_on_status").and_then(Json::as_bool).unwrap_or(true),
-            response, // G6 files
-            // test runs
-            sample: crate::run::http_sample(s.get("sample"), at)?,
         })
     }
 }

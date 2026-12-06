@@ -1,0 +1,196 @@
+format: 2
+name: Order changes from PostgreSQL into BigQuery every minute, with schema changes held
+description: >-
+  Every minute the inserts, updates and deletes recorded for your PostgreSQL orders table since the last run are read
+  from a change table (order_changes: id, action, changed_at and the row as JSON - a trigger on orders fills it).
+  The last change per order is streamed into a BigQuery staging table and merged into the orders table; a delete
+  becomes a soft delete (is_deleted true), never a removed row. When orders has a column BigQuery does not, the load
+  is held: the batch is noted in the cdc_held_batches data table, #data in Slack gets a link, and a data engineer
+  approves adding the column (as text) or rejects - nothing loads meanwhile. Slack is also told when the oldest
+  waiting change is more than 10 minutes old. A merge that fails is noted in cdc_retries and tried again the next
+  minute, since the place reached is only saved after a good merge. Make the tables once, under Tables:
+  cdc_held_batches with the columns held_at, columns and decision (text) and changes (number); cdc_retries with
+  failed_at and error (text). Needs: orders_db (postgres), bigquery (google_bigquery), slack.
+category: Data
+trigger:
+  schedule: { every: 1m }
+# What a test runs on: an event as this trigger gives it.
+sample:
+  scheduled_at: '2026-11-27T09:14:00Z'
+steps:
+  # Where the last good run stopped, and whether a schema change is waiting for its answer.
+  - name: place
+    state: { get: [watermark, held] }
+  - where: '{{ steps.place.held <> true }}'
+  - name: changes
+    postgres:
+      credential: orders_db
+      sql: >-
+        SELECT id, action, changed_at, row_data FROM order_changes WHERE changed_at > :since::timestamptz ORDER BY
+        changed_at, id LIMIT 5000
+      params: { since: '{{ If(steps.place.watermark <> Blank(), steps.place.watermark, "1970-01-01T00:00:00Z") }}' }
+  - name: batch
+    set:
+      rows: '{{ If(And(Not(IsMissing(steps.changes.rows)), IsTable(steps.changes.rows)), steps.changes.rows, []) }}'
+  # Any changes?
+  - where: '{{ Len(steps.batch.rows) > 0 }}'
+  # More than 10 minutes behind? The oldest change waiting, against now.
+  - name: lag
+    set:
+      minutes: >-
+        {{ Int((Value(DateTimeValue(value.scheduled_at)) -
+        Value(DateTimeValue(Text(steps.batch.rows[0].changed_at)))) / 60) }}
+  - name: behind
+    if:
+      when: '{{ steps.lag.minutes > 10 }}'
+      then:
+        - name: lag_alert
+          slack:
+            action: send
+            credential: slack
+            channel: "#data"
+            text: 'The orders load to BigQuery is {{ steps.lag.minutes }} minutes behind: the oldest change waiting is from {{ Text(steps.batch.rows[0].changed_at) }}.'
+          retry: { attempts: 2, wait: 10s }
+          on_error: continue
+  # Schema changed? The source table's columns, against the columns BigQuery's table has.
+  - name: source_columns
+    postgres:
+      credential: orders_db
+      sql: >-
+        SELECT column_name FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'orders'
+        ORDER BY ordinal_position
+  - name: target
+    google_bigquery:
+      action: get_table
+      credential: bigquery
+      project_id: your-project-id
+      dataset_id: shop
+      table_id: orders
+    retry: { attempts: 3, wait: 15s }
+  - name: drift
+    set:
+      new_columns: >-
+        {{ If(And(Not(IsMissing(steps.source_columns.rows)), IsTable(steps.source_columns.rows)),
+        Filter(ForAll(steps.source_columns.rows As c, c.column_name) As c, Not(c exactin ForAll(steps.target.columns
+        As t, t.name))), []) }}
+  - name: schema
+    set:
+      state: '{{ If(Len(steps.drift.new_columns) = 0, "same", "changed") }}'
+  - name: changed
+    if:
+      when: '{{ steps.schema.state = "changed" }}'
+      then:
+        - name: hold_flag
+          state: { set: { held: true } }
+        - name: hold
+          table:
+            name: cdc_held_batches
+            action: insert
+            row:
+              held_at: '{{ value.scheduled_at }}'
+              columns: '{{ Concat(steps.drift.new_columns, Value, ", ") }}'
+              changes: '{{ Len(steps.batch.rows) }}'
+              decision: waiting
+        - name: ask
+          slack:
+            action: send
+            credential: slack
+            channel: "#data"
+            text: 'The orders table has new columns BigQuery does not: {{ Concat(steps.drift.new_columns, Value, ", ") }}. The load is held ({{ Len(steps.batch.rows) }} changes waiting). Approve adding them, or reject, here (the link works once): {{ links.decide }}'
+          retry: { attempts: 3, wait: 10s }
+        - name: decide
+          approval:
+            title: 'Add {{ Concat(steps.drift.new_columns, Value, ", ") }} to shop.orders in BigQuery?'
+            description: Approved, each is added as a STRING column and the load goes on. Rejected, the load stays held until its state is cleared under Tables.
+            comment: true
+            approve: Add the columns
+            reject: Keep the load held
+            timeout: 7d
+            on_timeout: continue
+        - name: note
+          table:
+            name: cdc_held_batches
+            action: update
+            where: { held_at: '{{ value.scheduled_at }}' }
+            set: { decision: '{{ steps.decide.decision }}' }
+        - name: rejected
+          if:
+            when: '{{ Not(steps.decide.approved) }}'
+            then:
+              - stop: {}
+        - name: add_columns
+          for_each:
+            items: '{{ steps.drift.new_columns }}'
+            steps:
+              - name: alter
+                google_bigquery:
+                  action: run_query
+                  credential: bigquery
+                  project_id: your-project-id
+                  # A column's name is letters, digits and _ only: anything else is taken out.
+                  query: 'ALTER TABLE shop.orders ADD COLUMN IF NOT EXISTS {{ RegexReplace(item, "[^A-Za-z0-9_]", "") }} STRING'
+                retry: { attempts: 3, wait: 15s }
+        - name: release
+          state: { set: { held: false } }
+  # Insert, update or delete? An action that is none of them is taken as an update.
+  - name: shaped
+    set:
+      rows: >-
+        {{ ForAll(steps.batch.rows As c, { id: c.id, changed_at: Text(c.changed_at), row: c.row_data, op:
+        If(Lower(Text(c.action)) exactin ["insert", "update", "delete"], Lower(Text(c.action)), "update") }) }}
+  # The last change per id wins; a delete keeps the row and flags it.
+  - name: last_per_id
+    javascript: |
+      const last = new Map();
+      for (const c of steps.shaped.rows) last.set(String(c.id), c);       // in changed_at order: later ones replace
+      const rows = [...last.values()].map((c) => {
+        const row = typeof c.row === "string" ? JSON.parse(c.row) : c.row || {};
+        return { ...row, id: c.id, is_deleted: c.op === "delete", change_op: c.op, changed_at: c.changed_at };
+      });
+      const newest = steps.shaped.rows[steps.shaped.rows.length - 1].changed_at;
+      return { rows, newest };
+  - name: stage
+    google_bigquery:
+      action: add_rows
+      credential: bigquery
+      project_id: your-project-id
+      dataset_id: shop
+      table_id: orders_staging
+      rows: '{{ steps.last_per_id.rows }}'
+      ignore_unknown: true
+    retry: { attempts: 3, wait: 15s }
+  # Merge staging into orders: your own columns go where customer, amount and status stand.
+  - name: merge
+    google_bigquery:
+      action: run_query
+      credential: bigquery
+      project_id: your-project-id
+      query: >-
+        MERGE shop.orders t USING (SELECT * FROM shop.orders_staging QUALIFY ROW_NUMBER() OVER (PARTITION BY id ORDER
+        BY changed_at DESC) = 1) s ON t.id = s.id WHEN MATCHED THEN UPDATE SET customer = s.customer, amount =
+        s.amount, status = s.status, is_deleted = s.is_deleted, changed_at = s.changed_at WHEN NOT MATCHED THEN INSERT
+        (id, customer, amount, status, is_deleted, changed_at) VALUES (s.id, s.customer, s.amount, s.status,
+        s.is_deleted, s.changed_at)
+    retry: { attempts: 2, wait: 15s }
+    on_error: continue
+  # Merge succeeded? Only then is the place reached saved, and staging emptied of what was merged.
+  - name: merged
+    if:
+      when: '{{ Not(And(IsRecord(steps.merge), Not(IsMissing(steps.merge.error)))) }}'
+      then:
+        - name: watermark
+          state: { set: { watermark: '{{ steps.last_per_id.newest }}' } }
+        - name: clear_staging
+          google_bigquery:
+            action: run_query
+            credential: bigquery
+            project_id: your-project-id
+            query: 'DELETE FROM shop.orders_staging WHERE changed_at <= ''{{ RegexReplace(steps.last_per_id.newest, "[^0-9A-Za-z:.+ -]", "") }}'''
+          retry: { attempts: 2, wait: 15s }
+          on_error: continue
+      else:
+        - name: retry_next_minute
+          table:
+            name: cdc_retries
+            action: insert
+            row: { failed_at: '{{ value.scheduled_at }}', error: '{{ Text(steps.merge.error) }}' }

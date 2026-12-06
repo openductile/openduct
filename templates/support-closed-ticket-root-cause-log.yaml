@@ -1,3 +1,4 @@
+format: 2
 name: Log why each support ticket happened, when it closes
 description: >-
   When your help desk closes a ticket, it posts the ticket's conversation to this workflow (with its token): a model
@@ -20,11 +21,12 @@ sample:
     - { from: agent, text: "The change waits for a confirmation from the new address. I have sent it again - please check spam." }
     - { from: customer, text: "Found it in spam, confirmed, I'm in. Thanks!" }
 steps:
-  - where: type(value.messages) == list && size(value.messages) > 0
+  - where: '{{ And(IsTable(value.messages), Len(value.messages) > 0) }}'
   - name: conversation
     set:
-      text: "value.messages.map(m, m.from + ': ' + m.text).join('\\n')"
-      hours: "round(double(int(timestamp(value.closed_at)) - int(timestamp(value.opened_at))) / 3600, 1)"
+      text: '{{ Concat(ForAll(value.messages As m, (m.from & ": ") & m.text), Value, Char(10)) }}'
+      hours: >-
+        {{ Round(Value(Value(DateTimeValue(value.closed_at)) - Value(DateTimeValue(value.opened_at))) / 3600, 1) }}
   - name: gist
     extract:
       credential: model
@@ -51,6 +53,5 @@ steps:
       spreadsheet_id: your-spreadsheet-id
       sheet: Root causes
       values: >-
-        {{ [value.id, value.closed_at.substring(0, 10), value.subject, steps.cause.category, steps.gist.json.problem,
-            steps.gist.json.fix, steps.gist.json.avoidable == true ? 'yes' : 'no', steps.conversation.hours] }}
+        {{ [value.id, Mid(value.closed_at, 1, 10), value.subject, steps.cause.category, steps.gist.json.problem, steps.gist.json.fix, If((steps.gist.json.avoidable = true), "yes", "no"), steps.conversation.hours] }}
     retry: { attempts: 3, wait: 10s }

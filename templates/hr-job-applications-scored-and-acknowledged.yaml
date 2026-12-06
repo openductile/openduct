@@ -1,3 +1,4 @@
+format: 2
 name: Job applications read, scored and acknowledged
 description: >-
   Candidates apply on a form with their CV as a PDF. Its text is read, a model compares it with what the role needs -
@@ -34,13 +35,17 @@ steps:
     set:
       # What each role needs, and who hires for it.
       needs: >-
-        {'Customer Support Lead': {'needs': 'at least 3 years in customer support, 1 leading people; a help desk tool; clear writing; calm with upset customers', 'manager': 'support-lead-hiring@example.com'},
-         'Warehouse Associate': {'needs': 'warehouse or retail stock work; forklift licence a plus; careful with counts; early shifts', 'manager': 'ops@example.com'},
-         'Bookkeeper': {'needs': 'bookkeeping for small companies; QuickBooks or Xero; payroll; month-end close', 'manager': 'finance@example.com'}}
+        {{ { 'Customer Support Lead': { needs:
+        "at least 3 years in customer support, 1 leading people; a help desk tool; clear writing; calm with upset customers",
+        manager: "support-lead-hiring@example.com" }, 'Warehouse Associate': { needs:
+        "warehouse or retail stock work; forklift licence a plus; careful with counts; early shifts", manager:
+        "ops@example.com" }, Bookkeeper: { needs:
+        "bookkeeping for small companies; QuickBooks or Xero; payroll; month-end close", manager:
+        "finance@example.com" } } }}
   - name: file
-    convert: { format: base64, base64: value.cv.base64, name: "{{ value.cv.name }}", type: application/pdf }
+    convert: { format: base64, base64: '{{ value.cv.base64 }}', name: "{{ value.cv.name }}", type: application/pdf }
   - name: cv
-    extract_file: { file: steps.file, format: pdf }
+    extract_file: { file: '{{ steps.file }}', format: pdf }
   - name: score
     ai:
       credential: model
@@ -52,7 +57,7 @@ steps:
         The role: {{ value.role }}. It needs: {{ steps.roles.needs[value.role].needs }}
         The candidate says why: {{ value.why }}
         The CV:
-        {{ steps.cv.text.substring(0, math.least(size(steps.cv.text), 15000)) }}
+        {{ Mid(steps.cv.text, 1, Min(Len(steps.cv.text), 15000) - 0) }}
       max_tokens: 500
       schema:
         type: object
@@ -63,9 +68,10 @@ steps:
         required: [score, strengths, gaps]
   - name: said
     set:
-      score: "steps.score.json.score == null ? 0 : steps.score.json.score"
-      strengths: "steps.score.json.strengths == null ? '' : steps.score.json.strengths.join('; ')"
-      gaps: "steps.score.json.gaps == null ? '' : steps.score.json.gaps.join('; ')"
+      score: '{{ If(steps.score.json.score = Blank(), 0, steps.score.json.score) }}'
+      strengths: >-
+        {{ If(steps.score.json.strengths = Blank(), "", Concat(steps.score.json.strengths, Value, "; ")) }}
+      gaps: '{{ If(steps.score.json.gaps = Blank(), "", Concat(steps.score.json.gaps, Value, "; ")) }}'
   - name: keep
     google_sheets:
       action: add_row
@@ -84,7 +90,7 @@ steps:
     retry: { attempts: 3, wait: 30s }
   - name: strong
     if:
-      when: steps.said.score >= 75
+      when: '{{ steps.said.score >= 75 }}'
       then:
         - gmail:
             action: send_email

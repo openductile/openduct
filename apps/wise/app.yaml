@@ -1,0 +1,69 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Wise: written by hand from the Wise Platform API reference (https://docs.wise.com/api-reference, version 2026Q4,
+# read 2026-12-04): its servers (https://api.wise.com/2026Q4), Retrieve current rates (GET /rates), List profiles
+# (GET /profiles) and List balances (GET /profiles/{profileId}/balances).
+format: 2
+app: wise
+name: Wise
+category: payments
+description: Exchange rates, profiles and multi-currency balances in Wise.
+docs: https://docs.wise.com/api-reference
+hosts: [api.wise.com]
+base_url: https://api.wise.com/2026Q4
+sign_in:
+  - id: wise
+    label: A personal API token
+    fields:
+      - { name: token, label: "A personal API token, made in your Wise account's settings under API tokens", secret: true }
+    headers:
+      Authorization: "Bearer {{ credential.token }}"
+# Wise says what went wrong in errors[].message, or, for a token it refuses, error_description.
+error: >-
+  status < 400 ? null
+  : (type(value) == map && 'errors' in value && type(value.errors) == list && size(value.errors) > 0 && type(value.errors[0]) == map && 'message' in value.errors[0] ? value.errors[0].message
+  : (type(value) == map && 'error_description' in value ? value.error_description
+  : (type(value) == map && 'message' in value ? value.message : null)))
+default_action: get_rates
+actions:
+  get_rates:
+    label: Get exchange rates
+    description: >-
+      Wise's mid-market rate from one currency to another, now or at a past time - or every currency's when none is
+      named - or a pair's rates over a period, by day, hour or minute. Each with its rate, source, target and time.
+    method: GET
+    path: /rates
+    inputs:
+      - { name: source, label: "From this currency (EUR)" }
+      - { name: target, label: "To this currency (USD)" }
+      - { name: time, label: "At this past time (2026-11-30T12:00:00), instead of now" }
+      - { name: from, label: "A period's start (2026-11-01), for the rates over it" }
+      - { name: to, label: "The period's end (2026-11-30)" }
+      - { name: group, label: "Over a period, one rate a: day, hour or minute" }
+    query:
+      source: "{{ input.source }}"
+      target: "{{ input.target }}"
+      time: "{{ input.time }}"
+      from: "{{ input.from }}"
+      to: "{{ input.to }}"
+      group: "{{ input.group }}"
+    result: "type(value) == list ? value : [value]"
+    output: { rate: number, source: text, target: text, time: text }
+  list_profiles:
+    label: List profiles
+    description: The personal and business profiles of the token's user, each with its id (which balances are listed by), type and name.
+    method: GET
+    path: /profiles
+    output: { id: number, type: text, fullName: text, businessName: text, currentState: text }
+  list_balances:
+    label: List balances
+    description: >-
+      A profile's balances, one per currency - each with its id, currency and amount (amount.value, what can be spent)
+      - the ordinary ones, or the savings ones (jars) too.
+    method: GET
+    path: "/profiles/{{ input.profile_id }}/balances"
+    inputs:
+      - { name: profile_id, label: "The profile's id (List profiles gives it)", required: true }
+      - { name: savings, label: "Savings balances (jars) too", kind: boolean }
+    query: { types: '{{ If(input.savings = true, "STANDARD,SAVINGS", "STANDARD") }}' }
+    output: { id: number, currency: text, type: text, name: text, amount: record, reservedAmount: record, totalWorth: record, visible: boolean }

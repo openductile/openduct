@@ -1,0 +1,114 @@
+format: 2
+name: Resolve a GitHub issue with OpenHands in a sandbox
+description: >-
+  When an issue is opened with the label openhands - an issue form can add it, so a bug report becomes a task in one
+  step - OpenHands Cloud takes it on in a sandbox of its own: it reads the repository, makes the change, runs what it
+  can and opens a pull request that says "Fixes #42". The issue gets a comment when the work starts, and another
+  when it ends - with the pull request to review, or with what stopped it (it hit an error, got stuck, or waits for
+  someone to confirm a step in OpenHands) - looked at after 30 minutes and again two hours later. Nothing is merged
+  without a person: the pull request is reviewed as any other. The issue's title and text go to OpenHands and the
+  model it uses, with email addresses and phone numbers replaced; not who wrote it. Needs: a GitHub credential called
+  github whose token may read issues and pull requests, comment, and add the repository's webhook, and an OpenHands
+  credential called openhands (its account connected to the repository).
+category: Engineering
+trigger:
+  github: { when: new_issue, credential: github, owner: harbour-bakery, repo: shop }
+# What a test runs on: a new issue as the trigger gives it.
+sample:
+  number: 42
+  title: Basket total ignores the 10% loyalty discount
+  body: |-
+    Steps: add two loaves, sign in as a loyalty member (bo@quayside.example), open the basket.
+    Expected: 10% off the total. Seen: the full price. The discount is applied at checkout only.
+  labels: [bug, openhands]
+  author: bo-quayside
+  url: https://github.com/harbour-bakery/shop/issues/42
+  owner: harbour-bakery
+  repo: shop
+  created_at: "2026-12-04T08:00:00Z"
+steps:
+  - name: settings
+    set:
+      # Change this to your own: the label that hands an issue to OpenHands.
+      label: '{{ "openhands" }}'
+  - where: "{{ steps.settings.label in Coalesce(labels, []) }}"
+  - name: task
+    set:
+      closes: '{{ "Fixes #" & number }}'
+      text: >-
+        {{ "Resolve issue #" & number & " in " & owner & "/" & repo & ": " & title & Char(10) & Char(10) &
+        regex_replace(regex_replace(Coalesce(body, ""), "[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+([.][A-Za-z0-9-]+)+", "[email]"), "\+?[0-9][0-9 ()./-]{6,}[0-9]", "[phone]") &
+        Char(10) & Char(10) & "Make the smallest change that fixes it, add or update a test that shows it fixed, and " &
+        "run the tests. Then open a pull request whose description starts with " & Char(34) & "Fixes #" & number & Char(34) &
+        " and says what you changed and how you checked it." }}
+  - name: started
+    openhands: { action: start_task, credential: openhands, task: "{{ steps.task.text }}", repository: '{{ owner & "/" & repo }}' }
+    retry: { attempts: 3, wait: 30s }
+  - name: told
+    github:
+      action: comment_on_issue
+      credential: github
+      owner: "{{ owner }}"
+      repo: "{{ repo }}"
+      number: "{{ number }}"
+      body: "OpenHands has started on this issue in a sandbox. A pull request will be linked here when it is ready."
+    retry: { attempts: 3, wait: 30s }
+  # First look, after half an hour.
+  - name: first_wait
+    wait: 30m
+  - name: task_1
+    openhands: { action: get_start_task, credential: openhands, task_id: "{{ steps.started.id }}" }
+    retry: { attempts: 3, wait: 30s }
+  - name: look_1
+    if:
+      when: "{{ Not(IsBlank(steps.task_1.app_conversation_id)) }}"
+      then:
+        - name: conversation_1
+          openhands: { action: get_conversation, credential: openhands, conversation_id: "{{ steps.task_1.app_conversation_id }}" }
+          retry: { attempts: 3, wait: 30s }
+  - name: state_1
+    set:
+      status: '{{ Coalesce(steps.conversation_1.execution_status, If(steps.task_1.status = "ERROR", "error", "starting")) }}'
+  # Not done yet: a second look, two hours later.
+  - name: again
+    if:
+      when: '{{ Not(steps.state_1.status in ["finished", "error", "stuck", "waiting_for_confirmation"]) }}'
+      then:
+        - name: second_wait
+          wait: 2h
+        - name: task_2
+          openhands: { action: get_start_task, credential: openhands, task_id: "{{ steps.started.id }}" }
+          retry: { attempts: 3, wait: 30s }
+        - name: look_2
+          if:
+            when: "{{ Not(IsBlank(steps.task_2.app_conversation_id)) }}"
+            then:
+              - name: conversation_2
+                openhands: { action: get_conversation, credential: openhands, conversation_id: "{{ steps.task_2.app_conversation_id }}" }
+                retry: { attempts: 3, wait: 30s }
+  - name: outcome
+    set:
+      status: '{{ Coalesce(steps.conversation_2.execution_status, If(steps.task_2.status = "ERROR", "error", Blank()), steps.state_1.status) }}'
+  - name: pulls
+    github: { action: list_pull_requests, credential: github, owner: "{{ owner }}", repo: "{{ repo }}", state: open }
+    retry: { attempts: 3, wait: 30s }
+  - name: found
+    set:
+      pull: '{{ First(Filter(Coalesce(steps.pulls, []) As p, contains(Coalesce(p.body, ""), steps.task.closes))) }}'
+  - name: reported
+    github:
+      action: comment_on_issue
+      credential: github
+      owner: "{{ owner }}"
+      repo: "{{ repo }}"
+      number: "{{ number }}"
+      body: >-
+        {{ If(Not(IsBlank(steps.found.pull)),
+          "OpenHands opened a pull request for this: #" & steps.found.pull.number & " - " & steps.found.pull.title & ". Please review it before merging.",
+          Switch(steps.outcome.status,
+            "finished", "OpenHands finished, but no open pull request says " & Char(34) & steps.task.closes & Char(34) & " yet - see the conversation in OpenHands.",
+            "waiting_for_confirmation", "OpenHands is waiting for someone to confirm a step - open the conversation in OpenHands to go on.",
+            "error", "OpenHands stopped with an error before opening a pull request - see the conversation in OpenHands.",
+            "stuck", "OpenHands got stuck on this one - it may need a clearer description, or a person.",
+            "OpenHands is still working on this after two and a half hours (" & steps.outcome.status & ") - see the conversation in OpenHands.")) }}
+    retry: { attempts: 3, wait: 30s }

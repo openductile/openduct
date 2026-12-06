@@ -1,0 +1,134 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Donorbox: written by hand from Donorbox's API guide (https://github.com/donorbox/donorbox-api, its README, read
+# 2026-12-04) and its help articles on custom webhooks and their signature
+# (https://donorbox.zendesk.com/hc/en-us/articles/4733681068820 and /17982194843028, read 2026-12-04): basic sign-in
+# with the organisation's login email and the API key, GET /api/v1/campaigns, /donations, /donors and /plans with
+# their filters, order, page and per_page (at most 100). The API reads only. Labels and descriptions are our own words.
+format: 2
+app: donorbox
+name: Donorbox
+category: payments
+description: "Donations, donors, recurring plans and campaigns in Donorbox, the online fundraising forms for nonprofits, and each new donation."
+docs: https://github.com/donorbox/donorbox-api
+hosts: [donorbox.org]
+base_url: https://donorbox.org/api/v1
+sign_in:
+  - id: donorbox
+    label: The login email and an API key
+    fields:
+      - { name: email, label: "The organisation's Donorbox login email" }
+      - { name: api_key, label: "The API key (Add-ons → the API add-on → Set new API Key)", secret: true }
+    basic: { username: "{{ credential.email }}", password: "{{ credential.api_key }}" }
+error: >-
+  status < 400 ? null
+  : (has(value.error) ? string(value.error) : (has(value.errors) ? string(value.errors) : null))
+actions:
+  list_donations:
+    label: List donations
+    description: "Donations, newest first: by the donor's email or id, by date, by campaign; each with its donor, amount, currency, campaign, designation, whether it recurs and whether the donor asked to join the mailing list; up to 1,000."
+    method: GET
+    path: /donations
+    inputs:
+      - { name: email, label: "Only this donor's (their email)" }
+      - { name: donor_id, label: "Only this donor's (their Donorbox id)" }
+      - { name: date_from, label: "Only from this day (such as 2026-12-01)" }
+      - { name: date_to, label: "Only up to this day" }
+      - { name: campaign_id, label: "Only this campaign's (its id)" }
+      - { name: campaign_name, label: "Only this campaign's (its name)" }
+      - { name: order, label: "desc (newest first, the default) or asc" }
+    query:
+      email: "{{ input.email }}"
+      donor_id: "{{ input.donor_id }}"
+      date_from: "{{ input.date_from }}"
+      date_to: "{{ input.date_to }}"
+      campaign_id: "{{ input.campaign_id }}"
+      campaign_name: "{{ input.campaign_name }}"
+      order: "{{ input.order }}"
+      per_page: "100"
+    items: value
+    next: "size(value) < 100 ? null : {'page': (page == null ? 1 : int(page.page)) + 1}"
+    max_pages: 10
+    output: &donation { id: number, campaign: record, donor: record, amount: text, formatted_amount: text, converted_amount: text, currency: text, recurring: boolean, first_recurring_donation: boolean, amount_refunded: text, status: text, donation_type: text, donation_date: text, anonymous_donation: boolean, gift_aid: boolean, designation: text, join_mailing_list: boolean, comment: text, donating_company: text, processing_fee: number, questions: list, plan_id: number, interval: text }
+  get_donation:
+    label: Get a donation
+    description: "One donation by its Donorbox id, with its donor and the answers to the form's questions."
+    method: GET
+    path: /donations
+    inputs:
+      - { name: donation_id, label: "The donation's Donorbox id", required: true }
+    query: { id: "{{ input.donation_id }}" }
+    result: "size(value) > 0 ? value[0] : null"
+    output: *donation
+  find_donors:
+    label: Find donors
+    description: "Donors by email, name or id, each with their address, phone, how many donations and when the last one was, and their totals by currency; up to 1,000."
+    method: GET
+    path: /donors
+    inputs:
+      - { name: email, label: Email }
+      - { name: first_name, label: First name }
+      - { name: last_name, label: Last name }
+      - { name: donor_id, label: "Donorbox id" }
+    query:
+      email: "{{ input.email }}"
+      first_name: "{{ input.first_name }}"
+      last_name: "{{ input.last_name }}"
+      id: "{{ input.donor_id }}"
+      per_page: "100"
+    items: value
+    next: "size(value) < 100 ? null : {'page': (page == null ? 1 : int(page.page)) + 1}"
+    max_pages: 10
+    output: { id: number, first_name: text, last_name: text, email: text, phone: text, address: text, city: text, state: text, zip_code: text, country: text, employer: text, occupation: text, comment: text, donations_count: number, last_donation_at: text, total: list, created_at: text, updated_at: text }
+  list_plans:
+    label: List recurring plans
+    description: "Recurring donation plans (weekly, monthly, yearly ...): by donor, campaign or start date; each with its amount, status, last and next donation dates; up to 1,000."
+    method: GET
+    path: /plans
+    inputs:
+      - { name: email, label: "Only this donor's (their email)" }
+      - { name: donor_id, label: "Only this donor's (their Donorbox id)" }
+      - { name: campaign_id, label: "Only this campaign's (its id)" }
+      - { name: date_from, label: "Only those started from this day (such as 2026-12-01)" }
+      - { name: date_to, label: "Only those started up to this day" }
+    query:
+      email: "{{ input.email }}"
+      donor_id: "{{ input.donor_id }}"
+      campaign_id: "{{ input.campaign_id }}"
+      date_from: "{{ input.date_from }}"
+      date_to: "{{ input.date_to }}"
+      per_page: "100"
+    items: value
+    next: "size(value) < 100 ? null : {'page': (page == null ? 1 : int(page.page)) + 1}"
+    max_pages: 10
+    output: { id: number, campaign: record, donor: record, type: text, amount: text, formatted_amount: text, payment_method: text, started_at: text, last_donation_date: text, next_donation_date: text, status: text }
+  list_campaigns:
+    label: List campaigns
+    description: "The organisation's campaigns, with each one's goal, total raised and number of donations."
+    method: GET
+    path: /campaigns
+    inputs:
+      - { name: name, label: "Only the campaign of this name" }
+    query:
+      name: "{{ input.name }}"
+      per_page: "100"
+    items: value
+    next: "size(value) < 100 ? null : {'page': (page == null ? 1 : int(page.page)) + 1}"
+    max_pages: 10
+    output: { id: number, name: text, slug: text, currency: text, goal_amt: text, formatted_goal_amount: text, total_raised: text, formatted_total_raised: text, donations_count: number, created_at: text, updated_at: text }
+triggers:
+  new_donation:
+    label: A new donation
+    description: "Each donation made, asked for every few minutes (those dated in the two days before each poll), with its donor."
+    poll:
+      method: GET
+      path: /donations
+      query:
+        date_from: '{{ format_time(add_time(Coalesce(input.now, Now()), -2, "days"), "%Y-%m-%d") }}'
+        order: desc
+        per_page: "100"
+      items: value
+      next: "size(value) < 100 ? null : {'page': (page == null ? 1 : int(page.page)) + 1}"
+      id: string(item.id)
+      newest_first: true
+      every: 5m

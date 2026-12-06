@@ -35,6 +35,16 @@ Made by `openduct app from-openapi` from https://github.com/intercom/Intercom-Op
 - **Merge two contacts** (`merge_contact`): You can merge one contact into another.
 - **Search conversations** (`search_conversation`): You can search for multiple conversations by the value of their attributes in order to fetch exactly which ones you want.
 - **Add a tag to an external page** (`tags_external_page`): Apply an existing tag to an external page.
+- **Reply to a conversation** (`reply_to_conversation`): from a teammate, seen by the customer or as a team note.
+- **Tag a contact** (`tag_contact`).
+
+## Triggers
+
+- **A conversation tagged** (`conversation_tagged`), asked every 5 minutes: each conversation carrying a tag (by its
+  name), once - searched among those changed in the past day. Tested with a recorded exchange only (added 2026-12-03).
+- **A customer's message** (`new_message`): each conversation a customer starts and each reply they write, signed
+  with the app's client secret (the credential's webhook secret). Set up in Intercom's Developer Hub: the
+  workflow's address, topics `conversation.user.created` and `conversation.user.replied`.
 
 ## Not done
 
@@ -45,7 +55,9 @@ Made by `openduct app from-openapi` from https://github.com/intercom/Intercom-Op
 
 ## Tested
 
-Recorded exchanges made from the API description's schemas (`tests/`): what each request must send, and an answer that fits. Not run against a live Intercom account.
+Not run against a live account; tested against recorded exchanges.
+
+Recorded exchanges made from the API description's schemas (`tests/`): what each request must send, and an answer that fits.
 
 ```sh
 openduct app check apps/intercom

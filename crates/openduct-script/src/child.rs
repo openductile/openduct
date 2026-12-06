@@ -14,8 +14,14 @@ use crate::{MEMORY, Script, engine, on_big_stack};
 /// The most input read: the script and what it is given.
 const MAX_INPUT: u64 = 64 * 1024 * 1024;
 
-/// `openduct __script`.
+/// `openduct __script` - or `openduct __runtime`, which starts a step's own interpreter (see [`crate::runtimes`]).
 pub fn main() -> ExitCode {
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|a| a == crate::RUNTIME_ARG)
+    {
+        return crate::launch::main();
+    }
     let mut input = Vec::new();
     let read = std::io::stdin().take(MAX_INPUT).read_to_end(&mut input);
     let script = read

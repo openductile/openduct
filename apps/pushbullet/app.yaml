@@ -1,0 +1,249 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Pushbullet: written by hand from Pushbullet's API documentation, https://docs.pushbullet.com/ (fetched
+# 2026-11-28). Labels and descriptions are our own words.
+format: 2
+app: pushbullet
+name: Pushbullet
+category: messaging
+description: Notes and links pushed to a person's phones and computers through Pushbullet, to a channel's subscribers or to an e-mail address; and text messages sent from their Android phone.
+docs: https://docs.pushbullet.com/
+hosts: [api.pushbullet.com]
+base_url: https://api.pushbullet.com/v2
+sign_in:
+  - id: pushbullet
+    label: An access token
+    fields:
+      - { name: access_token, label: "The access token (Pushbullet: Settings → Account → Create Access Token)", secret: true }
+    headers: { Access-Token: '{{ credential.access_token }}' }
+error: "has(value.error) && has(value.error.message) ? value.error.message : null"
+default_action: send_push
+actions:
+  send_push:
+    label: Send a push
+    description: A note - or a link, when an address is given - to all the account's devices, to one of them, to a person by e-mail, or to everyone subscribed to a channel.
+    write: true
+    method: POST
+    path: /pushes
+    inputs:
+      - { name: body, label: The message }
+      - { name: title, label: Title }
+      - { name: url, label: "A link to open (makes it a link rather than a note)" }
+      - { name: device_iden, label: "Only to this device, by its id (List devices gives it)" }
+      - { name: email, label: "To this e-mail address instead (a Pushbullet user gets a push, anyone else an e-mail)" }
+      - { name: channel_tag, label: "To everyone subscribed to this channel of yours, by its tag" }
+      - { name: guid, label: "An id of your own, so that the same push sent twice is made once" }
+    send:
+      type: '{{ If(And(And(Not(IsMissing(input.url)), (input.url <> Blank())), (input.url <> "")), "link", "note") }}'
+      title: '{{ input.title }}'
+      body: '{{ input.body }}'
+      url: '{{ input.url }}'
+      device_iden: '{{ input.device_iden }}'
+      email: '{{ input.email }}'
+      channel_tag: '{{ input.channel_tag }}'
+      guid: '{{ input.guid }}'
+    output: &push
+      iden: text
+      active: boolean
+      created: number
+      modified: number
+      type: text
+      dismissed: boolean
+      direction: text
+      title: text
+      body: text
+      url: text
+      sender_iden: text
+      sender_email: text
+      sender_name: text
+      receiver_iden: text
+      receiver_email: text
+      target_device_iden: text
+      channel_iden: text
+      guid: text
+      file_name: text
+      file_type: text
+      file_url: text
+  list_pushes:
+    label: List pushes
+    description: The account's pushes, the most recently changed first; every page, up to 5,000.
+    method: GET
+    path: /pushes
+    inputs:
+      - { name: modified_after, label: "Only those changed after this time (seconds since 1970)", kind: number }
+    query: { active: "true", limit: "500", modified_after: '{{ input.modified_after }}' }
+    items: value.pushes
+    next: "has(value.cursor) && value.cursor != null && value.cursor != '' ? {'cursor': value.cursor} : null"
+    max_pages: 10
+    output: *push
+  dismiss_push:
+    label: Dismiss a push
+    description: A push is marked as dealt with, so its notification goes away on the devices.
+    write: true
+    method: POST
+    path: '/pushes/{{ input.iden }}'
+    inputs: [{ name: iden, label: "The push's id", required: true }]
+    send: { dismissed: '{{ true }}' }
+    output: *push
+  delete_push:
+    label: Delete a push
+    description: One push is removed, by its id.
+    write: true
+    method: DELETE
+    path: '/pushes/{{ input.iden }}'
+    inputs: [{ name: iden, label: "The push's id", required: true }]
+    result: "{'deleted': true}"
+    output: { deleted: boolean }
+  delete_all_pushes:
+    label: Delete every push
+    description: All the account's pushes are removed; Pushbullet does it shortly after answering.
+    write: true
+    method: DELETE
+    path: /pushes
+    result: "{'deleted': true}"
+    output: { deleted: boolean }
+  list_devices:
+    label: List devices
+    description: The account's phones, browsers and computers, with their ids.
+    method: GET
+    path: /devices
+    query: { active: "true", limit: "500" }
+    items: value.devices
+    next: "has(value.cursor) && value.cursor != null && value.cursor != '' ? {'cursor': value.cursor} : null"
+    max_pages: 5
+    output: &device { iden: text, active: boolean, created: number, modified: number, icon: text, nickname: text, manufacturer: text, model: text, app_version: number, has_sms: boolean, fingerprint: text }
+  create_device:
+    label: Add a device
+    description: A device of your own making - a name pushes can be sent to and listed under.
+    write: true
+    method: POST
+    path: /devices
+    inputs:
+      - { name: nickname, label: Its name, required: true }
+      - { name: icon, label: "Its icon: desktop, browser, website, laptop, tablet, phone, watch or system" }
+      - { name: model, label: Model }
+      - { name: manufacturer, label: Maker }
+    send: { nickname: '{{ input.nickname }}', icon: '{{ input.icon }}', model: '{{ input.model }}', manufacturer: '{{ input.manufacturer }}' }
+    output: *device
+  update_device:
+    label: Change a device
+    description: A device's name, icon, model or maker.
+    write: true
+    method: POST
+    path: '/devices/{{ input.iden }}'
+    inputs:
+      - { name: iden, label: "The device's id", required: true }
+      - { name: nickname, label: Its name }
+      - { name: icon, label: Its icon }
+      - { name: model, label: Model }
+      - { name: manufacturer, label: Maker }
+    send: { nickname: '{{ input.nickname }}', icon: '{{ input.icon }}', model: '{{ input.model }}', manufacturer: '{{ input.manufacturer }}' }
+    output: *device
+  delete_device:
+    label: Remove a device
+    description: One device is removed from the account, by its id.
+    write: true
+    method: DELETE
+    path: '/devices/{{ input.iden }}'
+    inputs: [{ name: iden, label: "The device's id", required: true }]
+    result: "{'deleted': true}"
+    output: { deleted: boolean }
+  list_chats:
+    label: List chats
+    description: The people the account has a chat with.
+    method: GET
+    path: /chats
+    query: { active: "true", limit: "500" }
+    items: value.chats
+    next: "has(value.cursor) && value.cursor != null && value.cursor != '' ? {'cursor': value.cursor} : null"
+    max_pages: 5
+    output: &chat { iden: text, active: boolean, created: number, modified: number, muted: boolean, with: record }
+  create_chat:
+    label: Start a chat
+    description: A chat with a person by their e-mail address; they need not use Pushbullet.
+    write: true
+    method: POST
+    path: /chats
+    inputs: [{ name: email, label: "The person's e-mail address", required: true }]
+    send: { email: '{{ input.email }}' }
+    output: *chat
+  delete_chat:
+    label: Remove a chat
+    description: One chat is removed, by its id.
+    write: true
+    method: DELETE
+    path: '/chats/{{ input.iden }}'
+    inputs: [{ name: iden, label: "The chat's id", required: true }]
+    result: "{'deleted': true}"
+    output: { deleted: boolean }
+  list_subscriptions:
+    label: List subscriptions
+    description: The channels the account is subscribed to.
+    method: GET
+    path: /subscriptions
+    query: { active: "true", limit: "500" }
+    items: value.subscriptions
+    next: "has(value.cursor) && value.cursor != null && value.cursor != '' ? {'cursor': value.cursor} : null"
+    max_pages: 5
+    output: &subscription { iden: text, active: boolean, created: number, modified: number, muted: boolean, channel: record }
+  subscribe_channel:
+    label: Subscribe to a channel
+    description: The account starts getting a channel's pushes, by the channel's tag.
+    write: true
+    method: POST
+    path: /subscriptions
+    inputs: [{ name: channel_tag, label: "The channel's tag", required: true }]
+    send: { channel_tag: '{{ input.channel_tag }}' }
+    output: *subscription
+  unsubscribe_channel:
+    label: Unsubscribe from a channel
+    description: A subscription is removed, by its id.
+    write: true
+    method: DELETE
+    path: '/subscriptions/{{ input.iden }}'
+    inputs: [{ name: iden, label: "The subscription's id (List subscriptions gives it)", required: true }]
+    result: "{'deleted': true}"
+    output: { deleted: boolean }
+  get_channel_info:
+    label: Look up a channel
+    description: A channel by its tag - its name, how many subscribe, and its recent pushes.
+    method: GET
+    path: /channel-info
+    inputs:
+      - { name: tag, label: "The channel's tag", required: true }
+      - { name: no_recent_pushes, label: Leave its recent pushes out, kind: boolean }
+    query: { tag: '{{ input.tag }}', no_recent_pushes: '{{ input.no_recent_pushes }}' }
+    output: { iden: text, name: text, description: text, image_url: text, subscriber_count: number, tag: text, recent_pushes: list }
+  send_text:
+    label: Send a text message
+    description: An SMS sent from the account's Android phone to one number or several.
+    write: true
+    method: POST
+    path: /texts
+    inputs:
+      - { name: device_iden, label: "The Android phone that sends it, by its id (List devices gives it; it must allow SMS)", required: true }
+      - { name: addresses, label: "The phone numbers it goes to (a list)", required: true, kind: list }
+      - { name: message, label: The message, required: true }
+      - { name: guid, label: "An id of your own, so that the same text is not sent twice" }
+    send:
+      data:
+        target_device_iden: '{{ input.device_iden }}'
+        addresses: '{{ input.addresses }}'
+        message: '{{ input.message }}'
+        guid: '{{ input.guid }}'
+    output: { iden: text, active: boolean, created: number, modified: number, data: record }
+  get_current_user:
+    label: Look up the account
+    description: Whose access token this is - their name, e-mail address and the largest file they may upload.
+    method: GET
+    path: /users/me
+    output: { iden: text, created: number, modified: number, email: text, email_normalized: text, name: text, image_url: text, max_upload_size: number }
+triggers:
+  new_push:
+    label: A new push
+    description: Each push the account sends or receives, asked for every minute.
+    poll:
+      action: list_pushes
+      id: item.iden
+      newest_first: true
+      every: 1m

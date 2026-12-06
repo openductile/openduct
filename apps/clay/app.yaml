@@ -1,0 +1,68 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Clay: written by hand from Clay's Public API description, https://developers.clay.com (its openapi.json, read
+# 2026-12-04): the clay-api-key header, GET /me, GET /credits/balance, GET /routines (functions and workflows with
+# their input schemas, cursor and limit), POST /routines/{routine_id}/run (1 to 100 items, each an id and inputs; a
+# routine_run_id back, in_progress), GET /routines/run/{routine_run_id}/results (202 while in_progress with the items
+# done so far, 200 complete; each item's id, status, result or error; cursor and limit), and the {message} refusal.
+format: 2
+app: clay
+name: Clay
+category: sales
+description: "Clay's functions and workflows - enrichment of people and companies - run on up to 100 records at a time, their results read back, and the workspace's credits."
+docs: https://developers.clay.com
+hosts: [api.clay.com]
+base_url: https://api.clay.com/public/v0
+sign_in:
+  - id: clay
+    label: An API key
+    fields:
+      - { name: api_key, label: "The API key (Clay's Settings - Account - API keys)", secret: true }
+    headers: { clay-api-key: "{{ credential.api_key }}" }
+error: "status < 400 ? null : (has(value.message) ? value.message : null)"
+actions:
+  list_routines:
+    label: List functions and workflows
+    description: "The functions and workflows the key may run, each with its id, name, whether it can run, and the inputs it takes (its input schema)."
+    method: GET
+    path: /routines
+    inputs:
+      - { name: type, label: "Only function or workflow" }
+    query: { type: "{{ input.type }}", limit: "100" }
+    items: "has(value.data) ? value.data : []"
+    next: "has(value.cursor) && value.cursor != '' ? {'cursor': value.cursor} : null"
+    max_pages: 5
+    output: { id: text, name: text, description: text, type: text, source: text, is_runnable: boolean, input_schema: record, input_options: record }
+  run_routine:
+    label: Run a function or workflow
+    description: "A function or workflow started on 1 to 100 records - each with an id of its own and the inputs the routine takes (such as a LinkedIn address or a company domain); the run's id comes back, to read its results."
+    write: true
+    method: POST
+    path: "/routines/{{ input.routine_id }}/run"
+    inputs:
+      - &routine { name: routine_id, label: "The function's or workflow's id", required: true }
+      - { name: items, label: "The records: each with id (your own, up to 64 characters) and inputs (a record of the routine's inputs)", kind: list, required: true }
+    send: { items: "{{ input.items }}" }
+    output: { routine_run_id: text, status: text }
+  get_run_results:
+    label: "Get a run's results"
+    description: "A run's progress (in_progress or complete, how many of how many done) and each record's result or error, by the ids they were sent with; up to 100 at a time, the next ones with the cursor."
+    method: GET
+    path: "/routines/run/{{ input.run_id }}/results"
+    inputs:
+      - { name: run_id, label: "The run's id (routine_run_id)", required: true }
+      - { name: cursor, label: "The cursor of the results before, for the next ones" }
+    query: { cursor: "{{ input.cursor }}", limit: "100" }
+    output: { routine_run_id: text, status: text, total: number, finished: number, data: list, cursor: text }
+  get_me:
+    label: Who the key belongs to
+    description: "The Clay user and workspace the API key belongs to."
+    method: GET
+    path: /me
+    output: { user: record, workspace: record }
+  get_credit_balance:
+    label: "Get the workspace's credits"
+    description: "The data credits the workspace has left, its actions left, and the key owner's own monthly limit; reading it costs nothing."
+    method: GET
+    path: /credits/balance
+    output: { balance: number, action_execution_balance: number, display_message: text, user: record }

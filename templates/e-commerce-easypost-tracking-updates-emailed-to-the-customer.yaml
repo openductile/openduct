@@ -1,0 +1,91 @@
+format: 2
+name: Email the customer when their EasyPost parcel is out for delivery, delivered or held up
+description: >-
+  When EasyPost says a parcel's tracking changed, the customer hears about it in plain words from your own Gmail
+  address: "out for delivery today", "delivered", "waiting for you at the pick-up point", or that the carrier hit a
+  problem and you are looking into it - with the carrier's tracking link. Only real changes are sent (not every scan),
+  only for the statuses you choose, and only for parcels whose label was bought through EasyPost (the customer's name
+  and email come from the shipment). A problem also goes to your own inbox, so someone can call the carrier. Nothing
+  is sent to a model. Needs: an EasyPost credential called easypost (the trigger adds its webhook when the workflow is
+  turned on) and a Gmail credential called gmail.
+category: E-commerce
+trigger:
+  easypost: { when: event, credential: easypost, events: tracker.updated }
+# What a test runs on: an event as EasyPost sends it.
+sample:
+  id: evt_4f2a1b0c9d8e11f0
+  object: Event
+  mode: production
+  description: tracker.updated
+  status: pending
+  previous_attributes: { status: in_transit }
+  created_at: "2026-12-06T07:15:02Z"
+  result:
+    id: trk_9135862729734d96ad2f9ed0f0565a27
+    object: Tracker
+    tracking_code: "9400100110368066326730"
+    status: out_for_delivery
+    carrier: USPS
+    shipment_id: shp_8e7d6c5b4a394f2e8d1c0b9a8f7e6d5c
+    est_delivery_date: "2026-12-06T00:00:00Z"
+    public_url: https://track.easypost.com/djE6dHJrXzkxMzU4
+steps:
+  - name: settings
+    set:
+      # Change these to your own.
+      shop_name: '{{ "Harbour Tea Co." }}'
+      # Who hears about parcels the carrier has a problem with.
+      team_email: '{{ "orders@harbourtea.example" }}'
+      # The statuses a customer is told about.
+      tell: '{{ ["out_for_delivery", "delivered", "available_for_pickup", "return_to_sender", "failure"] }}'
+  # Only a real change of status, and only one the customer is told about.
+  - where: >-
+      {{ And(value.description = "tracker.updated", value.result.status in steps.settings.tell,
+      Coalesce(value.previous_attributes.status, "") <> value.result.status, Not(IsBlank(value.result.shipment_id))) }}
+  - name: shipment
+    easypost: { action: get_shipment, credential: easypost, shipment_id: "{{ value.result.shipment_id }}" }
+    retry: { attempts: 3, wait: 30s }
+  - where: "{{ Not(IsBlank(steps.shipment.to_address.email)) }}"
+  - name: message
+    set:
+      first_name: '{{ Coalesce(regex_replace(Trim(Coalesce(steps.shipment.to_address.name, "")), " .*", ""), "there") }}'
+      news: >-
+        {{ Switch(value.result.status,
+        "out_for_delivery", "is out for delivery today",
+        "delivered", "has been delivered",
+        "available_for_pickup", "is waiting for you at the carrier's pick-up point",
+        "return_to_sender", "is on its way back to us - the carrier could not deliver it",
+        "failure", "has hit a problem with the carrier - we are looking into it and will be in touch",
+        "is on its way") }}
+      problem: '{{ value.result.status in ["return_to_sender", "failure"] }}'
+  - name: tell_customer
+    gmail:
+      action: send_email
+      credential: gmail
+      to: "{{ steps.shipment.to_address.email }}"
+      subject: '{{ "Your " & steps.settings.shop_name & " parcel " & steps.message.news }}'
+      text: >-
+        {{ "Hello " & steps.message.first_name & "," & Char(10) & Char(10) &
+        "Your parcel " & steps.message.news & "." &
+        If(And(value.result.status = "out_for_delivery", Not(IsBlank(value.result.est_delivery_date))),
+        " It should arrive on " & format_time(parse_time(value.result.est_delivery_date), "%A %d %B") & ".", "") &
+        Char(10) & Char(10) & "Follow it here: " & Coalesce(value.result.public_url, value.result.carrier & " " & value.result.tracking_code) &
+        Char(10) & Char(10) & "Thank you," & Char(10) & steps.settings.shop_name }}
+    retry: { attempts: 3, wait: 30s }
+  - name: tell_team
+    if:
+      when: "{{ steps.message.problem }}"
+      then:
+        - name: problem_mail
+          gmail:
+            action: send_email
+            credential: gmail
+            to: "{{ steps.settings.team_email }}"
+            subject: '{{ "Parcel problem: " & value.result.carrier & " " & value.result.tracking_code & " (" & value.result.status & ")" }}'
+            text: >-
+              {{ "EasyPost says the parcel to " & Coalesce(steps.shipment.to_address.name, "a customer") & " (" &
+              steps.shipment.to_address.email & ") is now " & value.result.status & "." & Char(10) &
+              "Shipment " & steps.shipment.id & Coalesce(" - reference " & steps.shipment.reference, "") & Char(10) &
+              "Tracking: " & Coalesce(value.result.public_url, value.result.tracking_code) & Char(10) & Char(10) &
+              "The customer has been told it is being looked into." }}
+          retry: { attempts: 3, wait: 30s }

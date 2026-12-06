@@ -1,0 +1,88 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# HTML/CSS to Image: written by hand from its API documentation, https://docs.htmlcsstoimage.com/getting-started/using-the-api/
+# (read 2026-12-04): HTTP basic sign-in with the User ID and the API key; POST /v1/image (html, css, url, google_fonts,
+# selector, ms_delay, device_scale, viewport_width and viewport_height together, format, transparent_background,
+# full_screen, color_scheme, timezone, dedupe_duration_s), answered {url, id}; GET /v1/images (count up to 50,
+# page_token, answered {images: [{id, url, created_at}], next_page_token, has_next_page}); DELETE /v1/image/{id}
+# (202); refusals {error, statusCode, message}.
+format: 2
+app: html_css_to_image
+name: HTML/CSS to Image
+category: documents
+description: "Images made from HTML and CSS, or from a page's address: social cards, certificates, receipts and banners, as PNG, JPG, WebP or PDF, each at an address of its own."
+docs: https://docs.htmlcsstoimage.com/getting-started/using-the-api/
+hosts: [hcti.io]
+base_url: https://hcti.io/v1
+sign_in:
+  - id: html_css_to_image
+    label: Your User ID and API key
+    fields:
+      - { name: user_id, label: "The User ID (Dashboard → API Keys)" }
+      - { name: api_key, label: "The API key", secret: true }
+    basic: { username: "{{ credential.user_id }}", password: "{{ credential.api_key }}" }
+# HTML/CSS to Image refuses with {error, statusCode, message}.
+error: >-
+  status < 400 ? null
+  : (type(value) == map && has(value.message) ? value.message
+    : (type(value) == map && has(value.error) ? value.error : null))
+actions:
+  create_image:
+    label: Make an image
+    description: "An image of your HTML and CSS - or of a page at an address - kept at an address of its own: the address and the image's id."
+    write: true
+    method: POST
+    path: /image
+    inputs:
+      - { name: html, label: "The HTML (a snippet or a whole page)" }
+      - { name: css, label: "The CSS" }
+      - { name: url, label: "Or the address of a public page to picture, instead of HTML" }
+      - { name: google_fonts, label: "Google fonts to load, separated by |, such as Inter|Roboto" }
+      - { name: selector, label: "Only this part of the page, by its CSS selector (such as .card)" }
+      - { name: format, label: "png, jpg, webp or pdf (png when empty)" }
+      - { name: viewport_width, label: "The page's width in pixels (with the height)", kind: number }
+      - { name: viewport_height, label: "The page's height in pixels (with the width)", kind: number }
+      - { name: device_scale, label: "Pixel ratio, 0.1 to 3 (2 for sharp images on phones)", kind: number }
+      - { name: ms_delay, label: "Wait this many milliseconds before the picture is taken", kind: number }
+      - { name: transparent_background, label: "A transparent background", kind: boolean }
+      - { name: full_screen, label: "The whole height of the page at the address", kind: boolean }
+      - { name: color_scheme, label: "light or dark" }
+      - { name: timezone, label: "Time zone the page is shown in, such as Europe/Berlin" }
+      - { name: dedupe_duration_s, label: "Give back the same image, without using a credit, when the same was made in the last so many seconds", kind: number }
+    send:
+      html: "{{ input.html }}"
+      css: "{{ input.css }}"
+      url: "{{ input.url }}"
+      google_fonts: "{{ input.google_fonts }}"
+      selector: "{{ input.selector }}"
+      format: "{{ input.format }}"
+      viewport_width: "{{ input.viewport_width }}"
+      viewport_height: "{{ input.viewport_height }}"
+      device_scale: "{{ input.device_scale }}"
+      ms_delay: "{{ input.ms_delay }}"
+      transparent_background: "{{ input.transparent_background }}"
+      full_screen: "{{ input.full_screen }}"
+      color_scheme: "{{ input.color_scheme }}"
+      timezone: "{{ input.timezone }}"
+      dedupe_duration_s: "{{ input.dedupe_duration_s }}"
+    output: { url: text, id: text }
+  list_images:
+    label: List images
+    description: "The images made, newest first: each one's id, address and when it was made; every page, up to 500."
+    method: GET
+    path: /images
+    query: { count: "50" }
+    items: value.images
+    next: "has(value.has_next_page) && value.has_next_page == true ? {'page_token': value.next_page_token} : null"
+    max_pages: 10
+    output: { id: text, url: text, created_at: text }
+  delete_image:
+    label: Delete an image
+    description: "An image removed: its address no longer answers."
+    write: true
+    method: DELETE
+    path: "/image/{{ input.image_id }}"
+    inputs:
+      - { name: image_id, label: "The image's id (the end of its address)", required: true }
+    result: "{'deleted': status < 300}"
+    output: { deleted: boolean }

@@ -11,7 +11,8 @@ address in the browser.
 ## Actions
 
 - **List bases** (`list_bases`) and **a base's tables** (`list_tables`): their ids and fields, for the others.
-- **List records** (`list_records`): optionally a view's, or those a formula holds for; every page.
+- **List records** (`list_records`): optionally a view's, or those a formula holds for; every page, up to 10,000
+  records. Airtable takes 5 requests a second for a base: a page it refuses (429) is asked for again after a wait.
 - **Add a record** (`add_record`): its fields by name.
 - **Change a record** (`update_record`).
 
@@ -24,8 +25,9 @@ Field values are converted to the field's type (`typecast`), so text like `2026-
 
 ## Tested
 
+Run against a live test account on 2026-11-16 (an Airtable test base): List bases, a base's tables, List records, Add a
+record and Change a record worked. Triggers are tested against recorded exchanges only.
+
 Recorded exchanges from Airtable's documented requests and answers (`tests/`).
 
-Run against an Airtable test base on 2026-11-16: List bases, a base's tables, List records, Add a record and Change a record worked.
-
-Triggers are tested with recorded exchanges and signed deliveries (`tests/trigger_*.yaml`), signatures made as the app documents them; none was run against a live account.
+Triggers are tested with recorded exchanges and signed deliveries (`tests/trigger_*.yaml`), signatures made as the app documents them.

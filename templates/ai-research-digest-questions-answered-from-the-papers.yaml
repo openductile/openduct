@@ -1,0 +1,191 @@
+format: 2
+name: Answer questions you reply to your research digest with, from the papers' own text
+description: >-
+  Reply to a research digest from "Email a weekly digest of new research papers" with a question - about one paper
+  ("what did [2] measure?") or all of them - and the papers it lists are read: their abstracts from arXiv, and the
+  PDFs of those the question is about (or that match it best). The passages closest to the question are picked
+  here, and a model answers from them only, each point citing the paper and page it came from; when the papers do
+  not answer it, the reply says so. The answer comes back in the digest's thread. Only the addresses you name may
+  ask. Needs: a Gmail credential called gmail (the mailbox the digest is sent to), and an AI credential called
+  model.
+category: AI
+trigger:
+  gmail:
+    when: new_email
+    credential: gmail
+    q: 'subject:"Research digest" in:inbox'
+# What a test runs on: a reply to a digest, as the trigger gives it.
+sample:
+  id: 18c3a1b2c3d4e5f6
+  thread_id: 18c2f0a1b2c3d4e5
+  from: Research <research@harbourworks.example>
+  to: research@harbourworks.example
+  subject: "Re: Research digest - 2026-12-07"
+  date: "Mon, 07 Dec 2026 09:12:00 +0000"
+  snippet: How much did the reranking cut hallucination in [1], and on which benchmarks?
+  labels: [INBOX, UNREAD]
+  message:
+    id: 18c3a1b2c3d4e5f6
+    threadId: 18c2f0a1b2c3d4e5
+    payload:
+      mimeType: text/plain
+      headers:
+        - { name: Message-ID, value: "<CAG9q8w7@mail.example.com>" }
+      body: { data: SG93IG11Y2ggZGlkIHRoZSByZXJhbmtpbmcgY3V0IGhhbGx1Y2luYXRpb24gaW4gWzFdLCBhbmQgb24gd2hpY2ggYmVuY2htYXJrcz8KCk9uIE1vbiwgNyBEZWMgMjAyNiBhdCAwNzowMCwgUmVzZWFyY2ggPHJlc2VhcmNoQGhhcmJvdXJ3b3Jrcy5leGFtcGxlPiB3cm90ZToKPiAxIG5ldyBwYXBlciBvbiB5b3VyIHRvcGljcyB0aGlzIHdlZWsuCj4KPiBbMV0gR3JvdW5kZWQgQW5zd2VycyB3aXRoIEZld2VyIFBhc3NhZ2VzOiBSZXJhbmtpbmcgZm9yIFJldHJpZXZhbC1BdWdtZW50ZWQgR2VuZXJhdGlvbgo-IGFyWGl2OjI2MTIuMDEyMzQgLSBodHRwczovL2FyeGl2Lm9yZy9hYnMvMjYxMi4wMTIzNCAtIFBERjogaHR0cHM6Ly9hcnhpdi5vcmcvcGRmLzI2MTIuMDEyMzQK }
+steps:
+  - name: settings
+    set:
+      # Change these to your own: who may ask (the digest's readers).
+      askers: '{{ ["research@harbourworks.example"] }}'
+  - name: email
+    javascript: |
+      const b64 = (s) => {
+        const A = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+        const bytes = []; let buf = 0, bits = 0;
+        for (const ch of String(s || "").replace(/[+]/g, "-").replace(/[/]/g, "_")) {
+          const v = A.indexOf(ch); if (v < 0) continue;
+          buf = (buf << 6) | v; bits += 6;
+          if (bits >= 8) { bits -= 8; bytes.push((buf >> bits) & 255); }
+        }
+        let out = "", i = 0;
+        while (i < bytes.length) {
+          const c = bytes[i++];
+          if (c < 128) out += String.fromCharCode(c);
+          else if (c < 224) out += String.fromCharCode(((c & 31) << 6) | (bytes[i++] & 63));
+          else if (c < 240) out += String.fromCharCode(((c & 15) << 12) | ((bytes[i++] & 63) << 6) | (bytes[i++] & 63));
+          else { i += 3; out += "?"; }
+        }
+        return out;
+      };
+      const find = (p) => {
+        if (!p) return "";
+        if (p.mimeType === "text/plain" && p.body && p.body.data) return b64(p.body.data);
+        for (const q of p.parts || []) { const t = find(q); if (t) return t; }
+        if (p.mimeType === "text/html" && p.body && p.body.data) return b64(p.body.data).replace(/<br\s*\/?>|<\/(p|div)>/gi, "\n").replace(/<[^>]+>/g, " ");
+        return "";
+      };
+      const m = value.message || {};
+      const header = (n) => ((((m.payload || {}).headers) || []).find((h) => String(h.name).toLowerCase() === n) || {}).value || "";
+      const address = ((value.from.match(/<([^>]+)>/) || [])[1] || value.from).trim().toLowerCase();
+      const body = find(m.payload) || value.snippet || "";
+      let lines = body.split(/\r?\n/);
+      const quoted = lines.findIndex((l) => /^\s*(>|on .+ wrote:|am .+ schrieb|-----original message)/i.test(l));
+      const question = (quoted >= 0 ? lines.slice(0, quoted) : lines).join("\n").trim()
+        .replace(/[\w.+-]+@[\w-]+(\.[\w-]+)+/g, "[email]").slice(0, 1500);
+      // The papers in the thread, in the digest's order: [1] is the first.
+      const ids = [...new Set([...body.matchAll(/arXiv:(\d{4}\.\d{4,5})/g)].map((x) => x[1]))].slice(0, 12);
+      const asked = [...new Set([...question.matchAll(/\[(\d{1,2})\]|paper (\d{1,2})\b/gi)].map((x) => Number(x[1] || x[2])))].filter((n) => n >= 1 && n <= ids.length);
+      return {
+        // An answer this workflow sent starts with "From the papers": it is never answered again.
+        skip: body.trimStart().startsWith("From the papers") || !steps.settings.askers.map((a) => a.toLowerCase()).includes(address),
+        question, ids, asked, address, message_id: header("message-id"),
+      };
+  - where: "{{ And(Not(steps.email.skip), Len(steps.email.question) > 3, CountRows(steps.email.ids) > 0) }}"
+  - name: abstracts
+    http:
+      url: https://export.arxiv.org/api/query
+      query: { id_list: '{{ Concat(steps.email.ids, Value, ",") }}', max_results: "12" }
+      response: text
+      timeout: 1m
+      fail_on_status: true
+      sample: |-
+        <feed xmlns="http://www.w3.org/2005/Atom">
+        <entry><id>http://arxiv.org/abs/2612.01234v1</id>
+        <title>Grounded Answers with Fewer Passages: Reranking for Retrieval-Augmented Generation</title>
+        <summary>We show that reranking retrieved passages before generation cuts hallucination by a third on three
+        support benchmarks while halving the passages given to the model.</summary></entry>
+        </feed>
+    retry: { attempts: 3, wait: 30s }
+  # The papers asked about by number - or the two whose title and abstract share most words with the question.
+  - name: papers
+    javascript: |
+      const tag = (e, t) => ((e.match(new RegExp("<" + t + "[^>]*>([\\s\\S]*?)</" + t + ">")) || [])[1] || "");
+      const clean = (s) => s.replace(/<[^>]+>/g, " ").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"').replace(/&amp;/g, "&").replace(/\s+/g, " ").trim();
+      const found = new Map([...String(steps.abstracts.body || "").matchAll(/<entry>([\s\S]*?)<\/entry>/g)].map((x) => {
+        const id = tag(x[1], "id").replace(/^https?:\/\/arxiv\.org\/abs\//, "").replace(/v\d+$/, "").trim();
+        return [id, { title: clean(tag(x[1], "title")), abstract: clean(tag(x[1], "summary")).slice(0, 2500) }];
+      }));
+      const stop = new Set("a an and are as at be by can do does for from has have how i if in is it its my of on or the to we what when where which who will with you your did paper papers this that they".split(" "));
+      const words = (t) => new Set(String(t).toLowerCase().split(/[^\p{L}\p{N}]+/u).filter((w) => w.length > 2 && !stop.has(w)).map((w) => w.slice(0, 5)));
+      const q = words(steps.email.question);
+      const all = steps.email.ids.map((id, i) => ({ n: i + 1, id, ...(found.get(id) || { title: "arXiv:" + id, abstract: "" }) }))
+        .map((p) => ({ ...p, score: [...words(p.title + " " + p.abstract)].filter((w) => q.has(w)).length }));
+      const read = steps.email.asked.length ? all.filter((p) => steps.email.asked.includes(p.n)).slice(0, 3)
+        : [...all].sort((a, b) => b.score - a.score).slice(0, 2);
+      return { all, read };
+  - name: pdfs
+    for_each:
+      items: "{{ steps.papers.read }}"
+      steps:
+        - name: pdf
+          http:
+            url: '{{ "https://arxiv.org/pdf/" & item.id }}'
+            response: file
+            timeout: 2m
+            fail_on_status: true
+            # What a test reads instead: a paper's text.
+            sample: |-
+              4 Results
+
+              Reranking the retrieved passages before generation lowered the hallucination rate from 18.2% to 12.1%
+              on SupportQA, from 21.0% to 13.9% on HelpDeskBench and from 15.5% to 10.6% on DocChat - about a third
+              on each - while the model was given four passages instead of eight.
+          retry: { attempts: 2, wait: 30s }
+          on_error: continue
+        - name: text
+          extract_file: { file: "{{ steps.pdf.body }}", by_page: true }
+          on_error: continue
+  # Each paper's pages cut into passages, the closest to the question picked, with its paper and page.
+  - name: passages
+    javascript: |
+      const stop = new Set("a an and are as at be by can do does for from has have how i if in is it its my of on or the to we what when where which who will with you your did paper papers this that they".split(" "));
+      const words = (t) => new Set(String(t).toLowerCase().split(/[^\p{L}\p{N}]+/u).filter((w) => w.length > 2 && !stop.has(w)).map((w) => w.slice(0, 5)));
+      const q = words(steps.email.question);
+      const out = [];
+      steps.papers.all.filter((p) => p.abstract).forEach((p) => out.push({ n: p.n, page: "abstract", text: p.abstract }));
+      (steps.pdfs || []).forEach((r, i) => {
+        const p = steps.papers.read[i], t = r.text || {};
+        if (!t || t.error) return;
+        const pages = Array.isArray(t.page_texts) ? t.page_texts : [String(t.text || "")];
+        pages.forEach((page, k) => {
+          let cur = "";
+          for (const line of String(page).split(/\n/)) {
+            if (cur.length + line.length > 900 && cur) { out.push({ n: p.n, page: Array.isArray(t.page_texts) ? k + 1 : "", text: cur.trim() }); cur = ""; }
+            cur += line + "\n";
+          }
+          if (cur.trim()) out.push({ n: p.n, page: Array.isArray(t.page_texts) ? k + 1 : "", text: cur.trim() });
+        });
+      });
+      return out.map((x) => ({ ...x, score: [...words(x.text)].filter((w) => q.has(w)).length }))
+        .filter((x) => x.score > 0).sort((a, b) => b.score - a.score).slice(0, 8).map((x, i) => ({ k: i + 1, ...x }));
+  - name: answer
+    ai:
+      credential: model
+      system: >-
+        You answer a question about research papers using only the passages given, numbered. Answer plainly, in
+        short points, each ending with the passage numbers it rests on in brackets, like [2]. Give figures exactly as
+        the passages state them. If the passages do not answer it, say only: The papers do not answer this. [none]
+      prompt: '{{ Concat(steps.passages, "Passage " & k & " (paper " & n & ", " & If(page = "abstract", "abstract", "page " & page) & "):" & Char(10) & text, Char(10) & Char(10)) & Char(10) & Char(10) & "Question: " & steps.email.question }}'
+      temperature: 0
+      max_tokens: 800
+    retry: { attempts: 2, wait: 30s }
+  - name: reply
+    javascript: |
+      const said = String((steps.answer || {}).text || "").trim();
+      if (!steps.passages.length || /\[none\]/i.test(said)) return { text: "From the papers: they do not answer this - the papers' abstracts and the PDFs read did not cover it." };
+      const used = [...new Set([...said.matchAll(/\[(\d+)\]/g)].map((x) => Number(x[1])))];
+      const cited = steps.passages.filter((p) => used.includes(p.k)).map((p) => {
+        const paper = steps.papers.all.find((x) => x.n === p.n) || {};
+        return "[" + p.k + "] " + paper.title + ", " + (p.page === "abstract" ? "abstract" : p.page ? "page " + p.page : "full text") + " - arXiv:" + paper.id + " https://arxiv.org/abs/" + paper.id;
+      });
+      return { text: "From the papers:\n\n" + said + (cited.length ? "\n\n" + cited.join("\n") : "") + "\n\nAnswered by a model from the papers' passages above only." };
+  - name: answered
+    gmail:
+      action: send_email
+      credential: gmail
+      to: "{{ steps.email.address }}"
+      subject: '{{ If(StartsWith(Lower(subject), "re:"), subject, "Re: " & subject) }}'
+      thread_id: "{{ thread_id }}"
+      in_reply_to: "{{ steps.email.message_id }}"
+      text: "{{ steps.reply.text }}"
+    retry: { attempts: 3, wait: 30s }

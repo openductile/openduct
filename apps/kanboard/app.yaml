@@ -1,0 +1,230 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Kanboard: written by hand from Kanboard's API documentation (docs.kanboard.org/v1/api/, read 2026-12-04): JSON-RPC
+# 2.0, every call a POST to /jsonrpc.php with {jsonrpc, method, id, params}, HTTP basic with the user `jsonrpc` and the
+# application's API token (or a user name and personal access token); procedures getAllProjects, getProjectByName,
+# getColumns, getActiveSwimlanes, getAllTasks, searchTasks, getTask, getTaskByReference, createTask, updateTask,
+# moveTaskPosition, closeTask and createComment. A failure is {error: {code, message}}, or a `result` of false.
+# Labels and descriptions are our own words.
+format: 2
+app: kanboard
+name: Kanboard
+category: productivity
+description: "Your own Kanboard: projects, columns and swimlanes, cards (tasks) found, created, changed, moved to another column, closed and commented on."
+docs: https://docs.kanboard.org/v1/api/
+base_url_field: url
+sign_in:
+  - id: kanboard
+    label: "The application's API token"
+    fields:
+      - { name: url, label: "Kanboard's address, such as https://board.example.com (the folder it is in, if any)" }
+      - { name: token, label: "The API token (Settings → API)", secret: true }
+    basic: { username: jsonrpc, password: "{{ credential.token }}" }
+  - id: kanboard_user
+    label: "A user name and personal access token"
+    fields:
+      - { name: url, label: "Kanboard's address, such as https://board.example.com" }
+      - { name: username, label: "The user name" }
+      - { name: token, label: "A personal access token (My profile → API), or the password", secret: true }
+    basic: { username: "{{ credential.username }}", password: "{{ credential.token }}" }
+# JSON-RPC: a refusal is {error: {code, message}}; a procedure that could not do it answers {result: false}.
+error: >-
+  type(value) != map ? null
+  : (has(value.error) && type(value.error) == map
+    ? (has(value.error.message) ? value.error.message : string(value.error))
+    : (has(value.result) && type(value.result) == bool && value.result == false ? 'Kanboard could not do it (it gives no reason): check the ids, and that this sign-in may change the project' : null))
+actions:
+  list_projects:
+    label: List projects
+    description: "The projects this sign-in can see, with their ids and whether they are active."
+    method: POST
+    path: /jsonrpc.php
+    send: { jsonrpc: "2.0", method: getAllProjects, id: 1 }
+    result: "value.result.map(p, {'id': int(p.id), 'name': p.name, 'is_active': p.is_active == true || p.is_active == '1' || p.is_active == 1, 'description': has(p.description) ? p.description : null})"
+    output: { id: number, name: text, is_active: boolean, description: text }
+  find_project:
+    label: Find a project by name
+    description: "The project with this exact name, or nothing."
+    method: POST
+    path: /jsonrpc.php
+    inputs:
+      - { name: name, label: "The project's name", required: true }
+    send: { jsonrpc: "2.0", method: getProjectByName, id: 1, params: { name: "{{ input.name }}" } }
+    result: "value.result == null ? null : {'id': int(value.result.id), 'name': value.result.name, 'is_active': value.result.is_active == true || value.result.is_active == '1' || value.result.is_active == 1}"
+    output: { id: number, name: text, is_active: boolean }
+  list_columns:
+    label: List a project's columns
+    description: "The columns of a project's board, left to right, with their ids (which moving a card asks for)."
+    method: POST
+    path: /jsonrpc.php
+    inputs:
+      - { name: project_id, label: "The project's id", kind: number, required: true }
+    send: { jsonrpc: "2.0", method: getColumns, id: 1, params: { project_id: "{{ input.project_id }}" } }
+    result: "value.result.map(c, {'id': int(c.id), 'title': c.title, 'position': int(c.position), 'task_limit': int(c.task_limit)})"
+    output: { id: number, title: text, position: number, task_limit: number }
+  list_swimlanes:
+    label: List a project's swimlanes
+    description: "The swimlanes in use on a project's board, with their ids."
+    method: POST
+    path: /jsonrpc.php
+    inputs:
+      - { name: project_id, label: "The project's id", kind: number, required: true }
+    send: { jsonrpc: "2.0", method: getActiveSwimlanes, id: 1, params: { project_id: "{{ input.project_id }}" } }
+    result: "value.result == null ? [] : value.result.map(s, {'id': int(s.id), 'name': s.name})"
+    output: { id: number, name: text }
+  list_tasks:
+    label: List a project's cards
+    description: "Every open card (or every closed one) of a project, with its column, swimlane, reference and address."
+    method: POST
+    path: /jsonrpc.php
+    inputs:
+      - { name: project_id, label: "The project's id", kind: number, required: true }
+      - { name: closed, label: "The closed cards instead (yes or no)", kind: boolean }
+    send: { jsonrpc: "2.0", method: getAllTasks, id: 1, params: { project_id: "{{ input.project_id }}", status_id: "{{ If(input.closed, 0, 1) }}" } }
+    result: &tasks >-
+      value.result.map(t, {'id': int(t.id), 'title': t.title, 'description': t.description, 'project_id': int(t.project_id),
+      'column_id': int(t.column_id), 'swimlane_id': int(t.swimlane_id), 'position': int(t.position),
+      'is_active': t.is_active == true || t.is_active == '1' || t.is_active == 1, 'reference': t.reference,
+      'color_id': t.color_id, 'url': has(t.url) ? t.url : null})
+    output: &task { id: number, title: text, description: text, project_id: number, column_id: number, swimlane_id: number, position: number, is_active: boolean, reference: text, color_id: text, url: text }
+  search_tasks:
+    label: Search cards
+    description: >-
+      A project's cards found with Kanboard's search words: plain words search titles, and filters such as
+      status:open, column:"Done", ref:GH-57, tag:bug, assignee:a-user-name or due:tomorrow; #12 finds card 12.
+    method: POST
+    path: /jsonrpc.php
+    inputs:
+      - { name: project_id, label: "The project's id", kind: number, required: true }
+      - { name: query, label: "The search, such as status:open ref:GH-57", required: true }
+    send: { jsonrpc: "2.0", method: searchTasks, id: 1, params: { project_id: "{{ input.project_id }}", query: "{{ input.query }}" } }
+    result: *tasks
+    output: *task
+  get_task:
+    label: Get a card
+    description: "One card by its id, or by the external reference it was given (such as GH-57) in a project; nothing when there is none."
+    method: POST
+    path: /jsonrpc.php
+    inputs:
+      - { name: task_id, label: "The card's id (or leave it empty and give a reference)", kind: number }
+      - { name: project_id, label: "The project's id (with a reference)", kind: number }
+      - { name: reference, label: "The card's external reference" }
+    send:
+      jsonrpc: "2.0"
+      method: '{{ If(IsBlank(input.task_id), "getTaskByReference", "getTask") }}'
+      id: 1
+      params:
+        task_id: "{{ If(IsBlank(input.task_id), Blank(), input.task_id) }}"
+        project_id: "{{ If(IsBlank(input.task_id), input.project_id, Blank()) }}"
+        reference: "{{ If(IsBlank(input.task_id), input.reference, Blank()) }}"
+    result: >-
+      cel.bind(t, value.result, t == null ? null : {'id': int(t.id), 'title': t.title, 'description': t.description,
+      'project_id': int(t.project_id), 'column_id': int(t.column_id), 'swimlane_id': int(t.swimlane_id),
+      'position': int(t.position), 'is_active': t.is_active == true || t.is_active == '1' || t.is_active == 1,
+      'reference': t.reference, 'color_id': t.color_id, 'url': has(t.url) ? t.url : null})
+    output: *task
+  create_task:
+    label: Create a card
+    description: "A new card in a project - in its first column unless one is named - with a description (Markdown), an external reference, tags, a colour and a due day."
+    method: POST
+    path: /jsonrpc.php
+    inputs:
+      - { name: project_id, label: "The project's id", kind: number, required: true }
+      - { name: title, label: "The card's title", required: true }
+      - { name: description, label: "Its description (Markdown)" }
+      - { name: column_id, label: "Its column's id (the first column when empty)", kind: number }
+      - { name: swimlane_id, label: "Its swimlane's id", kind: number }
+      - { name: reference, label: "An external reference, such as GH-57" }
+      - { name: tags, label: "Tags", kind: list }
+      - { name: color_id, label: "A colour: yellow, blue, green, purple, red, orange, grey..." }
+      - { name: date_due, label: "Due on (YYYY-MM-DD)" }
+      - { name: owner_id, label: "The user it is assigned to (an id)", kind: number }
+    send:
+      jsonrpc: "2.0"
+      method: createTask
+      id: 1
+      params:
+        project_id: "{{ input.project_id }}"
+        title: "{{ input.title }}"
+        description: "{{ If(IsBlank(input.description), Blank(), input.description) }}"
+        column_id: "{{ If(IsBlank(input.column_id), Blank(), input.column_id) }}"
+        swimlane_id: "{{ If(IsBlank(input.swimlane_id), Blank(), input.swimlane_id) }}"
+        reference: "{{ If(IsBlank(input.reference), Blank(), input.reference) }}"
+        tags: "{{ If(IsBlank(input.tags), Blank(), input.tags) }}"
+        color_id: "{{ If(IsBlank(input.color_id), Blank(), Lower(input.color_id)) }}"
+        date_due: "{{ If(IsBlank(input.date_due), Blank(), input.date_due) }}"
+        owner_id: "{{ If(IsBlank(input.owner_id), Blank(), input.owner_id) }}"
+    result: "{'id': int(value.result)}"
+    output: { id: number }
+  update_task:
+    label: Change a card
+    description: "A card's title, description, reference, tags, colour or due day changed; what is left empty stays as it is."
+    method: POST
+    path: /jsonrpc.php
+    inputs:
+      - { name: task_id, label: "The card's id", kind: number, required: true }
+      - { name: title, label: "A new title" }
+      - { name: description, label: "A new description (Markdown)" }
+      - { name: reference, label: "A new external reference" }
+      - { name: tags, label: "The tags (in place of its tags)", kind: list }
+      - { name: color_id, label: "A new colour" }
+      - { name: date_due, label: "A new due day (YYYY-MM-DD)" }
+    send:
+      jsonrpc: "2.0"
+      method: updateTask
+      id: 1
+      params:
+        id: "{{ input.task_id }}"
+        title: "{{ If(IsBlank(input.title), Blank(), input.title) }}"
+        description: "{{ If(IsBlank(input.description), Blank(), input.description) }}"
+        reference: "{{ If(IsBlank(input.reference), Blank(), input.reference) }}"
+        tags: "{{ If(IsBlank(input.tags), Blank(), input.tags) }}"
+        color_id: "{{ If(IsBlank(input.color_id), Blank(), Lower(input.color_id)) }}"
+        date_due: "{{ If(IsBlank(input.date_due), Blank(), input.date_due) }}"
+    result: "{'updated': value.result == true}"
+    output: { updated: boolean }
+  move_task:
+    label: Move a card to another column
+    description: "A card moved to a column of its board (to the top, or a position), in its swimlane or another."
+    method: POST
+    path: /jsonrpc.php
+    inputs:
+      - { name: project_id, label: "The project's id", kind: number, required: true }
+      - { name: task_id, label: "The card's id", kind: number, required: true }
+      - { name: column_id, label: "The column's id (from List a project's columns)", kind: number, required: true }
+      - { name: swimlane_id, label: "The swimlane's id (the card's own, from Get a card)", kind: number, required: true }
+      - { name: position, label: "Its place in the column (1 the top, when empty)", kind: number }
+    send:
+      jsonrpc: "2.0"
+      method: moveTaskPosition
+      id: 1
+      params:
+        project_id: "{{ input.project_id }}"
+        task_id: "{{ input.task_id }}"
+        column_id: "{{ input.column_id }}"
+        position: "{{ If(IsBlank(input.position), 1, input.position) }}"
+        swimlane_id: "{{ input.swimlane_id }}"
+    result: "{'moved': value.result == true}"
+    output: { moved: boolean }
+  close_task:
+    label: Close a card
+    description: "A card closed (it leaves the board; Kanboard can open it again)."
+    method: POST
+    path: /jsonrpc.php
+    inputs:
+      - { name: task_id, label: "The card's id", kind: number, required: true }
+    send: { jsonrpc: "2.0", method: closeTask, id: 1, params: { task_id: "{{ input.task_id }}" } }
+    result: "{'closed': value.result == true}"
+    output: { closed: boolean }
+  add_comment:
+    label: Comment on a card
+    description: "A comment (Markdown) added to a card, as a user."
+    method: POST
+    path: /jsonrpc.php
+    inputs:
+      - { name: task_id, label: "The card's id", kind: number, required: true }
+      - { name: user_id, label: "Who it is from (a user's id)", kind: number, required: true }
+      - { name: content, label: "The comment (Markdown)", required: true }
+    send: { jsonrpc: "2.0", method: createComment, id: 1, params: { task_id: "{{ input.task_id }}", user_id: "{{ input.user_id }}", content: "{{ input.content }}" } }
+    result: "{'id': int(value.result)}"
+    output: { id: number }

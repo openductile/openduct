@@ -1,0 +1,102 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Google Meet: written from Google's own description of the Meet REST API (its discovery document,
+# https://meet.googleapis.com/$discovery/rest?version=v2, revision 20261201, fetched 2026-12-04): conferenceRecords.list
+# (filter on space.meeting_code, space.name, start_time, end_time; newest first; up to 100 a page) and .get, and
+# their recordings, transcripts and participants lists, and spaces.get - all with the one scope
+# https://www.googleapis.com/auth/meetings.space.readonly - and Google's {error: {code, message}} refusals.
+format: 2
+app: google_meet
+name: Google Meet
+category: communication
+description: The meetings held in Google Meet - when, who took part - with their recordings and transcripts, read only.
+docs: https://developers.google.com/workspace/meet/api/reference/rest
+hosts: [meet.googleapis.com]
+base_url: https://meet.googleapis.com/v2
+sign_in:
+  - id: google_meet
+    label: Sign in with Google
+    oauth2:
+      authorize: https://accounts.google.com/o/oauth2/v2/auth
+      token: https://oauth2.googleapis.com/token
+      scopes: [https://www.googleapis.com/auth/meetings.space.readonly]
+      extra: { access_type: offline, prompt: consent }
+    headers:
+      Authorization: "Bearer {{ credential.access_token }}"
+error: value.error.message
+default_action: list_conferences
+actions:
+  list_conferences:
+    label: List meetings held
+    description: >-
+      The meetings held in your Meet spaces, newest first - those that ended after a time, in one meeting code, or as
+      Meet's filter says - each with when it started and ended and its space; up to 1,000.
+    method: GET
+    path: /conferenceRecords
+    inputs:
+      - { name: ended_after, label: "Only those that ended after this time, as 2026-12-03T00:00:00Z" }
+      - { name: meeting_code, label: "Only in this meeting code, as abc-mnop-xyz" }
+      - { name: filter, label: "Or Meet's own filter, as start_time>=\"2026-12-01T00:00:00Z\"" }
+    query:
+      filter: >-
+        {{ If(Not(IsBlank(input.filter)), input.filter,
+        If(And(IsBlank(input.ended_after), IsBlank(input.meeting_code)), Blank(),
+        Concat(Filter([If(IsBlank(input.ended_after), "", "end_time>=" & Char(34) & input.ended_after & Char(34)),
+        If(IsBlank(input.meeting_code), "", "space.meeting_code = " & Char(34) & input.meeting_code & Char(34))] As f,
+        Not(IsBlank(f))) As g, g, " AND "))) }}
+      pageSize: "100"
+    items: "has(value.conferenceRecords) ? value.conferenceRecords : []"
+    next: "has(value.nextPageToken) ? {'pageToken': value.nextPageToken} : null"
+    max_pages: 10
+    output: &conference { name: text, startTime: text, endTime: text, expireTime: text, space: text }
+  get_conference:
+    label: Get a meeting held
+    description: One meeting held, by its name (conferenceRecords/...) or id - when it started and ended, and its space.
+    method: GET
+    path: '/conferenceRecords/{{ regex_replace(input.conference, "^conferenceRecords/", "") }}'
+    inputs:
+      - { name: conference, label: "The meeting's name, conferenceRecords/..., or its id", required: true }
+    output: *conference
+  list_recordings:
+    label: List a meeting's recordings
+    description: >-
+      The recordings of a meeting held, oldest first, each with its state (FILE_GENERATED once the MP4 file is in
+      Google Drive) and, then, the Drive file's id and a link to play it.
+    method: GET
+    path: '/conferenceRecords/{{ regex_replace(input.conference, "^conferenceRecords/", "") }}/recordings'
+    inputs:
+      - { name: conference, label: "The meeting's name, conferenceRecords/..., or its id", required: true }
+    query: { pageSize: "100" }
+    items: "has(value.recordings) ? value.recordings : []"
+    next: "has(value.nextPageToken) ? {'pageToken': value.nextPageToken} : null"
+    output: { name: text, state: text, startTime: text, endTime: text, driveDestination: record }
+  list_transcripts:
+    label: List a meeting's transcripts
+    description: The transcripts of a meeting held, each with its state (FILE_GENERATED once it is ready) and, then, its Google Docs document.
+    method: GET
+    path: '/conferenceRecords/{{ regex_replace(input.conference, "^conferenceRecords/", "") }}/transcripts'
+    inputs:
+      - { name: conference, label: "The meeting's name, conferenceRecords/..., or its id", required: true }
+    query: { pageSize: "100" }
+    items: "has(value.transcripts) ? value.transcripts : []"
+    next: "has(value.nextPageToken) ? {'pageToken': value.nextPageToken} : null"
+    output: { name: text, state: text, startTime: text, endTime: text, docsDestination: record }
+  list_participants:
+    label: List who took part
+    description: Everyone who joined a meeting held - signed in, anonymous or by phone - with their name and when they first joined and last left.
+    method: GET
+    path: '/conferenceRecords/{{ regex_replace(input.conference, "^conferenceRecords/", "") }}/participants'
+    inputs:
+      - { name: conference, label: "The meeting's name, conferenceRecords/..., or its id", required: true }
+    query: { pageSize: "250" }
+    items: "has(value.participants) ? value.participants : []"
+    next: "has(value.nextPageToken) ? {'pageToken': value.nextPageToken} : null"
+    output: { name: text, earliestStartTime: text, latestEndTime: text, signedinUser: record, anonymousUser: record, phoneUser: record }
+  get_space:
+    label: Get a meeting space
+    description: A Meet space, by its name (spaces/...) or meeting code - its link to join, its meeting code and the meeting going on in it now.
+    method: GET
+    path: '/spaces/{{ regex_replace(input.space, "^spaces/", "") }}'
+    inputs:
+      - { name: space, label: "The space's name, spaces/..., or its meeting code", required: true }
+    output: { name: text, meetingUri: text, meetingCode: text, config: record, activeConference: record }

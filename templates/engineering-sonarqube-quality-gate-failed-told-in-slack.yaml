@@ -1,0 +1,86 @@
+format: 2
+name: Tell the team in Slack when a SonarQube quality gate fails
+description: >-
+  When SonarQube finishes analysing a project and its quality gate fails, the team's Slack channel gets the project,
+  the branch, which conditions failed (new code's coverage at 61.2% where 80% is needed, its reliability rating...)
+  and the issues that analysis found, the most severe first, each with its file, line and a link - so whoever
+  pushed it can fix it before it is merged, without opening SonarQube to find out why. A gate that passes posts
+  nothing. Nothing is sent to a model. Needs: a SonarQube credential called sonarqube (a user token that may browse
+  the projects, and the webhook's secret), its webhook pointed at this workflow, and a Slack credential called slack.
+category: Engineering
+trigger:
+  sonarqube: { when: analysis_done, credential: sonarqube }
+# What a test runs on: an analysis as SonarQube's webhook sends it.
+sample:
+  serverUrl: https://sonar.example.com
+  taskId: AZNx1Tq8Jep9EhwQ-b3u
+  status: SUCCESS
+  analysedAt: "2026-12-04T10:46:28+0100"
+  revision: c739069ec7105e01303e8b3065a81141aad9f129
+  project: { key: shop-api, name: Shop API, url: "https://sonar.example.com/dashboard?id=shop-api" }
+  branch: { name: feature/cart-discounts, type: BRANCH, isMain: false, url: "https://sonar.example.com/dashboard?id=shop-api&branch=feature%2Fcart-discounts" }
+  qualityGate:
+    name: Sonar way
+    status: ERROR
+    conditions:
+      - { metric: new_coverage, operator: LESS_THAN, value: "61.2", status: ERROR, errorThreshold: "80" }
+      - { metric: new_reliability_rating, operator: GREATER_THAN, value: "3", status: ERROR, errorThreshold: "1" }
+      - { metric: new_security_rating, operator: GREATER_THAN, value: "1", status: OK, errorThreshold: "1" }
+      - { metric: new_duplicated_lines_density, operator: GREATER_THAN, value: "1.2", status: OK, errorThreshold: "3" }
+  properties: {}
+steps:
+  - name: settings
+    set:
+      # Change these to your own.
+      channel: '{{ "#dev-quality" }}'
+      # How many issues to list at most.
+      most: "{{ 10 }}"
+      # The metrics' names as people say them.
+      names: >-
+        {{ { new_coverage: "Coverage on new code", new_reliability_rating: "Reliability rating on new code",
+        new_security_rating: "Security rating on new code", new_maintainability_rating: "Maintainability rating on new code",
+        new_duplicated_lines_density: "Duplicated lines on new code", new_security_hotspots_reviewed: "Security hotspots reviewed",
+        new_violations: "New issues" } }}
+  - where: '{{ value.qualityGate.status = "ERROR" }}'
+  # Ratings come as 1 to 5: A to E.
+  - name: gate
+    set:
+      failed: >-
+        {{ Concat(Filter(value.qualityGate.conditions, status = "ERROR") As c,
+        "• " & Coalesce(get(steps.settings.names, c.metric), c.metric) & ": " &
+        If(IsBlank(c.value), "no value", If(EndsWith(c.metric, "_rating"), Mid("ABCDE", Value(c.value), 1), c.value)) &
+        If(c.operator = "LESS_THAN", " (needs at least ", " (allowed at most ") &
+        If(EndsWith(c.metric, "_rating"), Mid("ABCDE", Value(c.errorThreshold), 1), c.errorThreshold) & ")", Char(10)) }}
+      branch: '{{ If(Or(IsBlank(value.branch.name), Coalesce(value.branch.isMain, false)), "", value.branch.name) }}'
+  - name: issues
+    sonarqube:
+      action: search_issues
+      credential: sonarqube
+      project: "{{ value.project.key }}"
+      branch: "{{ steps.gate.branch }}"
+      created_at: "{{ value.analysedAt }}"
+      resolved: false
+    retry: { attempts: 3, wait: 30s }
+    on_error: continue
+  - name: listed
+    set:
+      ordered: >-
+        {{ FirstN(Sort(Coalesce(steps.issues, []), Switch(Coalesce(severity, ""), "BLOCKER", 1, "CRITICAL", 2, "MAJOR", 3, "MINOR", 4, 5)),
+        steps.settings.most) }}
+      count: "{{ CountRows(Coalesce(steps.issues, [])) }}"
+  - name: posted
+    slack:
+      action: send
+      credential: slack
+      channel: "{{ steps.settings.channel }}"
+      text: >-
+        {{ ":x: *" & value.project.name & "*" & If(IsBlank(steps.gate.branch), "", " (" & steps.gate.branch & ")") &
+        " failed the quality gate " & value.qualityGate.name & If(IsBlank(value.revision), "", " at " & Left(value.revision, 8)) & Char(10) &
+        steps.gate.failed & Char(10) &
+        If(Not(IsBlank(steps.issues.error)), "The issues could not be read: " & steps.issues.error,
+        If(steps.listed.count = 0, "This analysis found no new issue.",
+        Text(steps.listed.count) & " new issue" & If(steps.listed.count = 1, "", "s") & If(steps.listed.count > steps.settings.most, " - the " & Text(steps.settings.most) & " most severe:", ":") & Char(10) &
+        Concat(steps.listed.ordered, "• " & Coalesce(severity, "") & " " & Mid(component, Find(":", component) + 1, 200) & If(IsBlank(line), "", ":" & Text(line)) & " - " & message &
+        " <" & value.serverUrl & "/project/issues?id=" & EncodeUrl(value.project.key) & "&open=" & key & If(IsBlank(steps.gate.branch), "", "&branch=" & EncodeUrl(steps.gate.branch)) & "|open>", Char(10)))) &
+        Char(10) & "<" & value.project.url & "|The project in SonarQube>" }}
+    retry: { attempts: 3, wait: 15s }

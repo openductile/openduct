@@ -1,0 +1,44 @@
+format: 2
+name: Each Typeform answer becomes a HubSpot contact
+description: >-
+  When someone answers your Typeform lead form, they are added to HubSpot as a contact at once: the first name with
+  a capital, the e-mail trimmed and in small letters, and the company as written. The form's questions are found by
+  their references (first_name, email, company - set them under each question's settings). An answer without an
+  e-mail address is left out. Needs: typeform, hubspot.
+category: Sales
+trigger:
+  typeform: { when: new_answer, credential: typeform, form_id: your-form-id }
+# What a test runs on: an answer as Typeform sends it.
+sample:
+  form_id: your-form-id
+  token: a3a12ec67a1365927098a606107fac15
+  submitted_at: '2026-11-27T15:04:11Z'
+  answers:
+    - { type: text, text: priya, field: { id: f1, type: short_text, ref: first_name } }
+    - { type: email, email: " Priya.Nair@Harborview-Books.example", field: { id: f2, type: email, ref: email } }
+    - { type: text, text: Harborview Books, field: { id: f3, type: short_text, ref: company } }
+steps:
+  # Each question's answer, by the question's reference; a question left out reads as empty text.
+  - name: answer
+    set:
+      first: >-
+        {{ TrimEnds(Concat(ForAll(Filter(value.answers As a, a.field.ref = "first_name") As a, a.text), Value, "")) }}
+      email: >-
+        {{ Lower(TrimEnds(Concat(ForAll(Filter(value.answers As a, a.field.ref = "email") As a, a.email), Value,
+        ""))) }}
+      company: >-
+        {{ TrimEnds(Concat(ForAll(Filter(value.answers As a, a.field.ref = "company") As a, a.text), Value, "")) }}
+  - where: '{{ "@" exactin steps.answer.email }}'
+  - name: lead
+    set:
+      # A capital first, the rest small: "priya" and "PRIYA" both become "Priya".
+      firstname: >-
+        {{ If(steps.answer.first = "", "", Upper(Mid(steps.answer.first, 1, 1)) & Lower(Mid(steps.answer.first, 2))) }}
+  - name: contact
+    hubspot:
+      action: create_contact
+      credential: hubspot
+      email: '{{ steps.answer.email }}'
+      firstname: '{{ steps.lead.firstname }}'
+      company: '{{ steps.answer.company }}'
+    retry: { attempts: 3, wait: 15s }

@@ -1,0 +1,126 @@
+format: 2
+name: Turn recorded sales calls in HubSpot into notes on the deal - needs, objections, next step
+description: >-
+  When a call with a recording is logged in HubSpot - from HubSpot's calling or a connected calling app - and it is
+  linked to a deal, the recording is written out by Deepgram's speech-to-text, speaker by speaker. A model sums it up
+  as the customer's needs, their objections, and the next step agreed, and it is added to the deal as a note. Calls
+  shorter than two minutes are left out. The model reads the transcript with the names of the deal's contacts,
+  email addresses and phone numbers taken out. A recording HubSpot keeps is downloaded with your HubSpot credential;
+  one a calling app keeps is fetched by Deepgram from its own address. Needs: a HubSpot credential called hubspot, a
+  Deepgram credential called deepgram (a header credential: Authorization and "Token" with your key), and an AI
+  credential called model.
+category: Sales
+trigger:
+  hubspot: { when: new_call, credential: hubspot }
+# What a test runs on: a call as the trigger gives it.
+sample:
+  id: "60512"
+  properties:
+    hs_call_title: Discovery call
+    hs_call_recording_url: https://api.hubapi.com/calling/v1/recordings/60512.mp3
+    hs_call_duration: "1260000"
+    hs_call_status: COMPLETED
+    hs_timestamp: "2026-12-02T15:00:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the shortest call worth a note, in minutes.
+      shortest: "{{ 2 }}"
+  - where: "{{ Value(Coalesce(properties.hs_call_duration, 0)) >= steps.settings.shortest * 60000 }}"
+  - name: deals
+    hubspot: { action: call_deals, credential: hubspot, call_id: "{{ id }}" }
+    retry: { attempts: 3, wait: 30s }
+  - where: "{{ CountRows(Coalesce(steps.deals, [])) > 0 }}"
+  - name: deal
+    hubspot: { action: get_deal, credential: hubspot, deal_id: "{{ Text(First(steps.deals).toObjectId) }}" }
+    retry: { attempts: 3, wait: 30s }
+  - name: contacts
+    if:
+      when: "{{ CountRows(Coalesce(steps.deal.associations.contacts.results, [])) > 0 }}"
+      then:
+        - name: people
+          hubspot: { action: get_contacts, credential: hubspot, ids: "{{ ForAll(steps.deal.associations.contacts.results, id) }}" }
+          retry: { attempts: 3, wait: 30s }
+  - name: heard
+    if:
+      when: '{{ IsMatch(properties.hs_call_recording_url, "https://api\.hubapi\.com/.*") }}'
+      then:
+        - name: recording
+          hubspot: { action: download_recording, credential: hubspot, url: "{{ properties.hs_call_recording_url }}" }
+          retry: { attempts: 3, wait: 30s }
+        - name: from_file
+          http:
+            method: POST
+            url: https://api.deepgram.com/v1/listen
+            credential: deepgram
+            query: { model: nova-3, smart_format: "true", diarize: "true", utterances: "true", detect_language: "true" }
+            file: '{{ steps.recording }}'
+            timeout: 5m
+            sample:
+              results:
+                utterances:
+                  - { speaker: 0, transcript: "Thanks for taking the call, Jonas. How do you plan routes today?" }
+                  - { speaker: 1, transcript: "By hand in a spreadsheet, for forty vans. It takes two people every morning." }
+                  - { speaker: 1, transcript: "The price worries me, and we need it to work with our Xero." }
+                  - { speaker: 0, transcript: "Let's do a trial with five vans next week and I'll send the Xero guide." }
+          retry: { attempts: 2, wait: 1m }
+      else:
+        - name: from_address
+          http:
+            method: POST
+            url: https://api.deepgram.com/v1/listen
+            credential: deepgram
+            query: { model: nova-3, smart_format: "true", diarize: "true", utterances: "true", detect_language: "true" }
+            json: { url: "{{ properties.hs_call_recording_url }}" }
+            timeout: 5m
+          retry: { attempts: 2, wait: 1m }
+  - name: transcript
+    javascript: |
+      const b = ((steps.from_file || steps.from_address || {}).body) || {};
+      const said = ((b.results || {}).utterances || []).map((u) => "Speaker " + (Number(u.speaker) + 1) + ": " + u.transcript).join("\n");
+      let text = said || ((((b.results || {}).channels || [])[0] || {}).alternatives || [{}])[0].transcript || "";
+      const esc = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const names = [];
+      for (const c of (steps.people || [])) {
+        const p = c.properties || {};
+        for (const n of [p.firstname, p.lastname]) if (n && String(n).length > 1) names.push(String(n));
+      }
+      for (const n of names) text = text.replace(new RegExp("\\b" + esc(n) + "\\b", "gi"), "[contact]");
+      text = text.replace(/[\w.+-]+@[\w-]+(\.[\w-]+)+/g, "[email]").replace(/\+\d[\d\s().-]{7,}\d|\(\d{3}\)\s?\d{3}[\s.-]\d{4}|\b\d{3}[\s.-]\d{3}[\s.-]\d{4}\b/g, "[phone]");
+      return { text: text.slice(0, 60000), minutes: Math.round(Number(value.properties.hs_call_duration || 0) / 60000) };
+  - where: "{{ Len(steps.transcript.text) > 40 }}"
+  - name: summary
+    ai:
+      credential: model
+      system: >-
+        You sum up a recorded sales call for the deal's record, from the transcript only. Give the customer's needs,
+        their objections or worries, and the next step agreed (with its date if one was said) - short points, plain
+        words, nothing that was not said. The speakers are numbered; work out which is the customer from what they say.
+      prompt: '{{ "Deal: " & Coalesce(steps.deal.properties.dealname, "") & Char(10) & "Transcript:" & Char(10) & steps.transcript.text }}'
+      schema:
+        type: object
+        properties:
+          needs: { type: array, items: { type: string, maxLength: 200 }, maxItems: 6 }
+          objections: { type: array, items: { type: string, maxLength: 200 }, maxItems: 6 }
+          next_step: { type: string, maxLength: 250 }
+        required: [needs, objections]
+      temperature: 0.2
+      max_tokens: 900
+    retry: { attempts: 2, wait: 30s }
+  # A summary with nothing in it adds no note.
+  - where: >-
+      {{ Or(CountRows(Coalesce(steps.summary.json.needs, [])) > 0, CountRows(Coalesce(steps.summary.json.objections, [])) > 0,
+            Not(IsBlank(steps.summary.json.next_step))) }}
+  - name: note
+    hubspot:
+      action: add_note
+      credential: hubspot
+      deal_id: "{{ Text(First(steps.deals).toObjectId) }}"
+      at: "{{ Coalesce(properties.hs_timestamp, Blank()) }}"
+      body: >-
+        {{ Left("<p><strong>" & Coalesce(properties.hs_call_title, "Call") & "</strong> (" & steps.transcript.minutes & " minutes)</p>" &
+           "<p><strong>Needs</strong></p><ul>" & Concat(Coalesce(steps.summary.json.needs, []), "<li>" & Value & "</li>", "") & "</ul>" &
+           "<p><strong>Objections</strong></p><ul>" & Concat(Coalesce(steps.summary.json.objections, []), "<li>" & Value & "</li>", "") & "</ul>" &
+           "<p><strong>Next step:</strong> " & Coalesce(steps.summary.json.next_step, "none agreed") & "</p>" &
+           "<p><em>Summed up by a model from the call's recording.</em></p>", 60000) }}
+    retry: { attempts: 3, wait: 30s }

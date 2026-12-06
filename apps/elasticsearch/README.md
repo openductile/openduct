@@ -69,9 +69,11 @@ hundred are asked for each time, and those not seen before run, oldest first.
 
 ## Tested
 
-Recorded exchanges (`tests/`): what each request must send, and an answer that fits it, made from the vendor's API description and reference. Not run against a live Elasticsearch account.
+Not run against a live account; tested against recorded exchanges.
 
-Triggers are tested with recorded exchanges and deliveries (`tests/trigger_*.yaml`), any signature made as Elasticsearch documents it; none was run against a live account.
+Recorded exchanges (`tests/`): what each request must send, and an answer that fits it, made from the vendor's API description and reference.
+
+Triggers are tested with recorded exchanges and deliveries (`tests/trigger_*.yaml`), any signature made as Elasticsearch documents it.
 
 ```sh
 openduct app check apps/elasticsearch --bar 80

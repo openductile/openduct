@@ -1,0 +1,86 @@
+format: 2
+name: Keep your Moodle courses' pages ready for the course tutor, every night
+description: >-
+  Every night the courses you list are read from Moodle - each section's summary, the activities in it, and the
+  whole text of every Page activity - and kept as passages in your PostgreSQL database (pgvector), each labelled with
+  the lesson it came from ("Food Safety Level 2 > Lesson 1: Temperatures > Fridges and freezers") and its address.
+  A page changed in Moodle is kept again as it now is, and a page removed from a course is removed here too. The
+  "Tutor learners from your Moodle courses" chat answers from these passages. The courses' text goes to the
+  AI credential's embedding model to be made searchable; nothing else is sent to a model. Needs: a Moodle
+  credential called moodle (a web service token that can read the courses), a PostgreSQL credential called
+  course_db (with the pgvector extension), and an AI credential called model with an embedding model.
+category: AI
+trigger:
+  schedule: { cron: "30 2 * * *", timezone: Europe/London }
+sample: {}
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the ids of the courses to keep (in each course's address: course/view.php?id=12).
+      course_ids: '{{ ["12", "15"] }}'
+  - name: courses
+    for_each:
+      items: "{{ steps.settings.course_ids }}"
+      steps:
+        - name: course
+          moodle: { action: get_course, credential: moodle, course_id: "{{ item }}" }
+          retry: { attempts: 3, wait: 30s }
+        - name: sections
+          moodle: { action: get_course_contents, credential: moodle, course_id: "{{ item }}" }
+          retry: { attempts: 3, wait: 30s }
+        - name: pages
+          moodle: { action: list_pages, credential: moodle, course_id: "{{ item }}" }
+          retry: { attempts: 3, wait: 30s }
+        - name: documents
+          set:
+            # Every activity of the course, for each page's address.
+            modules: "{{ Flatten(ForAll(steps.sections As s, Coalesce(s.modules, []))) }}"
+        - name: built
+          set:
+            list: >-
+              {{ Flatten([
+              ForAll(Filter(steps.pages As p, Not(IsBlank(p.content))) As p, {
+                source: "moodle-" & item & "-page-" & p.coursemodule,
+                text: "<h2>" & p.name & "</h2>" & Coalesce(p.intro, "") & p.content,
+                metadata: {
+                  course: item,
+                  lesson: steps.course.fullname & " > " & Coalesce(First(Filter(steps.sections As s, s.id = p.section)).name, "Course") & " > " & p.name,
+                  url: Coalesce(First(Filter(steps.documents.modules As m, m.id = p.coursemodule)).url, "")
+                } }),
+              ForAll(Filter(steps.sections As s, Or(Not(IsBlank(s.summary)), CountRows(Coalesce(s.modules, [])) > 0)) As s, {
+                source: "moodle-" & item & "-section-" & s.id,
+                text: "<h2>" & s.name & "</h2>" & Coalesce(s.summary, "") & "<ul>" &
+                  Concat(Coalesce(s.modules, []) As m, "<li>" & m.name & If(IsBlank(m.description), "", ": " & m.description) & "</li>", "") & "</ul>",
+                metadata: { course: item, lesson: steps.course.fullname & " > " & s.name, url: "" } })
+              ]) }}
+        - name: split
+          split_text:
+            documents: "{{ steps.built.list }}"
+            format: html
+            size: 1200
+            overlap: 150
+        - name: keep
+          vector_store:
+            action: add
+            credential: course_db
+            table: course_pieces
+            create: true
+            embed_with: model
+            pieces: "{{ steps.split.pieces }}"
+          retry: { attempts: 2, wait: 1m }
+        # Pages and sections kept last night that the course no longer has.
+        - name: gone
+          javascript:
+            state: true
+            code: |
+              const now = steps.built.list.map((d) => d.source);
+              const kept = (state.sources && state.sources[item]) || [];
+              const removed = kept.filter((s) => !now.includes(s));
+              state.sources = Object.assign({}, state.sources, { [item]: now });
+              return { removed };
+        - name: forget
+          if:
+            when: "{{ CountRows(steps.gone.removed) > 0 }}"
+            then:
+              - vector_store: { action: delete, credential: course_db, table: course_pieces, source: "{{ steps.gone.removed }}" }
+                retry: { attempts: 2, wait: 1m }

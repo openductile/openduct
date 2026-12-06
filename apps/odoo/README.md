@@ -68,8 +68,10 @@ Both asked every 5 minutes, for one kind of record:
 
 ## Tested
 
+Not run against a live account; tested against recorded exchanges.
+
 Recorded exchanges built from Odoo's reference (`tests/`): what each request sends, answers of the documented shape
-(ids, true, lists of records, two pages), and refusals in Odoo's error format. Not run against a live Odoo database.
+(ids, true, lists of records, two pages), and refusals in Odoo's error format.
 
 ```sh
 openduct app check apps/odoo --bar 80

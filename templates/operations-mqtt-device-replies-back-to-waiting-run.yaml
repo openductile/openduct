@@ -1,0 +1,38 @@
+format: 2
+name: Hand MQTT device replies back to the run waiting for them
+description: >-
+  The companion of "Send a device a command and wait for its answer on a reply topic": each answer a device
+  publishes on reply/<device>/<request id> is read from the device.replies topic, the waiting run is found by its
+  request id, and the answer handed to it. An answer that comes after the wait has ended, or that names no request
+  this side knows, is noted on device.replies.late, so a device that answers too slowly shows up. Needs: a Redis
+  credential called cache (the same as the command workflow's), and a pipeline from the broker's reply/# into
+  device.replies (see the MQTT connector).
+category: Operations
+trigger:
+  topic: { name: device.replies }
+# What a test runs on: a device's answer, keyed by the MQTT topic it came on.
+sample:
+  correlation_id: 6f1c2a9e-4b7d-4e2a-9c51-0d3e8b7a1f42
+  device: valve-07
+  ok: true
+  position: 40
+  at: "2026-12-03T07:12:04Z"
+steps:
+  - name: request
+    set:
+      id: '{{ Trim(Coalesce(correlation_id, "")) }}'
+  - where: "{{ Not(IsBlank(steps.request.id)) }}"
+  - name: waiting
+    redis: { action: get, credential: cache, key: '{{ "device-reply:" & steps.request.id }}' }
+  - name: handed
+    if:
+      when: "{{ steps.waiting.found }}"
+      then:
+        - name: back
+          http: { method: POST, url: "{{ steps.waiting.value }}", json: "{{ value }}" }
+          retry: { attempts: 3, wait: 5s }
+        - name: forget
+          redis: { action: delete, credential: cache, key: '{{ "device-reply:" & steps.request.id }}' }
+      else:
+        - name: late
+          topic: { name: device.replies.late, value: '{{ { reason: "no run waits for this request", reply: value } }}' }

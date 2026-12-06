@@ -1,0 +1,65 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Twenty: written by hand from Twenty's documentation (read 2026-12-04): the APIs page
+# (https://docs.twenty.com/developers/extend/api) and the webhooks page
+# (https://docs.twenty.com/developers/extend/webhooks); what they leave out - the answer's shape, the signed text,
+# the delivery's fields - read in Twenty's source (packages/twenty-server: rest-api-find-one/update-one handlers,
+# webhook/jobs/call-webhook.job.ts, webhook/utils/transform-event-batch-to-webhook-events.ts).
+format: 2
+app: twenty
+name: Twenty
+category: crm
+description: "The open-source CRM Twenty, in its cloud or on your own server: records read and changed, and each change as it happens."
+docs: "https://docs.twenty.com/developers/extend/api"
+hosts: [api.twenty.com]
+base_url: "https://api.twenty.com"
+base_url_field: address
+sign_in:
+  - id: twenty
+    label: "An API key"
+    fields:
+      - { name: api_key, label: "An API key (Settings → Developers → API → Create API key)", secret: true }
+      - { name: address, label: "Your own Twenty's address, such as https://crm.example.com (Twenty's cloud when empty)", optional: true }
+      - { name: webhook_secret, label: "The webhook's secret (Settings → Developers → Webhooks, the webhook's page)", secret: true, optional: true }
+    headers: { Authorization: "Bearer {{ credential.api_key }}" }
+# Twenty's refusals: {statusCode, error, messages: [...]}.
+error: "status < 400 ? null : (has(value.messages) ? value.messages.join('; ') : null)"
+actions:
+  get_record:
+    label: "Get a record"
+    description: "One record by its id - a company, a person, an opportunity or one of your own objects - with its fields as Twenty names them."
+    method: GET
+    path: "/rest/{{ input.objects }}/{{ input.id }}"
+    inputs:
+      - { name: objects, label: "Which object, by its plural API name: companies, people, opportunities, notes, tasks or your own", required: true }
+      - { name: id, label: "The record's id", required: true }
+    result: "value.data.map(k, value.data[k])[0]"
+    output: { id: text, createdAt: text, updatedAt: text }
+  update_record:
+    label: "Change a record"
+    description: "Some of a record's fields, by their API names - those not named are left as they are."
+    write: true
+    method: PATCH
+    path: "/rest/{{ input.objects }}/{{ input.id }}"
+    inputs:
+      - { name: objects, label: "Which object, by its plural API name: companies, people, opportunities or your own", required: true }
+      - { name: id, label: "The record's id", required: true }
+      - { name: fields, label: "The fields to change, by their API names: {stage: CUSTOMER, invoiceNumber: \"INV-0042\"}", kind: record, required: true }
+    send: "{{ input.fields }}"
+    result: "value.data.map(k, value.data[k])[0]"
+    output: { id: text, updatedAt: text }
+triggers:
+  record_changed:
+    label: "A record created, changed or deleted"
+    description: "Each record created, changed or deleted in the workspace, of the objects and events chosen, sent by a webhook, signed: the record as it is now, its object, the event and which fields changed."
+    inputs:
+      - { name: events, label: "Which events, separated by commas, such as opportunity.updated,company.created (all when empty)" }
+    webhook:
+      signature: { header: x-twenty-webhook-signature, time_header: x-twenty-webhook-timestamp, time_unit: milliseconds, signed: "{time}:{body}", encoding: hex }
+      secret: webhook_secret
+      id: value.eventId
+      only: "input.events == null || input.events == '' || input.events.split(',').exists(e, e.trim() == value.eventName)"
+      setup: >-
+        In Twenty, Settings → Developers → Webhooks → Create webhook: this address as the URL. Copy the webhook's
+        secret into this credential's webhook secret. Twenty sends every record event there; the events chosen here
+        are the ones that run.

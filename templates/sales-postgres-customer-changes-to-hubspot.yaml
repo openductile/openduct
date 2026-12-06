@@ -1,0 +1,42 @@
+format: 2
+name: Keep HubSpot contacts up to date from your PostgreSQL customers table
+description: >-
+  For businesses whose own application keeps customers in PostgreSQL. A pipeline captures every change to the
+  customers table as it is committed (PostgreSQL's logical replication) into the customer-changes topic; each new or
+  changed customer is added to HubSpot, or the HubSpot contact with that email is changed - only the fields the row
+  has. A deleted row changes nothing in HubSpot. Changes to one customer reach HubSpot in the order they were made.
+  Needs: a pipeline from PostgreSQL into the customer-changes topic (see the PostgreSQL change capture connector), and
+  a HubSpot credential called hubspot.
+category: Sales
+trigger:
+  topic: { name: customer-changes }
+# What a test runs on: a change as the pipeline writes it.
+sample:
+  op: update
+  table: public.customers
+  before: null
+  after:
+    id: 20931
+    email: m.okafor@brightlane.example
+    first_name: Michael
+    last_name: Okafor
+    phone: "+44 20 7946 0321"
+    company: Brightlane Logistics
+  committed: "2026-12-03T09:47:02.481Z"
+steps:
+  - name: change
+    set:
+      # What the row's change is to HubSpot: a contact changed, or one added.
+      is: '{{ If(op = "update", "update", "create") }}'
+  # A row deleted, or one without an email, is not a contact to send.
+  - where: '{{ And(op <> "delete", Not(IsBlank(after.email))) }}'
+  - name: contact
+    hubspot:
+      action: upsert_contact
+      credential: hubspot
+      email: "{{ Lower(Trim(after.email)) }}"
+      firstname: "{{ after.first_name }}"
+      lastname: "{{ after.last_name }}"
+      phone: "{{ after.phone }}"
+      company: "{{ after.company }}"
+    retry: { attempts: 5, wait: 30s }

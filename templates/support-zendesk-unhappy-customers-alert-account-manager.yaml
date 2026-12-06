@@ -1,0 +1,110 @@
+format: 2
+name: Alert the account manager in Slack when a customer writes very unhappily in Zendesk
+description: >-
+  Each time a customer adds to a ticket in Zendesk, a model reads their latest message - with email addresses,
+  phone numbers and links taken out, and never their name - and says how unhappy they are, from 0 to 10, and
+  whether they talk of leaving or cancelling. When it is high, or they talk of leaving, the account manager for the
+  customer's organisation gets a direct message in Slack with the ticket's link, why, and the customer's last
+  messages, so they can step in before it is too late. Each ticket alerts at most once a day. Needs: a Zendesk
+  credential called zendesk, a Slack credential called slack (a bot with users:read.email, im:write and chat:write),
+  and an AI credential called model.
+category: Support
+trigger:
+  zendesk: { when: updated_ticket, credential: zendesk }
+# What a test runs on: a ticket as the trigger gives it.
+sample:
+  id: 501
+  subject: Third time the delivery is late
+  status: open
+  requester_id: 900
+  organization_id: 360001
+  updated_at: "2026-12-03T09:40:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: your Zendesk address, each organisation's account manager (their Slack email),
+      # who is told when an organisation has none, and how unhappy (0 to 10) is worth an alert.
+      zendesk: '{{ "https://harbourworks.zendesk.com" }}'
+      managers: '{{ [ { organization: 360001, manager: "lena@harbourworks.example" }, { organization: 360002, manager: "tom@harbourworks.example" } ] }}'
+      otherwise: '{{ "support-lead@harbourworks.example" }}'
+      from: "{{ 8 }}"
+  - where: '{{ Not(status in ["solved", "closed"]) }}'
+  - name: comments
+    zendesk: { action: list_comments, credential: zendesk, ticket_id: "{{ id }}" }
+    retry: { attempts: 3, wait: 30s }
+  # Only when the newest public message is the customer's, and the ticket has not alerted today.
+  - name: latest
+    javascript:
+      state: true
+      code: |
+        const pub = (steps.comments || []).filter((c) => c.public !== false);
+        const last = pub[pub.length - 1] || {};
+        const theirs = pub.filter((c) => String(c.author_id) === String(value.requester_id)).slice(-3);
+        const clean = (t) => String(t || "").replace(/[\w.+-]+@[\w-]+(\.[\w-]+)+/g, "[email]").replace(/https?:\/\/\S+/g, "[link]")
+          .replace(/\+\d[\d\s().\/-]{7,}\d|\(\d{3}\)\s?\d{3}[\s.-]\d{4}|\b0\d{2,4}[\s\/-]\d{3,4}[\s-]?\d{0,5}\b|\b\d{3}[\s.-]\d{3}[\s.-]\d{4}\b/g, "[phone]")
+          .slice(0, 2500);
+        const today = String(value.updated_at || "").slice(0, 10);
+        // Today's alerts only, with this ticket's: what is kept if it alerts.
+        const alerted = Object.fromEntries(Object.entries((state && state.alerted) || {}).filter(([, d]) => d === today));
+        const next = { ...alerted, [String(value.id)]: today };
+        return {
+          from_customer: last.id !== undefined && String(last.author_id) === String(value.requester_id),
+          already: alerted[String(value.id)] === today,
+          text: clean(last.body),
+          earlier: theirs.slice(0, -1).map((c) => clean(c.body).slice(0, 600)),
+          thread: theirs.map((c) => String(c.body || "").slice(0, 700)),
+          next,
+        };
+  - where: "{{ And(steps.latest.from_customer, Not(steps.latest.already), Len(steps.latest.text) > 5) }}"
+  - name: mood
+    ai:
+      credential: model
+      system: >-
+        You read a customer's latest message on a support ticket (and their earlier ones, for context) and say how
+        unhappy they are now, from 0 (content) to 10 (furious), whether they talk of leaving, cancelling, a refund
+        of everything or going to a competitor, and in a few words why they are unhappy. Judge the customer's own
+        words, not the problem's size.
+      prompt: >-
+        {{ "Subject: " & subject & Char(10) &
+           If(CountRows(steps.latest.earlier) = 0, "", "Their earlier messages:" & Char(10) & Concat(steps.latest.earlier, "- " & Value, Char(10)) & Char(10)) &
+           "Their latest message:" & Char(10) & steps.latest.text }}
+      schema:
+        type: object
+        properties:
+          unhappy: { type: integer, minimum: 0, maximum: 10 }
+          leaving: { type: boolean }
+          why: { type: string, maxLength: 160 }
+        required: [unhappy, leaving]
+      temperature: 0
+      max_tokens: 200
+    retry: { attempts: 2, wait: 30s }
+  - name: alert
+    set:
+      due: "{{ Or(Coalesce(steps.mood.json.unhappy, 0) >= steps.settings.from, Coalesce(steps.mood.json.leaving, false)) }}"
+      manager: '{{ Coalesce(First(Filter(steps.settings.managers, organization = organization_id)).manager, steps.settings.otherwise) }}'
+  - name: tell
+    if:
+      when: "{{ steps.alert.due }}"
+      then:
+        - name: who
+          slack: { action: find_user_by_email, credential: slack, email: "{{ steps.alert.manager }}" }
+          retry: { attempts: 3, wait: 30s }
+        - name: dm
+          slack: { action: open_dm, credential: slack, users: "{{ steps.who.id }}" }
+          retry: { attempts: 3, wait: 30s }
+        - name: message
+          slack:
+            action: send
+            credential: slack
+            channel: "{{ steps.dm.id }}"
+            text: >-
+              {{ ":rotating_light: A customer is very unhappy on ticket <" & steps.settings.zendesk & "/agent/tickets/" & id & "|#" & id & " " &
+                 Substitute(Substitute(subject, "<", ""), ">", "") & ">" & Char(10) &
+                 "Unhappy " & steps.mood.json.unhappy & "/10" & If(steps.mood.json.leaving, ", and they talk of leaving", "") &
+                 If(IsBlank(steps.mood.json.why), "", " - " & steps.mood.json.why) & Char(10) & Char(10) &
+                 "Their last messages:" & Char(10) & Concat(steps.latest.thread, "> " & Substitute(Value, Char(10), Char(10) & "> "), Char(10) & Char(10)) & Char(10) & Char(10) &
+                 "_Read by a model; a person should judge before replying._" }}
+          retry: { attempts: 3, wait: 30s }
+        - name: noted
+          state:
+            set: { alerted: "{{ steps.latest.next }}" }

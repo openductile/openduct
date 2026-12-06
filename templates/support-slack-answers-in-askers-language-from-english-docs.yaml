@@ -1,0 +1,119 @@
+format: 2
+name: Answer questions in Slack in the asker's own language, from your documents written in English
+description: >-
+  Colleagues ask your Slack app in their own language - in a direct message, or mentioning it in a channel - "Wie
+  lange dauert eine Rückerstattung?". A model says which language it is and puts the question into English; the
+  English pages you list (a help centre, a handbook, an internal wiki page anyone with the address can read) are
+  read, the passages closest to it picked here, and a model answers in the asker's language from those passages
+  only, with the pages it used linked. When the pages do not answer it, it says so, in that language. Email
+  addresses and phone numbers in the question are taken out first. Needs: a Slack credential called slack (the app,
+  with its signing secret, reading direct messages and mentions), and an AI credential called model.
+category: Support
+trigger:
+  slack: { when: message, credential: slack }
+# What a test runs on: a direct message as Slack sends it.
+sample:
+  type: message
+  channel: D024BE91L
+  channel_type: im
+  user: U024BE7LH
+  text: Wie lange dauert eine Rückerstattung, und bekomme ich eine E-Mail?
+  ts: "1796300000.000100"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the pages to answer from (up to eight, in English), and your app's own user id
+      # (a mention of it in a channel is a question; direct messages always are).
+      pages: '{{ ["https://help.harbourworks.example/refunds", "https://help.harbourworks.example/orders", "https://help.harbourworks.example/delivery"] }}'
+      bot: '{{ "U0APPBOT01" }}'
+  - where: >-
+      {{ And(IsBlank(bot_id), IsBlank(subtype), Or(channel_type = "im", Contains(Coalesce(text, ""), "<@" & steps.settings.bot & ">"))) }}
+  - name: question
+    javascript: |
+      const text = String(value.text || "").replace(/<@[A-Z0-9]+>/g, "").replace(/<mailto:[^|>]+\|[^>]+>/g, "[email]")
+        .replace(/[\w.+-]+@[\w-]+(\.[\w-]+)+/g, "[email]")
+        .replace(/\+\d[\d\s().\/-]{7,}\d|\(\d{3}\)\s?\d{3}[\s.-]\d{4}|\b0\d{2,4}[\s\/-]\d{3,4}[\s-]?\d{0,5}\b|\b\d{3}[\s.-]\d{3}[\s.-]\d{4}\b/g, "[phone]").trim();
+      return { text: text.slice(0, 1200) };
+  - where: "{{ Len(steps.question.text) > 3 }}"
+  # The envelope: the question's language noted, and the question put into English to search the pages with.
+  - name: understood
+    ai:
+      credential: model
+      system: Say which language the question is written in (its English name, as German), and put it into plain English.
+      prompt: "{{ steps.question.text }}"
+      schema:
+        type: object
+        properties:
+          language: { type: string, maxLength: 40 }
+          english: { type: string, maxLength: 1200 }
+        required: [language, english]
+      temperature: 0
+      max_tokens: 400
+    retry: { attempts: 2, wait: 10s }
+  - name: read
+    for_each:
+      items: "{{ FirstN(steps.settings.pages, 8) }}"
+      steps:
+        - name: page
+          http:
+            url: "{{ item }}"
+            response: text
+            timeout: 30s
+            fail_on_status: true
+            # What a test reads instead: a help page.
+            sample: >-
+              <html><head><title>Refunds</title></head><body><h1>Refunds</h1><p>When a return reaches our warehouse we
+              check it within two working days.</p><p>The refund goes back to the card or account you paid with, within
+              five working days of the check. You get an email when it is on its way.</p><h2>Gift cards</h2><p>Orders paid
+              by gift card are refunded to a new gift card.</p></body></html>
+          on_error: continue
+  # Each page cut at its headings and paragraphs; the five passages sharing most words with the English question.
+  - name: passages
+    javascript: |
+      const stop = new Set("a an and are as at be by can could do does for from has have how i if in is it its my of on or the to we what when where which who will with you your me am our any there this that get long".split(" "));
+      const stem = (w) => (w.length > 4 ? w.replace(/(ings|ing|ions|ion|ments|ment|ed|es|e|s|ly)$/, "") : w).slice(0, 5);
+      const words = (t) => new Set(String(t).toLowerCase().split(/[^\p{L}\p{N}]+/u).filter((w) => w.length > 2 && !stop.has(w)).map(stem));
+      const q = words(((steps.understood || {}).json || {}).english || steps.question.text);
+      const out = [];
+      (steps.read || []).forEach((r, i) => {
+        const html = String(((r.page || {}).body) || "");
+        if (!html) return;
+        const url = steps.settings.pages[i];
+        const title = ((html.match(/<title[^>]*>([\s\S]*?)<\/title>/i) || [])[1] || url).replace(/\s+/g, " ").trim();
+        const text = html.replace(/<(script|style|nav|footer)[\s\S]*?<\/\1>/gi, " ").replace(/<h[1-4][^>]*>/gi, "\n\n## ").replace(/<\/(p|div|li|h[1-6]|tr|section)>/gi, "\n\n")
+          .replace(/<br\s*\/?>/gi, "\n").replace(/<[^>]+>/g, " ").replace(/&nbsp;/g, " ").replace(/&amp;/g, "&").replace(/&#39;|&rsquo;/g, "'").replace(/[ \t]+/g, " ");
+        let heading = "", cur = "";
+        const push = () => { if (cur.trim().length > 30) out.push({ url, title, heading, text: cur.trim().slice(0, 1200) }); cur = ""; };
+        for (const para of text.split(/\n\s*\n/).map((p) => p.trim()).filter(Boolean)) {
+          if (para.startsWith("## ")) { push(); heading = para.slice(3).trim(); continue; }
+          if (cur.length + para.length > 900) push();
+          cur += para + "\n";
+        }
+        push();
+      });
+      // A passage repeated on several pages (a footer, a notice) is kept once.
+      const once = [...new Map(out.map((p) => [p.text, p])).values()];
+      return once.map((p) => ({ ...p, score: [...words(p.heading + " " + p.text)].filter((w) => q.has(w)).length }))
+        .filter((p) => p.score > 0).sort((a, b) => b.score - a.score).slice(0, 5).map((p, i) => ({ n: i + 1, ...p }));
+  - name: answer
+    ai:
+      credential: model
+      system: >-
+        You answer a colleague's question using only the passages given, which are in English, numbered. Write the
+        answer in {{ Coalesce(steps.understood.json.language, "the language of the question") }}, briefly and
+        plainly, and end each point with the passage numbers it rests on in brackets, like [2]. If the passages do
+        not answer it, say so in that language and end with [none].
+      prompt: '{{ If(CountRows(steps.passages) = 0, "(No passage matched.)", Concat(steps.passages, "Passage " & n & " (" & title & If(IsBlank(heading), "", " - " & heading) & "):" & Char(10) & text, Char(10) & Char(10))) & Char(10) & Char(10) & "Question: " & steps.question.text }}'
+      temperature: 0.2
+      max_tokens: 600
+    retry: { attempts: 2, wait: 10s }
+  - name: reply
+    javascript: |
+      const said = String((steps.answer || {}).text || "").trim();
+      if (/\[none\]/i.test(said) || !steps.passages.length) return { text: said.replace(/\s*\[none\]/gi, "").trim() || "I could not find this in our pages." };
+      const used = [...new Set([...said.matchAll(/\[(\d+)\]/g)].map((x) => Number(x[1])))];
+      const pages = [...new Map(steps.passages.filter((p) => used.includes(p.n)).map((p) => [p.url, "<" + p.url + "|" + p.title + ">"])).values()];
+      return { text: said + (pages.length ? "\n\n" + pages.join(" · ") : "") };
+  - name: answered
+    slack: { action: reply, credential: slack, channel: "{{ channel }}", thread_ts: "{{ ts }}", text: "{{ steps.reply.text }}" }
+    retry: { attempts: 3, wait: 10s }

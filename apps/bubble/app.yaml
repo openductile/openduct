@@ -1,0 +1,156 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Bubble, written by hand from Bubble's own manual (https://manual.bubble.io: core-resources/api/the-bubble-api/
+# the-data-api/data-api-requests and data-api-endpoints, and help-guides/integrations/api/the-bubble-api/
+# the-data-api/data-api-requests and authentication/how-to-authenticate), read 2026-11-28. No open licence: only the
+# API's facts are used, in our own words.
+app: bubble
+name: Bubble
+category: database
+description: Things in the database of your own Bubble app, through its Data API - searched, read, added, changed and removed.
+docs: "https://manual.bubble.io/core-resources/api/the-bubble-api/the-data-api/data-api-requests"
+hosts: ["*.bubbleapps.io"]
+base_url: "https://{{ credential.app }}.bubbleapps.io/api/1.1"
+base_url_field: address
+sign_in:
+  - id: bubble
+    label: "An API token (a live app on bubbleapps.io)"
+    fields:
+      - { name: app, label: "The app's name: the shop of shop.bubbleapps.io" }
+      - { name: token, label: "An API token (an admin API key made in the Bubble editor)", secret: true }
+    headers: { Authorization: "Bearer {{ credential.token }}" }
+  - id: bubble_address
+    label: "An API token (your own domain, or a development version)"
+    fields:
+      - { name: address, label: "The Data API's root address, as the app's Settings - API shows it, without /obj: https://yourdomain.com/api/1.1, or https://shop.bubbleapps.io/version-test/api/1.1" }
+      - { name: token, label: "An API token (an admin API key made in the Bubble editor)", secret: true }
+    headers: { Authorization: "Bearer {{ credential.token }}" }
+# Bubble says what went wrong in body.message, or (a permission) in translation.
+error: >-
+  status < 400 || type(value) != map ? null
+  : ('body' in value && type(value.body) == map && 'message' in value.body ? value.body.message
+  : ('translation' in value && value.translation != null ? value.translation : null))
+default_action: create_thing
+actions:
+  list_things:
+    label: "Search for things"
+    description: "The things of a data type, every page; only those that meet some constraints, in the order of a field, if given."
+    method: GET
+    path: "/obj/{{ input.type }}"
+    inputs:
+      - &type { name: type, label: "The data type, as the Data API names it: lowercase, no spaces (rentalunit for Rental Unit)", required: true }
+      - name: constraints
+        label: "Only things that meet these constraints, as JSON text"
+        description: >-
+          A list of constraints, each with a key (the field), a constraint_type (equals, not equal, is_empty,
+          is_not_empty, text contains, not text contains, greater than, less than, in, not in, contains, not contains,
+          empty, not empty, geographic_search) and a value, such as
+          [{"key": "unitname", "constraint_type": "equals", "value": "Unit A"}].
+      - { name: sort_field, label: "In the order of this field (the date made, when empty)" }
+      - { name: descending, label: "Largest or newest first", kind: boolean }
+    query: { constraints: "{{ input.constraints }}", sort_field: "{{ input.sort_field }}", descending: "{{ input.descending }}", limit: "100" }
+    items: value.response.results
+    next: "value.response.remaining > 0 ? {'cursor': value.response.cursor + value.response.count} : null"
+    output: &thing { _id: text, "Created By": text, "Created Date": text, "Modified Date": text }
+  get_thing:
+    label: "Look up a thing"
+    description: "One thing of a data type, by its unique id, with its fields as the Data API names them."
+    method: GET
+    path: "/obj/{{ input.type }}/{{ input.id }}"
+    inputs:
+      - *type
+      - &id { name: id, label: "The thing's unique id, such as 1671702337369x488321592367327900", required: true }
+    result: value.response
+    output: *thing
+  create_thing:
+    label: "Add a thing"
+    description: "A new thing of a data type, its fields given by their names; gives its unique id. A new User takes an email, and a password if wanted."
+    write: true
+    method: POST
+    path: "/obj/{{ input.type }}"
+    inputs:
+      - *type
+      - &fields { name: fields, label: "Its fields' values, by the names the Data API gives them, as a record (such as Unit name: Unit A)", required: true, kind: record }
+    send: "{{ input.fields }}"
+    output: { status: text, id: text }
+  update_thing:
+    label: "Change a thing"
+    description: "Some fields of a thing given new values; the others stay as they are."
+    write: true
+    method: PATCH
+    path: "/obj/{{ input.type }}/{{ input.id }}"
+    inputs:
+      - *type
+      - *id
+      - { name: fields, label: "The fields' new values, by the names the Data API gives them, as a record", required: true, kind: record }
+    send: "{{ input.fields }}"
+    result: "{'changed': true}"
+    output: { changed: boolean }
+  replace_thing:
+    label: "Replace a thing"
+    description: "Every field of a thing written over: one given no value is emptied or set back to its default."
+    write: true
+    method: PUT
+    path: "/obj/{{ input.type }}/{{ input.id }}"
+    inputs:
+      - *type
+      - *id
+      - { name: fields, label: "All of its fields' values, by the names the Data API gives them, as a record", required: true, kind: record }
+    send: "{{ input.fields }}"
+    result: "{'replaced': true}"
+    output: { replaced: boolean }
+  delete_thing:
+    label: "Delete a thing"
+    description: "A thing removed from the database."
+    write: true
+    method: DELETE
+    path: "/obj/{{ input.type }}/{{ input.id }}"
+    inputs: [*type, *id]
+    result: "{'deleted': true}"
+    output: { deleted: boolean }
+  create_things:
+    label: "Add many things"
+    description: "Up to 1,000 new things of a data type at once; gives a line for each, with its unique id or what went wrong."
+    write: true
+    method: POST
+    path: "/obj/{{ input.type }}/bulk"
+    body: raw
+    headers: { Content-Type: text/plain }
+    timeout: 240
+    inputs:
+      - *type
+      - { name: things, label: "The things as text: one JSON record on each line, such as {\"Unit name\": \"Unit A\"}", required: true }
+    send: "{{ input.things }}"
+    result: "{'lines': value}"
+    output: { lines: text }
+triggers:
+  new_thing:
+    label: "A new thing"
+    description: "Each thing of a data type added to the database, asked for every few minutes."
+    inputs:
+      - &trigger_type { name: type, label: "The data type, as the Data API names it: lowercase, no spaces (rentalunit for Rental Unit)", required: true }
+      - &trigger_constraints { name: constraints, label: "Only things that meet these constraints, as JSON text" }
+    poll:
+      method: GET
+      path: "/obj/{{ input.type }}"
+      query: { constraints: "{{ input.constraints }}", sort_field: "Created Date", descending: "true", limit: "100" }
+      items: value.response.results
+      next: "value.response.remaining > 0 ? {'cursor': value.response.cursor + value.response.count} : null"
+      newest_first: true
+      id: item._id
+      every: 5m
+  changed_thing:
+    label: "A thing added or changed"
+    description: "Each thing of a data type added or changed, asked for every few minutes."
+    inputs:
+      - *trigger_type
+      - *trigger_constraints
+    poll:
+      method: GET
+      path: "/obj/{{ input.type }}"
+      query: { constraints: "{{ input.constraints }}", sort_field: "Modified Date", descending: "true", limit: "100" }
+      items: value.response.results
+      newest_first: true
+      id: item._id
+      version: "item['Modified Date']"
+      every: 5m

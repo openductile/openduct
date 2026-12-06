@@ -1,0 +1,129 @@
+format: 2
+name: Check your question-answering every night against known answers, and post the score to Slack
+description: >-
+  Each night the questions in your Google Sheet are asked of your question-answering chat - one of OpenDuct's chats,
+  or any address that takes a question and gives an answer - one at a time, each in a new conversation. An answer
+  is right when it holds every fact the sheet lists for it (numbers compared as numbers, case ignored); a question
+  with no facts listed is judged by a model against the expected answer. The score goes to Slack with the questions
+  that were right last night and are wrong now, and every night's score is added to a Runs tab, so a change to the
+  documents, the prompt or the model that makes answers worse is seen the next morning. Needs: a bearer credential
+  called qa_chat (the chat's password), a Google Sheets credential called sheets, a Slack credential called slack,
+  and an AI credential called model.
+category: AI
+trigger:
+  schedule: { every: day, at: "03:00", timezone: Europe/London }
+# What a test runs on: an event as this trigger gives it.
+sample:
+  scheduled_at: "2026-12-04T03:00:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the chat's address for messages (its trigger's window shows it), the spreadsheet,
+      # its tab of questions (question, facts the answer must hold separated by ";", expected answer - from row 2),
+      # its Runs tab, the Slack channel, and the score below which the post says so plainly.
+      ask: '{{ "https://openduct.harbourworks.example/chat/3f9a2c71/messages" }}'
+      spreadsheet: '{{ "1AbCdEfGhIjKlMnOpQrStUvWxYz0123456789abcdef" }}'
+      questions: '{{ "Known answers!A2:C" }}'
+      runs: '{{ "Runs" }}'
+      channel: '{{ "C0QACHECKS" }}'
+      expected_score: "{{ 90 }}"
+  - name: cases
+    google_sheets: { action: read_rows, credential: sheets, spreadsheet_id: "{{ steps.settings.spreadsheet }}", range: "{{ steps.settings.questions }}" }
+    retry: { attempts: 3, wait: 1m }
+  - name: list
+    javascript: |
+      return (steps.cases || []).map((r, i) => ({ row: i + 2, question: String(r[0] || "").trim(), facts: String(r[1] || "").split(";").map((f) => f.trim()).filter(Boolean), expected: String(r[2] || "").trim() }))
+        .filter((c) => c.question && (c.facts.length || c.expected)).slice(0, 200);
+  - where: "{{ CountRows(steps.list) > 0 }}"
+  - name: asked
+    for_each:
+      items: "{{ steps.list }}"
+      steps:
+        - name: reply
+          http:
+            method: POST
+            url: "{{ steps.settings.ask }}"
+            credential: qa_chat
+            json: { message: "{{ item.question }}", session: '{{ "qa-check-" & Text(index) & "-" & Mid(value.scheduled_at, 1, 10) }}' }
+            timeout: 2m
+            fail_on_status: true
+            sample: { answer: "A refund reaches your card within five working days of our check. [1]", session: qa-check-0 }
+          on_error: continue
+        # Facts are checked here: each must be in the answer; a number as a number (5 is found in "5 days" and "5.0",
+        # not in "15" or "5.5"), and 1,200 as 1200.
+        - name: facts
+          javascript: |
+            const b = (steps.reply || {}).body || {};
+            const answer = String(b.answer || b.text || b.message || (typeof b === "string" ? b : "")).trim();
+            const norm = (s) => String(s).toLowerCase().replace(/(\d),(\d{3})/g, "$1$2").replace(/\s+/g, " ");
+            const a = norm(answer);
+            const missing = item.facts.filter((f) => {
+              const nf = norm(f);
+              return /^\d+(\.\d+)?$/.test(nf) ? !new RegExp("(^|[^\\d.])" + nf.replace(".", "\\.") + "(\\.0+)?(?!\\d|\\.\\d)").test(a) : !a.includes(nf);
+            });
+            return { answer: answer.slice(0, 3000), missing, failed: !!(steps.reply || {}).error || !answer };
+        - name: judged
+          if:
+            when: "{{ And(CountRows(item.facts) = 0, Not(steps.facts.failed)) }}"
+            then:
+              - name: judge
+                ai:
+                  credential: model
+                  system: >-
+                    You check an assistant's answer against the expected one. It is right when it says the same
+                    facts - other wording is fine - and adds nothing that contradicts it. Say what is wrong when it
+                    is not.
+                  prompt: '{{ "Question: " & item.question & Char(10) & "Expected: " & item.expected & Char(10) & "Answer: " & steps.facts.answer }}'
+                  schema:
+                    type: object
+                    properties:
+                      right: { type: boolean }
+                      wrong: { type: string, maxLength: 200 }
+                    required: [right]
+                  temperature: 0
+                  max_tokens: 200
+                retry: { attempts: 2, wait: 15s }
+        - name: result
+          set:
+            question: "{{ item.question }}"
+            correct: '{{ And(Not(steps.facts.failed), If(CountRows(item.facts) > 0, CountRows(steps.facts.missing) = 0, Coalesce(steps.judge.json.right, false))) }}'
+            why: >-
+              {{ If(steps.facts.failed, "no answer",
+                    If(CountRows(steps.facts.missing) > 0, "missing: " & Concat(steps.facts.missing, Value, "; "), Coalesce(steps.judge.json.wrong, ""))) }}
+  - name: score
+    set:
+      results: "{{ ForAll(steps.asked, result) }}"
+      percent: "{{ Round(CountRows(Filter(ForAll(steps.asked, result), correct)) / CountRows(steps.asked) * 100, 1) }}"
+  # Last night's results are kept here: the questions right then and wrong now are the ones that got worse.
+  - name: compare
+    javascript:
+      state: true
+      code: |
+        const before = (state && state.right) || {};
+        const results = steps.score.results;
+        const worse = results.filter((r) => !r.correct && before[r.question] === true);
+        const right = Object.fromEntries(results.map((r) => [r.question, !!r.correct]));
+        return { worse, right, last: state && typeof state.percent === "number" ? state.percent : null, correct: results.filter((r) => r.correct).length, count: results.length };
+  - name: remember
+    state:
+      set: { right: "{{ steps.compare.right }}", percent: "{{ steps.score.percent }}" }
+  - name: log
+    google_sheets:
+      action: add_row
+      credential: sheets
+      spreadsheet_id: "{{ steps.settings.spreadsheet }}"
+      sheet: "{{ steps.settings.runs }}"
+      values: "{{ [Mid(value.scheduled_at, 1, 10), steps.score.percent, steps.compare.correct, steps.compare.count, CountRows(steps.compare.worse)] }}"
+    retry: { attempts: 3, wait: 1m }
+  - name: post
+    slack:
+      action: send
+      credential: slack
+      channel: "{{ steps.settings.channel }}"
+      text: >-
+        {{ If(steps.score.percent < steps.settings.expected_score, ":warning: ", "") & "Question-answering check, " & Mid(value.scheduled_at, 1, 10) & ": " &
+           steps.score.percent & "% right (" & steps.compare.correct & " of " & steps.compare.count & ")" &
+           If(IsBlank(steps.compare.last), "", If(steps.compare.last = steps.score.percent, ", as last night", ", " & If(steps.score.percent > steps.compare.last, "up", "down") & " from " & steps.compare.last & "%")) & "." &
+           If(CountRows(steps.compare.worse) = 0, "", Char(10) & Char(10) & "Right last night, wrong now:" & Char(10) &
+              Concat(FirstN(steps.compare.worse, 15), "• " & question & " - " & why, Char(10))) }}
+    retry: { attempts: 3, wait: 1m }

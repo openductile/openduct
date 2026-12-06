@@ -1,0 +1,102 @@
+format: 2
+name: Research each new HubSpot contact's company and score how well it fits
+description: >-
+  When a contact is added to HubSpot with a work email, an agent reads the company's website (through Firecrawl),
+  works out what the company does, its industry and roughly how big it is, and scores the fit from 0 to 100 against
+  the customer you describe in the first step - with two lines on why. The answers go on the contact, so a salesperson
+  sorts by fit before calling. Contacts with a personal address (Gmail, Outlook...) are marked as not researched.
+  Needs: a HubSpot credential called hubspot; the contact properties fit_score (number), fit_notes, ai_industry and
+  ai_company_size (single-line text) made in HubSpot first; a bearer credential called firecrawl; and an AI credential
+  called model.
+category: Sales
+trigger:
+  hubspot: { when: new_contact, credential: hubspot }
+# What a test runs on: a contact as HubSpot gives it.
+sample:
+  id: "9071"
+  properties:
+    email: o.lindqvist@nordfrakt-logistik.example
+    firstname: Oskar
+    lastname: Lindqvist
+    company: Nordfrakt Logistik
+    createdate: "2026-12-03T09:12:44.120Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: what you sell, and who buys it best.
+      we_sell: '{{ "Route planning software for delivery fleets" }}'
+      best_fit: >-
+        {{ "Logistics, courier and wholesale companies running 10 to 500 vans or trucks, in Europe or North America,
+        planning routes by hand or in spreadsheets." }}
+  - name: who
+    set:
+      domain: '{{ Lower(regex_extract(Coalesce(properties.email, ""), "[^@]+$")) }}'
+      personal: >-
+        {{ IsMatch(Lower(regex_extract(Coalesce(properties.email, ""), "[^@]+$")),
+           "(gmail|googlemail|outlook|hotmail|live|yahoo|icloud|me|aol|proton|protonmail|gmx|web|mail)\.[a-z.]+") }}
+  - name: research
+    if:
+      when: "{{ Or(steps.who.personal, IsBlank(steps.who.domain)) }}"
+      then:
+        - name: not_researched
+          hubspot:
+            action: update_contact
+            credential: hubspot
+            contact_id: "{{ id }}"
+            properties: { fit_notes: "A personal email address: no company to research." }
+          retry: { attempts: 3, wait: 30s }
+      else:
+        - name: agent
+          agent:
+            credential: model
+            instructions: >-
+              You research a company for a salesperson. Read its website - the home page first, then an About or
+              Customers page if you need to. Say only what the site supports; when it does not say, answer unknown.
+              Then score from 0 to 100 how well the company fits the customer described, and say why in two short
+              lines a salesperson can use on a call.
+            input: >-
+              {{ "Company: " & Coalesce(properties.company, steps.who.domain) & ", website https://" & steps.who.domain &
+              Char(10) & "We sell: " & steps.settings.we_sell & Char(10) & "Our best customers: " & steps.settings.best_fit }}
+            tools:
+              - name: read_site
+                description: The text of one web page of the company's site, by its address.
+                parameters:
+                  type: object
+                  properties: { url: { type: string } }
+                  required: [url]
+                http:
+                  method: POST
+                  url: https://api.firecrawl.dev/v2/scrape
+                  credential: firecrawl
+                  json: { url: "{{ args.url }}", formats: [markdown], onlyMainContent: true }
+                  timeout: 60s
+                  sample:
+                    success: true
+                    data:
+                      markdown: >-
+                        Nordfrakt Logistik - same-day and next-day freight across Sweden and Norway. 140 vans and 32
+                        trucks from six depots. Founded 1998, 410 employees.
+                      metadata: { title: Nordfrakt Logistik }
+            allow: [read_site]
+            output:
+              schema:
+                type: object
+                properties:
+                  industry: { type: string, maxLength: 80 }
+                  size: { type: string, maxLength: 80 }
+                  score: { type: integer, minimum: 0, maximum: 100 }
+                  why: { type: string, maxLength: 400 }
+                required: [industry, size, score, why]
+            max_turns: 5
+          retry: { attempts: 2, wait: 30s }
+        - name: save
+          hubspot:
+            action: update_contact
+            credential: hubspot
+            contact_id: "{{ id }}"
+            properties:
+              fit_score: "{{ Coalesce(steps.agent.json.score, 0) }}"
+              fit_notes: '{{ Coalesce(steps.agent.json.why, "") }}'
+              ai_industry: '{{ Coalesce(steps.agent.json.industry, "unknown") }}'
+              ai_company_size: '{{ Coalesce(steps.agent.json.size, "unknown") }}'
+          retry: { attempts: 3, wait: 30s }

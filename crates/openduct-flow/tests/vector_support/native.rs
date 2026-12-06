@@ -314,6 +314,12 @@ fn mongo_answer(state: &mut MongoState, body: &Document) -> Document {
                 .get_document("q")
                 .unwrap()
                 .clone();
+            // One document by its id: an agent's memory forgotten.
+            if let Ok(id) = q.get_str("_id") {
+                let before = docs.len();
+                docs.retain(|d| d.get_str("_id").ok() != Some(id));
+                return doc! { "ok": 1.0, "n": i32::try_from(before - docs.len()).unwrap() };
+            }
             let sources = strings(q.get_document("source").unwrap().get("$in"));
             let keep = q
                 .get_document("_id")
@@ -327,6 +333,35 @@ fn mongo_answer(state: &mut MongoState, body: &Document) -> Document {
                     || keep.iter().any(|k| d.get_str("_id").ok() == Some(k.as_str()))
             });
             doc! { "ok": 1.0, "n": i32::try_from(before - docs.len()).unwrap() }
+        }
+        // An agent's memory: one document by its id, while its time to forget is ahead.
+        "find" => {
+            let filter = body.get_document("filter").unwrap();
+            let id = filter.get_str("_id").unwrap();
+            let now = filter
+                .get_document("forget_at")
+                .unwrap()
+                .get_datetime("$gt")
+                .unwrap()
+                .timestamp_millis();
+            let batch: Vec<Bson> = state
+                .collections
+                .get(&collection)
+                .into_iter()
+                .flatten()
+                .filter(|d| {
+                    d.get_str("_id").ok() == Some(id)
+                        && d.get_datetime("forget_at").unwrap().timestamp_millis() > now
+                })
+                .map(|d| Bson::Document(d.clone()))
+                .collect();
+            doc! { "ok": 1.0, "cursor": { "firstBatch": batch, "id": 0_i64, "ns": format!("support.{collection}") } }
+        }
+        "createIndexes" => {
+            for i in body.get_array("indexes").unwrap() {
+                state.indexes.push(i.as_document().unwrap().clone());
+            }
+            doc! { "ok": 1.0 }
         }
         "aggregate" => {
             let pipeline = body.get_array("pipeline").unwrap();

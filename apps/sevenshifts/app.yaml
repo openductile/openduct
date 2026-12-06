@@ -1,0 +1,173 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# 7shifts: written by hand from 7shifts' developer pages, read 2026-12-04: https://developers.7shifts.com/docs/authentication
+# (access tokens, made by a company admin under Company Settings → Developer Tools, sent as Authorization: Bearer; OAuth
+# clients only for vetted partners), https://developers.7shifts.com/reference/authentication (a request without the
+# x-api-version header uses the token's own version), and the reference pages listcompanies (GET /v2/companies),
+# listshift (GET /v2/company/{company_id}/shifts with start[gte], start[lte], location_id, department_id, role_id,
+# user_id, include_draft, sort_by, sort_dir, cursor and limit; meta.cursor.next), retrieveshift, postshift and
+# updateshift (POST and PUT .../shifts, location_id, start and end in UTC), listuserslist (.../users) and listroles
+# (.../roles); refusals as application/problem+json {title, status, detail}.
+format: 2
+app: sevenshifts
+name: 7shifts
+category: hr
+description: "Restaurant staff schedules in 7shifts: shifts listed by week, read, added and changed, with the team and their roles."
+docs: https://developers.7shifts.com/docs/authentication
+hosts: [api.7shifts.com]
+base_url: https://api.7shifts.com/v2
+sign_in:
+  - id: sevenshifts
+    label: An access token
+    fields:
+      - { name: token, label: "The access token (7shifts → Company Settings → Developer Tools → Access Tokens)", secret: true }
+      - { name: company_id, label: "The company's id in 7shifts (the List companies action gives it)" }
+    headers:
+      Authorization: "Bearer {{ credential.token }}"
+error: >-
+  status < 400 ? null
+  : (has(value.detail) && value.detail != '' ? value.detail : (has(value.title) ? value.title : null))
+actions:
+  list_companies:
+    label: List companies
+    description: "The companies the token can reach, with their ids - the id this credential needs."
+    method: GET
+    path: /companies
+    items: value.data
+    output: { id: number, name: text, uuid: text, country: text }
+  list_shifts:
+    label: List shifts
+    description: >-
+      Shifts starting between two times (in UTC), at a location, department or role, or for one person; published
+      ones, or drafts too; sorted by start.
+    method: GET
+    path: "/company/{{ credential.company_id }}/shifts"
+    inputs:
+      - { name: from, label: "Starting from (such as 2026-12-07T00:00:00Z)" }
+      - { name: to, label: "Starting until (such as 2026-12-14T00:00:00Z)" }
+      - { name: location_id, label: "Only this location (its id)", kind: number }
+      - { name: department_id, label: "Only this department (its id)", kind: number }
+      - { name: role_id, label: "Only this role (its id)", kind: number }
+      - { name: user_id, label: "Only this person (their user id)", kind: number }
+      - { name: include_draft, label: "Drafts too", kind: boolean }
+    query:
+      start[gte]: "{{ input.from }}"
+      start[lte]: "{{ input.to }}"
+      location_id: "{{ input.location_id }}"
+      department_id: "{{ input.department_id }}"
+      role_id: "{{ input.role_id }}"
+      user_id: "{{ input.user_id }}"
+      include_draft: '{{ If(input.include_draft = true, "true", Blank()) }}'
+      sort_by: start
+      sort_dir: asc
+      limit: "100"
+    items: value.data
+    next: "has(value.meta) && has(value.meta.cursor) && has(value.meta.cursor.next) && value.meta.cursor.next != null ? {'cursor': value.meta.cursor.next} : null"
+    max_pages: 20
+    output: &shift { id: number, user_id: number, location_id: number, department_id: number, role_id: number, station_name: text, start: text, end: text, close: boolean, notes: text, draft: boolean, open: boolean, publish_status: text, modified: text }
+  get_shift:
+    label: Get a shift
+    description: "One shift by its id."
+    method: GET
+    path: "/company/{{ credential.company_id }}/shifts/{{ input.shift_id }}"
+    inputs:
+      - { name: shift_id, label: "The shift's id", required: true, kind: number }
+    result: value.data
+    output: *shift
+  create_shift:
+    label: Add a shift
+    description: "A shift at a location from a start to an end (UTC), for a person or open for anyone to take, with its role, department and notes; a draft unless published."
+    write: true
+    method: POST
+    path: "/company/{{ credential.company_id }}/shifts"
+    inputs:
+      - { name: location_id, label: "The location (its id)", required: true, kind: number }
+      - { name: start, label: "Starts (UTC, such as 2026-12-08T16:00:00Z)", required: true }
+      - { name: end, label: "Ends (UTC)", required: true }
+      - { name: user_id, label: "For this person (their user id); open when empty", kind: number }
+      - { name: role_id, label: "Role (its id), where the location uses roles", kind: number }
+      - { name: department_id, label: "Department (its id), where the location uses departments", kind: number }
+      - { name: notes, label: Notes }
+      - { name: draft, label: "Keep it a draft", kind: boolean }
+    send:
+      location_id: "{{ input.location_id }}"
+      start: "{{ input.start }}"
+      end: "{{ input.end }}"
+      user_id: "{{ input.user_id }}"
+      open: '{{ If(IsBlank(input.user_id), true, Blank()) }}'
+      role_id: "{{ input.role_id }}"
+      department_id: "{{ input.department_id }}"
+      notes: "{{ input.notes }}"
+      draft: "{{ input.draft }}"
+    result: value.data
+    output: *shift
+  update_shift:
+    label: Change a shift
+    description: "A shift moved, given to someone else, or its role or notes changed; what is not given stays as it is."
+    write: true
+    method: PUT
+    path: "/company/{{ credential.company_id }}/shifts/{{ input.shift_id }}"
+    inputs:
+      - { name: shift_id, label: "The shift's id", required: true, kind: number }
+      - { name: start, label: "New start (UTC)" }
+      - { name: end, label: "New end (UTC)" }
+      - { name: user_id, label: "Give it to this person (their user id)", kind: number }
+      - { name: role_id, label: "Role (its id)", kind: number }
+      - { name: notes, label: Notes }
+    send:
+      start: "{{ input.start }}"
+      end: "{{ input.end }}"
+      user_id: "{{ input.user_id }}"
+      role_id: "{{ input.role_id }}"
+      notes: "{{ input.notes }}"
+    result: value.data
+    output: *shift
+  list_users:
+    label: List the team
+    description: "People in the company - active ones unless asked otherwise - at a location, by name if given: names, preferred names, email, mobile number and type."
+    method: GET
+    path: "/company/{{ credential.company_id }}/users"
+    inputs:
+      - { name: location_id, label: "Only this location (its id)", kind: number }
+      - { name: name, label: "Part of a name" }
+      - { name: status, label: "active (when empty) or inactive" }
+    query:
+      location_id: "{{ input.location_id }}"
+      name: "{{ input.name }}"
+      status: '{{ Coalesce(input.status, "active") }}'
+      limit: "100"
+    items: value.data
+    next: "has(value.meta) && has(value.meta.cursor) && has(value.meta.cursor.next) && value.meta.cursor.next != null ? {'cursor': value.meta.cursor.next} : null"
+    max_pages: 20
+    output: { id: number, first_name: text, last_name: text, preferred_first_name: text, preferred_last_name: text, email: text, mobile_number: text, active: boolean, type: text, employee_id: text }
+  list_roles:
+    label: List roles
+    description: "The company's roles (Server, Line cook...), at a location or department if given, with their ids."
+    method: GET
+    path: "/company/{{ credential.company_id }}/roles"
+    inputs:
+      - { name: location_id, label: "Only this location (its id)", kind: number }
+    query:
+      location_id: "{{ input.location_id }}"
+      limit: "100"
+    items: value.data
+    next: "has(value.meta) && has(value.meta.cursor) && has(value.meta.cursor.next) && value.meta.cursor.next != null ? {'cursor': value.meta.cursor.next} : null"
+    max_pages: 10
+    output: { id: number, name: text, location_id: number, department_id: number, job_code: text }
+triggers:
+  shift_changed:
+    label: A shift added or changed
+    description: "Each shift added, moved, given to someone else or deleted, found by asking 7shifts every 10 minutes for the shifts changed in the last day."
+    poll:
+      method: GET
+      path: "/company/{{ credential.company_id }}/shifts"
+      query:
+        modified_since: '{{ If(IsBlank(input.now), Blank(), format_time(add_time(DateTimeValue(input.now), -1, "days"), "%Y-%m-%dT%H:%M:%SZ")) }}'
+        include_deleted: "true"
+        limit: "100"
+      items: value.data
+      next: "has(value.meta) && has(value.meta.cursor) && has(value.meta.cursor.next) && value.meta.cursor.next != null ? {'cursor': value.meta.cursor.next} : null"
+      max_pages: 10
+      id: "string(item.id)"
+      version: item.modified
+      every: 10m

@@ -2,12 +2,13 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // What a step can read, beside its settings: the record the run started with (`value`), in a loop its `item` and
-// `index`, what each earlier step gave in the last test (`steps.<name>`), and how the run started (`trigger`). A field
-// clicked goes into the box last written in - as {{ its path }}, or as the bare path in a box that takes an
-// expression - and a field the step names that its input does not have is said, before a test runs it empty.
+// `index`, what each earlier step gave in the last test (`steps.<name>`), how the run started (`trigger`), and the
+// workspace's variables (`vars.<name>`). A field
+// clicked goes into the box last written in - in braces ({{ its.path }}), or as the bare path inside braces already
+// there and in an expression being written - and a field the step names that its input does not have is said, before a test runs it empty.
 
-import { useState, type RefObject } from "react";
-import type { Definition, Run, Step } from "../api";
+import { useEffect, useState, type RefObject } from "react";
+import { api, type Definition, type Run, type Step } from "../api";
 import { JsonField, names } from "../Steps";
 import { partsOf } from "./Output";
 import { listAt, type StepPath } from "./paths";
@@ -23,19 +24,35 @@ export function writable(el: EventTarget | null): el is Box {
   return box && (el as Box).dataset.plain === undefined;
 }
 
-/** Puts `path` at the box's cursor - bare in a box that takes an expression - as typing would; what went in. */
+/** Whether `at` is between a `{{` and its `}}` (or one not closed yet). */
+function inBraces(value: string, at: number): boolean {
+  const before = value.slice(0, at);
+  return before.lastIndexOf("{{") > before.lastIndexOf("}}");
+}
+
+/**
+ * What a box holds once `path` is put at its cursor, and where the cursor is then: `{{ path }}`, and what is around it
+ * as it was. Between braces already there it is the bare path, and so it is in an expression being written without
+ * them (`value.total > `).
+ */
+export function withPath(value: string, start: number, end: number, path: string, expression: boolean): { next: string; at: number } {
+  const bare = inBraces(value, start) || (expression && value.trim() !== "" && !value.includes("{{"));
+  const text = bare ? path : `{{ ${path} }}`;
+  return { next: value.slice(0, start) + text + value.slice(end), at: start + text.length };
+}
+
+/** Puts `path` at the box's cursor as typing would; what went in. */
 export function putIn(box: Box, path: string): string {
-  const text = box.dataset.expr !== undefined ? path : `{{ ${path} }}`;
+  const text = path;
   const start = box.selectionStart ?? box.value.length;
   const end = box.selectionEnd ?? start;
-  const next = box.value.slice(0, start) + text + box.value.slice(end);
+  const { next, at: cursor } = withPath(box.value, start, end, path, box.dataset.expr !== undefined);
   // The value set as the page's own boxes set it, so the form hears it as typing.
   const proto = box instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
   Object.getOwnPropertyDescriptor(proto, "value")?.set?.call(box, next);
   box.dispatchEvent(new Event("input", { bubbles: true }));
   box.focus();
-  const at = start + text.length;
-  requestAnimationFrame(() => box.isConnected && box.setSelectionRange(at, at));
+  requestAnimationFrame(() => box.isConnected && box.setSelectionRange(cursor, cursor));
   return text;
 }
 
@@ -65,10 +82,11 @@ function lookup(data: unknown, path: (string | number)[]): { found: boolean; val
   return { found: true, value: here };
 }
 
-const REF = /\b(value|steps|trigger|item)((?:\.[A-Za-z_][A-Za-z0-9_]*|\[\d+\]|\["[^"]*"\]|\['[^']*'\])*)/g;
+const REF = /\b(value|steps|trigger|item|vars)((?:\.[A-Za-z_][A-Za-z0-9_]*|\[\d+\]|\["[^"]*"\]|\['[^']*'\])*)/g;
 
 /** The paths an expression or a template names: `value.total`, `steps.order.id` (a method called on it left off). */
 export function namedIn(text: string): { base: string; path: (string | number)[]; shown: string }[] {
+  // In text, what is between the braces; without any, it may be an expression, and is read whole.
   const parts = text.includes("{{") ? [...text.matchAll(/\{\{([\s\S]*?)\}\}/g)].map((m) => m[1] ?? "") : [text];
   const out: { base: string; path: (string | number)[]; shown: string }[] = [];
   for (const part of parts) {
@@ -125,7 +143,7 @@ export function triggerShape(trigger: unknown): Record<string, unknown> {
       return { trigger: "schedule", at, slot: at };
     case "topic":
       return { trigger: "topic", topic: "orders", partition: 0, offset: 42, key: "A-100" };
-    case "chat": // chat trigger (G8)
+    case "chat": // chat trigger
       return { trigger: "chat", session: "8f14e45fceea167a5a36dedd4bea2543", at, reply: "0190c7e2-0000-7000-8000-000000000000" };
     default:
       return { trigger: "manual", by: "you@example.com", at };
@@ -213,6 +231,13 @@ export function InputPane(props: {
 }) {
   const [editing, setEditing] = useState(false);
   const [said, setSaid] = useState("");
+  const [vars, setVars] = useState<Record<string, string> | null>(null);
+  useEffect(() => {
+    api
+      .variables()
+      .then((got) => setVars(got.values ?? {}))
+      .catch(() => setVars(null));
+  }, []);
   const steps = props.definition.steps ?? [];
   const earlier = earlierNames(steps, props.at);
   const parts = partsOf(props.run);
@@ -227,7 +252,7 @@ export function InputPane(props: {
       setSaid(`Put ${putIn(box, path)} in.`);
       return;
     }
-    const text = `{{ ${path} }}`;
+    const text = `=${path}`;
     void navigator.clipboard?.writeText(text).catch(() => undefined);
     setSaid(`Copied ${text}: click in a box first to put it there.`);
   };
@@ -247,6 +272,7 @@ export function InputPane(props: {
       else if (!earlier.includes(name)) why = everyName.has(name) ? `- ${name} comes after this step` : `- there is no step called ${name}`;
       else if (name in results && rest.length > 0 && !lookup(results[name], rest).found) why = `is not in what ${name} gave in the last test`;
     }
+    if (ref.base === "vars" && vars && typeof ref.path[0] === "string" && !(ref.path[0] in vars)) why = "is not one of the workspace's variables: it is blank";
     const line = `${ref.shown} ${why}`;
     if (why && !missing.includes(line)) missing.push(line);
   }
@@ -310,6 +336,15 @@ export function InputPane(props: {
         <Root name="trigger" what="how the run started" pick={pick} />
         <Fields data={trigger} path="trigger" pick={pick} />
         <p className="hint">As a real run gives it; a test gives trigger "test".</p>
+      </div>
+
+      <div className="input-part">
+        <Root name="vars" what="the workspace's variables" pick={pick} />
+        {vars && Object.keys(vars).length > 0 ? (
+          <Fields data={vars} path="vars" pick={pick} />
+        ) : (
+          <p className="hint">None yet: set them on the Settings page, under Variables.</p>
+        )}
       </div>
     </section>
   );

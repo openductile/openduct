@@ -28,11 +28,11 @@ const MAX_CONNECTIONS: usize = 1024;
 pub(crate) const MAX_BODY: usize = 1024 * 1024;
 /// How long a request's headers may take to arrive.
 const HEADER_TIMEOUT: Duration = Duration::from_secs(10);
-/// How many webhook deliveries with files are read at once: each may be as large as a file. // G6 files
+/// How many webhook deliveries with files are read at once: each may be as large as a file.
 static UPLOADS: Semaphore = Semaphore::const_new(8);
 
 pub(crate) type Answer = Response<Full<Bytes>>;
-/// An answer whose body may come in parts (a chat's answer as it is made); every other answer is whole. // chat trigger (G8)
+/// An answer whose body may come in parts (a chat's answer as it is made); every other answer is whole.
 pub(crate) type Streamed = Response<http_body_util::combinators::BoxBody<Bytes, Infallible>>;
 
 /// A request, read and checked.
@@ -98,7 +98,23 @@ pub(crate) async fn serve(listener: TcpListener, state: Arc<State>, stop: impl F
 
 async fn answer(state: &State, peer: SocketAddr, request: Request<Incoming>) -> Streamed {
     let mut response = match checked(state, peer, request).await {
-        Ok(call) if call.path.starts_with("/chat/") => crate::chat::route(state, call).await, // chat trigger (G8)
+        Ok(call) if call.path.starts_with("/chat/") => crate::chat::route(state, call).await, // chat trigger
+        // A webhook's delivery: its answer whole, or as a step writes it. A workspace's Git webhook is not a
+        // workflow's: it goes on to the API's routes (developer CI/CD), which check its signature.
+        Ok(call)
+            if call.method == hyper::Method::POST
+                && call.path.starts_with("/hooks/")
+                && !crate::cicd::is_git_hook(&call.path) =>
+        {
+            let hook = call
+                .path
+                .trim_start_matches("/hooks/")
+                .split('/')
+                .next()
+                .unwrap_or_default()
+                .to_owned();
+            crate::hooks::deliver(state, &call, &hook).await
+        }
         Ok(call) => crate::api::route(state, call).await.map(BodyExt::boxed),
         Err(refused) => refused.map(BodyExt::boxed),
     };
@@ -111,7 +127,7 @@ async fn checked(state: &State, peer: SocketAddr, request: Request<Incoming>) ->
     // A webhook is called by another system, not the studio's page: it is reached by whatever name the caller
     // knows, sends what it sends, and is guarded by its workflow's own token instead.
     // MCP: a workspace's MCP server is called by AI assistants as a webhook is, guarded by the workspace's tokens.
-    // chat trigger (G8): a chat's page and its messages are reached as a webhook is.
+    // chat trigger: a chat's page and its messages are reached as a webhook is.
     // forms-and-resume: a form's page and a run's one-time address are reached as a webhook is.
     let path = request.uri().path();
     let outside = crate::forms::is_outside(path);
@@ -173,7 +189,7 @@ async fn checked(state: &State, peer: SocketAddr, request: Request<Incoming>) ->
     let body = if method == Method::GET || method == Method::HEAD {
         Value::Null
     } else if hook {
-        // forms-and-resume: a form's answers may be larger. G6 files: a webhook's upload may be larger, and a few such
+        // forms-and-resume: a form's answers may be larger. files: a webhook's upload may be larger, and a few such
         // deliveries are read at once.
         let upload = !outside && content_type.starts_with("multipart/form-data");
         let limit = if outside {
@@ -301,7 +317,7 @@ fn secure(headers: &mut hyper::HeaderMap) {
     let set = |headers: &mut hyper::HeaderMap, name: &'static str, value: &'static str| {
         headers.insert(name, HeaderValue::from_static(value));
     };
-    // chat trigger (G8): a chat's page brings its own policy - framed only by the sites its workflow names.
+    // chat trigger: a chat's page brings its own policy - framed only by the sites its workflow names.
     if !headers.contains_key("content-security-policy") {
         set(
             headers,

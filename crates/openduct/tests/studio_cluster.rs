@@ -26,12 +26,24 @@ use studio::{JSON, Running, call, http, owner, start_with, until};
 const SECRET: &str = "the test cluster's shared secret";
 const TOKEN: &str = "cluster-token-0123456789";
 
+/// A port a broker can be stopped on and started on again. Never one the system gives an outgoing connection
+/// (from 32768 on Linux, from 49152 on macOS): while a broker is down, a connection another broker makes can be
+/// given its port, and the start again fails with "address already in use".
 fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    const FIRST: u32 = 20_000;
+    const PORTS: u32 = 12_000;
+    loop {
+        // Each test program starts somewhere of its own, so two running at once seldom meet.
+        let step = std::process::id()
+            .wrapping_mul(97)
+            .wrapping_add(NEXT.fetch_add(1, Ordering::Relaxed));
+        let port = u16::try_from(FIRST + step % PORTS).unwrap();
+        if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
+            return port;
+        }
+    }
 }
 
 /// Three nodes, started together (one alone cannot elect a leader of three).

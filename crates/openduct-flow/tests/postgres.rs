@@ -383,7 +383,7 @@ fn texts_kept_with_their_vectors_are_found_for_a_question_and_answered_from() {
     }
 
     let answer = format!(
-        "name: answer\nsteps:\n  - name: vec\n    embed: {{ credential: vectors, model: stand-in, input: '{{{{ value.question }}}}' }}\n  - name: found\n    postgres:\n      credential: db\n      sql: SELECT title, body FROM {t} ORDER BY embedding <=> $1::vector LIMIT 2\n      params: [steps.vec.embedding]\n  - name: reply\n    ai:\n      credential: brain\n      model: {model}\n      system: \"Answer in one sentence, from these notes only: {{{{ steps.found.rows.map(r, r.title + ': ' + r.body).join(' | ') }}}}\"\n      prompt: '{{{{ value.question }}}}'\n      max_tokens: 200\n"
+        "name: answer\nsteps:\n  - name: vec\n    embed: {{ credential: vectors, model: stand-in, input: '{{{{ value.question }}}}' }}\n  - name: found\n    postgres:\n      credential: db\n      sql: SELECT title, body FROM {t} ORDER BY embedding <=> $1::vector LIMIT 2\n      params: [steps.vec.embedding]\n  - name: reply\n    ai:\n      credential: brain\n      model: {model}\n      system: \"Answer in one sentence, from these notes only: {{{{ steps.found.rows.map(r, r.title + ': ' + r.body).join(' | ') }}}}\"=\"\\n      prompt: '\" & value.question & \"'\\n      max_tokens: 200\\n\""
     );
     let record = go(
         &answer,

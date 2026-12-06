@@ -1,0 +1,164 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Wolfram|Alpha, written by hand from its API references (read 2026-11-28): the Short Answers API, the Spoken Results
+# API, the LLM API and the Full Results API (https://products.wolframalpha.com/api/documentation).
+format: 2
+app: wolfram_alpha
+name: Wolfram|Alpha
+category: data
+description: Computed answers from Wolfram|Alpha - math, unit and date conversions, and facts about places, science, money and more - as one short line, a spoken sentence, text for a language model, or every part of the full result.
+docs: "https://products.wolframalpha.com/api/documentation"
+hosts: [api.wolframalpha.com, www.wolframalpha.com]
+base_url: "https://api.wolframalpha.com"
+sign_in:
+  - id: wolfram_alpha
+    label: "An AppID"
+    fields:
+      - { name: appid, label: "The AppID (Wolfram|Alpha Developer Portal, My Apps, the app's AppID)", secret: true }
+    query: { appid: '{{ credential.appid }}' }
+# The Full Results API answers 200 with error set when a request could not be worked on at all.
+error: >-
+  type(value) == map && has(value.queryresult) && type(value.queryresult) == map && has(value.queryresult.error)
+  ? (type(value.queryresult.error) == map && has(value.queryresult.error.msg) ? value.queryresult.error.msg
+    : (value.queryresult.error == true ? 'the request could not be worked on' : null))
+  : (status == 501 ? 'the question could not be read, or has no answer short enough' : null)
+default_action: short_answer
+actions:
+  short_answer:
+    label: "Get a short answer"
+    description: "One short line of text that answers a question in plain words or a calculation - 2464 miles, for how far Los Angeles is from New York. A question with no short answer is refused."
+    method: GET
+    path: /v1/result
+    inputs:
+      - { name: question, label: "The question or calculation, in English", required: true }
+      - { name: units, label: "Units of measure: metric or imperial (by where the request comes from when empty)" }
+      - { name: timeout, label: "Give up after this many seconds (5 when empty)", kind: number }
+    query: { i: '{{ input.question }}', units: '{{ input.units }}', timeout: '{{ input.timeout }}' }
+    result: "{'answer': value}"
+    output: { answer: text }
+  spoken_answer:
+    label: "Get an answer as a sentence"
+    description: "A full sentence that answers a question, worded to be read aloud by a voice assistant or put in a message."
+    method: GET
+    path: /v1/spoken
+    inputs:
+      - { name: question, label: "The question or calculation, in English", required: true }
+      - { name: units, label: "Units of measure: metric or imperial (by where the request comes from when empty)" }
+      - { name: timeout, label: "Give up after this many seconds (5 when empty)", kind: number }
+    query: { i: '{{ input.question }}', units: '{{ input.units }}', timeout: '{{ input.timeout }}' }
+    result: "{'answer': value}"
+    output: { answer: text }
+  answer_for_model:
+    label: "Get a result for a language model"
+    description: "The result as plain text laid out for a language model to read - the interpretation, the result, tables, links to images and to the full result - cut to a number of characters."
+    method: GET
+    path: /
+    # The LLM API is on www.wolframalpha.com, not on the address of the others.
+    by:
+      wolfram_alpha: { url: "https://www.wolframalpha.com/api/v1/llm-api" }
+    timeout: 60
+    inputs:
+      - { name: question, label: "The question, best as simple keywords in English (France population)", required: true }
+      - { name: maxchars, label: "At most this many characters (6800 when empty)", kind: number }
+      - { name: assumption, label: "Which meaning to take, as a result before named it" }
+      - { name: units, label: "Units of measure: metric or nonmetric" }
+      - { name: location, label: "As asked from this place, such as Boston, MA" }
+      - { name: latlong, label: "Or from this latitude,longitude, such as 40.42,-3.71" }
+      - { name: timezone, label: "The time zone to answer in" }
+      - { name: currency, label: "The currency to answer in" }
+      - { name: countrycode, label: "The country to answer for, as its code" }
+      - { name: languagecode, label: "The language to answer for, as its code" }
+    query:
+      input: '{{ input.question }}'
+      maxchars: '{{ input.maxchars }}'
+      assumption: '{{ input.assumption }}'
+      units: '{{ input.units }}'
+      location: '{{ input.location }}'
+      latlong: '{{ input.latlong }}'
+      timezone: '{{ input.timezone }}'
+      currency: '{{ input.currency }}'
+      countrycode: '{{ input.countrycode }}'
+      languagecode: '{{ input.languagecode }}'
+    result: "{'text': value}"
+    output: { text: text }
+  full_result:
+    label: "Get the full result"
+    description: "Everything Wolfram|Alpha works out for a question: whether it understood it, each part of the result (a pod) with its title and text, and the other meanings and warnings it names."
+    method: GET
+    path: /v2/query
+    timeout: 60
+    inputs: &full_inputs
+      - { name: question, label: "The question or calculation, in English", required: true }
+      - { name: format, label: "What each part holds: plaintext (when empty), image, mathml, sound or several with commas" }
+      - { name: includepodid, label: "Only the part with this id, such as Result" }
+      - { name: excludepodid, label: "Every part but the one with this id" }
+      - { name: podtitle, label: "Only parts with this title (* stands for any letters)" }
+      - { name: podindex, label: "Only the parts at these places, such as 1 or 1,2" }
+      - { name: scanner, label: "Only parts made by this scanner, such as Numeric or Data" }
+      - { name: assumption, label: "Which meaning to take, as a result before named it" }
+      - { name: podstate, label: "A change to a part, as a result before named it, such as DecimalApproximation__More digits" }
+      - { name: units, label: "Units of measure: metric or nonmetric" }
+      - { name: location, label: "As asked from this place, such as Boston, MA" }
+      - { name: latlong, label: "Or from this latitude,longitude, such as 40.42,-3.71" }
+      - { name: ip, label: "Or from where this IP address is" }
+      - { name: reinterpret, label: "Answer the closest question it understands when it does not understand this one", kind: boolean }
+      - { name: translation, label: "Try to translate a simple question into English first", kind: boolean }
+      - { name: ignorecase, label: "Read capital and small letters alike", kind: boolean }
+      - { name: totaltimeout, label: "Give up after this many seconds in all (20 when empty)", kind: number }
+    query: &full_query
+      input: '{{ input.question }}'
+      output: json
+      format: '{{ If(And(And(Not(IsMissing(input.format)), (input.format <> Blank())), (input.format <> "")), input.format, "plaintext") }}'
+      includepodid: '{{ input.includepodid }}'
+      excludepodid: '{{ input.excludepodid }}'
+      podtitle: '{{ input.podtitle }}'
+      podindex: '{{ input.podindex }}'
+      scanner: '{{ input.scanner }}'
+      assumption: '{{ input.assumption }}'
+      podstate: '{{ input.podstate }}'
+      units: '{{ input.units }}'
+      location: '{{ input.location }}'
+      latlong: '{{ input.latlong }}'
+      ip: '{{ input.ip }}'
+      reinterpret: '{{ input.reinterpret }}'
+      translation: '{{ input.translation }}'
+      ignorecase: '{{ input.ignorecase }}'
+      totaltimeout: '{{ input.totaltimeout }}'
+    result: value.queryresult
+    output:
+      success: boolean
+      error: boolean
+      numpods: number
+      datatypes: text
+      timing: number
+      timedout: text
+      parsetiming: number
+      parsetimedout: boolean
+      recalculate: text
+      version: text
+      pods: list
+      assumptions: record
+      warnings: record
+      sources: record
+      didyoumeans: record
+      tips: record
+      languagemsg: record
+  list_result_parts:
+    label: "List the parts of a result"
+    description: "Each part (pod) of the full result as a record of its own - its title, id, the scanner that made it and its text - for a step for each; none when the question was not understood."
+    method: GET
+    path: /v2/query
+    timeout: 60
+    inputs: *full_inputs
+    query: *full_query
+    items: "has(value.queryresult.pods) ? value.queryresult.pods : []"
+    output:
+      title: text
+      scanner: text
+      id: text
+      position: number
+      error: boolean
+      numsubpods: number
+      primary: boolean
+      subpods: list
+      states: list

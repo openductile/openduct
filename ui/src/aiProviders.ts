@@ -36,7 +36,7 @@ export const PROVIDERS: Provider[] = [
   { id: "groq", name: "Groq", base_url: "https://api.groq.com/openai/v1", api: "chat_completions" },
   { id: "openrouter", name: "OpenRouter", brand: "openrouter", base_url: "https://openrouter.ai/api/v1", api: "chat_completions" },
   { id: "together", name: "Together AI", base_url: "https://api.together.xyz/v1", api: "chat_completions" },
-  // G7 more AI steps: the most used services a template names that were not here yet.
+  // more AI steps: the most used services a template names that were not here yet.
   {
     id: "azure",
     name: "Azure OpenAI",

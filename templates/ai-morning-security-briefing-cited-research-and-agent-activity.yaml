@@ -1,0 +1,105 @@
+format: 2
+name: A morning security briefing in Slack and Notion - cited threat news and what the AI agents did
+description: >-
+  For a security team that starts the day from one page. Each weekday morning Perplexity researches the last day's
+  exploited vulnerabilities, advisories and attacks that touch the products you run, on the sources you trust, with
+  every claim's source. Beside it, the agent_audit table gives yesterday's numbers: approvals asked, approved,
+  rejected and left unanswered, agents refused or switched off, errors, secrets masked, and spend by agent - counts
+  only, so no event's own text reaches the model. A model writes the briefing from both, citing the sources by
+  number; it is posted in Slack and kept as a page in a Notion database. Needs: a Perplexity sign-in called
+  perplexity, an AI credential called model, a Slack credential called slack, a Notion sign-in called notion with a
+  database for briefings (a title property called Name), and a data table called agent_audit (columns at, agent,
+  kind, action, target, risk, decision, decided_by, comment, detail, tokens, cost_usd).
+category: AI
+trigger:
+  schedule: { every: weekday, at: "08:00", timezone: Asia/Colombo }
+# What a test runs on: one morning's run.
+sample:
+  scheduled_at: "2026-12-07T02:30:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the products your clients run, the sources to research on, where the briefing goes.
+      stack: '{{ "Microsoft 365 and Entra ID, Fortinet firewalls, Windows Server, Ubuntu, VMware, AWS" }}'
+      sources: '{{ ["cisa.gov", "nvd.nist.gov", "msrc.microsoft.com", "ubuntu.com", "bleepingcomputer.com"] }}'
+      channel: '{{ "#security-briefing" }}'
+      briefings_database: '{{ "your-notion-database-id" }}'
+  - name: research
+    perplexity:
+      action: research
+      credential: perplexity
+      question: >-
+        {{ "What changed in the last 24 hours that a managed security team running these products must know: " &
+        steps.settings.stack & "? Newly exploited vulnerabilities, vendor advisories and patches, and active attacks." }}
+      instructions: A brief for a security operations team. For each item give the product, what to do, and its date.
+      recency: day
+      sites: "{{ steps.settings.sources }}"
+      effort: low
+    retry: { attempts: 2, wait: 30s }
+    on_error: continue
+  - name: recent
+    table: { name: agent_audit, action: get, sort: -created_at, limit: 10000 }
+  - name: numbers
+    javascript: |
+      // The day before the run was due, or before now when that is earlier (a test or a preview of a later morning).
+      const since = Math.min(Date.parse(value.scheduled_at) || Infinity, new Date().getTime()) - 24 * 3600 * 1000;
+      const rows = (Array.isArray(steps.recent) ? steps.recent : []).filter(r => (Date.parse(r.created_at) || 0) >= since);
+      const count = f => rows.filter(f).length;
+      const spend = {};
+      for (const r of rows) spend[r.agent] = (spend[r.agent] || 0) + (Number(r.cost_usd) || 0);
+      const top = Object.keys(spend).sort((a, b) => spend[b] - spend[a]).slice(0, 5)
+        .map(a => a + " " + Math.round(spend[a] * 100) / 100 + " USD");
+      return {
+        events: rows.length,
+        approvals_asked: count(r => r.kind === "approval"),
+        approved: count(r => r.kind === "approval" && r.decision === "approved"),
+        rejected: count(r => r.kind === "approval" && r.decision === "rejected"),
+        unanswered: count(r => r.kind === "approval" && r.decision === "timed_out"),
+        refused: count(r => r.kind === "refused"),
+        switched_off: rows.filter(r => r.kind === "kill_switch").map(r => r.agent),
+        errors: count(r => r.kind === "error"),
+        spend_by_agent: top,
+        total_spend_usd: Math.round(Object.values(spend).reduce((a, b) => a + b, 0) * 100) / 100,
+      };
+  - name: sources
+    set:
+      list: >-
+        {{ If(CountRows(Coalesce(steps.research.sources, [])) = 0, "none",
+           Concat(steps.research.sources, "[web:" & id & "] " & title & " - " & url, Char(10))) }}
+  - name: brief
+    ai:
+      credential: model
+      prompt: >-
+        {{ "Write this morning's security briefing for a managed security team, for Slack: at most 2,500 characters,
+        short lines, three parts - Threats to act on (from the research, each with what to do and its source as
+        [web:n]), Our AI agents (from the numbers, plainly), and Today's first three actions. Do not add anything the
+        research does not say; if it found nothing, say so." & Char(10) & Char(10) &
+        "Research:" & Char(10) & Coalesce(steps.research.answer, "The research could not be run today.") & Char(10) & Char(10) &
+        "Sources:" & Char(10) & steps.sources.list & Char(10) & Char(10) &
+        "The AI agents, last 24 hours: " & JSON(steps.numbers) }}
+      max_tokens: 1500
+    retry: { attempts: 2, wait: 20s }
+  - name: post
+    slack:
+      action: send
+      credential: slack
+      channel: "{{ steps.settings.channel }}"
+      text: '{{ ":sunrise: Security briefing, " & format_time(Now(), "%A %e %B", "Asia/Colombo") & Char(10) & steps.brief.text }}'
+    retry: { attempts: 3, wait: 15s }
+  - name: blocks
+    javascript: |
+      const text = String(steps.brief.text || "") + "\n\nSources:\n" + String(steps.sources.list || "");
+      return {
+        list: text.split("\n").filter(l => l.trim() !== "").slice(0, 100).map(l => ({
+          object: "block", type: "paragraph",
+          paragraph: { rich_text: [{ type: "text", text: { content: l.slice(0, 1900) } }] },
+        })),
+      };
+  - name: kept
+    notion:
+      action: add_page
+      credential: notion
+      database_id: "{{ steps.settings.briefings_database }}"
+      properties: { Name: { title: [{ text: { content: '{{ "Security briefing " & format_time(Now(), "%Y-%m-%d", "Asia/Colombo") }}' } }] } }
+      content: "{{ steps.blocks.list }}"
+    retry: { attempts: 3, wait: 30s }

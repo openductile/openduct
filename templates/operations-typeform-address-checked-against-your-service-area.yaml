@@ -1,0 +1,108 @@
+format: 2
+name: Check that an address is in your service area before you book
+description: >-
+  When someone asks for a visit through your Typeform, Google Maps works out the drive from your base to the address
+  they gave. If it is within your limit - or its ZIP code is on your list of areas you always serve - they get an
+  email from your Gmail at once with the link to book a time; if not, a friendly email says how far away they are and
+  that it is outside the area you cover, and your office gets a copy to decide whether to make an exception. Nobody
+  books a visit the crew cannot reach, and the office stops checking addresses on a map by hand. Nothing is sent to a
+  model. Needs: a Typeform credential called typeform, a Google Maps credential called google_maps, and a Gmail
+  credential called gmail.
+category: Operations
+trigger:
+  # Change these to your own: the request form's id (in its address). Its questions' refs: name, email, address, zip
+  # and service (set in each question's settings).
+  typeform: { when: new_answer, credential: typeform, form_id: Hq3vT8pL }
+# What a test runs on: an answer as Typeform sends it.
+sample:
+  form_id: Hq3vT8pL
+  token: a8c3k1p9z2
+  submitted_at: "2026-12-04T09:38:51Z"
+  answers:
+    - { type: text, text: Ana Lane, field: { id: f1, type: short_text, ref: name } }
+    - { type: email, email: ana@home.example, field: { id: f2, type: email, ref: email } }
+    - { type: text, text: "12 Harbour Road, Springfield, IL", field: { id: f3, type: short_text, ref: address } }
+    - { type: text, text: "62704", field: { id: f4, type: short_text, ref: zip } }
+    - { type: choice, choice: { label: Gutter cleaning }, field: { id: f5, type: multiple_choice, ref: service } }
+steps:
+  - name: settings
+    set:
+      # Change these to your own: where the crew starts, the longest drive you take on (km), the ZIP codes you always
+      # serve, the page where people book a time, your business name, and the office address that gets a copy of
+      # the no's.
+      base: '{{ "4 Quay Street, Springfield, IL 62704" }}'
+      max_km: "{{ 40 }}"
+      service_zips: '{{ ["62701", "62702", "62703", "62704", "62707"] }}'
+      booking_link: '{{ "https://book.harbourgutters.example" }}'
+      business: '{{ "Harbour Gutters" }}'
+      office: '{{ "office@harbourgutters.example" }}'
+  - name: answer
+    javascript: |
+      const by = {};
+      for (const a of (value.answers || [])) {
+        const ref = ((a.field || {}).ref) || "";
+        by[ref] = a.text ?? a.email ?? (a.choice && a.choice.label) ?? a.phone_number ?? "";
+      }
+      return {
+        name: String(by.name || "").trim(), first: String(by.name || "").trim().split(/\s+/)[0] || "",
+        email: String(by.email || "").trim(), address: String(by.address || "").trim(),
+        zip: String(by.zip || "").replace(/[^0-9]/g, "").slice(0, 5), service: String(by.service || "a visit"),
+      };
+  - where: '{{ And(Not(IsBlank(steps.answer.email)), Not(IsBlank(steps.answer.address))) }}'
+  - name: drive
+    google_maps:
+      action: route
+      credential: google_maps
+      origin: "{{ steps.settings.base }}"
+      destination: '{{ steps.answer.address & If(IsBlank(steps.answer.zip), "", " " & steps.answer.zip) }}'
+    on_error: continue
+    retry: { attempts: 3, wait: 30s }
+  - name: area
+    set:
+      km: '{{ steps.drive.distance_km }}'
+      inside: >-
+        {{ Or(steps.answer.zip in steps.settings.service_zips,
+          And(Not(IsBlank(steps.drive.distance_km)), Coalesce(steps.drive.distance_km, 9999) <= steps.settings.max_km)) }}
+  - name: reply
+    if:
+      when: "{{ steps.area.inside }}"
+      then:
+        - name: yes_email
+          gmail:
+            action: send_email
+            credential: gmail
+            to: "{{ steps.answer.email }}"
+            subject: '{{ steps.settings.business & ": your address is in the area" }}'
+            text: >-
+              {{ "Hi " & Coalesce(steps.answer.first, "there") & "," & Char(10) & Char(10) &
+              steps.answer.address & " is in the area " & steps.settings.business & " covers. Pick a time for " &
+              Lower(steps.answer.service) & " here: " & steps.settings.booking_link & Char(10) & Char(10) &
+              "Thank you," & Char(10) & steps.settings.business }}
+          retry: { attempts: 3, wait: 30s }
+      else:
+        - name: no_email
+          gmail:
+            action: send_email
+            credential: gmail
+            to: "{{ steps.answer.email }}"
+            subject: '{{ steps.settings.business & ": your request" }}'
+            text: >-
+              {{ "Hi " & Coalesce(steps.answer.first, "there") & "," & Char(10) & Char(10) &
+              "thank you for asking. " & steps.answer.address &
+              If(IsBlank(steps.area.km), " could not be found on the map", " is about " & Text(steps.area.km, "0") & " km away") &
+              ", outside the area " & steps.settings.business & " covers, so a visit cannot be booked online. " &
+              "The office has your request and will write if it can make an exception." & Char(10) & Char(10) &
+              "Thank you," & Char(10) & steps.settings.business }}
+          retry: { attempts: 3, wait: 30s }
+        - name: office_copy
+          gmail:
+            action: send_email
+            credential: gmail
+            to: "{{ steps.settings.office }}"
+            subject: '{{ "Outside the area: " & steps.answer.name & ", " & steps.answer.address }}'
+            text: >-
+              {{ steps.answer.name & " (" & steps.answer.email & ") asked for " & Lower(steps.answer.service) & " at " &
+              steps.answer.address & If(IsBlank(steps.answer.zip), "", " " & steps.answer.zip) & ": " &
+              If(IsBlank(steps.area.km), "not found on the map", Text(steps.area.km, "0") & " km from the base, over the " & steps.settings.max_km & " km limit") &
+              ". They were told it is outside the area; answer them if you make an exception." }}
+          retry: { attempts: 3, wait: 30s }

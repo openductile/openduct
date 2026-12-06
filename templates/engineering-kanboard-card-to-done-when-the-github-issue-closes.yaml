@@ -1,0 +1,77 @@
+format: 2
+name: Kanboard cards moved to Done when their GitHub issue closes
+description: >-
+  Your team plans on your own Kanboard and fixes on GitHub. A card that names its issue - "#57" in its title, or
+  GH-57 as its reference - follows it: when issue 57 is closed as completed on GitHub, the card moves to the top of
+  your Done column, in its own swimlane, with a comment saying who closed the issue and a link to it. An issue closed
+  as not planned closes the card instead, with the same comment, so it leaves the board without counting as done.
+  Cards that name no issue are never touched. Nothing is sent to a model. Needs: a GitHub credential called github
+  (allowed to manage the repository's webhooks), and a Kanboard credential called kanboard.
+category: Engineering
+trigger:
+  github: { when: issue_closed, credential: github, owner: acme, repo: shop }
+# What a test runs on: a closed issue as the trigger gives it.
+sample:
+  number: 57
+  title: Search ignores accents
+  body: Searching for cafe misses café.
+  labels: [bug]
+  reason: completed
+  closed_by: lee-ops
+  closed_at: "2026-12-04T08:15:00Z"
+  url: https://github.com/acme/shop/issues/57
+  owner: acme
+  repo: shop
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the Kanboard project's id, its done column's title, and the Kanboard user the
+      # comments are written as (an id).
+      project_id: "{{ 1 }}"
+      done_column: '{{ "Done" }}'
+      user_id: "{{ 1 }}"
+  - name: cards
+    kanboard: { action: list_tasks, credential: kanboard, project_id: "{{ steps.settings.project_id }}" }
+    retry: { attempts: 3, wait: 30s }
+  # The card names its issue: "#57" in its title, or GH-57 as its external reference.
+  - name: linked
+    set:
+      cards: >-
+        {{ Filter(Coalesce(steps.cards, []), Or(regex_extract(title, "#([0-9]+)", 1) = Text(value.number),
+        Upper(Coalesce(reference, "")) = "GH-" & Text(value.number))) }}
+  - where: "{{ CountRows(steps.linked.cards) > 0 }}"
+  - name: columns
+    kanboard: { action: list_columns, credential: kanboard, project_id: "{{ steps.settings.project_id }}" }
+    retry: { attempts: 3, wait: 30s }
+  - name: done
+    set:
+      column_id: "{{ First(Filter(Coalesce(steps.columns, []), Lower(title) = Lower(steps.settings.done_column))).id }}"
+      comment: >-
+        {{ "GitHub issue #" & Text(value.number) & " was closed " & If(value.reason = "not_planned", "as not planned", "as completed") &
+        If(IsBlank(value.closed_by), "", " by " & value.closed_by) & ": " & value.url }}
+  - where: '{{ Or(value.reason = "not_planned", Not(IsBlank(steps.done.column_id))) }}'
+  - name: each_card
+    for_each:
+      items: "{{ steps.linked.cards }}"
+      steps:
+        - name: by_reason
+          if:
+            when: '{{ value.reason = "not_planned" }}'
+            then:
+              - name: closed
+                kanboard: { action: close_task, credential: kanboard, task_id: "{{ item.id }}" }
+                retry: { attempts: 3, wait: 30s }
+            else:
+              - name: moved
+                kanboard:
+                  action: move_task
+                  credential: kanboard
+                  project_id: "{{ steps.settings.project_id }}"
+                  task_id: "{{ item.id }}"
+                  column_id: "{{ steps.done.column_id }}"
+                  swimlane_id: "{{ item.swimlane_id }}"
+                retry: { attempts: 3, wait: 30s }
+        - name: commented
+          kanboard: { action: add_comment, credential: kanboard, task_id: "{{ item.id }}", user_id: "{{ steps.settings.user_id }}", content: "{{ steps.done.comment }}" }
+          retry: { attempts: 3, wait: 30s }
+          on_error: continue

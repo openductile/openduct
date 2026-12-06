@@ -1,0 +1,94 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# ElevenLabs: written by hand from its API reference, read 2026-12-04: Authentication
+# (https://elevenlabs.io/docs/api-reference/authentication, the xi-api-key header), Create speech
+# (https://elevenlabs.io/docs/api-reference/text-to-speech/convert: POST /v1/text-to-speech/{voice_id}, output_format,
+# text, model_id - eleven_multilingual_v2 by default - language_code, voice_settings {stability, similarity_boost, style,
+# speed, use_speaker_boost}, seed, previous_text, next_text, apply_text_normalization; the audio as the answer), Search
+# voices (GET /v2/voices: search, category, page_size up to 100, next_page_token, has_more), List models (GET /v1/models,
+# maximum_text_length_per_request), Get user subscription (GET /v1/user/subscription) and the 422 {detail: [{loc, msg,
+# type}]} refusal.
+format: 2
+app: elevenlabs
+name: ElevenLabs
+category: ai
+description: "Text read aloud in a natural voice with ElevenLabs - an article, a message, a product description - kept as an MP3 or another audio file of the run; its voices, models and how many characters are left this month."
+docs: https://elevenlabs.io/docs/api-reference/introduction
+hosts: [api.elevenlabs.io]
+base_url: https://api.elevenlabs.io
+sign_in:
+  - id: elevenlabs
+    label: An API key
+    fields:
+      - { name: api_key, label: "The API key (Developers → API Keys), allowed Text to Speech and Voices (read)", secret: true }
+    headers: { xi-api-key: "{{ credential.api_key }}" }
+# ElevenLabs refuses with detail: a list of {loc, msg} for a request it cannot read, else {status, message} or text.
+error: >-
+  status < 400 || type(value) != map || !has(value.detail) ? null
+  : (type(value.detail) == list ? value.detail.map(d, has(d.msg) ? d.msg : string(d)).join('; ')
+    : (type(value.detail) == map && has(value.detail.message) ? value.detail.message : string(value.detail)))
+actions:
+  text_to_speech:
+    label: Read text aloud
+    description: "The text spoken in the voice chosen, kept as an audio file of the run (MP3 by default) for the steps after it: a post's audio, a voice message, a phone greeting."
+    write: true
+    method: POST
+    path: "/v1/text-to-speech/{{ input.voice_id }}"
+    timeout: 120
+    inputs:
+      - { name: voice_id, label: "The voice's id (Voices → ID, or from Find voices)", required: true }
+      - { name: text, label: "What is said (up to the model's limit: 10,000 characters for eleven_multilingual_v2)", required: true }
+      - { name: model_id, label: "The model, such as eleven_multilingual_v2 (the default) or eleven_flash_v2_5" }
+      - { name: output_format, label: "codec_samplerate_bitrate, such as mp3_44100_128 (the default), mp3_22050_32, wav_44100 or pcm_16000" }
+      - { name: language_code, label: "The language as two letters, such as de (not for eleven_multilingual_v2)" }
+      - { name: stability, label: "How steady the voice is, 0 to 1 (0.5)", kind: number }
+      - { name: similarity_boost, label: "How close to the original voice, 0 to 1 (0.75)", kind: number }
+      - { name: style, label: "How much style, 0 to 1 (0)", kind: number }
+      - { name: speed, label: "How fast, 1 is normal", kind: number }
+      - { name: seed, label: "A number for the same result each time", kind: number }
+      - { name: previous_text, label: "The text that came before, for a natural flow across pieces" }
+      - { name: next_text, label: "The text that comes after" }
+    query: { output_format: "{{ input.output_format }}" }
+    send:
+      text: "{{ input.text }}"
+      model_id: "{{ input.model_id }}"
+      language_code: "{{ input.language_code }}"
+      seed: "{{ input.seed }}"
+      previous_text: "{{ input.previous_text }}"
+      next_text: "{{ input.next_text }}"
+      voice_settings:
+        stability: "{{ If(IsBlank(input.stability), Blank(), input.stability) }}"
+        similarity_boost: "{{ If(IsBlank(input.similarity_boost), Blank(), input.similarity_boost) }}"
+        style: "{{ If(IsBlank(input.style), Blank(), input.style) }}"
+        speed: "{{ If(IsBlank(input.speed), Blank(), input.speed) }}"
+    response: file
+    output: { name: text, type: text, size: number }
+  list_voices:
+    label: Find voices
+    description: "The voices you can use - your own and those you added - by words in their name, description or labels: each one's id, name, category and labels; every page, up to 500."
+    method: GET
+    path: /v2/voices
+    inputs:
+      - { name: search, label: "Words in the voice's name, description, labels or category" }
+      - { name: category, label: "premade, cloned, generated or professional" }
+    query:
+      search: "{{ input.search }}"
+      category: "{{ input.category }}"
+      page_size: "100"
+    items: value.voices
+    next: "has(value.has_more) && value.has_more == true && value.next_page_token != null ? {'next_page_token': value.next_page_token} : null"
+    max_pages: 5
+    output: { voice_id: text, name: text, category: text, labels: record, description: text, preview_url: text }
+  list_models:
+    label: List models
+    description: "The models, each with its id, name, whether it reads text aloud, its languages and the most characters one request takes."
+    method: GET
+    path: /v1/models
+    items: value
+    output: { model_id: text, name: text, can_do_text_to_speech: boolean, maximum_text_length_per_request: number, languages: list, description: text }
+  get_subscription:
+    label: Characters left this month
+    description: "The plan, the characters used and allowed this period, when the count starts again, and the plan's state."
+    method: GET
+    path: /v1/user/subscription
+    output: { tier: text, character_count: number, character_limit: number, next_character_count_reset_unix: number, status: text, voice_limit: number }

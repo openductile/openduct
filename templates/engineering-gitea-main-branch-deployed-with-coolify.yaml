@@ -1,0 +1,118 @@
+format: 2
+name: Deploy with Coolify when the main branch changes in Gitea
+description: >-
+  Each push to the main branch of your Gitea repository starts a deployment of your application in Coolify. The
+  commit is marked "deploy: pending" in Gitea at once, then Coolify is asked every 30 seconds how it is going: when
+  it is done the commit shows a green "deploy: success" with a link to the deployment, and when it fails a red
+  "deploy: failure" - with an issue opened in the repository for whoever pushed, when you want one. Pushes to other
+  branches deploy nothing, and an older deployment still waiting in Coolify's queue is cancelled for the newer one.
+  Nothing is sent to a model. Needs: a Gitea credential called gitea (an access token allowed to change the
+  repository and its issues, and your Gitea's address), and a Coolify credential called coolify (an API token with
+  deploy permission, and your Coolify's API address).
+category: Engineering
+trigger:
+  # Change these to your own: the repository's owner and name. Gitea itself only sends pushes to main.
+  gitea: { when: push, credential: gitea, owner: team, repo: shop-web, branches: main }
+# What a test runs on: a push as Gitea's webhook sends it.
+sample:
+  ref: refs/heads/main
+  before: 1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b
+  after: 9f2c1ab0d1e2f3a4b5c6d7e8f9a0b1c2d3e4f5a6
+  compare_url: https://git.example.com/team/shop-web/compare/1a2b3c4d...9f2c1ab0
+  commits:
+    - { id: 9f2c1ab0d1e2f3a4b5c6d7e8f9a0b1c2d3e4f5a6, message: "Fix the basket total\n", author: { name: Ana, username: ana } }
+  total_commits: 1
+  head_commit: { id: 9f2c1ab0d1e2f3a4b5c6d7e8f9a0b1c2d3e4f5a6, message: "Fix the basket total\n" }
+  repository: { id: 12, name: shop-web, full_name: team/shop-web, default_branch: main, owner: { login: team } }
+  pusher: { login: ana }
+  sender: { login: ana }
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the branch that deploys, the application's uuid in Coolify (in its address), your
+      # Coolify's address for links, and whether a failed deployment opens an issue.
+      branch: '{{ "main" }}'
+      application: '{{ "k8s0wgc" }}'
+      coolify_link: '{{ "https://coolify.example.com" }}'
+      issue_on_failure: "{{ true }}"
+  - name: push
+    set:
+      branch: '{{ regex_replace(value.ref, "^refs/heads/", "") }}'
+      owner: "{{ value.repository.owner.login }}"
+      repo: "{{ value.repository.name }}"
+      sha: "{{ value.after }}"
+  # Only the main branch, and a push that left a commit (not a branch deleted).
+  - where: '{{ And(steps.push.branch = steps.settings.branch, Not(ismatch(steps.push.sha, "0+"))) }}'
+  - name: started
+    coolify: { action: deploy, credential: coolify, uuid: "{{ steps.settings.application }}", cancel_previous: queued }
+    retry: { attempts: 3, wait: 30s }
+  - name: deployment
+    set:
+      id: "{{ First(steps.started).deployment_uuid }}"
+  - name: pending
+    gitea:
+      action: set_commit_status
+      credential: gitea
+      owner: "{{ steps.push.owner }}"
+      repo: "{{ steps.push.repo }}"
+      sha: "{{ steps.push.sha }}"
+      state: pending
+      context: deploy
+      description: Deploying with Coolify
+    retry: { attempts: 3, wait: 30s }
+    on_error: continue
+  # Asked every 30 seconds, for up to 20 minutes, until Coolify says it is finished, failed or cancelled.
+  - name: watched
+    for_each:
+      items: "{{ sequence(40) }}"
+      steps:
+        - name: pause
+          wait: 30s
+        - name: now
+          coolify: { action: get_deployment, credential: coolify, deployment_uuid: "{{ steps.deployment.id }}" }
+          retry: { attempts: 3, wait: 30s }
+          on_error: continue
+        - if:
+            when: '{{ Not(Coalesce(steps.now.status, "queued") in ["queued", "in_progress"]) }}'
+            then:
+              - stop: {}
+  # How it ended (the loop above only waits): read once more.
+  - name: ended
+    coolify: { action: get_deployment, credential: coolify, deployment_uuid: "{{ steps.deployment.id }}" }
+    retry: { attempts: 3, wait: 30s }
+  - name: final
+    set:
+      status: '{{ Coalesce(steps.ended.status, "unknown") }}'
+      state: >-
+        {{ Switch(Coalesce(steps.ended.status, ""), "finished", "success", "failed", "failure", "queued", "pending", "in_progress", "pending", "error") }}
+      link: '{{ If(IsBlank(steps.ended.deployment_url), Blank(), steps.settings.coolify_link & steps.ended.deployment_url) }}'
+  - name: marked
+    gitea:
+      action: set_commit_status
+      credential: gitea
+      owner: "{{ steps.push.owner }}"
+      repo: "{{ steps.push.repo }}"
+      sha: "{{ steps.push.sha }}"
+      state: "{{ steps.final.state }}"
+      context: deploy
+      description: >-
+        {{ Switch(steps.final.state, "success", "Deployed with Coolify", "failure", "The deployment failed in Coolify",
+        "pending", "Still deploying after 20 minutes", "Coolify says: " & steps.final.status) }}
+      target_url: "{{ steps.final.link }}"
+    retry: { attempts: 3, wait: 30s }
+  - name: issue
+    if:
+      when: '{{ And(steps.final.state = "failure", steps.settings.issue_on_failure) }}'
+      then:
+        - name: opened
+          gitea:
+            action: create_issue
+            credential: gitea
+            owner: "{{ steps.push.owner }}"
+            repo: "{{ steps.push.repo }}"
+            title: '{{ "Deployment of " & Left(steps.push.sha, 7) & " failed" }}'
+            body: >-
+              {{ "The deployment of " & Left(steps.push.sha, 7) & " (" & Trim(Coalesce(value.head_commit.message, "")) &
+              ") to Coolify failed." & If(IsBlank(steps.final.link), "", Char(10) & Char(10) & "Its log: " & steps.final.link) }}
+            assignees: '{{ If(IsBlank(value.pusher.login), Blank(), [value.pusher.login]) }}'
+          retry: { attempts: 3, wait: 30s }

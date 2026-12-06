@@ -9,7 +9,7 @@
 //! base_url: https://mcp.tasks.example/mcp
 //! sign_in:
 //!   - { id: tasks, label: An access token, fields: [{ name: token, label: The token, secret: true }],
-//!       headers: { Authorization: "Bearer {{ credential.token }}" } }
+//!       headers: { Authorization: 'Bearer {{ credential.token }}' } }
 //! actions:
 //!   add_task:
 //!     label: Add a task

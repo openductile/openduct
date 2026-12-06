@@ -1,0 +1,121 @@
+format: 2
+name: Email the supplier when InvenTree stock runs low
+description: >-
+  Each working morning InvenTree is asked for the parts you buy whose stock has fallen below their minimum and that
+  are not on order yet. Each part's main supplier gets one email for all of their parts - "please send 880 x M6 hex
+  bolt, 30 mm (your SKU BN-M6-30-Z)" - asking for price and delivery date, with enough to bring the stock back to
+  twice its minimum. A part asked for is not asked for again for a week, and parts with no supplier, or a supplier
+  with no email address in InvenTree, are listed in an email to you instead. InvenTree sends no events of its own,
+  so this runs on a schedule. Nothing is sent to a model. Needs: an InvenTree credential called inventree (its
+  address and an API token), a Gmail credential called gmail, and a data table called low_stock_asked (part_id,
+  supplier, quantity, asked_on).
+category: Operations
+trigger:
+  schedule: { every: weekday, at: "08:00", timezone: Europe/Berlin }
+# What a test runs on: an event as this trigger gives it.
+sample:
+  scheduled_at: "2026-12-04T07:00:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: your company's name, who hears about parts with no supplier to email, how far
+      # above its minimum stock is brought back (2 = twice the minimum), and the days before a part is asked for again.
+      company: '{{ "Corner Workshop" }}'
+      buyer_email: '{{ "ana@workshop.example" }}'
+      up_to_times: "{{ 2 }}"
+      ask_again_after_days: "{{ 7 }}"
+  - name: parts
+    inventree: { action: list_parts, credential: inventree, low_stock: true, purchaseable: true, active: true }
+    retry: { attempts: 3, wait: 30s }
+  - name: asked
+    table:
+      name: low_stock_asked
+      action: get
+      where: [{ column: asked_on, op: ">=", value: '{{ format_time(add_time(Now(), -steps.settings.ask_again_after_days, "days"), "%Y-%m-%d") }}' }]
+      limit: 10000
+  # Below the minimum, nothing on order, and not asked for this week.
+  - name: low
+    set:
+      list: >-
+        {{ With({ recent: ForAll(Coalesce(steps.asked, []) As a, a.part_id) },
+        Filter(steps.parts As p, And(in_stock < minimum_stock, Coalesce(ordering, 0) = 0, Not(Text(pk) in recent)))) }}
+  - where: "{{ CountRows(steps.low.list) > 0 }}"
+  - name: each
+    for_each:
+      items: "{{ steps.low.list }}"
+      steps:
+        - name: sources
+          inventree: { action: list_supplier_parts, credential: inventree, part_id: "{{ item.pk }}", primary: true }
+          retry: { attempts: 3, wait: 30s }
+        - name: source
+          set:
+            main: "{{ First(steps.sources) }}"
+        - name: supplier
+          if:
+            when: "{{ Not(IsBlank(steps.source.main)) }}"
+            then:
+              - name: company
+                inventree: { action: get_company, credential: inventree, company_id: "{{ steps.source.main.supplier }}" }
+                retry: { attempts: 3, wait: 30s }
+        - name: line
+          set:
+            part_id: "{{ Text(item.pk) }}"
+            part: "{{ item.name }}"
+            supplier_id: "{{ Coalesce(steps.source.main.supplier, 0) }}"
+            supplier: '{{ If(IsBlank(steps.source.main), "", Coalesce(steps.company.name, steps.source.main.supplier_detail.name, "")) }}'
+            email: '{{ If(IsBlank(steps.source.main), "", Coalesce(steps.company.email, "")) }}'
+            quantity: "{{ RoundUp(item.minimum_stock * steps.settings.up_to_times - item.in_stock, 0) }}"
+            text: >-
+              {{ RoundUp(item.minimum_stock * steps.settings.up_to_times - item.in_stock, 0) & " x " & item.name &
+              If(IsBlank(steps.source.main.SKU), "", " (your SKU " & steps.source.main.SKU & ")") &
+              If(IsBlank(item.IPN), "", " - our part " & item.IPN) }}
+  - name: lines
+    set:
+      all: "{{ ForAll(steps.each As e, e.line) }}"
+  - name: suppliers
+    set:
+      ready: '{{ ForAll(Distinct(Filter(steps.lines.all, email <> "") As l, l.supplier_id) As s, s) }}'
+      no_email: '{{ Filter(steps.lines.all, email = "") }}'
+  - name: emailed
+    for_each:
+      items: "{{ steps.suppliers.ready }}"
+      steps:
+        - name: theirs
+          set:
+            lines: "{{ Filter(steps.lines.all, supplier_id = item) }}"
+        - name: order_request
+          gmail:
+            action: send_email
+            credential: gmail
+            to: "{{ First(steps.theirs.lines).email }}"
+            subject: '{{ "Order request from " & steps.settings.company & " - " & format_time(Now(), "%d %b %Y") }}'
+            text: >-
+              {{ "Hello " & First(steps.theirs.lines).supplier & "," & Char(10) & Char(10) &
+              "please send us:" & Char(10) & Char(10) &
+              Concat(steps.theirs.lines As l, "- " & l.text, Char(10)) & Char(10) & Char(10) &
+              "Please confirm the price and the delivery date." & Char(10) & Char(10) &
+              "Kind regards," & Char(10) & steps.settings.company }}
+          retry: { attempts: 3, wait: 30s }
+        - name: noted
+          for_each:
+            items: "{{ steps.theirs.lines }}"
+            steps:
+              - table:
+                  name: low_stock_asked
+                  action: insert
+                  row: { part_id: "{{ item.part_id }}", supplier: "{{ item.supplier }}", quantity: "{{ item.quantity }}", asked_on: '{{ format_time(Now(), "%Y-%m-%d") }}' }
+  - name: tell_buyer
+    if:
+      when: "{{ CountRows(steps.suppliers.no_email) > 0 }}"
+      then:
+        - name: buyer_told
+          gmail:
+            action: send_email
+            credential: gmail
+            to: "{{ steps.settings.buyer_email }}"
+            subject: '{{ CountRows(steps.suppliers.no_email) & " low part(s) with no supplier email in InvenTree" }}'
+            text: >-
+              {{ "These parts are below their minimum stock, but InvenTree has no main supplier with an email address
+              for them - order them by hand, or add the supplier's email in InvenTree:" & Char(10) & Char(10) &
+              Concat(steps.suppliers.no_email As l, "- " & l.text & If(l.supplier = "", " (no supplier)", " (" & l.supplier & ")"), Char(10)) }}
+          retry: { attempts: 3, wait: 30s }

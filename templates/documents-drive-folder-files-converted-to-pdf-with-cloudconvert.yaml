@@ -1,0 +1,78 @@
+format: 2
+name: Files that land in a folder converted to PDF with CloudConvert
+description: >-
+  Each file put in a Google Drive folder - a Word document, a spreadsheet, a presentation, an image - is turned
+  into a PDF and saved in a second folder under the same name, ready to send or archive without anyone opening and
+  exporting it. Office files and images are converted by CloudConvert; files made in Google Docs, Sheets or Slides
+  are exported by Drive itself; PDFs are left alone. Files up to 10 MB; one CloudConvert fails on is listed in your
+  Slack channel with why. Nothing is sent to a model. Needs: a Google Drive sign-in called drive, a CloudConvert
+  credential called cloudconvert, and a Slack credential called slack.
+category: Documents
+trigger:
+  google_drive: { when: new_file, credential: drive, folder_id: 1InBoXfOlDeRiDeXaMpLe }
+# What a test runs on: a file as the trigger gives it.
+sample:
+  id: 1WoRdFiLeIdAbCdEfGhIjKlMnOpQrSt
+  name: Quote 1042 - Harbour Works.docx
+  mimeType: application/vnd.openxmlformats-officedocument.wordprocessingml.document
+  createdTime: "2026-12-04T08:10:00Z"
+  modifiedTime: "2026-12-04T08:10:00Z"
+  webViewLink: https://drive.google.com/file/d/1WoRdFiLeIdAbCdEfGhIjKlMnOpQrSt/view
+  size: "48211"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the folder the PDFs go in (its id), and where problems are told.
+      pdf_folder: '{{ "1PdFfOlDeRiDeXaMpLe" }}'
+      channel: '{{ "#office" }}'
+  - where: '{{ And(mimeType <> "application/pdf", mimeType <> "application/vnd.google-apps.folder", Value(Coalesce(size, "0")) <= 10000000) }}'
+  - name: names
+    set:
+      pdf: '{{ If(contains(name, "."), Left(name, Len(name) - Len(Last(Split(name, "."))) - 1), name) & ".pdf" }}'
+      google_made: '{{ StartsWith(mimeType, "application/vnd.google-apps.") }}'
+  - name: made
+    if:
+      when: "{{ steps.names.google_made }}"
+      then:
+        - name: exported
+          google_drive: { action: export_file, credential: drive, file_id: "{{ id }}", type: application/pdf }
+          retry: { attempts: 3, wait: 30s }
+        - name: saved_export
+          google_drive: { action: upload_file, credential: drive, file: "{{ steps.exported }}", name: "{{ steps.names.pdf }}", folder_id: "{{ steps.settings.pdf_folder }}" }
+          retry: { attempts: 3, wait: 30s }
+      else:
+        - name: original
+          google_drive: { action: download_file, credential: drive, file_id: "{{ id }}" }
+          retry: { attempts: 3, wait: 30s }
+        - name: encoded
+          extract_file: { file: "{{ steps.original }}", format: base64 }
+        - name: job
+          cloudconvert:
+            action: run_job
+            credential: cloudconvert
+            tasks: >-
+              {{ { original: { operation: "import/base64", file: steps.encoded.base64, filename: name },
+              pdf: { operation: "convert", input: "original", output_format: "pdf" },
+              link: { operation: "export/url", input: "pdf" } } }}
+          retry: { attempts: 2, wait: 1m }
+          on_error: continue
+        - name: converted
+          if:
+            when: '{{ Not(IsBlank(First(Coalesce(First(Filter(Coalesce(steps.job.tasks, []), operation = "export/url")).result.files, [])).url)) }}'
+            then:
+              - name: pdf_file
+                http:
+                  method: GET
+                  url: '{{ First(First(Filter(steps.job.tasks, operation = "export/url")).result.files).url }}'
+                  sample: "(the PDF's bytes)"
+                retry: { attempts: 3, wait: 30s }
+              - name: saved_pdf
+                google_drive: { action: upload_file, credential: drive, file: "{{ steps.pdf_file }}", name: "{{ steps.names.pdf }}", folder_id: "{{ steps.settings.pdf_folder }}" }
+                retry: { attempts: 3, wait: 30s }
+            else:
+              - slack:
+                  action: send
+                  credential: slack
+                  channel: "{{ steps.settings.channel }}"
+                  text: '{{ ":warning: " & name & " could not be turned into a PDF: " & Coalesce(steps.job.error, "CloudConvert gave no file") & Char(10) & webViewLink }}'
+                retry: { attempts: 3, wait: 15s }

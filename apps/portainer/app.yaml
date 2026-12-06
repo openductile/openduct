@@ -1,0 +1,85 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Portainer: written by hand from its documentation, read 2026-12-04 - Accessing the Portainer API
+# (https://docs.portainer.io/api/access: an access token in the X-API-Key header), API usage examples
+# (https://docs.portainer.io/api/examples: /api/endpoints/<id>/docker as a proxy to the Docker API, answers "identical
+# to" the Docker API's), and the CE API reference (https://api-docs.portainer.io/?edition=ce&version=2.45.4:
+# GET /api/endpoints, GET /api/stacks, their fields); and for what the proxy passes on, Docker's Engine API reference
+# (https://docs.docker.com/reference/api/engine/: ContainerList with all and filters - health=starting|healthy|
+# unhealthy|none, status=... - ContainerInspect, ContainerStart/Stop/Restart/Kill/Pause/Unpause answered 204, refusals
+# as {message}). Labels and descriptions are our own words.
+format: 2
+app: portainer
+name: Portainer
+category: engineering
+description: "Your Portainer's Docker environments: each environment, its containers with their state and health, a container's details, a container started, stopped or restarted, and the stacks."
+docs: https://docs.portainer.io/api/docs
+base_url_field: address
+sign_in:
+  - id: portainer
+    label: "Your Portainer's address, and an access token"
+    fields:
+      - { name: address, label: "Your Portainer's address, such as https://portainer.example.com:9443" }
+      - { name: api_key, label: "An access token (your user name → My account → Access tokens)", secret: true }
+    headers: { X-API-Key: "{{ credential.api_key }}" }
+# Portainer refuses with {message, details}; the Docker API behind it with {message}.
+error: >-
+  status < 400 ? null
+  : (type(value) == map && has(value.message) ? string(value.message) + (has(value.details) && value.details != null && string(value.details) != '' ? ': ' + string(value.details) : '')
+  : (type(value) == string && size(value) > 0 && size(value) < 500 ? value : null))
+actions:
+  list_environments:
+    label: List environments
+    description: "The Docker hosts and agents Portainer manages that the token's user may see: each one's id (for the container actions), name, type, address and status (1 up, 2 down)."
+    method: GET
+    path: /api/endpoints
+    items: value
+    output: { Id: number, Name: text, Type: number, URL: text, PublicURL: text, Status: number, GroupId: number, TagIds: list }
+  list_containers:
+    label: List containers
+    description: "An environment's containers, running or (with all) every one, or only those of a health (unhealthy, starting, healthy) or state: each one's id, names, image, state (running, exited...), status text with its health (Up 3 hours (unhealthy)) and labels."
+    method: GET
+    path: "/api/endpoints/{{ input.environment_id }}/docker/containers/json"
+    query:
+      all: '{{ If(Coalesce(input.all, false), "true", Blank()) }}'
+      filters: >-
+        {{ If(And(IsBlank(input.health), IsBlank(input.state)), Blank(),
+        to_json(Patch(If(IsBlank(input.health), {}, { health: [input.health] }), If(IsBlank(input.state), {}, { status: [input.state] })))) }}
+    inputs:
+      - { name: environment_id, label: "The environment's id (from List environments; 1 for the first)", kind: number, required: true }
+      - { name: all, label: "Every container, stopped ones too (running only when empty)", kind: boolean }
+      - { name: health, label: "Only those whose health check is: unhealthy, starting, healthy or none" }
+      - { name: state, label: "Only those in a state: running, exited, restarting, paused, created or dead" }
+    items: value
+    output: { Id: text, Names: list, Image: text, State: text, Status: text, Created: number, Labels: record }
+  get_container:
+    label: "A container's details"
+    description: "One container in full: its name, image, state (running, exit code, when it started and finished), health check status and its last results, restart count and settings."
+    method: GET
+    path: "/api/endpoints/{{ input.environment_id }}/docker/containers/{{ input.container_id }}/json"
+    inputs:
+      - { name: environment_id, label: "The environment's id", kind: number, required: true }
+      - { name: container_id, label: "The container's id or name", required: true }
+    output: { Id: text, Name: text, Image: text, State: record, RestartCount: number, Config: record, Created: text }
+  control_container:
+    label: "Start, stop or restart a container"
+    description: "Starts, stops, restarts, kills, pauses or unpauses one container; Docker waits the seconds given for it to stop before killing it."
+    write: true
+    method: POST
+    path: "/api/endpoints/{{ input.environment_id }}/docker/containers/{{ input.container_id }}/{{ Lower(input.what) }}"
+    inputs:
+      - { name: environment_id, label: "The environment's id", kind: number, required: true }
+      - { name: container_id, label: "The container's id or name", required: true }
+      - { name: what, label: "What to do: start, stop, restart, kill, pause or unpause", required: true }
+      - { name: wait_seconds, label: "For stop and restart: seconds to wait before killing it (Docker's own when empty)", kind: number }
+    query: { t: "{{ input.wait_seconds }}" }
+    body: none
+    result: "{'done': status < 300}"
+    output: { done: boolean }
+  list_stacks:
+    label: List stacks
+    description: "The Compose and Swarm stacks the token's user may see: each one's id, name, environment, type (1 Swarm, 2 Compose), status (1 active, 2 inactive) and when it was made and last changed."
+    method: GET
+    path: /api/stacks
+    items: value
+    output: { Id: number, Name: text, EndpointId: number, Type: number, Status: number, CreationDate: number, UpdateDate: number, CreatedBy: text }

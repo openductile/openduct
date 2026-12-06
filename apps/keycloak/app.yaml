@@ -1,0 +1,142 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Keycloak: written by hand from Keycloak's Admin REST API reference (https://www.keycloak.org/docs-api/latest/rest-api/,
+# read 2026-12-04) and its OpenID Connect token endpoint. Labels and descriptions are our own words.
+format: 2
+app: keycloak
+name: Keycloak
+category: security
+description: "Users of a Keycloak realm - their sign-ups, accounts and sessions - through Keycloak's admin API."
+docs: https://www.keycloak.org/docs-api/latest/rest-api/index.html
+sign_in:
+  - id: keycloak
+    label: "A client's id and secret (its service account)"
+    fields:
+      - { name: server, label: "Keycloak's address, such as https://auth.example.com" }
+      - { name: realm, label: "The realm's name (not its id)" }
+      - { name: client_id, label: "The client's id (Client authentication and Service accounts on)" }
+      - { name: client_secret, label: "The client's secret (its Credentials tab)", secret: true }
+# Each action first asks the realm for a token with the client's id and secret (OpenID Connect's client
+# credentials grant), then makes its request with it: a Keycloak of your own has an address of its own.
+base_url_field: server
+error: "type(value) == map && has(value.errorMessage) ? value.errorMessage : (type(value) == map && has(value.error_description) ? value.error_description : (type(value) == map && has(value.error) ? string(value.error) : null))"
+actions:
+  list_events:
+    label: List sign-in events
+    description: "The realm's saved user events - sign-ups (REGISTER), sign-ins, errors - newest first, of the types and since the time given. Saving events must be on for the realm."
+    inputs:
+      - { name: type, label: "Of this type, such as REGISTER or LOGIN_ERROR" }
+      - { name: date_from, label: "Since (a day as 2026-12-01, or milliseconds since 1970)" }
+      - { name: user_id, label: "Only this user's (their id)" }
+      - { name: max, label: "At most this many (100 when empty)", kind: number }
+    method: POST
+    path: "/realms/{{ credential.realm }}/protocol/openid-connect/token"
+    body: form
+    send: { grant_type: client_credentials, client_id: "{{ credential.client_id }}", client_secret: "{{ credential.client_secret }}" }
+    then:
+      - method: GET
+        path: "/admin/realms/{{ credential.realm }}/events"
+        query:
+          type: "{{ input.type }}"
+          dateFrom: "{{ input.date_from }}"
+          user: "{{ input.user_id }}"
+          max: "{{ Coalesce(input.max, 100) }}"
+          direction: desc
+        headers: { Authorization: "Bearer {{ input.answers[0].access_token }}" }
+        result: "type(value) == list ? value : []"
+    output: &event { id: text, time: number, type: text, clientId: text, userId: text, ipAddress: text, error: text, details: record }
+  get_user:
+    label: Look up a user
+    description: "A user's user name, name, email address (and whether it is verified), whether the account is on, when it was made, and the actions it must still take."
+    inputs:
+      - { name: user_id, label: "The user's id", required: true }
+    method: POST
+    path: "/realms/{{ credential.realm }}/protocol/openid-connect/token"
+    body: form
+    send: { grant_type: client_credentials, client_id: "{{ credential.client_id }}", client_secret: "{{ credential.client_secret }}" }
+    then:
+      - method: GET
+        path: "/admin/realms/{{ credential.realm }}/users/{{ input.user_id }}"
+        headers: { Authorization: "Bearer {{ input.answers[0].access_token }}" }
+    output: &user { id: text, username: text, firstName: text, lastName: text, email: text, emailVerified: boolean, enabled: boolean, createdTimestamp: number, requiredActions: list, attributes: record }
+  set_enabled:
+    label: Turn an account on or off
+    description: "An account switched on (the person may sign in) or off (they may not), the rest of it left as it is; the user as it now is given back."
+    write: true
+    inputs:
+      - { name: user_id, label: "The user's id", required: true }
+      - { name: enabled, label: "On (true) or off (false)", kind: boolean, required: true }
+    method: POST
+    path: "/realms/{{ credential.realm }}/protocol/openid-connect/token"
+    body: form
+    send: { grant_type: client_credentials, client_id: "{{ credential.client_id }}", client_secret: "{{ credential.client_secret }}" }
+    then:
+      - method: GET
+        path: "/admin/realms/{{ credential.realm }}/users/{{ input.user_id }}"
+        headers: { Authorization: "Bearer {{ input.answers[0].access_token }}" }
+      - method: PUT
+        path: "/admin/realms/{{ credential.realm }}/users/{{ input.user_id }}"
+        send: "{{ merge(input.previous, { enabled: input.enabled }) }}"
+        headers: { Authorization: "Bearer {{ input.answers[0].access_token }}" }
+      - method: GET
+        path: "/admin/realms/{{ credential.realm }}/users/{{ input.user_id }}"
+        headers: { Authorization: "Bearer {{ input.answers[0].access_token }}" }
+    output: *user
+  sign_out_user:
+    label: Sign a user out everywhere
+    description: "Ends every session of a user, and tells the realm's clients that have an admin address to drop them."
+    write: true
+    inputs:
+      - { name: user_id, label: "The user's id", required: true }
+    method: POST
+    path: "/realms/{{ credential.realm }}/protocol/openid-connect/token"
+    body: form
+    send: { grant_type: client_credentials, client_id: "{{ credential.client_id }}", client_secret: "{{ credential.client_secret }}" }
+    then:
+      - method: POST
+        path: "/admin/realms/{{ credential.realm }}/users/{{ input.user_id }}/logout"
+        headers: { Authorization: "Bearer {{ input.answers[0].access_token }}" }
+        result: "{'signed_out': true}"
+    output: { signed_out: boolean }
+  send_actions_email:
+    label: Email a user a link to do something
+    description: "Keycloak emails the user a link to take actions - verify their email address (VERIFY_EMAIL), set a password (UPDATE_PASSWORD), set up two-step sign-in (CONFIGURE_TOTP) - and back to a client's address when given. The realm's email settings must be filled in."
+    write: true
+    inputs:
+      - { name: user_id, label: "The user's id", required: true }
+      - { name: actions, label: "The actions, such as VERIFY_EMAIL", kind: list, required: true }
+      - { name: client_id, label: "The client to send them back to (its client id)" }
+      - { name: redirect_uri, label: "The address to send them back to (one the client allows)" }
+      - { name: lifespan, label: "How long the link works, in seconds", kind: number }
+    method: POST
+    path: "/realms/{{ credential.realm }}/protocol/openid-connect/token"
+    body: form
+    send: { grant_type: client_credentials, client_id: "{{ credential.client_id }}", client_secret: "{{ credential.client_secret }}" }
+    then:
+      - method: PUT
+        path: "/admin/realms/{{ credential.realm }}/users/{{ input.user_id }}/execute-actions-email"
+        query:
+          client_id: "{{ input.client_id }}"
+          redirect_uri: "{{ input.redirect_uri }}"
+          lifespan: "{{ input.lifespan }}"
+        send: "{{ input.actions }}"
+        headers: { Authorization: "Bearer {{ input.answers[0].access_token }}" }
+        result: "{'sent': true}"
+    output: { sent: boolean }
+  delete_user:
+    label: Delete a user
+    description: "Deletes a user's account from the realm for good."
+    write: true
+    inputs:
+      - { name: user_id, label: "The user's id", required: true }
+    method: POST
+    path: "/realms/{{ credential.realm }}/protocol/openid-connect/token"
+    body: form
+    send: { grant_type: client_credentials, client_id: "{{ credential.client_id }}", client_secret: "{{ credential.client_secret }}" }
+    then:
+      - method: DELETE
+        path: "/admin/realms/{{ credential.realm }}/users/{{ input.user_id }}"
+        headers: { Authorization: "Bearer {{ input.answers[0].access_token }}" }
+        result: "{'deleted': true}"
+    output: { deleted: boolean }
+

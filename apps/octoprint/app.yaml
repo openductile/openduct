@@ -1,0 +1,92 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# OctoPrint: written by hand from its REST API documentation, https://docs.octoprint.org/en/master/api/ (docs/api/*.rst
+# in github.com/OctoPrint/OctoPrint, read 2026-12-04): General information (the X-Api-Key header, API versioning - with
+# no X-OctoPrint-Api-Version header the pre-2.0.0 behaviour is kept), Job operations (GET and POST /api/job, 204 and
+# 409), Printer operations (GET /api/printer with exclude, GET /api/printer/error), File operations (GET /api/files
+# with recursive, POST /api/files/{location}/{path} select with print); and its source for the refusal's body
+# (src/octoprint/server/__init__.py at 2.0.2: an API error is {"error": "..."}). Labels and descriptions are our own words.
+format: 2
+app: octoprint
+name: OctoPrint
+category: iot
+description: "Your OctoPrint's 3D printer: the job now printing and its progress, the printer's state and temperatures, the last error, the files, a print started, paused, resumed or cancelled, and a run each time the printer's state changes."
+docs: https://docs.octoprint.org/en/master/api/
+base_url_field: address
+sign_in:
+  - id: octoprint
+    label: "Your OctoPrint's address, and an API key"
+    fields:
+      - { name: address, label: "Your OctoPrint's address, such as http://octopi.local" }
+      - { name: api_key, label: "An API key (User Settings → Application Keys, or Access → API Key)", secret: true }
+    headers: { X-Api-Key: "{{ credential.api_key }}" }
+error: "type(value) == map && has(value.error) && status >= 400 ? string(value.error) : null"
+actions:
+  get_job:
+    label: The job now
+    description: "The file being printed (or last selected), its estimated print time and filament, and the progress: percent done, seconds printed and seconds left, with the state (Printing, Paused, Operational, Error...)."
+    method: GET
+    path: /api/job
+    output: { job: record, progress: record, state: text, error: text }
+  control_job:
+    label: Start, pause, resume or cancel the print
+    description: "Starts the selected file, pauses or resumes the print (or toggles it), cancels it, or restarts a paused one from the beginning. OctoPrint refuses one that does not fit the printer's state, such as pausing when nothing prints."
+    write: true
+    method: POST
+    path: /api/job
+    inputs:
+      - { name: what, label: "What to do: start, pause, resume, toggle, cancel or restart", required: true }
+    send:
+      command: '{{ Switch(Lower(input.what), "resume", "pause", "toggle", "pause", Lower(input.what)) }}'
+      action: '{{ Switch(Lower(input.what), "pause", "pause", "resume", "resume", "toggle", "toggle", Blank()) }}'
+    result: "{'done': status < 300}"
+    output: { done: boolean }
+  get_printer:
+    label: "The printer's state and temperatures"
+    description: "Each tool's and the bed's temperature now and its target, and the printer's state as text and as flags (operational, printing, paused, error, ready)."
+    method: GET
+    path: /api/printer
+    query: { exclude: sd }
+    output: { temperature: record, state: record }
+  last_error:
+    label: The last error
+    description: "The last error the printer or its connection had: its text, why (firmware, timeout, connection...), what was done about it (emergency stop, disconnect, print cancelled) and a link to OctoPrint's FAQ entry for it."
+    method: GET
+    path: /api/printer/error
+    output: { error: text, reason: text, consequence: text, faq: text, logs: list }
+  list_files:
+    label: List files
+    description: "Every file and folder on OctoPrint and the printer's SD card: each one's name, path, size, date, where it is, the estimated print time from its analysis, and how often it printed well or failed."
+    method: GET
+    path: /api/files
+    query: { recursive: "true" }
+    items: value.files
+    output: { name: text, path: text, type: text, size: number, date: number, origin: text, gcodeAnalysis: record, print: record, children: list }
+  print_file:
+    label: Print a file
+    description: "Selects a file and, unless told not to, starts printing it at once. OctoPrint refuses when a print is already running or the printer is not ready."
+    write: true
+    method: POST
+    path: "/api/files/{{ Coalesce(input.location, \"local\") }}/{{ input.path }}"
+    inputs:
+      - { name: path, label: "The file's path, such as brackets/bracket_v2.gcode", required: true }
+      - { name: location, label: "Where it is: local (OctoPrint) or sdcard (local when empty)" }
+      - { name: select_only, label: "Only select it, without starting the print", kind: boolean }
+    send:
+      command: select
+      print: "{{ Not(Coalesce(input.select_only, false)) }}"
+    result: "{'done': status < 300}"
+    output: { done: boolean }
+triggers:
+  state_changed:
+    label: "The printer's state changed"
+    description: >-
+      Each time the printer's state changes - Printing, Paused, Operational after a print, Error, Offline - asked for
+      every minute. The run gets the state, the job (its file) and the progress, as The job now gives them.
+    poll:
+      method: GET
+      path: /api/job
+      items: "[value]"
+      id: "'job'"
+      version: item.state
+      every: 1m

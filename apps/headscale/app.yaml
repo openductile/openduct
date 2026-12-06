@@ -1,0 +1,131 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Headscale: written by hand from Headscale's API description, headscale.swagger.json (gen/openapiv2/headscale/v1 in
+# https://github.com/juanfont/headscale, v0.29.8, read 2026-12-04), with https://headscale.net/stable/ref/api/ and
+# https://headscale.net/stable/ref/registration/: an API key as a bearer token; /api/v1 on the server's address; GET
+# /node (user) answered {nodes}; GET /node/{nodeId}; DELETE /node/{nodeId}; POST /node/{nodeId}/expire; POST
+# /auth/register {user, authId} answered {node}; POST /auth/reject {authId}; GET /user (name, email); POST /preauthkey
+# {user, reusable, ephemeral, expiration, aclTags} answered {preAuthKey}; refusals {code, message}.
+format: 2
+app: headscale
+name: Headscale
+category: developer
+description: "Your own Headscale's devices (nodes) and users: devices listed, read, registered by their Auth ID or turned away, signed out and removed; users listed; pre-auth keys made; and a run for each device that joins."
+docs: https://headscale.net/stable/ref/api/
+base_url_field: address
+sign_in:
+  - id: headscale
+    label: "Your Headscale's address and an API key"
+    fields:
+      - { name: address, label: "Your Headscale's address, such as https://headscale.home.example" }
+      - { name: api_key, label: "An API key (on the server: headscale apikeys create)", secret: true }
+    headers: { Authorization: "Bearer {{ credential.api_key }}" }
+# Headscale refuses with {code, message}.
+error: "status >= 400 ? (type(value) == map && has(value.message) ? value.message : (type(value) == string && size(value) > 0 && size(value) < 300 ? value : null)) : null"
+actions:
+  list_nodes:
+    label: List devices
+    description: "The devices (nodes) of every user or of one: each with its id, name, user, addresses, tags, whether it is online, when it was last seen and when its key expires."
+    method: GET
+    path: /api/v1/node
+    inputs:
+      - { name: user, label: "Of this user (their name)" }
+    query: { user: "{{ input.user }}" }
+    items: "has(value.nodes) && value.nodes != null ? value.nodes : []"
+    output: &node { id: text, name: text, givenName: text, user: record, ipAddresses: list, tags: list, online: boolean, lastSeen: text, expiry: text, createdAt: text, registerMethod: text, approvedRoutes: list, availableRoutes: list, subnetRoutes: list }
+  get_node:
+    label: Get a device
+    description: "One device by its id: its name, user, addresses, tags, routes, whether it is online and when its key expires."
+    method: GET
+    path: "/api/v1/node/{{ input.node_id }}"
+    inputs:
+      - &node_id { name: node_id, label: "The device's id", required: true }
+    result: value.node
+    output: *node
+  register_device:
+    label: Register a waiting device
+    description: "Lets in a device that is waiting to join - its sign-in page shows an Auth ID - as one of a user's devices (or tagged, when the user may own its tags)."
+    write: true
+    method: POST
+    path: /api/v1/auth/register
+    inputs:
+      - &auth_id { name: auth_id, label: "The Auth ID the device's sign-in page shows", required: true }
+      - { name: user, label: "The user it is for (their name)", required: true }
+    send: { authId: "{{ input.auth_id }}", user: "{{ input.user }}" }
+    result: value.node
+    output: *node
+  reject_device:
+    label: Turn away a waiting device
+    description: "Refuses a device that is waiting to join, by the Auth ID its sign-in page shows."
+    write: true
+    method: POST
+    path: /api/v1/auth/reject
+    inputs:
+      - *auth_id
+    send: { authId: "{{ input.auth_id }}" }
+    result: "{'rejected': status < 300}"
+    output: { rejected: boolean }
+  expire_node:
+    label: Sign a device out
+    description: "Ends a device's key now, so it has to sign in again before it can reach the others."
+    write: true
+    method: POST
+    path: "/api/v1/node/{{ input.node_id }}/expire"
+    inputs:
+      - *node_id
+    result: value.node
+    output: *node
+  delete_node:
+    label: Remove a device
+    description: "Takes a device out of the network for good; it must register again to come back."
+    write: true
+    method: DELETE
+    path: "/api/v1/node/{{ input.node_id }}"
+    inputs:
+      - *node_id
+    result: "{'deleted': status < 300}"
+    output: { deleted: boolean }
+  list_users:
+    label: List users
+    description: "The users, or the one with a name or an email: each with their id, name, display name and email."
+    method: GET
+    path: /api/v1/user
+    inputs:
+      - { name: name, label: "With this name" }
+      - { name: email, label: "With this email" }
+    query: { name: "{{ input.name }}", email: "{{ input.email }}" }
+    items: "has(value.users) && value.users != null ? value.users : []"
+    output: { id: text, name: text, displayName: text, email: text, provider: text, createdAt: text }
+  create_preauth_key:
+    label: Make a pre-auth key
+    description: "A key a device can join with without anyone approving it - once, or again and again - for a user, until a time, with tags."
+    write: true
+    method: POST
+    path: /api/v1/preauthkey
+    inputs:
+      - { name: user, label: "The user's id", required: true }
+      - { name: reusable, label: "Can be used again", kind: boolean }
+      - { name: ephemeral, label: "Devices joining with it are removed when they go offline", kind: boolean }
+      - { name: expiration, label: "Valid until (2026-12-31T00:00:00Z)" }
+      - { name: tags, label: "Tags for the devices, separated by commas (tag:server)" }
+    send:
+      user: "{{ input.user }}"
+      reusable: "{{ input.reusable }}"
+      ephemeral: "{{ input.ephemeral }}"
+      expiration: "{{ input.expiration }}"
+      aclTags: '{{ If(IsBlank(input.tags), Blank(), ForAll(Split(input.tags, ",") As t, TrimEnds(t))) }}'
+    result: value.preAuthKey
+    output: { id: text, key: text, user: record, reusable: boolean, ephemeral: boolean, used: boolean, expiration: text, createdAt: text, aclTags: list }
+triggers:
+  new_node:
+    label: A device joins
+    description: "Each device that joins the network - registered by a person, a pre-auth key or a sign-in - asked for every two minutes: its id, name, user, addresses, tags and how it registered."
+    inputs:
+      - { name: user, label: "Only this user's devices (their name)" }
+    poll:
+      method: GET
+      path: /api/v1/node
+      query: { user: "{{ input.user }}" }
+      items: "has(value.nodes) && value.nodes != null ? value.nodes : []"
+      id: item.id
+      every: 2m

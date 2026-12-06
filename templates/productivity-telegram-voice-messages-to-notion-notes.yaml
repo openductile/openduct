@@ -1,0 +1,75 @@
+format: 2
+name: Turn Telegram voice messages into notes in Notion
+description: >-
+  Talk instead of typing: send your Telegram bot a voice message - after a visit, on a walk, between meetings - and it
+  becomes a page in your Notion notes database a few seconds later, titled with the day, time and its first words,
+  holding what you said written out in paragraphs, with how long it was. The bot answers with a link to the page.
+  Only the people you list are heard, so a stranger who finds your bot cannot fill your notes. Deepgram writes the
+  speech out; nothing is sent to a language model. Needs: a Telegram credential called telegram (your bot's token),
+  a Deepgram credential called deepgram (an API key), and a Notion credential called notion (an integration the
+  database is shared with, whose properties are named as below).
+category: Productivity
+trigger:
+  telegram: { when: message, credential: telegram }
+# What a test runs on: a message as this trigger gives it.
+sample:
+  message_id: 512
+  from: { id: 731942001, is_bot: false, first_name: Ana, username: anaberg }
+  chat: { id: 731942001, type: private, first_name: Ana }
+  date: 1796307120
+  voice: { file_id: AwACAgQAAxkBAAIBAAFnVoice0001, file_unique_id: AgADVoice0001, duration: 38, mime_type: audio/ogg, file_size: 61440 }
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the Telegram user ids allowed (message @userinfobot to learn yours), the Notion
+      # database (its id, in its address) with the properties Name (title), Date (date) and Minutes (number), your
+      # time zone, and the language you speak (Deepgram tells it when empty).
+      people: "{{ [731942001] }}"
+      database: '{{ "d9824bdc0000400080000000000000c3" }}'
+      zone: '{{ "Europe/London" }}'
+      language: '{{ "" }}'
+  - where: "{{ And(Not(IsBlank(value.voice)), CountRows(Filter(steps.settings.people, Value = value.from.id)) > 0) }}"
+  - name: found
+    telegram: { action: get_file, credential: telegram, file_id: "{{ value.voice.file_id }}" }
+    retry: { attempts: 3, wait: 30s }
+  - name: audio
+    telegram: { action: download_file, credential: telegram, file_path: "{{ steps.found.file_path }}" }
+    retry: { attempts: 3, wait: 30s }
+  - name: heard
+    deepgram:
+      action: transcribe_file
+      credential: deepgram
+      file: "{{ steps.audio }}"
+      type: '{{ Coalesce(value.voice.mime_type, "audio/ogg") }}'
+      language: '{{ If(IsBlank(steps.settings.language), Blank(), steps.settings.language) }}'
+    retry: { attempts: 3, wait: 1m }
+  - name: when
+    set:
+      title_time: '{{ format_time(from_unix(value.date), "%Y-%m-%d %H:%M", steps.settings.zone) }}'
+      day: '{{ format_time(from_unix(value.date), "%Y-%m-%d", steps.settings.zone) }}'
+  - name: page
+    javascript: |
+      const text = String(steps.heard.text || "").trim();
+      const words = text.replace(/\s+/g, " ").split(" ").filter(Boolean);
+      const first = words.slice(0, 8).join(" ").replace(/[.,;:!?]+$/, "");
+      const title = steps.when.title_time + " - " + (first ? first + (words.length > 8 ? "…" : "") : "(nothing heard)");
+      // Each paragraph a block, each at most 2,000 characters (Notion's limit), at most 100 blocks.
+      const blocks = [];
+      for (const p of (text || "Nothing could be heard in this voice message.").split(/\n\s*\n/)) {
+        for (let i = 0; i < p.length && blocks.length < 100; i += 2000)
+          blocks.push({ object: "block", type: "paragraph", paragraph: { rich_text: [{ type: "text", text: { content: p.slice(i, i + 2000).trim() } }] } });
+      }
+      return {
+        content: blocks,
+        properties: {
+          Name: { title: [{ text: { content: title.slice(0, 2000) } }] },
+          Date: { date: { start: steps.when.day } },
+          Minutes: { number: Math.round(((Number(value.voice.duration) || 0) / 60) * 10) / 10 },
+        },
+      };
+  - name: kept
+    notion: { action: add_page, credential: notion, database_id: "{{ steps.settings.database }}", properties: "{{ steps.page.properties }}", content: "{{ steps.page.content }}" }
+    retry: { attempts: 3, wait: 1m }
+  - name: answered
+    telegram: { action: send, credential: telegram, chat_id: "{{ value.chat.id }}", text: '{{ If(IsBlank(steps.kept.url), "Saved in Notion.", "Saved in Notion: " & steps.kept.url) }}' }
+    retry: { attempts: 3, wait: 30s }

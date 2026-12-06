@@ -1,0 +1,85 @@
+format: 2
+name: Summarise confidential documents in Nextcloud with a model on your own server
+description: >-
+  For firms that may not send client documents to an outside AI service. When a PDF or text file is added under
+  Confidential/ in your Nextcloud, it is read, summarised by a model running in Ollama on your own server, and the
+  summary is saved beside it as <file>.summary.md - the document never leaves your network. Word files and scans (a
+  PDF of pictures holds no text) are passed over. Needs: Nextcloud's webhook listeners sending file-created events to
+  the workflow's address, the files in a Team folder, a basic credential called nextcloud_files (a Nextcloud user who
+  is a member of it, and an app password), an AI credential called local_model with Ollama's address
+  (http://<server>:11434/v1), and OpenDuct started with --allow-private-network so it may reach both.
+category: AI
+trigger:
+  webhook: {}
+# What a test runs on: a file-created event as Nextcloud's webhook listeners send it.
+sample:
+  user: { uid: legal, displayName: Legal }
+  time: 1764770400
+  event:
+    class: OCP\Files\Events\Node\NodeCreatedEvent
+    node: { id: 51870, path: /legal/files/Confidential/Harbour Bakery/lease-renewal-2027.pdf }
+steps:
+  - name: settings
+    set:
+      # Change these to your own.
+      nextcloud: '{{ "https://cloud.example.internal" }}'
+      # The Nextcloud user of the credential nextcloud_files: files are read (and written) at the same path in its
+      # own files, so keep them in a Team folder it is a member of - a Team folder has the same path for everyone.
+      account: '{{ "openduct" }}'
+      model: '{{ "llama3.1:8b" }}'
+  - name: file
+    set:
+      user: '{{ regex_extract(event.node.path, "^/[^/]+") }}'
+      path: '{{ regex_replace(event.node.path, "^/[^/]+/files/", "") }}'
+      name: '{{ regex_extract(event.node.path, "[^/]+$") }}'
+  # A new PDF or text file under Confidential/ - never a summary this workflow saved.
+  - where: >-
+      {{ And(event.class = "OCP\Files\Events\Node\NodeCreatedEvent", starts_with(steps.file.path, "Confidential/"),
+         Not(ends_with(Lower(steps.file.name), ".summary.md")),
+         IsMatch(Lower(steps.file.name), ".*\.(pdf|txt|md)$")) }}
+  - name: download
+    http:
+      url: '{{ steps.settings.nextcloud & "/remote.php/dav/files/" & steps.settings.account & "/" & Substitute(EncodeUrl(steps.file.path), "%2F", "/") }}'
+      credential: nextcloud_files
+      response: file
+      fail_on_status: true
+      # What a test reads instead: the document's text.
+      sample: |-
+        LEASE RENEWAL AGREEMENT. This renewal is made on 14 November 2026 between Quayside Properties Ltd (the Landlord)
+        and Harbour Bakery Ltd (the Tenant) for the ground floor unit at 4 Quay Street. The term is renewed for three
+        years from 1 February 2027 to 31 January 2030. The annual rent is 38,400.00, payable monthly in advance on the
+        first day of each month, and is reviewed on 1 February 2029 in line with the consumer price index, capped at 4%.
+        The Tenant must give written notice by 31 October 2029 if it wishes to renew again. The Tenant pays a deposit
+        of 9,600.00 by 15 January 2027. The Landlord repairs the roof and the structure; the Tenant repairs the shop
+        front, the fittings and the ovens' extraction system, and keeps it serviced every six months.
+    retry: { attempts: 3, wait: 15s }
+  - name: read
+    extract_file: { file: "{{ steps.download.body }}" }
+  # A scan holds no text to summarise.
+  - where: "{{ Len(Trim(Coalesce(steps.read.text, \"\"))) > 200 }}"
+  - name: summary
+    summarise:
+      credential: local_model
+      model: "{{ steps.settings.model }}"
+      text: "{{ steps.read.text }}"
+      length: one page at most
+      style: >-
+        headings for the parties, the dates and deadlines, the amounts, and what anyone must do; bullets under each;
+        quote figures exactly
+    retry: { attempts: 2, wait: 30s }
+  - name: note
+    convert:
+      format: text
+      text: >-
+        {{ "# Summary of " & steps.file.name & Char(10) & Char(10) & steps.summary.summary & Char(10) & Char(10) &
+        "_Made by " & steps.settings.model & " on this firm's own server, " & format_time(Now(), "%Y-%m-%d %H:%M") &
+        ". Check it against the document before relying on it._" & Char(10) }}
+      name: '{{ steps.file.name & ".summary.md" }}'
+  - name: save
+    http:
+      method: PUT
+      url: '{{ steps.settings.nextcloud & "/remote.php/dav/files/" & steps.settings.account & "/" & Substitute(EncodeUrl(steps.file.path), "%2F", "/") & ".summary.md" }}'
+      credential: nextcloud_files
+      file: "{{ steps.note }}"
+      fail_on_status: true
+    retry: { attempts: 3, wait: 15s }

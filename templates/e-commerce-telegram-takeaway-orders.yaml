@@ -1,3 +1,4 @@
+format: 2
 name: Take-away orders through a Telegram bot
 description: >-
   For a café, a bakery or a small restaurant: customers order for pickup by writing to your Telegram bot. A quick look
@@ -15,7 +16,7 @@ sample:
   from: { id: 618220734, first_name: Elena }
   text: Two flat whites and a cinnamon bun for 9:30 please
 steps:
-  - where: value.text != null && value.text != ''
+  - where: '{{ And(value.text <> Blank(), value.text <> "") }}'
   - name: guard
     ai:
       credential: model
@@ -32,7 +33,7 @@ steps:
       max_tokens: 50
   - name: not_fine
     if:
-      when: steps.guard.json.fine == false
+      when: '{{ steps.guard.json.fine = false }}'
       then:
         - name: decline
           telegram:
@@ -51,7 +52,7 @@ steps:
         place_order returns.
       # The café's own clock (London here: change the zone to yours), so "in 15 minutes" means something.
       input: >-
-        It is {{ cel.bind(t, timestamp(value.date), string(t.getHours('Europe/London')) + ':' + (t.getMinutes('Europe/London') < 10 ? '0' : '') + string(t.getMinutes('Europe/London'))) }}
+        It is {{ Text(ConvertTimeZone(DateTimeValue(value.date), "Europe/London"), "H:mm") }}
         at the café. The customer writes: {{ value.text }}
       tools:
         - name: read_menu
@@ -63,7 +64,7 @@ steps:
             first name, the items as one text, the total, the pickup time (HH:MM).
           google_sheets: { action: add_row, credential: sheets, spreadsheet_id: your-spreadsheet-id, sheet: Orders }
       allow: [read_menu, place_order]
-      memory: { key: "{{ value.chat.id }}", window: 12, clear: "value.text == '/start'", forget_after: 2d }
+      memory: { key: "{{ value.chat.id }}", window: 12, clear: '{{ value.text = "/start" }}', forget_after: 2d }
       max_turns: 6
       max_tool_calls: 4
   - name: reply

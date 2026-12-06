@@ -1,3 +1,4 @@
+format: 2
 name: A morning summary of support e-mail, in Slack and a sheet
 description: >-
   Every weekday at 8:30 Chicago time, read the last day's e-mail to your support address in Gmail, have a model sum it
@@ -19,10 +20,10 @@ steps:
     retry: { attempts: 3, wait: 30s }
   # At most 60 a morning: enough for a summary, and quick.
   - name: some
-    list: { items: steps.found, limit: 60 }
+    list: { items: '{{ steps.found }}', limit: 60 }
   - name: each
     for_each:
-      items: steps.some
+      items: '{{ steps.some }}'
       steps:
         - name: mail
           gmail: { action: read_email, credential: gmail, message_id: "{{ item.id }}" }
@@ -37,10 +38,10 @@ steps:
       const lines = (steps.each || []).map(r => r.mail || {}).map(m => {
         const from = header(m, "from").replace(/<[^>]*>/, "").trim() || "someone";
         const subject = header(m, "subject") || "(no subject)";
-        return `${from} | ${subject} | ${String(m.snippet || "").slice(0, 200)}`;
+        return from + " | " + subject + " | " + String(m.snippet || "").slice(0, 200);
       });
       return { count: lines.length, text: lines.join("\n") };
-  - where: steps.lines.count > 0
+  - where: '{{ steps.lines.count > 0 }}'
   - name: summary
     ai:
       credential: model
@@ -64,8 +65,12 @@ steps:
         required: [headline, issues, urgent]
   - name: words
     set:
-      issues: "steps.summary.json.issues == null ? '' : steps.summary.json.issues.map(i, '- ' + i.issue + ' (' + string(i.count) + ')').join('\\n')"
-      urgent: "steps.summary.json.urgent == null || size(steps.summary.json.urgent) == 0 ? 'nothing' : steps.summary.json.urgent.join('; ')"
+      issues: >-
+        {{ If(steps.summary.json.issues = Blank(), "", Concat(ForAll(steps.summary.json.issues As i, ((("- " &
+        i.issue) & " (") & Text(i.count)) & ")"), Value, Char(10))) }}
+      urgent: >-
+        {{ If(Or(steps.summary.json.urgent = Blank(), Len(steps.summary.json.urgent) = 0), "nothing",
+        Concat(steps.summary.json.urgent, Value, "; ")) }}
   - name: post
     slack:
       credential: team_slack
@@ -79,7 +84,7 @@ steps:
       spreadsheet_id: your-sheet-id
       sheet: Support days
       values:
-        - "{{ string(timestamp(value.scheduled_at)).substring(0, 10) }}"
+        - "{{ Mid(Text(DateTimeValue(value.scheduled_at)), 1, 10) }}"
         - "{{ steps.lines.count }}"
         - "{{ steps.summary.json.headline }}"
         - "{{ steps.words.issues }}"

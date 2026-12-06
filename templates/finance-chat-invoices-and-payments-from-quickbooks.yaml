@@ -1,0 +1,130 @@
+format: 2
+name: Answer finance's questions about invoices and payments in a chat, from QuickBooks
+description: >-
+  A chat for your finance team, with a password. Ask about a customer - "Nordfrakt - what do they owe, and when did
+  they last pay?" - or about everyone - "which invoices are more than 60 days overdue?" - and the invoices and
+  payments are read from QuickBooks as they are now. Totals, what is overdue and by how many days, and the last
+  payment are worked out here, by currency; a model only puts the figures into words, citing the invoices by
+  number, and says so when they do not answer it. Customers' names are replaced with placeholders like [customer
+  2] before the model reads anything, and put back afterwards. Needs: a QuickBooks credential called quickbooks,
+  and an AI credential called model.
+category: Finance
+trigger:
+  chat:
+    texts:
+      title: Ask about invoices
+      welcome: Ask about a customer's invoices and payments, or about everyone's.
+      placeholder: Nordfrakt - what do they owe?
+    origins: []
+    # Set a password of your own: the chat answers from your accounts.
+    password: change-this-password
+    history: 4
+    stream: answer
+    limits: { message: 600, per_session: 30, per_address: 60 }
+# What a test runs on: a message as this trigger gives it.
+sample:
+  message: Nordfrakt - what do they owe, and when did they last pay?
+  session: c9f0f895fb98ab9159f51fd0297e236d
+  history: []
+  person: {}
+steps:
+  - name: settings
+    set:
+      # Change these to your own: how many months back to read a customer's invoices and payments.
+      months: "{{ 18 }}"
+  # The customer: before " - " or ":" when the question starts with it, or else a name written with capitals.
+  - name: asked
+    javascript: |
+      const text = String(value.message).trim();
+      const lead = text.match(/^([^:?\n]{2,60}?)\s+(-|–|:)\s+(.+)$/s);
+      const skip = new Set("What When Where Which Who Whom Why How Did Does Do Is Are Was Were Can Could Should Would Will Has Have Any Tell Give Show List Sum The A An I We Our Their They All Every Overdue Invoices Invoice Payments Payment January February March April May June July August September October November December Monday Tuesday Wednesday Thursday Friday Q1 Q2 Q3 Q4".split(" "));
+      const caps = [...text.matchAll(/\b(\p{Lu}[\p{L}\d&.'-]*(?:\s+\p{Lu}[\p{L}\d&.'-]*){0,2})/gu)].map((m) => m[1].split(/\s+/).filter((w) => !skip.has(w)).join(" ")).filter((w) => w.length > 1);
+      const name = lead ? lead[1].trim() : (caps[0] || "");
+      const since = new Date(Date.now() - steps.settings.months * 30.44 * 86400000).toISOString().slice(0, 10);
+      // The name as written, and as a QuickBooks query takes it (a quote doubled with a backslash).
+      return { shown: name, name: name.replace(/'/g, "\\'"), explicit: !!lead, question: lead ? lead[3].trim() : text, since };
+  - name: who
+    if:
+      when: "{{ Not(IsBlank(steps.asked.name)) }}"
+      then:
+        - name: customers
+          quickbooks: { action: find, credential: quickbooks, query: '{{ "select * from Customer where DisplayName like ''%" & steps.asked.name & "%'' maxresults 10" }}' }
+          retry: { attempts: 2, wait: 10s }
+  - name: customer
+    javascript: |
+      const list = ((steps.customers || {}).Customer) || [];
+      const want = steps.asked.shown.toLowerCase();
+      const c = list.find((x) => String(x.DisplayName || "").toLowerCase() === want) || list[0];
+      return c ? { id: String(c.Id), name: String(c.DisplayName) } : { id: "", name: "" };
+  # A customer named before " - " must be found; a name only guessed from capitals falls back to every customer.
+  - name: found
+    if:
+      when: "{{ And(steps.asked.explicit, IsBlank(steps.customer.id)) }}"
+      then:
+        - name: not_found
+          respond:
+            body: { text: '{{ "I could not find " & steps.asked.shown & " among the customers in QuickBooks. Write the name as QuickBooks has it, then your question." }}' }
+        - stop: {}
+  - name: read
+    if:
+      when: "{{ Not(IsBlank(steps.customer.id)) }}"
+      then:
+        - name: invoices
+          quickbooks: { action: find, credential: quickbooks, query: '{{ "select * from Invoice where CustomerRef = ''" & steps.customer.id & "'' and TxnDate >= ''" & steps.asked.since & "'' orderby TxnDate desc maxresults 1000" }}' }
+          retry: { attempts: 2, wait: 10s }
+        - name: payments
+          quickbooks: { action: find, credential: quickbooks, query: '{{ "select * from Payment where CustomerRef = ''" & steps.customer.id & "'' and TxnDate >= ''" & steps.asked.since & "'' orderby TxnDate desc maxresults 100" }}' }
+          retry: { attempts: 2, wait: 10s }
+      else:
+        - name: open_invoices
+          quickbooks: { action: find, credential: quickbooks, query: "select * from Invoice where Balance > '0' orderby DueDate maxresults 1000" }
+          retry: { attempts: 2, wait: 10s }
+  # The figures, worked out here - by currency - with each customer's name as [customer n].
+  - name: facts
+    javascript: |
+      const today = new Date().toISOString().slice(0, 10);
+      const money = (n) => (Math.round(n * 100) / 100).toFixed(2).replace(/\B(?=(\d{3})+(?!\d))/g, ",");
+      const names = new Map();
+      const tag = (ref) => { const k = String((ref || {}).value || ""); if (!names.has(k)) names.set(k, { tag: "[customer " + (names.size + 1) + "]", name: String((ref || {}).name || "") }); return names.get(k).tag; };
+      const invs = (((steps.invoices || steps.open_invoices || {}).Invoice) || []).map((i) => {
+        const due = String(i.DueDate || ""), bal = Number(i.Balance || 0);
+        return { no: String(i.DocNumber || i.Id), customer: tag(i.CustomerRef), date: String(i.TxnDate || ""), due, total: Number(i.TotalAmt || 0), balance: bal,
+          currency: ((i.CurrencyRef || {}).value) || "", late: bal > 0 && due && due < today ? Math.round((Date.parse(today) - Date.parse(due)) / 86400000) : 0 };
+      });
+      const pays = (((steps.payments || {}).Payment) || []).map((p) => ({ date: String(p.TxnDate || ""), amount: Number(p.TotalAmt || 0), currency: ((p.CurrencyRef || {}).value) || "" }));
+      const by = (list, f) => list.reduce((m, x) => (m[x.currency] = (m[x.currency] || 0) + f(x), m), {});
+      const fmt = (m) => Object.entries(m).filter(([, v]) => v).map(([c, v]) => (money(v) + " " + c).trim()).join(", ") || "0.00";
+      const open = invs.filter((i) => i.balance > 0);
+      const late = open.filter((i) => i.late > 0).sort((a, b) => b.late - a.late);
+      const lines = [
+        steps.customer.id ? "Customer: [customer 1]. Invoices since " + steps.asked.since + ": " + invs.length + "." : "All customers' open invoices: " + open.length + ".",
+        "Open balance: " + fmt(by(open, (i) => i.balance)) + ". Overdue: " + fmt(by(late, (i) => i.balance)) + " on " + late.length + " invoice" + (late.length === 1 ? "" : "s") + ".",
+        ...(pays.length ? ["Last payment: " + money(pays[0].amount) + " " + pays[0].currency + " on " + pays[0].date + ". Payments since " + steps.asked.since + ": " + fmt(by(pays, (p) => p.amount)) + "."] : steps.customer.id ? ["No payments since " + steps.asked.since + "."] : []),
+        "Invoices (number, customer, date, due, total, balance, days overdue):",
+        ...(steps.customer.id ? invs : open).slice(0, 80).map((i) => "#" + i.no + " " + i.customer + " " + i.date + " due " + i.due + " total " + money(i.total) + " " + i.currency + " balance " + money(i.balance) + (i.late ? " overdue " + i.late + " days" : "")),
+      ];
+      if (steps.customer.id) { const k = [...names.keys()][0]; if (!k) names.set(steps.customer.id, { tag: "[customer 1]", name: steps.customer.name }); }
+      return { text: lines.join("\n"), names: Object.fromEntries([...names.values()].map((n) => [n.tag, n.name])), invoices: invs.length + pays.length };
+  - name: answer
+    ai:
+      credential: model
+      system: >-
+        You answer a finance team's question using only the figures given, which are worked out already: never add,
+        subtract or estimate. Quote amounts and dates exactly as given and name invoices by number (#1042).
+        Customers are written as [customer n]: keep those as they are. If the figures do not answer it, say only:
+        The figures do not show this. [none]
+      messages: "{{ value.history }}"
+      prompt: '{{ steps.facts.text & Char(10) & Char(10) & "Question: " & steps.asked.question }}'
+      temperature: 0
+      max_tokens: 600
+    retry: { attempts: 2, wait: 10s }
+  - name: reply
+    javascript: |
+      const said = String((steps.answer || {}).text || "").trim();
+      const back = (s) => String(s).replace(/\[customer \d+\]/g, (t) => steps.facts.names[t] || t);
+      const at = new Date().toISOString().slice(0, 16).replace("T", " ");
+      const text = /\[none\]/i.test(said) || !said ? "The figures do not show this." : back(said);
+      return { text: text + "\n\nFrom QuickBooks, " + at + " UTC" + (steps.customer.id ? " - " + steps.customer.name + ": https://app.qbo.intuit.com/app/customerdetail?nameId=" + steps.customer.id : "") };
+  - name: respond
+    respond:
+      body: { text: "{{ steps.reply.text }}" }

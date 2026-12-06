@@ -11,6 +11,11 @@ on:
   schedule:
     - cron: "0 6 * * 1"
   workflow_dispatch:
+    inputs:
+      full:
+        description: Also the integration tests, in shards side by side, and the release builds (under an hour), before a release.
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -25,14 +30,67 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  check:
-    name: Format, lint, test (${{ matrix.os }})
+  # THE SAME CODE IS CHECKED ONCE (.github/scripts/same-code.sh). A pull request merges only level with main and
+  # with every check passed, as one commit holding exactly its files - so the push to main that follows was every
+  # check a second time on code already checked. On a push this job compares the commit's files with its pull
+  # request's last commit and looks for that commit's run with every job passed; found, the jobs below are not run
+  # again. On a pull request, the weekly run and a run started by hand it decides nothing: everything runs.
+  same:
+    name: The same code as a pull request already checked?
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
+    outputs:
+      carried: ${{ steps.find.outputs.carried }}
+      scope: ${{ steps.scope.outputs.scope }}
+      crates: ${{ steps.scope.outputs.crates }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          sparse-checkout: .github/scripts
+      - id: find
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: .github/scripts/same-code.sh
+      # HOW MUCH A CHANGE NEEDS (.github/scripts/what-changed.sh): documentation alone runs only the tests that read
+      # it; changes inside crates/ test those crates and the ones that depend on them; anything else runs everything.
+      - id: scope
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+          BEFORE: ${{ github.event.before }}
+        run: .github/scripts/what-changed.sh
+
+  # QUICK, SIDE BY SIDE: CI is kept fast. Integration tests are optional here and the full suite runs before a
+  # release; the parts are split by what the run history shows takes time, with no fixed time limit. One job doing
+  # all of it took 12.5 minutes of building alone - the dependencies about 40 seconds of it, this workspace's own crates the rest: 3m20s to lint,
+  # about 8 minutes for the test build. So the work is split into jobs that run side by side, each about five
+  # minutes: format and lint, and the unit tests (each crate's src/) in three parts along the crates' dependencies. The
+  # integration tests (tests/*.rs: the templates, the Raft restart drills, the clusters) and the release builds are
+  # the job `full` below, run only when started by hand with "full" ticked.
+  # AND ONLY WHAT A CHANGE CAN BREAK (.github/scripts/what-changed.sh, `same` above): documentation alone runs the
+  # tests that read it; a change inside crates/ tests those crates and the ones that depend on them, in whichever part
+  # holds them; anything else, everything.
+  #
+  # THE CACHE IS main's. A repository keeps 10 GB of caches; if every pull request saved its own, one busy pull
+  # request's would push main's out, and main and every new pull request would compile from nothing. Only main saves
+  # (cache.yml, on every push to main: a merge mostly runs no checks here); a pull request reads main's. Lint and
+  # the unit tests share it: the same key, and the same CARGO_* variables, which are part of it. The key and the
+  # variables are cache.yml's too: change one, change both.
+  lint:
+    name: Format and lint (${{ matrix.os }})
+    needs: same
+    if: ${{ !cancelled() && needs.same.outputs.carried != 'true' }}
     strategy:
       fail-fast: false
       matrix:
-        # macOS minutes cost about ten times Linux ones where minutes are billed. In a private repository a
-        # push or pull request runs Linux only; the weekly run and a run started by hand run macOS too. In a
-        # public repository every run has both, and a pull request there needs this check on macOS to merge.
+        # Linux and macOS on every run, and a pull request needs this check on both to merge. (A private fork
+        # runs Linux only on a push or pull request, to save macOS minutes; its weekly run and a run started by
+        # hand run macOS too.)
         os: >-
           ${{ fromJSON(github.event.repository.private
                        && github.event_name != 'schedule'
@@ -40,59 +98,242 @@ jobs:
                        && '["ubuntu-latest"]'
                        || '["ubuntu-latest", "macos-latest"]') }}
     runs-on: ${{ matrix.os }}
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      SCOPE: ${{ needs.same.outputs.scope }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # rustup reads rust-toolchain.toml and installs the pinned toolchain with clippy and rustfmt.
+      - run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: check
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo fmt --all --check
+      # A change to the documentation alone (what-changed.sh): the tests that read it, and no lint.
+      - name: The tests that read the documentation
+        if: env.SCOPE == 'docs'
+        run: .github/scripts/docs-tests.sh
+      - if: env.SCOPE != 'docs'
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+  unit:
+    name: Unit tests, ${{ matrix.part }} (${{ matrix.os }})
+    needs: same
+    if: ${{ !cancelled() && needs.same.outputs.carried != 'true' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: >-
+          ${{ fromJSON(github.event.repository.private
+                       && github.event_name != 'schedule'
+                       && github.event_name != 'workflow_dispatch'
+                       && '["ubuntu-latest"]'
+                       || '["ubuntu-latest", "macos-latest"]') }}
+        part: [base, flow, openduct]
+        # Along the dependencies: `openduct` needs every other crate, so it is built alone; connect, flow, studio
+        # and hostile need the base crates' libraries only, not their tests.
+        include:
+          - part: base
+            targets: --lib --bins
+            except: --exclude openduct --exclude openduct-connect --exclude openduct-flow --exclude openduct-studio --exclude openduct-hostile
+          - part: flow
+            targets: --lib --bins
+            except: --exclude openduct --exclude openduct-storage --exclude openduct-value --exclude openduct-expr --exclude openduct-raft --exclude openduct-broker --exclude openduct-registry --exclude openduct-pipeline --exclude openduct-script --exclude sensor-telemetry --exclude embedded-broker --exclude xtask
+          # openduct is the program: it has no library, only its binaries' tests.
+          - part: openduct
+            targets: --bins
+            except: --exclude openduct-storage --exclude openduct-value --exclude openduct-expr --exclude openduct-raft --exclude openduct-broker --exclude openduct-registry --exclude openduct-pipeline --exclude openduct-script --exclude sensor-telemetry --exclude embedded-broker --exclude xtask --exclude openduct-connect --exclude openduct-flow --exclude openduct-studio --exclude openduct-hostile
+    runs-on: ${{ matrix.os }}
+    # No debug info in the test build: a panic still names its file and line, and the build is smaller and quicker.
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      SCOPE: ${{ needs.same.outputs.scope }}
+      CRATES: ${{ needs.same.outputs.crates }}
+    # A documentation-only change: every step is skipped and the part passes (its tests are lint's above).
+    steps:
+      - if: env.SCOPE != 'docs'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - if: env.SCOPE != 'docs'
+        run: rustup show active-toolchain || rustup toolchain install
+      # WHAT THIS PART TESTS (affected.py --part): the packages of the part a change can break, and of its targets
+      # only the kinds they have; the whole part when the change is not inside crates/.
+      - name: This part's packages
+        if: env.SCOPE != 'docs'
+        env:
+          EXCEPT: ${{ matrix.except }}
+          TARGETS: ${{ matrix.targets }}
+        run: |
+          cargo metadata --format-version 1 --no-deps --locked > "$RUNNER_TEMP/metadata.json"
+          if [ "$SCOPE" = crates ]; then
+            # shellcheck disable=SC2086 # CRATES is a list of directories, one word each
+            SELECTION=$(python3 .github/scripts/affected.py --part "$EXCEPT" "$TARGETS" $CRATES < "$RUNNER_TEMP/metadata.json")
+          else
+            SELECTION=$(python3 .github/scripts/affected.py --part "$EXCEPT" "$TARGETS" < "$RUNNER_TEMP/metadata.json")
+          fi
+          echo "SELECTION=$SELECTION" >> "$GITHUB_ENV"
+          echo "testing: ${SELECTION:-nothing - the change reaches no package of this part}"
+      - if: env.SCOPE != 'docs' && env.SELECTION != ''
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: check
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - if: env.SCOPE != 'docs' && env.SELECTION != ''
+        uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
+        with:
+          tool: cargo-nextest@0.9.152
+      # nextest (.config/nextest.toml, profile ci): every test is its own process and the test programs run side by
+      # side, not one after another.
+      - name: Unit tests
+        if: env.SCOPE != 'docs' && env.SELECTION != ''
+        run: |
+          # shellcheck disable=SC2086 # SELECTION is several words: -p a -p b --lib --bins
+          cargo nextest run --locked --profile ci --no-tests=warn $SELECTION
+
+  # The check main requires by this name (ruleset "Protect main"): it passes when every job above passed.
+  check:
+    name: Format, lint, test (${{ matrix.os }})
+    needs: [same, lint, unit]
+    if: ${{ !cancelled() && needs.same.outputs.carried != 'true' }}
+    strategy:
+      matrix:
+        os: >-
+          ${{ fromJSON(github.event.repository.private
+                       && github.event_name != 'schedule'
+                       && github.event_name != 'workflow_dispatch'
+                       && '["ubuntu-latest"]'
+                       || '["ubuntu-latest", "macos-latest"]') }}
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          echo "format and lint: ${{ needs.lint.result }}; unit tests: ${{ needs.unit.result }}"
+          [ "${{ needs.lint.result }}" = success ] && [ "${{ needs.unit.result }}" = success ]
+
+  # THE FULL TEST, ONLY WHEN ASKED: Actions -> CI -> Run workflow, "full" ticked - before a release. Every
+  # integration test, and the release builds: too long for every pull request.
+  # SPLIT, SIDE BY SIDE: one job for all of it does not fit a job's time on a runner's two processors (the templates
+  # test alone takes most of an hour), so each shard builds the tests and runs every Nth of them (nextest's slice:i/N, round robin over every test), then
+  # its Nth of the templates (OPENDUCT_TEMPLATE_SHARD, crates/openduct/tests/templates.rs, which prints the range it
+  # checked); the release builds are a job of their own. N is the matrix's size, so no test and no template is left
+  # out or run twice: add a shard to the list and every share shrinks.
+  full:
+    name: Integration tests, shard ${{ matrix.shard }} of ${{ strategy.job-total }}
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.full }}
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
     # Line tables only in the test build: a panic still names its file and line, and the build fits the disk below.
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      SHARD: ${{ matrix.shard }}/${{ strategy.job-total }}
+      # The templates test, run on its own after the others: each shard checks its share of the templates.
+      TEMPLATES: binary_id(openduct::templates) & test(=every_template_runs_on_its_own_sample_and_names_only_fields_it_has)
+      # Steps on this machine's own Python and Node.js: this machine has both (below), so their tests must run here,
+      # not pass over themselves as they do on a machine without them.
+      OPENDUCT_TEST_INTERPRETERS: required
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       # The test build of this workspace outgrew the free disk of GitHub's Linux machines (about 14 GB): the linker
       # died writing a test binary ("Bus error"). Toolchains this job never uses are removed first.
       - name: Room on the disk
-        if: runner.os == 'Linux'
         run: |
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
           df -h /
-      # rustup reads rust-toolchain.toml and installs the pinned toolchain with clippy and rustfmt.
+      # GitHub's Linux machines have Python with venv (a Python step's packages go in an environment made with it),
+      # Node.js and npm: said here, so a machine without them fails at the start and not in a test.
+      - name: Python with venv, and Node.js
+        run: |
+          python3 -m venv "$RUNNER_TEMP/venv-works" && rm -rf "$RUNNER_TEMP/venv-works"
+          python3 --version && node --version && npm --version
       - run: rustup show active-toolchain || rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - run: cargo fmt --all --check
-      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+        with:
+          key: full
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
+        with:
+          tool: cargo-nextest@0.9.152
       # Each broker of a multi-broker test logs at info into OPENDUCT_TEST_LOG_DIR (crates/openduct/tests/cluster.rs),
-      # kept when a test fails: a drill that fails only on a loaded runner can then be read, not guessed (2026-11-24,
-      # the schema registry drill failed twice here and never on a laptop).
-      - run: mkdir -p "$OPENDUCT_TEST_LOG_DIR" && cargo test --workspace --locked
+      # kept when a test fails: a drill that fails only on a loaded runner can then be read, not guessed.
+      # nextest (.config/nextest.toml, profile ci): the test programs run side by side, and a cluster drill that fails
+      # is tried again on its own.
+      - name: This shard's tests
+        run: |
+          mkdir -p "$OPENDUCT_TEST_LOG_DIR"
+          cargo nextest run --locked --profile ci --workspace --partition "slice:$SHARD" -E "not ($TEMPLATES)"
         env:
           OPENDUCT_TEST_LOG_DIR: ${{ runner.temp }}/broker-logs
-      - if: failure()
+      # The same build: nothing is compiled again. Its output shown as it runs - the range of templates it checked.
+      - name: This shard's templates
+        if: ${{ !cancelled() }}
+        run: OPENDUCT_TEMPLATE_SHARD="$SHARD" cargo nextest run --locked --profile ci --workspace --no-capture -E "$TEMPLATES"
+      - name: Doc tests
+        if: ${{ !cancelled() && matrix.shard == 1 }}
+        run: cargo test --locked --doc --workspace
+      # Kept whether the tests passed or not: a drill that passed only when tried again has its first try's logs here.
+      - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: broker-logs-${{ matrix.os }}
+          name: broker-logs-${{ matrix.shard }}
           path: ${{ runner.temp }}/broker-logs
           retention-days: 7
           if-no-files-found: ignore
           # The logs are named after each cluster's temporary directory, which starts with a dot.
           include-hidden-files: true
+      - name: Disk left
+        if: always()
+        run: df -h /
+
+  release:
+    name: Release builds
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.full }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Room on the disk
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          df -h /
+      - run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: release
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo build --release --locked -p openduct && ls -l target/release/openduct
       # openduct links no part of the Python interpreter: Python steps run in openduct-python.
       - run: "! cargo tree --locked -p openduct -e normal --prefix none | grep -E '^(rustpython|malachite)'"
       - run: cargo build --release --locked -p openduct-script --bin openduct-python && ls -l target/release/openduct-python
       - run: cargo build --release --locked -p openduct --no-default-features && ls -l target/release/openduct
       - name: Disk left
-        if: always() && runner.os == 'Linux'
+        if: always()
         run: df -h /
 
   cross:
     name: Builds for ${{ matrix.target }}
+    needs: same
+    if: ${{ !cancelled() && needs.same.outputs.carried != 'true' }}
     strategy:
       fail-fast: false
       matrix:
         target: [aarch64-unknown-linux-gnu, armv7-unknown-linux-gnueabihf, x86_64-unknown-linux-musl]
     runs-on: ubuntu-latest
+    # A DOCUMENTATION-ONLY CHANGE: the job starts and each step is skipped, so it passes under its required name. A
+    # matrix job skipped whole reports as "Builds for ${{ matrix.target }}", a name no required check has,
+    # and the pull request would wait for these three forever.
+    env:
+      DOCS: ${{ needs.same.outputs.scope == 'docs' }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - run: rustup target add ${{ matrix.target }}
+      - if: env.DOCS != 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - if: env.DOCS != 'true'
+        run: rustup target add ${{ matrix.target }}
       # The TLS library (ring) compiles C and assembly for its target, so each target needs its C compiler.
       - name: C compiler for ${{ matrix.target }}
+        if: env.DOCS != 'true'
         run: |
           sudo apt-get update -qq
           case "${{ matrix.target }}" in
@@ -103,16 +344,21 @@ jobs:
               echo "CC_x86_64_unknown_linux_musl=musl-gcc" >> "$GITHUB_ENV"
               ;;
           esac
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - if: env.DOCS != 'true'
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: ${{ matrix.target }}
-      - run: cargo check --locked --release --target ${{ matrix.target }} -p openduct
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - if: env.DOCS != 'true'
+        run: cargo check --locked --release --target ${{ matrix.target }} -p openduct
 
   # The released Linux programs, built as the release builds them (against glibc 2.28), and run on the oldest
   # systems they promise: Debian 10 (glibc 2.28), and Ubuntu 20.04 and 22.04, which NVIDIA Jetson's JetPack 5 and 6
   # are built on - a JavaScript and a Python step included, in their own processes.
   older-linux:
     name: Runs on older Linux (${{ matrix.target }})
+    needs: same
+    if: ${{ !cancelled() && needs.same.outputs.carried != 'true' }}
     strategy:
       fail-fast: false
       matrix:
@@ -120,16 +366,25 @@ jobs:
           - { target: x86_64-unknown-linux-gnu, os: ubuntu-latest }
           - { target: aarch64-unknown-linux-gnu, os: ubuntu-24.04-arm }
     runs-on: ${{ matrix.os }}
+    # A documentation-only change: every step skipped, the job passes under its required name (as in cross).
+    env:
+      DOCS: ${{ needs.same.outputs.scope == 'docs' }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - run: rustup show active-toolchain || rustup toolchain install
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - if: env.DOCS != 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - if: env.DOCS != 'true'
+        run: rustup show active-toolchain || rustup toolchain install
+      - if: env.DOCS != 'true'
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: older-linux-${{ matrix.target }}
-      - uses: ./.github/actions/linux-programs
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - if: env.DOCS != 'true'
+        uses: ./.github/actions/linux-programs
         with:
           target: ${{ matrix.target }}
       - name: Debian 10, Ubuntu 20.04 and Ubuntu 22.04
+        if: env.DOCS != 'true'
         env:
           PROGRAMS: target/${{ matrix.target }}/release
         run: |
@@ -160,6 +415,8 @@ jobs:
   # The studio's page: its types, its tests, its build (built into the program from ui/dist).
   studio-page:
     name: The studio's page
+    needs: same
+    if: ${{ !cancelled() && needs.same.outputs.carried != 'true' && needs.same.outputs.scope != 'docs' }}
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -176,6 +433,8 @@ jobs:
   # processes on Linux (where they also give up file and network access).
   image:
     name: The container image
+    needs: same
+    if: ${{ !cancelled() && needs.same.outputs.carried != 'true' && needs.same.outputs.scope != 'docs' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -211,7 +470,8 @@ jobs:
   # deploy/compose started with the image: the studio answers, with tiered storage on (its bucket made at start).
   compose:
     name: Docker Compose
-    needs: image
+    needs: [same, image]
+    if: ${{ !cancelled() && needs.same.outputs.carried != 'true' && needs.image.result == 'success' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -238,6 +498,8 @@ jobs:
   # deploy/opentofu/local: its providers found and its configuration valid (OpenTofu checked against its checksums).
   opentofu:
     name: The OpenTofu setup
+    needs: same
+    if: ${{ !cancelled() && needs.same.outputs.carried != 'true' && needs.same.outputs.scope != 'docs' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -254,7 +516,8 @@ jobs:
   # deploy/kubernetes/openduct.yaml on a cluster made for the test: three nodes form one OpenDuct.
   kubernetes:
     name: Kubernetes
-    needs: image
+    needs: [same, image]
+    if: ${{ !cancelled() && needs.same.outputs.carried != 'true' && needs.image.result == 'success' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -272,7 +535,7 @@ jobs:
       - name: Three nodes
         run: |
           kubectl create secret generic openduct-cluster --from-literal=secret="$(openssl rand -hex 32)"
-          # One kind node on GitHub's 2-CPU Linux machine (a private repository's): kind's own pods ask for about one
+          # One kind node on GitHub's 2-CPU Linux machine (the smallest GitHub gives): kind's own pods ask for about one
           # CPU, so three brokers asking 500m each do not fit and the third waits Pending. The brokers' CPU request is
           # halved here; nothing else in the manifest changes.
           sed -e 's|image: openduct:local.*|image: openduct:ci|' -e 's|cpu: 500m|cpu: 250m|' deploy/kubernetes/openduct.yaml | kubectl apply -f -
@@ -290,6 +553,8 @@ jobs:
   # is built into OpenDuct. A finding prints the input that caused it.
   fuzz:
     name: Fuzzing
+    needs: same
+    if: ${{ !cancelled() && needs.same.outputs.carried != 'true' && needs.same.outputs.scope != 'docs' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -298,6 +563,7 @@ jobs:
         with:
           workspaces: fuzz
           key: fuzz
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo +nightly install cargo-fuzz --version 0.13.2 --locked
       - name: Each target for 30 seconds
         working-directory: fuzz
@@ -310,10 +576,12 @@ jobs:
 
   deny:
     name: Licences and advisories
+    needs: same
+    if: ${{ !cancelled() && needs.same.outputs.carried != 'true' && needs.same.outputs.scope != 'docs' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: EmbarkStudios/cargo-deny-action@3c6349835b2b7b196a839186cb8b78e02f7b5f25 # v2.1.1
+      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
         with:
           command: check
 

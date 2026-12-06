@@ -1,0 +1,78 @@
+format: 2
+name: Put a first look at Sentry's errors and recent releases on each new PagerDuty incident
+description: >-
+  When a PagerDuty incident opens, the responder should not have to start from nothing. Sentry is asked for the
+  unresolved errors seen in the last hour in the service's project, most frequent first, and for the releases of the
+  last day; a model writes a short first look - what is failing, since when, how many users, and whether it started
+  after a release - and it is added as a note on the incident, with links. It is a starting point, said as such: the
+  responder still checks. Needs: a PagerDuty credential called pagerduty, a Sentry credential called sentry, an AI
+  credential called model, and a data table called services (columns service - the PagerDuty service's name - and
+  project - the Sentry project's slug).
+category: Engineering
+trigger:
+  pagerduty: { when: new_incident, credential: pagerduty }
+# What a test runs on: an incident as the trigger gives it.
+sample:
+  id: PINC204
+  incident_number: 204
+  title: "High error rate on checkout-api"
+  urgency: high
+  created_at: "2026-12-03T15:42:10Z"
+  service: { id: PSVC12, summary: checkout-api }
+  html_url: "https://example.pagerduty.com/incidents/PINC204"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: Sentry's organization slug, and the email the note is from (a PagerDuty user's).
+      organization: '{{ "example" }}'
+      note_from: '{{ "oncall-bot@example.com" }}'
+  - name: mapping
+    table: { name: services, action: get, where: { service: "{{ service.summary }}" }, limit: 1 }
+  - name: errors
+    sentry:
+      action: list_issues
+      credential: sentry
+      organization_id_or_slug: "{{ steps.settings.organization }}"
+      query: >-
+        {{ "is:unresolved lastSeen:-1h" & If(CountRows(steps.mapping) = 0, "", " project:" & First(steps.mapping).project) }}
+      sort: freq
+      stats_period: 24h
+      limit: 10
+    retry: { attempts: 3, wait: 20s }
+  - name: releases
+    sentry: { action: list_releases, credential: sentry, organization_id_or_slug: "{{ steps.settings.organization }}", per_page: 10 }
+    retry: { attempts: 3, wait: 20s }
+  - name: facts
+    set:
+      errors: >-
+        {{ Concat(FirstN(Coalesce(steps.errors, []), 10),
+           "- " & shortId & " " & title & " (" & Coalesce(culprit, "") & "): " & Coalesce(count, "?") & " events, " &
+           Coalesce(userCount, "?") & " users, first seen " & Coalesce(firstSeen, "?") & ", last " & Coalesce(lastSeen, "?") & " " & Coalesce(permalink, ""),
+           Char(10)) }}
+      releases: >-
+        {{ Concat(Filter(Coalesce(steps.releases, []), diff_time(created_at, Coalesce(dateCreated, "1970-01-01T00:00:00Z"), "hours") <= 24),
+           "- " & Coalesce(version, ref, "?") & " made " & Coalesce(dateCreated, "?") & If(IsBlank(dateReleased), "", ", released " & dateReleased),
+           Char(10)) }}
+  - name: look
+    ai:
+      credential: model
+      system: >-
+        You help an on-call engineer in the first minutes of an incident. From the errors and releases given, write at
+        most eight short lines: what is failing and where, since when, how many users, whether it began after a release
+        (name it), and the first two things to check. Use only what is given; say plainly when something is unknown.
+      prompt: >-
+        {{ "Incident #" & incident_number & ": " & title & " (service " & service.summary & ", opened " & created_at & ")" & Char(10) & Char(10) &
+        "Sentry errors seen in the last hour:" & Char(10) & If(IsBlank(steps.facts.errors), "none", steps.facts.errors) & Char(10) & Char(10) &
+        "Releases in the last day:" & Char(10) & If(IsBlank(steps.facts.releases), "none", steps.facts.releases) }}
+      max_tokens: 500
+    retry: { attempts: 2, wait: 15s }
+  - name: note
+    pagerduty:
+      action: add_incident_note
+      credential: pagerduty
+      id: "{{ id }}"
+      from: "{{ steps.settings.note_from }}"
+      content: >-
+        {{ "First look (made from Sentry by a model - check it):" & Char(10) & steps.look.text & Char(10) & Char(10) &
+        "Top errors:" & Char(10) & If(IsBlank(steps.facts.errors), "none in the last hour", steps.facts.errors) }}
+    retry: { attempts: 3, wait: 15s }

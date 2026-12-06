@@ -1,3 +1,4 @@
+format: 2
 name: Weather warnings for today's jobs on site
 description: >-
   Each weekday at 6:00, Denver time, read today's jobs from the Jobs sheet of your Google Sheets spreadsheet, ask the
@@ -13,7 +14,7 @@ sample:
   scheduled_at: '2026-11-30T13:00:00Z'
 steps:
   - name: today
-    datetime: { value: value.scheduled_at, timezone: America/Denver }
+    datetime: { value: '{{ value.scheduled_at }}', timezone: America/Denver }
   - name: sheet
     google_sheets:
       action: read_rows
@@ -32,15 +33,15 @@ steps:
                        lat: Number(at(r, "latitude")), lon: Number(at(r, "longitude")) }))
         .filter((j) => j.job && !isNaN(j.lat) && !isNaN(j.lon));
       return { jobs };
-  - where: size(steps.jobs.jobs) > 0
+  - where: '{{ Len(steps.jobs.jobs) > 0 }}'
   - name: each
     for_each:
-      items: steps.jobs.jobs
+      items: '{{ steps.jobs.jobs }}'
       steps:
         - name: alerts
           http:
             url: https://api.weather.gov/alerts/active
-            query: { point: "{{ string(item.lat) }},{{ string(item.lon) }}" }
+            query: { point: "{{ Text(item.lat) }},{{ Text(item.lon) }}" }
             # The Weather Service asks every program to say who it is and how to reach its owner.
             headers: { User-Agent: "(field-jobs-weather, dispatch@example.com)", Accept: application/geo+json }
             timeout: 20s
@@ -57,12 +58,12 @@ steps:
           .map((f) => f.properties)
           .filter((p) => p && ["Extreme", "Severe", "Moderate"].includes(p.severity));
         const note = found.length ? " - WARNING: " + found.map((p) => p.event).join(", ") : "";
-        lines.push(`${j.job} (${j.crew}), ${j.address}${note}`);
-        if (found.length) warned.push(`${j.job} (${j.crew}): ${found.map((p) => p.headline).join("; ")}`);
+        lines.push(j.job + " (" + j.crew + "), " + j.address + note);
+        if (found.length) warned.push(j.job + " (" + j.crew + "): " + found.map((p) => p.headline).join("; "));
       });
       const n = steps.jobs.jobs.length;
-      const subject = `${n} job${n === 1 ? "" : "s"} today` +
-        (warned.length ? ` - ${warned.length} with a weather warning` : ", no weather warnings");
+      const subject = n + " job" + (n === 1 ? "" : "s") + " today" +
+        (warned.length ? " - " + warned.length + " with a weather warning" : ", no weather warnings");
       return { text: lines.join("\n"), warned, subject };
   - name: dispatcher
     email:
@@ -72,9 +73,9 @@ steps:
       text: "Jobs for {{ steps.today.date }}:\n\n{{ steps.report.text }}\n\nWarnings from the National Weather Service, weather.gov."
   - name: crews
     if:
-      when: size(steps.report.warned) > 0
+      when: '{{ Len(steps.report.warned) > 0 }}'
       then:
         - slack:
             credential: slack
             channel: "#crews"
-            text: "Weather warnings at today's sites - check with dispatch before you leave:\n{{ steps.report.warned.join('\\n') }}"
+            text: "Weather warnings at today's sites - check with dispatch before you leave:\n{{ Concat(steps.report.warned, Value, Char(10)) }}"

@@ -105,6 +105,14 @@ pub(crate) fn write_markdown(page: &Page, id: usize, hidden: &[bool], base: &Bas
     write::write(page, &[id], hidden, base, true)
 }
 
+/// HTML that came from no page (an e-mail's, a field's) written as Markdown: what a reader sees of it - no scripts,
+/// styles or hidden parts - its links kept as they are written.
+pub(crate) fn html_to_markdown(html: &str) -> String {
+    let page = Page::parse(html, false);
+    let body = page.first("body").unwrap_or(0);
+    write::write(&page, &[body], &read::never(&page), &Base::none(), true)
+}
+
 /// A page's bytes as text, in its character set.
 pub(crate) fn decode(bytes: &[u8], content_type: &str) -> String {
     meta::decode(bytes, content_type)

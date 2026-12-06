@@ -1,3 +1,4 @@
+format: 2
 name: A daily page speed check, explained on Telegram
 description: >-
   Every morning at 7:00 London time, measure your key pages on a phone with Google's PageSpeed Insights, keep each
@@ -14,10 +15,12 @@ steps:
   - name: pages
     set:
       # Your key pages: the home page, a product, the checkout.
-      list: "['https://www.example.com/', 'https://www.example.com/products/canvas-tote', 'https://www.example.com/cart']"
+      list: >-
+        {{ ["https://www.example.com/", "https://www.example.com/products/canvas-tote",
+        "https://www.example.com/cart"] }}
   - name: measured
     for_each:
-      items: steps.pages.list
+      items: '{{ steps.pages.list }}'
       steps:
         - name: psi
           http:
@@ -50,7 +53,7 @@ steps:
           .filter(a => a && a.details && a.details.type === "opportunity" && a.details.overallSavingsMs > 100)
           .sort((a, b) => b.details.overallSavingsMs - a.details.overallSavingsMs)
           .slice(0, 3)
-          .map(a => `${a.title} (about ${(a.details.overallSavingsMs / 1000).toFixed(1)} s)`);
+          .map(a => a.title + " (about " + (a.details.overallSavingsMs / 1000).toFixed(1) + " s)");
         return {
           url, score: perf == null ? null : Math.round(perf * 100),
           lcp: ms("largest-contentful-paint") == null ? null : Math.round(ms("largest-contentful-paint") / 100) / 10,
@@ -58,15 +61,15 @@ steps:
         };
       });
       const measured = pages.filter(p => p.score != null).sort((a, b) => a.score - b.score);
-      const lines = pages.map(p => `${p.score == null ? "not measured" : p.score + "/100"}  ${p.url}` +
-        (p.lcp == null ? "" : `  (largest paint ${p.lcp} s)`));
+      const lines = pages.map(p => (p.score == null ? "not measured" : p.score + "/100") + "  " + p.url +
+        (p.lcp == null ? "" : "  (largest paint " + p.lcp + " s)"));
       return {
         day, lines: lines.join("\n"), worst: measured[0] || null,
         rows: pages.map(p => [day, p.url, p.score == null ? "" : p.score, p.lcp == null ? "" : p.lcp, p.cls == null ? "" : p.cls, p.tbt == null ? "" : p.tbt]),
       };
   - name: log
     for_each:
-      items: steps.scores.rows
+      items: '{{ steps.scores.rows }}'
       steps:
         - name: row
           google_sheets:
@@ -78,7 +81,7 @@ steps:
           retry: { attempts: 3, wait: 30s }
   - name: explain
     if:
-      when: steps.scores.worst != null && steps.scores.worst.score < 90
+      when: '{{ And(steps.scores.worst <> Blank(), steps.scores.worst.score < 90) }}'
       then:
         - name: advice
           ai:
@@ -89,7 +92,7 @@ steps:
             prompt: >-
               The slowest page: {{ steps.scores.worst.url }}, score {{ steps.scores.worst.score }}/100, largest paint
               {{ steps.scores.worst.lcp }} s, layout shift {{ steps.scores.worst.cls }}, blocking time {{ steps.scores.worst.tbt }} ms.
-              Its biggest savings: {{ steps.scores.worst.savings.join('; ') }}
+              Its biggest savings: {{ Concat(steps.scores.worst.savings, Value, "; ") }}
             max_tokens: 400
         - name: tell
           telegram:

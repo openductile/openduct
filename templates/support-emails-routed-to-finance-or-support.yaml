@@ -1,0 +1,58 @@
+format: 2
+name: Send each email to finance or support by what it is about
+description: >-
+  Each new email to your shared inbox goes to the team it is for, by words a person would use: invoices, payments,
+  remittances and statements go to finance in Slack with the sender and a link to the email; everything else about an
+  order or a problem becomes a Zendesk ticket for support, with the sender as the requester. Newsletters and
+  automatic replies are left alone. The rules are in one formula you can read and change. Nothing is sent to a model.
+  Needs: a Gmail sign-in called gmail (gmail.readonly), a Slack credential called slack, and a Zendesk credential
+  called zendesk.
+category: Support
+trigger:
+  gmail: { when: new_email, credential: gmail, q: "in:inbox -from:me -category:promotions", every: 5m }
+# What a test runs on: an email as this trigger gives it.
+sample:
+  id: 18c4b1c2d3e4f5a6
+  thread_id: 18c4b1c2d3e4f5a6
+  from: Hillside Office Supply <billing@hillside-supply.example>
+  to: hello@example.com
+  subject: "Remittance advice: invoice 58213 paid"
+  date: "Thu, 3 Dec 2026 08:40:00 +0000"
+  snippet: We have paid invoice 58213 today by bank transfer. The remittance advice is attached.
+  labels: [INBOX, UNREAD]
+steps:
+  - name: route
+    set:
+      to: >-
+        {{ If(IsMatch(Lower(subject & " " & snippet), ".*(unsubscribe|out of office|automatic reply|auto-reply|newsletter).*"), "none",
+        If(IsMatch(Lower(subject & " " & snippet), ".*(invoice|payment|paid|remittance|statement|credit note|refund due|overdue|bank details).*"), "finance",
+        "support")) }}
+      sender: '{{ Trim(Coalesce(regex_extract(from, "<([^>]+)>", 1), from)) }}'
+      sender_name: '{{ Trim(Substitute(Coalesce(regex_extract(from, "^([^<]+)<", 1), ""), Char(34), "")) }}'
+      link: '{{ "https://mail.google.com/mail/u/0/#inbox/" & thread_id }}'
+  - name: sent
+    switch:
+      cases:
+        - label: finance
+          when: '{{ steps.route.to = "finance" }}'
+          steps:
+            - name: to_finance
+              slack:
+                action: send
+                credential: slack
+                channel: "#finance"
+                text: '{{ ":receipt: *" & subject & "* from " & from & Char(10) & "> " & snippet & Char(10) & steps.route.link }}'
+              retry: { attempts: 3, wait: 10s }
+        - label: support
+          when: '{{ steps.route.to = "support" }}'
+          steps:
+            - name: to_support
+              zendesk:
+                action: open_ticket
+                credential: zendesk
+                subject: "{{ subject }}"
+                text: '{{ snippet & Char(10) & Char(10) & "From the shared inbox: " & steps.route.link }}'
+                requester_email: "{{ steps.route.sender }}"
+                requester_name: '{{ If(IsBlank(steps.route.sender_name), steps.route.sender, steps.route.sender_name) }}'
+                tags: '{{ ["from-email"] }}'
+              retry: { attempts: 3, wait: 30s }

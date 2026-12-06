@@ -1,0 +1,106 @@
+format: 2
+name: Ask in a chat what was decided in past meetings, answered from Fireflies with the meeting
+description: >-
+  A chat for your team, on a page of its own with a password. Ask "what did we decide about the spring catalogue?"
+  and the last three months of meetings Fireflies transcribed are looked through - their titles, keywords and
+  notes - and the closest few read. A model gives the decisions that answer the question, each with the meeting it
+  came from: its title, date and a link to the transcript. It says so when no meeting decided it. People's names and
+  email addresses are taken out of the notes before the model reads them. Needs: a bearer credential called
+  fireflies (a Fireflies API key), and an AI credential called model.
+category: Productivity
+trigger:
+  chat:
+    texts:
+      title: Meeting decisions
+      welcome: Ask what was decided in a meeting - about a project, a customer or a date.
+      placeholder: What did we decide about...
+    origins: []
+    # Set a password of your own: the chat answers from your meetings.
+    password: change-this-password
+    history: 4
+    stream: answer
+    limits: { message: 1000, per_session: 20, per_address: 40 }
+# What a test runs on: a message as this trigger gives it.
+sample:
+  message: What did we decide about the spring catalogue's print deadline?
+  session: 1679091c5a880faf6fb5e6087eb1b2dc
+  history: []
+  person: {}
+steps:
+  - name: settings
+    set:
+      # Change these to your own: how far back to look, in days, and how many meetings a question reads.
+      days: "{{ 90 }}"
+      meetings: "{{ 5 }}"
+  - name: listed
+    http:
+      method: POST
+      url: https://api.fireflies.ai/graphql
+      credential: fireflies
+      json:
+        query: >-
+          query Recent($from: DateTime, $limit: Int) { transcripts(fromDate: $from, limit: $limit) { id title dateString
+          transcript_url meeting_attendees { email name } summary { overview keywords shorthand_bullet action_items } } }
+        variables: { from: '{{ format_time(add_time(Now(), -steps.settings.days, "days"), "%Y-%m-%dT00:00:00.000Z") }}', limit: 50 }
+      fail_on_status: true
+      sample:
+        data:
+          transcripts:
+            - id: ASxwZxCstx
+              title: Spring catalogue planning
+              dateString: "2026-12-03T14:00:00.000Z"
+              transcript_url: https://app.fireflies.ai/view/ASxwZxCstx
+              meeting_attendees: [{ email: ines@harbourhome.example, name: Ines Duarte }, { email: tom@harbourhome.example, name: Tom Reyes }]
+              summary:
+                overview: Ines and Tom agreed to cut the spring catalogue to 48 pages and move the print deadline to 20 February.
+                keywords: [catalogue, print deadline, linen]
+                shorthand_bullet: "Catalogue: 48 pages. Print deadline moved to 20 February. Linen shoot in January."
+                action_items: "**Tom Reyes** Book the photographer"
+            - id: BTyuQ9pLm2
+              title: Weekly sales sync
+              dateString: "2026-11-28T09:00:00.000Z"
+              transcript_url: https://app.fireflies.ai/view/BTyuQ9pLm2
+              meeting_attendees: [{ email: mia@harbourhome.example, name: Mia Chen }]
+              summary: { overview: Pipeline review., keywords: [pipeline], shorthand_bullet: "", action_items: "" }
+    retry: { attempts: 2, wait: 20s }
+  # The meetings sharing most words with the question, their notes with people's names and addresses taken out.
+  - name: closest
+    javascript: |
+      const stem = (w) => w.slice(0, 5);
+      const stop = new Set("a an and are as at be by can do does for from has have how i if in is it its my of on or the to we what when where which who will with you your me am our any there this that did decide decided decision about meeting".split(" "));
+      const words = (t) => new Set(String(t || "").toLowerCase().split(/[^\p{L}\p{N}]+/u).filter((w) => w.length > 2 && !stop.has(w)).map(stem));
+      const q = words(value.message);
+      const list = ((((steps.listed || {}).body || {}).data || {}).transcripts || []);
+      const esc = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      return list.map((t) => {
+        const s = t.summary || {};
+        let notes = [s.overview, (s.keywords || []).join(", "), s.shorthand_bullet, s.action_items].filter(Boolean).join("\n");
+        for (const a of t.meeting_attendees || []) for (const n of [a.name, String(a.name || "").split(/\s+/)[0]].filter((x) => x && x.length > 1))
+          notes = notes.replace(new RegExp("\\b" + esc(n) + "\\b", "gi"), "[person]");
+        notes = notes.replace(/[\w.+-]+@[\w-]+(\.[\w-]+)+/g, "[email]").replace(/\*\*\[person\]\*\*/g, "[person]:").slice(0, 2500);
+        return { title: String(t.title || ""), date: String(t.dateString || "").slice(0, 10), url: t.transcript_url || "", notes,
+          score: [...words(t.title + " " + notes)].filter((w) => q.has(w)).length };
+      }).filter((m) => m.score > 0).sort((a, b) => b.score - a.score).slice(0, steps.settings.meetings).map((m, i) => ({ n: i + 1, ...m }));
+  - name: answer
+    ai:
+      credential: model
+      system: >-
+        You say what was decided in past meetings, using only the meeting notes given, numbered. Give the decisions
+        that answer the question as short points, each ending with the meeting's number in brackets, like [2]; if
+        meetings decided differently over time, give the latest and say it changed. If no meeting decided it, say
+        only: No meeting I can see decided this. [none]
+      messages: "{{ value.history }}"
+      prompt: '{{ If(CountRows(steps.closest) = 0, "(No meeting matched.)", Concat(steps.closest, "Meeting " & n & ": " & title & ", " & date & Char(10) & notes, Char(10) & Char(10))) & Char(10) & Char(10) & "Question: " & value.message }}'
+      temperature: 0
+      max_tokens: 600
+    retry: { attempts: 2, wait: 10s }
+  - name: reply
+    javascript: |
+      const said = String((steps.answer || {}).text || "").trim();
+      if (/\[none\]/i.test(said) || !(steps.closest || []).length) return { text: "No meeting I can see decided this." };
+      const used = [...new Set([...said.matchAll(/\[(\d+)\]/g)].map((m) => Number(m[1])))];
+      const links = steps.closest.filter((m) => used.includes(m.n)).map((m) => "[" + m.n + "] " + m.title + ", " + m.date + (m.url ? ": " + m.url : ""));
+      return { text: said + (links.length ? "\n\n" + links.join("\n") : "") };
+  - name: respond
+    respond:
+      body: { text: "{{ steps.reply.text }}" }

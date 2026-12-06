@@ -1,0 +1,100 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Formbricks: written by hand from its API documentation (https://formbricks.com/docs/api-reference/rest-api, read
+# 2026-12-04): the x-api-key header (api-reference/generate-key); the v1 Management API, "the stable API": GET
+# /api/v1/management/surveys, /surveys/{surveyId}, /responses (surveyId, limit, skip) and /responses/{responseId},
+# answers {data}; the v2 webhooks (api-v2-reference/management-api--webhooks: POST /api/v2/management/webhooks with
+# name, url, source, workspaceId, triggers, surveyIds; DELETE /management/webhooks/{id}); the deliveries
+# (platform webhooks page: {event, webhookId, data: the response, with data and dataByQuestionCode}); refusals
+# {code, message, details} (apps/web/app/lib/api/response.ts in formbricks/formbricks, read the same day).
+format: 2
+app: formbricks
+name: Formbricks
+category: forms
+description: "Formbricks surveys, on its cloud or your own server: surveys listed and read, their responses listed and read, and a run for each response created, changed or finished."
+docs: https://formbricks.com/docs/api-reference/rest-api
+hosts: [app.formbricks.com]
+base_url: https://app.formbricks.com
+# A Formbricks of your own, given in the credential, takes the place of app.formbricks.com.
+base_url_field: address
+sign_in:
+  - id: formbricks
+    label: An API key
+    fields:
+      - { name: api_key, label: "An API key (Organization settings → API Keys), with read access to the workspace (write, for the trigger)", secret: true }
+      - { name: address, label: "Your own Formbricks' address, such as https://forms.example.com (app.formbricks.com when empty)", optional: true }
+    headers: { x-api-key: "{{ credential.api_key }}" }
+# Formbricks refuses with {code, message, details}.
+error: "status >= 400 && type(value) == map && has(value.message) ? value.message : null"
+actions:
+  list_surveys:
+    label: List surveys
+    description: "Every survey the key can reach, each with its id, name, type (link or app), status (draft, inProgress, paused, completed), questions and workspace."
+    method: GET
+    path: /api/v1/management/surveys
+    items: value.data
+    output: &survey { id: text, name: text, type: text, status: text, questions: list, hiddenFields: record, workspaceId: text, createdAt: text, updatedAt: text }
+  get_survey:
+    label: Get a survey
+    description: "One survey with its questions - each with its id, type, headline and choices - for reading a response's answers."
+    method: GET
+    path: "/api/v1/management/surveys/{{ input.survey_id }}"
+    inputs:
+      - &survey_id { name: survey_id, label: "The survey's id (in its address)", required: true }
+    result: value.data
+    output: *survey
+  list_responses:
+    label: List a survey's responses
+    description: "The responses to one survey, newest first, each with its answers (by question id), whether it is finished, its meta (country, address, device) and tags; up to 1,000."
+    method: GET
+    path: /api/v1/management/responses
+    inputs:
+      - *survey_id
+    query: { surveyId: "{{ input.survey_id }}", limit: "100" }
+    items: value.data
+    next: "size(value.data) < 100 ? null : {'skip': string((page == null ? 0 : int(page.skip)) + 100)}"
+    max_pages: 10
+    output: &response { id: text, surveyId: text, finished: boolean, data: record, meta: record, tags: list, language: text, contact: record, contactAttributes: record, createdAt: text, updatedAt: text }
+  get_response:
+    label: Get a response
+    description: "One response by its id, with its answers by question id."
+    method: GET
+    path: "/api/v1/management/responses/{{ input.response_id }}"
+    inputs:
+      - { name: response_id, label: "The response's id", required: true }
+    result: value.data
+    output: *response
+triggers:
+  response:
+    label: A survey response
+    description: >-
+      Each response to the workspace's surveys, or to the surveys named, by default once finished (responseFinished);
+      responseCreated and responseUpdated when named. A run gets event and data: the response, with its answers by
+      question id (data) and by question code (dataByQuestionCode), finished, meta and the survey's title. Turning
+      the workflow on adds a webhook to the workspace, and turning it off removes it.
+    inputs:
+      - { name: workspace_id, label: "The workspace's id (in Formbricks' address after /workspaces/)", required: true }
+      - { name: survey_ids, label: "Only these surveys (their ids, separated by commas); every survey when empty" }
+      - { name: events, label: "Which, separated by commas: responseFinished, responseCreated, responseUpdated", description: "responseFinished when empty" }
+    webhook:
+      # Formbricks signs with Standard Webhooks (webhook-id in the signed text, a whsec_ key), which is not checked
+      # here: the webhook's address carries a token of the workflow's own (?token=), which must match.
+      signature: { algorithm: body_token, token: "has(query.token) ? query.token : ''" }
+      secret: webhook_secret
+      id: "value.event + ':' + value.data.id + ':' + value.data.updatedAt"
+      only: "value.event in (input.events == null ? ['responseFinished'] : input.events.split(',').map(e, e.trim()))"
+      register:
+        - method: POST
+          path: /api/v2/management/webhooks
+          send:
+            name: OpenDuct workflow
+            url: "{{ input.address }}?token={{ input.secret }}"
+            source: user
+            workspaceId: "{{ input.workspace_id }}"
+            triggers: '{{ If(IsBlank(input.events), ["responseFinished"], ForAll(Split(input.events, ",") As e, TrimEnds(e))) }}'
+            surveyIds: '{{ If(IsBlank(input.survey_ids), Table(), ForAll(Split(input.survey_ids, ",") As s, TrimEnds(s))) }}'
+      keep:
+        webhook_secret: input.secret
+        webhook_id: "has(value.data) ? value.data.id : value.id"
+      unregister:
+        - { method: DELETE, path: "/api/v2/management/webhooks/{{ input.registered.webhook_id }}" }

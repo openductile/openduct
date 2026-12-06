@@ -275,7 +275,7 @@ fn file(field: &Field, values: &[&Given], files: &mut usize) -> Result<Json, Str
 }
 
 /// Whether a file fits a field's `accept`: none takes any; else its name's ending or its type must be named.
-fn accepts(accept: &str, name: &str, content_type: &str) -> bool {
+pub(crate) fn accepts(accept: &str, name: &str, content_type: &str) -> bool {
     let wanted: Vec<String> = accept
         .split(',')
         .map(|a| a.trim().to_ascii_lowercase())
@@ -321,10 +321,15 @@ pub fn sample(form: &Form) -> Json {
         };
         out.insert(f.name.clone(), value);
     }
-    if form.approval.is_some() {
+    if let Some(approval) = &form.approval {
         out.insert("approved".to_owned(), json!(true));
         out.insert("decision".to_owned(), json!("approved"));
         out.insert("comment".to_owned(), json!(""));
+        // Who answered: the first of those named, or nobody known.
+        out.insert(
+            "answered_by".to_owned(),
+            approval.approvers.first().map_or(Json::Null, |a| json!(a)),
+        );
     }
     Json::Object(out)
 }
@@ -337,9 +342,15 @@ mod tests {
 
     use super::*;
     use crate::forms::{FormSpec, Use};
+    use crate::template::Format;
 
     fn spec(json: Json, kind: Use) -> Result<FormSpec, String> {
-        FormSpec::read(json.as_object().unwrap(), "form", openduct_expr::DEFAULT, kind)
+        FormSpec::read(
+            json.as_object().unwrap(),
+            "form",
+            (openduct_expr::DEFAULT, Format::default()),
+            kind,
+        )
     }
 
     fn rendered(json: Json) -> Form {
@@ -504,5 +515,85 @@ mod tests {
         assert_eq!(no["decision"], "rejected");
         assert!(check(&form, &texts(&[("_decision", "maybe")])).is_err());
         assert_eq!(sample(&form)["approved"], true);
+        assert_eq!(sample(&form)["answered_by"], Json::Null);
+        assert!(
+            form.approval.unwrap().may_answer(None),
+            "naming nobody, anyone with the page answers"
+        );
+    }
+
+    #[test]
+    fn an_approval_names_who_alone_may_answer_it() {
+        let value =
+            Value::from_json(&json!({ "leads": ["Lead@Example.com", "ops@example.com"], "none": [] }));
+        let names: Vec<(String, Value)> = Vec::new();
+        let env = Env {
+            value: &value,
+            message: &value,
+            names: &names,
+        };
+        let named = |approvers: Json| {
+            spec(json!({ "title": "Go?", "approvers": approvers }), Use::Approval)
+                .and_then(|s| s.render(&env))
+                .map(|f| f.approval.unwrap().approvers)
+        };
+        let both = vec!["lead@example.com".to_owned(), "ops@example.com".to_owned()];
+        assert_eq!(
+            named(json!(["Lead@Example.com", "ops@example.com"])).unwrap(),
+            both
+        );
+        assert_eq!(
+            named(json!("{{ value.leads }}")).unwrap(),
+            both,
+            "a formula giving a list"
+        );
+        assert_eq!(
+            named(json!(["{{ value.leads }}", "lead@example.com"])).unwrap(),
+            both,
+            "each once"
+        );
+        assert_eq!(
+            named(json!("{{ \"lead@example.com, ops@example.com\" }}")).unwrap(),
+            both,
+            "a text of several"
+        );
+        // Naming nobody is never a page anyone may answer.
+        assert!(named(json!("{{ value.none }}")).unwrap_err().contains("nobody"));
+        assert!(
+            named(json!(["lead"]))
+                .unwrap_err()
+                .contains("not an e-mail address")
+        );
+        assert!(named(json!([])).is_err());
+        assert!(named(json!("{{ \"not an address\" }}")).is_err());
+        // Only an approval has them.
+        let step = spec(
+            json!({ "title": "Go?", "fields": [{ "name": "a" }], "approvers": ["lead@example.com"] }),
+            Use::Step,
+        );
+        assert!(step.unwrap_err().contains("not a setting of a form"));
+
+        let form = spec(
+            json!({ "title": "Go?", "approvers": "{{ value.leads }}" }),
+            Use::Approval,
+        )
+        .unwrap()
+        .render(&env)
+        .unwrap();
+        let approval = form.approval.clone().unwrap();
+        assert!(approval.may_answer(Some(" LEAD@example.com")));
+        assert!(!approval.may_answer(Some("agent@example.com")));
+        assert!(!approval.may_answer(None), "nobody signed in");
+        // A test run or a preview stands in with the first of them.
+        assert_eq!(sample(&form)["answered_by"], "lead@example.com");
+        // Kept with the run that waits, and read back.
+        assert_eq!(
+            Form::from_json(&form.to_json())
+                .unwrap()
+                .approval
+                .unwrap()
+                .approvers,
+            both
+        );
     }
 }

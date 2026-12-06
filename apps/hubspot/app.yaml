@@ -1,9 +1,10 @@
 # Copyright 2026 Ductile AI, Inc
 # SPDX-License-Identifier: Apache-2.0
+format: 2
 app: hubspot
 name: HubSpot
 category: crm
-description: Contacts and deals in HubSpot's CRM.
+description: Contacts, their owners and deals in HubSpot's CRM.
 docs: https://developers.hubspot.com/docs/api/crm/contacts
 hosts: [api.hubapi.com]
 base_url: https://api.hubapi.com
@@ -18,6 +19,10 @@ error: value.message
 actions:
   create_contact:
     label: Add a contact
+    description: >-
+      A new contact with its email, first and last name, phone, company and owner (an owner's id from List owners);
+      its id and properties come back. An email HubSpot already has is refused (Add or change a contact, by email,
+      changes that contact instead).
     write: true
     method: POST
     path: /crm/v3/objects/contacts
@@ -27,6 +32,7 @@ actions:
       - { name: lastname, label: Last name }
       - { name: phone, label: Phone }
       - { name: company, label: Company }
+      - { name: owner_id, label: "Its owner: an owner's id (from List owners)" }
     send:
       properties:
         email: "{{ input.email }}"
@@ -34,8 +40,53 @@ actions:
         lastname: "{{ input.lastname }}"
         phone: "{{ input.phone }}"
         company: "{{ input.company }}"
+        hubspot_owner_id: "{{ input.owner_id }}"
+    output: { id: text, properties: record, createdAt: text, updatedAt: text, archived: boolean }
+  upsert_contact:
+    label: Add or change a contact, by email
+    description: The contact with this email is changed, or added when there is none. Only the fields given are set.
+    write: true
+    method: POST
+    path: /crm/v3/objects/contacts/batch/upsert
+    inputs:
+      - { name: email, label: Email, required: true }
+      - { name: firstname, label: First name }
+      - { name: lastname, label: Last name }
+      - { name: phone, label: Phone }
+      - { name: company, label: Company }
+      - { name: jobtitle, label: Job title }
+    send:
+      inputs:
+        - idProperty: email
+          id: "{{ input.email }}"
+          properties:
+            email: "{{ input.email }}"
+            firstname: "{{ input.firstname }}"
+            lastname: "{{ input.lastname }}"
+            phone: "{{ input.phone }}"
+            company: "{{ input.company }}"
+            jobtitle: "{{ If(IsBlank(input.jobtitle), Blank(), input.jobtitle) }}"
+    result: value.results[0]
+    output: { id: text, properties: record, new: boolean, createdAt: text, updatedAt: text }
+  update_contact:
+    label: Change a contact's properties
+    description: >-
+      Sets the properties given - HubSpot's own (jobtitle, industry, numberofemployees) or ones you made (a fit score)
+      - on one contact, by its id; the others are left as they are.
+    write: true
+    method: PATCH
+    path: /crm/v3/objects/contacts/{{ input.contact_id }}
+    inputs:
+      - { name: contact_id, label: "The contact's id", required: true }
+      - { name: properties, label: "The properties, by their internal names: {industry: ..., fit_score: 80}", required: true, kind: record }
+    send:
+      properties: "{{ input.properties }}"
+    output: { id: text, properties: record, updatedAt: text }
   find_contact:
     label: Find a contact by email
+    description: >-
+      The contact with this email address, with its email, name, phone, company and owner; none when there is no
+      such contact.
     method: POST
     path: /crm/v3/objects/contacts/search
     inputs:
@@ -43,17 +94,115 @@ actions:
     send:
       filterGroups:
         - filters: [{ propertyName: email, operator: EQ, value: "{{ input.email }}" }]
-      properties: [email, firstname, lastname, phone, company]
+      properties: [email, firstname, lastname, phone, company, hubspot_owner_id]
     items: value.results
+    output: { id: text, properties: record, createdAt: text, updatedAt: text, archived: boolean }
   list_contacts:
     label: List contacts
+    description: Every contact, with the properties asked for; every page.
     method: GET
     path: /crm/v3/objects/contacts
-    query: { limit: "100" }
+    inputs:
+      - { name: properties, label: "Which properties to give, with commas (HubSpot's few when empty)" }
+    query: { limit: "100", properties: "{{ input.properties }}" }
     items: value.results
     next: "value.paging == null ? null : {'after': value.paging.next.after}"
+    output: { id: text, properties: record, createdAt: text, updatedAt: text, archived: boolean }
+  search_contacts:
+    label: Search contacts
+    description: >-
+      Contacts that match every filter - each {propertyName, operator, value}, operator one of EQ, NEQ, GT, GTE, LT,
+      LTE, CONTAINS_TOKEN, HAS_PROPERTY, NOT_HAS_PROPERTY - newest first, with the properties asked for. HubSpot gives
+      at most 10,000 a search.
+    method: POST
+    path: /crm/v3/objects/contacts/search
+    inputs:
+      - { name: filters, label: The filters, required: true, kind: list }
+      - { name: properties, label: "Which properties to give, with commas (email, names, company, phone and dates when empty)" }
+    send:
+      filterGroups: [{ filters: "{{ input.filters }}" }]
+      properties: "{{ Split(If(IsBlank(input.properties), \"email,firstname,lastname,company,phone,createdate,lastmodifieddate\", input.properties), \",\") }}"
+      sorts: [{ propertyName: createdate, direction: DESCENDING }]
+      limit: 100
+    items: value.results
+    next: "value.paging == null ? null : {'after': value.paging.next.after}"
+    page_in: body
+    output: { id: text, properties: record, createdAt: text, updatedAt: text, archived: boolean }
+  search_deals:
+    label: Search deals
+    description: >-
+      Deals that match every filter - each {propertyName, operator, value}, as Search contacts takes them, such as
+      closedate GTE a time in milliseconds - newest first, with the properties asked for.
+    method: POST
+    path: /crm/v3/objects/deals/search
+    inputs:
+      - { name: filters, label: The filters, required: true, kind: list }
+      - { name: properties, label: "Which properties to give, with commas (name, amount, stage, pipeline, dates and owner when empty)" }
+    send:
+      filterGroups: [{ filters: "{{ input.filters }}" }]
+      properties: "{{ Split(If(IsBlank(input.properties), \"dealname,amount,deal_currency_code,dealstage,pipeline,createdate,closedate,hubspot_owner_id\", input.properties), \",\") }}"
+      sorts: [{ propertyName: createdate, direction: DESCENDING }]
+      limit: 100
+    items: value.results
+    next: "value.paging == null ? null : {'after': value.paging.next.after}"
+    page_in: body
+    output: { id: text, properties: record, createdAt: text, updatedAt: text, archived: boolean }
+  merge_contacts:
+    label: Merge two contacts
+    description: >-
+      The second contact merged into the first, which is kept - its activity, deals and lists moved over. A merge
+      cannot be undone.
+    write: true
+    method: POST
+    path: /crm/v3/objects/contacts/merge
+    inputs:
+      - { name: keep_id, label: "The contact kept (its id)", required: true }
+      - { name: merge_id, label: "The contact merged into it (its id)", required: true }
+    send: { primaryObjectId: "{{ input.keep_id }}", objectIdToMerge: "{{ input.merge_id }}" }
+    output: { id: text, properties: record, updatedAt: text }
+  forget_contact:
+    label: Delete a contact for good (a GDPR deletion)
+    description: >-
+      Deletes a contact and its links to other records permanently - not to the recycle bin - for a person's request
+      to be forgotten. It cannot be undone.
+    write: true
+    method: POST
+    path: /crm/v3/objects/contacts/gdpr-delete
+    inputs:
+      - { name: contact_id, label: "The contact's id", required: true }
+    send: { objectId: "{{ input.contact_id }}" }
+    result: "{'deleted': true}"
+    output: { deleted: boolean }
+  get_deal:
+    label: Look up a deal
+    description: A deal's properties, with the ids of the contacts and companies it is linked to.
+    method: GET
+    path: "/crm/v3/objects/deals/{{ input.deal_id }}"
+    inputs:
+      - { name: deal_id, label: "The deal's id", required: true }
+      - { name: properties, label: "Which properties to give, with commas (name, amount, stage, dates and owner when empty)" }
+    query:
+      properties: "{{ If(IsBlank(input.properties), \"dealname,amount,deal_currency_code,dealstage,pipeline,closedate,hubspot_owner_id,description\", input.properties) }}"
+      associations: contacts,companies
+    output: { id: text, properties: record, createdAt: text, updatedAt: text, archived: boolean, associations: record }
+  get_contacts:
+    label: Look up contacts by id
+    description: Up to 100 contacts at once, by their ids, with the properties asked for.
+    method: POST
+    path: /crm/v3/objects/contacts/batch/read
+    inputs:
+      - { name: ids, label: "The contacts' ids", required: true, kind: list }
+      - { name: properties, label: "Which properties to give, with commas (email, names, company and phone when empty)" }
+    send:
+      inputs: "{{ ForAll(input.ids As i, { id: Text(i) }) }}"
+      properties: "{{ Split(If(IsBlank(input.properties), \"email,firstname,lastname,company,phone\", input.properties), \",\") }}"
+    result: value.results
+    output: { id: text, properties: record, createdAt: text, updatedAt: text, archived: boolean }
   create_deal:
     label: Add a deal
+    description: >-
+      A new deal with its name, amount, stage, pipeline and expected close date, linked to a contact when given; its
+      id and properties come back.
     write: true
     method: POST
     path: /crm/v3/objects/deals
@@ -62,9 +211,177 @@ actions:
       - { name: amount, label: Amount }
       - { name: dealstage, label: "Its stage (such as appointmentscheduled)" }
       - { name: pipeline, label: "Its pipeline (default)" }
+      - { name: closedate, label: "When it is expected to close (2026-12-31)" }
+      - { name: contact_id, label: "The contact it is linked to, by id" }
     send:
-      properties: { dealname: "{{ input.dealname }}", amount: "{{ input.amount }}", dealstage: "{{ input.dealstage }}", pipeline: "{{ input.pipeline }}" }
+      properties: { dealname: "{{ input.dealname }}", amount: "{{ input.amount }}", dealstage: "{{ input.dealstage }}", pipeline: "{{ input.pipeline }}", closedate: "{{ input.closedate }}" }
+      associations: '{{ If(IsBlank(input.contact_id), Blank(), [ { to: { id: Text(input.contact_id) }, types: [ { associationCategory: "HUBSPOT_DEFINED", associationTypeId: 3 } ] } ]) }}'
+    result: value
+    output: { id: text, properties: record, createdAt: text, updatedAt: text, archived: boolean }
+  call_deals:
+    label: A call's deals
+    description: The deals a logged call is linked to (their ids).
+    method: GET
+    path: "/crm/v4/objects/calls/{{ input.call_id }}/associations/deals"
+    inputs:
+      - { name: call_id, label: "The call's id", required: true }
+    items: value.results
+    next: "has(value.paging) ? {'after': value.paging.next.after} : null"
+    output: { toObjectId: text, associationTypes: list }
+  download_recording:
+    label: Download a call's recording
+    description: >-
+      A call recording kept by HubSpot (its address on api.hubapi.com, from the call's hs_call_recording_url), kept
+      by the run as a file. A recording another calling app keeps is fetched from its own address instead.
+    method: GET
+    path: '{{ regex_replace(input.url, "^https://[^/]+", "") }}'
+    inputs:
+      - { name: url, label: "The recording's address (https://api.hubapi.com/...)", required: true }
+    response: file
+    output: { name: text, type: text, size: number }
+  add_note:
+    label: Add a note to a deal
+    description: A note on a deal's timeline (HTML or text), at a time or now.
+    write: true
+    method: POST
+    path: /crm/v3/objects/notes
+    inputs:
+      - { name: deal_id, label: "The deal's id", required: true }
+      - { name: body, label: "The note (HTML or text, up to 65,536 characters)", required: true }
+      - { name: at, label: "When (2026-12-03T10:00:00Z; now when empty)" }
+    send:
+      properties:
+        hs_note_body: "{{ input.body }}"
+        hs_timestamp: "{{ If(IsBlank(input.at), Text(to_unix(Now()) * 1000), Text(to_unix(input.at) * 1000)) }}"
+      associations:
+        - to: { id: "{{ input.deal_id }}" }
+          types: [{ associationCategory: HUBSPOT_DEFINED, associationTypeId: 214 }]
+    output: { id: text, properties: record, createdAt: text }
+  add_contact_note:
+    label: Add a note to a contact
+    description: A note on a contact's timeline (HTML or text), at a time or now.
+    write: true
+    method: POST
+    path: /crm/v3/objects/notes
+    inputs:
+      - { name: contact_id, label: "The contact's id", required: true }
+      - { name: body, label: "The note (HTML or text, up to 65,536 characters)", required: true }
+      - { name: at, label: "When (2026-12-03T10:00:00Z; now when empty)" }
+    send:
+      properties:
+        hs_note_body: "{{ input.body }}"
+        hs_timestamp: "{{ If(IsBlank(input.at), Text(to_unix(Now()) * 1000), Text(to_unix(input.at) * 1000)) }}"
+      associations:
+        - to: { id: "{{ input.contact_id }}" }
+          types: [{ associationCategory: HUBSPOT_DEFINED, associationTypeId: 202 }]
+    output: { id: text, properties: record, createdAt: text }
+  search_companies:
+    label: Search companies
+    description: Companies whose name, domain or other searchable details hold the words given, each with its name, domain, owner, lifecycle stage, city and country; at most 20.
+    method: POST
+    path: /crm/v3/objects/companies/search
+    inputs:
+      - { name: query, label: "Words to find: a name, or a domain", required: true }
+    send:
+      query: "{{ input.query }}"
+      properties: [name, domain, hubspot_owner_id, lifecyclestage, city, country]
+      limit: 20
+    items: value.results
+    output: { id: text, properties: record, createdAt: text, updatedAt: text, archived: boolean }
+  contact_notes:
+    label: A contact's notes
+    description: The notes on a contact's timeline, the newest first, each with its text (HTML), when it was made and its owner; every page.
+    method: POST
+    path: /crm/v3/objects/notes/search
+    page_in: body
+    inputs:
+      - { name: contact_id, label: "The contact's id", required: true }
+    send:
+      filterGroups:
+        - filters: [{ propertyName: associations.contact, operator: EQ, value: "{{ Text(input.contact_id) }}" }]
+      properties: [hs_note_body, hs_timestamp, hubspot_owner_id]
+      sorts: [{ propertyName: hs_timestamp, direction: DESCENDING }]
+      limit: 100
+    items: value.results
+    next: "value.paging == null ? null : {'after': value.paging.next.after}"
+    output: { id: text, properties: record, createdAt: text, updatedAt: text, archived: boolean }
+  list_properties:
+    label: List the properties of a kind of record
+    description: "Every property contacts, companies, deals or tickets have - the account's own and HubSpot's - with its label, type and group: the names to ask a search for."
+    method: GET
+    path: "/crm/v3/properties/{{ input.object }}"
+    inputs:
+      - { name: object, label: "Which: contacts, companies, deals or tickets", required: true }
+    items: value.results
+    output: { name: text, label: text, type: text, fieldType: text, groupName: text, hubspotDefined: boolean, calculated: boolean }
+  company_notes:
+    label: A company's notes
+    description: The notes on a company's timeline, the newest first, each with its text (HTML), when it was made and its owner - all of them, or those made since a time; every page.
+    method: POST
+    path: /crm/v3/objects/notes/search
+    page_in: body
+    inputs:
+      - { name: company_id, label: "The company's id", required: true }
+      - { name: since, label: "Made since (2026-01-01T00:00:00Z; all when empty)" }
+    send:
+      filterGroups:
+        - filters: >-
+            {{ If(IsBlank(input.since), [{ propertyName: "associations.company", operator: "EQ", value: Text(input.company_id) }],
+                  [{ propertyName: "associations.company", operator: "EQ", value: Text(input.company_id) },
+                   { propertyName: "hs_timestamp", operator: "GTE", value: Text(to_unix(input.since) * 1000) }]) }}
+      properties: [hs_note_body, hs_timestamp, hubspot_owner_id]
+      sorts: [{ propertyName: hs_timestamp, direction: DESCENDING }]
+      limit: 100
+    items: value.results
+    next: 'value.paging == null ? null : {''after'': value.paging.next.after}'
+    output: { id: text, properties: record, createdAt: text, updatedAt: text, archived: boolean }
+  list_owners:
+    label: List owners
+    description: The people records can be assigned to - their owner id, email and name.
+    method: GET
+    path: /crm/v3/owners
+    query: { limit: "100", email: "{{ input.email }}" }
+    inputs:
+      - { name: email, label: "Only the owner with this email" }
+    items: value.results
+    next: "has(value.paging) ? {'after': value.paging.next.after} : null"
+    output: { id: text, email: text, firstName: text, lastName: text, userId: number, archived: boolean }
 triggers:
+  deal_won:
+    label: A deal won
+    description: >-
+      Each deal moved to the won stage, the most recently closed asked for every few minutes. The stage is closedwon
+      (the default pipeline's) unless you give your own pipeline's won stage.
+    inputs:
+      - { name: stage, label: "The won stage's id (closedwon when empty)" }
+    poll:
+      method: POST
+      path: /crm/v3/objects/deals/search
+      send:
+        filterGroups: [{ filters: [{ propertyName: dealstage, operator: EQ, value: "{{ If(IsBlank(input.stage), \"closedwon\", input.stage) }}" }] }]
+        sorts: [{ propertyName: closedate, direction: DESCENDING }]
+        properties: [dealname, amount, deal_currency_code, dealstage, pipeline, closedate, hubspot_owner_id]
+        limit: 100
+      items: value.results
+      next: "has(value.paging) ? {'after': value.paging.next.after} : null"
+      page_in: body
+      newest_first: true
+      id: item.id
+  new_deal:
+    label: A new deal
+    description: Each deal added, in any pipeline and stage, the newest asked for every few minutes.
+    poll:
+      method: POST
+      path: /crm/v3/objects/deals/search
+      send:
+        sorts: [{ propertyName: createdate, direction: DESCENDING }]
+        properties: [dealname, amount, deal_currency_code, dealstage, pipeline, createdate, closedate, hubspot_owner_id]
+        limit: 100
+      items: value.results
+      next: "has(value.paging) ? {'after': value.paging.next.after} : null"
+      page_in: body
+      newest_first: true
+      id: item.id
   new_contact:
     label: A new contact
     description: Each contact added, the newest asked for every few minutes.
@@ -74,6 +391,24 @@ triggers:
       send:
         sorts: [{ propertyName: createdate, direction: DESCENDING }]
         properties: [email, firstname, lastname, phone, company, createdate]
+        limit: 100
+      items: value.results
+      next: "has(value.paging) ? {'after': value.paging.next.after} : null"
+      page_in: body
+      newest_first: true
+      id: item.id
+  new_call:
+    label: A call with a recording
+    description: >-
+      Each call logged with a recording (hs_call_recording_url), the newest asked for every few minutes - from
+      HubSpot's own calling or a calling app connected to it.
+    poll:
+      method: POST
+      path: /crm/v3/objects/calls/search
+      send:
+        filterGroups: [{ filters: [{ propertyName: hs_call_recording_url, operator: HAS_PROPERTY }] }]
+        sorts: [{ propertyName: hs_createdate, direction: DESCENDING }]
+        properties: [hs_call_title, hs_call_body, hs_call_recording_url, hs_call_duration, hs_call_direction, hs_call_status, hs_timestamp, hubspot_owner_id]
         limit: 100
       items: value.results
       next: "has(value.paging) ? {'after': value.paging.next.after} : null"

@@ -1,0 +1,115 @@
+format: 2
+name: A price opinion for each new seller lead, from recent sales and rents
+description: >-
+  When a seller lead comes into Follow Up Boss - someone asking what their home is worth, from your website, a home
+  value page or a portal - the home they asked about is valued with RentCast: its estimated price with a low and high
+  range, what it would rent for, and the comparable homes nearby that it rests on. A model turns that into a short,
+  plain-words price opinion the agent can send the same day (a likely range, what the nearby homes sold or listed for,
+  what it could rent for, and that a visit would firm it up), which is added as a note on the lead with the numbers,
+  and the lead's agent gets a task to send it today. A lead with no home address, or a home RentCast cannot value, is
+  left to the agent. Only the home's facts (type, bedrooms, bathrooms, size) and the estimates with their comparables'
+  facts (price, size, distance, days on the market - no addresses) go to the model; never the seller's name, contact
+  details or address. Needs: a Follow Up Boss credential called follow_up_boss, a RentCast credential called rentcast,
+  and an AI credential called model.
+category: Sales
+trigger:
+  follow_up_boss: { when: new_person, credential: follow_up_boss }
+# What a test runs on: a person as Follow Up Boss's API gives one.
+sample:
+  id: 16044
+  created: "2026-12-04T15:20:00Z"
+  name: Bo Lind
+  firstName: Bo
+  lastName: Lind
+  stage: Lead
+  source: My website
+  price: 0
+  assignedUserId: 4
+  tags: [Seller]
+  addresses: []
+steps:
+  - name: settings
+    set:
+      # Change these to your own.
+      # Who gets the task when the lead has no agent (a user's id in Follow Up Boss), and your sign-off.
+      default_agent_id: "{{ 3 }}"
+      signed: '{{ "Sam, Harbor Homes" }}'
+      time_zone: '{{ "America/Chicago" }}'
+  - name: inquiries
+    follow_up_boss: { action: find_events, credential: follow_up_boss, person_id: "{{ id }}", type: Seller Inquiry }
+    retry: { attempts: 3, wait: 30s }
+  - name: home
+    set:
+      is: '{{ First(Sort(Filter(Coalesce(steps.inquiries, []) As e, And(Not(IsBlank(e.property)), Not(IsBlank(e.property.street)))), created, "desc")).property }}'
+  - where: "{{ Not(IsBlank(steps.home.is)) }}"
+  - name: value
+    rentcast:
+      action: value_estimate
+      credential: rentcast
+      address: '{{ steps.home.is.street & ", " & steps.home.is.city & ", " & steps.home.is.state & " " & steps.home.is.code }}'
+      bedrooms: "{{ If(IsBlank(steps.home.is.bedrooms), Blank(), Value(steps.home.is.bedrooms)) }}"
+      bathrooms: "{{ If(IsBlank(steps.home.is.bathrooms), Blank(), Value(steps.home.is.bathrooms)) }}"
+      square_footage: "{{ If(IsBlank(steps.home.is.area), Blank(), Value(steps.home.is.area)) }}"
+      comp_count: 10
+    retry: { attempts: 3, wait: 30s }
+    on_error: continue
+  - where: "{{ Coalesce(steps.value.price, 0) > 0 }}"
+  - name: rent
+    rentcast:
+      action: rent_estimate
+      credential: rentcast
+      address: '{{ steps.home.is.street & ", " & steps.home.is.city & ", " & steps.home.is.state & " " & steps.home.is.code }}'
+      bedrooms: "{{ If(IsBlank(steps.home.is.bedrooms), Blank(), Value(steps.home.is.bedrooms)) }}"
+      bathrooms: "{{ If(IsBlank(steps.home.is.bathrooms), Blank(), Value(steps.home.is.bathrooms)) }}"
+      square_footage: "{{ If(IsBlank(steps.home.is.area), Blank(), Value(steps.home.is.area)) }}"
+    retry: { attempts: 3, wait: 30s }
+    on_error: continue
+  - name: numbers
+    set:
+      low: "{{ Round(steps.value.priceRangeLow / 1000, 0) * 1000 }}"
+      high: "{{ Round(steps.value.priceRangeHigh / 1000, 0) * 1000 }}"
+      rent: "{{ If(Coalesce(steps.rent.rent, 0) > 0, Round(steps.rent.rent / 10, 0) * 10, Blank()) }}"
+      comps: "{{ CountRows(Coalesce(steps.value.comparables, [])) }}"
+  - name: opinion
+    ai:
+      credential: model
+      system: >-
+        You write a short price opinion a real estate agent sends a homeowner who asked what their home is worth. Plain
+        words, warm, at most 150 words, no headings. Give the likely price range as given, say in a sentence or two what
+        the nearby comparable homes sold or are listed for and how they compare in size, give the monthly rent when
+        given, and end by offering a visit to firm the number up (condition and updates change it). Never promise a
+        price; use only the numbers given. Do not greet or sign: the agent adds that.
+      prompt: >-
+        {{ "The home: " & Coalesce(steps.home.is.type, "home") & ", " & Coalesce(steps.home.is.bedrooms, "?") & " bedrooms, " &
+        Coalesce(steps.home.is.bathrooms, "?") & " bathrooms, " & Coalesce(steps.home.is.area, "?") & " sq ft." & Char(10) &
+        "Estimated value: " & Text(steps.value.price, "#,##0") & ", likely range " & Text(steps.numbers.low, "#,##0") & " to " & Text(steps.numbers.high, "#,##0") & "." & Char(10) &
+        If(IsBlank(steps.numbers.rent), "", "Estimated rent: " & Text(steps.numbers.rent, "#,##0") & " a month." & Char(10)) &
+        "Comparable homes nearby:" & Char(10) &
+        Concat(FirstN(Coalesce(steps.value.comparables, []), 6) As c, "- " & Coalesce(c.propertyType, "home") & ", " & Coalesce(c.bedrooms, "?") & " bd, " &
+        Coalesce(c.bathrooms, "?") & " ba, " & Coalesce(c.squareFootage, "?") & " sq ft, " & Text(c.price, "#,##0") & ", " &
+        If(c.status = "Active", "listed now", "sold or taken off the market") & ", " & Coalesce(c.daysOnMarket, "?") & " days on the market, " &
+        Text(Coalesce(c.distance, 0), "0.0") & " miles away", Char(10)) }}
+      max_tokens: 500
+    retry: { attempts: 2, wait: 30s }
+  - name: noted
+    follow_up_boss:
+      action: add_note
+      credential: follow_up_boss
+      person_id: "{{ id }}"
+      subject: '{{ "Price opinion: " & Text(steps.numbers.low, "#,##0") & " to " & Text(steps.numbers.high, "#,##0") }}'
+      body: >-
+        {{ "For " & steps.home.is.street & ", " & steps.home.is.city & " (from RentCast, " & format_time(Now(), "%Y-%m-%d", steps.settings.time_zone) & "):" & Char(10) &
+        "Estimate " & Text(steps.value.price, "#,##0") & ", range " & Text(steps.numbers.low, "#,##0") & " to " & Text(steps.numbers.high, "#,##0") &
+        If(IsBlank(steps.numbers.rent), "", ", rent about " & Text(steps.numbers.rent, "#,##0") & " a month") & ", " & steps.numbers.comps & " comparables." &
+        Char(10) & Char(10) & "Draft to send:" & Char(10) & steps.opinion.text & Char(10) & Char(10) & steps.settings.signed }}
+    retry: { attempts: 3, wait: 30s }
+  - name: task
+    follow_up_boss:
+      action: create_task
+      credential: follow_up_boss
+      person_id: "{{ id }}"
+      assigned_user_id: "{{ If(Coalesce(assignedUserId, 0) = 0, steps.settings.default_agent_id, assignedUserId) }}"
+      name: '{{ "Send " & Coalesce(firstName, "the seller") & " their price opinion (the draft is in the notes)" }}'
+      type: Email
+      due_date: '{{ format_time(Now(), "%Y-%m-%d", steps.settings.time_zone) }}'
+    retry: { attempts: 3, wait: 30s }

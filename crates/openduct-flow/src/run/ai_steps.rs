@@ -24,6 +24,9 @@ impl Run<'_> {
         let started = Instant::now();
         let mut wait = step.retry_wait;
         let mut attempt = 0;
+        // What its model calls mask is counted for its record.
+        let tally = crate::masking::Tally::default();
+        let from = self.records.len();
         let did = loop {
             attempt += 1;
             let names = self.names(scope);
@@ -32,7 +35,9 @@ impl Run<'_> {
                 message: &self.event.details,
                 names: &names,
             };
-            match crate::ai_steps::run(ai, self.effects, &env).await {
+            match crate::masking::counted(&tally, crate::ai_steps::run(ai, self.effects, &env, &self.files))
+                .await
+            {
                 Ok(did) => break Ok(did),
                 Err(error) if attempt < step.attempts => {
                     tracing::debug!(step = step.name, attempt, error, "a step failed: trying again");
@@ -53,6 +58,7 @@ impl Run<'_> {
                     result,
                     Some(error.clone()),
                 );
+                self.put_masked(step, from, &tally);
                 return if step.continue_on_error {
                     Ok(Flow::Next)
                 } else {
@@ -64,6 +70,7 @@ impl Run<'_> {
             return Err(fail(format!("a result of more than {MAX_RESULT} bytes")));
         }
         self.record(step, attempt, millis(started.elapsed()), did.result, None);
+        self.put_masked(step, from, &tally);
         for route in did.routes {
             match self.steps_of(ai.steps_of(route), scope).await? {
                 Flow::Next => {}

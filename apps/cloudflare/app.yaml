@@ -1,0 +1,138 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Cloudflare: written by hand from the Cloudflare API's description, https://github.com/cloudflare/api-schemas
+# (openapi.json, version 4.0.0, read 2026-12-04), with https://developers.cloudflare.com/fundamentals/api/: a bearer
+# API token; answers {success, errors [{code, message}], result, result_info}; GET /zones (page, per_page); GET
+# /zones/{zone_id}/ssl/certificate_packs (status=all; certificates [{hosts, expires_on, issuer, status}]); GET
+# /accounts/{account_id}/registrar/registrations (sort_by, direction, cursor - an empty cursor ends); IP Access rules
+# for an account or a zone: GET, POST {mode, configuration {target ip|ip6|ip_range|asn|country, value}, notes} and
+# DELETE .../firewall/access_rules/rules/{rule_id}; POST /zones/{zone_id}/purge_cache {files | purge_everything}.
+format: 2
+app: cloudflare
+name: Cloudflare
+category: developer
+description: "Your Cloudflare sites: their zones, the certificates that cover them and when each runs out, the domains registered with Cloudflare and when they expire, addresses blocked or challenged, and their cache cleared."
+docs: https://developers.cloudflare.com/api/
+hosts: [api.cloudflare.com]
+base_url: https://api.cloudflare.com/client/v4
+sign_in:
+  - id: cloudflare
+    label: An API token
+    fields:
+      - { name: token, label: "The API token (My Profile → API Tokens → Create Token), with the permissions the actions need", secret: true }
+      - { name: account_id, label: "The account's id (on the account's home page, Account ID), for domains and account-wide rules" }
+    headers: { Authorization: "Bearer {{ credential.token }}" }
+# Cloudflare refuses with {success: false, errors: [{code, message}]}.
+error: >-
+  status < 400 && !(type(value) == map && has(value.success) && value.success == false) ? null
+  : (type(value) == map && has(value.errors) && type(value.errors) == list && size(value.errors) > 0
+      ? value.errors.map(e, type(e) == map && has(e.message) ? e.message : string(e)).join('; ')
+    : (status >= 400 ? 'Cloudflare answered ' + string(status) : null))
+actions:
+  list_zones:
+    label: Find zones
+    description: "Your zones (sites), or the one with a name: each with its id (which the other actions ask for), name, status, plan and name servers; every page, up to 1,000."
+    method: GET
+    path: /zones
+    inputs:
+      - { name: name, label: "The domain (example.com)" }
+      - { name: status, label: "active, pending, initializing or moved" }
+    query: { name: "{{ input.name }}", status: "{{ input.status }}", per_page: "50" }
+    items: value.result
+    next: "has(value.result_info) && value.result_info.page < value.result_info.total_pages ? {'page': string(int(value.result_info.page) + 1)} : null"
+    max_pages: 20
+    output: { id: text, name: text, status: text, paused: boolean, type: text, plan: record, account: record, name_servers: list, created_on: text, activated_on: text }
+  list_certificate_packs:
+    label: List a zone's certificates
+    description: "The certificate packs of a zone - of every status, or only active ones - each with the names it covers, its status, its authority and its certificates, each one's expires_on."
+    method: GET
+    path: "/zones/{{ input.zone_id }}/ssl/certificate_packs"
+    inputs:
+      - &zone { name: zone_id, label: "The zone's id (from Find zones)", required: true }
+      - { name: active_only, label: "Only the active ones", kind: boolean }
+    query: { status: '{{ If(input.active_only = true, Blank(), "all") }}', per_page: "50" }
+    items: value.result
+    next: "has(value.result_info) && value.result_info != null && value.result_info.page < value.result_info.total_pages ? {'page': string(int(value.result_info.page) + 1)} : null"
+    max_pages: 10
+    output: { id: text, type: text, hosts: list, status: text, certificate_authority: text, validity_days: number, primary_certificate: text, certificates: list, validation_errors: list }
+  list_domains:
+    label: List registered domains
+    description: "The domains registered with Cloudflare Registrar on the account, soonest to expire first (or by name): each with when it expires, whether it renews itself, its status and lock."
+    method: GET
+    path: "/accounts/{{ credential.account_id }}/registrar/registrations"
+    inputs:
+      - { name: by_name, label: "By name, not by when they expire", kind: boolean }
+    query:
+      sort_by: '{{ If(input.by_name = true, "name", "registry_expires_at") }}'
+      direction: asc
+      per_page: "50"
+    items: value.result
+    next: "has(value.result_info) && has(value.result_info.cursor) && value.result_info.cursor != null && value.result_info.cursor != '' ? {'cursor': value.result_info.cursor} : null"
+    max_pages: 20
+    output: { domain_name: text, expires_at: text, auto_renew: boolean, status: text, locked: boolean, privacy_mode: text, created_at: text }
+  block_address:
+    label: Block an address
+    description: "An IP Access rule that blocks (or challenges, or allows) an IP address, an IPv6 address, a range, an AS number or a country - across the account, or on one zone - with a note saying why."
+    write: true
+    method: POST
+    path: '{{ If(IsBlank(input.zone_id), "/accounts/" & credential.account_id, "/zones/" & input.zone_id) }}/firewall/access_rules/rules'
+    inputs:
+      - { name: value, label: "The address, range (203.0.113.0/24), AS number (AS13335) or country code", required: true }
+      - { name: target, label: "What it is: ip, ip6, ip_range, asn or country (worked out from the value when empty)" }
+      - { name: mode, label: "block (the default), managed_challenge, challenge, js_challenge or whitelist" }
+      - { name: notes, label: "Why (shown in Cloudflare; the rules can be found by it)" }
+      - { name: zone_id, label: "Only on this zone (its id; the whole account when empty)" }
+    send:
+      mode: '{{ Coalesce(input.mode, "block") }}'
+      configuration:
+        target: >-
+          {{ Coalesce(input.target, If(IsMatch(input.value, "^AS[0-9]+$"), "asn", If(IsMatch(input.value, "^[A-Za-z]{2}$"), "country",
+          If(IsMatch(input.value, ".*/.*"), "ip_range", If(IsMatch(input.value, ".*:.*"), "ip6", "ip"))))) }}
+        value: "{{ input.value }}"
+      notes: "{{ input.notes }}"
+    result: value.result
+    output: &rule { id: text, mode: text, configuration: record, notes: text, allowed_modes: list, scope: record, created_on: text, modified_on: text }
+  list_access_rules:
+    label: Find IP Access rules
+    description: "The IP Access rules of the account, or of one zone: those for an address, of a mode, or whose note holds some words; every page, up to 1,000."
+    method: GET
+    path: '{{ If(IsBlank(input.zone_id), "/accounts/" & credential.account_id, "/zones/" & input.zone_id) }}/firewall/access_rules/rules'
+    inputs:
+      - { name: value, label: "For this address, range, AS number or country" }
+      - { name: mode, label: "Of this mode: block, managed_challenge, challenge, js_challenge or whitelist" }
+      - { name: notes, label: "Whose note holds" }
+      - { name: zone_id, label: "Of this zone (its id; the account's when empty)" }
+    query:
+      configuration.value: "{{ input.value }}"
+      mode: "{{ input.mode }}"
+      notes: "{{ input.notes }}"
+      per_page: "100"
+    items: value.result
+    next: "has(value.result_info) && value.result_info != null && value.result_info.page < value.result_info.total_pages ? {'page': string(int(value.result_info.page) + 1)} : null"
+    max_pages: 10
+    output: *rule
+  delete_access_rule:
+    label: Remove an IP Access rule
+    description: "Takes away one IP Access rule, of the account or of a zone, by its id."
+    write: true
+    method: DELETE
+    path: '{{ If(IsBlank(input.zone_id), "/accounts/" & credential.account_id, "/zones/" & input.zone_id) }}/firewall/access_rules/rules/{{ input.rule_id }}'
+    inputs:
+      - { name: rule_id, label: "The rule's id", required: true }
+      - { name: zone_id, label: "The zone it is on (its id; the account's when empty)" }
+    result: value.result
+    output: { id: text }
+  purge_cache:
+    label: Clear the cache
+    description: "Takes pages or files out of a zone's cache, by their addresses - or everything, when no addresses are given - so the next visitor gets them fresh."
+    write: true
+    method: POST
+    path: "/zones/{{ input.zone_id }}/purge_cache"
+    inputs:
+      - *zone
+      - { name: files, label: "The addresses to clear (https://example.com/menu); everything when empty", kind: list }
+    send:
+      files: "{{ If(IsBlank(input.files), Blank(), input.files) }}"
+      purge_everything: "{{ If(IsBlank(input.files), true, Blank()) }}"
+    result: value.result
+    output: { id: text }

@@ -1,0 +1,98 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# PrintNode: written by hand from PrintNode's API reference, https://www.printnode.com/en/docs/api/curl (read
+# 2026-12-04): HTTP basic with the API key as the user name and no password, the child account headers
+# (X-Child-Account-By-Id / -Email / -CreatorRef), GET /computers, GET /printers[/{set}], POST /printjobs (printerId,
+# title, contentType pdf_uri | pdf_base64 | raw_uri | raw_base64, content, source, options, qty, expireAfter; the
+# X-Idempotency-Key header, 409 when a key is used again within 24 hours; the answer is the new job's id), GET
+# /printjobs[/{set}], GET /printjobs/{set}/states (the stable states new, sent_to_client, done, error, expired), paging
+# with limit, after and dir, and the {code, message, uid} refusals. Its webhooks are not here: the reference does not
+# say how the secret is sent, and a target must answer with a response header.
+format: 2
+app: printnode
+name: PrintNode
+category: operations
+description: "Printing from the cloud to the printers of computers running PrintNode: printers listed, PDFs and raw printer data printed (once per key), print jobs and their states read."
+docs: https://www.printnode.com/en/docs/api/curl
+hosts: [api.printnode.com]
+base_url: https://api.printnode.com
+sign_in:
+  - id: printnode
+    label: An API key
+    fields:
+      - { name: api_key, label: "The API key (PrintNode's web app → API → API Keys)", secret: true }
+      - { name: child_account_id, label: "Act for this child account (its id), for integrator accounts", optional: true }
+    basic: { username: "{{ credential.api_key }}" }
+    headers: { X-Child-Account-By-Id: "{{ credential.child_account_id }}" }
+# PrintNode refuses with {code, message, uid}.
+error: "status >= 400 && type(value) == map && has(value.message) ? (has(value.code) ? value.code + ': ' + value.message : value.message) : null"
+actions:
+  list_computers:
+    label: List computers
+    description: "The computers running the PrintNode client on the account, each with its id, name, hostname, client version and state (connected or disconnected)."
+    method: GET
+    path: /computers
+    query: { limit: "500" }
+    items: value
+    output: { id: number, name: text, hostname: text, inet: text, version: text, createTimestamp: text, state: text }
+  list_printers:
+    label: List printers
+    description: "The account's printers - all, one computer's, or those whose ids are given - each with its id, name, description, computer, whether it is the computer's default, its state (online, offline) and capabilities (papers, duplex, colour, trays)."
+    method: GET
+    path: '{{ If(IsBlank(input.computer_id), "", "/computers/" & input.computer_id) & "/printers" & If(IsBlank(input.printer_ids), "", "/" & input.printer_ids) }}'
+    inputs:
+      - { name: computer_id, label: "Only this computer's printers (its id)" }
+      - { name: printer_ids, label: "Only these printers, by id with commas (such as 34,36)" }
+    query: { limit: "500" }
+    items: value
+    output: &printer { id: number, name: text, description: text, computer: record, default: boolean, state: text, capabilities: record, createTimestamp: text }
+  print:
+    label: Print a document
+    description: >-
+      Sends a PDF (by its web address, or as Base64) or raw printer data (ZPL, ESC/POS...) to a printer, with a title,
+      copies, paper, tray, duplex and other options; given a key, the same key within 24 hours prints nothing again
+      (PrintNode refuses it with 409). Gives the print job's id.
+    write: true
+    method: POST
+    path: /printjobs
+    inputs:
+      - { name: printer_id, label: "The printer's id (from List printers)", kind: number, required: true }
+      - { name: content_type, label: "pdf_uri (a PDF's address, the default), pdf_base64, raw_uri or raw_base64" }
+      - { name: content, label: "The PDF's or raw data's web address, or its Base64", required: true }
+      - { name: title, label: "A title for the job, shown in the print queue" }
+      - { name: source, label: "Where it comes from, as shown in PrintNode (such as Shop orders)" }
+      - { name: copies, label: Copies, kind: number }
+      - { name: options, label: "Other options, such as {paper: A4, duplex: long-edge, bin: Tray 2, fit_to_page: true}", kind: record }
+      - { name: expire_after, label: "Give up when not printed within this many seconds (14 days by default)", kind: number }
+      - { name: key, label: "A key that makes it print once (such as the order's id): the same key within 24 hours is refused" }
+    headers: { X-Idempotency-Key: "{{ input.key }}" }
+    send:
+      printerId: "{{ input.printer_id }}"
+      contentType: '{{ Coalesce(input.content_type, "pdf_uri") }}'
+      content: "{{ input.content }}"
+      title: "{{ input.title }}"
+      source: "{{ input.source }}"
+      options: '{{ If(And(IsBlank(input.copies), IsBlank(input.options)), Blank(), Patch(Coalesce(input.options, {}), If(IsBlank(input.copies), {}, { copies: input.copies }))) }}'
+      expireAfter: "{{ input.expire_after }}"
+    result: "{'id': value}"
+    output: { id: number }
+  list_print_jobs:
+    label: List print jobs
+    description: "Print jobs, newest first - all, one printer's, or those whose ids are given - each with its title, printer, content type, source, when it was made and its state; up to 500."
+    method: GET
+    path: '{{ If(IsBlank(input.printer_id), "", "/printers/" & input.printer_id) & "/printjobs" & If(IsBlank(input.job_ids), "", "/" & input.job_ids) }}'
+    inputs:
+      - { name: printer_id, label: "Only this printer's (its id)" }
+      - { name: job_ids, label: "Only these print jobs, by id with commas" }
+    query: { limit: "500", dir: desc }
+    items: value
+    output: { id: number, printer: record, title: text, contentType: text, source: text, expireAt: text, createTimestamp: text, state: text }
+  get_print_job_states:
+    label: Follow a print job
+    description: "Every state a print job went through, oldest first - new, sent_to_client, done (handed to the computer's print queue), error or expired - with a message and how many milliseconds after it was made."
+    method: GET
+    path: "/printjobs/{{ input.job_id }}/states"
+    inputs:
+      - { name: job_id, label: "The print job's id", kind: number, required: true }
+    items: "size(value) > 0 ? value[0] : []"
+    output: { printJobId: number, state: text, message: text, clientVersion: text, createTimestamp: text, age: number }

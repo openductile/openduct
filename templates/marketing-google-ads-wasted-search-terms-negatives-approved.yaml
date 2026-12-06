@@ -1,0 +1,78 @@
+format: 2
+name: Google Ads search terms that waste money, with negatives for you to approve
+description: >-
+  Every Monday the searches that triggered your ads in the last 30 days are read from Google Ads, and those that
+  cost more than you allow without a single conversion are listed - "free", "jobs", a competitor's name, a product
+  you do not sell. A person gets a Slack message with a form listing each one with its cost and clicks, ticks the
+  ones to block, and only those are added as exact-match negative keywords to the ad group that showed the ad. Money
+  stops leaking on searches that never buy, and nothing changes in the account without that approval. Nothing is
+  sent to a model. Needs: a Google Ads sign-in called google_ads with its developer token, and a Slack credential
+  called slack.
+category: Marketing
+trigger:
+  schedule: { every: week, on: [monday], at: "08:00", timezone: Europe/London }
+sample:
+  scheduled_at: "2026-12-07T08:00:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the account (no dashes), your developer token, the most a term may cost with no
+      # conversion, and where approval is asked.
+      customer: '{{ "1234567890" }}'
+      developer_token: '{{ "your-developer-token" }}'
+      most_cost: "{{ 10 }}"
+      approvers: '{{ "#marketing" }}'
+  - name: terms
+    google_ads:
+      action: search
+      credential: google_ads
+      customer_id: "{{ steps.settings.customer }}"
+      developer_token: "{{ steps.settings.developer_token }}"
+      query: >-
+        SELECT search_term_view.search_term, search_term_view.status, ad_group.resource_name, ad_group.name,
+        metrics.cost_micros, metrics.clicks, metrics.conversions FROM search_term_view
+        WHERE segments.date DURING LAST_30_DAYS AND metrics.conversions = 0 AND search_term_view.status = 'NONE'
+        ORDER BY metrics.cost_micros DESC LIMIT 200
+    retry: { attempts: 3, wait: 1m }
+  - name: wasted
+    set:
+      list: >-
+        {{ FirstN(Filter(Coalesce(steps.terms, []), Value(Coalesce(metrics.costMicros, 0)) / 1000000 >= steps.settings.most_cost), 30) }}
+  - where: "{{ CountRows(steps.wasted.list) > 0 }}"
+  - name: ask
+    slack:
+      action: send
+      credential: slack
+      channel: "{{ steps.settings.approvers }}"
+      text: '{{ Text(CountRows(steps.wasted.list)) & " search terms cost money with no conversion in the last 30 days. Choose which to block: " & links.review }}'
+    retry: { attempts: 3, wait: 15s }
+  - name: review
+    form:
+      title: Search terms to block
+      description: >-
+        {{ Concat(ForAll(steps.wasted.list As t, t.searchTermView.searchTerm & " - " & Text(Round(Value(t.metrics.costMicros) / 1000000, 2)) & " spent, " &
+        Text(t.metrics.clicks) & " clicks (" & t.adGroup.name & ")"), Value, Char(10)) }}
+      fields:
+        - name: block
+          label: Block these (exact match, in the ad group that showed them)
+          type: checkbox
+          options: "{{ ForAll(steps.wasted.list As t, t.searchTermView.searchTerm) }}"
+      timeout: 5d
+      on_timeout: continue
+  - name: chosen
+    set:
+      operations: >-
+        {{ ForAll(Filter(steps.wasted.list, And(Not(steps.review.timed_out), searchTermView.searchTerm in Coalesce(steps.review.block, []))) As t,
+        { create: { adGroup: t.adGroup.resourceName, negative: true, keyword: { text: t.searchTermView.searchTerm, matchType: "EXACT" } } }) }}
+  - name: blocked
+    if:
+      when: "{{ CountRows(steps.chosen.operations) > 0 }}"
+      then:
+        - google_ads:
+            action: change_keywords
+            credential: google_ads
+            customer_id: "{{ steps.settings.customer }}"
+            developer_token: "{{ steps.settings.developer_token }}"
+            operations: "{{ steps.chosen.operations }}"
+            partial_failure: true
+          retry: { attempts: 3, wait: 1m }

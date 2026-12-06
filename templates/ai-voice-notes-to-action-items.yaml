@@ -1,3 +1,4 @@
+format: 2
 name: Voice notes dropped in S3, turned into action items
 description: >-
   For people who think out loud - on site visits, after calls, between meetings: record a voice note and let your phone
@@ -52,9 +53,9 @@ steps:
     retry: { attempts: 3, wait: 30s }
   - name: heard
     set:
-      text: steps.transcript.body.results.channels[0].alternatives[0].transcript
-      minutes: round(double(steps.transcript.body.metadata.duration) / 60.0, 1)
-  - where: size(steps.heard.text.trim()) > 0
+      text: '{{ steps.transcript.body.results.channels[0].alternatives[0].transcript }}'
+      minutes: '{{ Round(Value(steps.transcript.body.metadata.duration) / 60, 1) }}'
+  - where: '{{ Len(TrimEnds(steps.heard.text)) > 0 }}'
   - name: tasks
     ai:
       credential: model
@@ -81,11 +82,11 @@ steps:
   - name: message
     set:
       # Without the model's answer (it failed, or a test), the transcript itself is posted.
-      summary: "steps.tasks.json.summary != null ? steps.tasks.json.summary : steps.heard.text"
+      summary: '{{ If(steps.tasks.json.summary <> Blank(), steps.tasks.json.summary, steps.heard.text) }}'
       tasks: >-
-        steps.tasks.json.tasks != null ? steps.tasks.json.tasks.map(t, '- ' + t.task
-          + (has(t.who) && t.who != null && t.who != '' ? ' (' + t.who + ')' : '')
-          + (has(t.when) && t.when != null && t.when != '' ? ', ' + t.when : '')).join('\n') : ''
+        {{ If(steps.tasks.json.tasks <> Blank(), Concat(ForAll(steps.tasks.json.tasks As t, (("- " & t.task) &
+        If(And(t.who <> Blank(), t.who <> ""), (" (" & t.who) & ")", "")) & If(And(t.when <> Blank(), t.when <> ""),
+        ", " & t.when, "")), Value, Char(10)), "") }}
   - name: post
     google_chat:
       credential: team_chat

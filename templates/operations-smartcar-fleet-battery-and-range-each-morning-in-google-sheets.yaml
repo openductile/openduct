@@ -1,0 +1,93 @@
+format: 2
+name: Battery and range of each fleet car from Smartcar, each morning in Google Sheets
+description: >-
+  Each morning before the first drivers leave, every electric and plug-in car connected to your Smartcar application
+  is read - its battery charge, its range and whether it is plugged in or charging - and one row per car is added to
+  a Battery sheet, so you can see how each car stands and how that changes over the weeks. Cars below the charge you
+  set that are not plugged in are also added to a Plug in today sheet, for whoever looks after the cars. A car that
+  could not be read, or whose owner must sign in to Smartcar again, gets a row that says so. Needs: a Smartcar
+  credential called smartcar (your application's client ID and secret, with the cars connected through Smartcar
+  Connect and allowed to read battery and charge), a Google Sheets credential called sheets, and a spreadsheet with
+  the sheets Battery (Date, Car, Battery %, Range, Plugged in, Charging, Note) and Plug in today (Date, Car,
+  Battery %, Range).
+category: Operations
+trigger:
+  schedule: { every: day, at: "06:30", timezone: Europe/London }
+# What a test runs on: the morning it is due.
+sample:
+  scheduled_at: "2026-12-04T06:30:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the spreadsheet (its id is in its address), the charge below which an unplugged car
+      # needs plugging in, whether ranges are shown in miles, and your time zone.
+      spreadsheet_id: '{{ "your-spreadsheet-id" }}'
+      low_pct: "{{ 30 }}"
+      miles: "{{ true }}"
+      time_zone: '{{ "Europe/London" }}'
+  - name: connections
+    smartcar:
+      action: list_connections
+      credential: smartcar
+    retry: { attempts: 3, wait: 1m }
+  - name: cars
+    for_each:
+      # Cars that plug in: every powertrain but petrol or diesel (ICE) and self-charging hybrids (HEV).
+      items: '{{ Filter(steps.connections As c, Not(Or(c.attributes.vehicle.powertrainType = "ICE", c.attributes.vehicle.powertrainType = "HEV"))) }}'
+      steps:
+        - name: signals
+          if:
+            when: '{{ item.attributes.status.name <> "DISABLED" }}'
+            then:
+              - name: read
+                smartcar:
+                  action: read_signals
+                  credential: smartcar
+                  vehicle_id: "{{ item.relationships.vehicle.data.id }}"
+                  user_id: "{{ item.attributes.user.id }}"
+                retry: { attempts: 2, wait: 30s }
+                on_error: continue
+        # One car, in the shape of a row.
+        - name: car
+          set:
+            name: >-
+              {{ With({ nick: First(Filter(Coalesce(steps.read, []) As s, s.code = "vehicleidentification-nickname")).value },
+                If(IsBlank(nick), Proper(item.attributes.vehicle.make) & " " & item.attributes.vehicle.model & " (" & Right(item.relationships.vehicle.data.id, 4) & ")", nick)) }}
+            battery_pct: '{{ First(Filter(Coalesce(steps.read, []) As s, And(s.code = "tractionbattery-stateofcharge", s.status = "SUCCESS"))).value }}'
+            range_km: '{{ First(Filter(Coalesce(steps.read, []) As s, And(s.code = "tractionbattery-range", s.status = "SUCCESS"))).value }}'
+            plugged_in: '{{ First(Filter(Coalesce(steps.read, []) As s, And(s.code = "charge-ischargingcableconnected", s.status = "SUCCESS"))).value }}'
+            charging: '{{ First(Filter(Coalesce(steps.read, []) As s, And(s.code = "charge-ischarging", s.status = "SUCCESS"))).value }}'
+            note: >-
+              {{ If(item.attributes.status.name = "DISABLED", "The owner must sign in to Smartcar again",
+                If(Not(IsBlank(steps.read.error)), "Could not be read: " & Left(steps.read.error, 120),
+                If(item.attributes.status.name = "DEGRADED", "Connection degraded", ""))) }}
+  - name: fleet
+    set:
+      day: '{{ format_time(scheduled_at, "%Y-%m-%d", steps.settings.time_zone) }}'
+      rows: '{{ ForAll(steps.cars As c, c.car) }}'
+      low: >-
+        {{ Filter(ForAll(steps.cars As c, c.car) As v, And(Not(IsBlank(v.battery_pct)), v.battery_pct < steps.settings.low_pct, v.plugged_in = false)) }}
+  - where: "{{ CountRows(steps.fleet.rows) > 0 }}"
+  - name: logged
+    google_sheets:
+      action: add_rows
+      credential: sheets
+      spreadsheet_id: "{{ steps.settings.spreadsheet_id }}"
+      sheet: Battery
+      rows: >-
+        {{ ForAll(steps.fleet.rows As v, [ steps.fleet.day, v.name, If(IsBlank(v.battery_pct), "", Round(v.battery_pct, 0)),
+          If(IsBlank(v.range_km), "", If(steps.settings.miles, Round(v.range_km * 0.621371, 0) & " mi", Round(v.range_km, 0) & " km")),
+          If(IsBlank(v.plugged_in), "", If(v.plugged_in, "yes", "no")), If(IsBlank(v.charging), "", If(v.charging, "yes", "no")), v.note ]) }}
+    retry: { attempts: 3, wait: 1m }
+  - if:
+      when: "{{ CountRows(steps.fleet.low) > 0 }}"
+      then:
+        - google_sheets:
+            action: add_rows
+            credential: sheets
+            spreadsheet_id: "{{ steps.settings.spreadsheet_id }}"
+            sheet: Plug in today
+            rows: >-
+              {{ ForAll(Sort(steps.fleet.low, battery_pct) As v, [ steps.fleet.day, v.name, Round(v.battery_pct, 0),
+                If(IsBlank(v.range_km), "", If(steps.settings.miles, Round(v.range_km * 0.621371, 0) & " mi", Round(v.range_km, 0) & " km")) ]) }}
+          retry: { attempts: 3, wait: 1m }

@@ -15,4 +15,4 @@ cargo run --release -p openduct -- serve --memory
 
 [ci](ci) holds ready-made CI for workflows kept in a repository - GitHub Actions and GitLab CI that check and test
 them on every change, push them to a test workspace after a merge and promote them to production - and two workflow
-files to start from ([CI/CD for workflows](../docs/deployment.md#cicd-for-workflows)).
+files to start from ([CI/CD for workflows](../docs/cicd.md)).

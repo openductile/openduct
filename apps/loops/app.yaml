@@ -1,0 +1,244 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Loops: hosts, paths and fields from Loops' API description, https://app.loops.so/openapi.json (Loops OpenAPI Spec
+# 1.24.0, OpenAPI 3.1; fetched 2026-11-28). It states no licence, so the labels and descriptions here are our own
+# words. Written by hand.
+format: 2
+app: loops
+name: Loops
+category: email
+description: Contacts, events and transactional emails in Loops, the email service for software companies.
+docs: https://loops.so/docs/api-reference/intro
+hosts: [app.loops.so]
+base_url: https://app.loops.so/api/v1
+sign_in:
+  - id: loops
+    label: An API key
+    fields:
+      - { name: api_key, label: "The API key (Loops: Settings, API)", secret: true }
+    headers: { Authorization: 'Bearer {{ credential.api_key }}' }
+# Loops answers a refusal {success: false, message}, some with {error: {message}}.
+error: >-
+  status < 400 || type(value) != map ? null :
+  (has(value.message) ? value.message :
+  (has(value.error) && type(value.error) == map && has(value.error.message) ? value.error.message :
+  (has(value.error) && type(value.error) == string ? value.error : null)))
+actions:
+  test_api_key:
+    label: Check the API key
+    description: Whether the key works, and the name of the team it belongs to.
+    method: GET
+    path: /api-key
+    output: { success: boolean, teamName: text }
+  create_contact:
+    label: Add a contact
+    description: A new contact in the audience. Loops refuses an email it already has; Add or change a contact takes either.
+    write: true
+    method: POST
+    path: /contacts/create
+    inputs: &contact_inputs
+      - { name: email, label: Email, required: true }
+      - { name: first_name, label: First name }
+      - { name: last_name, label: Last name }
+      - { name: user_id, label: "Your own id for them" }
+      - { name: user_group, label: "A group to keep them in, such as customers" }
+      - { name: source, label: "Where they came from (API when empty)" }
+      - { name: subscribed, label: "They get campaigns and workflow emails (true unless they have unsubscribed)", kind: boolean }
+      - { name: mailing_lists, label: "Mailing lists to put them on or take them off (as JSON), such as {\"cm06f5v0e45nf0ml5754o9cix\": true}", kind: record }
+    send: &contact_send
+      email: '{{ input.email }}'
+      firstName: '{{ input.first_name }}'
+      lastName: '{{ input.last_name }}'
+      userId: '{{ input.user_id }}'
+      userGroup: '{{ input.user_group }}'
+      source: '{{ input.source }}'
+      subscribed: '{{ input.subscribed }}'
+      mailingLists: '{{ input.mailing_lists }}'
+    output: &saved { success: boolean, id: text }
+  update_contact:
+    label: Add or change a contact
+    description: A contact found by email or by your own id and changed - or made, when there is none. What is not given stays as it is.
+    write: true
+    method: PUT
+    path: /contacts/update
+    inputs:
+      - { name: email, label: "Email (or your own id for them, below)" }
+      - { name: user_id, label: "Your own id for them" }
+      - { name: first_name, label: First name }
+      - { name: last_name, label: Last name }
+      - { name: user_group, label: "A group to keep them in, such as customers" }
+      - { name: source, label: "Where they came from" }
+      - { name: subscribed, label: "They get campaigns and workflow emails", kind: boolean }
+      - { name: mailing_lists, label: "Mailing lists to put them on or take them off (as JSON), such as {\"cm06f5v0e45nf0ml5754o9cix\": true}", kind: record }
+    send: *contact_send
+    output: *saved
+  set_contact_properties:
+    label: Set a contact's properties
+    description: >-
+      A contact found by email or by your own id (or made) and given values for any of the account's contact
+      properties, your custom ones among them.
+    write: true
+    method: PUT
+    path: /contacts/update
+    inputs:
+      - name: contact
+        label: "The contact (as JSON): email or userId, and each property by its key, such as {\"email\": \"ann@example.com\", \"planName\": \"pro\", \"seats\": 5}"
+        kind: record
+        required: true
+    # A contact's properties are the body itself, at its top.
+    send: '{{ input.contact }}'
+    output: *saved
+  find_contact:
+    label: Find a contact
+    description: The contact with an email address, or with your own id for them - with every property - or nothing when there is none.
+    method: GET
+    path: /contacts/find
+    inputs:
+      - { name: email, label: "Email (or your own id for them, below - not both)" }
+      - { name: user_id, label: "Your own id for them" }
+    query: { email: '{{ input.email }}', userId: '{{ input.user_id }}' }
+    items: value
+    output: { id: text, email: text, firstName: text, lastName: text, source: text, subscribed: boolean, userGroup: text, userId: text, mailingLists: record, optInStatus: text }
+  delete_contact:
+    label: Delete a contact
+    description: A contact removed from the audience, by email or by your own id for them.
+    write: true
+    method: POST
+    path: /contacts/delete
+    inputs:
+      - { name: email, label: "Email (or your own id for them, below)" }
+      - { name: user_id, label: "Your own id for them" }
+    send: { email: '{{ input.email }}', userId: '{{ input.user_id }}' }
+    output: { success: boolean, message: text }
+  get_suppression:
+    label: Look up whether a contact is suppressed
+    description: Whether Loops has stopped sending to a contact - after a bounce or a complaint - and how many more may be taken off that list.
+    method: GET
+    path: /contacts/suppression
+    inputs:
+      - { name: email, label: "Email (or your own id for them, below - not both)" }
+      - { name: user_id, label: "Your own id for them" }
+    query: { email: '{{ input.email }}', userId: '{{ input.user_id }}' }
+    output: { contact: record, isSuppressed: boolean, removalQuota: record }
+  remove_suppression:
+    label: Take a contact off the suppression list
+    description: A suppressed contact let back in, so Loops sends to them again. Loops allows only so many of these.
+    write: true
+    method: DELETE
+    path: /contacts/suppression
+    inputs:
+      - { name: email, label: "Email (or your own id for them, below - not both)" }
+      - { name: user_id, label: "Your own id for them" }
+    query: { email: '{{ input.email }}', userId: '{{ input.user_id }}' }
+    output: { success: boolean, message: text, removalQuota: record }
+  list_contact_properties:
+    label: List contact properties
+    description: The properties the account keeps for each contact - Loops' own and the custom ones - with the key and kind of each.
+    method: GET
+    path: /contacts/properties
+    inputs: [{ name: list, label: "all (when empty) or custom" }]
+    query: { list: '{{ input.list }}' }
+    items: value
+    output: { key: text, label: text, type: text }
+  create_contact_property:
+    label: Add a contact property
+    description: A new custom property every contact can have a value for.
+    write: true
+    method: POST
+    path: /contacts/properties
+    inputs:
+      - { name: name, label: "The property's key, in camelCase, such as planName", required: true }
+      - { name: type, label: "Its kind: string, number, boolean or date", required: true }
+    send: { name: '{{ input.name }}', type: '{{ input.type }}' }
+    output: { success: boolean }
+  list_mailing_lists:
+    label: List mailing lists
+    description: The account's mailing lists, with the id each is named by and whether people can choose it themselves.
+    method: GET
+    path: /lists
+    items: value
+    output: { id: text, name: text, description: text, isPublic: boolean }
+  send_event:
+    label: Send an event
+    description: Something a contact did - signed up, upgraded, cancelled - told to Loops, where it starts the workflows that wait for it. A contact not yet there is made.
+    write: true
+    method: POST
+    path: /events/send
+    inputs:
+      - { name: event_name, label: "The event's name, as the workflow has it, such as signup", required: true }
+      - { name: email, label: "The contact's email (or your own id for them, below)" }
+      - { name: user_id, label: "Your own id for them" }
+      - { name: event_properties, label: "Details the workflow's emails can use (as JSON), such as {\"plan\": \"pro\"}", kind: record }
+      - { name: mailing_lists, label: "Mailing lists to put them on or take them off (as JSON)", kind: record }
+    send:
+      eventName: '{{ input.event_name }}'
+      email: '{{ input.email }}'
+      userId: '{{ input.user_id }}'
+      eventProperties: '{{ input.event_properties }}'
+      mailingLists: '{{ input.mailing_lists }}'
+    output: { success: boolean }
+  send_transactional_email:
+    label: Send a transactional email
+    description: One email to one address - a receipt, a sign-in link - from a transactional email published in Loops, with values for its variables.
+    write: true
+    method: POST
+    path: /transactional
+    inputs:
+      - { name: email, label: "To (an email address)", required: true }
+      - { name: transactional_id, label: "The transactional email's id", required: true }
+      - { name: data_variables, label: "Values for its variables (as JSON), such as {\"loginUrl\": \"https://northwind.example/in/abc\"}", kind: record }
+      - { name: add_to_audience, label: "Add them as a contact too, if they are not one", kind: boolean }
+    send:
+      email: '{{ input.email }}'
+      transactionalId: '{{ input.transactional_id }}'
+      dataVariables: '{{ input.data_variables }}'
+      addToAudience: '{{ input.add_to_audience }}'
+    output: { success: boolean }
+  list_transactional_emails:
+    label: List transactional emails
+    description: The account's transactional emails, newest first, with the id and the variables each one takes.
+    method: GET
+    path: /transactional-emails
+    query: { perPage: "50" }
+    items: value.data
+    next: &next "value.pagination.nextCursor == null ? null : {'cursor': value.pagination.nextCursor}"
+    output: { id: text, name: text, url: text, dataVariables: list, transactionalGroupId: text, draftEmailMessageId: text, publishedEmailMessageId: text, createdAt: text, updatedAt: text }
+  get_transactional_email_metrics:
+    label: Look up a transactional email's figures
+    description: How many of a transactional email were sent and delivered, and how many bounced or were reported as spam, since it began.
+    method: GET
+    path: '/transactional-emails/{{ input.transactional_id }}/metrics'
+    inputs: [{ name: transactional_id, label: "The transactional email's id", required: true }]
+    output: { sends: number, deliveries: number, spamReports: number, hardBounces: number, softBounces: number }
+  list_campaigns:
+    label: List campaigns
+    description: The account's campaigns - one-off emails to the audience or part of it - with whether each is a draft, scheduled, sending or sent.
+    method: GET
+    path: /campaigns
+    query: { perPage: "50" }
+    items: value.data
+    next: *next
+    output: &campaign { id: text, name: text, status: text, url: text, emailMessageId: text, campaignGroupId: text, mailingListId: text, audienceSegmentId: text, audienceFilter: record, scheduling: record, createdAt: text, updatedAt: text }
+  get_campaign:
+    label: Look up a campaign
+    description: One campaign with its status, who it goes to and when.
+    method: GET
+    path: '/campaigns/{{ input.campaign_id }}'
+    inputs: [{ name: campaign_id, label: "The campaign's id", required: true }]
+    output: *campaign
+  get_campaign_metrics:
+    label: Look up a campaign's figures
+    description: How a campaign did - sends, opens, clicks, unsubscribes, spam reports and bounces.
+    method: GET
+    path: '/campaigns/{{ input.campaign_id }}/metrics'
+    inputs: [{ name: campaign_id, label: "The campaign's id", required: true }]
+    output: { sends: number, opens: number, clicks: number, unsubscribes: number, spamReports: number, hardBounces: number, softBounces: number }
+  list_workflows:
+    label: List workflows
+    description: The account's workflows - the emails Loops sends by itself after an event or a change - with their ids.
+    method: GET
+    path: /workflows
+    query: { perPage: "50" }
+    items: value.data
+    next: *next
+    output: { id: text, name: text, url: text, workflowGroupId: text, createdAt: text, updatedAt: text }

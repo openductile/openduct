@@ -26,7 +26,7 @@ use studio::{call, owner, start};
 /// One request with a body of bytes; the answer's status, headers and body as they came.
 fn raw(addr: &str, method: &str, path: &str, headers: &[String], body: &[u8]) -> (u16, String, Vec<u8>) {
     let mut stream = TcpStream::connect(addr).unwrap();
-    stream.set_read_timeout(Some(Duration::from_secs(40))).unwrap();
+    stream.set_read_timeout(Some(Duration::from_secs(120))).unwrap();
     let mut head = format!("{method} {path} HTTP/1.1\r\nhost: {addr}\r\nconnection: close\r\n");
     for h in headers {
         head.push_str(h);
@@ -194,4 +194,87 @@ fn an_upload_is_read_made_a_spreadsheet_and_downloaded_from_the_run() {
     let (status, _, said) = raw(&studio, "POST", &hook, &[kind], &body);
     assert_eq!(status, 422, "{}", String::from_utf8_lossy(&said));
     assert!(String::from_utf8_lossy(&said).contains("at most 10 files"));
+}
+
+/// A webhook answered with a file: the caller gets its bytes, its type and its name - saved as a download, or shown
+/// where it is opened (a page that could run scripts kept from running them).
+#[test]
+fn a_webhook_is_answered_with_a_file() {
+    let data = tempfile::tempdir().unwrap();
+    let running = start(data.path());
+    let studio = running.studio.clone();
+    let signed = owner(&studio);
+    let definition = json!({
+        "format": 2,
+        "name": "Sheet back",
+        "trigger": { "webhook": {} },
+        "steps": [
+            { "name": "is_page", "if": {
+                "when": "{{ value.note = \"page\" }}",
+                "then": [{ "name": "page", "respond": { "file": "{{ value.orders }}", "disposition": "inline", "within": "2m" } }],
+                "else": [
+                    { "name": "rows", "extract_file": { "file": "{{ value.orders }}" } },
+                    { "name": "sheet", "convert": { "format": "csv", "rows": "{{ steps.rows.rows }}", "name": "back.csv" } },
+                    { "name": "answer", "respond": { "file": "{{ steps.sheet }}", "headers": { "x-rows": "{{ steps.rows.count }}" } } },
+                ],
+            } },
+        ],
+    });
+    let made = call(
+        &studio,
+        &signed,
+        "POST",
+        "/api/workflows",
+        Some(&json!({ "definition": definition }).to_string()),
+    );
+    assert_eq!(made.status, 201, "{}", made.body);
+    let id = made.body["id"].as_str().unwrap().to_owned();
+    let hook = made.body["hook"].as_str().unwrap().to_owned();
+    let on = call(
+        &studio,
+        &signed,
+        "POST",
+        &format!("/api/workflows/{id}/active"),
+        Some(r#"{"active": true}"#),
+    );
+    assert_eq!(on.status, 200, "{}", on.body);
+
+    let csv: &[u8] = b"id,qty\nA-1,3\nA-2,1\n";
+    let (kind, body) = form(&[("orders", "orders.csv", "text/csv", csv)]);
+    let (status, head, bytes) = raw(&studio, "POST", &hook, &[kind], &body);
+    assert_eq!(status, 200, "{head}\n{}", String::from_utf8_lossy(&bytes));
+    let head = head.to_ascii_lowercase();
+    assert!(head.contains("content-type: text/csv"), "{head}");
+    assert!(
+        head.contains("content-disposition: attachment; filename=\"back.csv\""),
+        "{head}"
+    );
+    assert!(head.contains("x-rows: 2"), "{head}");
+    assert_eq!(
+        String::from_utf8_lossy(&bytes).lines().count(),
+        3,
+        "{}",
+        String::from_utf8_lossy(&bytes)
+    );
+
+    // Shown where it is opened: an HTML page sent back is kept from running its scripts.
+    let page: &[u8] = b"id,qty\n<script>alert(1)</script>,1\n";
+    let mut body = b"--b0und\r\nContent-Disposition: form-data; name=\"note\"\r\n\r\npage\r\n".to_vec();
+    body.extend_from_slice(
+        b"--b0und\r\nContent-Disposition: form-data; name=\"orders\"; filename=\"p.html\"\r\nContent-Type: text/html\r\n\r\n",
+    );
+    body.extend_from_slice(page);
+    body.extend_from_slice(b"\r\n--b0und--\r\n");
+    let kind = "content-type: multipart/form-data; boundary=b0und".to_owned();
+    let (status, head, bytes) = raw(&studio, "POST", &hook, &[kind], &body);
+    let head = head.to_ascii_lowercase();
+    assert_eq!(status, 200, "{head}");
+    assert!(head.contains("content-type: text/html"), "{head}");
+    assert!(
+        head.contains("content-disposition: inline; filename=\"p.html\""),
+        "{head}"
+    );
+    assert!(head.contains("content-security-policy: sandbox"), "{head}");
+    assert_eq!(bytes, page);
+    studio::stop(running);
 }

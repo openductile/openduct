@@ -1,0 +1,122 @@
+format: 2
+name: B-roll clips for each scene of your script, made with Runway and saved to Google Drive
+description: >-
+  For a video editor or a small studio: paste a script into a form, with each scene in a paragraph of its own that
+  starts with SCENE (such as "SCENE 2: rain on a café window at night, warm light inside"). For each scene, up to
+  eight, Runway makes a short clip from what the scene describes - five seconds, wide or tall as chosen - and the clips
+  are saved, numbered in the script's order, in a new Google Drive folder named after the video, with a shot list that
+  says which scene each clip is and which could not be made, and why. Paragraphs that do not start with SCENE (the
+  voice-over, notes) are left out. Each clip uses Runway credits. Only the scenes' descriptions go to Runway; nothing is
+  sent to any other model. Needs: a Runway credential called runway, and a Google Drive sign-in called drive.
+category: AI
+trigger:
+  form:
+    title: B-roll for a script
+    description: Each scene in a paragraph of its own, starting with SCENE and a colon.
+    fields:
+      - { name: title, label: The video's name, type: text, required: true, max_length: 80 }
+      - { name: script, label: The script, type: long_text, required: true, max_length: 20000 }
+      - { name: shape, label: Wide or tall, type: dropdown, options: ["Wide (16:9)", "Tall (9:16)"], required: true }
+# What a test runs on: a form answer.
+sample:
+  title: Autumn menu launch
+  script: |-
+    VO: This autumn, the kitchen slows down.
+
+    SCENE 1: Morning light through a bakery window, flour dust in the air, slow push in
+
+    SCENE 2: Close-up of hands folding pastry dough on a marble counter
+
+    Music fades.
+  shape: Wide (16:9)
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the Drive folder the videos' folders go in, the model, the seconds and the most scenes.
+      parent_folder_id: '{{ "1AbCdEfGhIjKlMnOpQrStUvWxYz012345" }}'
+      model: '{{ "gen4.5" }}'
+      seconds: '{{ 5 }}'
+      most_scenes: '{{ 8 }}'
+  - name: scenes
+    set:
+      list: >-
+        {{ FirstN(ForAll(Filter(ForAll(Split(Substitute(value.script, Char(13), ""), Char(10) & Char(10)) As p, { text: Trim(p) }),
+        StartsWith(Upper(text), "SCENE")) As s, { prompt: Left(Trim(regex_replace(s.text, "^(?i)SCENE[^:]*:", "")), 1000),
+        heading: Trim(regex_extract(s.text, "^(?i)(SCENE[^:]*):", 1)) }), steps.settings.most_scenes) }}
+  - where: '{{ CountRows(Coalesce(steps.scenes.list, [])) > 0 }}'
+  - name: folder
+    google_drive:
+      action: make_folder
+      credential: drive
+      name: '{{ value.title & " - b-roll " & format_time(Now(), "%Y-%m-%d") }}'
+      parent_id: "{{ steps.settings.parent_folder_id }}"
+    retry: { attempts: 3, wait: 30s }
+  - name: clips
+    for_each:
+      items: "{{ ForAll(Sequence(CountRows(steps.scenes.list)) As n, Patch(Index(steps.scenes.list, n), { number: n })) }}"
+      steps:
+        - name: started
+          runway:
+            action: text_to_video
+            credential: runway
+            model: "{{ steps.settings.model }}"
+            prompt_text: "{{ item.prompt }}"
+            ratio: '{{ If(StartsWith(value.shape, "Tall"), "720:1280", "1280:720") }}'
+            duration: "{{ steps.settings.seconds }}"
+          retry: { attempts: 3, wait: 30s }
+        # A clip takes a minute or two: look every 30 seconds, for up to ten minutes.
+        - name: checks
+          for_each:
+            items: "{{ Sequence(20) }}"
+            steps:
+              - name: pause
+                wait: 30s
+              - name: task
+                runway: { action: get_task, credential: runway, task_id: "{{ steps.started.id }}" }
+                retry: { attempts: 3, wait: 15s }
+              - name: finished
+                if:
+                  when: '{{ steps.task.status in ["SUCCEEDED", "FAILED", "CANCELLED"] }}'
+                  then:
+                    - stop: {}
+        - name: final
+          runway: { action: get_task, credential: runway, task_id: "{{ steps.started.id }}" }
+          retry: { attempts: 3, wait: 15s }
+        - name: made
+          if:
+            when: '{{ And(steps.final.status = "SUCCEEDED", CountRows(Coalesce(steps.final.output, [])) > 0) }}'
+            then:
+              - name: download
+                http:
+                  url: "{{ First(steps.final.output) }}"
+                  response: file
+                  timeout: 2m
+                  fail_on_status: true
+                  # What a test reads instead of the video.
+                  sample: "MP4 video"
+                retry: { attempts: 3, wait: 30s }
+              - name: saved
+                google_drive:
+                  action: upload_file
+                  credential: drive
+                  file: "{{ steps.download.body }}"
+                  name: '{{ "Scene " & Text(item.number, "00") & " - " & Left(regex_replace(item.prompt, "[^A-Za-z0-9 ,.-]", ""), 60) & ".mp4" }}'
+                  folder_id: "{{ steps.folder.id }}"
+                retry: { attempts: 3, wait: 30s }
+        - name: line
+          set:
+            text: >-
+              {{ Text(item.number, "00") & ". " & Coalesce(item.heading, "Scene") & ": " & item.prompt & Char(10) & "    " &
+              If(steps.final.status = "SUCCEEDED", "made, " & steps.settings.seconds & " seconds",
+              If(steps.final.status = "FAILED", "not made: " & Coalesce(steps.final.failure, steps.final.failureCode, "Runway did not say why"),
+              "not made: still " & Lower(Coalesce(steps.final.status, "waiting")) & " after ten minutes - see Runway's tasks")) }}
+  - name: shot_list
+    google_drive:
+      action: upload_file
+      credential: drive
+      name: Shot list.txt
+      folder_id: "{{ steps.folder.id }}"
+      content: >-
+        {{ value.title & " - b-roll from Runway (" & steps.settings.model & "), " & format_time(Now(), "%Y-%m-%d %H:%M UTC") &
+        Char(10) & Char(10) & Concat(steps.clips, line.text, Char(10)) }}
+    retry: { attempts: 3, wait: 30s }

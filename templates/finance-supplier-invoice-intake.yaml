@@ -1,3 +1,4 @@
+format: 2
 name: Take in supplier invoices, checked, with a reply to each
 description: >-
   Suppliers, or your e-invoicing portal, send each invoice to this workflow's address as JSON - its number, the
@@ -66,11 +67,11 @@ steps:
     switch:
       cases:
         - label: already had
-          when: size(steps.earlier) > 0
+          when: '{{ Len(steps.earlier) > 0 }}'
           steps:
             - respond: { status: 409, body: { error: "invoice {{ steps.check.number }} was sent before" } }
         - label: to correct
-          when: "!steps.check.ok"
+          when: '{{ Not(steps.check.ok) }}'
           steps:
             - name: tell
               gmail:
@@ -80,7 +81,7 @@ steps:
                 subject: "Invoice {{ steps.check.number }}: please correct and send it again"
                 text: >-
                   Thank you for invoice {{ steps.check.number }}. We cannot take it in as it is:
-                  {{ steps.check.problems.join('; ') }}. Please correct it and send it again.
+                  {{ Concat(steps.check.problems, Value, "; ") }}. Please correct it and send it again.
               on_error: continue
             - respond: { status: 422, body: { problems: "{{ steps.check.problems }}" } }
       default:
@@ -98,16 +99,16 @@ steps:
               due: "{{ value.due }}"
         - name: pdf
           if:
-            when: has(value.pdf) && value.pdf != ''
+            when: '{{ And(Not(IsMissing(value.pdf)), value.pdf <> "") }}'
             then:
               - name: file
-                convert: { format: base64, base64: value.pdf, name: "{{ steps.check.number }}.pdf", type: application/pdf }
+                convert: { format: base64, base64: '{{ value.pdf }}', name: "{{ steps.check.number }}.pdf", type: application/pdf }
               - name: saved
                 storage:
                   action: write
                   root: invoices
                   path: "{{ steps.check.number }}.pdf"
-                  file: steps.file
+                  file: '{{ steps.file }}'
         - name: thanks
           gmail:
             action: send_email
@@ -115,7 +116,7 @@ steps:
             to: "{{ steps.check.email }}"
             subject: "Invoice {{ steps.check.number }} received"
             text: >-
-              Thank you - we have invoice {{ steps.check.number }} for {{ '%.2f'.format([steps.check.amount]) }}
+              Thank you - we have invoice {{ steps.check.number }} for {{ Text(steps.check.amount, "0.00") }}
               {{ steps.check.currency }}, due {{ value.due }}. You hear from us only if something is wrong.
           retry: { attempts: 3, wait: 10s }
         - respond: { status: 201, body: { received: "{{ steps.check.number }}" } }

@@ -1,3 +1,4 @@
+format: 2
 name: A reading list you fill from Telegram
 description: >-
   Send your Telegram bot a link to an article: the page is fetched and read as text, a model sums it up in
@@ -17,10 +18,10 @@ sample:
 steps:
   - name: link
     set:
-      url: "value.text == null ? null : regex.extract(value.text, r'https?://[^\\s<>]+')"
+      url: '{{ If(value.text = Blank(), Blank(), regex_extract(value.text, "https?://[^\s<>]+")) }}'
   - name: no_link
     if:
-      when: steps.link.url == null
+      when: '{{ steps.link.url = Blank() }}'
       then:
         - name: ask
           telegram:
@@ -41,25 +42,26 @@ steps:
         under the plans.</p></body></html>
     retry: { attempts: 2, wait: 5s }
   - name: text
-    extract_file: { file: steps.page.body, format: html }
+    extract_file: { file: '{{ steps.page.body }}', format: html }
   - name: gist
     ai:
       credential: model
       system: You sum up an article in three short bullet points for someone deciding whether to read it. Plain words.
-      prompt: "{{ steps.text.text.substring(0, math.least(size(steps.text.text), 40000)) }}"
+      prompt: "{{ Mid(steps.text.text, 1, Min(Len(steps.text.text), 40000) - 0) }}"
       max_tokens: 250
   - name: facts
     set:
-      title: "has(steps.text.title) && steps.text.title != '' ? steps.text.title : steps.link.url"
+      title: >-
+        {{ If(And(Not(IsMissing(steps.text.title)), steps.text.title <> ""), steps.text.title, steps.link.url) }}
       # About 230 words a minute.
-      minutes: "math.ceil(double(size(steps.text.text.split(' '))) / 230.0)"
+      minutes: '{{ RoundUp(Value(Len(Split(steps.text.text, " "))) / 230, 0) }}'
   - name: save
     google_sheets:
       action: add_row
       credential: sheets
       spreadsheet_id: your-spreadsheet-id
       sheet: Reading list
-      values: ["{{ string(timestamp(value.date)).substring(0, 10) }}", "{{ steps.facts.title }}", "{{ steps.link.url }}", "{{ steps.facts.minutes }}", "{{ steps.gist.text }}"]
+      values: ["{{ Mid(Text(DateTimeValue(value.date)), 1, 10) }}", "{{ steps.facts.title }}", "{{ steps.link.url }}", "{{ steps.facts.minutes }}", "{{ steps.gist.text }}"]
     retry: { attempts: 3, wait: 30s }
   - name: reply
     telegram:

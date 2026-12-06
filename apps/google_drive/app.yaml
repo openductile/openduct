@@ -1,5 +1,6 @@
 # Copyright 2026 Ductile AI, Inc
 # SPDX-License-Identifier: Apache-2.0
+format: 2
 app: google_drive
 name: Google Drive
 category: files
@@ -28,6 +29,36 @@ actions:
     query: { q: "{{ input.q }}", pageSize: "100", fields: "nextPageToken, files(id, name, mimeType, modifiedTime, webViewLink)" }
     items: value.files
     next: "value.nextPageToken == null ? null : {'pageToken': value.nextPageToken}"
+  get_file:
+    label: Get a file's details
+    description: A file's or folder's name, type, size, folders, owner, dates and link, by its id.
+    method: GET
+    path: "/files/{{ input.file_id }}"
+    inputs:
+      - { name: file_id, label: "The file's or folder's id", required: true }
+    query: { supportsAllDrives: "true", fields: "id,name,mimeType,size,parents,createdTime,modifiedTime,webViewLink,owners(displayName,emailAddress)" }
+    output: { id: text, name: text, mimeType: text, size: text, parents: list, createdTime: text, modifiedTime: text, webViewLink: text, owners: list }
+  download_file:
+    label: Download a file
+    description: A file stored in Drive (a PDF, an image, an Office file), kept by the run as a file.
+    method: GET
+    path: "/files/{{ input.file_id }}"
+    inputs:
+      - { name: file_id, label: "The file's id", required: true }
+    query: { alt: media }
+    response: file
+  export_file:
+    label: Export a Google Docs, Sheets or Slides file
+    description: >-
+      A file made in Google Docs, Sheets or Slides, turned into another format - PDF by default (text/plain,
+      text/csv and Office formats too) - and kept by the run as a file. Drive exports files of up to 10 MB.
+    method: GET
+    path: "/files/{{ input.file_id }}/export"
+    inputs:
+      - { name: file_id, label: "The file's id", required: true }
+      - { name: type, label: "As which type (application/pdf when empty; text/plain, text/csv...)" }
+    query: { mimeType: '{{ If(IsBlank(input.type), "application/pdf", input.type) }}' }
+    response: file
   make_folder:
     label: Make a folder
     write: true
@@ -39,7 +70,39 @@ actions:
     send:
       name: "{{ input.name }}"
       mimeType: application/vnd.google-apps.folder
-      parents: "{{ input.parent_id == null ? null : [input.parent_id] }}"
+      parents: "{{ If((input.parent_id = Blank()), Blank(), If(IsBlank(input.parent_id), Blank(), [input.parent_id])) }}"
+  move_file:
+    label: Move or rename a file
+    description: A file or folder moved into another folder (out of the ones it was in), renamed, or both; its id, name, folders and link given back.
+    write: true
+    method: GET
+    path: "/files/{{ input.file_id }}"
+    query: { supportsAllDrives: "true", fields: "id,name,parents" }
+    inputs:
+      - { name: file_id, label: "The file's or folder's id", required: true }
+      - { name: folder_id, label: "Into this folder (its id; where it is when empty)" }
+      - { name: name, label: "Its new name (as it is when empty)" }
+    then:
+      - method: PATCH
+        path: "/files/{{ input.file_id }}"
+        query:
+          addParents: "{{ input.folder_id }}"
+          removeParents: '{{ If(IsBlank(input.folder_id), Blank(), Concat(Coalesce(input.previous.parents, []), Value, ",")) }}'
+          supportsAllDrives: "true"
+          fields: "id,name,mimeType,parents,webViewLink"
+        send:
+          name: "{{ input.name }}"
+    output: { id: text, name: text, mimeType: text, parents: list, webViewLink: text }
+  list_permissions:
+    label: Who may open a file
+    description: Everyone a file or folder is shared with - each person, group, domain or "anyone with the link", with their role and address - those it has from its folder or shared drive too; every page.
+    method: GET
+    path: "/files/{{ input.file_id }}/permissions"
+    inputs:
+      - { name: file_id, label: "The file's or folder's id", required: true }
+    query: { supportsAllDrives: "true", pageSize: "100", fields: "nextPageToken, permissions(id, type, role, emailAddress, domain, allowFileDiscovery, deleted)" }
+    items: value.permissions
+    next: "value.nextPageToken == null ? null : {'pageToken': value.nextPageToken}"
   share_file:
     label: Share a file or folder
     write: true
@@ -51,6 +114,47 @@ actions:
       - { name: role, label: "reader, commenter or writer", required: true }
     query: { sendNotificationEmail: "true" }
     send: { type: user, emailAddress: "{{ input.email }}", role: "{{ input.role }}" }
+  trash_file:
+    label: Move a file or folder to the bin
+    description: >-
+      A file or folder moved to Drive's bin (a folder with what is in it), where it stays 30 days and can be put back;
+      Drive empties the bin after that.
+    write: true
+    method: PATCH
+    path: "/files/{{ input.file_id }}"
+    inputs:
+      - { name: file_id, label: "The file's or folder's id", required: true }
+    query: { fields: "id,name,trashed" }
+    send: { trashed: true }
+    output: { id: text, name: text, trashed: boolean }
+  upload_file:
+    label: Upload a file
+    description: >-
+      A run's file - or text given as content - saved in Drive, in a folder or at the top of My Drive, under the name
+      given (the file's own by default): its id, name, type, size and link given back.
+    write: true
+    method: POST
+    path: /files
+    by:
+      google_drive: { url: "https://www.googleapis.com/upload/drive/v3/files" }
+    body: raw
+    query: { uploadType: media, fields: "id,parents" }
+    inputs:
+      - { name: file, label: "The file (a run's, from an earlier step)", kind: record }
+      - { name: content, label: "Or the text it holds (a CSV, a report)" }
+      - { name: name, label: "Its name, such as invoice.pdf (the file's own by default)" }
+      - { name: folder_id, label: "In this folder (its id, the end of its address; My Drive when empty)" }
+    send: "{{ If(And(Not(IsMissing(input.file)), (input.file <> Blank())), input.file, input.content) }}"
+    then:
+      - method: PATCH
+        path: "/files/{{ input.previous.id }}"
+        query:
+          addParents: "{{ input.folder_id }}"
+          removeParents: '{{ If(IsBlank(input.folder_id), Blank(), Concat(input.previous.parents, Value, ",")) }}'
+          fields: "id,name,mimeType,size,webViewLink,parents"
+        send:
+          name: '{{ If(And(Not(IsMissing(input.name)), (input.name <> Blank())), input.name, If(And(Not(IsMissing(input.file)), (input.file <> Blank())), input.file.name, "file.txt")) }}'
+    output: { id: text, name: text, mimeType: text, size: text, webViewLink: text, parents: list }
 triggers:
   new_file:
     label: A new file
@@ -61,7 +165,7 @@ triggers:
       method: GET
       path: /files
       query:
-        q: 'trashed = false{{ input.folder_id == null ? "" : " and ''" + input.folder_id + "'' in parents" }}'
+        q: 'trashed = false{{ If((input.folder_id = Blank()), "", If(IsBlank(input.folder_id), Blank(), (" and ''" & input.folder_id) & "'' in parents")) }}'
         orderBy: createdTime desc
         pageSize: "50"
         fields: "nextPageToken, files(id, name, mimeType, createdTime, modifiedTime, webViewLink, parents, size)"
@@ -78,7 +182,7 @@ triggers:
       method: GET
       path: /files
       query:
-        q: 'trashed = false{{ input.folder_id == null ? "" : " and ''" + input.folder_id + "'' in parents" }}'
+        q: 'trashed = false{{ If((input.folder_id = Blank()), "", If(IsBlank(input.folder_id), Blank(), (" and ''" & input.folder_id) & "'' in parents")) }}'
         orderBy: modifiedTime desc
         pageSize: "50"
         fields: "nextPageToken, files(id, name, mimeType, createdTime, modifiedTime, webViewLink, parents, size)"

@@ -1,0 +1,111 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# MaintainX: written by hand from MaintainX's REST API v1 description, https://api.getmaintainx.com/v1/openapi.json
+# (shown at https://api.getmaintainx.com/v1/docs, read 2026-12-04): bearer API keys, x-organization-id for a key of
+# several organisations, POST /workorders, PATCH /workorders/external/{externalId} (create or update by an outside
+# id), GET /workorders/{id}, POST /workorders/{id}/comments, PATCH /workorders/{id}/status, and the {errors: [{error}]}
+# and {error} refusals.
+format: 2
+app: maintainx
+name: MaintainX
+category: operations
+description: "Work orders in MaintainX, the maintenance app: opened (once per outside id), read, commented on and moved along."
+docs: https://api.getmaintainx.com/v1/docs
+hosts: [api.getmaintainx.com]
+base_url: https://api.getmaintainx.com/v1
+sign_in:
+  - id: maintainx
+    label: An API key
+    fields:
+      - { name: api_key, label: "The API key (Settings → Integrations → API Keys)", secret: true }
+      - { name: organization_id, label: "The organisation's id, only for a key that works for several", optional: true }
+    headers:
+      Authorization: "Bearer {{ credential.api_key }}"
+      x-organization-id: "{{ credential.organization_id }}"
+# MaintainX lists what is wrong in errors, or says it in error.
+error: >-
+  status < 400 ? null
+  : (has(value.errors) && size(value.errors) > 0 ? value.errors.map(e, e.error).join('; ')
+    : (has(value.error) ? value.error : null))
+actions:
+  create_work_order:
+    label: Open a work order
+    description: "A new work order: its title, what to do, priority, the asset and location, categories, the team it goes to and when it is due."
+    write: true
+    method: POST
+    path: /workorders
+    inputs: &order_inputs
+      - { name: title, label: Title, required: true }
+      - { name: description, label: "What to do" }
+      - { name: priority, label: "NONE, LOW, MEDIUM or HIGH" }
+      - { name: asset_id, label: "The asset's id in MaintainX", kind: number }
+      - { name: location_id, label: "The location's id in MaintainX", kind: number }
+      - { name: categories, label: "Categories, as MaintainX names them", kind: list }
+      - { name: team_id, label: "The team it goes to (its id)", kind: number }
+      - { name: due_date, label: "When it is due (such as 2026-12-05T16:00:00Z)" }
+      - { name: type, label: "REACTIVE, PREVENTIVE or OTHER" }
+    send: &order_send
+      title: "{{ input.title }}"
+      description: "{{ input.description }}"
+      priority: "{{ input.priority }}"
+      assetId: "{{ input.asset_id }}"
+      locationId: "{{ input.location_id }}"
+      categories: "{{ input.categories }}"
+      assignees: '{{ If(IsBlank(input.team_id), Blank(), [{ type: "TEAM", id: input.team_id }]) }}'
+      dueDate: "{{ input.due_date }}"
+      type: "{{ input.type }}"
+    output: { id: number }
+  upsert_work_order:
+    label: Open or update a work order by an outside id
+    description: >-
+      The work order kept under an id from another system - such as an alert's - opened when there is none, and
+      updated (and brought back, if deleted) when there is.
+    write: true
+    method: PATCH
+    path: "/workorders/external/{{ input.external_id }}"
+    inputs:
+      - { name: external_id, label: "The outside id, unique in your organisation", required: true }
+      - { name: title, label: Title, required: true }
+      - { name: description, label: "What to do" }
+      - { name: priority, label: "NONE, LOW, MEDIUM or HIGH" }
+      - { name: asset_id, label: "The asset's id in MaintainX", kind: number }
+      - { name: location_id, label: "The location's id in MaintainX", kind: number }
+      - { name: categories, label: "Categories, as MaintainX names them", kind: list }
+      - { name: team_id, label: "The team it goes to (its id)", kind: number }
+      - { name: due_date, label: "When it is due (such as 2026-12-05T16:00:00Z)" }
+      - { name: type, label: "REACTIVE, PREVENTIVE or OTHER" }
+    send: *order_send
+    result: value.workOrder
+    output: &order { id: number, sequentialId: number, title: text, status: text, priority: text, assetId: number, locationId: number, externalId: text, createdAt: text, updatedAt: text }
+  get_work_order:
+    label: Get a work order
+    description: "One work order: title, status (OPEN, IN_PROGRESS, ON_HOLD, DONE, CANCELED), priority, asset and dates."
+    method: GET
+    path: "/workorders/{{ input.work_order_id }}"
+    inputs:
+      - { name: work_order_id, label: "The work order's id", kind: number, required: true }
+    result: value.workOrder
+    output: *order
+  add_comment:
+    label: Comment on a work order
+    description: A comment in a work order's conversation.
+    write: true
+    method: POST
+    path: "/workorders/{{ input.work_order_id }}/comments"
+    inputs:
+      - { name: work_order_id, label: "The work order's id", kind: number, required: true }
+      - { name: content, label: The comment, required: true }
+    send: { content: "{{ input.content }}" }
+    output: { id: number }
+  set_status:
+    label: Move a work order along
+    description: "A work order's status: OPEN, IN_PROGRESS, ON_HOLD, DONE or CANCELED."
+    write: true
+    method: PATCH
+    path: "/workorders/{{ input.work_order_id }}/status"
+    inputs:
+      - { name: work_order_id, label: "The work order's id", kind: number, required: true }
+      - { name: status, label: "OPEN, IN_PROGRESS, ON_HOLD, DONE or CANCELED", required: true }
+    send: { status: "{{ input.status }}" }
+    result: value.workOrder
+    output: *order

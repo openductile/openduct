@@ -1,0 +1,123 @@
+format: 2
+name: A website chat in Typebot that answers questions and hands buyers to sales in HubSpot
+description: >-
+  Your Typebot chat on your website asks a visitor's name and email, then sends each question here: an AI agent
+  answers questions about your product from the facts you give it, and when someone asks about prices, a quote, a
+  demo or buying, the chat is handed to sales instead - the visitor is added to HubSpot (or found there by email), a
+  deal is opened for them, and the whole chat so far is put on their timeline as a note, so whoever picks it up knows
+  what was asked; the visitor is told someone will write to them. Email addresses and phone numbers in what people
+  write are replaced before the agent sees them. Needs: a Typebot credential called typebot, a HubSpot credential
+  called hubspot, an AI credential called model, the bot's id below, and in the Typebot bot: Name and Email asked
+  first, a variable set to its Result ID, then an HTTP request block that POSTs {"message": "{{Question}}",
+  "session": "typebot-{{Result}}", "person": {"name": "{{Name}}", "email": "{{Email}}", "result": "{{Result}}"}} to
+  this chat's address followed by /messages, shows data.answer and ends the chat when data.handoff is true.
+category: Sales
+trigger:
+  chat:
+    texts:
+      title: Ask us
+      welcome: "Hi! Ask anything about the product."
+      placeholder: Your question
+    # Typebot calls the chat from its own servers, so no site needs to be named here.
+    origins: []
+    history: 10
+    limits: { message: 2000, per_session: 30, per_address: 300 }
+    wait: 1m
+# What a test runs on: a buying question as the Typebot bot sends it.
+sample:
+  message: Can I get a quote for 40 seats, and a demo next week?
+  session: typebot-clx0res00example000000014
+  history:
+    - { role: user, content: "Does it work with single sign-on?" }
+    - { role: assistant, content: "Yes - on the Team plan you can sign in with Google or Microsoft." }
+  person: { name: Jon Reyes, email: jon@studio.example, result: clx0res00example000000014 }
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the Typebot bot's id (in its address in the editor), what the agent may say about
+      # your product, and the HubSpot stage new deals start in.
+      bot_id: '{{ "clx0bot00example0000site1" }}'
+      facts: >-
+        {{ "Northwind Desk is a shared help-desk inbox for small teams. Plans: Starter (up to 3 people) and Team
+        (single sign-on, reports, up to 50 people). Works in the browser and on iOS and Android. Data is kept in the
+        EU. A 14-day trial needs no card." }}
+      deal_stage: '{{ "appointmentscheduled" }}'
+  - where: '{{ Len(Trim(Coalesce(value.message, ""))) > 0 }}'
+  - name: route
+    set:
+      to: '{{ If(regex_match(Lower(value.message), "\b(prices?|pricing|quotes?|demos?|buy|buying|purchase)\b"), "sales", "answer") }}'
+      name: '{{ Trim(Coalesce(value.person.name, "")) }}'
+      email: '{{ Lower(Trim(Coalesce(value.person.email, ""))) }}'
+      first_name: '{{ regex_replace(Trim(Coalesce(value.person.name, "")), "\s.*$", "") }}'
+      last_name: '{{ regex_replace(Trim(Coalesce(value.person.name, "")), "^\S+\s*", "") }}'
+  # A buying question: to sales, with the chat so far.
+  - if:
+      when: '{{ steps.route.to = "sales" }}'
+      then:
+        - if:
+            when: '{{ Not(regex_match(steps.route.email, "^[^@\s]+@[^@\s]+[.][^@\s]+$")) }}'
+            then:
+              - respond:
+                  body: { answer: "Happy to put you in touch with our sales team - what is the best email to reach you?", handoff: false }
+              - stop: {}
+        - name: transcript
+          typebot:
+            action: get_transcript
+            credential: typebot
+            bot_id: "{{ steps.settings.bot_id }}"
+            chat_id: "{{ value.person.result }}"
+          retry: { attempts: 2, wait: 5s }
+          on_error: continue
+        - name: chat_so_far
+          set:
+            lines: >-
+              {{ If(CountRows(Coalesce(steps.transcript, [])) > 0,
+                ForAll(Filter(steps.transcript As t, Not(IsBlank(t.text))) As t, If(t.role = "user", "Visitor: ", "Bot: ") & t.text),
+                Flatten([ ForAll(Coalesce(value.history, []) As h, If(h.role = "user", "Visitor: ", "Bot: ") & h.content), [ "Visitor: " & value.message ] ])) }}
+        - name: contact
+          hubspot:
+            action: upsert_contact
+            credential: hubspot
+            email: "{{ steps.route.email }}"
+            firstname: "{{ steps.route.first_name }}"
+            lastname: "{{ steps.route.last_name }}"
+          retry: { attempts: 3, wait: 10s }
+        - name: deal
+          hubspot:
+            action: create_deal
+            credential: hubspot
+            dealname: '{{ "Website chat: " & Coalesce(If(IsBlank(steps.route.name), Blank(), steps.route.name), steps.route.email) & " - " & Left(value.message, 60) }}'
+            dealstage: "{{ steps.settings.deal_stage }}"
+            contact_id: "{{ steps.contact.id }}"
+          retry: { attempts: 3, wait: 10s }
+        - hubspot:
+            action: add_contact_note
+            credential: hubspot
+            contact_id: "{{ steps.contact.id }}"
+            body: >-
+              {{ "<p><b>Handed to sales from the website chat</b></p><p>" &
+              Concat(steps.chat_so_far.lines, regex_replace(regex_replace(regex_replace(Value, "&", "&amp;"), "<", "&lt;"), ">", "&gt;"), "<br>") & "</p>" }}
+          retry: { attempts: 3, wait: 10s }
+        - respond:
+            body:
+              answer: '{{ "Thanks" & If(IsBlank(steps.route.first_name), "", ", " & steps.route.first_name) & " - I have passed this to our sales team, and someone will write to you at " & steps.route.email & " within one working day." }}'
+              handoff: true
+        - stop: {}
+  # Anything else: the agent answers, with no email addresses or phone numbers in what it is given.
+  - name: masked
+    set:
+      question: >-
+        {{ regex_replace(regex_replace(Trim(value.message), "[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+([.][A-Za-z0-9-]+)+", "[email]"), "\+?[0-9][0-9 ()./-]{6,}[0-9]", "[phone]") }}
+  - name: answer
+    agent:
+      credential: model
+      instructions: >-
+        {{ "You answer visitors' questions about our product on our website, in two or three short sentences, from
+        these facts only: " & steps.settings.facts & " When the facts do not say, say you are not sure and offer to
+        pass the question to the team. Never make up prices; for prices, quotes or demos, say the sales team can help." }}
+      input: "{{ steps.masked.question }}"
+      memory: { key: "{{ value.session }}", window: 10 }
+      max_turns: 2
+    retry: { attempts: 2, wait: 5s }
+  - respond:
+      body: { answer: '{{ Coalesce(steps.answer.text, "Sorry - I could not answer that just now. Please try again in a moment.") }}', handoff: false }

@@ -1,0 +1,74 @@
+format: 2
+name: Send a receipt email through SendGrid for each paid order
+description: >-
+  Your shop, booking system or billing tool sends each paid order to this workflow's address, and the customer gets
+  a receipt from your own address through SendGrid: the order number and day, each item with its quantity and price,
+  subtotal, shipping, tax and the total paid, how it was paid, and how to reach you - in a clean email that reads on
+  a phone, with a plain-text copy. Receipts are tagged receipt in SendGrid, so you can find them in its activity.
+  Nothing is sent to a model. Needs: a SendGrid credential called sendgrid (an API key that may send mail, from a
+  sender you verified), and the token below given by the system that calls the address.
+category: Finance
+trigger:
+  webhook: { token: "" }
+# What a test runs on: an order as your system sends it.
+sample:
+  order_id: "A-10482"
+  email: ana.berg@example.com
+  name: Ana Berg
+  currency: GBP
+  items:
+    - { name: Oak desk lamp, quantity: 1, price: 64.00 }
+    - { name: Linen shade, quantity: 2, price: 12.50 }
+  subtotal: 89.00
+  shipping: 4.95
+  tax: 7.12
+  total: 101.07
+  paid_at: "2026-12-03T10:14:00Z"
+  payment_method: Visa ending 4417
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the address receipts come from (a sender verified in SendGrid), the shop's name, and
+      # where customers can ask about an order.
+      from: '{{ "orders@harbourhome.example" }}'
+      shop: '{{ "Harbour Home" }}'
+      help: '{{ "hello@harbourhome.example" }}'
+  - where: '{{ And(Not(IsBlank(email)), Not(IsBlank(order_id))) }}'
+  - name: receipt
+    javascript: |
+      const s = steps.settings, v = value;
+      const esc = (t) => String(t ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+      const signs = { GBP: "£", EUR: "€", USD: "$", AUD: "A$", CAD: "C$", INR: "₹", JPY: "¥" };
+      const cur = String(v.currency || "").toUpperCase();
+      const money = (n) => { const x = Number(n) || 0; const t = x.toFixed(cur === "JPY" ? 0 : 2).replace(/\B(?=(\d{3})+(?!\d))/g, ","); return signs[cur] ? "" + signs[cur] + t : (t + " " + cur).trim(); };
+      const months = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
+      const d = new Date(Date.parse(v.paid_at || "") || Date.now());
+      const day = d.getUTCDate() + " " + months[d.getUTCMonth()] + " " + d.getUTCFullYear();
+      const items = (v.items || []).map((i) => ({ name: String(i.name || "Item"), q: Number(i.quantity) || 1, line: (Number(i.price) || 0) * (Number(i.quantity) || 1) }));
+      const rows = [["Subtotal", v.subtotal], ["Shipping", v.shipping], ["Tax", v.tax]].filter(([, x]) => x !== undefined && x !== null && x !== "");
+      const td = 'style="padding:6px 0;border-bottom:1px solid #e5e7eb"';
+      const html = "<div style=\"font-family:Arial,Helvetica,sans-serif;color:#0b111a;max-width:560px;margin:auto\">\n" +
+        "  <h2 style=\"margin:0 0 4px\">" + esc(s.shop) + "</h2><p style=\"margin:0 0 16px;color:#555\">Receipt for order " + esc(v.order_id) + " - " + esc(day) + "</p>\n" +
+        "  <p>Hi " + esc(String(v.name || "").split(" ")[0] || "there") + ", thank you for your order. Here is your receipt.</p>\n" +
+        "  <table style=\"width:100%;border-collapse:collapse\">" + items.map((i) => "<tr><td " + td + ">" + esc(i.name) + (i.q > 1 ? " &times; " + i.q : "") + "</td><td " + td + " align=\"right\">" + esc(money(i.line)) + "</td></tr>").join("") + "\n" +
+        "  " + rows.map(([k, x]) => "<tr><td style=\"padding:4px 0;color:#555\">" + k + "</td><td align=\"right\" style=\"color:#555\">" + esc(money(x)) + "</td></tr>").join("") + "\n" +
+        "  <tr><td style=\"padding:8px 0;font-weight:bold\">Total paid</td><td align=\"right\" style=\"font-weight:bold\">" + esc(money(v.total)) + "</td></tr></table>\n" +
+        "  " + (v.payment_method ? "<p style=\"color:#555\">Paid with " + esc(v.payment_method) + ".</p>" : "") + "\n" +
+        "  <p style=\"color:#555\">Questions about your order? Write to <a href=\"mailto:" + esc(s.help) + "\">" + esc(s.help) + "</a> and give your order number.</p></div>";
+      const text = [s.shop + " - receipt for order " + v.order_id + ", " + day, "", ...items.map((i) => "" + i.name + (i.q > 1 ? " x " + i.q : "") + ": " + money(i.line)), "",
+        ...rows.map(([k, x]) => k + ": " + money(x)), "Total paid: " + money(v.total), v.payment_method ? "Paid with " + v.payment_method + "." : "", "",
+        "Questions? Write to " + s.help + " and give your order number."].join("\n");
+      return { subject: "Your receipt for order " + v.order_id, html, text };
+  - name: sent
+    sendgrid:
+      action: send_email
+      credential: sendgrid
+      to: "{{ email }}"
+      from: "{{ steps.settings.from }}"
+      from_name: "{{ steps.settings.shop }}"
+      reply_to: "{{ steps.settings.help }}"
+      subject: "{{ steps.receipt.subject }}"
+      text: "{{ steps.receipt.text }}"
+      html: "{{ steps.receipt.html }}"
+      categories: '{{ "receipt" }}'
+    retry: { attempts: 3, wait: 1m }

@@ -1,0 +1,157 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Vikunja: written by hand from its API description (pkg/swagger/swagger.yaml in go-vikunja/vikunja at v2.8.0, the one
+# served at /api/v1/docs) and its documentation (https://vikunja.io/docs/filters/ and /docs/webhooks/), read
+# 2026-12-04: API tokens sent as Authorization: Bearer; GET /tasks (filter, filter_timezone, s, sort_by, order_by,
+# page, per_page, and the x-pagination-total-pages header); GET and POST /tasks/{id} (an update writes every field, so
+# the task is read first and sent back changed); PUT /projects/{id}/tasks; PUT /tasks/{taskID}/comments; GET
+# /projects; PUT and DELETE /projects/{id}/webhooks, deliveries {event_name, time, data} signed in X-Vikunja-Signature
+# (hex HMAC-SHA256 of the body: pkg/models/webhooks.go), and errors {code, message}.
+format: 2
+app: vikunja
+name: Vikunja
+category: productivity
+description: "Your own Vikunja to-do lists: tasks found by a filter (due today, overdue, by project or label), read, added, changed and commented on, and a run each time a task in a project is added, changed or done."
+docs: https://vikunja.io/docs/
+base_url_field: address
+sign_in:
+  - id: vikunja
+    label: "Your Vikunja's address and an API token"
+    fields:
+      - { name: address, label: "Your Vikunja's address, such as https://tasks.example.com" }
+      - { name: token, label: "An API token (Settings → API Tokens), allowed the tasks, projects and webhooks the workflow uses", secret: true }
+    headers: { Authorization: "Bearer {{ credential.token }}" }
+# Vikunja refuses with {code, message}.
+error: "status >= 400 && type(value) == map && has(value.message) ? value.message : null"
+actions:
+  list_tasks:
+    label: Find tasks
+    description: "Tasks of every project you can see, narrowed by a Vikunja filter - such as done = false && due_date < now+1d/d for those due by the end of today - or by words, in the order asked; every page, up to 500."
+    method: GET
+    path: /api/v1/tasks
+    inputs:
+      - { name: filter, label: "A Vikunja filter, such as done = false && due_date < now+1d/d (see vikunja.io/docs/filters)" }
+      - { name: timezone, label: "The time zone dates in the filter are read in, such as Europe/Berlin" }
+      - { name: search, label: "Words in the task's title" }
+      - { name: sort_by, label: "Sort by: due_date, priority, title, created, updated or id (id when empty)" }
+      - { name: order_by, label: "asc or desc (asc when empty)" }
+    query:
+      filter: "{{ input.filter }}"
+      filter_timezone: "{{ input.timezone }}"
+      s: "{{ input.search }}"
+      sort_by: "{{ input.sort_by }}"
+      order_by: "{{ input.order_by }}"
+      per_page: "50"
+    items: value
+    next: >-
+      'x-pagination-total-pages' in headers && int(headers['x-pagination-total-pages']) > (page == null ? 1 : int(page.page))
+      ? {'page': string((page == null ? 1 : int(page.page)) + 1)} : null
+    max_pages: 10
+    output: &task { id: number, title: text, description: text, done: boolean, done_at: text, due_date: text, priority: number, percent_done: number, project_id: number, identifier: text, index: number, labels: list, assignees: list, start_date: text, end_date: text, created: text, updated: text }
+  get_task:
+    label: Get a task
+    description: "One task by its id: title, description, whether it is done, due date, priority, project, labels and who it is assigned to."
+    method: GET
+    path: "/api/v1/tasks/{{ input.task_id }}"
+    inputs:
+      - &task_id { name: task_id, label: "The task's id (the number in its address)", kind: number, required: true }
+    output: *task
+  create_task:
+    label: Add a task
+    description: "A new task in a project: its title, description, due date, priority (1 low to 5 do now) and start and end dates."
+    write: true
+    method: PUT
+    path: "/api/v1/projects/{{ input.project_id }}/tasks"
+    inputs:
+      - { name: project_id, label: "The project's id (the number in its address)", kind: number, required: true }
+      - { name: title, label: Title, required: true }
+      - { name: description, label: "Description (HTML or plain text)" }
+      - { name: due_date, label: "Due (such as 2026-12-05T17:00:00+01:00)" }
+      - { name: priority, label: "Priority: 1 low, 2 medium, 3 high, 4 urgent, 5 do now", kind: number }
+      - { name: start_date, label: "Starts (such as 2026-12-05T09:00:00+01:00)" }
+      - { name: end_date, label: "Ends (such as 2026-12-05T17:00:00+01:00)" }
+    send:
+      title: "{{ input.title }}"
+      description: "{{ input.description }}"
+      due_date: "{{ input.due_date }}"
+      priority: "{{ input.priority }}"
+      start_date: "{{ input.start_date }}"
+      end_date: "{{ input.end_date }}"
+    output: *task
+  update_task:
+    label: Change a task
+    description: "Changes what is given of a task - title, description, done, due date, priority - and keeps the rest: the task is read first, since Vikunja writes every field of a task it is sent."
+    write: true
+    method: GET
+    path: "/api/v1/tasks/{{ input.task_id }}"
+    inputs:
+      - *task_id
+      - { name: title, label: "Its new title" }
+      - { name: description, label: "Its new description" }
+      - { name: done, label: "Done (true) or not done (false)", kind: boolean }
+      - { name: due_date, label: "Its new due date (such as 2026-12-05T17:00:00+01:00)" }
+      - { name: priority, label: "Its new priority, 1 to 5", kind: number }
+    then:
+      - method: POST
+        path: "/api/v1/tasks/{{ input.task_id }}"
+        send: >-
+          {{ Patch(input.previous, {
+          title: If(IsBlank(input.title), input.previous.title, input.title),
+          description: If(IsBlank(input.description), input.previous.description, input.description),
+          done: If(IsBlank(input.done), input.previous.done, input.done),
+          due_date: If(IsBlank(input.due_date), input.previous.due_date, input.due_date),
+          priority: If(IsBlank(input.priority), input.previous.priority, input.priority) }) }}
+    output: *task
+  add_comment:
+    label: Comment on a task
+    description: A comment on a task, as the token's user.
+    write: true
+    method: PUT
+    path: "/api/v1/tasks/{{ input.task_id }}/comments"
+    inputs:
+      - *task_id
+      - { name: comment, label: "The comment (HTML or plain text)", required: true }
+    send: { comment: "{{ input.comment }}" }
+    output: { id: number, comment: text, created: text, author: record }
+  list_projects:
+    label: List projects
+    description: "Every project you can see, with its id, title, description, its parent project and whether it is archived; every page, up to 500."
+    method: GET
+    path: /api/v1/projects
+    inputs:
+      - { name: search, label: "Words in the project's title" }
+      - { name: archived, label: "Include archived projects", kind: boolean }
+    query: { s: "{{ input.search }}", is_archived: "{{ input.archived }}", per_page: "50" }
+    items: value
+    next: >-
+      'x-pagination-total-pages' in headers && int(headers['x-pagination-total-pages']) > (page == null ? 1 : int(page.page))
+      ? {'page': string((page == null ? 1 : int(page.page)) + 1)} : null
+    max_pages: 10
+    output: { id: number, title: text, description: text, identifier: text, parent_project_id: number, is_archived: boolean, hex_color: text }
+triggers:
+  task_event:
+    label: A task added, changed or done
+    description: >-
+      Each task event of one project, as Vikunja's webhook sends it: event_name (task.created, task.updated,
+      task.deleted, task.comment.created ...), time, and data with the task and the doer. Turning the workflow on adds
+      a signed webhook to the project, and turning it off removes it.
+    inputs:
+      - { name: project_id, label: "The project's id (the number in its address)", required: true }
+      - { name: events, label: "Which, separated by commas: task.created, task.updated, task.deleted, task.assignee.created, task.comment.created ...", description: "task.created,task.updated when empty" }
+    webhook:
+      signature: { header: x-vikunja-signature, encoding: hex }
+      secret: webhook_secret
+      id: "value.event_name + ':' + (has(value.data.task) && value.data.task != null ? string(value.data.task.id) : '') + ':' + value.time"
+      only: "value.event_name in (input.events == null ? ['task.created', 'task.updated'] : input.events.split(',').map(e, e.trim()))"
+      register:
+        - method: PUT
+          path: "/api/v1/projects/{{ input.project_id }}/webhooks"
+          send:
+            target_url: "{{ input.address }}"
+            secret: "{{ input.secret }}"
+            events: '{{ If(IsBlank(input.events), ["task.created", "task.updated"], ForAll(Split(input.events, ",") As e, TrimEnds(e))) }}'
+      keep:
+        webhook_secret: input.secret
+        webhook_id: string(value.id)
+      unregister:
+        - { method: DELETE, path: "/api/v1/projects/{{ input.project_id }}/webhooks/{{ input.registered.webhook_id }}" }

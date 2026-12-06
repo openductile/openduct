@@ -1,0 +1,84 @@
+format: 2
+name: Water a zone when its LoRaWAN soil sensor in The Things Stack reads dry, outside the hottest hours
+description: >-
+  Each reading your LoRaWAN soil-moisture sensors send through The Things Stack is checked against its zone's
+  target. When a zone is drier than its target, it is not between 12:00 and 16:00 (water then mostly evaporates),
+  and it has not been watered in the last few hours, a downlink is sent to the zone's valve to open for the
+  minutes you set - the valve closes itself after them. Every decision to water is written to a data table, with
+  the reading, so you can see how often each zone needed it. Readings of sensors you have not listed are left
+  alone. Nothing is sent to a model. Needs: a pipeline from The Things Stack's MQTT server (topic
+  v3/<your app>@<tenant>/devices/+/up, qos 0) into the lorawan.uplinks topic, a pipeline from the
+  lorawan.downlinks topic to it with topic "v3/<your app>@<tenant>/devices/{key}/down/push" (see the MQTT
+  connector), uplink and downlink payload formatters for your sensor and valve in The Things Stack, and a data
+  table called irrigation_log.
+category: Operations
+trigger:
+  # Each uplink as the pipeline from The Things Stack's MQTT server writes it.
+  topic: { name: lorawan.uplinks }
+# What a test runs on: an uplink as The Things Stack publishes it, decoded by the sensor's payload formatter.
+sample:
+  end_device_ids:
+    device_id: soil-bed-north
+    application_ids: { application_id: market-garden }
+    dev_eui: 70B3D57ED0061A2F
+  received_at: "2026-12-04T09:41:12.413Z"
+  uplink_message:
+    f_port: 2
+    frm_payload: AXIBDw==
+    decoded_payload: { soil_moisture: 17.8, soil_temperature: 11.2, battery: 3.6 }
+steps:
+  - name: settings
+    set:
+      # Change these to your own: each sensor's zone, its valve (a device id), its target (%) and how long to water.
+      zones: >-
+        {{ [{ sensor: "soil-bed-north", zone: "North beds", valve: "valve-bed-north", target: 25, minutes: 20 },
+            { sensor: "soil-greenhouse", zone: "Greenhouse", valve: "valve-greenhouse", target: 30, minutes: 10 }] }}
+      # The field your sensor's payload formatter gives the moisture in.
+      moisture_field: '{{ "soil_moisture" }}'
+      time_zone: '{{ "Europe/Lisbon" }}'
+      hot_from: "{{ 12 }}"
+      hot_until: "{{ 16 }}"
+      # Not watered again within this many hours.
+      rest_hours: "{{ 6 }}"
+      valve_port: "{{ 1 }}"
+  - name: reading
+    set:
+      zone: "{{ First(Filter(steps.settings.zones As z, z.sensor = end_device_ids.device_id)) }}"
+      moisture: "{{ get(uplink_message.decoded_payload, steps.settings.moisture_field) }}"
+      hour: "{{ hour(Coalesce(received_at, Now()), steps.settings.time_zone) }}"
+  - where: "{{ And(Not(IsBlank(steps.reading.zone)), Not(IsBlank(steps.reading.moisture))) }}"
+  - name: decide
+    javascript:
+      state: true
+      code: |
+        // When each zone was last watered, kept between runs.
+        const last = (state && state.watered) || {};
+        const z = steps.reading.zone, s = steps.settings;
+        const now = Date.parse(value.received_at || new Date().toISOString());
+        const dry = Number(steps.reading.moisture) < Number(z.target);
+        const hot = steps.reading.hour >= s.hot_from && steps.reading.hour < s.hot_until;
+        const rested = !last[z.zone] || now - Date.parse(last[z.zone]) >= s.rest_hours * 3600000;
+        const water = dry && !hot && rested;
+        if (water) last[z.zone] = new Date(now).toISOString();
+        state.watered = last;
+        return { water, dry, hot, rested };
+  - where: "{{ steps.decide.water }}"
+  - name: open_valve
+    topic:
+      name: lorawan.downlinks
+      key: "{{ steps.reading.zone.valve }}"
+      # As The Things Stack takes a downlink; the valve's downlink formatter turns decoded_payload into its bytes.
+      value: >-
+        {{ { downlinks: [{ f_port: steps.settings.valve_port, priority: "NORMAL", confirmed: true,
+        decoded_payload: { valve: "open", minutes: steps.reading.zone.minutes } }] } }}
+  - name: logged
+    table:
+      name: irrigation_log
+      action: insert
+      row:
+        at: "{{ Coalesce(received_at, Now()) }}"
+        zone: "{{ steps.reading.zone.zone }}"
+        sensor: "{{ end_device_ids.device_id }}"
+        moisture: "{{ steps.reading.moisture }}"
+        target: "{{ steps.reading.zone.target }}"
+        minutes: "{{ steps.reading.zone.minutes }}"

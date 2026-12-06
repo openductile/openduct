@@ -1,0 +1,113 @@
+format: 2
+name: New listings that match each buyer, with a note on why
+description: >-
+  Every morning the homes listed on your MLS the day before (through SimplyRETS) are matched to each buyer in Follow Up
+  Boss against the search they saved on your website or that you saved for them - price, bedrooms, bathrooms and city
+  or zip code. For each buyer with matches, a model writes two short lines on why each home fits that search, and the
+  shortlist - address, price, rooms, size and the two lines - is added as a note on the buyer in Follow Up Boss, with
+  a task for their agent to send it the same day. Buyers with no saved search, or no new match, are passed over. Only
+  the buyer's search (price, rooms, area) and the listings' facts and public remarks - with any email address or phone
+  number taken out - go to the model; never the buyer's name or contact details. Needs: a SimplyRETS credential called
+  simplyrets, a Follow Up Boss credential called follow_up_boss, and an AI credential called model.
+category: Sales
+trigger:
+  schedule: { every: day, at: "07:30", timezone: America/Chicago }
+# What a test runs on: the time the schedule was due.
+sample:
+  scheduled_at: "2026-12-04T13:30:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own.
+      # The tag your active buyers carry in Follow Up Boss, and at most how many are looked at each morning.
+      buyer_tag: '{{ "Buyer" }}'
+      most_buyers: "{{ 60 }}"
+      # At most this many homes on one buyer's shortlist.
+      most_homes: "{{ 5 }}"
+      # residential, condominium, multifamily ... as SimplyRETS names them.
+      listing_type: '{{ "residential" }}'
+      # Who gets the task when a buyer has no agent (a user's id in Follow Up Boss).
+      default_agent_id: "{{ 3 }}"
+      time_zone: '{{ "America/Chicago" }}'
+  - name: recent
+    simplyrets:
+      action: find_listings
+      credential: simplyrets
+      status: Active
+      type: "{{ steps.settings.listing_type }}"
+      min_list_date: '{{ format_time(add_time(Now(), -1, "days"), "%Y-%m-%d", steps.settings.time_zone) }}'
+    retry: { attempts: 3, wait: 30s }
+  - where: "{{ CountRows(Coalesce(steps.recent, [])) > 0 }}"
+  - name: buyers
+    follow_up_boss: { action: find_people, credential: follow_up_boss, tags: "{{ steps.settings.buyer_tag }}" }
+    retry: { attempts: 3, wait: 30s }
+  - name: each_buyer
+    for_each:
+      items: "{{ FirstN(Coalesce(steps.buyers, []), steps.settings.most_buyers) }}"
+      steps:
+        - name: searches
+          follow_up_boss: { action: find_events, credential: follow_up_boss, person_id: "{{ item.id }}", type: "Saved Property Search,Property Search" }
+          retry: { attempts: 3, wait: 30s }
+          on_error: continue
+        # Their latest saved search.
+        - name: wants
+          set:
+            search: '{{ First(Sort(Filter(Coalesce(steps.searches, []) As e, Not(IsBlank(e.propertySearch))), created, "desc")).propertySearch }}'
+        - name: fits
+          set:
+            homes: >-
+              {{ If(IsBlank(steps.wants.search), [], FirstN(Filter(steps.recent As l, And(
+                Or(IsBlank(steps.wants.search.maxPrice), Coalesce(l.listPrice, 0) <= steps.wants.search.maxPrice),
+                Or(IsBlank(steps.wants.search.minPrice), Coalesce(l.listPrice, 0) >= steps.wants.search.minPrice),
+                Or(IsBlank(steps.wants.search.minBedrooms), Coalesce(l.property.bedrooms, 0) >= steps.wants.search.minBedrooms),
+                Or(IsBlank(steps.wants.search.minBathrooms), Coalesce(l.property.bathsFull, 0) + 0.5 * Coalesce(l.property.bathsHalf, 0) >= steps.wants.search.minBathrooms),
+                Or(And(IsBlank(steps.wants.search.city), IsBlank(steps.wants.search.code)),
+                   Lower(Coalesce(l.address.city, "")) = Lower(Coalesce(steps.wants.search.city, "-")),
+                   Coalesce(l.address.postalCode, "") = Coalesce(steps.wants.search.code, "-")))),
+              steps.settings.most_homes)) }}
+        - name: shortlist
+          if:
+            when: "{{ CountRows(steps.fits.homes) > 0 }}"
+            then:
+              - name: why
+                ai:
+                  credential: model
+                  system: >-
+                    You help a real estate agent tell a buyer why new listings fit their search. For each listing, in
+                    the order given, start a line with its price, then write two short, plain lines on why it fits: what
+                    matches the search (price, rooms, area) and one thing the facts or remarks say that stands out.
+                    Only what the facts and remarks say; no superlatives, no guesses.
+                  prompt: >-
+                    {{ "The buyer's search: " & If(IsBlank(steps.wants.search.minPrice), "", Text(steps.wants.search.minPrice, "#,##0") & " to ") &
+                    If(IsBlank(steps.wants.search.maxPrice), "any price", Text(steps.wants.search.maxPrice, "#,##0")) & ", " &
+                    Coalesce(steps.wants.search.minBedrooms, "any") & "+ bedrooms, " & Coalesce(steps.wants.search.minBathrooms, "any") & "+ bathrooms, in " &
+                    Coalesce(steps.wants.search.city, steps.wants.search.code, "any area") & "." & Char(10) & Char(10) &
+                    Concat(steps.fits.homes As h, "Listing: " & h.address.city & ", " & Text(h.listPrice, "#,##0") & ", " &
+                    Coalesce(h.property.bedrooms, "?") & " bedrooms, " & Coalesce(h.property.bathsFull, "?") & " full baths, " &
+                    Coalesce(h.property.area, "?") & " sq ft, built " & Coalesce(h.property.yearBuilt, "?") & ". Features: " &
+                    Coalesce(h.property.interiorFeatures, "") & " " & Coalesce(h.property.exteriorFeatures, "") & ". Remarks: " &
+                    regex_replace(regex_replace(Left(Coalesce(h.remarks, ""), 800), "[^@ ]+@[^@ ]+", "[email]"), "[+]?[0-9][0-9 ().-]{7,}[0-9]", "[phone]"),
+                    Char(10)) }}
+                  max_tokens: 700
+                retry: { attempts: 2, wait: 30s }
+              - name: noted
+                follow_up_boss:
+                  action: add_note
+                  credential: follow_up_boss
+                  person_id: "{{ item.id }}"
+                  subject: '{{ "New listings for their search (" & CountRows(steps.fits.homes) & ")" }}'
+                  body: >-
+                    {{ Concat(steps.fits.homes As h, Coalesce(h.address.full, "") & ", " & Coalesce(h.address.city, "") & " - " &
+                    Text(h.listPrice, "#,##0") & ", " & Coalesce(h.property.bedrooms, "?") & " bd, " & Coalesce(h.property.area, "?") & " sq ft (MLS " &
+                    Coalesce(h.listingId, h.mlsId) & ")", Char(10)) & Char(10) & Char(10) & "Why they fit:" & Char(10) & steps.why.text }}
+                retry: { attempts: 3, wait: 30s }
+              - name: task
+                follow_up_boss:
+                  action: create_task
+                  credential: follow_up_boss
+                  person_id: "{{ item.id }}"
+                  assigned_user_id: "{{ If(Coalesce(item.assignedUserId, 0) = 0, steps.settings.default_agent_id, item.assignedUserId) }}"
+                  name: '{{ "Send " & Coalesce(item.firstName, "the buyer") & " the " & CountRows(steps.fits.homes) & " new listing" & If(CountRows(steps.fits.homes) = 1, "", "s") & " that fit their search (see the note)" }}'
+                  type: Email
+                  due_date: '{{ format_time(Now(), "%Y-%m-%d", steps.settings.time_zone) }}'
+                retry: { attempts: 3, wait: 30s }

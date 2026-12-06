@@ -1,0 +1,86 @@
+format: 2
+name: A five-line summary of each new video from the YouTube channels you follow, in Slack
+description: >-
+  Every three hours the channels you list are checked for videos made public since the last look (Shorts are left
+  out). A model sums each one up in five short lines - what it is about, the main points, and who it is for - from
+  what its maker wrote: the title, the description and its chapters. It does not watch the video, so a video with an
+  empty description is said to be one, not guessed at. The summaries go to a Slack channel with each video's length
+  and link, so you know which ones are worth your time. The first run only notes the videos already there. Needs: a
+  YouTube sign-in called youtube, an AI credential called model, and a Slack credential called slack.
+category: AI
+trigger:
+  schedule: { every: 3h }
+sample:
+  scheduled_at: "2026-12-04T09:00:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the channels' ids (UC..., in each channel's address or its About page).
+      channels: '{{ ["UCx7Rk2mPq9TzA4bLc0dEfGh", "UCb2Wq8nLm4PzR7tKc1aDeFg"] }}'
+      slack_channel: '{{ "#learning" }}'
+  - name: seen
+    javascript:
+      state: true
+      code: |
+        // The videos already summed up, kept between runs; the first run notes what is there.
+        return { first: !(state && state.ids), ids: (state && state.ids) || [] };
+  - name: uploads
+    for_each:
+      items: "{{ steps.settings.channels }}"
+      steps:
+        # A channel's uploads are the playlist with UU where its id has UC: one unit of YouTube's quota a page.
+        - name: list
+          youtube: { action: list_playlist_videos, credential: youtube, playlist_id: '{{ "UU" & Mid(item, 3, 100) }}' }
+          retry: { attempts: 3, wait: 30s }
+          on_error: continue
+  - name: new
+    set:
+      ids: >-
+        {{ FirstN(Filter(Distinct(ForAll(Filter(Flatten(ForAll(steps.uploads As u, Coalesce(u.list, []))), Not(IsBlank(contentDetails.videoId))) As v,
+        v.contentDetails.videoId), Value), Not(Value in steps.seen.ids)), 30) }}
+  - name: each
+    for_each:
+      items: '{{ If(steps.seen.first, [], steps.new.ids) }}'
+      steps:
+        - name: video
+          youtube: { action: get_video, credential: youtube, video_id: "{{ item }}" }
+          retry: { attempts: 3, wait: 30s }
+        - name: worth
+          set:
+            # PT1H2M3S -> 62 min; under a minute and #shorts are Shorts.
+            minutes: >-
+              {{ Coalesce(Value(regex_extract(steps.video.contentDetails.duration, "(\d+)H", 1)), 0) * 60 +
+              Coalesce(Value(regex_extract(steps.video.contentDetails.duration, "(\d+)M", 1)), 0) }}
+            short: >-
+              {{ Or(Not(IsMatch(steps.video.contentDetails.duration, ".*[HM].*")), contains(Lower(steps.video.snippet.title), "#shorts")) }}
+        - name: summed
+          if:
+            when: "{{ Not(steps.worth.short) }}"
+            then:
+              - name: summary
+                ai:
+                  credential: model
+                  system: >-
+                    You sum up a YouTube video in exactly five short lines, from its title and description only: what it
+                    is about, the three main points, and who it is for. Say nothing the text does not say. If the
+                    description says too little, answer only: "The description says too little to sum it up."
+                  prompt: '{{ "Title: " & steps.video.snippet.title & Char(10) & "Channel: " & steps.video.snippet.channelTitle & Char(10) & "Description:" & Char(10) & Left(steps.video.snippet.description, 6000) }}'
+                  max_tokens: 400
+                retry: { attempts: 2, wait: 30s }
+              - name: posted
+                slack:
+                  action: send
+                  credential: slack
+                  channel: "{{ steps.settings.slack_channel }}"
+                  text: >-
+                    {{ ":tv: *" & steps.video.snippet.title & "* - " & steps.video.snippet.channelTitle & " (" & Text(steps.worth.minutes) & " min)" &
+                    Char(10) & steps.summary.text & Char(10) & "https://www.youtube.com/watch?v=" & item }}
+                retry: { attempts: 3, wait: 15s }
+  - name: remember
+    javascript:
+      state: true
+      code: |
+        const all = [];
+        for (const u of steps.uploads) for (const v of (u.list || [])) if (v.contentDetails && v.contentDetails.videoId) all.push(v.contentDetails.videoId);
+        state.ids = Array.from(new Set([...(state.ids || []), ...all])).slice(-5000);
+        return { known: state.ids.length };

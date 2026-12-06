@@ -1,0 +1,68 @@
+format: 2
+name: Text members whose maintenance plan visits are due next month, from ServiceTitan
+description: >-
+  On the 20th of each month every member whose plan visit falls next month and has no job booked yet gets a text from
+  your Twilio number: "Cool Air Heating: your Comfort Club furnace tune-up is due in January. Reply or call (555)
+  010-0100 to book a time that suits you." The visits come from the maintenance plans in ServiceTitan (its recurring
+  service events, not yet followed up); a member with two visits due gets one text naming both, cancelled
+  memberships are skipped, and only a mobile number that has not opted out of texts is used. Replies come to your
+  Twilio number for the office to book the job. Nothing is sent to a model. Needs: a ServiceTitan credential called
+  servicetitan (an app with read access to Memberships and Customers), and a Twilio credential called twilio.
+category: Operations
+trigger:
+  schedule: { every: month, on: [20], at: "10:00", timezone: America/Chicago }
+# What a test runs on: an event as this trigger gives it.
+sample:
+  scheduled_at: "2026-12-20T16:00:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: your business's name and phone number as customers know them, and your Twilio
+      # number.
+      business: '{{ "Cool Air Heating" }}'
+      phone: '{{ "(555) 010-0100" }}'
+      from: '{{ "+15550100000" }}'
+  # Next month, as year and month (2027-01), and its name.
+  - name: month
+    set:
+      key: '{{ format_time(add_time(parse_time(format_time(Now(), "%Y-%m") & "-15T12:00:00Z"), 30, "days"), "%Y-%m") }}'
+      name: '{{ format_time(add_time(parse_time(format_time(Now(), "%Y-%m") & "-15T12:00:00Z"), 30, "days"), "%B") }}'
+  - name: visits
+    servicetitan: { action: list_plan_visits, credential: servicetitan, status: NotAttempted }
+    retry: { attempts: 3, wait: 30s }
+  # Visits next month with no job booked, one entry for each membership.
+  - name: due
+    set:
+      members: >-
+        {{ map(Distinct(map(filter(coalesce(steps.visits, []), v -> And(Left(coalesce(v.date, ""), 7) = steps.month.key, IsBlank(v.jobId), Not(IsBlank(v.membershipId)))), v -> v.membershipId)),
+             m -> {membership_id: m,
+                   plan: First(filter(steps.visits, v -> v.membershipId = m)).membershipName,
+                   services: Distinct(map(filter(steps.visits, v -> And(v.membershipId = m, Left(coalesce(v.date, ""), 7) = steps.month.key, IsBlank(v.jobId))), v -> lower(v.locationRecurringServiceName)))}) }}
+  - where: "{{ CountRows(steps.due.members) > 0 }}"
+  - name: members
+    for_each:
+      items: "{{ steps.due.members }}"
+      steps:
+        - name: membership
+          servicetitan: { action: get_membership, credential: servicetitan, membership_id: "{{ item.membership_id }}" }
+          retry: { attempts: 3, wait: 30s }
+        - where: "{{ coalesce(steps.membership.active, false) }}"
+        - name: contacts
+          servicetitan: { action: list_customer_contacts, credential: servicetitan, customer_id: "{{ steps.membership.customerId }}" }
+          retry: { attempts: 3, wait: 30s }
+        - name: mobile
+          set:
+            number: >-
+              {{ First(filter(coalesce(steps.contacts, []), c -> And(c.type = "MobilePhone", Not(coalesce(c.phoneSettings.doNotText, false))))).value }}
+        - where: "{{ Not(IsBlank(steps.mobile.number)) }}"
+        - name: text
+          twilio:
+            action: send_sms
+            credential: twilio
+            to: "{{ steps.mobile.number }}"
+            from: "{{ steps.settings.from }}"
+            text: >-
+              {{ steps.settings.business & ": your " & If(IsBlank(item.plan), "maintenance plan", item.plan) & " " & join(item.services, " and ") &
+                 If(CountRows(item.services) = 1, " is", " are") & " due in " & steps.month.name & ". Reply or call " & steps.settings.phone &
+                 " to book a time that suits you." }}
+          retry: { attempts: 3, wait: 30s }

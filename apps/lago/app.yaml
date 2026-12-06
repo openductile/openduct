@@ -1,0 +1,755 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+#
+# Started with `openduct app from-openapi` from Lago's own API description
+# (https://github.com/getlago/lago-openapi/blob/73ecc61c68c56c2b98acdc8a9af1e30bca425f21/openapi.yaml, AGPL-3.0);
+# labels and descriptions are our own words; finished by hand.
+format: 2
+app: lago
+name: Lago
+category: payments
+description: Customers, plans, subscriptions, usage and invoices in Lago, for billing by what is used.
+docs: https://getlago.com/docs/api-reference/intro
+hosts: [api.getlago.com, api.eu.getlago.com]
+base_url: https://api.getlago.com/api/v1
+# A Lago of your own: the credential's address takes the place of Lago's.
+base_url_field: api_url
+sign_in:
+  - id: lago
+    label: An API key (Lago's US service, or a Lago of your own)
+    fields:
+      - { name: api_key, label: "The API key (from the developer pages of Lago)", secret: true }
+      - { name: hmac_key, label: "The organization's HMAC key, for the event trigger", secret: true, optional: true }
+      - { name: api_url, label: "Your own Lago's API address, such as https://lago.example.com/api/v1 (empty for Lago's own service)", optional: true }
+    headers: { Authorization: 'Bearer {{ credential.api_key }}' }
+  - id: lago_eu
+    label: An API key (Lago's EU service)
+    base_url: https://api.eu.getlago.com/api/v1
+    fields:
+      - { name: api_key, label: "The API key (from the developer pages of Lago)", secret: true }
+      - { name: hmac_key, label: "The organization's HMAC key, for the event trigger", secret: true, optional: true }
+    headers: { Authorization: 'Bearer {{ credential.api_key }}' }
+# A refusal names what went wrong (error), with a code for what was wrong in what was sent.
+error: "has(value.code) && value.code != null ? value.error + ' (' + value.code + ')' : value.error"
+actions:
+  list_customers:
+    label: "Find customers"
+    description: "Customers, all of them or those matching some words."
+    method: GET
+    path: "/customers"
+    inputs:
+      - { name: search_term, label: "Only those whose name, id or email holds these words" }
+      - { name: customer_type, label: "Only companies (company) or people (individual)" }
+    query:
+      search_term: '{{ input.search_term }}'
+      customer_type: '{{ input.customer_type }}'
+      per_page: "100"
+    items: value.customers
+    next: "has(value.meta) && value.meta.next_page != null ? {'page': value.meta.next_page} : null"
+    output: &customer
+      lago_id: text
+      sequential_id: number
+      slug: text
+      external_id: text
+      billing_entity_code: text
+      address_line1: text
+      address_line2: text
+      applicable_timezone: text
+      city: text
+      country: text
+      currency: text
+      email: text
+      legal_name: text
+      legal_number: text
+      logo_url: text
+      name: text
+      firstname: text
+      lastname: text
+      account_type: text
+      customer_type: text
+      phone: text
+      state: text
+      tax_identification_number: text
+      timezone: text
+      url: text
+      zipcode: text
+      payment_term: record
+      net_payment_term: number
+      external_salesforce_id: text
+      created_at: text
+      updated_at: text
+      finalize_zero_amount_invoice: text
+      skip_invoice_custom_sections: boolean
+      billing_configuration: record
+      shipping_address: record
+      metadata: list
+      integration_customers: list
+      taxes: list
+      applicable_invoice_custom_sections: list
+      error_details: list
+  get_customer:
+    label: "Look up a customer"
+    description: "One customer, by its id in your own system."
+    method: GET
+    path: '/customers/{{ input.external_customer_id }}'
+    inputs: [{ name: external_customer_id, label: "The customer's id in your own system (its external id)", required: true }]
+    result: value.customer
+    output: *customer
+  upsert_customer:
+    label: "Create or update a customer"
+    description: "Adds a customer, or changes the one that has the id already."
+    write: true
+    method: POST
+    path: "/customers"
+    inputs:
+      - { name: external_id, label: "The customer's id in your own system", required: true }
+      - { name: address_line1, label: "Address: street" }
+      - { name: address_line2, label: "Address: second line" }
+      - { name: city, label: "City" }
+      - { name: country, label: "Country, as two letters such as US" }
+      - { name: currency, label: "The currency they are billed in, such as USD" }
+      - { name: email, label: "Email" }
+      - { name: legal_name, label: "The company's legal name" }
+      - { name: legal_number, label: "The company's registration number" }
+      - { name: name, label: "Name" }
+      - { name: firstname, label: "First name" }
+      - { name: lastname, label: "Last name" }
+      - { name: customer_type, label: "company or individual" }
+      - { name: phone, label: "Phone" }
+      - { name: state, label: "State or province" }
+      - { name: tax_identification_number, label: "Tax number" }
+      - { name: timezone, label: "Their time zone, such as America/New_York" }
+      - { name: url, label: "Website" }
+      - { name: zipcode, label: "Postal code" }
+    send:
+      customer:
+        external_id: '{{ input.external_id }}'
+        address_line1: '{{ input.address_line1 }}'
+        address_line2: '{{ input.address_line2 }}'
+        city: '{{ input.city }}'
+        country: '{{ input.country }}'
+        currency: '{{ input.currency }}'
+        email: '{{ input.email }}'
+        legal_name: '{{ input.legal_name }}'
+        legal_number: '{{ input.legal_number }}'
+        name: '{{ input.name }}'
+        firstname: '{{ input.firstname }}'
+        lastname: '{{ input.lastname }}'
+        customer_type: '{{ input.customer_type }}'
+        phone: '{{ input.phone }}'
+        state: '{{ input.state }}'
+        tax_identification_number: '{{ input.tax_identification_number }}'
+        timezone: '{{ input.timezone }}'
+        url: '{{ input.url }}'
+        zipcode: '{{ input.zipcode }}'
+    result: value.customer
+    output: *customer
+  get_portal_url:
+    label: "Get a customer's portal link"
+    description: "A link that signs the customer in to their portal, where they see their invoices and usage."
+    method: GET
+    path: '/customers/{{ input.external_customer_id }}/portal_url'
+    inputs: [{ name: external_customer_id, label: "The customer's id in your own system (its external id)", required: true }]
+    result: value.customer
+    output: { portal_url: text }
+  get_current_usage:
+    label: "Get a customer's usage so far"
+    description: "What a customer has used in the current billing period of a subscription, and what it comes to."
+    method: GET
+    path: '/customers/{{ input.external_customer_id }}/current_usage'
+    inputs:
+      - { name: external_customer_id, label: "The customer's id in your own system (its external id)", required: true }
+      - { name: external_subscription_id, label: "The subscription's id in your own system (its external id)", required: true }
+    query: { external_subscription_id: '{{ input.external_subscription_id }}' }
+    result: value.customer_usage
+    output: { customer_usage: record }
+  list_subscriptions:
+    label: "Find subscriptions"
+    description: "Subscriptions, all of them or those of a customer or a plan."
+    method: GET
+    path: "/subscriptions"
+    inputs:
+      - { name: external_customer_id, label: "Only this customer's (its external id)" }
+      - { name: plan_code, label: "Only those of this plan (its code)" }
+    query:
+      external_customer_id: '{{ input.external_customer_id }}'
+      plan_code: '{{ input.plan_code }}'
+      per_page: "100"
+    items: value.subscriptions
+    next: "has(value.meta) && value.meta.next_page != null ? {'page': value.meta.next_page} : null"
+    output:
+      lago_id: text
+      external_id: text
+      lago_customer_id: text
+      external_customer_id: text
+      billing_entity_code: text
+      billing_time: text
+      name: text
+      plan_code: text
+      plan_amount_cents: number
+      plan_amount_currency: text
+      status: text
+      created_at: text
+      canceled_at: text
+      started_at: text
+      ending_at: text
+      subscription_at: text
+      terminated_at: text
+      previous_plan_code: text
+      next_plan_code: text
+      downgrade_plan_date: text
+      trial_ended_at: text
+      current_billing_period_started_at: text
+      current_billing_period_ending_at: text
+      on_termination_credit_note: text
+      on_termination_invoice: text
+      applied_invoice_custom_sections: list
+      payment_method: record
+      consolidate_invoice: boolean
+      progressive_billing_disabled: boolean
+      cancellation_reason: text
+      activated_at: text
+      activation_rules: list
+      purchase_order_number: text
+      payment_term: record
+  get_subscription:
+    label: "Look up a subscription"
+    description: "One subscription, by its id in your own system."
+    method: GET
+    path: '/subscriptions/{{ input.external_id }}'
+    inputs: [{ name: external_id, label: "The subscription's id in your own system", required: true }]
+    result: value.subscription
+    output: &subscription
+      lago_id: text
+      external_id: text
+      lago_customer_id: text
+      external_customer_id: text
+      billing_entity_code: text
+      billing_time: text
+      name: text
+      plan_code: text
+      plan_amount_cents: number
+      plan_amount_currency: text
+      status: text
+      created_at: text
+      canceled_at: text
+      started_at: text
+      ending_at: text
+      subscription_at: text
+      terminated_at: text
+      previous_plan_code: text
+      next_plan_code: text
+      downgrade_plan_date: text
+      trial_ended_at: text
+      current_billing_period_started_at: text
+      current_billing_period_ending_at: text
+      on_termination_credit_note: text
+      on_termination_invoice: text
+      applied_invoice_custom_sections: list
+      payment_method: record
+      consolidate_invoice: boolean
+      progressive_billing_disabled: boolean
+      cancellation_reason: text
+      activated_at: text
+      activation_rules: list
+      purchase_order_number: text
+      payment_term: record
+      plan: record
+      applicable_usage_thresholds: list
+      entitlements: list
+  create_subscription:
+    label: "Assign a plan to a customer"
+    description: "Subscribes a customer to a plan; with the id of a subscription that is there, moves it to another plan."
+    write: true
+    method: POST
+    path: "/subscriptions"
+    inputs:
+      - { name: external_customer_id, label: "The customer's id in your own system (its external id)", required: true }
+      - { name: plan_code, label: "The plan's code", required: true }
+      - { name: name, label: "A name for it on invoices" }
+      - { name: external_id, label: "An id of your own for the subscription", required: true }
+      - { name: billing_time, label: "Billed by the calendar (calendar) or from the day it starts (anniversary)" }
+      - { name: ending_at, label: "When it ends (ISO 8601; without end when empty)" }
+      - { name: subscription_at, label: "When it starts (ISO 8601; now when empty)" }
+    send:
+      subscription:
+        external_customer_id: '{{ input.external_customer_id }}'
+        plan_code: '{{ input.plan_code }}'
+        name: '{{ input.name }}'
+        external_id: '{{ input.external_id }}'
+        billing_time: '{{ input.billing_time }}'
+        ending_at: '{{ input.ending_at }}'
+        subscription_at: '{{ input.subscription_at }}'
+    result: value.subscription
+    output: *subscription
+  update_subscription:
+    label: "Update a subscription"
+    description: "Changes a subscription's name or its dates."
+    write: true
+    method: PUT
+    path: '/subscriptions/{{ input.external_id }}'
+    inputs:
+      - { name: external_id, label: "The subscription's id in your own system", required: true }
+      - { name: name, label: "A name for it on invoices" }
+      - { name: ending_at, label: "When it ends (ISO 8601)" }
+      - { name: subscription_at, label: "When it starts, for one not yet started (ISO 8601)" }
+    send:
+      subscription:
+        name: '{{ input.name }}'
+        ending_at: '{{ input.ending_at }}'
+        subscription_at: '{{ input.subscription_at }}'
+    result: value.subscription
+    output: *subscription
+  terminate_subscription:
+    label: "Terminate a subscription"
+    description: "Ends a subscription now."
+    write: true
+    method: DELETE
+    path: '/subscriptions/{{ input.external_id }}'
+    inputs: [{ name: external_id, label: "The subscription's id in your own system", required: true }]
+    result: value.subscription
+    output: *subscription
+  send_usage:
+    label: "Send a usage event"
+    description: "Tells Lago that a customer used something - one event of a billable metric - to be billed for it."
+    write: true
+    method: POST
+    path: "/events"
+    inputs:
+      - { name: transaction_id, label: "An id of your own for this event (sent again, it is not counted twice)", required: true }
+      - { name: external_subscription_id, label: "The subscription's id in your own system (its external id)", required: true }
+      - { name: code, label: "The billable metric's code", required: true }
+      - { name: timestamp, label: "When it happened (a Unix time in seconds; now when empty)", kind: number }
+      - { name: properties, label: "What was used: a record, such as the amount the metric adds up", kind: record }
+    send:
+      event:
+        transaction_id: '{{ input.transaction_id }}'
+        external_subscription_id: '{{ input.external_subscription_id }}'
+        code: '{{ input.code }}'
+        timestamp: '{{ input.timestamp }}'
+        properties: '{{ input.properties }}'
+    result: value.event
+    output: &send_usage
+      lago_id: text
+      transaction_id: text
+      lago_customer_id: text
+      code: text
+      timestamp: text
+      precise_total_amount_cents: text
+      properties: record
+      lago_subscription_id: text
+      external_subscription_id: text
+      created_at: text
+  get_event:
+    label: "Look up a usage event"
+    description: "One usage event, by the id it was sent with."
+    method: GET
+    path: '/events/{{ input.transaction_id }}'
+    inputs: [{ name: transaction_id, label: "The event's id (its transaction id)", required: true }]
+    result: value.event
+    output: *send_usage
+  list_invoices:
+    label: "Find invoices"
+    description: "Invoices, all of them or those of a customer, a status, a payment status or a period."
+    method: GET
+    path: "/invoices"
+    inputs:
+      - { name: external_customer_id, label: "Only this customer's (its external id)" }
+      - { name: issuing_date_from, label: "Issued since (YYYY-MM-DD)" }
+      - { name: issuing_date_to, label: "Issued until (YYYY-MM-DD)" }
+      - { name: status, label: "Only those of this status: draft, finalized, voided, failed or pending" }
+      - { name: payment_status, label: "Only those of this payment status: pending, succeeded or failed" }
+      - { name: payment_overdue, label: "true for those past their due date", kind: boolean }
+      - { name: search_term, label: "Only those matching these words (a number, a customer's name or email)" }
+    query:
+      external_customer_id: '{{ input.external_customer_id }}'
+      issuing_date_from: '{{ input.issuing_date_from }}'
+      issuing_date_to: '{{ input.issuing_date_to }}'
+      status: '{{ input.status }}'
+      payment_status: '{{ input.payment_status }}'
+      payment_overdue: '{{ input.payment_overdue }}'
+      search_term: '{{ input.search_term }}'
+      per_page: "100"
+    items: value.invoices
+    next: "has(value.meta) && value.meta.next_page != null ? {'page': value.meta.next_page} : null"
+    output:
+      lago_id: text
+      billing_entity_code: text
+      sequential_id: number
+      number: text
+      purchase_order_number: text
+      issuing_date: text
+      payment_dispute_lost_at: text
+      payment_due_date: text
+      payment_overdue: boolean
+      payment_term: record
+      net_payment_term: number
+      invoice_type: text
+      status: text
+      payment_status: text
+      currency: text
+      fees_amount_cents: number
+      coupons_amount_cents: number
+      credit_notes_amount_cents: number
+      sub_total_excluding_taxes_amount_cents: number
+      taxes_amount_cents: number
+      sub_total_including_taxes_amount_cents: number
+      prepaid_credit_amount_cents: number
+      prepaid_granted_credit_amount_cents: number
+      prepaid_purchased_credit_amount_cents: number
+      progressive_billing_credit_amount_cents: number
+      total_amount_cents: number
+      total_paid_amount_cents: number
+      total_offsetted_credit_note_amount_cents: number
+      total_due_amount_cents: number
+      version_number: number
+      self_billed: boolean
+      file_url: text
+      xml_url: text
+      web_url: text
+      created_at: text
+      updated_at: text
+      voided_at: text
+      customer: record
+      metadata: list
+      applied_taxes: list
+      applied_invoice_custom_sections: list
+      applied_usage_thresholds: list
+  get_invoice:
+    label: "Look up an invoice"
+    description: "One invoice with its fees, by its id in Lago."
+    method: GET
+    path: '/invoices/{{ input.lago_id }}'
+    inputs: [{ name: lago_id, label: "The invoice's id in Lago", required: true }]
+    result: value.invoice
+    output: &invoice
+      lago_id: text
+      billing_entity_code: text
+      sequential_id: number
+      number: text
+      purchase_order_number: text
+      issuing_date: text
+      payment_dispute_lost_at: text
+      payment_due_date: text
+      payment_overdue: boolean
+      payment_term: record
+      net_payment_term: number
+      invoice_type: text
+      status: text
+      payment_status: text
+      currency: text
+      fees_amount_cents: number
+      coupons_amount_cents: number
+      credit_notes_amount_cents: number
+      sub_total_excluding_taxes_amount_cents: number
+      taxes_amount_cents: number
+      sub_total_including_taxes_amount_cents: number
+      prepaid_credit_amount_cents: number
+      prepaid_granted_credit_amount_cents: number
+      prepaid_purchased_credit_amount_cents: number
+      progressive_billing_credit_amount_cents: number
+      total_amount_cents: number
+      total_paid_amount_cents: number
+      total_offsetted_credit_note_amount_cents: number
+      total_due_amount_cents: number
+      version_number: number
+      self_billed: boolean
+      file_url: text
+      xml_url: text
+      web_url: text
+      created_at: text
+      updated_at: text
+      voided_at: text
+      customer: record
+      metadata: list
+      applied_taxes: list
+      applied_invoice_custom_sections: list
+      applied_usage_thresholds: list
+      billing_periods: list
+      credits: list
+      fees: list
+      subscriptions: list
+      error_details: list
+  download_invoice:
+    label: "Get an invoice as a PDF"
+    description: "The invoice with a link to its PDF (file_url); Lago may still be making the file the first time."
+    write: true
+    method: POST
+    path: '/invoices/{{ input.lago_id }}/download'
+    body: none
+    inputs: [{ name: lago_id, label: "The invoice's id in Lago", required: true }]
+    result: value.invoice
+    output: *invoice
+  finalize_invoice:
+    label: "Finalize a draft invoice"
+    description: "Makes a draft invoice final, so it is issued and can be paid."
+    write: true
+    method: PUT
+    path: '/invoices/{{ input.lago_id }}/finalize'
+    body: none
+    inputs: [{ name: lago_id, label: "The invoice's id in Lago", required: true }]
+    result: value.invoice
+    output: *invoice
+  void_invoice:
+    label: "Void an invoice"
+    description: "Marks a final invoice as void; it is no longer owed."
+    write: true
+    method: POST
+    path: '/invoices/{{ input.lago_id }}/void'
+    body: none
+    inputs: [{ name: lago_id, label: "The invoice's id in Lago", required: true }]
+    result: value.invoice
+    output: *invoice
+  retry_invoice_payment:
+    label: "Retry an invoice's payment"
+    description: "Asks the payment provider once more to collect an invoice whose payment failed."
+    write: true
+    method: POST
+    path: '/invoices/{{ input.lago_id }}/retry_payment'
+    body: none
+    inputs: [{ name: lago_id, label: "The invoice's id in Lago", required: true }]
+  list_payments:
+    label: "Find payments"
+    description: "Payments, all of them or those of a customer or an invoice."
+    method: GET
+    path: "/payments"
+    inputs:
+      - { name: external_customer_id, label: "Only this customer's (its external id)" }
+      - { name: invoice_id, label: "Only those of this invoice (its id in Lago)" }
+    query:
+      external_customer_id: '{{ input.external_customer_id }}'
+      invoice_id: '{{ input.invoice_id }}'
+      per_page: "100"
+    items: value.payments
+    next: "has(value.meta) && value.meta.next_page != null ? {'page': value.meta.next_page} : null"
+    output:
+      lago_id: text
+      lago_customer_id: text
+      external_customer_id: text
+      invoice_ids: list
+      invoice_numbers: list
+      lago_payable_id: text
+      payable_type: text
+      amount_cents: number
+      amount_currency: text
+      status: text
+      payment_status: text
+      type: text
+      reference: text
+      payment_provider_code: text
+      payment_provider_type: text
+      external_payment_id: text
+      provider_payment_id: text
+      provider_customer_id: text
+      next_action: record
+      created_at: text
+      payment_method: record
+  list_plans:
+    label: "List plans"
+    description: "The plans customers can be subscribed to."
+    method: GET
+    path: "/plans"
+    query:
+      per_page: "100"
+    items: value.plans
+    next: "has(value.meta) && value.meta.next_page != null ? {'page': value.meta.next_page} : null"
+    output: &plan
+      lago_id: text
+      name: text
+      invoice_display_name: text
+      created_at: text
+      code: text
+      interval: text
+      description: text
+      amount_cents: number
+      amount_currency: text
+      trial_period: number
+      pay_in_advance: boolean
+      bill_charges_monthly: boolean
+      bill_fixed_charges_monthly: boolean
+      parent_id: text
+      pending_deletion: boolean
+      minimum_commitment: record
+      charges: list
+      fixed_charges: list
+      taxes: list
+      usage_thresholds: list
+      applicable_usage_thresholds: list
+      entitlements: list
+      metadata: record
+  get_plan:
+    label: "Look up a plan"
+    description: "One plan with its charges, by its code."
+    method: GET
+    path: '/plans/{{ input.code }}'
+    inputs: [{ name: code, label: "The plan's code", required: true }]
+    result: value.plan
+    output: *plan
+  list_billable_metrics:
+    label: "List billable metrics"
+    description: "The things usage is measured by - what a usage event's code names."
+    method: GET
+    path: "/billable_metrics"
+    query:
+      per_page: "100"
+    items: value.billable_metrics
+    next: "has(value.meta) && value.meta.next_page != null ? {'page': value.meta.next_page} : null"
+    output:
+      lago_id: text
+      name: text
+      code: text
+      description: text
+      recurring: boolean
+      rounding_function: text
+      rounding_precision: number
+      created_at: text
+      expression: text
+      field_name: text
+      aggregation_type: text
+      weighted_interval: text
+      filters: list
+  list_wallets:
+    label: "Find wallets"
+    description: "Wallets of prepaid credits, all of them or a customer's."
+    method: GET
+    path: "/wallets"
+    inputs:
+      - { name: external_customer_id, label: "Only this customer's (its external id)" }
+    query:
+      external_customer_id: '{{ input.external_customer_id }}'
+      per_page: "100"
+    items: value.wallets
+    next: "has(value.meta) && value.meta.next_page != null ? {'page': value.meta.next_page} : null"
+    output: &wallet
+      lago_id: text
+      lago_customer_id: text
+      external_customer_id: text
+      billing_entity_code: text
+      status: text
+      currency: text
+      name: text
+      code: text
+      priority: number
+      rate_amount: text
+      credits_balance: text
+      balance_cents: number
+      consumed_credits: text
+      created_at: text
+      expiration_at: text
+      last_balance_sync_at: text
+      last_consumed_credit_at: text
+      terminated_at: text
+      invoice_requires_successful_payment: boolean
+      applies_to: record
+      recurring_transaction_rules: list
+      ongoing_balance_cents: number
+      ongoing_usage_balance_cents: number
+      credits_ongoing_balance: text
+      credits_ongoing_usage_balance: text
+      paid_top_up_min_amount_cents: number
+      paid_top_up_max_amount_cents: number
+      applied_invoice_custom_sections: list
+      payment_method: record
+      purchase_order_number: text
+      payment_term: record
+      metadata: record
+  create_wallet:
+    label: "Create a wallet"
+    description: "Gives a customer a wallet of prepaid credits, bought or granted."
+    write: true
+    method: POST
+    path: "/wallets"
+    inputs:
+      - { name: name, label: "The wallet's name" }
+      - { name: rate_amount, label: "What one credit is worth in the currency, as text such as 1.0", required: true }
+      - { name: currency, label: "The currency, such as USD" }
+      - { name: paid_credits, label: "Credits the customer buys now, as text such as 100.0" }
+      - { name: granted_credits, label: "Credits given for free, as text such as 10.0" }
+      - { name: expiration_at, label: "When the credits expire (ISO 8601)" }
+      - { name: external_customer_id, label: "The customer's id in your own system (its external id)", required: true }
+    send:
+      wallet:
+        name: '{{ input.name }}'
+        rate_amount: '{{ input.rate_amount }}'
+        currency: '{{ input.currency }}'
+        paid_credits: '{{ input.paid_credits }}'
+        granted_credits: '{{ input.granted_credits }}'
+        expiration_at: '{{ input.expiration_at }}'
+        external_customer_id: '{{ input.external_customer_id }}'
+    result: value.wallet
+    output: *wallet
+  apply_coupon:
+    label: "Apply a coupon to a customer"
+    description: "Gives a customer a coupon's discount on their next invoices."
+    write: true
+    method: POST
+    path: "/applied_coupons"
+    inputs:
+      - { name: external_customer_id, label: "The customer's id in your own system (its external id)", required: true }
+      - { name: coupon_code, label: "The coupon's code", required: true }
+      - { name: frequency, label: "How often it applies, in place of the coupon's own: once, recurring or forever" }
+      - { name: frequency_duration, label: "For recurring: over how many billing periods", kind: number }
+      - { name: amount_cents, label: "An amount in cents, in place of the coupon's own", kind: number }
+      - { name: amount_currency, label: "That amount's currency, such as USD" }
+      - { name: percentage_rate, label: "A percentage, in place of the coupon's own" }
+    send:
+      applied_coupon:
+        external_customer_id: '{{ input.external_customer_id }}'
+        coupon_code: '{{ input.coupon_code }}'
+        frequency: '{{ input.frequency }}'
+        frequency_duration: '{{ input.frequency_duration }}'
+        amount_cents: '{{ input.amount_cents }}'
+        amount_currency: '{{ input.amount_currency }}'
+        percentage_rate: '{{ input.percentage_rate }}'
+    result: value.applied_coupon
+    output:
+      lago_id: text
+      lago_coupon_id: text
+      coupon_code: text
+      coupon_name: text
+      coupon_description: text
+      coupon_status: text
+      coupon_deleted_at: text
+      lago_customer_id: text
+      external_customer_id: text
+      status: text
+      amount_cents: number
+      amount_cents_remaining: number
+      amount_currency: text
+      percentage_rate: text
+      frequency: text
+      frequency_duration: number
+      frequency_duration_remaining: number
+      expiration_at: text
+      created_at: text
+      terminated_at: text
+triggers:
+  event:
+    label: An event Lago sends (an invoice made, a payment failed, a subscription started ...)
+    description: >-
+      Each event of the kinds chosen, as Lago sends it, signed with the organization's HMAC key. Turning the
+      workflow on adds a webhook endpoint to the organization, and turning it off deletes it.
+    inputs:
+      - { name: events, label: "Which events, with commas", required: true, description: "As Lago names them: invoice.created, invoice.payment_failure, subscription.started, subscription.terminated, customer.created - or * for all" }
+    webhook:
+      signature: { header: x-lago-signature, encoding: base64 }
+      secret: hmac_key
+      id: "headers['x-lago-unique-key']"
+      only: "input.events.split(',').map(e, e.trim()).exists(e, e == '*' || e == value.webhook_type)"
+      register:
+        - method: POST
+          path: /webhook_endpoints
+          send: { webhook_endpoint: { webhook_url: '{{ input.address }}', signature_algo: hmac } }
+      keep: { webhook_id: value.webhook_endpoint.lago_id }
+      unregister:
+        - { method: DELETE, path: '/webhook_endpoints/{{ input.registered.webhook_id }}' }
+  new_invoice:
+    label: A new invoice (asked every few minutes)
+    description: Each invoice made, asked for every few minutes; for an organization whose HMAC key is not at hand.
+    inputs:
+      - { name: status, label: "Only those of this status, such as finalized" }
+    poll:
+      action: list_invoices
+      input: { status: '{{ input.status }}' }
+      id: item.lago_id
+      every: 5m

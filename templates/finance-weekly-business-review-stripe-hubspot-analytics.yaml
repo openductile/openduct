@@ -1,0 +1,142 @@
+format: 2
+name: Email a weekly business review from Stripe, HubSpot and Google Analytics
+description: >-
+  Every Monday morning last week is set beside the week before: money taken in Stripe (by currency) and payments that
+  did not go through; deals created and won in HubSpot, and their value; visits, visitors and key events in Google
+  Analytics. Each figure is counted here, with its change. A model then writes a few lines on what changed most and
+  what to look into - from the figures only, never customers' or deals' names. The review is emailed with the
+  figures, the deals won, and the commentary marked as a model's. Needs: a Stripe credential called stripe, a HubSpot
+  private app's token called hubspot (deals, read), a Google Analytics sign-in called analytics, an AI credential
+  called model, and a Gmail sign-in called gmail.
+category: Finance
+trigger:
+  schedule: { every: week, on: [monday], at: "07:00", timezone: Europe/London }
+# What a test runs on: an event as this trigger gives it.
+sample:
+  scheduled_at: "2026-11-30T07:00:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: your Google Analytics property's number, who gets the review, your time zone,
+      # and the won stage's id in your HubSpot pipeline.
+      ga_property: '{{ "412345678" }}'
+      send_to: '{{ "team@harbourworks.example" }}'
+      zone: '{{ "Europe/London" }}'
+      won_stage: '{{ "closedwon" }}'
+  - name: weeks
+    set:
+      start: '{{ parse_time(format_time(add_time(scheduled_at, -7, "days"), "%Y-%m-%d", steps.settings.zone) & " 00:00", "%Y-%m-%d %H:%M", steps.settings.zone) }}'
+      end: '{{ parse_time(format_time(scheduled_at, "%Y-%m-%d", steps.settings.zone) & " 00:00", "%Y-%m-%d %H:%M", steps.settings.zone) }}'
+      before: '{{ parse_time(format_time(add_time(scheduled_at, -14, "days"), "%Y-%m-%d", steps.settings.zone) & " 00:00", "%Y-%m-%d %H:%M", steps.settings.zone) }}'
+  - name: ms
+    set:
+      start: '{{ Text(to_unix(steps.weeks.start) * 1000) }}'
+      end: '{{ Text(to_unix(steps.weeks.end) * 1000) }}'
+      before: '{{ Text(to_unix(steps.weeks.before) * 1000) }}'
+  - name: pay_week
+    stripe: { action: list_payments, credential: stripe, since: "{{ steps.weeks.start }}", before: "{{ steps.weeks.end }}" }
+    retry: { attempts: 3, wait: 1m }
+  - name: pay_prior
+    stripe: { action: list_payments, credential: stripe, since: "{{ steps.weeks.before }}", before: "{{ steps.weeks.start }}" }
+    retry: { attempts: 3, wait: 1m }
+  - name: created_week
+    hubspot:
+      action: search_deals
+      credential: hubspot
+      filters: '{{ [ { propertyName: "createdate", operator: "GTE", value: steps.ms.start }, { propertyName: "createdate", operator: "LT", value: steps.ms.end } ] }}'
+    retry: { attempts: 3, wait: 1m }
+  - name: created_prior
+    hubspot:
+      action: search_deals
+      credential: hubspot
+      filters: '{{ [ { propertyName: "createdate", operator: "GTE", value: steps.ms.before }, { propertyName: "createdate", operator: "LT", value: steps.ms.start } ] }}'
+    retry: { attempts: 3, wait: 1m }
+  - name: won_week
+    hubspot:
+      action: search_deals
+      credential: hubspot
+      filters: >-
+        {{ [ { propertyName: "dealstage", operator: "EQ", value: steps.settings.won_stage },
+             { propertyName: "closedate", operator: "GTE", value: steps.ms.start }, { propertyName: "closedate", operator: "LT", value: steps.ms.end } ] }}
+    retry: { attempts: 3, wait: 1m }
+  - name: won_prior
+    hubspot:
+      action: search_deals
+      credential: hubspot
+      filters: >-
+        {{ [ { propertyName: "dealstage", operator: "EQ", value: steps.settings.won_stage },
+             { propertyName: "closedate", operator: "GTE", value: steps.ms.before }, { propertyName: "closedate", operator: "LT", value: steps.ms.start } ] }}
+    retry: { attempts: 3, wait: 1m }
+  - name: visits_week
+    google_analytics:
+      action: run_report
+      credential: analytics
+      property_id: "{{ steps.settings.ga_property }}"
+      metrics: sessions,totalUsers,keyEvents
+      start_date: '{{ format_time(steps.weeks.start, "%Y-%m-%d", steps.settings.zone) }}'
+      end_date: '{{ format_time(add_time(steps.weeks.end, -1, "days"), "%Y-%m-%d", steps.settings.zone) }}'
+    retry: { attempts: 3, wait: 1m }
+  - name: visits_prior
+    google_analytics:
+      action: run_report
+      credential: analytics
+      property_id: "{{ steps.settings.ga_property }}"
+      metrics: sessions,totalUsers,keyEvents
+      start_date: '{{ format_time(steps.weeks.before, "%Y-%m-%d", steps.settings.zone) }}'
+      end_date: '{{ format_time(add_time(steps.weeks.start, -1, "days"), "%Y-%m-%d", steps.settings.zone) }}'
+    retry: { attempts: 3, wait: 1m }
+  - name: figures
+    javascript: |
+      const money = (list) => {
+        const by = {};
+        for (const p of list || []) if (p.status === "succeeded") {
+          const c = String(p.currency || "").toUpperCase();
+          by[c] = (by[c] || 0) + (Number(p.amount_received) || 0) / 100;
+        }
+        return by;
+      };
+      const failed = (list) => (list || []).filter((p) => p.status === "requires_payment_method" || p.status === "canceled").length;
+      const sum = (deals) => (deals || []).reduce((t, d) => t + (Number((d.properties || {}).amount) || 0), 0);
+      const ga = (rows) => {
+        const r = (rows || [])[0] || {};
+        return { sessions: Number(r.sessions) || 0, users: Number(r.totalUsers) || 0, key_events: Number(r.keyEvents) || 0 };
+      };
+      const change = (now, then) => (then ? "" + (now >= then ? "+" : "") + Math.round(((now - then) / then) * 100) + "%" : now ? "new" : "-");
+      const mw = money(steps.pay_week), mp = money(steps.pay_prior);
+      const lines = [];
+      for (const c of [...new Set([...Object.keys(mw), ...Object.keys(mp)])].sort())
+        lines.push("Taken in " + c + ": " + (mw[c] || 0).toFixed(2) + " (week before " + (mp[c] || 0).toFixed(2) + ", " + change(mw[c] || 0, mp[c] || 0) + ")");
+      if (!lines.length) lines.push("Taken: nothing either week");
+      const fw = failed(steps.pay_week), fp = failed(steps.pay_prior);
+      lines.push("Payments not made: " + fw + " (week before " + fp + ")");
+      const cw = (steps.created_week || []).length, cp = (steps.created_prior || []).length;
+      lines.push("Deals created: " + cw + " worth " + sum(steps.created_week).toFixed(0) + " (week before " + cp + " worth " + sum(steps.created_prior).toFixed(0) + ")");
+      const ww = (steps.won_week || []).length, wp = (steps.won_prior || []).length;
+      lines.push("Deals won: " + ww + " worth " + sum(steps.won_week).toFixed(0) + " (week before " + wp + " worth " + sum(steps.won_prior).toFixed(0) + ", " + change(sum(steps.won_week), sum(steps.won_prior)) + ")");
+      const gw = ga(steps.visits_week), gp = ga(steps.visits_prior);
+      lines.push("Visits: " + gw.sessions + " (" + change(gw.sessions, gp.sessions) + "), visitors: " + gw.users + " (" + change(gw.users, gp.users) + "), key events: " + gw.key_events + " (" + change(gw.key_events, gp.key_events) + ")");
+      const won = (steps.won_week || []).map((d) => "- " + ((d.properties || {}).dealname || d.id) + ": " + ((d.properties || {}).amount || "no amount"));
+      return { lines, won };
+  - name: comment
+    ai:
+      credential: model
+      system: >-
+        You write the short commentary of a weekly business review for a small team. From the figures only: the two or
+        three changes that matter most, in plain words, and for each one what to look into this week. Do not invent
+        causes - say what to check. No greeting, at most 120 words.
+      prompt: '{{ Concat(steps.figures.lines, Value, Char(10)) }}'
+      max_tokens: 400
+    retry: { attempts: 2, wait: 30s }
+    on_error: continue
+  - name: email
+    gmail:
+      action: send_email
+      credential: gmail
+      to: "{{ steps.settings.send_to }}"
+      subject: '{{ "Weekly review: week of " & format_time(steps.weeks.start, "%d %B %Y", steps.settings.zone) }}'
+      text: >-
+        {{ "Week of " & format_time(steps.weeks.start, "%d %B", steps.settings.zone) & ", beside the week before" & Char(10) & Char(10) &
+           Concat(steps.figures.lines, Value, Char(10)) & Char(10) & Char(10) &
+           "Deals won:" & Char(10) & If(CountRows(steps.figures.won) = 0, "- none", Concat(steps.figures.won, Value, Char(10))) & Char(10) & Char(10) &
+           If(IsBlank(steps.comment.text), "", "What to look into (written by a model from the figures above):" & Char(10) & steps.comment.text) }}
+    retry: { attempts: 3, wait: 30s }

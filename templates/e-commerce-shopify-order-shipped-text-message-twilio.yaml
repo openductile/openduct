@@ -1,0 +1,54 @@
+format: 2
+name: Text customers when their Shopify order ships, with the tracking link
+description: >-
+  When an order (or a parcel of it) ships in Shopify, the customer gets a text message from your Twilio number: their
+  order number, how many items are on the way, the carrier and the link to track it. The text goes to the phone they
+  gave as their contact at checkout; if you allow it, to the delivery address's phone when they gave no other.
+  Numbers written without a country code take yours. Orders with no phone are passed over. Nothing is sent to a
+  model. Needs: a Shopify credential called shopify (an app's sign-in that may read orders and fulfillments, with its
+  webhook secret), and a Twilio credential called twilio.
+category: E-commerce
+trigger:
+  shopify: { when: order_shipped, credential: shopify }
+# What a test runs on: a shipment as Shopify sends it.
+sample:
+  id: 4568213045
+  order_id: 820982911946154509
+  status: success
+  name: "#1042.1"
+  tracking_company: Royal Mail
+  tracking_number: RN123456785GB
+  tracking_url: https://www.royalmail.com/track-your-item#/tracking-results/RN123456785GB
+  line_items: [{ title: Oak desk lamp, quantity: 1 }, { title: Linen shade, quantity: 2 }]
+  destination: { first_name: Ana, country_code: GB, phone: "07700 900123" }
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the shop's name as customers know it, your Twilio number, your country's calling
+      # code (for numbers written without one), and whether the delivery address's phone may be used.
+      shop: '{{ "Harbour Home" }}'
+      from: '{{ "+447700900001" }}'
+      calling_code: '{{ "+44" }}'
+      delivery_phone: "{{ false }}"
+  - where: '{{ status = "success" }}'
+  - name: order
+    shopify: { action: get_order, credential: shopify, order_id: "{{ order_id }}" }
+    retry: { attempts: 3, wait: 30s }
+  - name: text
+    javascript: |
+      const s = steps.settings, o = steps.order || {}, d = value.destination || {};
+      const raw = o.phone || (o.customer || {}).phone || (s.delivery_phone ? d.phone || (o.shipping_address || {}).phone : "") || "";
+      let n = String(raw).replace(/[\s().-]/g, "");
+      if (n.startsWith("00")) n = "+" + n.slice(2);
+      else if (n && !n.startsWith("+")) n = s.calling_code + n.replace(/^0/, "");
+      const to = /^\+\d{8,15}$/.test(n) ? n : "";
+      const items = (value.line_items || []).reduce((t, l) => t + (Number(l.quantity) || 1), 0);
+      const order = o.name || String(value.name || "").replace(/\.\d+$/, "");
+      const first = d.first_name || (o.customer || {}).first_name || "";
+      const how = value.tracking_company ? " with " + value.tracking_company : "";
+      const track = value.tracking_url ? " Track it: " + value.tracking_url : value.tracking_number ? " Tracking number: " + value.tracking_number : "";
+      return { to, text: s.shop + ": " + (first ? "Hi " + first + ", y" : "Y") + "our order " + order + " (" + (items === 1 ? "1 item" : items + " items") + ") is on its way" + how + "." + track };
+  - where: "{{ Not(IsBlank(steps.text.to)) }}"
+  - name: sent
+    twilio: { action: send_sms, credential: twilio, to: "{{ steps.text.to }}", from: "{{ steps.settings.from }}", text: "{{ steps.text.text }}" }
+    retry: { attempts: 3, wait: 1m }

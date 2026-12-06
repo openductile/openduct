@@ -1,9 +1,10 @@
 # Copyright 2026 Ductile AI, Inc
 # SPDX-License-Identifier: Apache-2.0
+format: 2
 app: quickbooks
 name: QuickBooks Online
 category: accounting
-description: Customers and invoices in QuickBooks Online.
+description: Customers, invoices and estimates in QuickBooks Online.
 docs: https://developer.intuit.com/app/developer/qbo/docs/api/accounting/all-entities/invoice
 hosts: [quickbooks.api.intuit.com, sandbox-quickbooks.api.intuit.com]
 base_url: "https://quickbooks.api.intuit.com/v3/company/{{ credential.realm_id }}"
@@ -37,6 +38,7 @@ error: "value.Fault.Error[0].Detail == null ? value.Fault.Error[0].Message : val
 actions:
   add_customer:
     label: Add a customer
+    description: "A new customer, by the name QuickBooks shows (which no other customer may have), with an email address and phone number."
     write: true
     method: POST
     path: /customer
@@ -49,25 +51,94 @@ actions:
       PrimaryEmailAddr: { Address: "{{ input.email }}" }
       PrimaryPhone: { FreeFormNumber: "{{ input.phone }}" }
     result: value.Customer
+    output: { Id: text, DisplayName: text, PrimaryEmailAddr: record, PrimaryPhone: record, Balance: number }
   create_invoice:
     label: Make an invoice
+    description: "An invoice for a customer, its lines in QuickBooks' own form - with its number, date, due date, the address it is sent to and a private note when given."
     write: true
     method: POST
     path: /invoice
     inputs:
       - { name: customer_id, label: "The customer's id", required: true }
+      - { name: number, label: "Its number, at most 21 characters (DocNumber; kept when Custom transaction numbers is on)" }
       - { name: lines, label: "Its lines, in QuickBooks' form (as JSON)", required: true, kind: list }
       - { name: due_date, label: "When it is due (such as 2026-12-01)" }
+      - { name: date, label: "Its date (today when empty)" }
+      - { name: email, label: "The address it is sent to, when sent (BillEmail)" }
+      - { name: note, label: "A note for your own people, not shown on it (PrivateNote)" }
     send:
       CustomerRef: { value: "{{ input.customer_id }}" }
+      DocNumber: '{{ If(IsBlank(input.number), Blank(), Left(input.number, 21)) }}'
       Line: "{{ input.lines }}"
       DueDate: "{{ input.due_date }}"
+      TxnDate: '{{ If(IsBlank(input.date), Blank(), input.date) }}'
+      BillEmail: '{{ If(IsBlank(input.email), Blank(), { Address: input.email }) }}'
+      PrivateNote: "{{ input.note }}"
     result: value.Invoice
+    output: { Id: text, DocNumber: text, TxnDate: text, DueDate: text, TotalAmt: number, Balance: number, CustomerRef: record, Line: list }
+  # Intuit's Estimate entity reference (developer.intuit.com/app/developer/qbo/docs/api/accounting/all-entities/estimate,
+  # read 2026-12-04): CustomerRef and at least one line required; DocNumber up to 21 characters; ExpirationDate; TxnStatus
+  # Accepted, Closed, Pending, Rejected or Converted; PrivateNote up to 4,000 characters.
+  create_estimate:
+    label: Make an estimate
+    description: "An estimate for a customer, its lines in QuickBooks' own form - with its number, date, the date it must be accepted by, its status (Accepted for one the customer has agreed to), the address it is sent to and a private note when given. It is not emailed."
+    write: true
+    method: POST
+    path: /estimate
+    inputs:
+      - { name: customer_id, label: "The customer's id", required: true }
+      - { name: number, label: "Its number, at most 21 characters (DocNumber; kept when Custom transaction numbers is on)" }
+      - { name: lines, label: "Its lines, in QuickBooks' form (as JSON)", required: true, kind: list }
+      - { name: date, label: "Its date (today when empty)" }
+      - { name: expiration_date, label: "The date it must be accepted by (such as 2026-12-31)" }
+      - { name: status, label: "Pending (the default), Accepted, Closed, Rejected or Converted" }
+      - { name: email, label: "The address it is sent to, when sent (BillEmail)" }
+      - { name: note, label: "A note for your own people, not shown on it (PrivateNote)" }
+    send:
+      CustomerRef: { value: "{{ input.customer_id }}" }
+      DocNumber: '{{ If(IsBlank(input.number), Blank(), Left(input.number, 21)) }}'
+      Line: "{{ input.lines }}"
+      TxnDate: '{{ If(IsBlank(input.date), Blank(), input.date) }}'
+      ExpirationDate: '{{ If(IsBlank(input.expiration_date), Blank(), input.expiration_date) }}'
+      TxnStatus: '{{ If(IsBlank(input.status), Blank(), input.status) }}'
+      BillEmail: '{{ If(IsBlank(input.email), Blank(), { Address: input.email }) }}'
+      PrivateNote: '{{ If(IsBlank(input.note), Blank(), Left(input.note, 4000)) }}'
+    result: value.Estimate
+    output: { Id: text, DocNumber: text, TxnDate: text, ExpirationDate: text, TxnStatus: text, TotalAmt: number, CustomerRef: record, Line: list }
+  receive_payment:
+    label: Record a payment received
+    description: >-
+      A payment a customer made, recorded against one invoice so it shows as paid - with a reference (up to 21
+      characters, such as the card processor's), a note, its date, and the account it went into (Undeposited Funds
+      when none is given).
+    write: true
+    method: POST
+    path: /payment
+    inputs:
+      - { name: customer_id, label: "The customer's id", required: true }
+      - { name: invoice_id, label: "The invoice's id", required: true }
+      - { name: amount, label: "How much", required: true, kind: number }
+      - { name: reference, label: "A reference, up to 21 characters (PaymentRefNum)" }
+      - { name: date, label: "When it was received (today when empty)" }
+      - { name: account_id, label: "The id of the account it went into (DepositToAccountRef)" }
+      - { name: note, label: "A note for your own people (PrivateNote)" }
+    send:
+      CustomerRef: { value: "{{ input.customer_id }}" }
+      TotalAmt: "{{ input.amount }}"
+      Line: '{{ [ { Amount: input.amount, LinkedTxn: [ { TxnId: Text(input.invoice_id), TxnType: "Invoice" } ] } ] }}'
+      PaymentRefNum: '{{ If(IsBlank(input.reference), Blank(), Left(input.reference, 21)) }}'
+      TxnDate: '{{ If(IsBlank(input.date), Blank(), input.date) }}'
+      DepositToAccountRef: '{{ If(IsBlank(input.account_id), Blank(), { value: Text(input.account_id) }) }}'
+      PrivateNote: "{{ input.note }}"
+    result: value.Payment
+    output: { Id: text, TotalAmt: number, UnappliedAmt: number, TxnDate: text, CustomerRef: record }
   find:
     label: Find records (a QuickBooks query)
+    description: "The records a QuickBooks query finds, under the entity's name: select * from Invoice where DocNumber = '1042' gives Invoice, a list."
     method: GET
     path: /query
     inputs:
       - { name: query, label: "Such as select * from Invoice where Balance > '0'", required: true }
     query: { query: "{{ input.query }}" }
     result: value.QueryResponse
+    output: { Customer: list, Invoice: list, Payment: list, Item: list, startPosition: number, maxResults: number }

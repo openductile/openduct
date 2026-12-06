@@ -1,3 +1,4 @@
+format: 2
 name: Check an email address before you use it (for other workflows)
 description: >-
   A small workflow for your other workflows to call - from a sign-up, a form or an import, with "Run a workflow"
@@ -27,7 +28,7 @@ steps:
   - name: ask_dns
     if:
       # Only an address written right is looked up.
-      when: steps.shape.ok
+      when: '{{ steps.shape.ok }}'
       then:
         - name: mx
           http:
@@ -45,20 +46,20 @@ steps:
   # What the calling workflow is given: this, the run's last step.
   - name: answer
     set:
-      email: steps.shape.email
-      valid: steps.shape.ok
-      domain: steps.shape.domain
+      email: '{{ steps.shape.email }}'
+      valid: '{{ steps.shape.ok }}'
+      domain: '{{ steps.shape.domain }}'
       # DNS status 0 is an answer; 3 is a domain that does not exist. An MX record of "0 ." says it takes no mail.
       mail_servers: >-
-        has(steps.mx) && steps.mx.body.Status == 0 && has(steps.mx.body.Answer)
-          ? steps.mx.body.Answer.filter(a, a.type == 15 && size(a.data.split(' ')) > 1 && a.data.split(' ')[1] != '.').map(a, regex.replace(a.data.split(' ')[1], r'\.$', ''))
-          : []
+        {{ If(And(Not(IsMissing(steps.mx)), steps.mx.body.Status = 0, Not(IsMissing(steps.mx.body.Answer))),
+        ForAll(Filter(steps.mx.body.Answer As a, And(a.type = 15, Len(Split(a.data, " ")) > 1, Split(a.data, " ")[1]
+        <> ".")) As a, RegexReplace(Split(a.data, " ")[1], "\.$", "")), []) }}
       accepts_mail: >-
-        has(steps.mx) && steps.mx.body.Status == 0 && has(steps.mx.body.Answer)
-          && steps.mx.body.Answer.exists(a, a.type == 15 && size(a.data.split(' ')) > 1 && a.data.split(' ')[1] != '.')
-      suggestion: steps.shape.suggestion
+        {{ And(Not(IsMissing(steps.mx)), steps.mx.body.Status = 0, Not(IsMissing(steps.mx.body.Answer)),
+        CountIf(steps.mx.body.Answer As a, And(a.type = 15, Len(Split(a.data, " ")) > 1, Split(a.data, " ")[1] <>
+        ".")) > 0) }}
+      suggestion: '{{ steps.shape.suggestion }}'
       reason: >-
-        !steps.shape.ok ? steps.shape.reason
-          : steps.mx.body.Status == 3 ? 'the domain does not exist'
-          : !(has(steps.mx.body.Answer) && steps.mx.body.Answer.exists(a, a.type == 15)) ? 'the domain has no mail servers'
-          : null
+        {{ If(Not(steps.shape.ok), steps.shape.reason, If(steps.mx.body.Status = 3, "the domain does not exist",
+        If(Not(And(Not(IsMissing(steps.mx.body.Answer)), CountIf(steps.mx.body.Answer As a, a.type = 15) > 0)),
+        "the domain has no mail servers", Blank()))) }}

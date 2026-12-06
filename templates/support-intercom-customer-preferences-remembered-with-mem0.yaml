@@ -1,0 +1,115 @@
+format: 2
+name: Remember what each customer prefers across Intercom chats, with Mem0
+description: >-
+  Customers should not have to repeat themselves. When a customer starts a chat in Intercom, what they told you in
+  earlier chats - "prefers email to phone calls", "on the Team plan", "deliveries only after 2 pm" - is put on the
+  conversation as a note only your team sees, before anyone answers. Four hours later the chat is read, and the
+  preferences the customer stated in it are kept in Mem0 for next time, under the customer's Intercom id. Only
+  preferences are kept, never names, contact details, payment details or health. What the customer wrote goes to
+  the model with email addresses and phone and card numbers hidden, with what is already remembered about
+  them. Needs: an Intercom credential called intercom (its webhook sending conversation.user.created to this
+  workflow), a Mem0 credential called mem0, and an AI credential called model.
+category: Support
+trigger:
+  intercom: { when: new_message, credential: intercom }
+# What a test runs on: a message as the trigger gives it.
+sample:
+  topic: conversation.user.created
+  conversation_id: "1295"
+  contact_id: 6650a1
+  text: "<p>Hi, my order 100482 has not arrived yet. Could you email me rather than call? I'm in meetings all day.</p>"
+  at: 1796380000
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the teammate notes are written as (their admin id), and what counts as a preference.
+      admin_id: '{{ "814860" }}'
+      kinds: '{{ "how they like to be contacted, the language they prefer, their plan or products, delivery or opening times that suit them, what they asked you to avoid" }}'
+  # A new chat only; replies in it are read later, all together.
+  - where: '{{ topic = "conversation.user.created" }}'
+  - name: who
+    set:
+      user_id: '{{ "intercom-" & contact_id }}'
+  - name: recall
+    mem0: { action: search_memories, credential: mem0, query: "{{ steps.settings.kinds }}", user_id: "{{ steps.who.user_id }}", top_k: 8, threshold: 0.2 }
+    retry: { attempts: 3, wait: 10s }
+    on_error: continue
+  - name: remembered
+    set:
+      list: "{{ Filter(Coalesce(steps.recall, []) As m, Not(IsBlank(m.memory))) }}"
+  - name: note
+    if:
+      when: "{{ CountRows(steps.remembered.list) > 0 }}"
+      then:
+        - intercom:
+            action: reply_to_conversation
+            credential: intercom
+            conversation_id: "{{ conversation_id }}"
+            admin_id: "{{ steps.settings.admin_id }}"
+            note: true
+            body: >-
+              {{ "<p><b>Remembered from earlier chats</b></p><ul>" &
+              Concat(steps.remembered.list As m, "<li>" & m.memory & "</li>", "") & "</ul>" }}
+          retry: { attempts: 3, wait: 10s }
+  # The chat is read once it has had time to run its course.
+  - name: later
+    wait: 4h
+  - name: chat
+    intercom: { action: get_conversation, credential: intercom, conversation_id: "{{ conversation_id }}", display_as: plaintext }
+    retry: { attempts: 3, wait: 30s }
+  - name: said
+    set:
+      # What the customer wrote: the first message and their replies, not the team's.
+      text: >-
+        {{ Concat(Filter(Flatten([[steps.chat.source], Coalesce(steps.chat.conversation_parts.conversation_parts, [])]) As p,
+        And(Or(p.author.type = "user", p.author.type = "lead"), Not(IsBlank(p.body)))) As p, p.body, Char(10)) }}
+  - name: masked
+    set:
+      text: >-
+        {{ Left(regex_replace(regex_replace(regex_replace(steps.said.text, "<[^>]+>", " "),
+        "[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+[.][A-Za-z]{2,}", "[email]"),
+        "[+]?[0-9][0-9 ()/-]{7,}[0-9]", "[number]"), 12000) }}
+  - where: "{{ Len(Trim(steps.masked.text)) > 20 }}"
+  - name: picked
+    ai:
+      credential: model
+      system: >-
+        You pick out preferences a customer stated in a support chat, so the team can honour them next time. Keep only
+        lasting preferences about: {{ steps.settings.kinds }}. Each is one short sentence in the third person, such as
+        "Prefers email to phone calls." Leave out one-off requests, the problem itself, and anything already
+        remembered. Never keep names, email addresses, phone numbers, addresses, payment details, health, or anything
+        sensitive. When there is nothing to keep, give an empty list.
+      prompt: >-
+        {{ "Already remembered:" & Char(10) & If(CountRows(steps.remembered.list) = 0, "(nothing)",
+        Concat(steps.remembered.list As m, "- " & m.memory, Char(10))) & Char(10) & Char(10) &
+        "The customer's messages:" & Char(10) & steps.masked.text }}
+      schema:
+        type: object
+        properties:
+          facts:
+            type: array
+            maxItems: 5
+            items:
+              type: object
+              properties:
+                kind: { type: string, enum: [preference, other] }
+                text: { type: string, maxLength: 160 }
+              required: [kind, text]
+        required: [facts]
+    retry: { attempts: 2, wait: 30s }
+  - name: keep
+    set:
+      # Preferences only, with anything that looks like contact details taken out once more.
+      list: >-
+        {{ ForAll(Filter(Coalesce(steps.picked.json.facts, []) As f, And(f.kind = "preference", Not(IsBlank(f.text)))) As f,
+        { role: "user", content: regex_replace(regex_replace(f.text, "[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+[.][A-Za-z]{2,}", "[email]"), "[+]?[0-9][0-9 ()/-]{7,}[0-9]", "[number]") }) }}
+  - where: "{{ CountRows(steps.keep.list) > 0 }}"
+  - name: kept
+    mem0:
+      action: add_memories
+      credential: mem0
+      user_id: "{{ steps.who.user_id }}"
+      messages: "{{ steps.keep.list }}"
+      infer: false
+      metadata: '{{ { topic: "preferences", source: "intercom", conversation: conversation_id } }}'
+    retry: { attempts: 3, wait: 30s }

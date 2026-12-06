@@ -1,0 +1,100 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# LinkedIn Conversions: written by hand from LinkedIn's Marketing API pages on Microsoft Learn, version li-lms-2026-11
+# (https://learn.microsoft.com/en-us/linkedin/marketing/integrations/ads-reporting/conversions-api, updated 2026-11-16,
+# and https://learn.microsoft.com/en-us/linkedin/marketing/conversions/conversions-overview, both read 2026-12-04):
+# an advertiser's access token made in Campaign Manager (no developer app), the headers Linkedin-Version (YYYYMM) and
+# X-Restli-Protocol-Version 2.0.0, POST /rest/conversions (name, account urn:li:sponsoredAccount, conversionMethod
+# CONVERSIONS_API, attribution windows, attributionType, type; autoAssociationType ALL_CAMPAIGNS or OBJECTIVE_BASED),
+# GET /rest/conversions?q=account, and POST /rest/conversionEvents (conversion urn:lla:llaPartnerConversion, the time in
+# milliseconds within 90 days, conversionValue {currencyCode, amount as text}, user {userIds with SHA256_EMAIL and,
+# from 202611, SHA256_PHONE; userInfo}, eventId), answering 201. Labels and descriptions are our own words.
+format: 2
+app: linkedin_conversions
+name: LinkedIn Conversions
+category: marketing
+description: "Conversions sent to LinkedIn Ads from your own records - a won deal, a purchase, a qualified lead - matched by hashed email or phone, and the conversion rules they count against."
+docs: https://learn.microsoft.com/en-us/linkedin/marketing/integrations/ads-reporting/conversions-api
+hosts: [api.linkedin.com]
+base_url: https://api.linkedin.com/rest
+sign_in:
+  - id: linkedin_conversions
+    label: An access token from Campaign Manager
+    fields:
+      - { name: access_token, label: "Access token (Campaign Manager: the ad account - Measure - Signals manager - Direct API - Generate access token)", secret: true }
+      - { name: ad_account_id, label: "The ad account's id (the number in Campaign Manager's address)" }
+      - { name: api_version, label: "LinkedIn's API version, YYYYMM (202611 when empty)", optional: true }
+    headers:
+      Authorization: "Bearer {{ credential.access_token }}"
+      Linkedin-Version: '{{ Coalesce(credential.api_version, "202611") }}'
+      X-Restli-Protocol-Version: 2.0.0
+error: "type(value) == map && has(value.message) ? string(value.message) : null"
+default_action: send_conversion
+actions:
+  send_conversion:
+    label: Send a conversion
+    description: >-
+      One conversion against a rule: when it happened (within the last 90 days), its value, and the person as a
+      SHA-256 hash of their email or phone, worked out before this step - plain addresses are not sent.
+    write: true
+    method: POST
+    path: /conversionEvents
+    inputs:
+      - { name: conversion_rule_id, label: "The conversion rule's id (List conversion rules)", required: true }
+      - { name: email_sha256, label: "The email as SHA-256 hex: sha256(Lower(Trim(email)))" }
+      - { name: phone_sha256, label: "The phone as SHA-256 hex of its digits with the country code, no +" }
+      - { name: happened_at, label: "When it happened, such as 2026-12-03T15:00:00Z (now when empty)" }
+      - { name: value, label: "Its value, such as 1200.50", kind: number }
+      - { name: currency, label: "Its currency, such as EUR" }
+      - { name: event_id, label: "An id of your own for it (a deal's id), so one sent twice counts once" }
+    send:
+      conversion: "urn:lla:llaPartnerConversion:{{ input.conversion_rule_id }}"
+      conversionHappenedAt: "{{ If(IsBlank(input.happened_at), to_unix(Now()) * 1000, to_unix(parse_time(input.happened_at)) * 1000) }}"
+      conversionValue: >-
+        {{ If(IsBlank(input.value), Blank(), { currencyCode: Upper(Coalesce(input.currency, "USD")), amount: Text(Value(input.value), "0.00") }) }}
+      user:
+        userIds: >-
+          {{ Flatten([
+               If(regex_match(Lower(Trim(Coalesce(input.email_sha256, ""))), "^[0-9a-f]{64}$"), [{ idType: "SHA256_EMAIL", idValue: Lower(Trim(input.email_sha256)) }], []),
+               If(regex_match(Lower(Trim(Coalesce(input.phone_sha256, ""))), "^[0-9a-f]{64}$"), [{ idType: "SHA256_PHONE", idValue: Lower(Trim(input.phone_sha256)) }], [])
+             ]) }}
+      eventId: "{{ input.event_id }}"
+    result: "{'sent': true}"
+    output: { sent: boolean }
+  list_conversion_rules:
+    label: List conversion rules
+    description: "The ad account's conversion rules, each with its id, name, type, whether it is on, and how it is counted (only those of the Conversions API take sent conversions)."
+    method: GET
+    path: /conversions
+    query:
+      q: account
+      account: "urn:li:sponsoredAccount:{{ Coalesce(input.ad_account_id, credential.ad_account_id) }}"
+    inputs:
+      - { name: ad_account_id, label: "Another ad account's id (the credential's when empty)" }
+    items: value.elements
+    output: &rule { id: number, name: text, type: text, enabled: boolean, conversionMethod: text, attributionType: text, postClickAttributionWindowSize: number, viewThroughAttributionWindowSize: number, account: text }
+  create_conversion_rule:
+    label: Add a conversion rule
+    description: >-
+      A rule for conversions sent through the API - a purchase, a lead, a qualified lead - counted on all the
+      account's campaigns (or those whose objective fits), with click and view windows in days.
+    write: true
+    method: POST
+    path: /conversions
+    query: { autoAssociationType: '{{ If(Upper(Coalesce(input.campaigns, "")) = "OBJECTIVE_BASED", "OBJECTIVE_BASED", "ALL_CAMPAIGNS") }}' }
+    inputs:
+      - { name: name, label: "Its name, such as Won deals", required: true }
+      - { name: type, label: "PURCHASE, LEAD, QUALIFIED_LEAD, SALES_QUALIFIED_LEAD, SUBMIT_APPLICATION, SIGN_UP, BOOK_APPOINTMENT, REQUEST_QUOTE ...", required: true }
+      - { name: click_days, label: "Days after a click it counts (1, 7, 28, 30 or 90; 30 when empty)", kind: number }
+      - { name: view_days, label: "Days after a view it counts (1, 7, 28, 30 or 90; 7 when empty)", kind: number }
+      - { name: campaigns, label: "ALL_CAMPAIGNS (the default, up to 200) or OBJECTIVE_BASED" }
+      - { name: ad_account_id, label: "Another ad account's id (the credential's when empty)" }
+    send:
+      name: "{{ input.name }}"
+      account: "urn:li:sponsoredAccount:{{ Coalesce(input.ad_account_id, credential.ad_account_id) }}"
+      conversionMethod: CONVERSIONS_API
+      postClickAttributionWindowSize: "{{ Coalesce(input.click_days, 30) }}"
+      viewThroughAttributionWindowSize: "{{ Coalesce(input.view_days, 7) }}"
+      attributionType: LAST_TOUCH_BY_CAMPAIGN
+      type: "{{ Upper(input.type) }}"
+    output: *rule

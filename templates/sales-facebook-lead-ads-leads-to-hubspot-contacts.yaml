@@ -1,0 +1,70 @@
+format: 2
+name: Create a HubSpot contact for each Facebook Lead Ads lead
+description: >-
+  Each time someone fills in one of your Facebook or Instagram lead forms, Meta tells this workflow at once; the lead
+  is read with every answer, tidied - the email in small letters without spaces, the phone with only its digits and
+  a leading +, the name capitalised - and added to HubSpot as a contact, or the contact with that email is brought up
+  to date, so a lead never waits in Meta's download page. Leads from forms you have not listed are skipped when you
+  list some. A lead without an email address goes to your Slack channel instead, with its phone number, for a call.
+  Nothing is sent to a model. Needs: a Facebook Lead Ads credential called lead_ads (a Page token from your business's
+  system user, with your app's secret and the Page's webhook pointed at this workflow), a HubSpot credential called
+  hubspot, and a Slack credential called slack.
+category: Sales
+trigger:
+  facebook_lead_ads: { when: new_lead, credential: lead_ads }
+# What a test runs on: a new lead as Meta tells of it.
+sample:
+  leadgen_id: "2938475610293847"
+  page_id: "104512345678901"
+  form_id: "881234567890123"
+  ad_id: "120212345678901234"
+  adgroup_id: "120212345678901234"
+  created_time: 1796379990
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the lead forms to take (their ids, empty for all), and the channel for leads
+      # without an email.
+      form_ids: '{{ [] }}'
+      sales_channel: '{{ "#new-leads" }}'
+  - name: wanted
+    where: '{{ Or(CountRows(steps.settings.form_ids) = 0, value.form_id in steps.settings.form_ids) }}'
+  - name: lead
+    facebook_lead_ads: { action: get_lead, credential: lead_ads, lead_id: "{{ value.leadgen_id }}" }
+    retry: { attempts: 3, wait: 30s }
+  # The formula tidies each field into one shape.
+  - name: tidy
+    set:
+      email: '{{ lower(trim(Coalesce(steps.lead.email, ""))) }}'
+      phone: >-
+        {{ If(IsBlank(steps.lead.phone_number), "", If(starts_with(trim(steps.lead.phone_number), "+"), "+", "") &
+        regex_replace(steps.lead.phone_number, "[^0-9]", "")) }}
+      first_name: >-
+        {{ title(trim(If(IsBlank(steps.lead.first_name), First(split(trim(Coalesce(steps.lead.full_name, "")), " ")),
+        steps.lead.first_name))) }}
+      last_name: >-
+        {{ title(trim(If(IsBlank(steps.lead.last_name), regex_replace(trim(Coalesce(steps.lead.full_name, "")), "^[^ ]*", ""),
+        steps.lead.last_name))) }}
+  - name: has_email
+    if:
+      when: '{{ IsMatch(steps.tidy.email, "^[^@ ]+@[^@ ]+[.][^@ ]+$") }}'
+      then:
+        - name: contact
+          hubspot:
+            action: upsert_contact
+            credential: hubspot
+            email: "{{ steps.tidy.email }}"
+            firstname: "{{ steps.tidy.first_name }}"
+            lastname: "{{ steps.tidy.last_name }}"
+            phone: "{{ steps.tidy.phone }}"
+          retry: { attempts: 3, wait: 30s }
+      else:
+        - name: call_them
+          slack:
+            action: send
+            credential: slack
+            channel: "{{ steps.settings.sales_channel }}"
+            text: >-
+              {{ "New lead without an email: " & steps.tidy.first_name & " " & steps.tidy.last_name &
+              If(IsBlank(steps.tidy.phone), "", ", " & steps.tidy.phone) & " (form " & value.form_id & ")." }}
+          retry: { attempts: 3, wait: 30s }

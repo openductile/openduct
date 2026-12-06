@@ -66,8 +66,10 @@ a delivery could not be told from a forged one.
 
 ## Tested
 
+Not run against a live account; tested against recorded exchanges.
+
 Recorded exchanges made from the API description's schemas and Bitly's documented answers (`tests/`), with made-up
-values; the trigger's poll is recorded too (`tests/trigger_new_link.yaml`). Not run against a live Bitly account.
+values; the trigger's poll is recorded too (`tests/trigger_new_link.yaml`).
 
 ```sh
 openduct app check apps/bitly --bar 80

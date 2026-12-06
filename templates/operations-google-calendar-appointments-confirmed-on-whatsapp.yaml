@@ -1,0 +1,80 @@
+format: 2
+name: Ask tomorrow's appointments to confirm on WhatsApp, with reply buttons
+description: >-
+  Each afternoon, tomorrow's appointments in your bookings calendar are read, and each client with a phone number in
+  the appointment gets a WhatsApp message from your business number: their name, the day and time, and two buttons -
+  "I'll be there" and "I need to change it". The appointment is marked as asked, so nobody gets the message twice.
+  Their answers are handled by the companion template (Mark appointments confirmed or to change from WhatsApp
+  replies). Write the client's details in the appointment's description - a line "Name: Ana Berg" and a line "Phone:
+  +44 7700 900123". Nothing is sent to a model. Needs: a Google Calendar credential called calendar, a WhatsApp
+  credential called whatsapp, and a message template approved in WhatsApp Manager (see the settings).
+category: Operations
+trigger:
+  schedule: { cron: "0 16 * * *", timezone: Europe/London }
+# What a test runs on: the time the run was due.
+sample:
+  scheduled_at: "2026-12-03T16:00:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the bookings calendar (its id, in its settings), your time zone (as the trigger's),
+      # your country's calling code for numbers written without one, and your WhatsApp template - a Utility template
+      # whose body has three placeholders ({{1}} the name, {{2}} the day and time, {{3}} your business), such as "Hi
+      # {{1}}, a reminder of your appointment on {{2}} at {{3}}. Can you make it?", with two quick-reply buttons in
+      # this order: I'll be there, I need to change it.
+      calendar: '{{ "bookings@group.calendar.google.com" }}'
+      zone: '{{ "Europe/London" }}'
+      calling_code: '{{ "+44" }}'
+      business: '{{ "Harbour Hair" }}'
+      template: '{{ "appointment_reminder" }}'
+      language: '{{ "en_GB" }}'
+  # Tomorrow, from local midnight to local midnight.
+  - name: day
+    set:
+      since_midnight: "{{ Hour(scheduled_at, steps.settings.zone) * 60 + Minute(scheduled_at, steps.settings.zone) }}"
+  - name: window
+    set:
+      from: '{{ format_time(DateAdd(scheduled_at, 1440 - steps.day.since_midnight, "minutes"), "%Y-%m-%dT%H:%M:%SZ") }}'
+      to: '{{ format_time(DateAdd(scheduled_at, 2880 - steps.day.since_midnight, "minutes"), "%Y-%m-%dT%H:%M:%SZ") }}'
+  - name: tomorrow
+    google_calendar: { action: list_events, credential: calendar, calendar_id: "{{ steps.settings.calendar }}", from: "{{ steps.window.from }}", to: "{{ steps.window.to }}" }
+    retry: { attempts: 3, wait: 1m }
+  - name: to_ask
+    javascript: |
+      const s = steps.settings;
+      const days = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+      const months = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
+      const line = (text, key) => ((String(text || "").replace(/<br\s*\/?>/gi, "\n").replace(/<[^>]+>/g, "").match(new RegExp("^\\s*" + key + "\\s*:\\s*(.+)$", "im")) || [])[1] || "").trim();
+      const out = [];
+      for (const e of steps.tomorrow || []) {
+        const start = (e.start || {}).dateTime;
+        if (!start || e.status === "cancelled") continue;
+        if (((e.extendedProperties || {}).private || {}).whatsapp) continue;
+        let n = line(e.description, "(?:phone|whatsapp|mobile)").replace(/[\s().-]/g, "");
+        if (n.startsWith("00")) n = "+" + n.slice(2);
+        else if (n && !n.startsWith("+")) n = s.calling_code + n.replace(/^0/, "");
+        if (!/^\+\d{8,15}$/.test(n)) continue;
+        const name = line(e.description, "name") || ((e.attendees || []).find((a) => !a.organizer && a.displayName) || {}).displayName || "there";
+        // The wall time as the calendar gives it (with its own offset), read from the text.
+        const [, y, m, d, hh, mm] = start.match(/^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})/);
+        const wd = days[new Date(Date.UTC(+y, +m - 1, +d)).getUTCDay()];
+        out.push({ id: e.id, to: n.slice(1), name: name.split(/\s+/)[0], when: wd + " " + (+d) + " " + months[+m - 1] + " at " + hh + ":" + mm });
+      }
+      return out;
+  - name: asked
+    for_each:
+      items: "{{ steps.to_ask }}"
+      steps:
+        - name: message
+          whatsapp:
+            action: send_template
+            credential: whatsapp
+            to: "{{ item.to }}"
+            template: "{{ steps.settings.template }}"
+            language: "{{ steps.settings.language }}"
+            values: "{{ [item.name, item.when, steps.settings.business] }}"
+            button_payloads: '{{ ["confirm:" & item.id, "change:" & item.id] }}'
+          retry: { attempts: 3, wait: 1m }
+        - name: marked
+          google_calendar: { action: update_event, credential: calendar, calendar_id: "{{ steps.settings.calendar }}", event_id: "{{ item.id }}", properties: '{{ { whatsapp: "asked" } }}' }
+          retry: { attempts: 3, wait: 1m }

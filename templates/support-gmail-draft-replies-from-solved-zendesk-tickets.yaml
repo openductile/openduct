@@ -1,0 +1,149 @@
+format: 2
+name: Draft replies to customer emails in Gmail from how similar Zendesk tickets were solved
+description: >-
+  Each new customer email in your support mailbox is matched to the most similar solved tickets in Zendesk, found
+  by the email's telling words. The agents' final answers on those tickets are read, and a model drafts a reply from
+  them - in the customer's language - left in Gmail's Drafts in the same thread for a person to check and send.
+  When the solved tickets do not fit the question, no draft is made. Newsletters, automatic replies and your own
+  mail are passed over. The model never sees a name, an email address or a phone number: the greeting is added
+  here. Needs: a Gmail credential called gmail (the support mailbox), a Zendesk credential called zendesk, and an
+  AI credential called model.
+category: Support
+trigger:
+  gmail:
+    when: new_email
+    credential: gmail
+    # Change this to your own: the mail to draft replies for.
+    q: in:inbox category:primary -from:me
+# What a test runs on: an email as the trigger gives it.
+sample:
+  id: 18c2f0a1b2c3d4e5
+  thread_id: 18c2f0a1b2c3d4e5
+  from: Maria Lopez <maria.lopez@example.com>
+  to: support@harbourworks.example
+  subject: Invoice shows the wrong company address
+  date: "Thu, 03 Dec 2026 09:30:00 +0000"
+  snippet: Hi, our invoice for November shows our old address in Leeds. Can you change it?
+  labels: [INBOX, UNREAD]
+  message:
+    id: 18c2f0a1b2c3d4e5
+    threadId: 18c2f0a1b2c3d4e5
+    snippet: Hi, our invoice for November shows our old address in Leeds. Can you change it?
+    payload:
+      mimeType: text/plain
+      headers:
+        - { name: Message-ID, value: "<CAF1x2y3@mail.example.com>" }
+      body: { data: SGksIG91ciBpbnZvaWNlIGZvciBOb3ZlbWJlciBzaG93cyBvdXIgb2xkIGFkZHJlc3MgaW4gTGVlZHMuIENhbiB5b3UgY2hhbmdlIGl0IGFuZCBzZW5kIGl0IGFnYWluPyBUaGFua3MsIE1hcmlh }
+steps:
+  - name: settings
+    set:
+      # Change these to your own: your own domains (mail from them is passed over), and how many solved tickets a
+      # draft is written from.
+      own_domains: '{{ ["harbourworks.example"] }}'
+      tickets: "{{ 3 }}"
+  - name: email
+    javascript: |
+      const b64 = (s) => {
+        const A = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+        const bytes = []; let buf = 0, bits = 0;
+        for (const ch of String(s || "").replace(/[+]/g, "-").replace(/[/]/g, "_")) {
+          const v = A.indexOf(ch); if (v < 0) continue;
+          buf = (buf << 6) | v; bits += 6;
+          if (bits >= 8) { bits -= 8; bytes.push((buf >> bits) & 255); }
+        }
+        let out = "", i = 0;
+        while (i < bytes.length) {
+          const c = bytes[i++];
+          if (c < 128) out += String.fromCharCode(c);
+          else if (c < 224) out += String.fromCharCode(((c & 31) << 6) | (bytes[i++] & 63));
+          else if (c < 240) out += String.fromCharCode(((c & 15) << 12) | ((bytes[i++] & 63) << 6) | (bytes[i++] & 63));
+          else { i += 3; out += "?"; }
+        }
+        return out;
+      };
+      const find = (p) => {
+        if (!p) return "";
+        if (p.mimeType === "text/plain" && p.body && p.body.data) return b64(p.body.data);
+        for (const q of p.parts || []) { const t = find(q); if (t) return t; }
+        if (p.mimeType === "text/html" && p.body && p.body.data) return b64(p.body.data).replace(/<[^>]+>/g, " ");
+        return "";
+      };
+      const m = value.message || {};
+      const headers = ((m.payload || {}).headers || []);
+      const header = (n) => (headers.find((h) => String(h.name).toLowerCase() === n) || {}).value || "";
+      const address = ((value.from.match(/<([^>]+)>/) || [])[1] || value.from).trim().toLowerCase();
+      const name = value.from.includes("<") ? value.from.split("<")[0].replace(/"/g, "").trim() : "";
+      const bulk = !!(header("list-unsubscribe") || /^(auto|bulk|list)/i.test(header("precedence")) || /auto-(replied|generated)/i.test(header("auto-submitted"))
+        || /^(no-?reply|mailer-daemon|postmaster)@/i.test(address));
+      const own = steps.settings.own_domains.some((d) => address.endsWith("@" + d.toLowerCase()));
+      let lines = (find(m.payload) || value.snippet || "").split(/\r?\n/).map((l) => l.trim()).filter((l) => l && !l.startsWith(">"));
+      const quoted = lines.findIndex((l) => /^(on .+ wrote:|am .+ schrieb|-----original message|from: )/i.test(l));
+      if (quoted > 0) lines = lines.slice(0, quoted);
+      let text = lines.join("\n");
+      // Their name, in any part, taken out with addresses and numbers.
+      for (const part of name.split(/\s+/).filter((p) => p.length > 1)) text = text.replace(new RegExp("\\b" + part.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + "\\b", "gi"), "[name]");
+      text = text.replace(/[\w.+-]+@[\w-]+(\.[\w-]+)+/g, "[email]")
+        .replace(/\+\d[\d\s().\/-]{7,}\d|\(\d{3}\)\s?\d{3}[\s.-]\d{4}|\b0\d{2,4}[\s\/-]\d{3,4}[\s-]?\d{0,5}\b|\b\d{3}[\s.-]\d{3}[\s.-]\d{4}\b/g, "[phone]").slice(0, 3000);
+      const stop = new Set("a an and are as at be by can do does for from has have how i if in is it its my of on or the to we what when where which who will with you your me am our any there this that hi hello thanks thank regards please could would should".split(" "));
+      const words = [...new Set((value.subject + " " + text).toLowerCase().replace(/\[(name|email|phone)\]/g, " ").split(/[^\p{L}\p{N}]+/u).filter((w) => w.length > 3 && !stop.has(w)))];
+      return {
+        skip: bulk || own || text.length < 10, text, address, first: name.split(/\s+/)[0] || "",
+        search: [...words].sort((a, b) => b.length - a.length).slice(0, 4).join(" "), message_id: header("message-id"),
+      };
+  - where: "{{ And(Not(steps.email.skip), Not(IsBlank(steps.email.search))) }}"
+  - name: similar
+    zendesk: { action: search_tickets, credential: zendesk, query: '{{ "status:solved " & steps.email.search }}' }
+    retry: { attempts: 2, wait: 15s }
+  - where: "{{ CountRows(Coalesce(steps.similar, [])) > 0 }}"
+  - name: resolutions
+    for_each:
+      items: "{{ FirstN(steps.similar, steps.settings.tickets) }}"
+      steps:
+        - name: comments
+          zendesk: { action: list_comments, credential: zendesk, ticket_id: "{{ item.id }}" }
+          retry: { attempts: 2, wait: 15s }
+  # Each ticket's question and the agent's last public answer, with names, addresses and numbers taken out.
+  - name: solved
+    javascript: |
+      const clean = (t) => String(t || "").replace(/[\w.+-]+@[\w-]+(\.[\w-]+)+/g, "[email]")
+        .replace(/\+\d[\d\s().\/-]{7,}\d|\(\d{3}\)\s?\d{3}[\s.-]\d{4}|\b0\d{2,4}[\s\/-]\d{3,4}[\s-]?\d{0,5}\b|\b\d{3}[\s.-]\d{3}[\s.-]\d{4}\b/g, "[phone]")
+        .replace(/^(hi|hello|dear)\b[^\n,]*,?/i, "").replace(/\n(best|kind regards|regards|thanks|cheers)[\s\S]*$/i, "").trim().slice(0, 1500);
+      return (steps.resolutions || []).map((r, i) => {
+        const t = steps.similar[i];
+        const pub = (r.comments || []).filter((c) => c.public !== false);
+        const answer = [...pub].reverse().find((c) => String(c.author_id) !== String(t.requester_id));
+        return answer ? { n: i + 1, subject: String(t.subject || "").slice(0, 150), asked: clean((pub[0] || {}).body).slice(0, 600), answer: clean(answer.body) } : null;
+      }).filter(Boolean);
+  - where: "{{ CountRows(steps.solved) > 0 }}"
+  - name: draft
+    ai:
+      credential: model
+      system: >-
+        You draft a reply to a customer's email for a support agent to check, using only how similar past tickets
+        were solved. Write in the customer's language, warmly and briefly, with the steps or facts from the past
+        answers that fit this email. Do not start with a greeting or end with a sign-off. Never promise refunds,
+        dates or exceptions the past answers do not give. If the past tickets do not fit this question, say so with
+        fits false and no reply.
+      prompt: >-
+        {{ "The customer's email - " & subject & ":" & Char(10) & steps.email.text & Char(10) & Char(10) & "Solved tickets:" & Char(10) &
+           Concat(steps.solved, n & ". " & subject & Char(10) & "Asked: " & asked & Char(10) & "Answered: " & answer, Char(10) & Char(10)) }}
+      schema:
+        type: object
+        properties:
+          fits: { type: boolean }
+          reply: { type: string, maxLength: 2500 }
+        required: [fits]
+      temperature: 0.2
+      max_tokens: 900
+    retry: { attempts: 2, wait: 15s }
+  - where: "{{ And(Coalesce(steps.draft.json.fits, false), Len(Coalesce(steps.draft.json.reply, \"\")) > 20) }}"
+  - name: drafted
+    gmail:
+      action: create_draft
+      credential: gmail
+      to: "{{ steps.email.address }}"
+      subject: '{{ If(StartsWith(Lower(subject), "re:"), subject, "Re: " & subject) }}'
+      thread_id: "{{ thread_id }}"
+      in_reply_to: "{{ steps.email.message_id }}"
+      text: '{{ "Hi" & If(IsBlank(steps.email.first), "", " " & steps.email.first) & "," & Char(10) & Char(10) & steps.draft.json.reply & Char(10) & Char(10) & "Best regards," & Char(10) }}'
+    retry: { attempts: 3, wait: 15s }

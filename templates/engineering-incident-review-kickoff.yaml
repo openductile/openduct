@@ -1,3 +1,4 @@
+format: 2
 name: Start the review of each resolved high-urgency incident
 description: >-
   When PagerDuty tells this workflow's webhook that a high-urgency incident is resolved, the incident's log is read
@@ -26,7 +27,7 @@ sample:
       html_url: https://your-company.pagerduty.com/incidents/Q2W8V9K4N7DEN
       service: { summary: Checkout API }
 steps:
-  - where: value.event.event_type == 'incident.resolved' && value.event.data.urgency == 'high'
+  - where: '{{ And(value.event.event_type = "incident.resolved", value.event.data.urgency = "high") }}'
   - name: log
     http:
       url: "https://api.pagerduty.com/incidents/{{ value.event.data.id }}/log_entries"
@@ -51,7 +52,7 @@ steps:
       const triggered = first("trigger_log_entry");
       const acked = first("acknowledge_log_entry");
       const resolved = entries.filter((e) => e.type === "resolve_log_entry").pop();
-      const lines = entries.map((e) => `${e.created_at.slice(11, 16)} UTC  ${e.summary}`);
+      const lines = entries.map((e) => e.created_at.slice(11, 16) + " UTC  " + e.summary);
       return {
         lines,
         started: triggered ? triggered.created_at : "",
@@ -65,7 +66,7 @@ steps:
         You draft the opening paragraph of an incident review: what happened, when, how long it lasted and how it
         was resolved, from the timeline given. Four sentences at most, factual, no blame, no guesses about causes the
         timeline does not show.
-      prompt: "Incident {{ value.event.data.number }}: {{ value.event.data.title }} ({{ value.event.data.service.summary }}).\n{{ steps.timeline.lines.join('\\n') }}"
+      prompt: "Incident {{ value.event.data.number }}: {{ value.event.data.title }} ({{ value.event.data.service.summary }}).\n{{ Concat(steps.timeline.lines, Value, Char(10)) }}"
       max_tokens: 300
   - name: sheet
     google_sheets:
@@ -94,5 +95,5 @@ steps:
       credential: mail
       to: incident-reviews@example.com
       subject: "Review: #{{ value.event.data.number }} {{ value.event.data.title }}"
-      text: "A first draft:\n\n{{ steps.draft.text }}\n\nTimeline:\n{{ steps.timeline.lines.join('\\n') }}\n\nAcknowledged in {{ steps.timeline.to_acknowledge }} min, resolved in {{ steps.timeline.to_resolve }} min.\n{{ value.event.data.html_url }}"
+      text: "A first draft:\n\n{{ steps.draft.text }}\n\nTimeline:\n{{ Concat(steps.timeline.lines, Value, Char(10)) }}\n\nAcknowledged in {{ steps.timeline.to_acknowledge }} min, resolved in {{ steps.timeline.to_resolve }} min.\n{{ value.event.data.html_url }}"
     retry: { attempts: 3, wait: 10s }

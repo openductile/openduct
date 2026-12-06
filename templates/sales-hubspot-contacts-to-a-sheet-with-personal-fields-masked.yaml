@@ -1,0 +1,49 @@
+format: 2
+name: Copy new HubSpot contacts to a sheet with their personal details masked
+description: >-
+  Each new HubSpot contact is added to a shared sheet for people who count and plan but should not see personal
+  details - agencies, analysts, a board pack. Company, country, source, lifecycle stage and the date are copied as
+  they are; the name is cut to initials, the email becomes a hash (the same person always gets the same hash, so
+  they can be counted and de-duplicated) with only the company domain shown, and phone and address are left out.
+  Nothing personal reaches the sheet. Nothing is sent to a model. Needs: a HubSpot credential called hubspot
+  (crm.objects.contacts.read), and a Google Sheets sign-in called sheets with a sheet named Contacts.
+category: Sales
+trigger:
+  hubspot: { when: new_contact, credential: hubspot }
+# What a test runs on: a contact as this trigger gives it.
+sample:
+  id: "9071"
+  properties:
+    email: O.Lindqvist@Nordfrakt-Logistik.example
+    firstname: Oskar
+    lastname: Lindqvist
+    company: Nordfrakt Logistik
+    phone: "+46 8 555 019 22"
+    address: Hamngatan 4
+    country: Sweden
+    hs_analytics_source: ORGANIC_SEARCH
+    lifecyclestage: lead
+    createdate: "2026-12-03T09:12:44.120Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own.
+      spreadsheet: '{{ "your-spreadsheet-id" }}'
+      # A word of your own mixed into every hash, so a list of hashes cannot be matched against known emails.
+      salt: '{{ "change-this-word" }}'
+  - name: masked
+    set:
+      initials: '{{ Upper(Left(Coalesce(properties.firstname, "?"), 1) & Left(Coalesce(properties.lastname, "?"), 1)) }}'
+      email_hash: '{{ Left(sha256(steps.settings.salt & ":" & Lower(Trim(Coalesce(properties.email, "")))), 16) }}'
+      domain: '{{ Coalesce(regex_extract(Lower(Coalesce(properties.email, "")), "@(.+)$", 1), "") }}'
+  - name: copied
+    google_sheets:
+      action: add_row
+      credential: sheets
+      spreadsheet_id: "{{ steps.settings.spreadsheet }}"
+      sheet: Contacts
+      values: >-
+        {{ [format_time(properties.createdate, "%Y-%m-%d"), steps.masked.initials, steps.masked.email_hash, steps.masked.domain,
+        Coalesce(properties.company, ""), Coalesce(properties.country, ""), Proper(Substitute(Coalesce(properties.hs_analytics_source, ""), "_", " ")),
+        Coalesce(properties.lifecyclestage, "")] }}
+    retry: { attempts: 3, wait: 30s }

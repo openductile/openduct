@@ -1,0 +1,44 @@
+format: 2
+name: Wrap each Slack message with its sender, time and an id before passing it on
+description: >-
+  Each message in a Slack channel the bot is in is put in an envelope - an id of its own, where it came from, the
+  channel, who wrote it (their name and email, not only Slack's user id), when, and the thread - with the message
+  itself inside, unchanged, and written to the chat.messages topic. Whatever reads it next (a pipeline to Kafka, a
+  search index, a ticketing workflow, an archive) gets the same fields from Slack or any other chat, and can tell a
+  repeat by its id. Messages from bots are left out. Nothing is sent to a model. Needs: a Slack credential called
+  slack (channels:history, users:read, users:read.email), and a pipeline from chat.messages to your Kafka cluster if
+  you want it there (see the Kafka connector).
+category: Engineering
+trigger:
+  slack: { when: new_message, credential: slack, channel: "#support" }
+# What a test runs on: a message as this trigger gives it.
+sample:
+  type: message
+  user: U04ABC123
+  text: The export to the warehouse failed again at 07:00, same error as Monday.
+  ts: "1796461200.001200"
+  thread_ts: null
+  channel: C05SUPPORT
+steps:
+  - where: '{{ And(IsBlank(bot_id), Not(IsBlank(user))) }}'
+  - name: sender
+    slack: { action: get_user, credential: slack, user: "{{ user }}" }
+    retry: { attempts: 3, wait: 10s }
+    on_error: continue
+  - name: envelope
+    set:
+      id: "{{ uuid() }}"
+      source: '{{ "slack" }}'
+      channel: "{{ channel }}"
+      sender: >-
+        {{ { id: user, name: Coalesce(steps.sender.real_name, steps.sender.profile.real_name, steps.sender.name, user),
+        email: If(IsBlank(steps.sender.profile.email), "", steps.sender.profile.email) } }}
+      at: "{{ from_unix(Int(Value(ts))) }}"
+      thread: '{{ Coalesce(thread_ts, ts) }}'
+      body: "{{ value }}"
+  - name: passed_on
+    topic:
+      name: chat.messages
+      # Keyed by the thread, so a thread's messages stay in order.
+      key: '{{ steps.envelope.channel & ":" & steps.envelope.thread }}'
+      value: "{{ steps.envelope }}"

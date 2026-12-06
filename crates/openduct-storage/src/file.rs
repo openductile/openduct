@@ -206,6 +206,13 @@ impl FileStore {
     /// Open (or create) the store in `root`, recovering every partition. Fails if another process holds it.
     pub fn open(root: impl Into<PathBuf>, config: FileStoreConfig) -> Result<Self, StoreError> {
         let root = root.into();
+        // A data folder made here is its owner's alone: what runs keep is in it. One that is there is left as it is.
+        #[cfg(unix)]
+        if !root.exists() {
+            let mut private = fs::DirBuilder::new();
+            std::os::unix::fs::DirBuilderExt::mode(private.recursive(true), 0o700);
+            private.create(&root)?;
+        }
         fs::create_dir_all(root.join("topics"))?;
         fs::create_dir_all(root.join("groups"))?;
         fs::create_dir_all(root.join("trash"))?;
@@ -605,7 +612,7 @@ impl Store for FileStore {
                     &p.dir.join(partition_log::START),
                     &partition_log::write_versioned(start)?,
                 )?;
-                p.move_start(start)?;
+                p.forget_before(start)?;
             }
             Ok(p.index.log_start)
         })
@@ -730,5 +737,7 @@ impl Store for FileStore {
     }
 }
 
+#[cfg(test)]
+mod forget_tests;
 #[cfg(test)]
 pub(crate) mod tests;

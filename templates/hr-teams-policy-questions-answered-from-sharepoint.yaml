@@ -1,0 +1,154 @@
+format: 2
+name: Answer HR policy questions in a Teams channel from your SharePoint policies, with document and page
+description: >-
+  Staff post a question in your "Ask HR" channel in Microsoft Teams. Your HR site's document library in SharePoint
+  is searched for it, the policies found are read - Word and PowerPoint files turned into PDFs by Microsoft first -
+  and the passages closest to the question are picked here. A model answers from those passages only, and the
+  answer is posted in the thread with each source: the document, its page and section, and a link. Questions on
+  sensitive matters (health, harassment, pay disputes, leaving, legal matters and the like), and those the policies
+  do not clearly answer, are passed to HR by email instead, and the person is told so. The model gets the question
+  with email addresses and phone numbers taken out, never a name. Needs: a Microsoft Teams credential called teams,
+  a Microsoft 365 credential called m365 (Sites.Read.All and Mail.Send), and an AI credential called model.
+category: HR
+trigger:
+  teams:
+    when: new_message
+    credential: teams
+    # Change these to your own: the team and the channel staff ask in.
+    team_id: fbe2bf47-16c8-47cf-b4a5-4b9b187c508b
+    channel_id: "19:4a95f7d8db4c4e7fae857bcebe0623e6@thread.tacv2"
+# What a test runs on: a new message as the trigger gives it.
+sample:
+  kind: channel
+  team_id: fbe2bf47-16c8-47cf-b4a5-4b9b187c508b
+  channel_id: "19:4a95f7d8db4c4e7fae857bcebe0623e6@thread.tacv2"
+  chat_id: ""
+  message_id: "1612293113399"
+  reply_id: ""
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the HR site (its id, from Look up a SharePoint site), HR's mailbox, how many
+      # documents a question reads, and how sure an answer must be to be given.
+      site_id: '{{ "harbourworks.sharepoint.com,da60e844-ba1d-49bc-b4d4-d5e36bae9019,712a596e-90a1-49e3-9b48-bfa80bee8740" }}'
+      hr_email: '{{ "people@harbourworks.example" }}'
+      documents: "{{ 3 }}"
+      sure: "{{ 0.7 }}"
+  # New questions only - not replies in a thread, the answers among them.
+  - where: '{{ IsBlank(reply_id) }}'
+  - name: posted
+    teams: { action: read_message, credential: teams, team_id: "{{ team_id }}", channel_id: "{{ channel_id }}", message_id: "{{ message_id }}" }
+    retry: { attempts: 3, wait: 15s }
+  - name: question
+    javascript: |
+      const m = steps.posted || {};
+      const html = String((m.body || {}).content || "");
+      const plain = html.replace(/<at[^>]*>.*?<\/at>/gi, " ").replace(/<br\s*\/?>/gi, "\n").replace(/<\/(p|div|li)>/gi, "\n").replace(/<[^>]+>/g, " ")
+        .replace(/&nbsp;/g, " ").replace(/&amp;/g, "&").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/[ \t]+/g, " ").trim();
+      const text = plain.replace(/[\w.+-]+@[\w-]+(\.[\w-]+)+/g, "[email]")
+        .replace(/\+\d[\d\s().\/-]{7,}\d|\(\d{3}\)\s?\d{3}[\s.-]\d{4}|\b0\d{2,4}[\s\/-]\d{3,4}[\s-]?\d{0,5}\b|\b\d{3}[\s.-]\d{3}[\s.-]\d{4}\b/g, "[phone]").slice(0, 1500);
+      const sensitive = /\b(harass\w*|bull(y|ying|ied)|discriminat\w*|assault|abuse\w*|sick\w*|ill(ness)?|medical|diagnos\w*|pregnan\w*|disabilit\w*|mental health|stress\w*|burn ?out|grievance|complain\w*|whistle\w*|lawyer|legal|tribunal|sue|resign\w*|quit|notice period|dismiss\w*|fired|redundan\w*|salary|pay (rise|raise|cut)|underpaid|visa|immigration)\b/i.test(text);
+      const stop = new Set("a an and are as at be by can do does for from has have how i if in is it its my of on or the to we what when where which who will with you your me am our any there this that many much could would should get".split(" "));
+      const words = [...new Set(text.toLowerCase().replace(/\[(email|phone)\]/g, " ").split(/[^\p{L}\p{N}]+/u).filter((w) => w.length > 2 && !stop.has(w)))];
+      return { text, plain: plain.slice(0, 1500), sensitive, words, search: words.slice(0, 4).join(" "), who: ((m.from || {}).user || {}).displayName || "someone" };
+  - where: "{{ Len(steps.question.text) > 3 }}"
+  - name: answer
+    if:
+      when: "{{ And(Not(steps.question.sensitive), CountRows(steps.question.words) > 0) }}"
+      then:
+        - name: found
+          microsoft_365: { action: find_library_files, credential: m365, site_id: "{{ steps.settings.site_id }}", words: "{{ steps.question.search }}" }
+          retry: { attempts: 2, wait: 15s }
+        - name: files
+          javascript: |
+            return (steps.found || []).filter((f) => f.file && /\.(pdf|docx?|pptx?|odt|rtf|txt|md)$/i.test(f.name || ""))
+              .slice(0, steps.settings.documents).map((f) => ({ id: f.id, name: f.name, url: f.webUrl, office: !/\.(pdf|txt|md)$/i.test(f.name) }));
+        - name: read
+          for_each:
+            items: "{{ steps.files }}"
+            steps:
+              - name: file
+                microsoft_365: { action: download_library_file, credential: m365, site_id: "{{ steps.settings.site_id }}", file_id: "{{ item.id }}", as_pdf: "{{ item.office }}" }
+                retry: { attempts: 2, wait: 15s }
+              - name: content
+                extract_file: { file: '{{ steps.file }}', by_page: true }
+                on_error: continue
+        # Each page cut into sections at its headings and blank lines; the sections sharing most words with the question kept.
+        - name: passages
+          javascript: |
+            // Words by their first five letters, so carry, carried and carrying match.
+            const q = new Set(steps.question.words.map((w) => w.slice(0, 5)));
+            const words = (t) => new Set(t.toLowerCase().split(/[^\p{L}\p{N}]+/u).filter((w) => w.length > 2).map((w) => w.slice(0, 5)));
+            const heading = (l) => l.length < 90 && /^(\d+(\.\d+)*\.?\s+\S|[A-Z][^.!?]*$)/.test(l);
+            const pieces = [];
+            (steps.read || []).forEach((r, i) => {
+              const doc = steps.files[i];
+              const c = r.content || {};
+              const pages = Array.isArray(c.page_texts) ? c.page_texts : (c.text ? [c.text] : []);
+              pages.forEach((page, p) => {
+                let section = "", cur = [];
+                const flush = () => {
+                  const text = cur.join("\n").trim();
+                  if (text.length > 40) pieces.push({ doc: doc.name, url: doc.url, page: Array.isArray(c.page_texts) ? p + 1 : null, section, text: text.slice(0, 1500) });
+                  cur = [];
+                };
+                for (const line of page.split("\n").map((l) => l.trim())) {
+                  if (!line) { if (cur.join(" ").length > 600) flush(); continue; }
+                  if (heading(line) && cur.length) { flush(); section = line; }
+                  else if (heading(line)) section = line;
+                  cur.push(line);
+                }
+                flush();
+              });
+            });
+            return pieces.map((p) => ({ ...p, score: [...words(p.text)].filter((w) => q.has(w)).length }))
+              .filter((p) => p.score > 0).sort((a, b) => b.score - a.score).slice(0, 5).map((p, i) => ({ n: i + 1, ...p }));
+        - name: drafted
+          if:
+            when: "{{ CountRows(steps.passages) > 0 }}"
+            then:
+              - name: model_answer
+                ai:
+                  credential: model
+                  system: >-
+                    You answer an employee's question using only the policy passages given, numbered. Answer briefly
+                    and plainly, in the language of the question, and put the numbers of the passages you used in
+                    brackets, like [2]. Say how sure you are (0 to 1) that the passages answer it. When they do not,
+                    or the question needs a person's judgement, say needs_person.
+                  prompt: '{{ "Question: " & steps.question.text & Char(10) & Char(10) & Concat(steps.passages, "Passage " & n & " (" & doc & If(IsBlank(section), "", ", " & section) & "):" & Char(10) & text, Char(10) & Char(10)) }}'
+                  schema:
+                    type: object
+                    properties:
+                      answer: { type: string, maxLength: 1500 }
+                      sure: { type: number, minimum: 0, maximum: 1 }
+                      needs_person: { type: boolean }
+                    required: [sure, needs_person]
+                  temperature: 0
+                  max_tokens: 700
+                retry: { attempts: 2, wait: 15s }
+  - name: reply
+    javascript: |
+      const a = (steps.model_answer || {}).json || {};
+      const ok = !steps.question.sensitive && a.answer && !a.needs_person && Number(a.sure || 0) >= steps.settings.sure;
+      if (!ok) return { answered: false, html: "<p>Thanks - I have passed your question to the HR team, and someone will get back to you directly.</p>" };
+      const esc = (t) => String(t).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+      const used = [...new Set([...String(a.answer).matchAll(/\[(\d+)\]/g)].map((m) => Number(m[1])))];
+      const src = (steps.passages || []).filter((p) => used.includes(p.n))
+        .map((p) => "<li>[" + p.n + "] <a href=\"" + esc(p.url) + "\">" + esc(p.doc) + "</a>" + (p.page ? ", page " + p.page : "") + (p.section ? " - " + esc(p.section) : "") + "</li>");
+      return { answered: true, html: "<p>" + esc(a.answer).replace(/\n/g, "<br>") + "</p>" + (src.length ? "<p>Sources:</p><ul>" + src.join("") + "</ul>" : "") +
+        ("<p><em>From the HR policies, answered by a model. To ask a person, write to " + esc(steps.settings.hr_email) + ".</em></p>") };
+  - name: in_thread
+    teams: { action: reply_in_thread, credential: teams, team_id: "{{ team_id }}", channel_id: "{{ channel_id }}", message_id: "{{ message_id }}", text: "{{ steps.reply.html }}", format: html }
+    retry: { attempts: 3, wait: 15s }
+  - name: to_hr
+    if:
+      when: "{{ Not(steps.reply.answered) }}"
+      then:
+        - name: hr_mail
+          microsoft_365:
+            action: send_email
+            credential: m365
+            to: "{{ steps.settings.hr_email }}"
+            subject: '{{ "HR question in Teams from " & steps.question.who & If(steps.question.sensitive, " (sensitive - not sent to the model)", "") }}'
+            text: '{{ steps.question.who & " asked in the Ask HR channel:" & Char(10) & Char(10) & steps.question.plain & Char(10) & Char(10) & "Please reply to them in the thread or directly." }}'
+          retry: { attempts: 3, wait: 15s }

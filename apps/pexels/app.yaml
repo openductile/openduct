@@ -1,0 +1,104 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Pexels: written by hand from the Pexels API documentation (https://www.pexels.com/api/documentation/, read
+# 2026-12-04): the key sent as the Authorization header as it is, GET /v1/search (query, orientation landscape,
+# portrait or square, size large, medium or small, color, locale, page, per_page up to 80), GET /v1/curated,
+# GET /v1/photos/{id}, GET /v1/videos/search, the Photo fields (id, width, height, url, photographer,
+# photographer_url, photographer_id, avg_color, src with original, large2x, large, medium, small, portrait, landscape,
+# tiny, and alt), the Video fields (id, width, height, url, image, duration, user, video_files), 200 requests an hour,
+# and the guideline to credit "Photo by <name> on Pexels" with a link. Labels and descriptions are our own words.
+format: 2
+app: pexels
+name: Pexels
+category: content
+description: "Free photos and videos from Pexels: searched by words, orientation, size and colour, or the curated ones, each with its sizes and the credit to give."
+docs: https://www.pexels.com/api/documentation/
+hosts: [api.pexels.com]
+base_url: https://api.pexels.com/v1
+sign_in:
+  - id: pexels
+    label: An API key
+    fields:
+      - { name: api_key, label: "API key (pexels.com/api, Your API key)", secret: true }
+    headers: { Authorization: "{{ credential.api_key }}" }
+default_action: search_photos
+actions:
+  search_photos:
+    label: Search photos
+    description: >-
+      Photos for some words (up to 80 a page), landscape, portrait or square, of at least a size or a colour, each with
+      its size, what it shows, the photographer, its picture addresses by size, and the credit Pexels asks for.
+    method: GET
+    path: /search
+    query:
+      query: "{{ input.query }}"
+      orientation: "{{ If(IsBlank(input.orientation), Blank(), Lower(input.orientation)) }}"
+      size: "{{ If(IsBlank(input.size), Blank(), Lower(input.size)) }}"
+      color: "{{ If(IsBlank(input.color), Blank(), Lower(input.color)) }}"
+      locale: "{{ input.locale }}"
+      per_page: '{{ If(IsBlank(input.per_page), "15", Text(Min(80, Value(input.per_page)))) }}'
+      page: "{{ If(IsBlank(input.page), Blank(), Text(input.page)) }}"
+    inputs:
+      - { name: query, label: "What to look for, such as winter coffee table", required: true }
+      - { name: orientation, label: "landscape, portrait or square" }
+      - { name: size, label: "At least: large (24 MP), medium (12 MP) or small (4 MP)" }
+      - { name: color, label: "A colour: red, orange, yellow, green, turquoise, blue, violet, pink, brown, black, gray, white, or #ffffff" }
+      - { name: locale, label: "The words' language, such as en-US or de-DE" }
+      - { name: per_page, label: "How many (15 when empty; up to 80)", kind: number }
+      - { name: page, label: "Which page (1 when empty)", kind: number }
+    items: &photos >-
+      value.photos.map(p, {'id': p.id, 'width': p.width, 'height': p.height, 'url': p.url, 'alt': p.alt,
+        'avg_color': p.avg_color, 'photographer': p.photographer, 'photographer_url': p.photographer_url, 'src': p.src,
+        'credit': 'Photo by ' + p.photographer + ' on Pexels'})
+    output: &photo { id: number, width: number, height: number, url: text, alt: text, avg_color: text, photographer: text, photographer_url: text, src: record, credit: text }
+  curated_photos:
+    label: Curated photos
+    description: "The photos Pexels' team picks (new ones each hour), up to 80 a page, with the same details as a search."
+    method: GET
+    path: /curated
+    query:
+      per_page: '{{ If(IsBlank(input.per_page), "15", Text(Min(80, Value(input.per_page)))) }}'
+      page: "{{ If(IsBlank(input.page), Blank(), Text(input.page)) }}"
+    inputs:
+      - { name: per_page, label: "How many (15 when empty; up to 80)", kind: number }
+      - { name: page, label: "Which page (1 when empty)", kind: number }
+    items: *photos
+    output: *photo
+  get_photo:
+    label: Get a photo
+    description: "One photo by its id, with its sizes, photographer and credit."
+    method: GET
+    path: "/photos/{{ input.photo_id }}"
+    inputs:
+      - { name: photo_id, label: "The photo's id", required: true }
+    result: >-
+      {'id': value.id, 'width': value.width, 'height': value.height, 'url': value.url, 'alt': value.alt,
+       'avg_color': value.avg_color, 'photographer': value.photographer, 'photographer_url': value.photographer_url,
+       'src': value.src, 'credit': 'Photo by ' + value.photographer + ' on Pexels'}
+    output: *photo
+  search_videos:
+    label: Search videos
+    description: >-
+      Videos for some words (up to 80 a page), landscape, portrait or square, of at least a size (large 4K, medium Full
+      HD, small HD), each with its length, a still, the maker, and its files by quality and size.
+    method: GET
+    path: /videos/search
+    query:
+      query: "{{ input.query }}"
+      orientation: "{{ If(IsBlank(input.orientation), Blank(), Lower(input.orientation)) }}"
+      size: "{{ If(IsBlank(input.size), Blank(), Lower(input.size)) }}"
+      locale: "{{ input.locale }}"
+      per_page: '{{ If(IsBlank(input.per_page), "15", Text(Min(80, Value(input.per_page)))) }}'
+      page: "{{ If(IsBlank(input.page), Blank(), Text(input.page)) }}"
+    inputs:
+      - { name: query, label: "What to look for", required: true }
+      - { name: orientation, label: "landscape, portrait or square" }
+      - { name: size, label: "At least: large (4K), medium (Full HD) or small (HD)" }
+      - { name: locale, label: "The words' language, such as en-US" }
+      - { name: per_page, label: "How many (15 when empty; up to 80)", kind: number }
+      - { name: page, label: "Which page (1 when empty)", kind: number }
+    items: >-
+      value.videos.map(v, {'id': v.id, 'width': v.width, 'height': v.height, 'duration': v.duration, 'url': v.url,
+        'image': v.image, 'maker': v.user.name, 'maker_url': v.user.url, 'files': v.video_files,
+        'credit': 'Video by ' + v.user.name + ' on Pexels'})
+    output: { id: number, width: number, height: number, duration: number, url: text, image: text, maker: text, maker_url: text, files: list, credit: text }
