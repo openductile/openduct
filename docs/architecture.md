@@ -19,46 +19,10 @@ runs the studio; old segments can live in S3.
 The picture above shows the parts. This one shows where each thing is: what sits in your own network, what OpenDuct
 does itself, and what is reached outside - only when a step calls it.
 
-```mermaid
-flowchart LR
-  subgraph yours["Your network"]
-    direction TB
-    clients["Kafka clients"]
-    data["Databases: MySQL, SQL Server, PostgreSQL, MongoDB"]
-    files["Files: a folder, SFTP, FTP, S3-compatible stores"]
-    devices["Devices: MQTT, Modbus, OPC UA"]
-    local["Models on your machines: Ollama, LM Studio"]
-    tools["Internal APIs, MCP servers, mailboxes"]
-  end
-  subgraph od["OpenDuct: one program"]
-    direction TB
-    triggers["Triggers: webhook, schedule, form, chat, mail, app, topic, table rows, new files"]
-    broker["Broker: topics on disk, written before anything is done with them"]
-    flows["Workflows: steps, formulas, agents, code steps in a process of their own"]
-    mask["Masking: e-mail addresses, numbers and keys of a known shape replaced in requests to a model"]
-    pipes["Pipelines and connectors"]
-    studio["Studio: canvas, runs, credentials kept sealed, audit log"]
-    triggers --> broker --> flows
-    broker --> pipes
-    flows --> mask
-    studio --- flows
-  end
-  subgraph out["Outside, only when a step calls it"]
-    direction TB
-    apps["Online apps"]
-    models["Model providers"]
-  end
-  clients <--> broker
-  data <--> flows
-  data --> pipes
-  files <--> flows
-  devices --> pipes
-  tools <--> flows
-  flows --> apps
-  mask --> models
-  mask --> local
-  browser["A browser"] --> studio
-```
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="images/architecture/network-dark.svg">
+  <img src="images/architecture/network-light.svg" width="100%" alt="Three panels, left to right. Your network: Kafka clients; devices (MQTT, Modbus, OPC UA); databases (MySQL, SQL Server, PostgreSQL, MongoDB); files (a folder, SFTP, FTP, S3-compatible stores); internal APIs, MCP servers and mailboxes; models on your machines (Ollama, LM Studio). OpenDuct, one program: triggers (webhook, schedule, form, chat, mail, app, topic, table rows, new files) write to the broker, whose topics are on disk and written before anything is done with them; the broker feeds workflows (steps, formulas, agents, code steps in a process of their own) and pipelines and connectors; workflows pass requests to a model through masking, where e-mail addresses, numbers and keys of a known shape are replaced; the studio (canvas, runs, credentials kept sealed, audit log) sits beside the workflows and is reached from a browser. Outside, only when a step calls it: online apps and model providers. Kafka clients read and write the broker. Workflows read and write databases, files, internal APIs, MCP servers and mailboxes, and call online apps. Databases and devices feed pipelines. Masked requests go to model providers and to models on your machines.">
+</picture>
 
 - **Nothing leaves by itself.** OpenDuct reaches an online app or a model provider when a step of a workflow calls
   it, with the credential that step names. Requests to a model are masked first, to a model on your own machines
