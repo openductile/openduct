@@ -211,6 +211,7 @@ async fn poll_in(s: &mut Session, w: &MailWatch, before: Option<&Seen>, slot: i6
     let was = Cursor::of(before.filter(|b| !b.pending));
     let same_folder = was.is_some_and(|c| c.uidvalidity == selected.uidvalidity);
     let seen = |uid: u64| Seen {
+        watching: String::new(), // the record says it: see `runner::polling::seen_record`
         cursor: Cursor {
             uidvalidity: selected.uidvalidity,
             uid,

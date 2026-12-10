@@ -6,7 +6,7 @@
 
 import { describe, expect, it } from "vitest";
 import type { Definition, Step } from "../api";
-import { layout, NODE_W } from "./layout";
+import { EMPTY_W, layout, NODE_W } from "./layout";
 import { insertAt, listAt, moveAt, removeAt, replaceAt, stepAt } from "./paths";
 import { summaryOf } from "./look";
 
@@ -131,8 +131,117 @@ describe("a switch", () => {
     const tell = laid.nodes.find((n) => n.id === "step:0/case0/0")!;
     const file = laid.nodes.find((n) => n.id === "step:0/default/0")!;
     expect(tell.x).toBeLessThan(file.x);
-    expect(laid.width).toBeGreaterThanOrEqual(NODE_W * 3);
+    // Two cases with a step each, and one empty - as wide as its "+ add a step" only.
+    expect(laid.width).toBeGreaterThanOrEqual(NODE_W * 2 + EMPTY_W);
+    const empty = laid.nodes.find((n) => n.id === "empty:0/case1")!;
+    expect(empty.width).toBe(EMPTY_W);
+    expect(empty.x).toBeGreaterThanOrEqual(tell.x + NODE_W);
+    expect(empty.x + EMPTY_W).toBeLessThanOrEqual(file.x);
     expect(laid.edges.filter((e) => e.target === "join:0")).toHaveLength(3);
     expect(summaryOf("switch", routed[0]!)).toBe("2 cases and a default");
   });
 });
+
+describe("a parallel step", () => {
+  const together: Step[] = [
+    {
+      name: "both",
+      parallel: { branches: { prices: [{ name: "price", http: { url: "https://x/p" } }], stock: [] } },
+    },
+  ];
+
+  it("keeps each branch's steps at their own places, by the branch's place", () => {
+    expect(stepAt(together, { list: [0, "case0"], index: 0 })?.name).toBe("price");
+    const added = insertAt(together, { list: [0, "case1"], index: 0 }, { name: "count", set: { n: "1" } });
+    expect(listAt(added, [0, "case1"]).map((s) => s.name)).toEqual(["count"]);
+    expect(Object.keys((added[0]!.parallel as { branches: object }).branches)).toEqual(["prices", "stock"]);
+  });
+
+  it("lays its branches side by side, each named, joined again after", () => {
+    const laid = layout({ name: "Both", trigger: { webhook: {} }, steps: together });
+    expect(laid.edges.filter((e) => e.target === "join:0")).toHaveLength(2);
+    expect(laid.edges.map((e) => e.label)).toContain("stock");
+    expect(summaryOf("parallel", together[0]!)).toBe("2 branches at once");
+    expect(summaryOf("for_each", { name: "each", for_each: { items: "value.lines", at_once: 4 } })).toBe("each of value.lines, 4 at once");
+  });
+});
+
+describe("a repeat step", () => {
+  const tried: Step[] = [
+    {
+      name: "finished",
+      repeat: { steps: [{ name: "job", http: { url: "https://x/job" } }], until: "steps.job.body.done", max: 5 },
+    },
+  ];
+
+  it("keeps its steps at their places, as a loop's", () => {
+    expect(stepAt(tried, { list: [0, "steps"], index: 0 })?.name).toBe("job");
+    const added = insertAt(tried, { list: [0, "steps"], index: 1 }, { name: "wait_a_bit", set: { n: "1" } });
+    expect(listAt(added, [0, "steps"]).map((s) => s.name)).toEqual(["job", "wait_a_bit"]);
+    expect((added[0]!.repeat as { until: string }).until).toBe("steps.job.body.done");
+    expect(added[0]!.for_each).toBeUndefined();
+  });
+
+  it("boxes its steps, with the way back to try again", () => {
+    const laid = layout({ name: "Poll", trigger: { webhook: {} }, steps: tried });
+    expect(laid.nodes.some((n) => n.kind === "loop-box")).toBe(true);
+    expect(laid.edges.map((e) => e.label)).toContain("until good");
+    expect(summaryOf("repeat", tried[0]!)).toBe("until steps.job.body.done, 5 tries at most");
+  });
+});
+
+describe("a branch's name and its +", () => {
+  it("stand on the branch's own line, over its step, never on the bar the branches share", async () => {
+    const { edgePlaces } = await import("./Canvas");
+    // Out: the bar runs just under the branching step; the name sits on the drop over the step it leads to.
+    const out = edgePlaces({ sourceX: 300, sourceY: 100, targetX: 80, targetY: 168, joins: false });
+    expect(out).toEqual({ centerY: 110, x: 80, y: 144 });
+    // Back: the bar runs just over the join; the + sits on the drop under the branch's last step.
+    const back = edgePlaces({ sourceX: 80, sourceY: 200, targetX: 300, targetY: 260, joins: true });
+    expect(back).toEqual({ centerY: 250, x: 80, y: 225 });
+    // Two rows close together: the bar never passes below the middle.
+    expect(edgePlaces({ sourceX: 0, sourceY: 0, targetX: 50, targetY: 12, joins: false }).centerY).toBe(6);
+  });
+});
+
+describe("a loop's box", () => {
+  const repeats: Step[] = [{ name: "poll_until", repeat: { steps: [{ name: "poll", set: {} }], until: "steps.poll.ok", max: 3 } }];
+  const each: Step[] = [{ name: "each", for_each: { items: "{{ value }}", steps: [{ name: "one", set: {} }] } }];
+
+  it("says what kind of loop it is, and its way back runs past its right edge", () => {
+    for (const [steps, kind, back] of [[repeats, "repeat until good", "until good"], [each, "for each", "next item"]] as const) {
+      const laid = layout({ name: "x", steps: [...steps] });
+      const box = laid.nodes.find((n) => n.kind === "loop-box")!;
+      expect(box.label).toBe(kind);
+      const way = laid.edges.find((e) => e.back)!;
+      expect(way.label).toBe(back);
+      // The column's middle is the box's: the way back runs further right than the box reaches.
+      expect(way.around).toBeGreaterThan(box.width / 2);
+    }
+  });
+
+  it("keeps its way back and that way's name clear of a branch beside it", () => {
+    const laid = layout({
+      name: "x",
+      steps: [{ name: "pick", switch: { cases: [{ when: "{{ true }}", steps: [...each] }], default: [{ name: "next_door", set: {} }] } }],
+    });
+    const box = laid.nodes.find((n) => n.kind === "loop-box")!;
+    const loop = laid.nodes.find((n) => n.step?.name === "each")!;
+    const way = laid.edges.find((e) => e.back)!;
+    const door = laid.nodes.find((n) => n.step?.name === "next_door")!;
+    const line = loop.x + loop.width / 2 + way.around!;
+    expect(line - 36).toBeGreaterThan(box.x + box.width);
+    expect(line + 36).toBeLessThan(door.x);
+  });
+
+  it("leaves room inside its top for the first line's name, and above its join for a +", () => {
+    const laid = layout({ name: "x", steps: each });
+    const box = laid.nodes.find((n) => n.kind === "loop-box")!;
+    const first = laid.nodes.find((n) => n.step?.name === "one")!;
+    const again = laid.nodes.find((n) => n.kind === "join")!;
+    expect(first.y - box.y).toBeGreaterThanOrEqual(40);
+    expect(again.y - (first.y + first.height)).toBeGreaterThanOrEqual(40);
+    expect(box.y + box.height).toBeGreaterThan(again.y + again.height);
+  });
+});
+

@@ -14,7 +14,7 @@ use tokio::net::TcpStream;
 use tokio::sync::{mpsc, watch};
 use tokio::time::{Instant, sleep_until, timeout};
 
-use super::codec::{self, Incoming, Publish};
+use super::codec::{self, Accepted, Incoming, Publish, Version};
 use crate::web::ATTEMPTS;
 
 /// The largest MQTT packet read or written.
@@ -35,6 +35,9 @@ pub(super) struct Options {
     pub password: Option<String>,
     pub keep_alive: Duration,
     pub clean_session: bool,
+    pub version: Version,
+    /// MQTT 5: how long the MQTT broker keeps the session once the connection ends, in seconds.
+    pub session_expiry: u32,
 }
 
 impl std::fmt::Debug for Options {
@@ -45,6 +48,7 @@ impl std::fmt::Debug for Options {
             .field("port", &self.port)
             .field("tls", &self.tls.is_some())
             .field("client_id", &self.client_id)
+            .field("version", &self.version)
             .finish_non_exhaustive()
     }
 }
@@ -66,6 +70,9 @@ struct Connection {
     writer: WriteHalf<Box<dyn Io>>,
     buf: BytesMut,
     session_present: bool,
+    version: Version,
+    /// What an MQTT 5 broker said of its limits as it took the connection.
+    accepted: Accepted,
 }
 
 impl Connection {
@@ -98,31 +105,76 @@ impl Connection {
             writer,
             buf: BytesMut::with_capacity(8 * 1024),
             session_present: false,
+            version: o.version,
+            accepted: Accepted::default(),
         };
         let hello = codec::connect(&codec::Connect {
+            version: o.version,
             client_id: &o.client_id,
             keep_alive_secs: u16::try_from(o.keep_alive.as_secs()).unwrap_or(u16::MAX),
             clean_session: o.clean_session,
             username: o.username.as_deref(),
             password: o.password.as_deref(),
+            session_expiry: o.session_expiry,
+            maximum_packet_size: u32::try_from(MAX_PACKET).unwrap_or(u32::MAX),
         })
         .map_err(Failure::Lasting)?;
         conn.send(&hello).await?;
-        match conn.read().await? {
-            Incoming::ConnAck {
-                session_present,
-                code: 0,
-            } => {
+        match (conn.read().await?, o.version) {
+            (
+                Incoming::ConnAck {
+                    session_present,
+                    code: 0,
+                    accepted,
+                    ..
+                },
+                _,
+            ) => {
+                if let Some(kept) = accepted.session_expiry
+                    && kept < o.session_expiry
+                {
+                    tracing::warn!(
+                        asked = o.session_expiry,
+                        kept,
+                        "the MQTT broker keeps the session for fewer seconds than session_expiry asks"
+                    );
+                }
                 conn.session_present = session_present;
+                conn.accepted = accepted;
                 Ok(conn)
             }
-            Incoming::ConnAck { code: 3, .. } => Err(Failure::Passing(
+            (Incoming::ConnAck { code: 3, .. }, Version::V311) => Err(Failure::Passing(
                 "the MQTT broker is not taking connections now".to_owned(),
             )),
-            Incoming::ConnAck { code, .. } => Err(Failure::Lasting(refused(code))),
+            (Incoming::ConnAck { code, .. }, Version::V311) => Err(Failure::Lasting(refused(code))),
+            (Incoming::ConnAck { code, reason, .. }, Version::V5) => {
+                let why = refused_v5(code, reason.as_deref());
+                // Busy, unavailable or over a rate or quota: those pass.
+                Err(if matches!(code, 0x88 | 0x89 | 0x97 | 0x9f) {
+                    Failure::Passing(why)
+                } else {
+                    Failure::Lasting(why)
+                })
+            }
+            (
+                Incoming::Disconnect {
+                    code,
+                    reason,
+                    server_reference,
+                },
+                _,
+            ) => Err(disconnected(code, reason.as_deref(), server_reference.as_deref())),
             _ => Err(Failure::Lasting(
                 "the MQTT broker answered the connection with something else than CONNACK".to_owned(),
             )),
+        }
+    }
+
+    /// How often to ping: as the MQTT broker says, if it says (MQTT 5's server keep alive), or as asked.
+    fn keep_alive(&self, asked: Duration) -> Duration {
+        match self.accepted.keep_alive {
+            Some(secs) if secs > 0 => Duration::from_secs(u64::from(secs)),
+            _ => asked,
         }
     }
 
@@ -134,7 +186,7 @@ impl Connection {
     /// The next packet. Safe to drop part way: what has arrived stays in the buffer.
     async fn read(&mut self) -> Result<Incoming, Failure> {
         loop {
-            match codec::decode(&mut self.buf, MAX_PACKET) {
+            match codec::decode(&mut self.buf, MAX_PACKET, self.version) {
                 Ok(Some(packet)) => return Ok(packet),
                 Ok(None) => {}
                 Err(e) => {
@@ -178,6 +230,95 @@ fn refused(code: u8) -> String {
         5 => "the MQTT broker refused: not authorised".to_owned(),
         _ => format!("the MQTT broker refused the connection (code {code})"),
     }
+}
+
+/// An MQTT 5 broker's refusal of a connection, in words, with the reason it gave.
+fn refused_v5(code: u8, reason: Option<&str>) -> String {
+    let what = match code {
+        0x84 => "the MQTT broker does not speak MQTT 5 (set version: 3.1.1)".to_owned(),
+        0x85 => "the MQTT broker refused the client id".to_owned(),
+        0x86 => "the MQTT broker refused the username or password".to_owned(),
+        0x87 => "the MQTT broker refused: not authorised".to_owned(),
+        _ => format!("the MQTT broker refused the connection: {}", words(code)),
+    };
+    format!("{what} (reason code {code:#04x}){}", said(reason))
+}
+
+/// Why an MQTT 5 broker closed the connection (DISCONNECT), and whether connecting again may help.
+fn disconnected(code: u8, reason: Option<&str>, server_reference: Option<&str>) -> Failure {
+    let mut why = format!(
+        "the MQTT broker ended the connection: {} (reason code {code:#04x}){}",
+        words(code),
+        said(reason)
+    );
+    if code == 0x8e {
+        why.push_str("; another client connected with the same client_id");
+    }
+    if let Some(other) = server_reference {
+        why.push_str(&format!("; it names another server to use: {}", clean(other)));
+    }
+    // Shutting down, busy, over a rate or quota, an administrator, or a time limit: connecting again may work.
+    if matches!(code, 0x00 | 0x89 | 0x8b | 0x8d | 0x96 | 0x97 | 0x98 | 0x9f | 0xa0) {
+        Failure::Passing(why)
+    } else {
+        Failure::Lasting(why)
+    }
+}
+
+/// An MQTT 5 reason code in words, as the standard names it.
+pub(super) fn words(code: u8) -> &'static str {
+    match code {
+        0x00 => "normal disconnection",
+        0x80 => "unspecified error",
+        0x81 => "malformed packet",
+        0x82 => "protocol error",
+        0x83 => "implementation specific error",
+        0x84 => "unsupported protocol version",
+        0x85 => "client identifier not valid",
+        0x86 => "bad user name or password",
+        0x87 => "not authorized",
+        0x88 => "server unavailable",
+        0x89 => "server busy",
+        0x8a => "banned",
+        0x8b => "server shutting down",
+        0x8c => "bad authentication method",
+        0x8d => "keep alive timeout",
+        0x8e => "session taken over",
+        0x8f => "topic filter invalid",
+        0x90 => "topic name invalid",
+        0x91 => "packet identifier in use",
+        0x92 => "packet identifier not found",
+        0x93 => "receive maximum exceeded",
+        0x94 => "topic alias invalid",
+        0x95 => "packet too large",
+        0x96 => "message rate too high",
+        0x97 => "quota exceeded",
+        0x98 => "administrative action",
+        0x99 => "payload format invalid",
+        0x9a => "retain not supported",
+        0x9b => "QoS not supported",
+        0x9c => "use another server",
+        0x9d => "server moved",
+        0x9e => "shared subscriptions not supported",
+        0x9f => "connection rate exceeded",
+        0xa0 => "maximum connect time",
+        0xa1 => "subscription identifiers not supported",
+        0xa2 => "wildcard subscriptions not supported",
+        _ => "a reason code MQTT 5 does not name",
+    }
+}
+
+/// The reason text an MQTT 5 broker added, after a colon; nothing when it added none.
+pub(super) fn said(reason: Option<&str>) -> String {
+    reason.map(|r| format!(": {}", clean(r))).unwrap_or_default()
+}
+
+/// Text from the MQTT broker, made safe for a log line: at most 200 characters, control characters as spaces.
+fn clean(text: &str) -> String {
+    text.chars()
+        .take(200)
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect()
 }
 
 /// Connect, again after a failure that passes; the reason once it cannot.
@@ -269,9 +410,9 @@ pub(super) async fn subscriber(
         };
         connection += 1;
         // The first time always (the topics may have changed since the session began), then when it was lost.
-        let mut result = Ok(());
-        if !subscribed || !conn.session_present {
-            match codec::subscribe(1, &filters) {
+        let mut result = offered(&conn, &filters);
+        if result.is_ok() && (!subscribed || !conn.session_present) {
+            match codec::subscribe(1, &filters, o.version) {
                 Ok(packet) => result = conn.send(&packet).await,
                 Err(e) => result = Err(Failure::Lasting(e)),
             }
@@ -306,6 +447,21 @@ pub(super) async fn subscriber(
     }
 }
 
+/// Whether an MQTT 5 broker offers what the filters need: shared subscriptions, and filters with `+` or `#`.
+fn offered(conn: &Connection, filters: &[(String, u8)]) -> Result<(), Failure> {
+    if conn.accepted.shared == Some(false) && filters.iter().any(|(f, _)| f.starts_with("$share/")) {
+        return Err(Failure::Lasting(
+            "the MQTT broker does not take shared subscriptions ($share/...)".to_owned(),
+        ));
+    }
+    if conn.accepted.wildcards == Some(false) && filters.iter().any(|(f, _)| f.contains(['+', '#'])) {
+        return Err(Failure::Lasting(
+            "the MQTT broker does not take topic filters with + or #".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
 async fn receive(
     conn: &mut Connection,
     connection: u64,
@@ -315,7 +471,7 @@ async fn receive(
     commands: &mut mpsc::UnboundedReceiver<Command>,
     subscribed: &mut bool,
 ) -> Result<(), Failure> {
-    let mut pinger = Pinger::new(o.keep_alive);
+    let mut pinger = Pinger::new(conn.keep_alive(o.keep_alive));
     loop {
         tokio::select! {
             packet = conn.read() => match packet? {
@@ -326,15 +482,26 @@ async fn receive(
                     // Not handed on means not acknowledged: the MQTT broker sends it again.
                     let _ = tx.send(Ok(Received { publish, connection })).await;
                 }
-                Incoming::SubAck { codes, .. } => {
-                    if let Some(i) = codes.iter().position(|c| *c == codec::REFUSED) {
+                Incoming::SubAck { codes, reason, .. } => {
+                    if let Some(i) = codes.iter().position(|c| *c >= codec::REFUSED) {
                         let filter = filters.get(i).map(|(f, _)| f.as_str()).unwrap_or_default();
-                        return Err(Failure::Lasting(format!("the MQTT broker refused the subscription to {filter}")));
+                        let code = codes.get(i).copied().unwrap_or(codec::REFUSED);
+                        return Err(Failure::Lasting(match conn.version {
+                            Version::V311 => format!("the MQTT broker refused the subscription to {filter}"),
+                            Version::V5 => format!(
+                                "the MQTT broker refused the subscription to {filter}: {} (reason code {code:#04x}){}",
+                                words(code),
+                                said(reason.as_deref())
+                            ),
+                        }));
                     }
                     *subscribed = true;
                 }
                 Incoming::PingResp => pinger.waiting = false,
-                Incoming::ConnAck { .. } | Incoming::PubAck(_) | Incoming::UnsubAck => {}
+                Incoming::Disconnect { code, reason, server_reference } => {
+                    return Err(disconnected(code, reason.as_deref(), server_reference.as_deref()));
+                }
+                Incoming::ConnAck { .. } | Incoming::PubAck { .. } | Incoming::UnsubAck => {}
             },
             command = commands.recv() => match command {
                 Some(Command::Ack { connection: c, pkid }) if c == connection => conn.send(&codec::puback(pkid)).await?,
@@ -355,15 +522,27 @@ async fn receive(
 /// What the connection has heard back.
 #[derive(Debug, Default)]
 pub(super) struct Progress {
+    /// Messages done with: acknowledged, or refused (and said so on the refusals channel first).
     pub acked: u64,
     pub failed: Option<String>,
 }
 
 #[derive(Debug)]
 pub(super) enum Outbound {
-    Publish(Publish),
+    /// A message, numbered in the order sent, so a refusal can say which it was.
+    Publish {
+        seq: u64,
+        publish: Publish,
+    },
     Stop,
 }
+
+/// A message the MQTT broker refused (an MQTT 5 PUBACK with a reason code for failure), or that is larger than it
+/// takes: its number, and why.
+pub(super) type Refusal = (u64, String);
+
+/// Messages written and not yet acknowledged, by packet id: each with its number.
+type Inflight = BTreeMap<u16, (u64, Publish)>;
 
 /// Publish what comes, counting what the MQTT broker acknowledges. What was not acknowledged when a connection
 /// broke is sent again on the next.
@@ -371,22 +550,21 @@ pub(super) async fn publisher(
     o: Options,
     mut requests: mpsc::Receiver<Outbound>,
     progress: watch::Sender<Progress>,
+    refusals: mpsc::UnboundedSender<Refusal>,
 ) {
     let mut failures = 0;
-    let mut inflight: BTreeMap<u16, Publish> = BTreeMap::new();
+    let mut inflight = Inflight::new();
     let mut next_pkid = 0u16;
     loop {
         let outcome = match connect(&o, &mut failures).await {
             Ok(mut conn) => {
-                publish_on(
-                    &mut conn,
-                    &o,
-                    &mut requests,
-                    &progress,
-                    &mut inflight,
-                    &mut next_pkid,
-                )
-                .await
+                let mut state = PublishState {
+                    progress: &progress,
+                    refusals: &refusals,
+                    inflight: &mut inflight,
+                    next_pkid: &mut next_pkid,
+                };
+                publish_on(&mut conn, &o, &mut requests, &mut state).await
             }
             Err(reason) => Err(Failure::Lasting(reason)),
         };
@@ -407,45 +585,91 @@ pub(super) async fn publisher(
     }
 }
 
+/// What publishing keeps across connections, and where it reports.
+struct PublishState<'a> {
+    progress: &'a watch::Sender<Progress>,
+    refusals: &'a mpsc::UnboundedSender<Refusal>,
+    inflight: &'a mut Inflight,
+    next_pkid: &'a mut u16,
+}
+
+impl PublishState<'_> {
+    /// One message done with; refused, if `why` says so.
+    fn done(&self, seq: u64, why: Option<String>) {
+        if let Some(why) = why {
+            let _ = self.refusals.send((seq, why));
+        }
+        self.progress.send_modify(|p| p.acked += 1);
+    }
+}
+
 async fn publish_on(
     conn: &mut Connection,
     o: &Options,
     requests: &mut mpsc::Receiver<Outbound>,
-    progress: &watch::Sender<Progress>,
-    inflight: &mut BTreeMap<u16, Publish>,
-    next_pkid: &mut u16,
+    state: &mut PublishState<'_>,
 ) -> Result<(), Failure> {
-    for publish in inflight.values_mut() {
+    let version = conn.version;
+    for (_, publish) in state.inflight.values_mut() {
         publish.dup = true;
-        let packet = codec::publish(publish).map_err(Failure::Lasting)?;
+        let packet = codec::publish(publish, version).map_err(Failure::Lasting)?;
         conn.send(&packet).await?;
     }
-    let mut pinger = Pinger::new(o.keep_alive);
+    // An MQTT 5 broker may take fewer unacknowledged messages, and smaller packets, than the most here.
+    let most_inflight = MAX_INFLIGHT.min(usize::from(conn.accepted.receive_maximum.unwrap_or(u16::MAX)));
+    let largest = conn.accepted.maximum_packet_size.map_or(MAX_PACKET, |n| {
+        MAX_PACKET.min(usize::try_from(n).unwrap_or(MAX_PACKET))
+    });
+    let mut pinger = Pinger::new(conn.keep_alive(o.keep_alive));
     loop {
         tokio::select! {
             packet = conn.read() => match packet? {
-                Incoming::PubAck(pkid) => {
-                    if inflight.remove(&pkid).is_some() {
-                        progress.send_modify(|p| p.acked += 1);
+                Incoming::PubAck { pkid, code, reason } => {
+                    if let Some((seq, _)) = state.inflight.remove(&pkid) {
+                        let why = (code >= codec::REFUSED).then(|| format!(
+                            "the MQTT broker refused the message: {} (reason code {code:#04x}){}",
+                            words(code),
+                            said(reason.as_deref())
+                        ));
+                        state.done(seq, why);
                     }
                 }
                 Incoming::PingResp => pinger.waiting = false,
+                Incoming::Disconnect { code, reason, server_reference } => {
+                    return Err(disconnected(code, reason.as_deref(), server_reference.as_deref()));
+                }
                 _ => {}
             },
-            request = requests.recv(), if inflight.len() < MAX_INFLIGHT => match request {
-                Some(Outbound::Publish(mut publish)) => {
+            request = requests.recv(), if state.inflight.len() < most_inflight => match request {
+                Some(Outbound::Publish { seq, mut publish }) => {
+                    allowed(&conn.accepted, &publish)?;
                     let at_most_once = publish.qos == 0;
                     if !at_most_once {
-                        publish.pkid = free_pkid(inflight, next_pkid);
+                        publish.pkid = free_pkid(state.inflight, state.next_pkid);
                     }
-                    let packet = codec::publish(&publish).map_err(Failure::Lasting)?;
+                    let packet = match codec::publish(&publish, version) {
+                        Ok(packet) if packet.len() <= largest => packet,
+                        Ok(packet) => {
+                            let why = format!(
+                                "the message is {} bytes as an MQTT packet; the MQTT broker takes at most {largest}",
+                                packet.len()
+                            );
+                            state.done(seq, Some(why));
+                            continue;
+                        }
+                        // A header MQTT cannot carry, say: this message only.
+                        Err(why) => {
+                            state.done(seq, Some(why));
+                            continue;
+                        }
+                    };
                     if !at_most_once {
-                        inflight.insert(publish.pkid, publish);
+                        state.inflight.insert(publish.pkid, (seq, publish));
                     }
                     conn.send(&packet).await?;
                     // QoS 0 has no acknowledgement: a message is as delivered as it will be once it is sent.
                     if at_most_once {
-                        progress.send_modify(|p| p.acked += 1);
+                        state.done(seq, None);
                     }
                 }
                 Some(Outbound::Stop) | None => {
@@ -458,8 +682,24 @@ async fn publish_on(
     }
 }
 
+/// Whether an MQTT 5 broker takes a message of this QoS, and retained messages: if not, every message would be
+/// refused, so publishing stops with what to change.
+fn allowed(accepted: &Accepted, publish: &Publish) -> Result<(), Failure> {
+    if accepted.maximum_qos.is_some_and(|most| publish.qos > most) {
+        return Err(Failure::Lasting(
+            "the MQTT broker takes only QoS 0 messages: set qos: 0".to_owned(),
+        ));
+    }
+    if publish.retain && accepted.retain_available == Some(false) {
+        return Err(Failure::Lasting(
+            "the MQTT broker does not keep retained messages: leave out retain".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
 /// A packet id not in use, 1 to 65,535.
-fn free_pkid(inflight: &BTreeMap<u16, Publish>, next: &mut u16) -> u16 {
+fn free_pkid(inflight: &Inflight, next: &mut u16) -> u16 {
     loop {
         *next = next.checked_add(1).unwrap_or(1);
         if !inflight.contains_key(next) {

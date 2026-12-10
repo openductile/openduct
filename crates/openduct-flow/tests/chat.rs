@@ -271,8 +271,8 @@ steps:
 #[tokio::test]
 async fn an_agent_s_turns_are_streamed_to_the_chat_its_tool_calls_put_together_from_their_pieces() {
     let thinking = concat!(
-        "data: {\"model\":\"m-1\",\"choices\":[{\"delta\":{\"role\":\"assistant\",\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"think\",\"arguments\":\"\"}}]}}]}\n\n",
-        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"{\\\"thought\\\":\\\"Sunday \"}}]}}]}\n\n",
+        "data: {\"model\":\"m-1\",\"choices\":[{\"delta\":{\"role\":\"assistant\",\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"notepad\",\"arguments\":\"\"}}]}}]}\n\n",
+        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"{\\\"note\\\":\\\"Sunday \"}}]}}]}\n\n",
         "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"is 10 to 4.\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
         "data: [DONE]\n\n",
     );
@@ -305,15 +305,15 @@ async fn an_agent_s_turns_are_streamed_to_the_chat_its_tool_calls_put_together_f
     );
     let answer = result(&record);
     assert_eq!(answer["text"], "Yes, 10 to 4.");
-    assert_eq!(answer["calls"][0]["tool"], "think");
-    assert_eq!(answer["calls"][0]["arguments"]["thought"], "Sunday is 10 to 4.");
+    assert_eq!(answer["calls"][0]["tool"], "notepad");
+    assert_eq!(answer["calls"][0]["arguments"]["note"], "Sunday is 10 to 4.");
     let sent = asked.lock().unwrap().clone();
     assert!(
         sent.iter().all(|s| s["stream"] == true),
         "both turns asked for events"
     );
     assert_eq!(
-        sent[1]["messages"][2]["tool_calls"][0]["function"]["name"], "think",
+        sent[1]["messages"][2]["tool_calls"][0]["function"]["name"], "notepad",
         "the call put together went back to the model"
     );
     // An agent may be the step a chat streams; another kind may not.

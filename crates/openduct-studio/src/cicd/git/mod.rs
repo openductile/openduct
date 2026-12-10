@@ -480,7 +480,7 @@ pub(crate) async fn deploy(
         delivery.schema = SCHEMA;
         delivery.last_deploy = Some(json!({
             "at": now(), "commit": at, "ok": status == StatusCode::OK, "error": body.get("error"),
-            "summary": body.get("summary"), "by": access.user.email,
+            "summary": body.get("summary"), "warnings": body.get("warnings"), "by": access.user.email,
         }));
         if let Err(e) = state.cicd.settings.put(&access.workspace.id, &delivery).await {
             tracing::warn!(error = e, "cannot keep the last deploy from Git");

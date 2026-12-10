@@ -41,7 +41,7 @@ fn a_ready_workflow_is_still_ready_and_told_what_to_look_at() {
     let dir = tempfile::tempdir().unwrap();
     let (ok, said) = check(&dir, OPEN, false);
     assert!(ok, "{said}");
-    assert!(said.contains("1 steps, ready"), "{said}");
+    assert!(said.contains("1 step, ready"), "{said}");
     assert!(said.contains("before it goes live, 2 to look at:"), "{said}");
     assert!(
         said.contains("[open-webhook]") && said.contains("[no-failure-plan]"),
@@ -65,4 +65,48 @@ fn strict_fails_on_anything_to_look_at_and_passes_a_workflow_with_nothing() {
     let (ok, said) = check(&dir, &sound, true);
     assert!(ok, "{said}");
     assert!(!said.contains("to look at"), "{said}");
+}
+
+#[test]
+fn the_steps_counted_are_the_same_in_the_heading_and_in_the_warning() {
+    // 31 steps, 30 of them inside a branch: the heading counts what the long-workflow warning counts.
+    let mut long = String::from(
+        "name: Nested\ntrigger: manual\nsteps:\n  - name: outer\n    if:\n      when: \"{{ value.go }}\"\n      then:\n",
+    );
+    for i in 0..30 {
+        long.push_str(&format!(
+            "        - name: s{i}\n          set: {{ n: \"{{{{ {i} }}}}\" }}\n"
+        ));
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (ok, said) = check(&dir, &long, false);
+    assert!(ok, "{said}");
+    assert!(said.contains("31 steps, ready"), "{said}");
+    assert!(said.contains("This workflow has 31 steps."), "{said}");
+}
+
+#[test]
+fn a_workflow_whose_agent_remembers_is_told_it_needs_kept_run_data() {
+    let dir = tempfile::tempdir().unwrap();
+    let remembers = "
+name: Follow-up
+trigger: webhook
+steps:
+  - name: agent
+    agent:
+      credential: model
+      instructions: You follow up with patients.
+      input: \"{{ value.message }}\"
+      memory: { key: \"{{ value.patient }}\", window: 6 }
+";
+    let (ok, said) = check(&dir, remembers, false);
+    assert!(ok, "{said}");
+    assert!(
+        said.contains("keeps values between runs - step \"agent\"")
+            && said.contains("must keep run data and tables"),
+        "{said}"
+    );
+    // A workflow that keeps nothing between runs is not told so.
+    let (_, said) = check(&dir, OPEN, false);
+    assert!(!said.contains("keeps values between runs"), "{said}");
 }

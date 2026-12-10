@@ -590,3 +590,52 @@ fn a_webhook_s_callers_sign_in_with_a_user_name_and_password_or_a_jwt() {
     assert!(!run.to_string().contains("made-up-key"), "{run}");
     stop(running);
 }
+
+/// The list says how many things each workflow has to look at before it goes live - the side's badge counts the
+/// workflows with any - the same number its own record lists.
+#[test]
+fn the_list_counts_what_each_workflow_has_to_look_at_before_it_goes_live() {
+    let data = tempfile::tempdir().unwrap();
+    let running = start(data.path());
+    let studio = running.studio.clone();
+    let signed = owner(&studio);
+    let saved = |definition: Value| {
+        let made = call(
+            &studio,
+            &signed,
+            "POST",
+            "/api/workflows",
+            Some(&json!({ "definition": definition }).to_string()),
+        );
+        assert_eq!(made.status, 201, "{}", made.body);
+        made.body["id"].as_str().unwrap().to_owned()
+    };
+    let tell = json!({ "name": "tell", "http": { "url": "https://api.example.com/tell", "method": "POST" } });
+    let open = saved(json!({ "name": "Open", "trigger": { "webhook": {} }, "steps": [tell] }));
+    let mut sound_step = tell.clone();
+    sound_step["retry"] = json!({ "attempts": 3 });
+    let sound = saved(json!({
+        "name": "Sound", "trigger": { "webhook": { "token": "a-token-callers-send" } }, "steps": [sound_step],
+    }));
+
+    let listed = call(&studio, &signed, "GET", "/api/workflows", None);
+    assert_eq!(listed.status, 200, "{}", listed.body);
+    let count = |id: &str| {
+        listed.body["workflows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|w| w["id"] == id)
+            .unwrap()["look"]
+            .clone()
+    };
+    assert_eq!(
+        (count(&open), count(&sound)),
+        (json!(2), json!(0)),
+        "{}",
+        listed.body
+    );
+    let own = call(&studio, &signed, "GET", &format!("/api/workflows/{open}"), None);
+    assert_eq!(own.body["look"].as_array().map(Vec::len), Some(2), "{}", own.body);
+    stop(running);
+}

@@ -575,7 +575,7 @@ pub(crate) async fn catalog(state: &State, call: &Call) -> Vec<Value> {
     custom::of(&access.workspace.id)
         .into_iter()
         .map(|a| {
-            let mut shown = crate::app_catalog::shown(state, a);
+            let mut shown = crate::app_catalog::shown(a);
             if let Some(o) = shown.as_object_mut() {
                 o.insert("custom".to_owned(), json!(true));
             }
@@ -604,8 +604,8 @@ pub(crate) async fn credential_kinds(state: &State, call: &Call) -> Vec<Value> {
                 })
                 .collect();
             out.push(json!({
-                "kind": k.kind, "label": k.label, "fields": fields, "app": app.id, "connect": false,
-                "registered": false, "custom": true,
+                "kind": k.kind, "label": k.label, "fields": fields, "app": app.id, "service": app.name,
+                "connect": false, "custom": true,
             }));
         }
     }

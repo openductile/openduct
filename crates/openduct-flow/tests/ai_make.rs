@@ -108,8 +108,20 @@ impl Effects for Services {
     }
 
     fn credential(&self, name: &str) -> Result<Credential, String> {
+        if name == "shop" {
+            return Ok(Credential {
+                kind: "test".to_owned(),
+                fields: BTreeMap::new(),
+            });
+        }
         let fields: &[(&str, &str)] = match name {
             "openai" => &[("provider", "openai"), ("base_url", "https://api.openai.com/v1")],
+            // As a template's AI credential is: with the model its agent asks.
+            "model" => &[
+                ("provider", "openai"),
+                ("base_url", "https://api.openai.com/v1"),
+                ("model", "chat-1"),
+            ],
             "mistral" => &[("base_url", "https://api.mistral.ai/v1")],
             "gemini" => &[(
                 "base_url",
@@ -141,9 +153,13 @@ impl Effects for Services {
 }
 
 fn go(yaml: &str, effects: &dyn Effects) -> RunRecord {
+    go_on(yaml, &json!({}), effects)
+}
+
+fn go_on(yaml: &str, value: &Json, effects: &dyn Effects) -> RunRecord {
     let workflow = Workflow::parse(yaml).unwrap();
     let event = Event {
-        value: Value::from_json(&json!({})),
+        value: Value::from_json(value),
         details: Value::from_json(&json!({ "trigger": "test" })),
     };
     tokio::runtime::Builder::new_current_thread()
@@ -510,7 +526,7 @@ fn a_test_run_shows_what_would_be_sent_and_sends_nothing() {
     let yaml = with_recording(
         "order.mp3",
         "audio/mpeg",
-        "  - name: words\n    transcribe: { credential: openai, file: '{{ steps.file }}', model: listen-1 }\n  - name: art\n    make_image: { credential: openai, model: paint-1, prompt: A red boat }\n",
+        "  - name: words\n    transcribe: { credential: openai, file: '{{ steps.file }}', model: listen-1 }\n  - name: art\n    make_image: { credential: openai, model: paint-1, prompt: A red boat }\n  - name: voice\n    speak: { credential: openai, model: say-1, voice: calm, text: Hi, format: wav }\n  - name: reply\n    respond: { file: '{{ steps.voice.file }}' }\n",
     );
     let record = go(&yaml, &effects);
     assert_eq!(record.outcome, Outcome::Done, "{:?}", record.outcome);
@@ -530,4 +546,73 @@ fn a_test_run_shows_what_would_be_sent_and_sends_nothing() {
         json!({ "model": "paint-1", "prompt": "A red boat" })
     );
     assert_eq!(art["files"], json!([]));
+    // What is read aloud is a stand-in file in a test run, so that what is done with it is tried too.
+    let voice = result(&record, "voice");
+    assert_eq!(voice["test"], "not sent");
+    assert_eq!(
+        (voice["file"]["name"].as_str(), voice["file"]["type"].as_str()),
+        (Some("speech.wav"), Some("audio/wav"))
+    );
+    assert_eq!(result(&record, "reply")["file"]["name"], "speech.wav");
+}
+
+#[test]
+fn the_template_that_answers_by_voice_hears_the_recording_lets_an_agent_answer_and_reads_the_answer_aloud() {
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../templates/ai-agent-answers-by-voice.yaml"
+    );
+    let text = std::fs::read_to_string(path).unwrap();
+    let sample = openduct_flow::yaml_to_json(&text).unwrap()["sample"].clone();
+    let tool_call = json!({
+        "model": "m", "usage": { "prompt_tokens": 40, "completion_tokens": 10 },
+        "choices": [{ "finish_reason": "tool_calls", "message": { "role": "assistant", "content": null, "tool_calls": [
+            { "id": "c1", "type": "function", "function": { "name": "order_status", "arguments": "{\"id\":\"A-1042\"}" } },
+        ] } }],
+    });
+    let says = json!({
+        "model": "m", "usage": { "prompt_tokens": 60, "completion_tokens": 12 },
+        "choices": [{ "finish_reason": "stop", "message": { "role": "assistant", "content": "Your order A-1042 has shipped." } }],
+    });
+    let services = Services::new(vec![
+        (
+            200,
+            JSON,
+            json_bytes(&json!({ "text": "Where is my order A-1042?" })),
+        ),
+        (200, JSON, json_bytes(&tool_call)),
+        (200, JSON, json_bytes(&json!({ "status": "shipped" }))),
+        (200, JSON, json_bytes(&says)),
+        (200, "audio/mpeg", vec![0x49, 0x44, 0x33, 4, 0]),
+    ]);
+    let record = go_on(&text, &sample, &services);
+    assert_eq!(record.outcome, Outcome::Done, "{:?}", record.outcome);
+    let seen = services.seen();
+    let asked: Vec<&str> = seen.iter().map(|s| s.url.as_str()).collect();
+    assert_eq!(
+        asked,
+        [
+            "https://api.openai.com/v1/audio/transcriptions",
+            "https://api.openai.com/v1/chat/completions",
+            "https://shop.example.com/api/orders/A-1042",
+            "https://api.openai.com/v1/chat/completions",
+            "https://api.openai.com/v1/audio/speech",
+        ]
+    );
+    // The words heard are the agent's input; its answer is what is read aloud, and the audio the webhook's answer.
+    assert!(
+        seen[1].text().contains("Where is my order A-1042?"),
+        "{}",
+        seen[1].text()
+    );
+    assert_eq!(seen[4].json()["input"], "Your order A-1042 has shipped.");
+    let reply = result(&record, "reply");
+    assert_eq!(
+        (
+            reply["file"]["name"].as_str(),
+            reply["file"]["type"].as_str(),
+            reply["file"]["size"].as_u64()
+        ),
+        (Some("answer.mp3"), Some("audio/mpeg"), Some(5))
+    );
 }

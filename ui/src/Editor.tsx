@@ -3,8 +3,11 @@
 
 // One workflow: its trigger and steps, tried out on sample input, turned on and off, and watched as it runs.
 
+import { StepTools, StepText, duplicate } from "./StepWindowTools"; // a step switched off, copied, seen as text
+import { StepOutputMore } from "./StepOutputMore"; // a failed step's fixes, its fields to use, its last runs
+import { CredentialsReload } from "./StepCredential"; // credentials made in a step's window
 import { Sym } from "./Sym";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { TriggerSettings } from "./Trigger";
 // forms-and-resume
 import { WaitingRuns } from "./FormBuilder";
@@ -16,7 +19,6 @@ import {
   type Run,
   type SetAside,
   type StepRun,
-  type VersionRecord,
   type WorkflowRecord,
 } from "./api";
 import { AddStepDialog } from "./flow/AddStep";
@@ -26,40 +28,79 @@ import { InputPane, writable, type Box } from "./flow/Input";
 import { Popup } from "./flow/Popup";
 import { Icon } from "./flow/Icon";
 import { triggerSummary } from "./flow/look";
-import { insertAt, moveAt, removeAt, replaceAt, stepAt, type StepPath } from "./flow/paths";
-import { CredentialsContext, JsonField, StepCard, fresh, names, registerApps } from "./Steps";
-import { Promote, SourceOf } from "./Promote"; // developer CI/CD
+import { insertAt, keyOf, moveAt, removeAt, replaceAt, stepAt, type StepPath } from "./flow/paths";
+import { navigation, placeOf } from "./flow/StepTools";
+import { CredentialsContext, StepCard, fresh, names, registerApps } from "./Steps";
+import { InStepWindow } from "./Grow";
+import { Promote } from "./Promote"; // developer CI/CD
+import { WorkflowDocument } from "./WorkflowDocument"; // the workflow as a PDF document
 import { AgentCalls } from "./StepsAgent"; // AI agents
 import { FilesIn } from "./StepsFiles"; // files
+import { GoalLine, GoalStat } from "./Goal"; // a workflow's goal
+import { withCases } from "./Cases"; // kept cases
+import { CostLine, CostStat } from "./Cost"; // what runs cost
+import { RunReplay } from "./Replay"; // a kept run replayed, and kept as a case
+import { Versions } from "./VersionsView"; // named versions, compared and restored
+import { UsesView } from "./Uses"; // what uses what
+import { NoteButtons, NoteWindow, type Opened } from "./flow/CanvasNotes"; // notes and groups on the canvas
 import { TestNote } from "./TestNote"; // test runs
+import { LookButton, LookList, lookKey } from "./LookFirst";
+import { PaneHandle, usePanes } from "./flow/PaneHandle";
 
-type Tab = "build" | "history" | "aside" | "versions";
+type Tab = "build" | "history" | "aside" | "versions" | "uses";
 
-
-/** What a test runs on when a workflow has no sample of its own. */
-const DEFAULT_SAMPLE = { id: "A-100", total: 120, email: "ada@example.com" };
 
 export function Editor(props: {
   id: string;
   /** Its tab is the open one. */
   active: boolean;
-  onTitle: (title: string, dirty: boolean) => void;
+  /** Its name, whether it has changes not yet saved, and how many things it has to look at before it goes live. */
+  onTitle: (title: string, dirty: boolean, look: number) => void;
   onGone: () => void;
+  /** Its tab's count was pressed (`from`): the list opens under it. */
+  lookAsked?: { from: HTMLElement; n: number };
 }) {
   const [record, setRecord] = useState<WorkflowRecord | null>(null);
+  // A step's window: whether its Input and Output panes are shown (kept in this browser).
+  const [panes, showPanes] = usePanes();
   const [definition, setDefinition] = useState<Definition | null>(null);
+  const [documenting, setDocumenting] = useState(false); // the workflow as a PDF document
   const [dirty, setDirty] = useState(false);
   const [tab, setTab] = useState<Tab>("build");
   const [message, setMessage] = useState<{ kind: "error" | "ok"; text: string } | null>(null);
   const [deleting, setDeleting] = useState(false);
   const [credentials, setCredentials] = useState<CredentialSummary[]>([]);
+  // Read again when one is made or connected in a step's window.
+  const reloadCredentials = async () => setCredentials(await api.credentials());
   const [selection, setSelection] = useState<Selection>(null);
   const [adding, setAdding] = useState<StepPath | null>(null);
+  const [noting, setNoting] = useState<Opened | null>(null); // notes and groups on the canvas
   const [run, setRun] = useState<Run | null>(null);
+  // What the trigger really gave the last preview or run: what each step's Input shows.
+  const [given, setGiven] = useState<unknown>(undefined);
+  const tried = (t: Tried) => {
+    // The run with how its trigger started it, which each step's Input shows beside the record.
+    setRun(t ? { ...t.run, trigger: t.run.trigger ?? t.trigger } : null);
+    if (t) setGiven(t.input);
+  };
   const [flash, setFlash] = useState("");
   const flashTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   // The box last written in, in a step's window: where a field picked from its input goes.
   const box = useRef<Box | null>(null);
+  // The step window's settings seen as text (YAML) in place of its form.
+  const [asText, setAsText] = useState(false);
+  // What to look at before it goes live: the list open, under what opened it (the toolbar's count or the tab's).
+  const lookButton = useRef<HTMLButtonElement>(null);
+  const [lookOpen, setLookOpen] = useState<{ from: () => HTMLElement | null; n: number } | null>(null);
+  const showLook = (from: () => HTMLElement | null) => setLookOpen({ from, n: Date.now() });
+  useEffect(() => {
+    const asked = props.lookAsked?.from;
+    if (asked) showLook(() => asked);
+  }, [props.lookAsked?.n]);
+  // Another tab open: the list closes with this one's page.
+  useEffect(() => {
+    if (!props.active) setLookOpen(null);
+  }, [props.active]);
 
   const [, setAppsSeen] = useState(0);
   useEffect(() => {
@@ -82,9 +123,15 @@ export function Editor(props: {
   }, [props.id]);
 
   const taken = useMemo(() => names(definition?.steps ?? []), [definition]);
+  // What to look at before it goes live: the saved record's, less those set aside since (not yet saved).
+  const lookedAt = definition?.looked_at ?? [];
+  const look = (record?.look ?? []).filter((w) => !lookedAt.includes(lookKey(w)) && !lookedAt.includes(w.code));
   useEffect(() => {
-    if (definition) props.onTitle(definition.name || "Untitled", dirty);
-  }, [definition?.name, dirty]);
+    if (definition) props.onTitle(definition.name || "Untitled", dirty, look.length);
+  }, [definition?.name, dirty, look.length]);
+  // Another step's window, or none: its form, not the last one's text.
+  const openedAt = selection?.kind === "step" ? keyOf(selection.at) : "";
+  useEffect(() => setAsText(false), [openedAt]);
   if (!record || !definition) return <main className="page">{message?.text ?? ""}</main>;
 
   const edit = (next: Definition) => {
@@ -92,10 +139,6 @@ export function Editor(props: {
     setDirty(true);
     setMessage(null);
   };
-  // The event a test or a preview runs on, kept with the workflow (a template brings its own): the same for the
-  // header's bar and each step's window.
-  const sample = definition.sample ?? DEFAULT_SAMPLE;
-  const setSample = (next: unknown) => edit({ ...definition, sample: next });
   /** A word beside the name for a moment: what was just done. */
   const say = (text: string) => {
     setMessage(null);
@@ -106,7 +149,7 @@ export function Editor(props: {
   const save = async () => {
     try {
       const renamed = definition.name !== record.definition.name;
-      const saved = await api.save(record.id, definition);
+      const saved = await withCases((confirmed) => api.save(record.id, definition, confirmed));
       setRecord(saved);
       setDirty(false);
       say(renamed ? "Renamed and saved" : "Saved");
@@ -119,8 +162,11 @@ export function Editor(props: {
   const toggle = async () => {
     if (dirty && !(await save())) return;
     try {
-      setRecord(await api.setActive(record.id, !record.active));
-      say(record.active ? "Turned off" : "Turned on: it runs from now on");
+      const changed = await withCases((confirmed) => api.setActive(record.id, !record.active, confirmed));
+      setRecord(changed);
+      say(record.active ? "Made a draft: nothing starts it but Test" : "Live: it runs from now on");
+      // Turned on with things still to look at: they are shown then, as the bar over the canvas showed them.
+      if (changed.active && (changed.look?.length ?? 0) > 0) showLook(() => lookButton.current);
     } catch (e) {
       setMessage({ kind: "error", text: e instanceof Error ? e.message : "cannot change it" });
     }
@@ -131,6 +177,7 @@ export function Editor(props: {
   };
   const steps = definition.steps ?? [];
   const setSteps = (next: typeof steps) => edit({ ...definition, steps: next });
+
   const selected = selection?.kind === "step" ? stepAt(steps, selection.at) : undefined;
   const starts = triggerSummary(definition.trigger);
   // A step's or the trigger's window: whether its changes are saved, Save itself, and Done.
@@ -156,19 +203,29 @@ export function Editor(props: {
       </button>
     </>
   );
-  // The workflow's own buttons: on or off, save, delete.
+  // The workflow's own buttons: what to look at before it goes live, on or off, save, delete.
   const actions = (
     <div className="editor-actions">
-      <label className={`on-off${record.active ? " on" : ""}`} title={record.active ? "It runs: click to turn it off" : "It does not run: click to turn it on"}>
+      {look.length > 0 && (
+        <LookButton n={look.length} open={lookOpen !== null} button={lookButton} onPress={(b) => (lookOpen ? setLookOpen(null) : showLook(() => b))} />
+      )}
+      {/* Draft or live: whether its trigger starts runs ("On/Off" said less than this). */}
+      <label
+        className={`on-off${record.active ? " on" : ""}`}
+        title={record.active ? "Live: its trigger starts runs. Click to make it a draft" : "Draft: nothing starts it but Test. Click to make it live"}
+      >
         <span className="switch small">
-          <input type="checkbox" checked={record.active} onChange={toggle} aria-label={record.active ? "Turn off" : "Turn on"} />
+          <input type="checkbox" checked={record.active} onChange={toggle} aria-label={record.active ? "Make it a draft" : "Make it live"} />
           <span />
         </span>
-        {record.active ? "On" : "Off"}
+        {record.active ? "Live" : "Draft"}
       </label>
-      <Promote name={record.definition.name} dirty={dirty} /> {/* developer CI/CD */}
+      <Promote name={record.definition.name} dirty={dirty} onOpen={() => look.length > 0 && showLook(() => lookButton.current)} /> {/* developer CI/CD */}
       <button className="save" onClick={save} disabled={!dirty}>
         Save
+      </button>
+      <button className="icon-only" aria-label="The workflow as a PDF" title="The workflow as a document: save it as a PDF" onClick={() => setDocumenting(true)}>
+        <Sym name="document" />
       </button>
       {deleting ? (
         <span className="confirm">
@@ -182,7 +239,7 @@ export function Editor(props: {
           </button>
         </span>
       ) : (
-        <button className="icon-only" aria-label="Delete the workflow" title="Delete the workflow" onClick={() => setDeleting(true)}>
+        <button className="icon-only danger-quiet" aria-label="Delete the workflow" title="Delete the workflow" onClick={() => setDeleting(true)}>
           <Mark d={VIEW_MARKS.trash} />
         </button>
       )}
@@ -191,8 +248,11 @@ export function Editor(props: {
 
   return (
     <main className="page editor">
+      {documenting && definition && (
+        <WorkflowDocument of={{ definition, active: record.active, version: record.version, updated: record.updated, dirty }} onClose={() => setDocumenting(false)} />
+      )}
       <div className="editor-head">
-        <label className="title-wrap" title="Rename the workflow">
+        <label className="title-wrap" title="Rename the workflow" data-name={definition.name}>
           <input
             className="title"
             aria-label="Workflow name"
@@ -232,20 +292,19 @@ export function Editor(props: {
             </button>
           ))}
         </nav>
-        {tab === "build" && <TryBar id={record.id} definition={definition} active={record.active} onRun={setRun} input={sample} setInput={setSample} />}
+        {tab === "build" && <TryBar id={record.id} definition={definition} onRun={tried} />}
         {actions}
       </div>
-      {record.look && record.look.length > 0 && (
-        <details className="look-first">
-          <summary>
-            {record.look.length === 1 ? "1 thing" : `${record.look.length} things`} to look at before it goes live
-          </summary>
-          <ul>
-            {record.look.map((w) => (
-              <li key={`${w.code}:${w.step ?? ""}`}>{w.text}</li>
-            ))}
-          </ul>
-        </details>
+      {lookOpen && (look.length > 0 || lookedAt.length > 0) && (
+        <LookList
+          key={lookOpen.n}
+          look={look}
+          setAside={lookedAt.length}
+          anchor={lookOpen.from}
+          onClose={() => setLookOpen(null)}
+          onIgnore={(w) => edit({ ...definition, looked_at: [...lookedAt, lookKey(w)] })}
+          onShowAgain={() => edit({ ...definition, looked_at: undefined })}
+        />
       )}
       {message && <p className={message.kind === "error" ? "error banner" : "ok banner"}>{message.text}</p>}
       {tab === "build" && (
@@ -256,11 +315,18 @@ export function Editor(props: {
             selection={selection}
             onSelect={setSelection}
             onAdd={(at) => setAdding(at)}
+            onNote={setNoting}
           />
+          <NoteButtons onOpen={setNoting} hasSteps={taken.size > 0} />
+          {noting && (
+            <NoteWindow opened={noting} definition={definition} stepNames={[...taken]} onChange={edit} onClose={() => setNoting(null)} />
+          )}
           {selection?.kind === "trigger" && (
             <Popup label="Starts when" title={<h3>Starts when</h3>} onClose={() => setSelection(null)} footer={windowFoot}>
               <CredentialsContext.Provider value={credentials}>
-                <TriggerSettings definition={definition} record={record} onChange={edit} />
+                <CredentialsReload.Provider value={reloadCredentials}>
+                  <TriggerSettings definition={definition} record={record} onChange={edit} />
+                </CredentialsReload.Provider>
               </CredentialsContext.Provider>
             </Popup>
           )}
@@ -268,19 +334,20 @@ export function Editor(props: {
             <Popup
               label={selected.name ?? "A step"}
               wide
-              className="with-input"
+              expandable
+              className={`with-input${panes.input ? "" : " no-input"}${panes.output ? "" : " no-output"}`}
               footer={windowFoot}
               title={<h3>{selected.name ?? "A step"}</h3>}
               onClose={() => setSelection(null)}
             >
-              <InputPane definition={definition} at={selection.at} step={selected} sample={sample} setSample={setSample} run={run} box={box} />
+              {panes.input && <InputPane definition={definition} at={selection.at} step={selected} input={given} run={run} box={box} />}
               <div
                 className="popup-settings"
                 onFocusCapture={(e) => {
                   if (writable(e.target)) box.current = e.target;
                 }}
               >
-                <CredentialsContext.Provider value={credentials}>
+                <StepWindowContext credentials={credentials} reload={reloadCredentials}>
                   <StepCard
                     key={JSON.stringify(selection.at)}
                     step={selected}
@@ -290,26 +357,54 @@ export function Editor(props: {
                       setSteps(removeAt(steps, selection.at));
                       setSelection(null);
                     }}
+                    // Moved within its own list, the window stays on it; at an end of the list nothing changes.
                     onUp={() => {
+                      if (placeOf(steps, selection.at).earlier === null) return;
                       setSteps(moveAt(steps, selection.at, -1));
-                      if (selection.at.index > 0) setSelection({ kind: "step", at: { ...selection.at, index: selection.at.index - 1 } });
+                      setSelection({ kind: "step", at: { ...selection.at, index: selection.at.index - 1 } });
                     }}
                     onDown={() => {
-                      const next = moveAt(steps, selection.at, 1);
-                      setSteps(next);
-                      if (stepAt(next, { ...selection.at, index: selection.at.index + 1 }) === selected)
-                        setSelection({ kind: "step", at: { ...selection.at, index: selection.at.index + 1 } });
+                      if (placeOf(steps, selection.at).later === null) return;
+                      setSteps(moveAt(steps, selection.at, 1));
+                      setSelection({ kind: "step", at: { ...selection.at, index: selection.at.index + 1 } });
                     }}
+                    nav={navigation(steps, selection.at, (at) => setSelection({ kind: "step", at }))}
+                    place={placeOf(steps, selection.at)}
+                    tools={
+                      <StepTools
+                        step={selected}
+                        onChange={(s) => setSteps(replaceAt(steps, selection.at, s))}
+                        onDuplicate={() => {
+                          const at = { ...selection.at, index: selection.at.index + 1 };
+                          setSteps(insertAt(steps, at, duplicate(selected, taken)));
+                          setSelection({ kind: "step", at });
+                        }}
+                        asText={asText}
+                        onText={setAsText}
+                      />
+                    }
+                    instead={asText && <StepText step={selected} taken={taken} onChange={(s) => setSteps(replaceAt(steps, selection.at, s))} onDone={() => setAsText(false)} />}
                   />
-                </CredentialsContext.Provider>
+                </StepWindowContext>
+                <PaneHandle side="input" shown={panes.input} onToggle={() => showPanes({ ...panes, input: !panes.input })} />
+                <PaneHandle side="output" shown={panes.output} onToggle={() => showPanes({ ...panes, output: !panes.output })} />
               </div>
-              <section className="popup-output">
+              {panes.output && <section className="popup-output">
                 <div className="output-head">
-                  <h4>Output</h4>
-                  <TryHere id={record.id} definition={definition} input={sample} onRun={setRun} />
+                  <h4 className="pane-tag">Output</h4>
+                  <TryHere id={record.id} definition={definition} onRun={tried} />
                 </div>
-                <StepOutput run={run} name={selected.name} />
-              </section>
+                <StepOutput run={run} name={selected.name} steps={steps} at={selection.at} onOpen={(at) => setSelection({ kind: "step", at })} />
+                <StepWindowContext credentials={credentials} reload={reloadCredentials}>
+                  <StepOutputMore
+                    id={record.id}
+                    step={selected}
+                    run={run}
+                    credentials={credentials}
+                    onShow={setRun}
+                  />
+                </StepWindowContext>
+              </section>}
             </Popup>
           )}
           {adding && (
@@ -329,6 +424,15 @@ export function Editor(props: {
         <div className="tab-body">
           {tab === "history" && <History id={record.id} />}
           {tab === "aside" && <Aside id={record.id} />}
+          {tab === "uses" && (
+            <UsesView
+              id={record.id}
+              onOpen={(id) => {
+                history.pushState(null, "", `/workflows/${id}`);
+                dispatchEvent(new PopStateEvent("popstate"));
+              }}
+            />
+          )}
           {tab === "versions" && (
             <Versions
               id={record.id}
@@ -336,11 +440,29 @@ export function Editor(props: {
                 edit(d);
                 setTab("build");
               }}
+              onRestored={() =>
+                api.workflow(record.id).then((r) => {
+                  setRecord(r);
+                  setDefinition(r.definition);
+                  setDirty(false);
+                })
+              }
             />
           )}
         </div>
       )}
     </main>
+  );
+}
+
+/** A step's settings in its window: the workspace's credentials for its pickers, and its boxes showing formulas as chips. */
+function StepWindowContext(props: { credentials: CredentialSummary[]; reload: () => Promise<void>; children: ReactNode }) {
+  return (
+    <InStepWindow.Provider value={true}>
+      <CredentialsContext.Provider value={props.credentials}>
+        <CredentialsReload.Provider value={props.reload}>{props.children}</CredentialsReload.Provider>
+      </CredentialsContext.Provider>
+    </InStepWindow.Provider>
   );
 }
 
@@ -350,6 +472,7 @@ const VIEWS: { tab: Tab; label: string }[] = [
   { tab: "history", label: "Runs" },
   { tab: "aside", label: "CatchErr" },
   { tab: "versions", label: "Versions" },
+  { tab: "uses", label: "Uses" },
 ];
 
 const VIEW_MARKS: Record<Tab | "rename" | "trash", string> = {
@@ -357,6 +480,7 @@ const VIEW_MARKS: Record<Tab | "rename" | "trash", string> = {
   history: "M3 12h4l3-8 4 16 3-8h4",
   aside: "M12 3 2 20h20zM12 9v5M12 17h.01",
   versions: "M3 12a9 9 0 1 0 3-6.7L3 8M3 3v5h5M12 8v4l3 2",
+  uses: "M6 6h4v4H6zM14 14h4v4h-4zM14 6h4v4h-4zM10 8h4M16 10v4",
   rename: "M4 20h4L19 9l-4-4L4 16zM14 6l4 4",
   trash: "M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3",
 };
@@ -373,133 +497,71 @@ function Mark({ d }: { d: string }) {
 const MARKS = {
   test: "M7 5v14l11-7z",
   preview: "M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12zM12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6z",
-  sample: "M8 4H7a2 2 0 0 0-2 2v4l-2 2 2 2v4a2 2 0 0 0 2 2h1M16 4h1a2 2 0 0 1 2 2v4l2 2-2 2v4a2 2 0 0 1-2 2h-1",
-  more: "M5 12h.01M12 12h.01M19 12h.01",
 };
 
+/** What came of a preview or a run made here: the run, and what the trigger really gave it. */
+type Tried = { run: Run; input: unknown; trigger?: Record<string, unknown> } | null;
+
 /**
- * Trying the workflow, in the header beside its views: Test (sends nothing) and Preview (does what only reads) on a sample
- * input kept in its own window; the last real record previewed, or a real run, under more. What came of it is one
- * line under the bar; each step's own output is in its window.
+ * Preview and Run: the workflow as it is being edited, on what its trigger really gives - the newest item, for a
+ * trigger that checks an app. Preview shows each change and makes none; Run makes them. The same two for every
+ * workflow, whatever its trigger and steps: what to read and change is the steps' own, never a button here.
  */
-/** Test or Preview from a step's own window: the whole workflow on the sample input, this step's output shown. */
-function TryHere(props: { id: string; definition: Definition; input: unknown; onRun: (run: Run | null) => void }) {
-  const [busy, setBusy] = useState<"" | "test" | "preview">("");
-  const [trouble, setTrouble] = useState("");
-  const go = async (how: "test" | "preview") => {
+function useTry(id: string, definition: Definition, onRun: (tried: Tried) => void) {
+  const [busy, setBusy] = useState<"" | "preview" | "run">("");
+  const [note, setNote] = useState<{ kind: "ok" | "error" | "failed"; text: string } | null>(null);
+  const go = async (how: "preview" | "run") => {
     setBusy(how);
-    setTrouble("");
+    setNote(null);
     try {
-      props.onRun(how === "test" ? await api.test(props.id, props.definition, props.input) : (await api.preview(props.id, props.definition, props.input, false)).run);
+      const tried = how === "run" ? await api.run(id, definition) : await api.preview(id, definition);
+      onRun(tried);
+      const run = tried.run;
+      const what = run.status === "done" ? "It ran through" : run.status === "skipped" ? "It stopped at a condition" : `It failed at ${run.steps.at(-1)?.name ?? "a step"}`;
+      const made = how === "run" ? ", its changes made" : ", nothing changed";
+      setNote({ kind: run.status === "failed" ? "failed" : "ok", text: `${what}${made}, in ${run.ms} ms. Click a step to see its output.` });
     } catch (e) {
-      setTrouble(e instanceof Error ? e.message : "cannot run it");
+      onRun(null);
+      setNote({ kind: "error", text: e instanceof Error ? e.message : `cannot ${how} it` });
     } finally {
       setBusy("");
     }
   };
+  return { busy, note, setNote, go };
+}
+
+function TryButtons(props: { busy: "" | "preview" | "run"; go: (how: "preview" | "run") => void }) {
+  return (
+    <>
+      <button className="try-test" disabled={!!props.busy} onClick={() => props.go("preview")} title="On what the trigger really gives: reads for real, shows each change and makes none">
+        <Mark d={MARKS.preview} />
+        {props.busy === "preview" ? "Previewing…" : "Preview"}
+      </button>
+      <button className="try-quiet" disabled={!!props.busy} onClick={() => props.go("run")} title="On what the trigger really gives, for real: its changes are made">
+        <Mark d={MARKS.test} />
+        {props.busy === "run" ? "Running…" : "Run"}
+      </button>
+    </>
+  );
+}
+
+/** Preview or Run from a step's own window: the whole workflow, this step's output shown. */
+function TryHere(props: { id: string; definition: Definition; onRun: (tried: Tried) => void }) {
+  const { busy, note, go } = useTry(props.id, props.definition, props.onRun);
   return (
     <span className="try-here">
-      <button className="try-test" disabled={!!busy} onClick={() => go("test")} title="Run on the sample input; nothing is sent">
-        <Mark d={MARKS.test} />
-        {busy === "test" ? "Testing…" : "Test"}
-      </button>
-      <button className="quiet" disabled={!!busy} onClick={() => go("preview")} title="Reads for real, only shows what it would write">
-        <Mark d={MARKS.preview} />
-        {busy === "preview" ? "Previewing…" : "Preview"}
-      </button>
-      {trouble && <span className="error">{trouble}</span>}
+      <TryButtons busy={busy} go={go} />
+      {note?.kind === "error" && <span className="error">{note.text}</span>}
     </span>
   );
 }
 
-function TryBar(props: {
-  id: string;
-  definition: Definition;
-  active: boolean;
-  onRun: (run: Run | null) => void;
-  input: unknown;
-  setInput: (v: unknown) => void;
-}) {
-  const { input, setInput } = props;
-  const [editing, setEditing] = useState(false);
-  const [menu, setMenu] = useState(false);
-  const [busy, setBusy] = useState(false);
-  const [note, setNote] = useState<{ kind: "ok" | "error" | "failed"; text: string } | null>(null);
-  // Whether there is a real record to preview: asked each time the menu opens.
-  const [real, setReal] = useState<boolean | null>(null);
-  useEffect(() => {
-    if (!menu) return;
-    api
-      .runs(props.id)
-      .then((r) => setReal(r.length > 0))
-      .catch(() => setReal(null));
-    const away = (e: MouseEvent) => !(e.target as HTMLElement).closest(".try-more") && setMenu(false);
-    addEventListener("mousedown", away);
-    return () => removeEventListener("mousedown", away);
-  }, [menu]);
-  const said = (run: Run) => {
-    props.onRun(run);
-    const what = run.status === "done" ? "It ran through" : run.status === "skipped" ? "It stopped at a condition" : `It failed at ${run.steps.at(-1)?.name ?? "a step"}`;
-    setNote({ kind: run.status === "failed" ? "failed" : "ok", text: `${what} in ${run.ms} ms. Click a step to see its output.` });
-  };
-  const attempt = async (work: () => Promise<void>, failing: string) => {
-    setMenu(false);
-    setBusy(true);
-    setNote(null);
-    try {
-      await work();
-    } catch (e) {
-      props.onRun(null);
-      setNote({ kind: "error", text: e instanceof Error ? e.message : failing });
-    } finally {
-      setBusy(false);
-    }
-  };
-  const test = () => attempt(async () => said(await api.test(props.id, props.definition, input)), "cannot test it");
-  const preview = (fromLast: boolean) =>
-    attempt(async () => {
-      const shown = await api.preview(props.id, props.definition, input, fromLast);
-      if (fromLast) setInput(shown.input);
-      said(shown.run);
-    }, "cannot preview it");
-  const runNow = () =>
-    attempt(async () => {
-      await api.runNow(props.id, input);
-      setNote({ kind: "ok", text: "Queued for a real run: see Runs." });
-    }, "cannot run it");
+export function TryBar(props: { id: string; definition: Definition; onRun: (tried: Tried) => void }) {
+  const { busy, note, setNote, go } = useTry(props.id, props.definition, props.onRun);
   return (
     <div className="try">
       <div className="try-bar" role="toolbar" aria-label="Try it">
-        <button className="try-test" onClick={test} disabled={busy} title="Runs on the sample input and sends nothing">
-          <Mark d={MARKS.test} />
-          Test
-        </button>
-        <button className="try-quiet" onClick={() => preview(false)} disabled={busy} title="Reads for real - AI answers, GETs, lookups - and only shows what it would write">
-          <Mark d={MARKS.preview} />
-          Preview
-        </button>
-        <span className="try-split" aria-hidden="true" />
-        <button className="try-quiet" onClick={() => setEditing(true)} title="The record a test or a preview runs on">
-          <Mark d={MARKS.sample} />
-          Sample input
-        </button>
-        <span className="try-more">
-          <button className="try-icon" aria-label="More ways to try it" aria-expanded={menu} title="More" onClick={() => setMenu(!menu)}>
-            <Mark d={MARKS.more} />
-          </button>
-          {menu && (
-            <div className="try-menu" role="menu">
-              <button role="menuitem" onClick={() => preview(true)} disabled={real === false}>
-                <strong>Preview the last record</strong>
-                <span>{real === false ? "No real record yet: it has not run" : "The most recent real record, previewed"}</span>
-              </button>
-              <button role="menuitem" onClick={runNow} disabled={!props.active}>
-                <strong>Run for real</strong>
-                <span>{props.active ? "The sample input, run as a real record" : "Turn the workflow on first"}</span>
-              </button>
-            </div>
-          )}
-        </span>
+        <TryButtons busy={busy} go={go} />
       </div>
       {busy && <p className="try-note">Working…</p>}
       {note && (
@@ -509,12 +571,6 @@ function TryBar(props: {
             ×
           </button>
         </p>
-      )}
-      {editing && (
-        <Popup label="Sample input" title={<h3>Sample input</h3>} onClose={() => setEditing(false)}>
-          <JsonField label="Sample input" value={input} onChange={setInput} />
-          <p className="hint">The record a test or a preview runs on, as JSON, kept with the workflow when it is saved. Preview the last record takes a real one instead.</p>
-        </Popup>
       )}
     </div>
   );
@@ -533,7 +589,7 @@ export function RunData({ data }: { data: Record<string, string> }) {
   );
 }
 
-export function RunView({ run }: { run: Run }) {
+export function RunView({ run, workflow }: { run: Run; workflow?: string }) {
   return (
     <div className="run">
       <p>
@@ -547,6 +603,13 @@ export function RunView({ run }: { run: Run }) {
           </span>
         )}
       </p>
+      {run.goal && (
+        <p className="run-goal">
+          <GoalLine goal={run.goal} />
+        </p>
+      )}
+      <CostLine cost={run.cost} />
+      {workflow && <RunReplay workflow={workflow} run={run} />}
       {run.hidden && <p className="hint">This workflow hides its runs&apos; values: its steps, how they ended and how long they took are shown, never what they read or gave.</p>}
       {run.kept === "steps" && <p className="hint">Only its steps were kept: how each ended and how long it took. The workflow&apos;s settings keep no values of such runs.</p>}
       <FilesIn value={run.event} label="Files it was given" /> {/* files */}
@@ -610,7 +673,7 @@ function History({ id }: { id: string }) {
       </thead>
       <tbody>
         {runs.map((r) => (
-          <RunRow key={r.run} run={r} open={open === r.run} onToggle={() => setOpen(open === r.run ? null : r.run ?? null)} />
+          <RunRow key={r.run} run={r} workflow={id} open={open === r.run} onToggle={() => setOpen(open === r.run ? null : r.run ?? null)} />
         ))}
       </tbody>
     </table>
@@ -618,7 +681,7 @@ function History({ id }: { id: string }) {
   );
 }
 
-function RunRow(props: { run: Run; open: boolean; onToggle: () => void }) {
+function RunRow(props: { run: Run; workflow: string; open: boolean; onToggle: () => void }) {
   const r = props.run;
   return (
     <>
@@ -626,6 +689,7 @@ function RunRow(props: { run: Run; open: boolean; onToggle: () => void }) {
         <td>{when(r.at)}</td>
         <td>
           <span className={`status ${r.status}`}>{r.status}</span> {r.error && <span className="hint">{r.error}</span>}
+          {!r.error && <GoalLine goal={r.goal} />}
         </td>
         <td>{String(r.trigger?.trigger ?? "")}</td>
         <td>{r.ms} ms</td>
@@ -633,7 +697,7 @@ function RunRow(props: { run: Run; open: boolean; onToggle: () => void }) {
       {props.open && (
         <tr>
           <td colSpan={4}>
-            <RunView run={r} />
+            <RunView run={r} workflow={props.workflow} />
           </td>
         </tr>
       )}
@@ -649,9 +713,9 @@ function Aside({ id }: { id: string }) {
     load();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [id]);
-  const again = async () => {
-    const { queued } = await api.runFailed(id);
-    setNote(`${queued} queued to run again: see Runs.`);
+  const again = async (from: "failed_step" | "start") => {
+    const { queued } = await api.runFailed(id, from);
+    setNote(`${queued} queued to run again${from === "start" ? " from the start" : " from the step each failed at"}: see Runs.`);
     load();
   };
   if (!events) return <p className="hint">{note}</p>;
@@ -659,14 +723,18 @@ function Aside({ id }: { id: string }) {
     <div>
       <p className="hint">
         CatchErr holds each record whose run failed, with the reason. Fix the cause - the workflow, or what it calls - then
-        run them again.
+        run them again. Run again goes on from the step each run failed at: the steps that had ended are not done twice.
+        From the start runs every step again.
       </p>
       {note && <p className="ok">{note}</p>}
       {events.length === 0 ? (
         <div className="empty">Nothing in CatchErr: no run has failed.</div>
       ) : (
         <>
-          <button onClick={again}>Run all {events.length} again</button>
+          <button onClick={() => again("failed_step")}>Run all {events.length} again</button>{" "}
+          <button className="link" onClick={() => again("start")}>
+            Run all {events.length} again from the start
+          </button>
           <ul className="aside">
             {events.map((e, i) => (
               <li key={i}>
@@ -685,7 +753,8 @@ type AiShown = {
   text?: string;
   model?: string;
   finish_reason?: string;
-  transcript?: { role: string; content: string }[];
+  /** An agent's remembered turns are as its model was given them: a turn of tool calls has no content. */
+  transcript?: { role: string; content?: string | null; remembered?: boolean; tool_calls?: { function?: { name?: string; arguments?: string } }[] }[];
   usage?: { prompt_tokens?: number | null; completion_tokens?: number | null; total_tokens?: number | null };
   metrics?: { latency_ms?: number; tokens_per_second?: number | null; ignored_settings?: string[] };
   json?: unknown;
@@ -696,6 +765,11 @@ export function isAi(step: StepRun) {
   return ai && Array.isArray((step.result as AiShown | null)?.transcript);
 }
 
+/** A tool call as a remembered turn holds it: its name and its arguments, as a turn of this run shows one. */
+function calledAs(c: { function?: { name?: string; arguments?: string } }): string {
+  return `${c.function?.name ?? "a tool"}(${c.function?.arguments ?? ""})`;
+}
+
 /** An AI step's result: its transcript as a conversation, and what it cost. */
 export function AiResult({ step }: { step: StepRun }) {
   const r = step.result as AiShown;
@@ -703,9 +777,12 @@ export function AiResult({ step }: { step: StepRun }) {
     <div className="ai">
       <ol className="transcript">
         {(r.transcript ?? []).map((m, i) => (
-          <li key={i} className={`said ${m.role}`}>
-            <span className="who">{m.role}</span>
-            <span className="what">{m.content}</span>
+          <li key={i} className={`said ${m.role}${m.remembered ? " remembered" : ""}`}>
+            <span className="who">
+              {m.role}
+              {m.remembered && <span className="hint"> remembered</span>}
+            </span>
+            <span className="what">{m.content ?? (m.tool_calls ?? []).map(calledAs).join("\n")}</span>
           </li>
         ))}
       </ol>
@@ -751,6 +828,8 @@ function MetricsView({ id }: { id: string }) {
         <strong>{m.tokens.total_tokens}</strong>
         <span>AI tokens</span>
       </div>
+      <GoalStat goal={m.goal} />
+      <CostStat cost={m.cost} />
       <table className="steps-metrics">
         <thead>
           <tr>
@@ -775,40 +854,3 @@ function MetricsView({ id }: { id: string }) {
   );
 }
 
-function Versions(props: { id: string; onOpen: (d: Definition) => void }) {
-  const [versions, setVersions] = useState<VersionRecord[] | null>(null);
-  useEffect(() => {
-    api.versions(props.id).then(setVersions).catch(() => undefined);
-  }, [props.id]);
-  if (!versions) return null;
-  return (
-    <table className="list">
-      <thead>
-        <tr>
-          <th>Version</th>
-          <th>Saved</th>
-          <th>From</th>
-          <th>Steps</th>
-          <th />
-        </tr>
-      </thead>
-      <tbody>
-        {versions.map((v) => (
-          <tr key={v.number}>
-            <td>{v.number}</td>
-            <td>{new Date(v.created * 1000).toLocaleString()}</td>
-            <td>
-              <SourceOf source={v.source} /> {/* developer CI/CD */}
-            </td>
-            <td>{v.definition?.steps?.length ?? 0}</td>
-            <td className="actions">
-              <button className="quiet" onClick={() => props.onOpen(v.definition)}>
-                Open in the editor
-              </button>
-            </td>
-          </tr>
-        ))}
-      </tbody>
-    </table>
-  );
-}

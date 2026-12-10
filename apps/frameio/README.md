@@ -15,10 +15,11 @@ descriptions are our own words.
 ## Signing in
 
 - **Sign in with Adobe (Frame.io)**: for accounts administered in the Adobe Admin Console, or Frame.io accounts that
-  switched to Adobe sign-in. Each install makes an **OAuth Web App** credential in the
-  [Adobe Developer Console](https://developer.adobe.com/console) with the Frame.io API, OpenDuct's redirect address,
-  and the scopes `openid email profile offline_access additional_info.roles`. Your first account's id is kept when
-  you sign in; actions take another account's id when given.
+  switched to Adobe sign-in. Whoever adds the credential makes an **OAuth Web App** credential in the
+  [Adobe Developer Console](https://developer.adobe.com/console) with the Frame.io API, the redirect address shown in
+  the credential's form, and the scopes `openid email profile offline_access additional_info.roles`, and types its
+  client ID and secret into the credential. Your first account's id is kept when you sign in; actions take another
+  account's id when given.
 - **A server-to-server credential**: an OAuth Server-to-Server credential of the Adobe Developer Console (Admin
   Console accounts only), with the account's id; it acts as a service account.
 - **A legacy developer token**: for accounts not yet on Adobe sign-in (developer.frame.io → Tokens), with the

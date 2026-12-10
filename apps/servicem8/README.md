@@ -16,8 +16,8 @@ our own words.
 
 - **An API key** (for your own account): in ServiceM8, **Settings** → **API Keys**. No developer account is needed.
 - **Sign in with ServiceM8** (OAuth 2.0): register as a ServiceM8 development partner, add an add-on under
-  **Developer**, and give its App ID and App Secret to this install with the callback address shown under
-  **Settings → App sign-ins**. It asks for `read_jobs`, `create_jobs`, `manage_jobs`, `read_job_materials`,
+  **Developer**, with the callback address shown in the credential's form as its redirect address, and type its App ID
+  and App Secret into the credential. It asks for `read_jobs`, `create_jobs`, `manage_jobs`, `read_job_materials`,
   `read_job_contacts`, `read_customers` and `publish_job_notes`.
 
 ## Actions

@@ -3,17 +3,21 @@
 
 //! Starting a script's process - `openduct __script` for JavaScript, `openduct-python` for Python - with no
 //! environment (a key in it would be the script's to read), `/` as its directory, only its input and output open,
-//! and stopped when it runs past its time.
+//! and stopped when it runs past its time. An installation may give each process less (or more) memory than the 1 GiB
+//! it has unless said, and run only so many at once: the others wait their turn, in the order they came, and a
+//! script's time starts when it does.
 
 use std::path::PathBuf;
 use std::process::Stdio;
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::Value as Json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
+use tokio::sync::Semaphore;
 
-use crate::{Answer, CHILD_ARG, Failure, MAX_ANSWER, MAX_CODE, Script};
+use crate::{Answer, CHILD_ARG, Failure, MAX_ANSWER, MAX_CODE, MEMORY, MEMORY_MIB, Script};
 
 /// The time a script's process has to start, beyond the script's own.
 const START: Duration = Duration::from_secs(3);
@@ -28,6 +32,10 @@ pub struct Isolated {
     program: PathBuf,
     /// What runs Python.
     python: PathBuf,
+    /// The memory each script's process may take, in bytes.
+    memory: u64,
+    /// Turns to run, when only so many scripts run at once; `None`: no limit.
+    turns: Option<Arc<Semaphore>>,
 }
 
 fn seconds(time: Duration) -> String {
@@ -41,6 +49,8 @@ impl Isolated {
         Self {
             python: program.clone(),
             program,
+            memory: MEMORY,
+            turns: None,
         }
     }
 
@@ -50,7 +60,40 @@ impl Isolated {
             .map_err(|e| format!("cannot find this program, to run scripts with: {e}"))?;
         let python = std::env::var_os("OPENDUCT_PYTHON_PROGRAM")
             .map_or_else(|| program.with_file_name(PYTHON_PROGRAM), PathBuf::from);
-        Ok(Self { program, python })
+        Ok(Self {
+            program,
+            python,
+            memory: MEMORY,
+            turns: None,
+        })
+    }
+
+    /// Each script's process may take at most `mib` MiB of memory: one of [`MEMORY_MIB`], or the scripts are refused
+    /// with why.
+    pub fn with_memory_mib(mut self, mib: u64) -> Result<Self, String> {
+        if !MEMORY_MIB.contains(&mib) {
+            return Err(format!(
+                "a script's memory is {} to {} MiB, not {mib}",
+                MEMORY_MIB.start(),
+                MEMORY_MIB.end()
+            ));
+        }
+        self.memory = mib * 1024 * 1024;
+        Ok(self)
+    }
+
+    /// At most `at_once` scripts run at the same time (at least one); more wait their turn, in the order they came,
+    /// and none is refused for waiting.
+    #[must_use]
+    pub fn with_at_once(mut self, at_once: usize) -> Self {
+        self.turns = Some(Arc::new(Semaphore::new(at_once.max(1))));
+        self
+    }
+
+    /// The memory each script's process may take, in bytes.
+    #[must_use]
+    pub const fn memory(&self) -> u64 {
+        self.memory
     }
 
     /// Runs `script` in a process of its own.
@@ -73,6 +116,16 @@ impl Isolated {
                 Command::new(&self.python)
             }
         };
+        // Its turn first, when only so many run at once: its time starts once it has one.
+        let _turn = match &self.turns {
+            Some(turns) => Some(
+                Arc::clone(turns)
+                    .acquire_owned()
+                    .await
+                    .map_err(|_| Failure::new("scripts are no longer run here"))?,
+            ),
+            None => None,
+        };
         let mut child = command
             .arg(CHILD_ARG)
             .env_clear()
@@ -86,7 +139,11 @@ impl Isolated {
         let (Some(mut input), Some(output)) = (child.stdin.take(), child.stdout.take()) else {
             return Err(Failure::new("cannot talk to the script's process"));
         };
-        let request = script.to_json().to_string();
+        let mut request = script.to_json();
+        if let Some(fields) = request.as_object_mut() {
+            fields.insert("memory".to_owned(), Json::from(self.memory));
+        }
+        let request = request.to_string();
         let exchange = async {
             let writing = async {
                 // A process that stopped early reads nothing: what it says (or that it said nothing) is the answer.

@@ -61,12 +61,14 @@ looking the secrets up, so it can run where they are not present.
 In the studio, a pipeline's connectors reach only the internet unless OpenDuct is started with
 `--allow-private-network`: an address on this machine's network - localhost, the private ranges, link-local (a
 cloud's metadata service among them) - is refused, with that flag named, whether a setting gives the address, a name
-resolves to it, or a redirect leads to it. So no workspace's pipeline can read what sits beside the server. Turn it on
-when your databases, brokers or devices are on that network, as a self-hosted install's often are (the Compose setup
-does). On the command line (`openduct pipeline run`), run by whoever runs the machine, every address is reachable.
+resolves to it, or a redirect leads to it. So no workspace's pipeline can read what sits beside the server. Turn it
+on when your databases, brokers or devices are on that network, as a self-hosted install's often are (the Compose
+setup does). The same flag lets a studio pipeline open a device on the server's own machine: a serial port or a CAN
+interface. On the command line (`openduct pipeline run`), run by whoever runs the machine, every address is
+reachable and every device may be opened.
 
-Web-based connectors are checked at every connection; the others (databases, MQTT, Modbus, OPC UA, Kafka) have their
-hosts checked as the pipeline starts.
+Web-based connectors are checked at every connection; the others (databases, MQTT, Modbus, OPC UA, BACnet, ROS 2, Kafka)
+have their hosts checked as the pipeline starts.
 
 ## Delivery
 
@@ -90,9 +92,13 @@ Each has a page of its own, with its settings, an example and what it writes.
 |---|---|---|---|
 | [`http`](connectors/http.md) | an HTTP API, asked again and again | yes |  |
 | [`webhook`](connectors/webhook.md) | calls another system makes to OpenDuct | yes |  |
-| [`mqtt`](connectors/mqtt.md) | an MQTT broker's topics | yes | yes |
-| [`modbus`](connectors/modbus.md) | registers of a Modbus device | yes |  |
+| [`mqtt`](connectors/mqtt.md) | an MQTT broker's topics (MQTT 3.1.1 or 5) | yes | yes |
+| [`modbus`](connectors/modbus.md) | registers of a Modbus device, over TCP or a serial line (RTU) | yes |  |
 | [`opcua`](connectors/opcua.md) | nodes of an OPC UA server | yes |  |
+| [`bacnet`](connectors/bacnet.md) | properties of a BACnet/IP device | yes | yes |
+| [`serial`](connectors/serial.md) | a device on a serial line (RS-232, RS-485) | yes | yes |
+| [`can`](connectors/can.md) | a CAN bus, through Linux SocketCAN | yes | yes |
+| [`ros2`](connectors/ros2.md) | ROS 2 topics, through rosbridge | yes | yes |
 | [`kafka`](connectors/kafka.md) | another Kafka cluster | yes | yes |
 | [`postgres_cdc`](connectors/postgres_cdc.md) | every change to PostgreSQL tables | yes |  |
 | [`mysql_cdc`](connectors/mysql_cdc.md) | every change to MySQL tables | yes |  |

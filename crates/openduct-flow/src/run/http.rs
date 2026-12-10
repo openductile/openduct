@@ -19,6 +19,22 @@ use crate::http_step::tokens::Renew;
 use crate::http_step::way::{self, Way};
 use crate::model::{Body, Http};
 
+/// The header a request that changes something carries its key in.
+pub(crate) const IDEMPOTENCY_KEY: &str = "Idempotency-Key";
+
+/// `key` added to a request that changes something (a POST or a PATCH; the others are the same done twice), unless
+/// it names one of its own.
+pub(crate) fn with_key(request: &mut HttpRequest, key: &str) {
+    let changes = matches!(request.method.as_str(), "POST" | "PATCH");
+    let named = request
+        .headers
+        .iter()
+        .any(|(n, _)| n.eq_ignore_ascii_case(IDEMPOTENCY_KEY));
+    if changes && !named {
+        request.headers.push((IDEMPOTENCY_KEY.to_owned(), key.to_owned()));
+    }
+}
+
 impl Run<'_> {
     /// An `http` step (called `name`): its answer - every page's, with `pages` - or why it failed. Everything it
     /// sends goes the way it says (its certificate unchecked, through its proxy).
@@ -83,6 +99,10 @@ impl Run<'_> {
         }
         if let Some(pages) = &http.pages {
             return self.pages(name, http, pages, built, env).await;
+        }
+        // The same key each time this step of this run is tried: a service that takes one does a repeat once.
+        if let Some(key) = self.key_for(name) {
+            with_key(&mut built, &key);
         }
         self.pace(name, http).await;
         let answer = self.signed_send(http, built, env).await?;

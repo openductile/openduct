@@ -18,11 +18,11 @@ descriptions are our own words.
 - **A personal access token**: in Azure DevOps, **User settings** → **Personal access tokens** → **New Token**, scope
   **Work Items: Read & write**. Give the organization's name too, as in `dev.azure.com/<organization>`. It is sent
   as HTTP basic with an empty user name, as Azure DevOps asks.
-- **Sign in with Microsoft (Entra ID)**: the install registers an app in Microsoft Entra ID (App registrations → New
-  registration, the studio's callback address as a Web redirect URI), adds the delegated permission
-  **Azure DevOps → vso.work_write**, and enters its client id and secret under **Settings → App sign-ins**. Azure
-  DevOps' own OAuth takes no new apps since April 2025. With this sign-in each step names the `organization`. It works
-  for work and school accounts in the tenant the organization is connected to (not personal Microsoft accounts).
+- **Sign in with Microsoft (Entra ID)**: whoever adds the credential registers an app in Microsoft Entra ID (App
+  registrations → New registration, the callback address shown in the credential's form as a Web redirect URI), adds
+  the delegated permission **Azure DevOps → vso.work_write**, and types its client id and secret into the credential.
+  Azure DevOps' own OAuth takes no new apps since April 2025. With this sign-in each step names the `organization`. It
+  works for work and school accounts in the tenant the organization is connected to (not personal Microsoft accounts).
 - **Webhook token** (only for the trigger, on the token credential): any long random text of your choice; it goes
   after the service hook's address as `?token=...`.
 

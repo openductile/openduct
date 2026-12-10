@@ -2,9 +2,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! An app a person signs in to at the vendor (OAuth 2.0), end to end against a stand-in vendor on this machine: the
-//! admin gives the install's own registration; Connect sends the person to the vendor with PKCE and a sealed state;
-//! the callback trades the code for tokens and keeps them as the workspace's credential; a workflow calls the vendor
-//! with them; a token the vendor no longer takes is refreshed and kept.
+//! credential holds the client of the person's own app at the vendor; Connect keeps it, sealed, and sends the person
+//! to the vendor with PKCE and a sealed state; the callback trades the code for tokens with that client and keeps
+//! them beside it; a workflow calls the vendor with them; a token the vendor no longer takes is refreshed with the
+//! same client and kept.
 
 // A test file: a failed step should stop the test where it failed.
 #![allow(
@@ -115,7 +116,7 @@ fn vendor(state: Arc<Mutex<Vendor>>) -> String {
                             .map(str::to_owned)
                     })
                     .unwrap_or_default();
-                // What the install's registration holds beside its client comes on every call.
+                // What the credential holds beside its client (a partner token) comes on every call.
                 let partner = head
                     .lines()
                     .find_map(|l| {
@@ -185,7 +186,7 @@ fn an_app_signed_in_at_its_vendor_is_connected_used_and_refreshed() {
     )
     .unwrap();
     // A service each customer runs at an address of their own: the credential names the address and holds the
-    // client registered there.
+    // client registered there, in fields the app names itself.
     std::fs::create_dir_all(apps.path().join("owndesk")).unwrap();
     std::fs::write(
         apps.path().join("owndesk/app.yaml"),
@@ -209,90 +210,100 @@ fn an_app_signed_in_at_its_vendor_is_connected_used_and_refreshed() {
     let studio = running.studio.clone();
     let signed = owner(&studio);
 
-    // Before the install is registered, Connect says what the admin must do.
-    let early = call(
-        &studio,
-        &signed,
-        "POST",
-        "/api/oauth/start",
-        Some(r#"{"sign_in": "fakevendor", "name": "vendor"}"#),
-    );
-    assert_eq!(early.status, 409, "{}", early.body);
-    assert!(
-        early.body["error"].as_str().unwrap().contains("under Settings"),
-        "{}",
-        early.body
-    );
-
-    // The admin registers the install with the vendor; the address to give the vendor is shown.
-    let listed = call(&studio, &signed, "GET", "/api/oauth/apps", None);
-    assert_eq!(listed.status, 200, "{}", listed.body);
-    let callback = format!("http://{studio}/oauth/callback");
-    assert_eq!(listed.body["callback"], callback.as_str());
-    let reg = call(
-        &studio,
-        &signed,
-        "PUT",
-        "/api/oauth/apps/fakevendor",
-        Some(r#"{"client_id": "cid", "client_secret": "csecret", "fields": {"partner_token": "ptok-9"}}"#),
-    );
-    assert_eq!(reg.status, 200, "{}", reg.body);
-    let listed = call(&studio, &signed, "GET", "/api/oauth/apps", None);
-    // One row an app: QuickBooks' live and sandbox sign-ins share its registration.
-    let rows = listed.body["apps"].as_array().unwrap();
-    let quickbooks: Vec<&serde_json::Value> = rows.iter().filter(|a| a["app"] == "quickbooks").collect();
-    assert_eq!(quickbooks.len(), 1, "{rows:?}");
-    assert_eq!(
-        quickbooks[0]["sign_ins"],
-        json!(["quickbooks", "quickbooks_sandbox"])
-    );
-    // Beside the apps OpenDuct comes with that sign in at their vendors: this one, now registered.
-    let shown = listed.body["apps"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|a| a["app"] == "fakevendor")
-        .cloned()
-        .unwrap();
-    assert_eq!(
-        (shown["registered"].clone(), shown["client_id"].clone()),
-        (json!(true), json!("cid"))
-    );
-    assert!(
-        !listed.body.to_string().contains("csecret") && !listed.body.to_string().contains("ptok-9"),
-        "a secret was shown: {}",
-        listed.body
-    );
-    // What else the registration holds is named, and said to be there.
-    assert_eq!(
-        shown["fields"],
-        json!([{ "name": "partner_token", "label": "The partner token", "secret": true, "set": true }])
-    );
+    // The credential's form shows the address the person's app at the vendor lists: with no --studio-url, this
+    // machine's own, on the studio's port. It asks for that app's client, and for what the vendor wants beside it.
     let kinds = call(&studio, &signed, "GET", "/api/credential-kinds", None);
-    let kind = kinds.body["kinds"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|k| k["kind"] == "fakevendor")
-        .cloned()
-        .unwrap();
+    assert_eq!(kinds.status, 200, "{}", kinds.body);
+    let port = studio.rsplit(':').next().unwrap();
+    let callback = format!("http://localhost:{port}/oauth/callback");
+    assert_eq!(kinds.body["callback"], callback.as_str());
+    assert_eq!(kinds.body["callback_needs"], Value::Null);
+    let all = kinds.body["kinds"].as_array().unwrap();
+    let kind = |id: &str| all.iter().find(|k| k["kind"] == id).cloned().unwrap();
+    let vendor_kind = kind("fakevendor");
     assert_eq!(
-        (
-            kind["connect"].clone(),
-            kind["registered"].clone(),
-            kind["fields"].clone()
-        ),
-        (json!(true), json!(true), json!([]))
+        (vendor_kind["connect"].clone(), vendor_kind["service"].clone()),
+        (json!(true), json!("Fake Vendor"))
+    );
+    assert!(vendor_kind.get("registered").is_none(), "{vendor_kind}");
+    assert_eq!(
+        vendor_kind["fields"],
+        json!([
+            { "name": "client_id", "optional": false, "secret": false },
+            { "name": "client_secret", "optional": false, "secret": true },
+            { "name": "partner_token", "optional": true, "secret": true },
+        ])
+    );
+    // QuickBooks' live and sandbox companies: each sign-in through the client its own credential names.
+    for id in ["quickbooks", "quickbooks_sandbox"] {
+        let names: Vec<String> = kind(id)["fields"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| f["name"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(names[..2], ["client_id", "client_secret"], "{id}");
+    }
+
+    // Connect without the client, or half of it: refused, saying what is missing, and nothing kept.
+    let start = |fields: Value| {
+        call(
+            &studio,
+            &signed,
+            "POST",
+            "/api/oauth/start",
+            Some(&json!({ "sign_in": "fakevendor", "name": "vendor", "fields": fields }).to_string()),
+        )
+    };
+    for (fields, missing) in [
+        (json!({}), "client_id:"),
+        (json!({ "partner_token": "ptok-9" }), "client_id:"),
+        (json!({ "client_id": "cid" }), "client_secret:"),
+    ] {
+        let refused = start(fields);
+        assert_eq!(refused.status, 422, "{}", refused.body);
+        let said = refused.body["error"].as_str().unwrap();
+        assert!(said.starts_with(missing), "{said}");
+    }
+    let creds = call(&studio, &signed, "GET", "/api/credentials", None);
+    assert!(
+        !creds.body["credentials"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["name"] == "vendor"),
+        "{}",
+        creds.body
     );
 
-    // Connect: to the vendor, with the install's client id, PKCE, and a state only this studio reads.
-    let started = call(
+    // Connect with a secret the vendor does not know: sent there with the credential's client id; back, the code
+    // traded with its secret, which the vendor refuses.
+    let wrong = start(json!({ "client_id": "cid", "client_secret": "not-it", "partner_token": "ptok-9" }));
+    assert_eq!(wrong.status, 200, "{}", wrong.body);
+    let q = query_of(wrong.body["url"].as_str().unwrap());
+    assert_eq!(q["client_id"], "cid");
+    shared.lock().unwrap().challenge = q["code_challenge"].clone();
+    let state = q["state"]
+        .replace('+', "%2B")
+        .replace('/', "%2F")
+        .replace('=', "%3D")
+        .replace(':', "%3A");
+    let refused = call(
         &studio,
         &signed,
-        "POST",
-        "/api/oauth/start",
-        Some(r#"{"sign_in": "fakevendor", "name": "vendor"}"#),
+        "GET",
+        &format!("/oauth/callback?code=code-1&state={state}"),
+        None,
     );
+    assert!(
+        refused.body["location"].as_str().unwrap().contains("oauth_error"),
+        "{}",
+        refused.body
+    );
+
+    // Connect again with the right secret alone: what was given before is kept, the client id and the partner
+    // token; to the vendor, with the credential's client id, PKCE, and a state only this studio reads.
+    let started = start(json!({ "client_secret": "csecret" }));
     assert_eq!(started.status, 200, "{}", started.body);
     let url = started.body["url"].as_str().unwrap().to_owned();
     assert!(url.starts_with(&format!("http://{at}/authorize?")), "{url}");
@@ -301,6 +312,10 @@ fn an_app_signed_in_at_its_vendor_is_connected_used_and_refreshed() {
     assert_eq!(q["redirect_uri"], callback);
     assert_eq!(q["code_challenge_method"], "S256");
     assert_eq!(q["scope"], "profile orders");
+    assert!(
+        !url.contains("csecret") && !url.contains("ptok-9"),
+        "a secret went to the vendor's page: {url}"
+    );
     shared.lock().unwrap().challenge = q["code_challenge"].clone();
 
     // A state this studio did not seal is refused.
@@ -317,7 +332,36 @@ fn an_app_signed_in_at_its_vendor_is_connected_used_and_refreshed() {
         forged.body
     );
 
-    // Back from the vendor: the code traded, the tokens kept as the workspace's credential.
+    // Back from the vendor's page a browser sends no session cookie (it is SameSite=Strict): the studio's own page
+    // sends the person on at once; still without one the second time, they are told to sign in.
+    let cookieless = call(
+        &studio,
+        &[],
+        "GET",
+        "/oauth/callback?code=code-1&state=v1%3Anot-ours",
+        None,
+    );
+    assert_eq!(cookieless.status, 200, "{}", cookieless.headers);
+    assert!(
+        cookieless.headers.to_lowercase().contains("text/html"),
+        "{}",
+        cookieless.headers
+    );
+    let still = call(
+        &studio,
+        &[],
+        "GET",
+        "/oauth/callback?code=code-1&state=v1%3Anot-ours&again=1",
+        None,
+    );
+    assert_eq!(still.status, 302, "{}", still.headers);
+    assert!(
+        still.body["location"].as_str().unwrap().contains("oauth_error"),
+        "{}",
+        still.body
+    );
+
+    // Back from the vendor: the code traded with the credential's client, the tokens kept beside it.
     let state = q["state"]
         .replace('+', "%2B")
         .replace('/', "%2F")
@@ -341,11 +385,23 @@ fn an_app_signed_in_at_its_vendor_is_connected_used_and_refreshed() {
         .cloned()
         .unwrap();
     assert_eq!(kept["kind"], "fakevendor");
-    assert!(
-        !creds.body.to_string().contains("at-1") && !creds.body.to_string().contains("rt-1"),
-        "{}",
-        creds.body
-    );
+    for field in [
+        "client_id",
+        "client_secret",
+        "partner_token",
+        "access_token",
+        "refresh_token",
+    ] {
+        assert!(
+            kept["fields"].as_array().unwrap().contains(&json!(field)),
+            "{field}: {kept}"
+        );
+    }
+    // No value of any is shown.
+    let listed = creds.body.to_string();
+    for secret in ["at-1", "rt-1", "csecret", "not-it", "ptok-9"] {
+        assert!(!listed.contains(secret), "{secret} was shown: {listed}");
+    }
 
     // A workflow calls the vendor with it.
     let made = call(
@@ -383,17 +439,10 @@ fn an_app_signed_in_at_its_vendor_is_connected_used_and_refreshed() {
     let first = &runs(&studio, &signed, &id)[0];
     assert_eq!(first["status"], "done", "{first}");
     assert_eq!(first["steps"][0]["result"]["token"], "at-1");
-    // The install's partner token went with it, though no credential of the workspace holds it.
+    // The partner token the credential holds went with it.
     assert_eq!(first["steps"][0]["result"]["partner"], "ptok-9");
-    assert!(
-        !kept["fields"]
-            .as_array()
-            .unwrap()
-            .contains(&json!("partner_token")),
-        "{kept}"
-    );
 
-    // The vendor stops taking the token: it is refreshed, kept, and the call made again.
+    // The vendor stops taking the token: it is refreshed with the credential's client, kept, and the call made again.
     shared.lock().unwrap().valid.clear();
     assert_eq!(
         call(
@@ -442,11 +491,13 @@ fn a_service_of_one_s_own(studio: &str, signed: &[String], at: &str, shared: &Ar
         .find(|k| k["kind"] == "owndesk")
         .cloned()
         .unwrap();
-    // It needs no registration of the install's, and asks for its three fields - not for the token's.
+    // Its client is the one registered at its address, named by its own fields: it asks for those three - not for
+    // the token's, and no other client.
     assert_eq!(
-        (kind["connect"].clone(), kind["registered"].clone()),
-        (json!(true), json!(true))
+        (kind["connect"].clone(), kind["service"].clone()),
+        (json!(true), json!("Own Desk"))
     );
+    assert!(kind.get("registered").is_none(), "{kind}");
     let asked: Vec<&str> = kind["fields"]
         .as_array()
         .unwrap()
@@ -698,5 +749,165 @@ fn an_oauth2_credential_of_one_s_own_is_signed_in_used_and_refreshed() {
     assert_eq!(second["status"], "done", "{second}");
     assert_eq!(second["steps"][0]["result"]["body"]["token"], "at-r1");
     assert_eq!(shared.lock().unwrap().refreshed, 1);
+    stop(running);
+}
+
+/// The `state` of a vendor's page address, as a query value again.
+fn state_of(url: &str) -> String {
+    query_of(url)["state"]
+        .replace('+', "%2B")
+        .replace('/', "%2F")
+        .replace('=', "%3D")
+        .replace(':', "%3A")
+}
+
+#[test]
+fn a_connections_access_is_updated_in_place_and_only_when_asked_for() {
+    let shared = Arc::new(Mutex::new(Vendor::default()));
+    let at = vendor(Arc::clone(&shared));
+    let apps = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(apps.path().join("twoways")).unwrap();
+    // One app, two ways in: one that reads, one that changes things too - Gmail's two, in small.
+    let way = |id: &str, label: &str, scopes: &str| {
+        format!(
+            "  - id: {id}\n    label: {label}\n    oauth2:\n      authorize: http://{at}/authorize\n      token: http://{at}/token\n      scopes: [{scopes}]\n    headers: {{ Authorization: \"Bearer {{{{ credential.access_token }}}}\" }}\n"
+        )
+    };
+    std::fs::write(
+        apps.path().join("twoways/app.yaml"),
+        format!(
+            "app: twoways\nname: Two Ways\nhosts: [127.0.0.1]\nbase_url: http://{at}/v1\nsign_in:\n{}{}actions:\n  me:\n    label: Who I am\n    method: GET\n    path: /me\n    result: value\n",
+            way("twoways", "Sign in, to read", "read"),
+            way("twoways_sorting", "Sign in, to change things too", "read, write"),
+        ),
+    )
+    .unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let running = start_with(
+        data.path(),
+        &[
+            "--listen",
+            "127.0.0.1:0",
+            "--studio-listen",
+            "127.0.0.1:0",
+            "--allow-private-network",
+            "--apps-dir",
+            apps.path().to_str().unwrap(),
+        ],
+        &[],
+    );
+    let studio = running.studio.clone();
+    let signed = owner(&studio);
+    let start = |body: Value| {
+        call(
+            &studio,
+            &signed,
+            "POST",
+            "/api/oauth/start",
+            Some(&body.to_string()),
+        )
+    };
+    let back_from = |url: &str| {
+        shared.lock().unwrap().challenge = query_of(url)["code_challenge"].clone();
+        call(
+            &studio,
+            &signed,
+            "GET",
+            &format!("/oauth/callback?code=code-1&state={}", state_of(url)),
+            None,
+        )
+    };
+    let kinds_named = |name: &str| -> Vec<String> {
+        call(&studio, &signed, "GET", "/api/credentials", None).body["credentials"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|c| c["name"] == name)
+            .map(|c| c["kind"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    let client = json!({ "client_id": "cid", "client_secret": "csecret" });
+
+    // Connected to read.
+    let started = start(json!({ "sign_in": "twoways", "name": "mail", "fields": client }));
+    assert_eq!(started.status, 200, "{}", started.body);
+    let url = started.body["url"].as_str().unwrap().to_owned();
+    assert_eq!(query_of(&url)["scope"], "read");
+    assert_eq!(back_from(&url).body["location"], "/credentials?connected=mail");
+    assert_eq!(kinds_named("mail"), ["twoways"]);
+
+    // A new connection by that name, of the other way in, does not take it over.
+    let taken = start(json!({ "sign_in": "twoways_sorting", "name": "mail", "fields": client }));
+    assert_eq!(taken.status, 409, "{}", taken.body);
+    assert_eq!(kinds_named("mail"), ["twoways"]);
+
+    // Its access updated: to the vendor for both scopes, with the client it holds; the same connection, by its name,
+    // until the sign-in comes back - and then the wider one.
+    let started = start(json!({ "sign_in": "twoways_sorting", "name": "mail", "update": true }));
+    assert_eq!(started.status, 200, "{}", started.body);
+    let url = started.body["url"].as_str().unwrap().to_owned();
+    assert_eq!(
+        (
+            query_of(&url)["scope"].as_str(),
+            query_of(&url)["client_id"].as_str()
+        ),
+        ("read write", "cid")
+    );
+    assert_eq!(
+        kinds_named("mail"),
+        ["twoways"],
+        "nothing changes before the sign-in comes back"
+    );
+    assert_eq!(back_from(&url).body["location"], "/credentials?connected=mail");
+    assert_eq!(kinds_named("mail"), ["twoways_sorting"]);
+
+    // Only a connection there is, and only to another way into its own app.
+    let none = start(json!({ "sign_in": "twoways", "name": "nobody", "update": true }));
+    assert_eq!(none.status, 404, "{}", none.body);
+    let other = start(json!({ "sign_in": "gmail", "name": "mail", "update": true }));
+    assert_eq!(other.status, 422, "{}", other.body);
+    assert!(
+        other.body["error"]
+            .as_str()
+            .unwrap()
+            .contains("not a connection to Gmail"),
+        "{}",
+        other.body
+    );
+
+    // The updated connection works: a run calls the vendor with the token its sign-in brought.
+    let made = call(
+        &studio,
+        &signed,
+        "POST",
+        "/api/workflows",
+        Some(&json!({ "definition": { "name": "Who", "steps": [{ "name": "me", "twoways": { "credential": "mail", "action": "me" } }] } }).to_string()),
+    );
+    assert_eq!(made.status, 201, "{}", made.body);
+    let id = made.body["id"].as_str().unwrap().to_owned();
+    let on = call(
+        &studio,
+        &signed,
+        "POST",
+        &format!("/api/workflows/{id}/active"),
+        Some(r#"{"active": true}"#),
+    );
+    assert_eq!(on.status, 200, "{}", on.body);
+    let run = call(
+        &studio,
+        &signed,
+        "POST",
+        &format!("/api/workflows/{id}/run"),
+        Some("{}"),
+    );
+    assert_eq!(run.status, 202, "{}", run.body);
+    until(30, "the run", || runs(&studio, &signed, &id).len() == 1);
+    let first = &runs(&studio, &signed, &id)[0];
+    assert_eq!(first["status"], "done", "{first}");
+    assert_eq!(
+        first["steps"][0]["result"]["token"], "at-1",
+        "{}",
+        first["steps"][0]
+    );
     stop(running);
 }

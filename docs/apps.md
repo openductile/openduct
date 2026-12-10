@@ -21,7 +21,7 @@ An app can be written by hand (below), or made from the vendor's API description
 ([Making an app from an API description](#making-an-app-from-an-api-description)) and then finished by hand. A
 workspace can add apps of its own in the studio ([Custom apps](#custom-apps)).
 
-## Build an app in 30 minutes
+## Build an app, step by step
 
 [The tutorial](tutorials/build-an-app.md) builds a real one, ntfy, step by step.
 
@@ -40,9 +40,10 @@ workspace can add apps of its own in the studio ([Custom apps](#custom-apps)).
    ```
 
    `--send` runs the action as a workflow step runs it: a token fetched or renewed as its sign-in needs, every page
-   of a list. For a sign-in at the vendor, give a refresh token in the credential file and the install's registration
-   with `--registration-file reg.env` (`client_id=`, `client_secret=`); a token the vendor renews is written back into
-   the credential file, since vendors that give a new refresh token each time take the old one no more.
+   of a list. For a sign-in at the vendor, give the credential file a refresh token and the client of your app at the
+   vendor (`client_id=`, `client_secret=`); a token the vendor renews is written back into the credential file, since
+   vendors that give a new refresh token each time take the old one no more. (`--registration-file reg.env` still
+   reads a client kept apart, for a credential connected before its client was its own.)
 
 5. **Record it.** For each action, a file in `tests/` says what it sends and what the service answered (take the
    answer from `try --send` or the API reference, with any real data changed). `openduct app test apps/my_crm` runs
@@ -70,6 +71,7 @@ sign_in:
       - { name: base_url, label: Another address, optional: true }
     headers: { Authorization: 'Bearer {{ credential.api_key }}' }
 default_action: create_customer  # optional: for a step that names no action
+check: list_orders               # optional: what Check asks, beside a credential (see below)
 error: value.error.message        # what a refusal says (an expression over the answer)
 actions:
   create_customer:
@@ -95,6 +97,10 @@ actions:
     max_pages: 10
     output: { id: text, total: number, paid: boolean }   # what each record holds (optional)
 ```
+
+- **An input** is `{name, label}`, and may say `required: true`, a `description` (a longer help) and its `kind`:
+  `text` (the default), `number`, `boolean`, `list` or `record`.
+- **A list action** follows `max_pages` pages (10 unless it says, 1 to 100).
 
 - **A field is text, with formulas between `{{` and `}}`**, as everywhere in OpenDuct (`/orders/{{ input.id }}`); the
   file says `format: 2` at its top. In a formula, `input` is the step's inputs, `credential` the credential's fields, `page` what `next` gave. `result`, `items`,
@@ -160,8 +166,8 @@ actions:
   request that has no body. `sign: {over: query, key: "{{ credential.api_key }}", header: api-auth-signature}`
   signs each request: the HMAC-SHA256 of its query exactly as it is sent (nothing, when it has none), with the key
   as its text, in that header as Base64 (`encoding: hex` otherwise) - Unleashed's. The key itself is not sent. A webhook app's
-  credential is its address: `url_field: url`. OAuth 2.0: `oauth2: {authorize, token, scopes}` - each install
-  registers with the vendor itself (see the app's README).
+  credential is its address: `url_field: url`. OAuth 2.0: `oauth2: {authorize, token, scopes}` - each credential
+  holds the client of its own app at the vendor (see the app's README).
 - **Pages.** `next` gives the next page's query parameters (a record, taking the place of the action's own of the
   same name), or its whole address (text; it must be on the app's hosts), or null when there are no more. Besides
   `value`, `status` and `page`, it may read the answer's `headers` (names in lowercase) and `links`, its Link header's
@@ -199,6 +205,14 @@ actions:
 - **Refusals.** An answer of 400 or more fails the step with the app's name, the status, and what `error` says (or the
   answer's own `error.message`, `message` or `description`). An answer below 400 for which `error` gives text fails
   the step too (Slack answers 200 with `ok: false`).
+- **A refusal that means none found.** Some services refuse a search that matches nothing (openFDA answers 404,
+  "No matches found!"). A list action says which refusal that is, and such an answer is then an empty list - no
+  records, no next page - not a failed step:
+  `none_found: { status: 404, when: "value.error.message == 'No matches found!'" }`. `status` is one status or a
+  list of them, each 400 to 599 and never 401, 403 or 429. `when` is optional: an expression over the answer, as
+  `error` is, and the answer is none found only when it is true - so a wrong address or a wrong search word, which
+  answer the same status in other words, still fail the step. Without `when`, every answer of that status is none
+  found. Only for an action with `items`; a poll that lists with it gets no items.
 - **A header of the request's own** takes the place of the sign-in's of the same name, and is sent once; one under
   `by:` takes the place of the action's. So a request can be signed with something other than the credential's own
   key - SeaTable's API token is traded for a base's token, which signs the request in `then:`:
@@ -239,20 +253,55 @@ actions:
   kind `record`. At most 100 parts, and the run's limits on its files hold (10 MB a file). A test run writes the
   parts with no bytes.
 
+- **What Check asks.** Beside a credential - on the Credentials page and in a step's window - *Check* asks the app
+  for something, through a preview (nothing is ever written), and says whether the credential works: `check:` names
+  the action it asks, one that reads and needs nothing given, and the lighter the better (Gmail's lists its labels,
+  never an email). Without `check:`, the first such action is asked; an app with none is checked only by signing
+  in. What the answer holds is never shown or kept: only whether it came, and the service's words when it did not.
+
 ## Signing in with OAuth 2.0
 
 Some services let a person sign in at the service itself rather than hand over a key (Google, Microsoft 365,
-QuickBooks, Xero). OpenDuct takes no part in that sign-in beyond the install's own registration:
+QuickBooks, Xero). The sign-in goes through the person's own app at the vendor, and the credential holds its client,
+as any other credential holds its key - nothing of it is the installation's:
 
-1. **The install registers with the vendor**, once. In the vendor's developer pages, the install's admin creates an
-   app (an "OAuth client") and gives it the callback address shown under **Settings → App sign-ins** -
-   `https://<your studio>/oauth/callback`. The vendor gives a client id and a client secret; the admin enters them
-   there. They are sealed, and the secret is never shown again. Each app's README says where in the vendor's pages
-   this is, and which permissions (scopes) to allow.
-2. **A workspace connects its account**: under Credentials, **Connect** sends the person to the vendor's sign-in
-   page; back from it, the tokens are kept as the workspace's credential, sealed. Each workspace - each client of an
-   agency - connects its own account through the install's registration.
-3. **Tokens are refreshed** as they run out, and once more if the vendor stops taking one; the new token is kept.
+1. **Your app at the vendor.** In the vendor's developer pages, whoever adds the credential makes an app (an "OAuth
+   client") and gives it, as its redirect address, the one the credential's form shows -
+   `<--studio-url>/oauth/callback`, such as `https://flows.example.com/oauth/callback`, with a Copy button. The vendor
+   gives a client id and a client secret. Each app's README says where in the vendor's pages this is, and which
+   permissions (scopes) to allow.
+2. **The credential connects**: under Credentials, add one of the app's kind, type in the **Client ID** and **Client
+   secret**, and **Connect**. They are kept as the credential, sealed (the secret is never shown again), and the
+   person is sent to the vendor's sign-in page; back from it, the tokens are kept beside them. Each credential has its
+   client: two credentials may use the same one, or each its own.
+3. **Tokens are refreshed** with the credential's client as they run out, and once more if the vendor stops taking
+   one; the new token is kept.
+
+A credential connected before its client was its own goes on through the installation's earlier registration with
+the vendor; changing it asks for a client of its own.
+
+**More access later.** An app may have more than one way in, each asking for other permissions (Gmail's
+`gmail`, which reads and sends, and `gmail_sorting`, which sorts mail too). A connection moves from one to another in
+place: changing it in Credentials lists them under **Access**, and **Connect again** signs in at the vendor once more
+with the client it has (`POST /api/oauth/start` with `"update": true`). Back from the vendor, it is the same
+credential, under the same name, of the other way in; until then it stays as it was. A refresh cannot add access:
+the vendor asks the person again.
+
+**The callback address** comes from the studio's settings, never from a request: `--studio-url`
+(`OPENDUCT_STUDIO_URL`) followed by `/oauth/callback`. Without it, it is `http://localhost:<port>/oauth/callback` -
+for a studio on this machine alone, listening on `127.0.0.1` or every address (`https://` when the studio serves
+HTTPS itself) - and a studio reached any other way
+(another address, a proxy with `--studio-secure-cookies`) shows no address in the credential's form and refuses
+**Connect** until `--studio-url` is set. A request that names another host - a forged `Host` or `X-Forwarded-Host` - changes nothing,
+so no one can have a vendor send a person's code to an address of their choosing.
+
+**The state** that goes to the vendor and back is `o1.<installation>.<expires>.<sealed>.<signature>`: it names the
+installation (`--installation-id`, a host name's first label; sixteen hex digits from the installation's key when
+not given), lasts ten minutes, seals who started it with the PKCE verifier (unreadable on the way), and is signed
+with a key of the installation's own (HMAC-SHA256). The callback takes a state once, from the person who started
+it; one changed on the way, started at another installation, too late, or used before is refused, saying which.
+Installations that give vendors one shared callback address are told apart by it: a state taken to the wrong one is
+refused. (Each node of a cluster remembers the states it took; the vendor takes a code only once in any case.)
 
 In the definition:
 
@@ -268,12 +317,12 @@ sign_in:
     headers: { Authorization: 'Bearer {{ credential.access_token }}' }
 ```
 
-**What the install holds beside its client.** Some vendors give an install a second secret that every call must
-carry (Google Ads' developer token). `oauth2: {registration: [{name: developer_token, label: The developer token,
-secret: true}]}` adds it to the install's registration - the admin enters it under **Settings → App sign-ins**,
-beside the client id and secret, and it is sealed with them - and the sign-in's text reads it as a field of the
-credential: `headers: { developer-token: "{{ credential.developer_token }}" }`. It is read as each request is made
-and kept in no workspace's credential; changing it under Settings changes it for every workspace at once.
+**What a vendor wants beside the client.** Some vendors give an app a second value that every call must carry
+(Google Ads' developer token, eBay's RuName). `oauth2: {registration: [{name: developer_token, label: The developer
+token, secret: true}]}` asks for it in the credential's form, beside the Client ID and secret, and keeps it sealed
+with them; the sign-in's text reads it as any field of the credential: `headers: { developer-token: "{{
+credential.developer_token }}" }`. (A credential connected before reads it from the installation's earlier
+registration.)
 
 **A redirect_uri that is not an address.** eBay registers the callback address under a name of its own, the RuName,
 and is sent that name as `redirect_uri` - in the sign-in address and in the code's exchange - in place of the
@@ -330,9 +379,8 @@ too. Such a sign-in has fields, and its addresses name them:
 ```
 
 The person types the fields in, then **Connect**: they are kept as the credential, sealed, and the tokens join them
-on the way back. With `client_id` and `client_secret` fields the client is the credential's own, and the install
-needs no registration with the vendor; without them the install's registration is used (BambooHR's one client for
-every company). A self-hosted service names its whole address - `authorize: "{{ credential.url }}/oauth/authorize"`
+on the way back. The client is always the credential's: a sign-in that declares no `client_id` and `client_secret`
+fields gets the two, asked first. A self-hosted service names its whole address - `authorize: "{{ credential.url }}/oauth/authorize"`
 with `base_url_field: url`. Each address is filled in as it is used, and must then be https and either one of the
 app's `hosts` or the address the credential itself gives; any other is refused before the person, or the client's
 secret, is sent to it. The request for a token goes through the same guard as a workflow's own requests, so an
@@ -507,7 +555,8 @@ trigger:
   gmail: { when: new_email, credential: shop-mail, q: "in:inbox from:orders@example.com", every: 5m }
 ```
 
-`when` names the trigger (it may be left out when the app has one), `credential` the credential; the rest are the
+An app's `triggers:` may hold at most 20. `when` names the trigger (it may be left out when the app has one), `credential` the
+credential; the rest are the
 trigger's inputs, plain values (there is no event yet to work them out of). A poll also takes `every` (1m to 1d; the
 trigger's own by default) and `max_items` (how many items one poll starts runs for, 1 to 500; 50 by default). A run's
 `value` is the item, or what the app sent; `trigger.id` tells it from the others, `trigger.app` and `trigger.when` say
@@ -537,7 +586,9 @@ triggers:
   that is null or empty text is none: an item with none is new once, so a trigger can tell changes only when an
   input asks - `version: "input.changes == true ? item.updatedAt : ''"`. New items run oldest first, up to
   `max_items` a poll; the rest are left for the next one.
-- **The first poll starts from now.** It notes what is there, and runs nothing.
+- **The first poll starts from now.** It notes what is there, and runs nothing. So does the first poll after the
+  trigger is changed to look elsewhere - another search, table, folder, feed or account: what it had seen where it
+  looked before does not make all that is there new. How often it asks, and how many items it takes, change nothing.
 - **A cursor**, for an app that is asked "what came after this": `cursor` is worked out after each poll over `items`
   (those dealt with, oldest first) and `cursor` (the one before), and the requests read it as `input.cursor` -
   Telegram's `items[size(items) - 1].update_id + 1`, Slack's newest `ts`. One that gives null, or (when nothing was
@@ -547,7 +598,7 @@ triggers:
   record of them, with its `row_number` (Google Sheets).
 - **What is seen is kept**, for each workflow, in the same batch as the runs it starts (on the workflow's own topic):
   a restart or a node's loss neither runs an item twice nor passes one by, and in a cluster one node polls at a time.
-  The newest 5,000 items are remembered; a poll lists at most 5,000.
+  The newest 5,000 items are remembered; a poll lists at most 2,000, pages together.
 - A trigger's requests read `input`: the trigger's settings (each declared input, null when not given) and, beside
   them, `cursor`, `now`, `item` (for `each`) and `workflow`. What reads their answers - `items`, `next`, `result` -
   reads the same `input`: `items: "value.events.filter(e, e.at <= input.now)"` leaves out what is dated after the
@@ -590,7 +641,8 @@ triggers:
   by the node is answered and not run again. The signature is checked over the body exactly as it came.
 - **The secret** is a field of the credential: one kept on registering this workflow (`<field>@<workflow>` in the
   credential, sealed with it) comes before one a person entered (a webhook made in the app's own pages).
-- **Registering.** `register` requests read `input.address` (the workflow's hook, as the studio is reached),
+- **Registering.** `register`, `unregister` and `renew` are at most 3 requests each, and one delivery's `events`
+  start at most 100 runs. `register` requests read `input.address` (the workflow's hook, as the studio is reached),
   `input.secret` (a random secret made for it, for an app that is told the secret it signs with), `input.workflow`
   and `input.previous` (what the request before gave). `keep` is worked out over the last answer (`value`) and
   `input`. A registration the app refuses keeps the workflow off, in the app's words. An app whose webhooks are set
@@ -704,6 +756,11 @@ openduct app check apps/vendor --bar 80
 openduct app test apps/vendor
 ```
 
+`--title`, `--category`, `--docs`, `--source` and `--base-url` say what the description does not; `--out` writes the
+folder elsewhere (`apps/<name>` unless said) and `--force` writes over one that is there. `openduct app list` lists
+the apps this build carries, `openduct app new --dir` starts one in another folder, and `openduct start
+--apps-dir` (`OPENDUCT_APPS_DIR`) reads apps from a folder of your own.
+
 - **It reads** OpenAPI 3.0 and 3.1, and Swagger 2.0, as JSON or YAML: at most 32 MB (10 MB fetched from an
   address), nested at most 100 deep, at most 3 million values, 5,000 operations; YAML aliases are refused. A
   description at an address is fetched as an HTTP step fetches one: an address on this machine's own network is
@@ -713,7 +770,7 @@ openduct app test apps/vendor
   README); `--base-url` gives another. Its host is the app's only host.
 - **How it signs in**, from the security schemes: an API key in a header, the query or a cookie; a bearer token; a
   user name and password; OAuth 2.0's authorization code (a person signs in at the vendor, with the scopes the
-  actions need, and the README says how to register the installation's OAuth app) and client credentials. Keys and
+  actions need, and the README says how to make your app at the vendor) and client credentials. Keys and
   tokens come first. OpenID Connect, the implicit and password grants, mutual TLS and digest are listed as not done.
   A description that names no scheme needs `--sign-in bearer`, `basic`, `header:<name>` or `query:<name>`: nothing
   is guessed.
@@ -812,7 +869,7 @@ out of 100:
 | Every sign-in labelled | 5 |
 
 **The bar is 80.** An app that OpenDuct ships meets it - `openduct app check apps/<id> --bar 80` fails below it - and
-`openduct app test` passes. Later agents finishing generated apps hold to the same bar; the score says what is left
+`openduct app test` passes. Whoever finishes a generated app holds it to the same bar; the score says what is left
 (`to do: ...`). The score measures what a definition says, not whether the vendor answers as it does: the README's
 Tested section says that.
 
@@ -838,9 +895,10 @@ sees the quality report and what is not done, and saves ([studio](studio.md#cust
 - **Editors and admins** add, change, export (as `app.yaml`) and remove them; viewers see them. A workflow that a
   workflow runs (`run_workflow`) does not yet find its workspace's custom apps.
 
-The API: `POST /api/apps/custom` (`{from: openapi | mcp | definition, url | text, name, chosen, sign_ins, save}`: a
-preview, or with `save: true` the app kept), `GET /api/apps/custom`, `GET`, `PUT` and `DELETE /api/apps/custom/<id>`,
-and `GET /api/apps/custom/<id>/app.yaml`.
+The API: `POST /api/apps/custom` (`{from: openapi | mcp | definition, url | text | file, name, title, category,
+token (an MCP server's), actions, only, chosen, sign_in, sign_ins, base_url, docs, save}`: a preview, or with
+`save: true` the app kept), `GET /api/apps/custom`, `GET`, `PUT` (`{definition, readme}`: its recordings run again)
+and `DELETE /api/apps/custom/<id>`, and `GET /api/apps/custom/<id>/app.yaml`.
 
 ## Review checklist
 

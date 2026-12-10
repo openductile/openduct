@@ -39,14 +39,14 @@ describe("the workspace's variables", () => {
       "PUT /api/variables": (body) => ({ body: { ...(body as object), change: true } }),
     });
     render(<VariablesSettings workspace="w1" />);
-    const list = await screen.findByRole("list", { name: "Variables" });
+    const list = await screen.findByRole("table", { name: "Variables" });
     expect((within(list).getAllByLabelText("Name")[0] as HTMLInputElement).value).toBe("region");
     const save = screen.getByRole("button", { name: "Save" }) as HTMLButtonElement;
     expect(save.disabled).toBe(true);
 
     fireEvent.change(screen.getByLabelText("region value"), { target: { value: "ap-south" } });
     fireEvent.click(screen.getByRole("button", { name: "Remove support_email" }));
-    fireEvent.click(screen.getByRole("button", { name: "Add" }));
+    fireEvent.click(screen.getByRole("button", { name: "+ Add a variable" }));
     const names = within(list).getAllByLabelText("Name");
     fireEvent.change(names[1]!, { target: { value: "free over" } });
     // A name a formula cannot read is said, and nothing is sent.
@@ -68,7 +68,7 @@ describe("the workspace's variables", () => {
       "PUT /api/variables": { status: 422, body: { error: "a: a value of at most 4 KiB" } },
     });
     render(<VariablesSettings workspace="w1" />);
-    fireEvent.click(await screen.findByRole("button", { name: "Add" }));
+    fireEvent.click(await screen.findByRole("button", { name: "+ Add a variable" }));
     fireEvent.change(screen.getByLabelText("Name"), { target: { value: "a" } });
     fireEvent.click(screen.getByRole("button", { name: "Save" }));
     expect(await screen.findByText(/at most 4 KiB/)).toBeTruthy();
@@ -76,7 +76,7 @@ describe("the workspace's variables", () => {
 
     stand_in({ "GET /api/variables": { body: { values: { region: "eu-west" }, change: false } } });
     render(<VariablesSettings workspace="w1" />);
-    expect(await screen.findByText("vars.region")).toBeTruthy();
+    expect(await screen.findByText("{{ vars.region }}")).toBeTruthy();
     expect(screen.getByText("eu-west")).toBeTruthy();
     expect(screen.queryByRole("button", { name: "Save" })).toBeNull();
     expect(screen.queryByLabelText("Name")).toBeNull();
@@ -94,7 +94,7 @@ describe("the workspace's variables", () => {
     const step = { name: "reply", set: { at: "{{ vars.region }}", to: "{{ vars.support_email }}" } } as unknown as Step;
     const definition = { name: "Reply", trigger: "manual", steps: [step] } as unknown as Definition;
     render(
-      <InputPane definition={definition} at={{ list: [], index: 0 }} step={step} sample={{}} setSample={() => undefined} run={null} box={{ current: null }} />,
+      <InputPane definition={definition} at={{ list: [], index: 0 }} step={step} input={{}} run={null} box={{ current: null }} />,
     );
     const input = screen.getByRole("region", { name: "Input" });
     expect(await within(input).findByText("region")).toBeTruthy();

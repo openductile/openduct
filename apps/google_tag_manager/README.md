@@ -15,16 +15,15 @@ descriptions are our own words.
 **Sign in with Google (Tag Manager, read only)** (`google_tag_manager`), as a person with at least read access to the
 containers. Scope: `https://www.googleapis.com/auth/tagmanager.readonly` - nothing is changed or published.
 
-### Registering this installation with Google (once, by its admin)
+### Your OAuth client at Google (made by whoever adds the credential)
 
 1. In the [Google Cloud console](https://console.cloud.google.com), make (or pick) a project and turn on the
    **Tag Manager API**.
 2. **APIs & Services → OAuth consent screen**: set it up (Internal, for your own Google Workspace; External
    otherwise), with the scope above.
 3. **APIs & Services → Credentials → Create credentials → OAuth client ID**: a **Web application**, with the
-   authorised redirect URI shown in OpenDuct under **Settings → App sign-ins** (`https://<your studio>/oauth/callback`).
-4. Copy its **Client ID** and **Client secret** into **Settings → App sign-ins → Google Tag Manager**. One OAuth
-   client serves every Google app of this installation: give it each app's scope, and the same ID and secret to each.
+   authorised redirect URI shown in the credential's form in OpenDuct (`https://<your studio>/oauth/callback`).
+4. In OpenDuct, add a Google Tag Manager credential, type its **Client ID** and **Client secret**, and **Connect**.
 
 ## Actions
 

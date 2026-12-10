@@ -137,6 +137,30 @@ impl AiStep {
         labels.iter_mut().map(|l| &mut l.steps).chain(other)
     }
 
+    /// The routes a result given for the step (a kept case's answer) takes: the categories or the label it names.
+    pub(crate) fn routes_given(&self, result: &serde_json::Value) -> Vec<Route> {
+        let text = |name: &str| result.get(name).and_then(serde_json::Value::as_str);
+        let (labels, chosen): (&[Label], Vec<&str>) = match &self.task {
+            Task::Classify { labels, .. } => {
+                let many = result.get("categories").and_then(serde_json::Value::as_array);
+                let chosen = match many.filter(|m| !m.is_empty()) {
+                    Some(many) => many.iter().filter_map(serde_json::Value::as_str).collect(),
+                    None => text("category").into_iter().collect(),
+                };
+                (labels, chosen)
+            }
+            Task::Sentiment { labels } => (labels, text("label").into_iter().collect()),
+            _ => return Vec::new(),
+        };
+        labels
+            .iter()
+            .enumerate()
+            .filter(|(_, l)| chosen.contains(&l.name.as_str()))
+            .map(|(i, _)| Route::Label(i))
+            .chain(chosen.contains(&classify::OTHER).then_some(Route::Other))
+            .collect()
+    }
+
     /// The steps a route runs.
     pub(crate) fn steps_of(&self, route: Route) -> &[Step] {
         match (&self.task, route) {
@@ -336,8 +360,8 @@ impl Call<'_> {
         Ok(request)
     }
 
-    /// One model asked: a sampling setting it refuses is left out and it is asked again, once. Its answer, and the
-    /// settings left out.
+    /// One model asked: a sampling setting it refuses is left out, a way of saying "no thinking" it does not take is
+    /// said its way, and it is asked again - once for each. Its answer, and the settings left out.
     async fn ask_of(
         &self,
         credential: &Credential,
@@ -345,8 +369,13 @@ impl Call<'_> {
     ) -> Result<(Value, Vec<&'static str>), String> {
         // Personal data and secrets masked on the way, and put back in the answer.
         let mut answer = crate::masking::send(self.effects, self.request(credential, fields).await?).await?;
-        let ignored = crate::ai::refused(&answer, fields);
-        if !ignored.is_empty() {
+        let mut ignored = Vec::new();
+        for _ in 0..crate::ai::REFUSALS {
+            let more = crate::ai::refused(&answer, fields, &ignored);
+            if more.is_empty() {
+                break;
+            }
+            ignored.extend(more);
             answer = crate::masking::send(self.effects, self.request(credential, fields).await?).await?;
         }
         Ok((answer, ignored))

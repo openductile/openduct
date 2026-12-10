@@ -250,6 +250,7 @@ pub(crate) fn compare(w: &FilesWatch, entries: Vec<Entry>, before: Option<&Seen>
     Polled {
         runs,
         seen: Seen {
+            watching: String::new(), // the record says it: see `runner::polling::seen_record`
             cursor: Json::Null,
             items,
             slot,

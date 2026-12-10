@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // The `openduct` step in the builder: the studio's own API from a workflow, with an API token of the workspace - its
-// workflows, a workflow's runs and metrics, a run started, a workflow turned on or off. Its form, its first
-// settings, and what it says on the canvas.
+// workflows, a workflow's runs and metrics, a run started, a workflow turned on or off, its credentials by name. Its
+// form, its first settings, and what it says on the canvas.
 
 import { CredentialPicker, Text } from "./Steps";
 
@@ -20,8 +20,9 @@ const ACTIONS: { action: string; label: string; keeps: string[] }[] = [
   { action: "get_run", label: "Read a run", keeps: ["workflow", "run", "steps"] },
   { action: "metrics", label: "A workflow's metrics (runs, time, AI tokens)", keeps: ["workflow"] },
   { action: "run", label: "Start a run", keeps: ["workflow", "input"] },
-  { action: "turn_on", label: "Turn a workflow on", keeps: ["workflow"] },
-  { action: "turn_off", label: "Turn a workflow off", keeps: ["workflow"] },
+  { action: "turn_on", label: "Make a workflow live", keeps: ["workflow"] },
+  { action: "turn_off", label: "Make a workflow a draft", keeps: ["workflow"] },
+  { action: "list_credentials", label: "List the credentials (names and dates, never a value)", keeps: [] },
 ];
 
 export function freshOwnApi(name: string): Record<string, unknown> {
@@ -118,9 +119,9 @@ export function OwnApiBody(props: { fields: Fields; set: (k: string, v: unknown)
       )}
       <p className="hint">
         With an API token of this workspace (Settings, API tokens), kept as an <code>openduct</code> credential: the step may do what the token may - a
-        viewer's reads; an editor's also starts runs and turns workflows on and off. A list of runs gives each run's status, error, start, time and AI
-        tokens, with <code>.count</code> and <code>.tokens</code> in all. A preview reads for real and only shows a run started or a workflow turned on
-        or off.
+        viewer's reads; an editor's also starts runs and makes workflows live or drafts. A list of runs gives each run's status, error, start, time and AI
+        tokens, with <code>.count</code> and <code>.tokens</code> in all. A preview reads for real and only shows a run started or a workflow made live
+        or a draft.
       </p>
     </>
   );

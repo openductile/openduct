@@ -11,7 +11,7 @@ use std::collections::HashSet;
 use hyper::StatusCode;
 use serde_json::{Value, json};
 
-use super::plan::{Action, Current, Incoming, Inventory, Options, Planned, plan, summary};
+use super::plan::{Action, Current, Incoming, Inventory, Options, Planned, Refusal, plan, summary, warnings};
 use super::{VersionSource, made_by};
 use crate::State;
 use crate::api::{Access, access};
@@ -244,7 +244,20 @@ pub(crate) async fn plan_and_apply(
         Ok(p) => p,
         Err(refusal) => return (StatusCode::UNPROCESSABLE_ENTITY, refusal.body()),
     };
-    let shown = json!({ "workflows": planned, "summary": summary(&planned), "dry_run": dry_run });
+    let too_fast = faster_than_allowed(state, &access.workspace.id, &here, &planned);
+    if !too_fast.is_empty() {
+        return (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Refusal::Problems(too_fast).body(),
+        );
+    }
+    // The kept cases of each workflow it would leave on: one that fails refuses the push.
+    if let Err(refusal) = crate::cases::before_push(state, &access.workspace.id, &here, &planned).await {
+        return (StatusCode::UNPROCESSABLE_ENTITY, refusal.body());
+    }
+    let shown = json!({
+        "workflows": planned, "summary": summary(&planned), "dry_run": dry_run, "warnings": warnings(&planned),
+    });
     if dry_run {
         return (StatusCode::OK, shown);
     }
@@ -279,6 +292,24 @@ pub(crate) async fn plan_and_apply(
             (StatusCode::SERVICE_UNAVAILABLE, body)
         }
     }
+}
+
+/// The workflows of a plan whose triggers would start runs more often than the installation allows
+/// (`--fastest-schedule-secs`): each new or changed one, and each the plan turns on.
+fn faster_than_allowed(state: &State, workspace: &str, here: &[Current], planned: &[Planned]) -> Vec<Value> {
+    planned
+        .iter()
+        .filter_map(|p| {
+            let definition = match &p.definition {
+                Some(d) => d,
+                None if p.on && !p.was_on => &here.iter().find(|c| c.id == p.id)?.definition,
+                None => return None,
+            };
+            let workflow = crate::custom_apps::workflow(workspace, definition, Some(&p.id)).ok()?;
+            let why = crate::schedules::too_fast(state.fastest_schedule, &workflow)?;
+            Some(json!({ "file": p.file, "name": p.name, "problem": why }))
+        })
+        .collect()
 }
 
 /// The plan written, workflow by workflow, in its order: those saved, and the first that failed with why.
@@ -456,6 +487,7 @@ pub(crate) async fn rollback(state: &State, call: &Call) -> Answer {
         was_on: record.active,
         on: record.active,
         changes: workflow_files::changes(&now_at.definition, &definition),
+        switched_off: Vec::new(),
         definition: Some(definition),
     };
     if planned.action == Action::Unchanged {

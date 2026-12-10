@@ -229,7 +229,19 @@ pub(crate) async fn convert(
                 .or_else(|_| base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(bare))
                 .map_err(|_| "base64: not Base64 text".to_owned())?
         }
-        Format::Pdf | Format::Docx => return Err(format!("files are not written as {}", c.format.name())),
+        // A document from text, or a table from rows (pdf-write).
+        Format::Pdf => match &c.text {
+            Some(t) => {
+                let text = t.render(env).map_err(|e| format!("text: {e}"))?;
+                work(move || super::pdf_write::document(&text)).await?
+            }
+            None => {
+                let cells = table(from.as_ref().unwrap_or(&Value::Null), &c.columns, c.header)?;
+                let header = c.header;
+                work(move || super::pdf_write::table(as_text(cells), header)).await?
+            }
+        },
+        Format::Docx => return Err(format!("files are not written as {}", c.format.name())),
     };
     let name = match &c.name {
         Some(t) => t.render(env).map_err(|e| format!("name: {e}"))?,

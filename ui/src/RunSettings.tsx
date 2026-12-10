@@ -3,9 +3,12 @@
 
 // What a workflow says of its runs, in the window of what starts it: the workflow its failed runs go to, what its
 // history keeps (for how long, how many, and of which runs only their steps), whether its runs are shown without their
-// values, and the time each run saves a person - totalled on the dashboard.
+// values, the time each run saves a person - totalled on the dashboard - the most its model calls may cost, and its
+// goal (Goal.tsx).
 
 import type { Definition, WorkflowRecord } from "./api";
+import { CasesPanel } from "./Cases";
+import { GoalSettings } from "./Goal";
 import { WorkflowPicker } from "./StepsMore";
 
 type Keep = NonNullable<Definition["keep_runs"]>;
@@ -112,6 +115,46 @@ export function RunSettings(props: { definition: Definition; record: WorkflowRec
         <Chips label="Each run saves a person" now={d.time_saved === undefined ? "" : String(d.time_saved)} choices={SAVED} set={(v) => put("time_saved", v || undefined)} />
         <p className="tg-note">The time a person would spend doing by hand what one run does. The dashboard adds it up for the runs that end well.</p>
       </div>
+      <BudgetSettings budget={d.budget ?? {}} put={(b) => put("budget", Object.keys(b).length ? b : undefined)} />
+      <GoalSettings definition={d} record={props.record} onChange={props.onChange} />
+      <CasesPanel definition={d} record={props.record} />
     </>
+  );
+}
+
+type Budget = NonNullable<Definition["budget"]>;
+
+/** The most a workflow's model calls may cost: in one run, and in one day. */
+function BudgetSettings(props: { budget: Budget; put: (b: Budget) => void }) {
+  const field = (name: keyof Budget, label: string) => (
+    <label className="tg-field">
+      <span className="tg-name">
+        {label} <span className="tg-optional">in the price list&apos;s currency</span>
+      </span>
+      <input
+        className="code"
+        inputMode="decimal"
+        aria-label={label}
+        placeholder="no most"
+        value={props.budget[name] ?? ""}
+        onChange={(e) => {
+          const next: Budget = { ...props.budget };
+          const text = e.target.value.trim();
+          if (text === "") delete next[name];
+          else next[name] = Number.isNaN(Number(text)) ? text : Number(text);
+          props.put(next);
+        }}
+      />
+    </label>
+  );
+  return (
+    <div className="tg-section">
+      {field("per_run", "Most a run's model calls may cost")}
+      {field("per_day", "Most its model calls may cost in a day")}
+      <p className="tg-note">
+        Worked out by the installation&apos;s price list, before each call to a model: a run at its most, or a day (UTC) at its most, asks no model again and fails, saying
+        so. Every model it asks needs a price in the list. A call under way finishes, so a run or a day can end a little over. A day&apos;s most needs Keep run data and tables.
+      </p>
+    </div>
   );
 }

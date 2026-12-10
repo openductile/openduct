@@ -6,23 +6,27 @@ the data still there after a restart.
 ## 1. Get OpenDuct
 
 Each [release](../../README.md#download) has the program for Linux and for macOS on Apple silicon. Or build it from
-source: install Rust with [rustup](https://rustup.rs), then:
+source: install Rust with [rustup](https://rustup.rs) and [Node.js](https://nodejs.org) 22 (for the studio's page),
+then:
 
 ```sh
 git clone https://github.com/openductile/openduct
 cd openduct
+(cd ui && npm ci && npm run build)    # the studio's page, built into the program
 cargo build --release
 ```
 
-The first build takes a few minutes. The result is one file, `target/release/openduct`, which you can copy anywhere,
-for example to `/usr/local/bin`. It needs nothing else to run.
+The first build takes a few minutes. The result is `target/release/openduct`, with `openduct-python` beside it,
+which runs the studio's built-in Python steps: copy both anywhere, for example to `/usr/local/bin`. This page uses
+the broker alone (`openduct serve`); `openduct start` runs the broker and the studio together
+([your first workflow](../tutorials/first-workflow.md)).
 
 ```sh
 ./target/release/openduct --version
 ```
 
 ```text
-openduct 0.2.0
+openduct 0.3.0
 ```
 
 The commands below assume `openduct` is on your `PATH`. Otherwise, write `./target/release/openduct` instead.

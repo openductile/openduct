@@ -32,6 +32,7 @@ mod ics;
 pub mod multipart;
 mod ods;
 mod pdf;
+mod pdf_write;
 mod rtf;
 pub(crate) mod steps;
 mod xls;

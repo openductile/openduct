@@ -1,0 +1,195 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# USAspending, written by hand from the USAspending API's own documentation (https://api.usaspending.gov/docs/endpoints
+# and the contracts it links to in fedspendingtransparency/usaspending-api: search/spending_by_award.md,
+# search_filters.md, awards/award_id.md, recipient.md; read 2026-12-06). Field names were checked against the live
+# API on that day.
+format: 2
+app: usaspending
+name: USAspending
+category: data
+description: US federal spending - search contract awards by date, industry code, agency, place and amount, read an award and who received it.
+docs: "https://api.usaspending.gov/docs/endpoints"
+hosts: [api.usaspending.gov]
+base_url: "https://api.usaspending.gov/api/v2"
+# Open to all: no key and no sign-in. A refusal is {detail: ...}.
+error: "type(value) == map && has(value.detail) ? value.detail : null"
+default_action: search_awards
+actions:
+  search_awards:
+    label: "Search contract awards"
+    description: >-
+      Federal contract awards that match, the largest first unless asked otherwise: each one's award ID, recipient,
+      amount, dates, awarding agency and office, industry (NAICS) and product (PSC) codes, description and link. With a
+      first day, only awards first signed in the period unless another kind of date is asked for. 100 a page, five pages.
+    method: POST
+    path: /search/spending_by_award/
+    inputs:
+      - { name: since, label: "From this day (2026-12-01; not before 2007-10-01)" }
+      - { name: until, label: "To this day (today when empty)" }
+      - { name: date_type, label: "Which date: new_awards_only (by default), action_date, date_signed or last_modified_date" }
+      - { name: naics_codes, label: "Industry (NAICS) codes or their first digits, as a list ([\"541512\", \"3391\"])", kind: list }
+      - { name: psc_codes, label: "Product or service (PSC) codes, as a list ([\"6515\"])", kind: list }
+      - { name: agencies, label: "Awarding agencies by their full names, as a list ([\"Department of Veterans Affairs\"])", kind: list }
+      - { name: sub_agencies, label: "Awarding sub-agencies by their full names, as a list", kind: list }
+      - { name: keywords, label: "Words to look for, as a list", kind: list }
+      - { name: recipient, label: "A recipient's name, or its UEI" }
+      - { name: state, label: "Where the work is done: a US state's two letters" }
+      - { name: min_amount, label: "Award amount at least (dollars)", kind: number }
+      - { name: max_amount, label: "Award amount at most (dollars)", kind: number }
+      - { name: set_asides, label: "Set-aside codes, as a list ([\"SBA\", \"8A\", \"SDVOSBC\"])", kind: list }
+      - { name: award_types, label: "Contract types, as a list: A, B, C, D (all four by default), or IDV_A to IDV_E", kind: list }
+      - { name: sort, label: "Order by: Award Amount (by default), Start Date, End Date, Last Modified Date, Recipient Name" }
+      - { name: order, label: "desc (by default) or asc" }
+    send:
+      filters:
+        award_type_codes: '{{ If(CountRows(Coalesce(input.award_types, [])) = 0, ["A", "B", "C", "D"], input.award_types) }}'
+        time_period: >-
+          {{ If(IsBlank(input.since), Blank(), [{ start_date: input.since,
+          end_date: If(IsBlank(input.until), format_time(Now(), "%Y-%m-%d"), input.until),
+          date_type: If(IsBlank(input.date_type), "new_awards_only", input.date_type) }]) }}
+        naics_codes: "{{ If(CountRows(Coalesce(input.naics_codes, [])) = 0, Blank(), { require: input.naics_codes }) }}"
+        psc_codes: "{{ If(CountRows(Coalesce(input.psc_codes, [])) = 0, Blank(), input.psc_codes) }}"
+        agencies: >-
+          {{ If(CountRows(Coalesce(input.agencies, [])) + CountRows(Coalesce(input.sub_agencies, [])) = 0, Blank(),
+          ForAll(Coalesce(input.agencies, []) As a, { type: "awarding", tier: "toptier", name: a })
+          + ForAll(Coalesce(input.sub_agencies, []) As a, { type: "awarding", tier: "subtier", name: a })) }}
+        keywords: "{{ If(CountRows(Coalesce(input.keywords, [])) = 0, Blank(), input.keywords) }}"
+        recipient_search_text: "{{ If(IsBlank(input.recipient), Blank(), [input.recipient]) }}"
+        place_of_performance_locations: '{{ If(IsBlank(input.state), Blank(), [{ country: "USA", state: input.state }]) }}'
+        award_amounts: >-
+          {{ If(And(IsBlank(input.min_amount), IsBlank(input.max_amount)), Blank(),
+          [{ lower_bound: input.min_amount, upper_bound: input.max_amount }]) }}
+        set_aside_type_codes: "{{ If(CountRows(Coalesce(input.set_asides, [])) = 0, Blank(), input.set_asides) }}"
+      fields: ["Award ID", "Recipient Name", "Recipient UEI", "recipient_id", "Award Amount", "Start Date", "End Date", "Base Obligation Date", "Last Modified Date", "Awarding Agency", "Awarding Sub Agency", "Contract Award Type", "NAICS", "PSC", "Description", "Place of Performance State Code", "generated_internal_id"]
+      limit: 100
+      page: 1
+      sort: '{{ If(IsBlank(input.sort), "Award Amount", input.sort) }}'
+      order: '{{ If(IsBlank(input.order), "desc", input.order) }}'
+    items: >-
+      value.results.map(r, {
+      'award_id': r['Award ID'],
+      'id': r.generated_internal_id,
+      'recipient': r['Recipient Name'],
+      'recipient_uei': r['Recipient UEI'],
+      'recipient_id': r.recipient_id,
+      'amount': r['Award Amount'],
+      'start_date': r['Start Date'],
+      'end_date': r['End Date'],
+      'first_obligated': r['Base Obligation Date'],
+      'last_modified': r['Last Modified Date'],
+      'agency': r['Awarding Agency'],
+      'sub_agency': r['Awarding Sub Agency'],
+      'award_type': r['Contract Award Type'],
+      'naics_code': r['NAICS'] == null ? null : r['NAICS'].code,
+      'naics': r['NAICS'] == null ? null : r['NAICS'].description,
+      'psc_code': r['PSC'] == null ? null : r['PSC'].code,
+      'psc': r['PSC'] == null ? null : r['PSC'].description,
+      'description': r['Description'],
+      'state': r['Place of Performance State Code'],
+      'link': 'https://www.usaspending.gov/award/' + r.generated_internal_id
+      })
+    next: "value.page_metadata.hasNext ? {'page': value.page_metadata.page + 1} : null"
+    page_in: body
+    max_pages: 5
+    output:
+      award_id: text
+      id: text
+      recipient: text
+      recipient_uei: text
+      recipient_id: text
+      amount: number
+      start_date: text
+      end_date: text
+      first_obligated: text
+      last_modified: text
+      agency: text
+      sub_agency: text
+      award_type: text
+      naics_code: text
+      naics: text
+      psc_code: text
+      psc: text
+      description: text
+      state: text
+      link: text
+  get_award:
+    label: "Get an award"
+    description: >-
+      One award in full by its id (the id Search contract awards gives): amounts, dates, the recipient with its
+      address and business types, the agencies and offices, how it was competed, the parent contract - and, where the
+      recipient reported them, the names and pay of its five highest-paid executives.
+    method: GET
+    path: "/awards/{{ input.id }}/"
+    inputs:
+      - { name: id, label: "The award's id, such as CONT_AWD_36C79127N0006_3600_36C10G24D0048_3600", required: true }
+    output:
+      id: number
+      generated_unique_award_id: text
+      piid: text
+      category: text
+      type: text
+      type_description: text
+      description: text
+      total_obligation: number
+      base_and_all_options: number
+      date_signed: text
+      subaward_count: number
+      recipient: record
+      awarding_agency: record
+      funding_agency: record
+      period_of_performance: record
+      place_of_performance: record
+      latest_transaction_contract_data: record
+      parent_award: record
+      naics_hierarchy: record
+      psc_hierarchy: record
+      executive_details: record
+  find_recipients:
+    label: "Find recipients"
+    description: "Companies and bodies that received federal money, by words of their name or their UEI, the most money in the last 12 months first; 50 a page, three pages."
+    method: POST
+    path: /recipient/
+    inputs:
+      - { name: keyword, label: "Words of the name, or the UEI", required: true }
+      - { name: award_type, label: "all (by default), contracts, grants, loans, direct_payments or other_financial_assistance" }
+    send:
+      keyword: "{{ input.keyword }}"
+      award_type: '{{ If(IsBlank(input.award_type), "all", input.award_type) }}'
+      sort: amount
+      order: desc
+      limit: 50
+      page: 1
+    items: value.results
+    next: "value.page_metadata.hasNext ? {'page': value.page_metadata.page + 1} : null"
+    page_in: body
+    max_pages: 3
+    output: { id: text, name: text, uei: text, duns: text, recipient_level: text, amount: number }
+  get_recipient:
+    label: "Get a recipient"
+    description: "A recipient by its id: its names, UEI, parent, business types, address and the money it received in the last 12 months."
+    method: GET
+    path: "/recipient/{{ input.id }}/"
+    inputs:
+      - { name: id, label: "The recipient's id (recipient_id of an award, or id of Find recipients)", required: true }
+    output:
+      name: text
+      alternate_names: list
+      uei: text
+      duns: text
+      recipient_id: text
+      recipient_level: text
+      parent_id: text
+      parent_name: text
+      parent_uei: text
+      business_types: list
+      location: record
+      total_transaction_amount: number
+      total_transactions: number
+  list_agencies:
+    label: "List agencies"
+    description: "The top-level federal agencies by the full names the award search takes, with their codes and this year's budget figures."
+    method: GET
+    path: /references/toptier_agencies/
+    items: value.results
+    output: { agency_id: number, toptier_code: text, abbreviation: text, agency_name: text, agency_slug: text, active_fy: text, obligated_amount: number, outlay_amount: number, budget_authority_amount: number }

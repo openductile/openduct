@@ -365,3 +365,65 @@ fn next_times_are_bounded() {
         "no more often than every second"
     );
 }
+
+fn gap(settings: serde_json::Value) -> u64 {
+    calendar(settings).shortest_gap().unwrap().as_secs()
+}
+
+#[test]
+fn the_shortest_time_between_two_runs_is_read_from_the_times_named() {
+    assert_eq!(gap(json!({ "cron": "* * * * *" })), 60);
+    assert_eq!(gap(json!({ "cron": "*/10 * * * * *" })), 10, "a seconds field");
+    assert_eq!(gap(json!({ "cron": "*/15 9-17 * * 1-5" })), 15 * 60);
+    assert_eq!(
+        gap(json!({ "cron": "0,59 * * * *" })),
+        60,
+        "an hour's last to the next hour's first"
+    );
+    assert_eq!(gap(json!({ "cron": "0 9 * * *" })), 86_400, "once a day");
+    assert_eq!(gap(json!({ "cron": "30 23 * * *" })), 86_400, "across midnight");
+    assert_eq!(
+        gap(json!({ "cron": "59 23 * * *" })),
+        86_400,
+        "the last minute of a day"
+    );
+    assert_eq!(
+        gap(json!({ "cron": "0 9 * * 1" })),
+        2 * 86_400,
+        "once a week is at least two days apart"
+    );
+    assert_eq!(gap(json!({ "every": "day", "at": ["09:00", "09:05"] })), 5 * 60);
+    assert_eq!(gap(json!({ "every": "hour", "at": "15" })), 3600);
+    assert_eq!(
+        gap(json!({ "cron": ["0 9 * * 1", "1 9 * * 3"] })),
+        60,
+        "times of day are taken together, so never more than the real shortest"
+    );
+}
+
+#[test]
+fn how_often_a_trigger_starts_runs_at_the_most() {
+    let trigger = |t: serde_json::Value| {
+        Workflow::from_json(&json!({ "name": "w", "trigger": t }), Some("w"))
+            .unwrap()
+            .trigger
+    };
+    assert_eq!(
+        fastest(&trigger(json!({ "schedule": { "every": "15m" } }))),
+        Some(Duration::from_secs(900))
+    );
+    assert_eq!(
+        fastest(&trigger(json!({ "schedule": { "cron": "*/5 * * * *" } }))),
+        Some(Duration::from_secs(300))
+    );
+    assert_eq!(
+        fastest(&trigger(
+            json!({ "feed": { "url": "https://example.com/feed.xml", "every": "1h" } })
+        )),
+        Some(Duration::from_secs(3600)),
+        "a trigger that looks for new items, as often as it looks"
+    );
+    assert_eq!(fastest(&trigger(json!({ "webhook": {} }))), None);
+    assert_eq!(fastest(&trigger(json!("manual"))), None);
+    assert_eq!(interval(Duration::from_secs(300)), "5m");
+}

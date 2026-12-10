@@ -16,11 +16,11 @@ descriptions are our own words.
 ## Signing in
 
 **Sign in with Procore** (OAuth 2.0): in the Procore Developer Portal (<https://developers.procore.com/>), create an app,
-add the callback address shown under **Settings → App sign-ins** as its redirect URI, and give its client id and
-secret to this install. A company admin may need to install the app for the company in Procore's App Management. Once connected, the credential keeps
-the id of the first company Procore lists for the user, and sends it as `Procore-Company-Id`. What the app may do is
-what the signed-in user may do in Procore: creating an RFI needs RFI rights on the project (due dates and assignees,
-admin rights).
+add the callback address shown in the credential's form as its redirect URI, and type its client id and secret into
+the credential. A company admin may need to install the app for the company in Procore's App Management. Once
+connected, the credential keeps the id of the first company Procore lists for the user, and sends it as
+`Procore-Company-Id`. What the app may do is what the signed-in user may do in Procore: creating an RFI needs RFI
+rights on the project (due dates and assignees, admin rights).
 
 ## Actions
 

@@ -2,15 +2,15 @@
 
 Posts on [LinkedIn](https://www.linkedin.com), as yourself or as a company page you look after.
 
-## Registering this installation with LinkedIn (once, by its admin)
+## Your app at LinkedIn (made by whoever adds the credential)
 
 1. At [linkedin.com/developers/apps](https://www.linkedin.com/developers/apps), **Create app** (LinkedIn asks for a
    company page it belongs to).
 2. Under **Products**, add **Sign In with LinkedIn using OpenID Connect** and **Share on LinkedIn**. To post as a
    company page, LinkedIn must also grant the app the **Community Management API** (`w_organization_social`).
-3. Under **Auth**, add the redirect URL shown in OpenDuct under **Settings → App sign-ins**
-   (`https://<your studio>/oauth/callback`), and copy the **Client ID** and **Primary Client Secret** into
-   **Settings → App sign-ins → LinkedIn**.
+3. Under **Auth**, add the redirect URL shown in the credential's form in OpenDuct
+   (`https://<your studio>/oauth/callback`), and copy the **Client ID** and **Primary Client Secret**: the
+   credential's form asks for them.
 
 ## Connecting an account
 

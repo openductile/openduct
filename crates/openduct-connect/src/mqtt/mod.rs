@@ -1,11 +1,13 @@
 // Copyright 2026 Ductile AI, Inc
 // SPDX-License-Identifier: Apache-2.0
 
-//! `from: mqtt:` and `to: mqtt:` - devices and machines through an MQTT broker (3.1.1).
+//! `from: mqtt:` and `to: mqtt:` - devices and machines through an MQTT broker (3.1.1, or 5 with `version: 5`).
 //!
 //! Reading subscribes with QoS 1 and acknowledges each message to the MQTT broker only once it is in the topic, in a
 //! persistent session: what devices sent while the pipeline was stopped is delivered when it starts again.
 //! Writing publishes with QoS 1 and counts a batch as stored once the MQTT broker has acknowledged all of it.
+//! Under MQTT 5, a message's properties become headers when it is read, and headers become properties when one is
+//! written; a message the MQTT broker refuses with a reason code is set aside with that reason.
 //!
 //! ```yaml
 //! from:
@@ -28,15 +30,16 @@ use openduct_pipeline::Connector;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 
-use self::codec::Publish;
 pub(crate) use self::codec::replay;
+use self::codec::{MessageProperties, Publish, Version};
 pub(crate) use self::session::MAX_PACKET as LARGEST_PACKET;
-use self::session::{Command, MAX_PACKET, Options, Outbound, Progress, Received};
+use self::session::{Command, MAX_PACKET, Options, Outbound, Progress, Received, Refusal};
 use crate::settings::{Limits, Settings};
 use crate::{SinkOutcome, SinkRecord, SourceBatch, SourceMessage};
 
 const CONNECTION_SETTINGS: &[&str] = &[
     "url",
+    "version",
     "client_id",
     "username",
     "password",
@@ -45,8 +48,28 @@ const CONNECTION_SETTINGS: &[&str] = &[
     "client_cert",
     "client_key",
 ];
-const SOURCE_SETTINGS: &[&str] = &["topics", "qos", "clean_session"];
-const SINK_SETTINGS: &[&str] = &["topic", "qos", "retain"];
+const SOURCE_SETTINGS: &[&str] = &["topics", "qos", "clean_session", "session_expiry"];
+const SINK_SETTINGS: &[&str] = &[
+    "topic",
+    "qos",
+    "retain",
+    "content_type",
+    "message_expiry",
+    "response_topic",
+];
+/// Settings only MQTT 5 has.
+const V5_SETTINGS: &[&str] = &[
+    "session_expiry",
+    "content_type",
+    "message_expiry",
+    "response_topic",
+];
+/// The headers a message read under MQTT 5 has for its properties, which writing turns back into them.
+const CONTENT_TYPE: &str = "mqtt-content-type";
+const RESPONSE_TOPIC: &str = "mqtt-response-topic";
+const CORRELATION_DATA: &str = "mqtt-correlation-data";
+const MESSAGE_EXPIRY: &str = "mqtt-message-expiry";
+const TOPIC: &str = "mqtt-topic";
 /// The most messages handed on at once.
 const BATCH: usize = 1_000;
 /// How long a batch written to the MQTT broker may wait for its acknowledgements.
@@ -63,12 +86,21 @@ struct Endpoint {
     host: String,
     port: u16,
     tls: bool,
+    version: Version,
 }
 
 impl Endpoint {
     fn shown(&self) -> String {
         let scheme = if self.tls { "mqtts" } else { "mqtt" };
         format!("{scheme}://{}:{}", self.host, self.port)
+    }
+
+    /// After what it reads or writes, for the log: which MQTT, when it is not the default.
+    fn version(&self) -> &'static str {
+        match self.version {
+            Version::V311 => "",
+            Version::V5 => " (MQTT 5)",
+        }
     }
 }
 
@@ -97,12 +129,51 @@ fn endpoint(url: &str, at: &str) -> Result<Endpoint, String> {
     if host.is_empty() {
         return Err(format!("{at}: names no host"));
     }
-    Ok(Endpoint { host, port, tls })
+    Ok(Endpoint {
+        host,
+        port,
+        tls,
+        version: Version::V311,
+    })
+}
+
+/// `version`: 3.1.1 unless 5 is asked for, and settings only MQTT 5 has refused under 3.1.1.
+fn version(s: &Settings<'_>) -> Result<Version, String> {
+    let version = match s.text("version")?.as_deref().map(str::trim) {
+        None | Some("3.1.1" | "3" | "4") => Version::V311,
+        Some("5" | "5.0") => Version::V5,
+        Some(other) => {
+            return Err(format!(
+                "{}: is 3.1.1 (the default) or 5, not {other:?}",
+                s.path("version")
+            ));
+        }
+    };
+    if version == Version::V311 {
+        for name in V5_SETTINGS {
+            if s.text(name)?.is_some() {
+                return Err(format!("{}: is for MQTT 5 only: add version: 5", s.path(name)));
+            }
+        }
+    }
+    Ok(version)
+}
+
+/// A number of seconds MQTT 5 carries in four bytes.
+fn seconds(s: &Settings<'_>, name: &str, default: Duration) -> Result<u32, String> {
+    let d = s.duration(name, default)?;
+    u32::try_from(d.as_secs()).map_err(|_| format!("{}: is at most 49710d", s.path(name)))
 }
 
 /// The connection settings both sides share.
-fn options(s: &Settings<'_>, client_id: String, clean_session: bool) -> Result<(Options, Endpoint), String> {
-    let at = endpoint(&s.required("url")?, &s.path("url"))?;
+fn options(
+    s: &Settings<'_>,
+    client_id: String,
+    clean_session: bool,
+    session_expiry: u32,
+) -> Result<(Options, Endpoint), String> {
+    let mut at = endpoint(&s.required("url")?, &s.path("url"))?;
+    at.version = version(s)?;
     s.reach(&s.path("url"), &at.host, at.port)?;
     if client_id.is_empty() || client_id.len() > 256 || client_id.chars().any(char::is_control) {
         return Err(format!("{}: is 1 to 256 characters", s.path("client_id")));
@@ -135,6 +206,8 @@ fn options(s: &Settings<'_>, client_id: String, clean_session: bool) -> Result<(
         password,
         keep_alive,
         clean_session,
+        version: at.version,
+        session_expiry,
     };
     Ok((options, at))
 }
@@ -177,8 +250,16 @@ impl MqttSource {
         let client_id = s
             .text("client_id")?
             .unwrap_or_else(|| format!("openduct-{pipeline}"));
-        // A persistent session, so the MQTT broker keeps what arrives while the pipeline is stopped.
-        let (options, endpoint) = options(&s, client_id, s.boolean("clean_session", false)?)?;
+        // A persistent session, so the MQTT broker keeps what arrives while the pipeline is stopped: under MQTT 5,
+        // for `session_expiry` after the connection ends (a day unless said; none for a clean session).
+        let clean_session = s.boolean("clean_session", false)?;
+        let expiry = if clean_session {
+            Duration::ZERO
+        } else {
+            Duration::from_secs(86_400)
+        };
+        let session_expiry = seconds(&s, "session_expiry", expiry)?;
+        let (options, endpoint) = options(&s, client_id, clean_session, session_expiry)?;
         let filters = s.list("topics")?;
         if filters.is_empty() {
             return Err(format!(
@@ -188,7 +269,8 @@ impl MqttSource {
         }
         if let Some(bad) = filters.iter().find(|f| !valid_filter(f)) {
             return Err(format!(
-                "{}: {bad:?} is not an MQTT topic filter (+ stands for one level, # for the rest, at the end)",
+                "{}: {bad:?} is not an MQTT topic filter (+ stands for one level, # for the rest, at the end; \
+                 a shared subscription is $share/<group>/<filter>)",
                 s.path("topics")
             ));
         }
@@ -206,7 +288,12 @@ impl MqttSource {
     }
 
     pub(crate) fn describe(&self) -> String {
-        format!("{} {}", self.endpoint.shown(), self.filters.join(", "))
+        format!(
+            "{} {}{}",
+            self.endpoint.shown(),
+            self.filters.join(", "),
+            self.endpoint.version()
+        )
     }
 
     pub(crate) async fn start(&mut self) -> Result<(), String> {
@@ -268,11 +355,11 @@ impl MqttSource {
                 self.pending.push((stored, connection, publish.pkid));
                 Some(ack)
             };
-            let topic = publish.topic.into_bytes();
+            let headers = headers(&publish);
             messages.push(SourceMessage {
-                key: Some(topic.clone()),
+                key: Some(publish.topic.into_bytes()),
                 value: Some(publish.payload.to_vec()),
-                headers: vec![("mqtt-topic".to_owned(), topic)],
+                headers,
                 ack,
             });
         }
@@ -294,10 +381,38 @@ impl MqttSource {
     }
 }
 
-/// Whether `filter` is an MQTT topic filter: `+` a whole level, `#` only as the last.
+/// A message's headers: its MQTT topic, then under MQTT 5 its properties - each that it has, then its user
+/// properties by their own names, in the order sent.
+fn headers(publish: &Publish) -> Vec<(String, Vec<u8>)> {
+    let p = &publish.properties;
+    let mut out = vec![(TOPIC.to_owned(), publish.topic.clone().into_bytes())];
+    if let Some(content_type) = &p.content_type {
+        out.push((CONTENT_TYPE.to_owned(), content_type.clone().into_bytes()));
+    }
+    if let Some(topic) = &p.response_topic {
+        out.push((RESPONSE_TOPIC.to_owned(), topic.clone().into_bytes()));
+    }
+    if let Some(data) = &p.correlation_data {
+        out.push((CORRELATION_DATA.to_owned(), data.to_vec()));
+    }
+    if let Some(expiry) = p.expiry {
+        out.push((MESSAGE_EXPIRY.to_owned(), expiry.to_string().into_bytes()));
+    }
+    out.extend(p.user.iter().map(|(k, v)| (k.clone(), v.clone().into_bytes())));
+    out
+}
+
+/// Whether `filter` is an MQTT topic filter: `+` a whole level, `#` only as the last; or a shared subscription,
+/// `$share/<group>/<filter>`, the group a name with none of `/`, `+` and `#`.
 fn valid_filter(filter: &str) -> bool {
     if filter.is_empty() || filter.len() > 65_535 || filter.contains('\0') {
         return false;
+    }
+    if let Some(shared) = filter.strip_prefix("$share/") {
+        return match shared.split_once('/') {
+            Some((group, rest)) => !group.is_empty() && !group.contains(['+', '#']) && valid_filter(rest),
+            None => false,
+        };
     }
     let levels: Vec<&str> = filter.split('/').collect();
     let last = levels.len() - 1;
@@ -317,8 +432,11 @@ pub struct MqttSink {
     topic: String,
     qos: u8,
     retain: bool,
+    /// MQTT 5: the properties every message gets, unless its headers give its own.
+    defaults: MessageProperties,
     requests: Option<mpsc::Sender<Outbound>>,
     progress: Option<watch::Receiver<Progress>>,
+    refusals: Option<mpsc::UnboundedReceiver<Refusal>>,
     task: Option<JoinHandle<()>>,
     sent: u64,
 }
@@ -331,7 +449,7 @@ impl MqttSink {
             Some(id) => id,
             None => format!("openduct-{pipeline}-{}", unique()),
         };
-        let (options, endpoint) = options(&s, client_id, true)?;
+        let (options, endpoint) = options(&s, client_id, true, 0)?;
         let topic = s.required("topic")?;
         if topic.replace("{key}", "x").contains(['+', '#', '\0']) || topic.len() > 65_535 {
             return Err(format!(
@@ -339,21 +457,47 @@ impl MqttSink {
                 s.path("topic")
             ));
         }
+        let response_topic = s.text("response_topic")?;
+        if let Some(t) = &response_topic
+            && (t.is_empty() || t.contains(['+', '#', '\0']) || t.len() > 65_535)
+        {
+            return Err(format!(
+                "{}: is an MQTT topic to answer to, with no + or #",
+                s.path("response_topic")
+            ));
+        }
+        let message_expiry = match s.text("message_expiry")? {
+            Some(_) => Some(seconds(&s, "message_expiry", Duration::ZERO)?),
+            None => None,
+        };
+        let defaults = MessageProperties {
+            content_type: s.text("content_type")?,
+            response_topic,
+            expiry: message_expiry,
+            ..MessageProperties::default()
+        };
         Ok(Self {
             options,
             endpoint,
             topic,
             qos: qos(&s)?,
             retain: s.boolean("retain", false)?,
+            defaults,
             requests: None,
             progress: None,
+            refusals: None,
             task: None,
             sent: 0,
         })
     }
 
     pub(crate) fn describe(&self) -> String {
-        format!("{} {}", self.endpoint.shown(), self.topic)
+        format!(
+            "{} {}{}",
+            self.endpoint.shown(),
+            self.topic,
+            self.endpoint.version()
+        )
     }
 
     fn connected(&mut self) -> (mpsc::Sender<Outbound>, watch::Receiver<Progress>) {
@@ -362,15 +506,57 @@ impl MqttSink {
         }
         let (requests, requests_rx) = mpsc::channel(2 * BATCH);
         let (tx, progress) = watch::channel(Progress::default());
+        let (refusals_tx, refusals) = mpsc::unbounded_channel();
         self.task = Some(tokio::spawn(session::publisher(
             self.options.clone(),
             requests_rx,
             tx,
+            refusals_tx,
         )));
         self.requests = Some(requests.clone());
         self.progress = Some(progress.clone());
+        self.refusals = Some(refusals);
         self.sent = 0;
         (requests, progress)
+    }
+
+    /// MQTT 5's properties for a message: its headers as user properties, but for those that name a property
+    /// (`mqtt-content-type`, `mqtt-response-topic`, `mqtt-correlation-data`, `mqtt-message-expiry`), which set it,
+    /// and `mqtt-topic`, which says where it was read from and is not sent. Settings give what headers do not.
+    fn properties_for(&self, record: &SinkRecord) -> Result<MessageProperties, String> {
+        let mut p = self.defaults.clone();
+        if self.endpoint.version == Version::V311 {
+            return Ok(p);
+        }
+        for (name, value) in &record.headers {
+            let text = || {
+                String::from_utf8(value.clone()).map_err(|_| {
+                    format!("the header {name:?} is not UTF-8 text, which an MQTT 5 property must be")
+                })
+            };
+            match name.as_str() {
+                TOPIC => {}
+                CONTENT_TYPE => p.content_type = Some(text()?),
+                RESPONSE_TOPIC => {
+                    let topic = text()?;
+                    if topic.is_empty() || topic.contains(['+', '#']) {
+                        return Err(format!(
+                            "the header {RESPONSE_TOPIC} is not an MQTT topic to answer to: {topic:?}"
+                        ));
+                    }
+                    p.response_topic = Some(topic);
+                }
+                CORRELATION_DATA => p.correlation_data = Some(Bytes::copy_from_slice(value)),
+                MESSAGE_EXPIRY => {
+                    let seconds = text()?.trim().parse::<u32>().map_err(|_| {
+                        format!("the header {MESSAGE_EXPIRY} is not a whole number of seconds")
+                    })?;
+                    p.expiry = Some(seconds);
+                }
+                _ => p.user.push((name.clone(), text()?)),
+            }
+        }
+        Ok(p)
     }
 
     /// The topic a message goes to, or why it cannot go.
@@ -406,7 +592,9 @@ impl MqttSink {
                 .unwrap_or_else(|| "the MQTT connection stopped".to_owned())
         };
         let mut rejected = Vec::new();
-        for record in records {
+        // What was sent of this batch, by number, to give back any the MQTT broker refuses.
+        let mut sent: BTreeMap<u64, (SinkRecord, Bytes)> = BTreeMap::new();
+        for mut record in records {
             if record.value.len() > MAX_PACKET - OVERHEAD {
                 rejected.push((
                     record,
@@ -414,19 +602,26 @@ impl MqttSink {
                 ));
                 continue;
             }
-            match self.topic_for(&record) {
-                Ok(topic) => {
+            let ready = self
+                .topic_for(&record)
+                .and_then(|topic| Ok((topic, self.properties_for(&record)?)));
+            match ready {
+                Ok((topic, properties)) => {
+                    let payload = Bytes::from(std::mem::take(&mut record.value));
                     let publish = Publish {
                         topic,
-                        payload: Bytes::from(record.value),
+                        payload: payload.clone(),
                         qos: self.qos,
                         retain: self.retain,
                         dup: false,
                         pkid: 0,
+                        properties,
                     };
-                    if requests.send(Outbound::Publish(publish)).await.is_err() {
+                    let seq = self.sent;
+                    if requests.send(Outbound::Publish { seq, publish }).await.is_err() {
                         return Err(failed(&progress));
                     }
+                    sent.insert(seq, (record, payload));
                     self.sent += 1;
                 }
                 Err(reason) => rejected.push((record, reason)),
@@ -444,6 +639,15 @@ impl MqttSink {
         if !delivered {
             return Err(failed(&progress));
         }
+        // Each refusal was reported before its message was counted as done, so all of this batch's are here.
+        if let Some(refusals) = self.refusals.as_mut() {
+            while let Ok((seq, why)) = refusals.try_recv() {
+                if let Some((mut record, payload)) = sent.remove(&seq) {
+                    record.value = payload.to_vec();
+                    rejected.push((record, why));
+                }
+            }
+        }
         Ok(SinkOutcome {
             durable: through,
             rejected,
@@ -452,6 +656,7 @@ impl MqttSink {
 
     pub(crate) async fn close(&mut self) {
         self.progress = None;
+        self.refusals = None;
         if let Some(requests) = self.requests.take() {
             let _ = requests.send(Outbound::Stop).await;
         }
@@ -493,11 +698,165 @@ mod tests {
 
     #[test]
     fn topic_filters_follow_the_standard() {
-        for good in ["a/b", "a/+/c", "#", "a/#", "+", "+/+", "/a"] {
+        for good in [
+            "a/b",
+            "a/+/c",
+            "#",
+            "a/#",
+            "+",
+            "+/+",
+            "/a",
+            "$share/line-1/plant/+/state",
+            "$share/g/#",
+        ] {
             assert!(valid_filter(good), "{good}");
         }
-        for bad in ["", "a/#/c", "a#", "a/b+", "a/+b/c", "a\0b"] {
+        for bad in [
+            "",
+            "a/#/c",
+            "a#",
+            "a/b+",
+            "a/+b/c",
+            "a\0b",
+            "$share/g",
+            "$share//a",
+            "$share/g+/a",
+            "$share/g/a/#/b",
+        ] {
             assert!(!valid_filter(bad), "{bad:?}");
         }
+    }
+
+    fn connector(settings: &[(&str, &str)]) -> Connector {
+        Connector {
+            language: "cel".to_owned(),
+            kind: "mqtt".into(),
+            path: "to.mqtt".into(),
+            settings: settings
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), openduct_pipeline::Setting::Text((*v).to_owned())))
+                .collect(),
+        }
+    }
+
+    fn record(headers: &[(&str, &[u8])]) -> SinkRecord {
+        SinkRecord {
+            key: None,
+            value: b"{}".to_vec(),
+            headers: headers
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), v.to_vec()))
+                .collect(),
+            partition: 0,
+            offset: 0,
+        }
+    }
+
+    #[test]
+    fn mqtt_5_is_asked_for_and_its_settings_are_refused_under_3_1_1() {
+        let limits = || Limits::check(true);
+        let v5 = MqttSink::build(
+            &connector(&[("url", "mqtt://b"), ("topic", "t"), ("version", "5")]),
+            "p",
+            limits(),
+        )
+        .unwrap();
+        assert!(v5.describe().ends_with("(MQTT 5)"));
+        let err = MqttSink::build(
+            &connector(&[
+                ("url", "mqtt://b"),
+                ("topic", "t"),
+                ("content_type", "text/plain"),
+            ]),
+            "p",
+            limits(),
+        )
+        .unwrap_err();
+        assert_eq!(err, "to.mqtt.content_type: is for MQTT 5 only: add version: 5");
+        let err = MqttSink::build(
+            &connector(&[("url", "mqtt://b"), ("topic", "t"), ("version", "6")]),
+            "p",
+            limits(),
+        )
+        .unwrap_err();
+        assert!(err.contains("is 3.1.1 (the default) or 5"), "{err}");
+        let err = MqttSink::build(
+            &connector(&[
+                ("url", "mqtt://b"),
+                ("topic", "t"),
+                ("version", "5"),
+                ("response_topic", "a/+"),
+            ]),
+            "p",
+            limits(),
+        )
+        .unwrap_err();
+        assert!(err.contains("with no + or #"), "{err}");
+    }
+
+    #[test]
+    fn headers_become_mqtt_5_properties_and_back() {
+        let sink = MqttSink::build(
+            &connector(&[
+                ("url", "mqtt://b"),
+                ("topic", "t"),
+                ("version", "5"),
+                ("content_type", "application/json"),
+                ("message_expiry", "1m"),
+            ]),
+            "p",
+            Limits::check(true),
+        )
+        .unwrap();
+        let p = sink
+            .properties_for(&record(&[
+                (TOPIC, b"came/from"),
+                (RESPONSE_TOPIC, b"replies/1"),
+                (CORRELATION_DATA, &[0, 255]),
+                ("site", b"north"),
+                (CONTENT_TYPE, b"text/csv"),
+            ]))
+            .unwrap();
+        assert_eq!(
+            p.content_type.as_deref(),
+            Some("text/csv"),
+            "a header wins over the setting"
+        );
+        assert_eq!(p.expiry, Some(60));
+        assert_eq!(p.response_topic.as_deref(), Some("replies/1"));
+        assert_eq!(p.correlation_data.as_deref(), Some(&[0u8, 255][..]));
+        assert_eq!(p.user, vec![("site".to_owned(), "north".to_owned())]);
+        // A header that is not text cannot be a user property; an expiry that is not a number is refused.
+        assert!(
+            sink.properties_for(&record(&[("raw", &[0xff])]))
+                .unwrap_err()
+                .contains("not UTF-8")
+        );
+        assert!(
+            sink.properties_for(&record(&[(MESSAGE_EXPIRY, b"soon")]))
+                .is_err()
+        );
+        // Read back, the same properties are headers again.
+        let read = Publish {
+            topic: "t".to_owned(),
+            payload: Bytes::new(),
+            qos: 1,
+            retain: false,
+            dup: false,
+            pkid: 1,
+            properties: p,
+        };
+        let names: Vec<String> = headers(&read).into_iter().map(|(k, _)| k).collect();
+        assert_eq!(
+            names,
+            [
+                TOPIC,
+                CONTENT_TYPE,
+                RESPONSE_TOPIC,
+                CORRELATION_DATA,
+                MESSAGE_EXPIRY,
+                "site"
+            ]
+        );
     }
 }

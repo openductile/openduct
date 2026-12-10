@@ -75,3 +75,14 @@ stops.
 Networks drop answers. A producer that never heard "stored" sends the message again. With idempotence switched on
 (most clients' default), OpenDuct recognises the repeat and stores the message once, so a retry never creates a
 duplicate.
+
+## Compaction
+
+A topic created with `cleanup.policy=compact` keeps, of the messages with a key, only the newest of each key: a
+table of the latest value per key, kept as a log ([log compaction](../protocol.md#log-compaction)).
+
+## Transactions
+
+A producer with a `transactional.id` writes to several partitions, and commits its consumer group's offsets, as one
+whole: all of it is seen, or none. A consumer with `isolation.level=read_committed` reads only what was committed
+([transactions](../protocol.md#transactions)).

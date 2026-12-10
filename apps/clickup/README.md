@@ -16,10 +16,10 @@ Two ways:
 - **A personal API token** (a ClickUp credential): in ClickUp, your avatar, **Settings → Apps → API Token →
   Generate**. It starts `pk_`, acts as you, and does not run out. ClickUp takes it in the `Authorization` header as
   it is.
-- **Sign in with ClickUp** (a ClickUp sign-in): the installation's admin, a workspace owner or admin in ClickUp,
-  registers an app once at **Settings → Apps → Create new app**, with the callback address shown under **Settings →
-  App sign-ins** (`https://<your studio>/oauth/callback`) as its redirect URL, and copies its client ID and secret
-  there. A workspace then **Connects** under Credentials and chooses which of its ClickUp workspaces the token may
+- **Sign in with ClickUp** (a ClickUp sign-in): whoever adds the credential, a workspace owner or admin in ClickUp,
+  registers an app at **Settings → Apps → Create new app**, with the callback address shown in the credential's form
+  (`https://<your studio>/oauth/callback`) as its redirect URL, and types its client ID and secret into the
+  credential. It then **Connects** and chooses which of its ClickUp workspaces the token may
   reach. ClickUp has no scopes; its tokens do not run out.
 
 Most actions name a workspace, space, folder or list by its id: **List your workspaces** gives the workspaces' ids,

@@ -382,6 +382,11 @@ impl Workflows for Others {
                     "name": "Double", "trigger": "manual",
                     "steps": [{ "name": "doubled", "set": { "total": "value.total * 2" } }],
                 }),
+                // Found by its name, as a folder of workflow files finds one.
+                "Double it" => json!({
+                    "name": "Double it", "trigger": "manual",
+                    "steps": [{ "name": "doubled", "set": { "total": "value.total * 2" } }],
+                }),
                 "again" => json!({
                     "name": "Again", "trigger": "manual",
                     "steps": [{ "name": "inner", "run_workflow": { "workflow": "again" } }],
@@ -414,6 +419,14 @@ steps:
     assert_eq!(got["result"], json!({ "total": 42 }));
     assert_eq!(got["steps"]["doubled"], json!({ "total": 42 }));
 
+    // Named by its name where the workflows are files: it runs under the id its own name gives.
+    let named = Workflow::parse(
+        "name: By name\nsteps:\n  - name: double\n    run_workflow: { workflow: Double it, input: \"{'total': value.amount}\" }\n",
+    )
+    .unwrap();
+    let got = result(&go(&named, &event(r#"{"amount": 4}"#), &test), "double");
+    assert_eq!(got["result"], json!({ "total": 8 }), "{got}");
+
     // A workflow that runs itself stops, a few deep.
     let again =
         Workflow::parse("name: Again\nsteps:\n  - name: inner\n    run_workflow: { workflow: again }\n")
@@ -436,7 +449,7 @@ steps:
 fn the_failed_trigger_names_another_workflow() {
     let w = Workflow::parse("name: Tell the team\ntrigger: { failed: { workflow: orders } }\nsteps: []\n")
         .unwrap();
-    assert!(matches!(&w.trigger, Trigger::Failed { workflow } if workflow == "orders"));
+    assert!(matches!(&w.trigger, Trigger::Failed { workflow, may_wait: false } if workflow == "orders"));
     let own =
         Workflow::parse("name: Orders\nid: orders\ntrigger: { failed: { workflow: orders } }\nsteps: []\n");
     assert!(own.unwrap_err().contains("not this one"));

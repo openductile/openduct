@@ -13,7 +13,7 @@ one, because ApiVersions does not offer it. Nothing a client sends can stop the 
 | Fetch | 1 | 4–12 | See [Fetching](#fetching). |
 | ListOffsets | 2 | 1–7 | Earliest, latest, by timestamp, and the record with the largest timestamp (v7). From v4, with the leader epoch of the batch holding the offset (past the last batch, the epoch now). |
 | DeleteRecords | 21 | 0–2 | A partition starts at the offset asked from now on (`-1`: its high watermark), answered with its new low watermark (Delete on the topic). Reads before it answer `OFFSET_OUT_OF_RANGE`; segments holding only offsets before it are removed; offsets go on from where they were. Never moved back; past the high watermark: `OFFSET_OUT_OF_RANGE`. Kept across restarts, and in a cluster resolved by the partition's leader and replicated, so every copy - one rebuilt from a snapshot too - starts at the same offset. |
-| Metadata | 3 | 0–12 | Each partition's leader, replicas and leader epoch: the broker itself, or in a cluster the leader of the partition's group (`LEADER_NOT_AVAILABLE` during an election). It creates topics on request only when `--auto-create-topics` is on. |
+| Metadata | 3 | 0–12 | Each partition's leader, replicas and leader epoch: the broker itself, or in a cluster the leader of the partition's group (`LEADER_NOT_AVAILABLE` during an election). It creates a missing topic it is asked for (v4+: when the request allows it), with `--default-partitions` partitions (1 unless set), unless `--auto-create-topics false` or access rules turn that off. A Produce creates a missing topic the same way; a Fetch never does. |
 | OffsetCommit | 8 | 2–8 | Committed offsets are kept by the store, durably for the file store. |
 | OffsetFetch | 9 | 1–8 | One group (v1–7) or several (v8). Never-committed partitions answer `-1`. |
 | FindCoordinator | 10 | 0–4 | A group's coordinator: on its own, the broker itself; in a cluster, the leader of the group's partition of the internal `__consumer_offsets` topic, so groups spread over the brokers (other brokers answer group requests `NOT_COORDINATOR`). Transaction coordinators: `COORDINATOR_NOT_AVAILABLE`. |
@@ -59,7 +59,8 @@ one, because ApiVersions does not offer it. Nothing a client sends can stop the 
   (magic 0 or 1) answers `UNSUPPORTED_FOR_MESSAGE_FORMAT`. A malformed one answers `INVALID_RECORD`. Nothing is
   stored from a refused batch.
 - **acks.** `acks=1` and `acks=-1` (all) are answered once the batch is as durable as the store promises; for
-  the file store, that is on disk after `fsync`. There are no replicas to wait for, so both mean the same.
+  the file store, that is on disk after `fsync`. On one broker there are no replicas to wait for; in a cluster
+  every write waits for a majority of the partition's copies. Either way `acks=1` and `acks=-1` mean the same.
   `acks=0` is stored the same way but, as the protocol says, never answered. Any other value answers
   `INVALID_REQUIRED_ACKS`.
 - **Idempotent producers.** Each producer's last five batches per partition are remembered, and the file store
@@ -74,7 +75,7 @@ one, because ApiVersions does not offer it. Nothing a client sends can stop the 
 
 - A Fetch returns batches exactly as stored, from the batch holding the requested offset onwards. Clients skip
   the records before their offset, as they do with Kafka.
-- **Long polling.** A Fetch with too little data waits up to its `max_wait_ms`, capped at 30 seconds by default.
+- **Long polling.** A Fetch with too little data waits up to its `max_wait_ms`, capped at 30 seconds.
   It answers as soon as anything is appended, or at once when the broker is stopping.
 - **Sizes.** An answer carries at most `--max-fetch-mib` (55 MiB by default) whatever the client asks, and each
   partition at most its `partition_max_bytes`. The first batch is always sent whole, even if it is larger, so a
@@ -178,8 +179,8 @@ on a laptop's disk (`how_long_a_pass_takes` in the storage crate measures it).
     deleted.
   - `cleanup.policy` (`delete`, `compact` or `compact,delete`), `delete.retention.ms`, `min.compaction.lag.ms`,
     `retention.bytes` and `max.message.bytes` are taken as IncrementalAlterConfigs takes them, and a value that
-    cannot be taken answers `INVALID_CONFIG` with no topic made. See "Log compaction" below for what a compacted
-    topic does today.
+    cannot be taken answers `INVALID_CONFIG` with no topic made. See [Log compaction](#log-compaction) above for
+    what a compacted topic does.
   - Other settings are accepted and have no effect: replication factors, segment sizes and similar tuning are the
     broker's and the store's to decide.
   - Any replication factor is accepted. Durability is the store's: for the file store, `fsync` on every
@@ -213,24 +214,40 @@ on a laptop's disk (`how_long_a_pass_takes` in the storage crate measures it).
 | 1 | `OFFSET_OUT_OF_RANGE` | A Fetch before the first kept offset or past the end. |
 | 2 | `CORRUPT_MESSAGE` | A batch whose CRC does not match. |
 | 3 | `UNKNOWN_TOPIC_OR_PARTITION` | No such topic or partition. |
+| 5 | `LEADER_NOT_AVAILABLE` | In a cluster, the partition has no leader now (an election): ask again shortly. |
+| 6 | `NOT_LEADER_OR_FOLLOWER` | In a cluster, a request sent to a broker that does not lead the partition: refresh metadata. |
 | 10 | `MESSAGE_TOO_LARGE` | A record batch larger than its topic's `max.message.bytes`. |
 | 15 | `COORDINATOR_NOT_AVAILABLE` | The transaction coordinator's topic has no leader now, or the cluster does not keep transactions yet; a partition of the transaction is between leaders. |
+| 16 | `NOT_COORDINATOR` | In a cluster, a group or transaction request sent to a broker that is not its coordinator: find the coordinator again. |
 | 17 | `INVALID_TOPIC_EXCEPTION` | A topic name outside Kafka's rules. |
 | 21 | `INVALID_REQUIRED_ACKS` | acks other than 0, 1 or -1. |
 | 22 | `ILLEGAL_GENERATION` | A group request from an old generation. |
 | 23 | `INCONSISTENT_GROUP_PROTOCOL` | A member with no protocol in common with the group. |
+| 24 | `INVALID_GROUP_ID` | A JoinGroup with an empty group id. |
 | 25 | `UNKNOWN_MEMBER_ID` | A member the group does not know (expired, or after a broker restart): rejoin. |
 | 26 | `INVALID_SESSION_TIMEOUT` | A session timeout outside 1 s to 30 min. |
 | 27 | `REBALANCE_IN_PROGRESS` | The group is rebalancing: rejoin. |
+| 29 | `TOPIC_AUTHORIZATION_FAILED` | A topic the principal may not use as asked ([access rules](security.md)). |
 | 30 | `GROUP_AUTHORIZATION_FAILED` | A group the principal may not use (or, for DescribeGroups, describe). |
+| 31 | `CLUSTER_AUTHORIZATION_FAILED` | A request on the cluster (a broker's settings, a transaction marker) the principal may not make. |
+| 33 | `UNSUPPORTED_SASL_MECHANISM` | A SASL mechanism the broker does not offer. |
+| 34 | `ILLEGAL_SASL_STATE` | A SASL request out of turn. |
 | 35 | `UNSUPPORTED_VERSION` | An ApiVersions version newer than 3. |
 | 36 | `TOPIC_ALREADY_EXISTS` | Creating a topic that exists. |
-| 37 | `INVALID_PARTITIONS` | Fewer than 1 or more than 10,000 partitions. |
-| 40 | `INVALID_CONFIG` | A topic setting OpenDuct cannot honour, such as compaction. |
-| 42 | `INVALID_REQUEST` | A transactional batch in a request that names no transactional id. |
+| 37 | `INVALID_PARTITIONS` | Fewer than 1 or more than 10,000 partitions, or a CreatePartitions asking for no more than the topic has. |
+| 39 | `INVALID_REPLICA_ASSIGNMENT` | Placements that do not match the partitions asked for, a move called back, or a change to the partitions of an internal topic. |
+| 40 | `INVALID_CONFIG` | A topic setting OpenDuct does not take, or a value out of range. |
+| 42 | `INVALID_REQUEST` | A transactional batch in a request that names no transactional id; a broker's settings changed through the protocol, or asked of another broker. |
 | 43 | `UNSUPPORTED_FOR_MESSAGE_FORMAT` | A batch older than the v2 format. |
 | 45 | `OUT_OF_ORDER_SEQUENCE_NUMBER` | An idempotent producer's sequence has a gap. |
+| 47 | `INVALID_PRODUCER_EPOCH` | A transactional request with a newer epoch than the coordinator gave. |
+| 48 | `INVALID_TXN_STATE` | A transactional request out of turn for the transaction's stage. |
+| 49 | `INVALID_PRODUCER_ID_MAPPING` | A transactional id with no producer id, or another one than the coordinator gave. |
+| 50 | `INVALID_TRANSACTION_TIMEOUT` | A transaction timeout outside 1 ms to 15 minutes. |
+| 51 | `CONCURRENT_TRANSACTIONS` | The transaction is still being committed or aborted: try again shortly. |
+| 53 | `TRANSACTIONAL_ID_AUTHORIZATION_FAILED` | A transactional id the principal may not use. |
 | 56 | `KAFKA_STORAGE_ERROR` | The store could not read or write. |
+| 58 | `SASL_AUTHENTICATION_FAILED` | A wrong user name, password or token. |
 | 68 | `NON_EMPTY_GROUP` | DeleteGroups for a group with members; OffsetDelete in a group with members that is not a consumer group. |
 | 69 | `GROUP_ID_NOT_FOUND` | DescribeGroups v6, DeleteGroups or OffsetDelete for a group that does not exist. |
 | 74 | `FENCED_LEADER_EPOCH` | An OffsetForLeaderEpoch naming an older leader epoch than the leader's: refresh metadata. |
@@ -238,7 +255,7 @@ on a laptop's disk (`how_long_a_pass_takes` in the storage crate measures it).
 | 79 | `MEMBER_ID_REQUIRED` | A new group member: join again with the given id. |
 | 86 | `GROUP_SUBSCRIBED_TO_TOPIC` | OffsetDelete for a topic the group's members subscribe to. |
 | 87 | `INVALID_RECORD` | A malformed batch, or a control batch (a transaction's marker) sent by a client. |
-| 90 | `PRODUCER_FENCED` | An idempotent producer's epoch is older than the newest seen. |
-| 100 | `UNKNOWN_TOPIC_ID` | A DeleteTopics naming a topic by id. |
+| 90 | `PRODUCER_FENCED` | A producer's epoch is older than the newest seen: an idempotent producer restarted, or a transactional id taken over by another holder. |
+| 100 | `UNKNOWN_TOPIC_ID` | A DeleteTopics naming an id no topic has. |
 | 114 | `MISMATCHED_ENDPOINT_TYPE` | A DescribeCluster for the controllers' endpoint. |
 | 115 | `UNSUPPORTED_ENDPOINT_TYPE` | A DescribeCluster for an endpoint type not known. |

@@ -1,0 +1,149 @@
+format: 2
+name: Local model - write a short reply from given facts
+description: >-
+  A customer's message comes in on the webhook with the facts a reply may use ({"message": ..., "language": ...,
+  "customer_name": ..., "sign_off": ..., "facts": [{"text": ..., "required": true, "must_include": [...]}]}). A small
+  model on this machine writes the reply. Code then checks it: at most 80 words, every required fact's values in it
+  as written, no number that is not in the facts, no name that is not in the facts or the message, and the language
+  of the customer's message. A reply that fails any check goes to a person as an approval; the others are written to
+  the replies_ready data table, where the step that sends them would follow. Needs: an AI credential called
+  local-model (Ollama on this machine) and a data table called replies_ready (columns item, reply).
+category: AI
+# The model sign-in (local-model): for a model that thinks unless told not to, make it with the Messages shape
+# (api: messages, base_url http://localhost:11434/v1). The chat completions shape sends the model no word about
+# thinking, the thinking is counted against max_tokens, and the answer comes back empty: the step fails and the item
+# goes to a person. Seen on 2026-12-06 with nemotron-3.5-bolt:e4b through Ollama 0.40.21.
+trigger:
+  # Left empty here: give the webhook a token of its own before it is reachable by anyone else.
+  webhook: { token: "" }
+# What a test runs on: a message and the facts for its reply.
+sample:
+  id: reply-000
+  language: en
+  customer_name: Mara Quill
+  sign_off: Larkfield Support
+  message: Hi, when will my order ORD-482913 be sent? I need it before the holidays.
+  facts:
+    - { text: "Order ORD-482913 will be sent on 14 December 2026.", required: true, must_include: ["ORD-482913", "14 December 2026"] }
+    - { text: "Delivery takes 3 working days.", required: true, must_include: ["3 working days"] }
+steps:
+  - name: facts
+    javascript: |
+      return { list: (value.facts || []).map((f) => "- " + f.text).join("\n") };
+  - name: write
+    on_error: continue
+    ai:
+      credential: local-model
+      temperature: 0
+      max_tokens: 300
+      system: >-
+        You write short replies to customers for a company's support team. Use only the facts you are given: state
+        every fact, copy every number, date, name and reference exactly as the fact writes it, and add no other
+        number, date, name, price, promise or detail. If the customer asks something the facts do not answer, say
+        that a colleague will follow up on that point. Write in the language of the customer's message. At most 80
+        words. Start with a greeting to the customer by name, end with the sign-off. Plain text, no formatting.
+      prompt: |-
+        Customer's name: {{ value.customer_name }}
+        Sign-off: {{ value.sign_off }}
+
+        Customer's message:
+        {{ value.message }}
+
+        Facts:
+        {{ steps.facts.list }}
+  # The rule for "doubtful" is code. This is also the whole of the scoring: no model judges the reply.
+  - name: check
+    javascript: |
+      // reply-check:start
+      const a = steps.write || {};
+      const reply = typeof a.text === "string" ? a.text.trim() : "";
+      const facts = value.facts || [];
+      const lang = String(value.language || "en");
+      const allowed = facts.map((f) => f.text).join("\n") + "\n" + value.customer_name + "\n" + value.sign_off;
+      const lower = (s) => String(s).toLowerCase();
+      const checks = { answered: true, length: true, facts: true, numbers: true, names: true, language: true };
+      const why = [];
+      if (a.error || !reply) { checks.answered = false; why.push("no reply"); }
+      const words = reply.split(/\s+/).filter(Boolean);
+      if (words.length > 80) { checks.length = false; why.push(words.length + " words, more than 80"); }
+      // 1. Every required fact's values, as written.
+      for (const f of facts) {
+        if (!f.required) continue;
+        for (const m of f.must_include || [])
+          if (!lower(reply).includes(lower(m))) { checks.facts = false; why.push("missing: " + m); }
+      }
+      // 2. No number that is not in the facts (digits compared, so 1,200 and 1200 are the same number).
+      const digitRuns = (s) => (String(s).match(/\d[\d.,:\/-]*\d|\d/g) || []).flatMap((r) => [r.replace(/\D/g, "")].concat(r.split(/\D+/)));
+      const known = new Set(digitRuns(allowed));
+      for (const run of String(reply).match(/\d[\d.,:\/-]*\d|\d/g) || []) {
+        const whole = run.replace(/\D/g, "");
+        if (!known.has(whole) && !run.split(/\D+/).filter(Boolean).every((p) => known.has(p))) {
+          checks.numbers = false; why.push("a number not in the facts: " + run);
+        }
+      }
+      // 3. No name that is not in the facts or the customer's message: a capitalised word inside a sentence.
+      //    Not applied to German, where every noun is capitalised.
+      if (lang !== "de") {
+        const source = lower(allowed + "\n" + value.message);
+        const usual = new Set(("i i'm i'll i've i'd monday tuesday wednesday thursday friday saturday sunday january february march april may june july " +
+          "august september october november december mr mrs ms dr dear hello hi regards thanks thank best kind sincerely " +
+          "madame monsieur bonjour cordialement merci señor señora estimado estimada hola saludos gracias atentamente usted ud").split(" "));
+        const sentences = reply.split(/(?<=[.!?:;\n])\s+|\n+/);
+        for (const s of sentences) {
+          const tokens = s.split(/\s+/).filter(Boolean);
+          tokens.forEach((t, i) => {
+            const w = t.replace(/^[^\p{L}]+|[^\p{L}']+$/gu, "");
+            if (i === 0 || !w || !/^\p{Lu}\p{Ll}/u.test(w)) return;
+            if (usual.has(lower(w))) return;
+            if (!source.includes(lower(w))) { checks.names = false; why.push("a name not in the facts: " + w); }
+          });
+        }
+      }
+      // 4. The language of the customer's message, by its commonest small words.
+      const small = {
+        en: " the and is are was were your you we will to of for on in has have been that this with it can be at by from ",
+        es: " el la los las y es su sus usted que de del en para con se ha un una por le al lo no más hasta cada este esta puede fue ",
+        de: " der die das und ist sind sie ihre ihr wir wird werden wurde zu von für mit am im in den dem nicht ein eine alle bis kann auf es ",
+        fr: " le la les et est votre vous nous de du pour sur avec des un une que sera a à été au en peut doit être dans ce il ",
+      };
+      const count = (l) => lower(reply).split(/[^\p{L}']+/u).filter((w) => small[l].includes(" " + w + " ")).length;
+      // Another language only when its small words clearly outnumber those of the language asked for.
+      const best = Object.keys(small).filter((l) => l !== lang).sort((x, y) => count(y) - count(x))[0];
+      if (reply && count(best) > count(lang)) { checks.language = false; why.push("written in " + best + ", not " + lang); }
+      const passed = Object.values(checks).every(Boolean);
+      return { doubtful: !passed, passed, checks, why: why.join("; "), words: words.length, reply };
+      // reply-check:end
+  - name: answer
+    respond:
+      status: 200
+      within: 3m
+      body:
+        id: "{{ value.id }}"
+        reply: "{{ steps.check.reply }}"
+        passed: "{{ steps.check.passed }}"
+        checks: "{{ steps.check.checks }}"
+        words: "{{ steps.check.words }}"
+        doubtful: "{{ steps.check.doubtful }}"
+        why: "{{ steps.check.why }}"
+        error: "{{ steps.write.error }}"
+        usage: "{{ steps.write.usage }}"
+        metrics: "{{ steps.write.metrics }}"
+  - name: route
+    if:
+      when: "{{ steps.check.doubtful }}"
+      then:
+        - name: ask_a_person
+          approval:
+            title: "Check this reply before it is sent: {{ steps.check.why }}"
+            description: "{{ steps.check.reply }}"
+            comment: true
+            timeout: 7d
+            on_timeout: continue
+      else:
+        - name: ready
+          table:
+            name: replies_ready
+            action: insert
+            row:
+              item: "{{ value.id }}"
+              reply: "{{ steps.check.reply }}"

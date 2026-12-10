@@ -61,57 +61,95 @@ export function VariablesSettings(props: { workspace: string }) {
       setNote({ ok: false, text: e instanceof Error ? e.message : "cannot save them" });
     }
   };
+  const add = () => {
+    setLines([...lines, { name: "", value: "" }]);
+    setDirty(true);
+  };
+  const remove = (i: number) => {
+    setLines(lines.filter((_, at) => at !== i));
+    setDirty(true);
+  };
   return (
     <div className="variables-settings">
-      <div className="set-row">
-        <div className="set-name">
-          <span>Variables</span>
-          <span className="hint">
-            Values every workflow here reads, as <code>{"{{ vars.region }}"}</code>. Not for secrets: a key or a password is a credential.
-          </span>
-        </div>
-        <div className="set-control">
-          {lines.length === 0 && <span className="set-value">None yet</span>}
-          {change && (
-            <>
-              <button className="quiet" onClick={() => setLines([...lines, { name: "", value: "" }])}>
-                Add
-              </button>
-              <button disabled={!dirty || problem !== ""} onClick={save}>
-                Save
-              </button>
-            </>
-          )}
-          {(problem || note) && <span className={problem || !note?.ok ? "error set-note" : "ok set-note"}>{problem || note?.text}</span>}
-        </div>
-      </div>
-      {lines.length > 0 && (
-        <ul className="variables" aria-label="Variables">
-          {lines.map((l, i) => (
-            <li key={i}>
-              {change ? (
-                <>
-                  <input aria-label="Name" placeholder="region" value={l.name} onChange={(e) => edit(i, { name: e.target.value })} />
-                  <input aria-label={`${l.name || "Its"} value`} placeholder="eu-west" value={l.value} onChange={(e) => edit(i, { value: e.target.value })} />
-                  <button
-                    className="quiet"
-                    aria-label={`Remove ${l.name || "it"}`}
-                    onClick={() => {
-                      setLines(lines.filter((_, at) => at !== i));
-                      setDirty(true);
-                    }}
-                  >
-                    Remove
-                  </button>
-                </>
-              ) : (
-                <>
-                  <code>vars.{l.name}</code> <span className="set-value">{l.value}</span>
-                </>
+      <p className="var-intro">Values every workflow here reads. Not for secrets: a key or a password is a credential.</p>
+      <div className="var-wrap">
+        <table className="var-table" aria-label="Variables">
+          <colgroup>
+            <col className="var-col-name" />
+            <col />
+            <col className="var-col-use" />
+            {change && <col className="var-col-do" />}
+          </colgroup>
+          <thead>
+            <tr>
+              <th scope="col">Name</th>
+              <th scope="col">Value</th>
+              <th scope="col">In a step</th>
+              {change && (
+                <th scope="col">
+                  <span className="visually-hidden">Remove</span>
+                </th>
               )}
-            </li>
-          ))}
-        </ul>
+            </tr>
+          </thead>
+          <tbody>
+            {lines.length === 0 && !change && (
+              <tr>
+                <td colSpan={3} className="var-empty">
+                  None yet
+                </td>
+              </tr>
+            )}
+            {lines.map((l, i) => (
+              <tr key={i}>
+                {change ? (
+                  <>
+                    <td>
+                      <input aria-label="Name" placeholder="region" value={l.name} onChange={(e) => edit(i, { name: e.target.value })} />
+                    </td>
+                    <td>
+                      <input aria-label={`${l.name || "Its"} value`} placeholder="eu-west" value={l.value} onChange={(e) => edit(i, { value: e.target.value })} />
+                    </td>
+                  </>
+                ) : (
+                  <>
+                    <td>
+                      <code className="var-name">{l.name}</code>
+                    </td>
+                    <td className="var-value">{l.value}</td>
+                  </>
+                )}
+                <td>{l.name.trim() ? <code className="var-use">{`{{ vars.${l.name.trim()} }}`}</code> : <span className="hint">-</span>}</td>
+                {change && (
+                  <td className="var-do">
+                    <button className="quiet danger-quiet" aria-label={`Remove ${l.name || "it"}`} onClick={() => remove(i)}>
+                      Remove
+                    </button>
+                  </td>
+                )}
+              </tr>
+            ))}
+            {change && (
+              <tr className="var-add">
+                <td colSpan={4}>
+                  <button className="link" onClick={add}>
+                    + Add a variable
+                  </button>
+                </td>
+              </tr>
+            )}
+          </tbody>
+        </table>
+      </div>
+      {change && (
+        <div className="set-foot var-foot">
+          <div className="set-foot-do">
+            <button className="primary" disabled={!dirty || problem !== ""} onClick={save}>
+              Save
+            </button>
+            {(problem || note) && <span className={problem || !note?.ok ? "error set-note" : "ok set-note"}>{problem || note?.text}</span>}
+          </div>
+        </div>
       )}
     </div>
   );

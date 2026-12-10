@@ -6,15 +6,14 @@ Written by hand from Google's Tasks API reference, <https://developers.google.co
 and its discovery document (`https://tasks.googleapis.com/$discovery/rest?version=v1`, revision 20261117, read
 2026-11-27). The descriptions here are our own words.
 
-## Registering this installation with Google (once, by its admin)
+## Your OAuth client at Google (made by whoever adds the credential)
 
 1. In the [Google Cloud console](https://console.cloud.google.com), make (or pick) a project and turn on the
    **Google Tasks API**.
 2. **APIs & Services → OAuth consent screen**: set it up, with the scope `https://www.googleapis.com/auth/tasks`.
 3. **APIs & Services → Credentials → Create credentials → OAuth client ID**: a **Web application**, with the
-   authorised redirect URI shown in OpenDuct under **Settings → App sign-ins** (`https://<your studio>/oauth/callback`).
-4. Copy its **Client ID** and **Client secret** into **Settings → App sign-ins → Google Tasks**. One OAuth client
-   serves every Google app of this installation.
+   authorised redirect URI shown in the credential's form in OpenDuct (`https://<your studio>/oauth/callback`).
+4. Copy its **Client ID** and **Client secret**: the credential's form asks for them.
 
 ## Connecting an account
 

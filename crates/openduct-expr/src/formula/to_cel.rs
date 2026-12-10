@@ -10,6 +10,10 @@
 //! A row's fields named directly inside a list function (`Sum(lines, qty * price)`) are read from the row first,
 //! and from outside it when the row has no such field: what the reader marks, and [`super::helpers`]' `fx_field`
 //! does.
+//!
+//! A record is written as a call (`fx_record("sku", ..., "qty", ...)`), not as a CEL map, which keeps no order: its
+//! fields stay in the order written. A name CEL cannot read as one (`'cost-center'`) is read as a field of the
+//! message.
 
 use super::CompileError;
 use super::helpers;
@@ -37,6 +41,7 @@ const ALIASES: &[(&str, &str)] = &[
     ("url_decode", "decodeurl"),
     ("guid", "uuid"),
     ("unique", "distinct"),
+    ("canonical_json", "canonicaljson"),
 ];
 
 /// The list functions that may work their second value out for each item.
@@ -72,7 +77,7 @@ fn known(name: &str) -> String {
 /// Whether `function`, given this many values, works its second one out for each item of a list.
 pub fn each_item(function: &str, given: usize) -> bool {
     let name = known(function);
-    (given == 2 || (given == 3 && matches!(name.as_str(), "sort" | "concat")))
+    (given == 2 || (given == 3 && matches!(name.as_str(), "sort" | "concat" | "lookup")))
         && EACH_ITEM.contains(&name.as_str())
 }
 
@@ -129,6 +134,15 @@ fn quoted(text: &str) -> String {
     out
 }
 
+/// Whether CEL reads `name` as a name: letters, digits and `_`, not starting with a digit, and not a word CEL keeps
+/// for a value. Any other name (`'cost-center'`, `'@number'`) is read as a field of the message.
+fn cel_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    chars.next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+        && !matches!(name, "true" | "false" | "null")
+}
+
 impl Writer<'_> {
     fn refuse(&self, at: &Expr, why: impl Into<String>) -> CompileError {
         CompileError::at(self.source, at.span.start, why)
@@ -137,7 +151,11 @@ impl Writer<'_> {
     fn name(&self, name: &str) -> String {
         // The innermost first: an item by the name its rule gave it, or - in a list function written without one -
         // a field of the item, or the item itself.
-        let mut read = name.to_owned();
+        let mut read = if cel_name(name) {
+            name.to_owned()
+        } else {
+            format!("fx_field(value, {}, null)", quoted(name))
+        };
         let mut wraps: Vec<&Scope> = Vec::new();
         for scope in self.scopes.iter().rev() {
             match scope.rule.strip_prefix(ROW) {
@@ -276,11 +294,12 @@ impl Writer<'_> {
                 format!("[{}]", items.join(", "))
             }
             Node::Record(fields) => {
+                // A name, then its value: the fields stay in the order they are written (a CEL map has none).
                 let mut out = Vec::with_capacity(fields.len());
                 for (name, value) in fields {
-                    out.push(format!("{}: {}", quoted(name), self.expr(value)?));
+                    out.push(format!("{}, {}", quoted(name), self.expr(value)?));
                 }
-                format!("{{{}}}", out.join(", "))
+                format!("fx_record({})", out.join(", "))
             }
             Node::Call(function, args) => self.call(e, function, args)?,
         })
@@ -310,6 +329,59 @@ impl Writer<'_> {
         let body = self.expr(body);
         self.scopes.pop();
         Ok((var, body?))
+    }
+
+    /// A value worked out for a row whose fields it names directly, as a rule of the name `rule` would be: the name
+    /// CEL knows the row by, and the value written.
+    fn for_row(
+        &mut self,
+        at: &Expr,
+        function: &str,
+        rule: &str,
+        value: &Arg,
+    ) -> Result<(String, String), CompileError> {
+        self.made += 1;
+        let var = format!("fx_item_{}", self.made);
+        self.scopes.push(Scope {
+            var: var.clone(),
+            rule: rule.to_owned(),
+        });
+        let written = self.value(at, function, value);
+        self.scopes.pop();
+        Ok((var, written?))
+    }
+
+    /// `AddColumns(rows, "name", value, ...)`: each row with the new columns, each worked out from the row as it is
+    /// by then - a column added earlier is in reach of the next. What is not a record is left as it is, and no table
+    /// (a blank) stays blank. The table is gone through once for each column, one pass after the other: never a
+    /// list inside a list.
+    fn add_columns(&mut self, at: &Expr, function: &str, args: &[Arg]) -> Result<String, CompileError> {
+        let [list, columns @ ..] = args else {
+            return Err(self.refuse(at, format!("{function} needs a table")));
+        };
+        let (pairs, odd) = columns.as_chunks::<2>();
+        if pairs.is_empty() || !odd.is_empty() {
+            return Err(self.refuse(
+                at,
+                format!("{function} takes a table, then a column's name and its value, as often as needed"),
+            ));
+        }
+        if pairs.len() > helpers::ANY / 2 {
+            return Err(self.refuse(
+                at,
+                format!("{function} adds at most {} columns at once", helpers::ANY / 2),
+            ));
+        }
+        let list = self.value(at, function, list)?;
+        let mut made = format!("fx_rows({list})");
+        for [name, value] in pairs {
+            let name = self.value(at, function, name)?;
+            let (row, value) = self.for_row(at, function, &ROW.to_string(), value)?;
+            made = format!(
+                "{made}.map({row}, (fx_isrecord({row}) ? fx_with_column({row}, {name}, {value}) : {row}))"
+            );
+        }
+        Ok(format!("(fx_is_null({list}) ? null : {made})"))
     }
 
     fn call(&mut self, at: &Expr, function: &str, args: &[Arg]) -> Result<String, CompileError> {
@@ -423,7 +495,17 @@ impl Writer<'_> {
                     "fx_first(fx_list({list}).filter({var}, fx_true({body})))"
                 ))
             }
-            ("lookup", _) => takes(2, 2).map(|()| String::new()),
+            // Lookup(rates, state = "NY", rate): what the third value is for that row.
+            ("lookup", [list, rule @ Arg::Rule { name: row, .. }, result]) => {
+                let list = self.value(at, function, list)?;
+                let (var, body) = self.rule(at, function, rule)?;
+                let (found, result) = self.for_row(at, function, row, result)?;
+                Ok(format!(
+                    "fx_first(fx_firstn(fx_list({list}).filter({var}, fx_true({body})), 1.0).map({found}, {result}))"
+                ))
+            }
+            ("lookup", _) => takes(2, 3).map(|()| String::new()),
+            ("addcolumns", _) => self.add_columns(at, function, args),
             // Sort(invoices, amount, "desc"): by what the rule gives for each row.
             ("sort", [list, rule @ Arg::Rule { .. }, order @ ..]) if order.len() <= 1 => {
                 let list = self.value(at, function, list)?;
@@ -446,7 +528,10 @@ impl Writer<'_> {
             ("ismissing", [Arg::Value(value)]) => Ok(match &value.node {
                 Node::Field(of, name) => format!("fx_missing({}, {})", self.expr(of)?, quoted(name)),
                 Node::Index(of, name) => format!("fx_missing({}, {})", self.expr(of)?, self.expr(name)?),
-                Node::Name(name) if self.scopes.is_empty() => format!("(!has(value.{name}))"),
+                Node::Name(name) if self.scopes.is_empty() && cel_name(name) => {
+                    format!("(!has(value.{name}))")
+                }
+                Node::Name(name) if self.scopes.is_empty() => format!("fx_missing(value, {})", quoted(name)),
                 _ => format!("fx_isblank({})", self.expr(value)?),
             }),
             ("count_rows", [list, rule @ Arg::Rule { .. }]) => {

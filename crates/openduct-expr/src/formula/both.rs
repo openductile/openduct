@@ -49,7 +49,7 @@ pub(super) const BOTH: &[Helper] = &[
             time_of(arg(a, 0))?.is_some_and(|t| t.date_naive() == Utc::now().date_naive()),
         ))
     }),
-    h("time", "fx_time", 2, 3, time),
+    h("time", "fx_time", 2, 4, time),
     h("timevalue", "fx_timevalue", 1, 1, time_value),
     // Times here are UTC: there is no local time to be minutes from.
     h("timezoneoffset", "fx_timezoneoffset", 0, 1, |_| {
@@ -271,14 +271,16 @@ fn date(args: &[Value]) -> Result<Value, String> {
         .ok_or_else(|| format!("there is no date {y}-{m}-{d}"))
 }
 
-fn time_text(hour: u32, minute: u32, second: u32) -> Result<Value, String> {
-    if hour > 23 || minute > 59 || second > 59 {
-        return Err(format!("there is no time {hour}:{minute:02}:{second:02}"));
+fn time_text(hour: u32, minute: u32, second: u32, milli: u32) -> Result<Value, String> {
+    if hour > 23 || minute > 59 || second > 59 || milli > 999 {
+        return Err(format!(
+            "there is no time {hour}:{minute:02}:{second:02}.{milli:03}"
+        ));
     }
-    text_of(format!("{hour:02}:{minute:02}:{second:02}"))
+    text_of(format!("{hour:02}:{minute:02}:{second:02}.{milli:03}"))
 }
 
-/// `Time(hour, minute, second)`: a time of day, written `15:42:10`.
+/// `Time(hour, minute, second, thousandths)`: a time of day, written `15:42:10.000`.
 fn time(args: &[Value]) -> Result<Value, String> {
     if arg(args, 0).is_null() || arg(args, 1).is_null() {
         return Ok(Value::Null);
@@ -289,23 +291,37 @@ fn time(args: &[Value]) -> Result<Value, String> {
             _ => Ok(0),
         }
     };
-    time_text(part(0)?, part(1)?, part(2)?)
+    time_text(part(0)?, part(1)?, part(2)?, part(3)?)
 }
 
-/// `TimeValue(text)`: `15:42`, `15:42:10` or `3:42 PM` as a time of day.
+/// `TimeValue(text)`: `15:42`, `15:42:10`, `15:42:10.250` or `3:42 PM` as a time of day.
 fn time_value(args: &[Value]) -> Result<Value, String> {
     if arg(args, 0).is_null() {
         return Ok(Value::Null);
     }
     if let Value::Time(t) = arg(args, 0) {
-        return time_text(t.hour(), t.minute(), t.second());
+        return time_text(t.hour(), t.minute(), t.second(), t.timestamp_subsec_millis());
     }
     let text = arg(args, 0).to_text();
-    let refuse = || format!("TimeValue reads a time such as 15:42, 15:42:10 or 3:42 PM, not '{text}'");
+    let refuse = || {
+        let shown: String = text.chars().take(60).collect();
+        format!("TimeValue reads a time such as 15:42, 15:42:10 or 3:42 PM, not '{shown}'")
+    };
     let lower = text.trim().to_lowercase();
     let (clock, half) = match lower.strip_suffix("am").or_else(|| lower.strip_suffix("pm")) {
         Some(rest) => (rest.trim(), Some(lower.ends_with("pm"))),
         None => (lower.as_str(), None),
+    };
+    // The parts of a second, when they are written: one to three digits after a point.
+    let (clock, milli) = match clock.split_once('.') {
+        Some((clock, parts))
+            if (1..=3).contains(&parts.len()) && parts.bytes().all(|b| b.is_ascii_digit()) =>
+        {
+            let thousandths = format!("{parts:0<3}").parse().map_err(|_| refuse())?;
+            (clock, thousandths)
+        }
+        Some(_) => return Err(refuse()),
+        None => (clock, 0),
     };
     let mut parts = clock.split(':');
     let mut next = |needed: bool| -> Result<u32, String> {
@@ -327,7 +343,7 @@ fn time_value(args: &[Value]) -> Result<Value, String> {
         }
         hour = hour % 12 + if pm { 12 } else { 0 };
     }
-    time_text(hour, minute, second).map_err(|_| refuse())
+    time_text(hour, minute, second, milli).map_err(|_| refuse())
 }
 
 // ---------------------------------------------------------------------------------------------- tables

@@ -3,15 +3,21 @@
 
 // The steps of a workflow, as cards: each kind with its own fields; branches and loops hold steps of their own.
 
-import { createContext, useContext, useEffect, useState } from "react";
-import { Grow } from "./Grow";
+import { StepCredential } from "./StepCredential"; // a credential made, connected and checked in the step's window
+import { createContext, useContext, useEffect, useState, type ReactNode } from "react";
+import { Grow, InStepWindow } from "./Grow";
+import { MappingValue, withoutRow, type Kind } from "./MappingValue";
+import { Sym } from "./Sym";
+import { JsonEditor } from "./JsonEditor";
 import { api, type CredentialSummary, type Step } from "./api";
 import { Icon } from "./flow/Icon";
 import { FAMILY } from "./flow/look";
+import { MoveMenu, StepNav, type StepNavigation, type StepPlace } from "./flow/StepTools";
 import { MORE_KINDS, MoreBody } from "./StepsMore";
 import { AppBody, appStep, catalogApp, remember } from "./StepsApps";
 import { AI_STEP_KINDS, AiStepBody, SchemaField, freshAi } from "./StepsAi"; // more AI steps
 import { aiInnerLists } from "./flow/aiBranches"; // more AI steps
+import { parallelBranches, withBranches } from "./flow/parallelBranches"; // steps that go at the same time
 import { McpBody } from "./StepsMcp"; // MCP
 import { RETRIEVAL_KINDS, RetrievalBody, retrievalStep } from "./StepsRetrieval"; // retrieval
 import { TABLE_KINDS, TableStepBody } from "./StepsTables"; // data tables
@@ -34,6 +40,8 @@ import { MAKE_KINDS, MAKE_KIND_LIST, MakeBody, freshMake } from "./StepsAiMake";
 import { MEMORY_KIND, MemoryBody, freshMemory } from "./StepsMemory"; // the memory step
 import { GUARD_KIND, GuardBody, freshGuard } from "./StepsGuard"; // guards
 import { DATABASE_KINDS, DatabaseBody, DatabaseLimits, SqlValues, freshDatabase, placesHint } from "./StepsDatabases"; // sql databases
+import { MONGO_KIND, MongoBody, freshMongo } from "./StepsMongo";
+import { LDAP_KIND, LdapBody, freshLdap } from "./StepsLdap";
 // forms-and-resume
 import { FormStepBody, WaitBody } from "./FormBuilder";
 
@@ -61,9 +69,12 @@ export const TAKES: Record<string, string[]> = {
   postgres: ["postgres"],
   mysql: ["mysql"], // sql databases
   sqlserver: ["sqlserver"], // sql databases
+  mongodb: ["mongodb"],
+  ldap: ["ldap"],
   email: ["smtp"],
   computer: ["vnc"], // computer use
   mcp: ["bearer", "header", "basic"], // MCP
+  a2a_agent: ["bearer", "header", "basic"], // an agent elsewhere, over A2A
   storage: ["sftp", "ftp", "s3", "azure_blob", "gcs", "dropbox", "box", "box_token", "microsoft_365", "google_drive"], // storage, storage places
   redis: ["redis"], // storage
   mailbox: ["imap"], // messaging
@@ -77,6 +88,8 @@ export const KINDS: { kind: string; label: string; hint: string }[] = [
   { kind: "if", label: "Branch (if / else)", hint: "Take one branch or the other" },
   { kind: "switch", label: "Switch (several ways)", hint: "Take the first case whose condition holds, or the default" },
   { kind: "for_each", label: "Loop (for each)", hint: "Run steps for every item of a list" },
+  { kind: "repeat", label: "Repeat until good", hint: "Try steps again until a condition holds, a few times at most" },
+  { kind: "parallel", label: "Branches at once", hint: "Run branches of steps at the same time, each its own way" },
   { kind: "list", label: "List tools", hint: "Keep, sort, de-duplicate and limit a list's items" },
   { kind: "group", label: "Group and summarise", hint: "Count, sum, average, least and greatest per group" },
   { kind: "merge", label: "Merge", hint: "Make several lists, or records, one" },
@@ -106,6 +119,8 @@ export const KINDS: { kind: string; label: string; hint: string }[] = [
   { kind: "postgres", label: "Query a database", hint: "SQL on Postgres; with pgvector, the texts nearest a question" },
   { kind: "mysql", label: "MySQL", hint: "SQL on MySQL or MariaDB, its values beside it" }, // sql databases
   { kind: "sqlserver", label: "SQL Server", hint: "SQL on SQL Server or Azure SQL, its values beside it" }, // sql databases
+  { kind: "mongodb", label: "MongoDB", hint: "Find, insert, update, delete or aggregate the documents of a collection, on MongoDB or Atlas" },
+  { kind: "ldap", label: "LDAP directory", hint: "Search, add, change or delete people and groups in OpenLDAP, Active Directory or another LDAP directory" },
   { kind: "email", label: "Send an e-mail", hint: "Through your own mail server" },
   { kind: "javascript", label: "Code: JavaScript", hint: "A snippet of your own: return the result" },
   { kind: "python", label: "Code: Python", hint: "A snippet of your own: set result" },
@@ -129,7 +144,9 @@ export const KINDS: { kind: string; label: string; hint: string }[] = [
   { kind: "stop", label: "Stop", hint: "End the run, or fail it with a reason" },
   // files
   { kind: "extract_file", label: "Extract from a file", hint: "Rows, a value, text or events from CSV, JSON, a spreadsheet, a page, a PDF, a document or a calendar" },
-  { kind: "convert", label: "Convert to a file", hint: "A CSV, spreadsheet, JSON, text, RTF or calendar file made of rows or fields" },
+  { kind: "convert", label: "Convert to a file", hint: "A CSV, spreadsheet, JSON, text, RTF, PDF or calendar file made of rows or fields" },
+  // A convert step that makes a PDF, offered by its own name: document generation, found where it is looked for.
+  { kind: "pdf", label: "Make a PDF", hint: "An invoice, a letter or a report: headings, bold, lists and tables from a template, or a table of rows" },
   { kind: "file_details", label: "File details", hint: "A file's name, type and size; rename it" },
   { kind: "computer", label: "Use a computer", hint: "A model works a whole desktop from pictures of it: for programs with no API and no web page" }, // computer use
   // storage
@@ -167,7 +184,7 @@ export function kindOf(step: Step): string {
 /** A new step of `kind`, named so no other step has its name. */
 /** The kinds that reach a service, a model or a server: what can fail for a moment and work the next. */
 const REACHES_OUTSIDE = new Set([
-  "http", "email", "ai", "embed", ...AI_STEP_KINDS, ...MAKE_KINDS, "postgres", ...DATABASE_KINDS, "storage", "redis", "web", "mailbox", "mcp",
+  "http", "email", "ai", "embed", ...AI_STEP_KINDS, ...MAKE_KINDS, "postgres", ...DATABASE_KINDS, MONGO_KIND, LDAP_KIND, "storage", "redis", "web", "mailbox", "mcp",
   "run_workflow", "telegram", "slack", "discord", "teams", "google_chat", "whatsapp", "vector_store", "ask_documents",
 ]);
 
@@ -193,6 +210,8 @@ function made(kind: string, name: string): Step {
   if (kind === "guard") return freshGuard(name);
   if (FILE_KINDS.includes(kind)) return freshFile(kind, name); // files
   if (DATABASE_KINDS.includes(kind)) return freshDatabase(kind, name); // sql databases
+  if (kind === MONGO_KIND) return freshMongo(name);
+  if (kind === LDAP_KIND) return freshLdap(name);
   if (kind === "computer") return freshComputer(name); // computer use
   if (STORAGE_KINDS.includes(kind)) return freshStorage(kind, name); // storage
   if (kind === "browser") return freshBrowser(name); // browser
@@ -218,6 +237,10 @@ function made(kind: string, name: string): Step {
       return { name, if: { when: "{{ value.total > 100 }}", then: [], else: [] } };
     case "for_each":
       return { name, for_each: { items: "{{ value.items }}", steps: [] } };
+    case "repeat":
+      return { name, repeat: { steps: [], until: "", max: 3 } };
+    case "parallel":
+      return { name, parallel: { branches: { first: [], second: [] } } };
     case "switch":
       return {
         name,
@@ -292,9 +315,10 @@ function made(kind: string, name: string): Step {
 /** The lists of steps a step holds: a branch's two, a switch's cases and default, a loop's own. */
 export function innerLists(step: Step): Step[][] {
   const branch = step.if as { then?: Step[]; else?: Step[] } | undefined;
-  const loop = step.for_each as { steps?: Step[] } | undefined;
+  const loop = (step.for_each ?? step.repeat) as { steps?: Step[] } | undefined; // a loop's, or a repeat's
   const choice = step.switch as { cases?: { steps?: Step[] }[]; default?: Step[] } | undefined;
-  return [branch?.then, branch?.else, ...(choice?.cases ?? []).map((c) => c.steps), choice?.default, loop?.steps, ...aiInnerLists(step)].filter(
+  const together = parallelBranches(step).map((b) => b.steps); // steps that go at the same time
+  return [branch?.then, branch?.else, ...(choice?.cases ?? []).map((c) => c.steps), choice?.default, loop?.steps, ...aiInnerLists(step), ...together].filter(
     (l): l is Step[] => Array.isArray(l),
   );
 }
@@ -313,8 +337,17 @@ type CardProps = {
   taken: Set<string>;
   onChange: (s: Step) => void;
   onRemove: () => void;
+  /** Moves it a place earlier in its own list (Move earlier). */
   onUp: () => void;
+  /** Moves it a place later in its own list (Move later). */
   onDown: () => void;
+  /** In a step's window: the steps before and after it on the canvas, which its arrows go to. */
+  nav?: StepNavigation;
+  /** Where it stands in its own list: what Move may do, and why not. */
+  place?: StepPlace;
+  /** In its window: its own tools (StepTools), and what stands in for its settings while it is seen as text. */
+  tools?: ReactNode;
+  instead?: ReactNode;
 };
 
 export function StepCard(props: CardProps) {
@@ -323,38 +356,42 @@ export function StepCard(props: CardProps) {
   const body = props.step[kind];
   const setBody = (value: unknown) => props.onChange({ ...props.step, [kind]: value });
   const retry = (props.step.retry as { attempts?: number; wait?: string } | undefined) ?? {};
+  // In a step's window, its settings are the window's middle part, labelled as Input and Output are.
+  const inWindow = useContext(InStepWindow);
   return (
     <section className={`card step family-${FAMILY[kind] ?? "data"}`}>
       <header>
-        <span className="kind-chip">
+        {inWindow && <span className="pane-tag pane-set">Set</span>}
+        <span className="kind-chip" title={label}>
           <span className="icon">
             <Icon kind={kind} />
           </span>
-          {label}
+          <span className="kind-label">{label}</span>
         </span>
         <input
           className="name"
           aria-label="Step name"
           data-plain
+          // Room for the whole name (up to 12rem) before anything else in the bar gives way.
+          style={{ minWidth: `min(12rem, calc(${(props.step.name ?? "").length + 1}ch + 1.5rem))` }}
           value={props.step.name ?? ""}
           onChange={(e) => props.onChange({ ...props.step, name: e.target.value.replace(/[^A-Za-z0-9_]/g, "_") })}
         />
         <span className="tools">
-          <button className="icon-button" title="Move up" aria-label="Move up" onClick={props.onUp}>
-            ↑
-          </button>
-          <button className="icon-button" title="Move down" aria-label="Move down" onClick={props.onDown}>
-            ↓
-          </button>
-          <button className="icon-button remove" title="Remove the step" aria-label="Remove the step" onClick={props.onRemove}>
-            ✕
+          {props.tools}
+          {props.nav && <StepNav nav={props.nav} />}
+          <MoveMenu place={props.place} onEarlier={props.onUp} onLater={props.onDown} />
+          {/* A trash can, not a ✕: a ✕ closes the window, and this takes the step out of the workflow. */}
+          <button className="icon-button remove step-delete" title="Remove the step" aria-label="Remove the step" onClick={props.onRemove}>
+            <Sym name="trash" />
           </button>
         </span>
       </header>
-      <div className="step-body">
+      {props.instead}
+      {!props.instead && <div className="step-body">
         <Body kind={kind} body={body} setBody={setBody} />
-      </div>
-      <details className="more">
+      </div>}
+      {!props.instead && <details className="more">
         <summary>When it fails</summary>
         <div className="row">
           <label>
@@ -385,7 +422,7 @@ export function StepCard(props: CardProps) {
             </select>
           </label>
         </div>
-      </details>
+      </details>}
     </section>
   );
 }
@@ -404,6 +441,8 @@ function Body({ kind, body, setBody }: BodyProps) {
   if (TABLE_KINDS.includes(kind)) return <TableStepBody kind={kind} fields={fields} set={set} setBody={setBody} />; // data tables
   if (FILE_KINDS.includes(kind)) return <FilesBody kind={kind} fields={fields} set={set} setBody={setBody} />; // files
   if (DATABASE_KINDS.includes(kind)) return <DatabaseBody kind={kind} fields={fields} set={set} setBody={setBody} />; // sql databases
+  if (kind === MONGO_KIND) return <MongoBody fields={fields} set={set} setBody={setBody} />;
+  if (kind === LDAP_KIND) return <LdapBody fields={fields} set={set} setBody={setBody} />;
   if (kind === "computer") return <ComputerBody fields={fields} set={set} />; // computer use
   if (STORAGE_KINDS.includes(kind)) return <StorageBody kind={kind} fields={fields} set={set} setBody={setBody} />; // storage
   if (kind === "browser") return <BrowserBody fields={fields} set={set} />; // browser
@@ -418,7 +457,7 @@ function Body({ kind, body, setBody }: BodyProps) {
   if (app) return <AppBody app={app} fields={fields} set={set} setBody={setBody} />;
   switch (kind) {
     case "set":
-      return <Pairs value={fields as Record<string, string>} onChange={setBody} keyLabel="Field" valueLabel="Expression" expressions />;
+      return <Pairs value={fields as Record<string, string>} onChange={setBody} keyLabel="Field" valueLabel="Value" expressions />;
     case "where":
       return <Expr label="Go on only when" value={String(body ?? "")} onChange={setBody} />;
     case "javascript":
@@ -435,9 +474,32 @@ function Body({ kind, body, setBody }: BodyProps) {
       return (
         <>
           <Expr label="For each item of" value={String(fields.items ?? "")} onChange={(v) => set("items", v)} />
+          <Text
+            label="Items at once (1 to 10; empty: one after another)"
+            value={fields.at_once === undefined ? "" : String(fields.at_once)}
+            onChange={(v) => set("at_once", v.trim() === "" ? undefined : Number(v) || v)}
+            placeholder="1"
+          />
           <p className="hint">Inside, the item is item and its place is index. Its steps are in its box on the canvas.</p>
         </>
       );
+    case "repeat":
+      return (
+        <>
+          <Expr label="Until (after each try: steps.<name> is what that try gave)" value={String(fields.until ?? "")} onChange={(v) => set("until", v)} />
+          <Text
+            label="Tries at most (1 to 20; empty: 3)"
+            value={fields.max === undefined ? "" : String(fields.max)}
+            onChange={(v) => set("max", v.trim() === "" ? undefined : Number(v) || v)}
+            placeholder="3"
+          />
+          <Text label="Wait between tries (as 10s or 5m; at most 1h)" value={String(fields.wait ?? "")} onChange={(v) => set("wait", v.trim() || undefined)} placeholder="none" />
+          <Text label="No try starts after (as 2m or 1h; at most 3h)" value={String(fields.within ?? "")} onChange={(v) => set("within", v.trim() || undefined)} placeholder="no limit" />
+          <p className="hint">Inside, attempt is the try (1, 2, ...) and previous what the try before gave. Its steps are in its box on the canvas; its result says met, tries, results and last.</p>
+        </>
+      );
+    case "parallel":
+      return <ParallelBody body={body} setBody={setBody} />;
     case "http":
       return (
         <>
@@ -447,7 +509,6 @@ function Body({ kind, body, setBody }: BodyProps) {
           <HttpPages fields={fields} set={set} />
           <HttpBatch fields={fields} set={set} />
           <HttpWay fields={fields} set={set} />
-          <JsonField label="Sample answer (optional: a test run answers with it, sending nothing)" value={fields.sample} onChange={(v) => set("sample", v ?? undefined)} /> {/* test runs */}
         </>
       );
     case "ai":
@@ -529,6 +590,34 @@ function Body({ kind, body, setBody }: BodyProps) {
   }
 }
 
+/** A parallel step's branches, by name: renamed, added and taken away here; each one's steps are on the canvas. */
+function ParallelBody({ body, setBody }: { body: unknown; setBody: (v: unknown) => void }) {
+  const branches = Object.keys(((body ?? {}) as { branches?: Record<string, unknown> }).branches ?? {});
+  const change = (to: (b: [string, Step[]][]) => [string, Step[]][]) => setBody(withBranches(body, to));
+  const free = () => {
+    for (let n = branches.length + 1; ; n++) if (!branches.includes(`branch${n}`)) return `branch${n}`;
+  };
+  return (
+    <>
+      {branches.map((name, i) => (
+        <div className="row" key={i}>
+          <Text label={`Branch ${i + 1}`} value={name} onChange={(v) => change((b) => b.map((x, j) => (j === i ? [v, x[1]] : x)))} />
+          <button type="button" className="quiet danger-quiet" disabled={branches.length <= 2} onClick={() => change((b) => b.filter((_, j) => j !== i))}>
+            Remove
+          </button>
+        </div>
+      ))}
+      <button type="button" disabled={branches.length >= 10} onClick={() => change((b) => [...b, [free(), []]])}>
+        Add a branch
+      </button>
+      <p className="hint">
+        2 to 10 branches go at the same time. Each one's steps are on the canvas; steps.{"<name>"} holds what each branch's steps gave,
+        by branch. When one fails, the others start no other step. A step that waits cannot be in a branch.
+      </p>
+    </>
+  );
+}
+
 /** Kinds of credential that are not for calling an API over HTTP: every other kind - an app's own sign-in among them -
  * an HTTP step may name, and is then signed in as the app signs in, to the app's hosts only. */
 const NOT_HTTP = ["ai", "jwt", "postgres", "mysql", "sqlserver", "smtp", "vnc", "sftp", "ftp", "ssh", "s3", "azure_blob", "gcs", "box_token", "redis", "imap", "weaviate", "milvus", "chroma", "pinecone", "mongodb"];
@@ -541,24 +630,12 @@ export function takes(kind: string, credential: string): boolean {
 
 /** The credentials a step of `kind` may name. */
 export function CredentialPicker(props: { kind: string; value: string; onChange: (v: string) => void; optional?: boolean }) {
-  const credentials = useContext(CredentialsContext).filter((c) => takes(props.kind, c.kind));
-  return (
-    <label>
-      Credential {props.optional && <span className="hint">optional</span>}
-      <select value={props.value} onChange={(e) => props.onChange(e.target.value)}>
-        <option value="">{credentials.length ? "choose one" : "none yet: add one"}</option>
-        {credentials.map((c) => (
-          <option key={c.name} value={c.name}>
-            {c.name} ({c.kind})
-          </option>
-        ))}
-      </select>
-    </label>
-  );
+  // Made, connected and checked here too (StepCredential).
+  return <StepCredential {...props} all={useContext(CredentialsContext)} takes={(k) => takes(props.kind, k)} />;
 }
 
 /** The models the credential's service offers, asked of it; or a name typed, when it lists none. */
-export function ModelPicker(props: { credential: string; value: string; onChange: (v: string) => void }) {
+export function ModelPicker(props: { credential: string; value: string; onChange: (v: string) => void; named?: boolean }) {
   const [models, setModels] = useState<{ id: string; name: string | null }[] | null>(null);
   const [trouble, setTrouble] = useState("");
   const [typing, setTyping] = useState(false);
@@ -580,7 +657,7 @@ export function ModelPicker(props: { credential: string; value: string; onChange
   return (
     <label>
       <span className="field-label">
-        Model
+        {props.named !== false && "Model"}
         {props.credential && (
           <button type="button" className="link" onClick={() => setAsked((n) => n + 1)} title="Ask the service again">
             refresh
@@ -696,7 +773,7 @@ function ScriptBody(props: { kind: string; body: unknown; setBody: (b: unknown) 
         </label>
         <p className="hint">
           {onMachine
-            ? "It runs on this machine with its packages, and may reach other systems: a test run gives its sample instead."
+            ? "It runs on this machine with its packages, and may reach other systems."
             : "It runs on its own, with no files, network or programs: it only works out its answer."}
         </p>
       </div>
@@ -817,13 +894,23 @@ export function Pairs(props: {
   onChange: (v: Record<string, string>) => void;
   keyLabel: string;
   valueLabel: string;
-  /** Its values are expressions (value.total), not text with formulas in {{ }}. */
+  /** A mapping whose values are all formulas (a Set step's): each seen as a formula or as text (MappingValue). */
   expressions?: boolean;
+  /** A mapping whose values are text, a formula in braces (a token's claims): each seen the same two ways. */
+  marked?: boolean;
 }) {
   const rows = Object.entries(props.value ?? {});
   const write = (next: [string, string][]) => props.onChange(Object.fromEntries(next));
+  const [kinds, setKinds] = useState<Record<number, Kind>>({});
   return (
     <div className="pairs">
+      {rows.length > 0 && (
+        <div className="pair pair-head" aria-hidden="true">
+          <span>{props.keyLabel}</span>
+          <span>{props.valueLabel}</span>
+          <span />
+        </div>
+      )}
       {rows.map(([k, v], i) => (
         <div className="pair" key={i}>
           <input
@@ -833,16 +920,27 @@ export function Pairs(props: {
             value={k}
             onChange={(e) => write(rows.map((r, j) => (j === i ? [e.target.value, r[1]] : r)))}
           />
-          <Grow
-            aria-label={props.valueLabel}
-            className="code"
-            oneLine
-            data-expr={props.expressions ? "" : undefined}
-            placeholder={props.valueLabel}
-            value={String(v)}
-            onChange={(next) => write(rows.map((r, j) => (j === i ? [r[0], next] : r)))}
-          />
-          <button className="quiet" title="Remove" onClick={() => write(rows.filter((_, j) => j !== i))}>
+          {props.expressions || props.marked ? (
+            <MappingValue
+              label={props.valueLabel}
+              value={String(v)}
+              saved={props.expressions ? "formulas" : "text"}
+              kind={kinds[i]}
+              onKind={(kind) => kinds[i] !== kind && setKinds({ ...kinds, [i]: kind })}
+              onChange={(next) => write(rows.map((r, j) => (j === i ? [r[0], next] : r)))}
+            />
+          ) : (
+            <Grow aria-label={props.valueLabel} className="code" oneLine placeholder={props.valueLabel} value={String(v)} onChange={(next) => write(rows.map((r, j) => (j === i ? [r[0], next] : r)))} />
+          )}
+          <button
+            className="quiet x-remove"
+            title="Remove"
+            aria-label="Remove"
+            onClick={() => {
+              setKinds(withoutRow(kinds, i));
+              write(rows.filter((_, j) => j !== i));
+            }}
+          >
             ✕
           </button>
         </div>
@@ -857,24 +955,18 @@ export function Pairs(props: {
 /** JSON written as text, a string in it text with formulas in {{ }}; kept as it is written until it reads as JSON. */
 export function JsonField(props: { label: string; value: unknown; onChange: (v: unknown) => void }) {
   const [text, setText] = useState(() => JSON.stringify(props.value ?? null, null, 2));
-  const [bad, setBad] = useState("");
   return (
-    <label>
-      {props.label}
-      <Grow
-        className="code"
-        value={text}
-        onChange={(v) => {
-          setText(v);
-          try {
-            props.onChange(JSON.parse(v));
-            setBad("");
-          } catch {
-            setBad("not JSON yet");
-          }
-        }}
-      />
-      {bad && <span className="error">{bad}</span>}
-    </label>
+    <JsonEditor
+      label={props.label}
+      value={text}
+      onChange={(v) => {
+        setText(v);
+        try {
+          props.onChange(JSON.parse(v));
+        } catch {
+          // Kept as written until it reads as JSON; the editor says where it does not.
+        }
+      }}
+    />
   );
 }

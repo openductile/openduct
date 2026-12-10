@@ -157,6 +157,102 @@ fn what_the_workspace_lacks_is_said_by_name_for_each_workflow() {
     assert!(body["error"].as_str().unwrap().contains("nothing was changed"));
 }
 
+/// A workflow whose settings say whether a step that uses the credential `twilio` runs.
+fn behind_a_setting(own_twilio: &str) -> Value {
+    json!({
+        "name": "Texts", "trigger": { "schedule": { "every": "1d" } },
+        "steps": [
+            { "name": "settings", "set": { "own_twilio": own_twilio } },
+            { "name": "orders", "http": { "credential": "shop", "url": "https://shop.example" } },
+            { "name": "twilio_side", "if": { "when": "{{ steps.settings.own_twilio }}", "then": [
+                { "name": "brands", "http": { "credential": "twilio", "url": "https://t.example/brands" } },
+                { "name": "texts", "http": { "credential": "twilio", "url": "https://t.example/texts" } },
+            ] } },
+        ],
+    })
+}
+
+#[test]
+fn every_credential_there_pushes_with_nothing_to_say() {
+    let mut held = inventory();
+    held.credentials.insert("twilio".to_owned());
+    for setting in ["{{ true }}", "{{ false }}"] {
+        let planned = plan(
+            &[],
+            &[incoming("texts.yaml", behind_a_setting(setting), None)],
+            &held,
+            &Options::default(),
+        )
+        .unwrap();
+        assert_eq!(planned[0].action, Action::Create, "{setting}");
+        assert!(planned[0].switched_off.is_empty(), "{setting}");
+        assert!(warnings(&planned).is_empty(), "{setting}");
+    }
+}
+
+#[test]
+fn a_credential_only_switched_off_steps_use_is_said_and_refuses_nothing() {
+    let planned = plan(
+        &[],
+        &[incoming("texts.yaml", behind_a_setting("{{ false }}"), None)],
+        &inventory(),
+        &Options::default(),
+    )
+    .unwrap();
+    assert_eq!(planned[0].action, Action::Create);
+    let shown = serde_json::to_value(&planned[0]).unwrap();
+    assert_eq!(
+        shown["switched_off"],
+        json!([{ "kind": "credential", "name": "twilio", "steps": ["brands", "texts"] }])
+    );
+    let said = warnings(&planned);
+    assert_eq!(said.len(), 1);
+    assert!(
+        said[0].starts_with("Texts: the workspace has no credential twilio")
+            && said[0].contains("(brands, texts)")
+            && said[0].contains("before switching them on"),
+        "{}",
+        said[0]
+    );
+    // A workflow there already, changed the same way: the same.
+    let here = [current("t", "Texts", true, hook("Texts", "https://old.example"))];
+    let planned = plan(
+        &here,
+        &[incoming("texts.yaml", behind_a_setting("{{ false }}"), None)],
+        &inventory(),
+        &Options::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        (planned[0].action, planned[0].switched_off.len()),
+        (Action::Update, 1)
+    );
+}
+
+#[test]
+fn a_credential_steps_that_can_run_use_still_refuses_the_push() {
+    // Switched on, or a setting only a run knows: the steps can run, and the push is refused as before.
+    for setting in ["{{ true }}", "{{ value.own_twilio }}"] {
+        let Err(Refusal::Missing(missing)) = plan(
+            &[],
+            &[incoming("texts.yaml", behind_a_setting(setting), None)],
+            &inventory(),
+            &Options::default(),
+        ) else {
+            panic!("refused: {setting}");
+        };
+        assert_eq!(missing[0]["credentials"], json!(["twilio"]), "{setting}");
+        let body = Refusal::Missing(missing).body();
+        assert!(
+            body["error"]
+                .as_str()
+                .unwrap()
+                .contains("Texts needs credential twilio"),
+            "{body}"
+        );
+    }
+}
+
 #[test]
 fn other_workflows_named_by_name_land_as_their_ids_here() {
     let here = [current("sub-id", "Sub", false, hook("Sub", "https://s.example"))];
@@ -193,6 +289,44 @@ fn other_workflows_named_by_name_land_as_their_ids_here() {
     )
     .unwrap();
     assert_eq!(second[0].action, Action::Unchanged);
+}
+
+#[test]
+fn an_openduct_step_s_workflow_named_by_name_lands_as_its_id_or_the_push_says_it_is_not_here() {
+    let here = [current(
+        "notify-id",
+        "Notify team",
+        false,
+        hook("Notify team", "https://s.example"),
+    )];
+    let step = |workflow: &str| json!({ "openduct": { "credential": "shop", "action": "run", "workflow": workflow } });
+    let desk =
+        json!({ "name": "Desk", "steps": [step("Notify team"), step("notify-id"), step("{{ value.id }}")] });
+    let planned = plan(
+        &here,
+        &[incoming("desk.yaml", desk, None)],
+        &inventory(),
+        &Options::default(),
+    )
+    .unwrap();
+    let kept = planned[0].definition.as_ref().unwrap();
+    assert_eq!(kept["steps"][0]["openduct"]["workflow"], "notify-id");
+    assert_eq!(
+        kept["steps"][1]["openduct"]["workflow"], "notify-id",
+        "an id stays"
+    );
+    assert_eq!(kept["steps"][2]["openduct"]["workflow"], "{{ value.id }}");
+    // A name no workflow here has: said when it is pushed, not when it runs.
+    let lost = json!({ "name": "Desk", "steps": [step("Notify nobody")] });
+    let Err(Refusal::Missing(missing)) = plan(
+        &here,
+        &[incoming("desk.yaml", lost, None)],
+        &inventory(),
+        &Options::default(),
+    ) else {
+        panic!("refused");
+    };
+    assert_eq!(missing[0]["workflows"], json!(["Notify nobody"]));
 }
 
 #[test]

@@ -1,0 +1,120 @@
+format: 2
+name: Trucking carriers in a state by fleet size, in Google Sheets
+description: >-
+  For anyone who sells to trucking fleets - insurance, fuel cards, telematics, tires, factoring: each Monday the
+  active carriers of one state with a fleet of the size chosen are read from FMCSA's Company Census File, the latest
+  registered first, and each carrier not seen before becomes one row of a sheet: USDOT number, legal and trade names,
+  city, state, power units, drivers, kind of operation, what it is classed as, docket number, day added, phone, and
+  the officer's name and e-mail address the carrier filed. The first run writes up to 2,000 carriers; later runs add
+  the newly registered. With find_contacts on, Hunter looks for a work e-mail address where the carrier filed none;
+  off, no Hunter key is needed. A carrier is written once. Nothing is sent to a model and no e-mail is sent. Needs: a
+  Google Sheets sign-in called sheets with a sheet named Carriers, an FMCSA credential called fmcsa (a free app token
+  from data.transportation.gov is advised: without one the site often answers "Too many requests"), and - with
+  find_contacts on - a Hunter credential called hunter.
+category: Sales
+trigger:
+  schedule: { every: week, on: [monday], at: "07:00", timezone: America/Chicago }
+timeout: 30m
+# What a test runs on: an event as this trigger gives it.
+sample:
+  scheduled_at: "2026-12-07T13:00:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own. The spreadsheet's id is in its address.
+      spreadsheet: '{{ "your-spreadsheet-id" }}'
+      sheet: '{{ "Carriers" }}'
+      # The state of the carrier's main office, two letters.
+      state: '{{ "TX" }}'
+      # The fleet's size, in power units (trucks, tractors and buses), from and to.
+      min_power_units: "{{ 20 }}"
+      max_power_units: "{{ 50 }}"
+      # A for interstate carriers only, C for intrastate only, or "" for both.
+      operation: '{{ "" }}'
+      # true to look up a work e-mail address with Hunter where the carrier filed none (it spends Hunter
+      # credits); at most this many carriers a run.
+      find_contacts: "{{ false }}"
+      most_lookups: "{{ 20 }}"
+  - name: found
+    fmcsa:
+      action: list_carriers
+      credential: fmcsa
+      state: "{{ steps.settings.state }}"
+      min_power_units: "{{ steps.settings.min_power_units }}"
+      max_power_units: "{{ steps.settings.max_power_units }}"
+      operation: "{{ steps.settings.operation }}"
+    retry: { attempts: 3, wait: 60s }
+  - name: carriers
+    javascript: |
+      // One plain record a carrier, as the file has it; days written 2026-09-14.
+      const list = Array.isArray(steps.found) ? steps.found : [];
+      const text = (v) => (v === null || v === undefined ? "" : String(v).replace(/\s+/g, " ").trim());
+      const day = (v) => { const t = text(v); return /^\d{8}/.test(t) ? t.slice(0, 4) + "-" + t.slice(4, 6) + "-" + t.slice(6, 8) : t; };
+      const kinds = { A: "Interstate", B: "Intrastate, hazardous materials", C: "Intrastate" };
+      const items = list.filter((c) => c && c.dot_number).map((c) => ({
+        key: text(c.dot_number),
+        legal_name: text(c.legal_name),
+        trade_name: text(c.dba_name),
+        city: text(c.phy_city),
+        state: text(c.phy_state),
+        power_units: text(c.power_units),
+        drivers: text(c.total_drivers),
+        operation: kinds[text(c.carrier_operation)] || text(c.carrier_operation),
+        classed: text(c.classdef),
+        docket: text(c.docket1) ? text(c.docket1prefix) + "-" + text(c.docket1) : "",
+        added: day(c.add_date),
+        phone: text(c.phone),
+        officer: text(c.company_officer_1),
+        email: text(c.email_address).toLowerCase(),
+      }));
+      return { items: items };
+  # A carrier an earlier run wrote is passed over.
+  - name: fresh
+    only_new:
+      items: "{{ steps.carriers.items }}"
+      key: "{{ item.key }}"
+      remember: 10000
+  - where: "{{ CountRows(steps.fresh) > 0 }}"
+  - name: need
+    javascript: |
+      // The new carriers that filed no e-mail address, at most so many a run.
+      const all = (steps.fresh || []).filter((c) => !c.email);
+      return { carriers: all.slice(0, steps.settings.most_lookups).map((c) => ({ key: c.key, company: c.trade_name || c.legal_name })) };
+  - name: enrich
+    if:
+      when: "{{ steps.settings.find_contacts }}"
+      then:
+        - name: contacts
+          for_each:
+            items: "{{ steps.need.carriers }}"
+            steps:
+              - name: lookup
+                hunter:
+                  action: domain_search
+                  credential: hunter
+                  company: "{{ item.company }}"
+                  type: personal
+                  limit: 1
+                retry: { attempts: 2, wait: 20s }
+                on_error: continue
+  - name: table
+    javascript: |
+      // One row a carrier; where it filed no address, the one Hunter found, if any.
+      const looked = steps.contacts || [];
+      const by_key = {};
+      (steps.need.carriers || []).forEach((n, i) => {
+        const found = ((looked[i] || {}).lookup || {}).emails;
+        if (Array.isArray(found) && found[0] && found[0].value) by_key[n.key] = found[0].value;
+      });
+      const rows = (steps.fresh || []).map((c) => [c.key, c.legal_name, c.trade_name, c.city, c.state, c.power_units,
+        c.drivers, c.operation, c.classed, c.docket, c.added, c.phone, c.officer, c.email || by_key[c.key] || "",
+        c.email ? "filed with FMCSA" : by_key[c.key] ? "found with Hunter" : ""]);
+      return { rows: rows, count: rows.length };
+  - name: write
+    google_sheets:
+      action: add_rows
+      credential: sheets
+      spreadsheet_id: "{{ steps.settings.spreadsheet }}"
+      sheet: "{{ steps.settings.sheet }}"
+      rows: "{{ steps.table.rows }}"
+    retry: { attempts: 3, wait: 30s }

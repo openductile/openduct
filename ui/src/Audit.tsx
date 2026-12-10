@@ -108,6 +108,20 @@ export function Audit(props: { installationAdmin: boolean }) {
         <button className="quiet" onClick={save} disabled={!entries?.length}>
           Save as CSV
         </button>
+        {(at > 0 || older != null) && (
+          <nav className="pager" aria-label="Pages">
+            {at > 0 && (
+              <button className="quiet" onClick={() => setStarts(starts.slice(0, -1))}>
+                Newer
+              </button>
+            )}
+            {older != null && (
+              <button className="quiet" onClick={() => setStarts([...starts, older])}>
+                Older
+              </button>
+            )}
+          </nav>
+        )}
       </div>
       {trouble && <p className="error banner">{trouble}</p>}
       {entries && entries.length === 0 && !trouble && <p className="hint empty-note">{query ? "No entry holds those words." : "No change has been made yet."}</p>}
@@ -143,18 +157,6 @@ export function Audit(props: { installationAdmin: boolean }) {
           </tbody>
         </table>
       )}
-      <div className="pager">
-        {at > 0 && (
-          <button className="quiet" onClick={() => setStarts(starts.slice(0, -1))}>
-            Newer
-          </button>
-        )}
-        {older != null && (
-          <button className="quiet" onClick={() => setStarts([...starts, older])}>
-            Older
-          </button>
-        )}
-      </div>
     </main>
   );
 }

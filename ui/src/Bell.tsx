@@ -108,7 +108,7 @@ export function Bell(props: { onOpenAt: (workspace: string, path: string) => voi
                         props.onOpenAt(h.workspace.id, h.alert.action.path);
                       }}
                     >
-                      {h.alert.action.label} ›
+                      {h.alert.action.label}
                     </button>
                   </span>
                   <button className="bell-dismiss" aria-label={`Dismiss: ${h.alert.title}`} title="Dismiss until it changes" onClick={() => dismiss(h)}>

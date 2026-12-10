@@ -7,6 +7,9 @@
 //! trigger that tells changes, a hash of each one's version) and where the next poll starts. The first poll takes
 //! nothing: it only notes what is there, so a trigger starts from now.
 //!
+//! A test on the newest item ([`Polling::newest`]) asks as a first poll does, but takes the one newest item: a
+//! workflow is tried on real data before its trigger has given it any.
+//!
 //! [`Polling`] is the poll as a series of requests and answers, so a recorded test drives it with no network;
 //! [`poll`] sends them through a run's effects.
 
@@ -51,6 +54,10 @@ pub struct Seen {
     /// No poll has noted what is there yet (the first ones failed): the next one is the first.
     #[serde(default)]
     pub pending: bool,
+    /// What the trigger looked at when this was seen, as a hash of its settings ("" in a record kept before polls
+    /// said): see `runner::polling::watching`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub watching: String,
 }
 
 /// What a poll found: the items to run (each with its id), and what is seen now.
@@ -76,6 +83,8 @@ pub struct Polling<'a> {
     names: Value,
     seen: Option<&'a Seen>,
     max_items: usize,
+    /// It takes the newest item only, for a test: see [`Polling::newest`].
+    newest: bool,
     phase: Phase,
     page: Value,
     pages: u32,
@@ -134,7 +143,7 @@ pub(crate) fn inputs_for(request: &Request, names: &Value) -> Result<Value, Stri
     Ok(Value::record(out))
 }
 
-fn hash(text: &str) -> String {
+pub(crate) fn hash(text: &str) -> String {
     let d = ring::digest::digest(&ring::digest::SHA256, text.as_bytes());
     d.as_ref().iter().map(|b| format!("{b:02x}")).collect()
 }
@@ -246,6 +255,7 @@ impl<'a> Polling<'a> {
             names,
             seen,
             max_items: usize::try_from(max_items.clamp(1, MOST_POLL_ITEMS)).unwrap_or(1),
+            newest: false,
             phase: Phase::Listing,
             page: Value::Null,
             pages: 0,
@@ -253,6 +263,23 @@ impl<'a> Polling<'a> {
             taken: Vec::new(),
             finished: None,
         })
+    }
+
+    /// The poll a test on the newest item makes: the requests of a first poll (from the start of the list, the
+    /// newest page only where the app lists the newest first), the newest item taken and read in full as a poll
+    /// reads one. What it sees is worked out as a first poll's is, for no one: the caller keeps none of it, so the
+    /// trigger's own polls go on from where they were.
+    pub fn newest(
+        app: &'a AppDef,
+        trigger: &'a TriggerDef,
+        credential: Credential,
+        settings: &Json,
+        workflow: &str,
+        now_ms: i64,
+    ) -> Result<Self, String> {
+        let mut polling = Self::new(app, trigger, credential, settings, workflow, None, 1, now_ms)?;
+        polling.newest = true;
+        Ok(polling)
     }
 
     fn list_action(&self) -> Result<&'a Action, String> {
@@ -432,13 +459,18 @@ impl<'a> Polling<'a> {
         // Oldest first, up to the most a poll takes; what comes after the first one left is for the next poll.
         let mut taken = Vec::new();
         let mut done = items.len();
-        for (at, item) in items.iter().enumerate() {
-            if new(item) {
-                if taken.len() == self.max_items {
-                    done = at;
-                    break;
+        if self.newest {
+            // A test on the newest: the items are oldest first now, so the last one.
+            taken.extend(items.last().cloned());
+        } else {
+            for (at, item) in items.iter().enumerate() {
+                if new(item) {
+                    if taken.len() == self.max_items {
+                        done = at;
+                        break;
+                    }
+                    taken.push(item.clone());
                 }
-                taken.push(item.clone());
             }
         }
         let old_cursor = self.seen.map_or(Json::Null, |s| s.cursor.clone());
@@ -492,6 +524,7 @@ impl<'a> Polling<'a> {
             seen.drain(..seen.len() - MOST_SEEN);
         }
         self.finished = Some(Seen {
+            watching: String::new(), // the record says it: see `runner::polling::seen_record`
             cursor,
             items: seen,
             slot: 0,

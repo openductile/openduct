@@ -2,9 +2,9 @@
 
 Every change made in a workspace is written down: who made it, what it was, to what, when, from which address, and
 how it was answered. A workspace's admins read it on the **Audit log** page (under Team), search it, read further
-back, and save it as a CSV file.
+back with **Older** (and **Newer**), 100 entries a page, and save the page shown as a CSV file (**Save as CSV**).
 
-- **What is written:** a workflow added, saved, turned on or off, deleted, run by hand, its failed records run again,
+- **What is written:** a workflow added, saved, made live or a draft, deleted, run by hand, its failed records run again,
   pushed, promoted or rolled back; a credential added, changed or removed; the workspace's variables changed; a
   pipeline, a table, a file, a form or an
   app changed; a member added, their role changed, removed; an API token or an MCP token made or revoked; alerts and
@@ -23,7 +23,7 @@ back, and save it as a CSV file.
   days.
 - **From a program:** `GET /api/audit` with an admin's session, with `limit` (at most 500), `q` (words an entry
   must hold), `before` (an entry's `place`, to read further back) and `scope=installation`.
-- **An entry**, as `GET /api/audit` gives it. This one is real: a workflow turned on by an API token.
+- **An entry**, as `GET /api/audit` gives it. This one is real: a workflow made live by an API token.
 
   ```json
   {
@@ -44,7 +44,7 @@ back, and save it as a CSV file.
   And a sign-in that was refused, from the installation's entries: `"action": "account.sign-in-refused"`,
   `"by": { "kind": "person", "email": "ada@example.com" }`, `"answered": 401`, `"done": false`.
 - **Searching**: `q` takes words, and an entry is shown when it holds all of them, anywhere - `q=turned` for
-  everything turned on or off, `q=grace@example.com added` for what was added by or about that address,
+  every workflow made live or a draft (`workflow.turned-on`, `workflow.turned-off`), `q=grace@example.com added` for what was added by or about that address,
   `q=refused` among the sign-ins.
 - An entry is written once its request has been answered. If the broker cannot be reached at that moment, the
   entry goes to the node's own log as an error, in full.

@@ -4,17 +4,17 @@ Leads, contacts, accounts, deals, tasks and your own modules in [Zoho CRM](https
 found, added, changed, converted and noted - such as each web form answer added as a lead, or each won deal copied to
 the accounts system.
 
-## Registering this installation with Zoho (once, by its admin)
+## Your client at Zoho (made by whoever adds the credential)
 
 1. In the [Zoho API Console](https://api-console.zoho.com), **Add Client → Server-based Applications**, with the
-   authorised redirect URI shown in OpenDuct under **Settings → App sign-ins** (`https://<your studio>/oauth/callback`).
+   authorised redirect URI shown in the credential's form in OpenDuct (`https://<your studio>/oauth/callback`).
 2. For accounts held in Zoho's other data centres (Europe, India, Australia, Japan, Canada, Saudi Arabia), open the
    client's **Settings** tab, turn on those data centres, and choose **Use the same OAuth credentials for all data
-   centers** - OpenDuct keeps one client secret for the app.
-3. Copy the **Client ID** and **Client secret** into **Settings → App sign-ins → Zoho CRM**.
+   centers** - the credential keeps one client secret.
+3. Copy the **Client ID** and **Client secret**: the credential's form asks for them.
 
-Zoho's data centre in China has a console of its own (`api-console.zoho.com.cn`): an installation for accounts there
-registers its client in it, and its people use the China sign-in.
+Zoho's data centre in China has a console of its own (`api-console.zoho.com.cn`): for an account there, make the
+client in it and use the China sign-in.
 
 ## Connecting an account
 

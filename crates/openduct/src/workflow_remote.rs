@@ -72,7 +72,7 @@ pub(crate) enum RemoteCommand {
         dir: PathBuf,
         #[command(flatten)]
         studio: StudioArgs,
-        /// Turn on every workflow pushed whose file does not say `on: false`.
+        /// Make live every workflow pushed whose file does not say `on: false`.
         #[arg(long)]
         activate: bool,
         /// Turn off (never delete) the workspace's workflows that are not in the folder.
@@ -106,7 +106,7 @@ pub(crate) enum RemoteCommand {
         /// The workspace promoted to, by name or id: the token's.
         #[arg(long)]
         to: String,
-        /// Turn on the workflows promoted.
+        /// Make the workflows promoted live.
         #[arg(long)]
         activate: bool,
         #[arg(long)]
@@ -432,6 +432,16 @@ fn print_plan(body: &Value) {
         n("turn_on"),
         n("turn_off")
     );
+    // What a workflow lacks only in steps its own settings switch off: pushed, and said.
+    for warning in body
+        .get("warnings")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+    {
+        println!("warning: {warning}");
+    }
     if let Some(not) = body
         .get("not_applied")
         .and_then(Value::as_array)

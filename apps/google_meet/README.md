@@ -14,13 +14,13 @@ Written from Google's own description of the Meet REST API (its discovery docume
 `conferenceRecords.list` and `.get`, `recordings.list`, `transcripts.list`, `participants.list` and `spaces.get`, the
 scope each takes, and Google's `{error: {code, message}}` refusals. Labels and descriptions are our own words.
 
-## Registering this installation with Google (once, by its admin)
+## Your OAuth client at Google (made by whoever adds the credential)
 
 1. In the [Google Cloud console](https://console.cloud.google.com), enable the **Google Meet REST API** for a project.
 2. Under **APIs & Services → Credentials**, create an **OAuth client ID** (a web application) with the redirect URI
-   shown in OpenDuct under **Settings → App sign-ins** (`https://<your studio>/oauth/callback`).
+   shown in the credential's form in OpenDuct (`https://<your studio>/oauth/callback`).
 3. On the consent screen, add the scope `https://www.googleapis.com/auth/meetings.space.readonly`.
-4. Copy the client ID and secret into **Settings → App sign-ins → Google Meet**.
+4. Copy the client ID and secret: the credential's form asks for them.
 
 ## Connecting an account
 

@@ -15,11 +15,12 @@ use openduct_expr::Value;
 use serde_json::{Value as Json, json};
 
 use super::store::{Claim, Paused};
-use super::{OnTimeout, Waiting, Waits, pauses};
+use super::{OnTimeout, Waiting, Waits, waiting_steps};
 use crate::model::Workflow;
-use crate::run::pause::{Answer, Segment, kept_json};
+use crate::run::pause::{Answer, Segment};
+use crate::run::replay::{Journal, kept_json};
 use crate::run::{Effects, Event, Outcome, RunRecord, run_with};
-use crate::runner::{iso, keep};
+use crate::runner::{Aside, iso, keep};
 
 /// A record a workflow's runner took in, as a run of it is started with.
 #[derive(Debug)]
@@ -29,6 +30,9 @@ pub(crate) struct Taken<'a> {
     pub event: &'a Event,
     pub original: Option<&'a Bytes>,
     pub hops: u32,
+    /// What it kept of its steps before it was cut short, or was given to run again from its failed step; where it
+    /// writes its journal.
+    pub resume: crate::journal::Resume,
 }
 
 /// The token an event names when it says a run's answer is in.
@@ -45,9 +49,14 @@ fn resume_token(event: &Event) -> Option<String> {
         .filter(|t| super::is_token(t))
 }
 
+/// Whether an event says a waiting run's answer is in.
+pub(crate) fn is_resume(event: &Event) -> bool {
+    resume_token(event).is_some()
+}
+
 /// Whether this record's run is one for [`launch`]: a workflow with steps that wait, or an event taking a run up.
 pub(crate) fn takes(workflow: &Workflow, event: &Event) -> bool {
-    !pauses(&workflow.steps).is_empty() || resume_token(event).is_some()
+    !waiting_steps(workflow).is_empty() || resume_token(event).is_some()
 }
 
 fn meter(record: &RunRecord) {
@@ -69,24 +78,26 @@ pub(crate) async fn launch(
 ) -> Result<(), String> {
     let Some(waits) = effects.waits() else {
         // Nowhere to keep a wait: the run runs, and its steps that wait fail, saying why.
-        let record = crate::run::run(workflow, taken.event, effects).await;
+        let again = taken.resume.key_base.clone();
+        let record = crate::run::run_resumed(workflow, taken.event, effects, taken.resume).await;
         meter(&record);
-        return keep(
-            shared,
-            workflow,
-            &taken.id,
-            taken.event,
-            &record,
-            taken.original,
-            taken.hops,
-        )
-        .await;
+        let aside = Aside {
+            original: taken.original,
+            hops: taken.hops,
+            again: Some(&again),
+        };
+        return keep(shared, workflow, &taken.id, taken.event, &record, aside).await;
     };
     if let Some(token) = resume_token(taken.event) {
-        return go_on(workflow, shared, effects, &waits, &token, &taken.id).await;
+        return go_on(workflow, shared, effects, &waits, &token, &taken.id, taken.resume).await;
     }
     let tokens = waits.tokens(workflow, &taken.id, &BTreeMap::new(), "").await?;
-    let segment = Segment::live(tokens.clone(), |t| waits.address(t), &[], None)?;
+    let resume = taken.resume;
+    // What does not read is not taken: the run starts from its first step.
+    let journal = Journal::of(&resume.given, false, resume.chain.as_ref()).unwrap_or_default();
+    let key_base = (resume.key_base != taken.id).then(|| resume.key_base.clone());
+    let segment = Segment::live(tokens.clone(), |t| waits.address(t), journal, None)
+        .writing(resume.progress, resume.key_base);
     let record = run_with(workflow, taken.event, effects, segment, Default::default()).await;
     let part = Part {
         run: taken.id.clone(),
@@ -95,6 +106,7 @@ pub(crate) async fn launch(
         hops: taken.hops,
         ms_before: 0,
         tokens,
+        key_base,
     };
     finish(workflow, shared, &waits, part, record).await
 }
@@ -107,6 +119,8 @@ struct Part<'a> {
     hops: u32,
     ms_before: u64,
     tokens: BTreeMap<String, String>,
+    /// What its requests' keys are made from, when not its own id.
+    key_base: Option<String>,
 }
 
 /// Keeps what a part of a run came to: a run that waits, kept to go on later; a run that ended, in its history.
@@ -133,6 +147,8 @@ async fn finish(
             journal: record.steps.iter().map(kept_json).collect(),
             tokens: part.tokens.clone(),
             ms: record.ms,
+            used: crate::usage::so_far().unwrap_or(Json::Null),
+            key_base: part.key_base.clone(),
             waiting: (**waiting).clone(),
         };
         // Kept before its history is: a run whose wait is not kept is run again.
@@ -144,16 +160,12 @@ async fn finish(
         }
     }
     meter(&record);
-    keep(
-        shared,
-        workflow,
-        &part.run,
-        part.event,
-        &record,
-        part.original.as_ref(),
-        part.hops,
-    )
-    .await
+    let aside = Aside {
+        original: part.original.as_ref(),
+        hops: part.hops,
+        again: part.key_base.as_deref(),
+    };
+    keep(shared, workflow, &part.run, part.event, &record, aside).await
 }
 
 /// Takes the run waiting at `token` up again, as the event `id` says - or nothing, when another event took it up
@@ -165,6 +177,7 @@ async fn go_on(
     waits: &Waits,
     token: &str,
     id: &str,
+    resume: crate::journal::Resume,
 ) -> Result<(), String> {
     let Some((paused, claim)) = waits.take(token, id).await? else {
         return Ok(());
@@ -173,6 +186,8 @@ async fn go_on(
         value: Value::from_json(&paused.value),
         details: Value::from_json(&paused.details),
     };
+    // What the run used before it waited is counted on from: its history's last record is the whole run's.
+    crate::usage::carry(&paused.used);
     let original = paused
         .original
         .as_deref()
@@ -183,13 +198,14 @@ async fn go_on(
         .tokens(workflow, token, &paused.tokens, &paused.waiting.step)
         .await?;
     let answer = answer_of(&paused.waiting, &claim);
-    let record = match Segment::live(
-        tokens.clone(),
-        |t| waits.address(t),
-        &paused.journal,
-        Some(answer),
-    ) {
-        Ok(segment) => run_with(workflow, &event, effects, segment, Default::default()).await,
+    // The run's keys are its first part's; what this part did before it was cut short follows what it waited with.
+    let key_base = paused.key_base.clone().unwrap_or_else(|| paused.run.clone());
+    let record = match Journal::of(&paused.journal, true, resume.chain.as_ref()) {
+        Ok(journal) => {
+            let segment = Segment::live(tokens.clone(), |t| waits.address(t), journal, Some(answer))
+                .writing(resume.progress, key_base);
+            run_with(workflow, &event, effects, segment, Default::default()).await
+        }
         Err(why) => RunRecord {
             outcome: Outcome::Failed {
                 at: paused.waiting.step.clone(),
@@ -199,6 +215,7 @@ async fn go_on(
             ms: 0,
             trace: None,
             lineage: crate::lineage::Lineage::default(),
+            goal: None,
         },
     };
     let part = Part {
@@ -208,6 +225,7 @@ async fn go_on(
         hops: paused.hops,
         ms_before: paused.ms,
         tokens,
+        key_base: paused.key_base.clone(),
     };
     finish(workflow, shared, waits, part, record).await?;
     waits.done(token).await
@@ -262,9 +280,11 @@ pub(crate) fn answer_of(waiting: &Waiting, claim: &Claim) -> Answer {
     }
     Answer {
         step: waiting.step.clone(),
+        within: waiting.within.clone(),
         result: Value::from_json(&result),
         waited_ms,
         failed,
+        agent: waiting.agent.clone(),
     }
 }
 
@@ -294,6 +314,8 @@ mod tests {
             on_timeout,
             since: 0,
             sent: None,
+            agent: None,
+            within: Vec::new(),
         }
     }
 

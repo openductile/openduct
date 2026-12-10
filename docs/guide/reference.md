@@ -13,15 +13,24 @@ openduct pipeline test <file> --input <messages>   try a pipeline on sample mess
 openduct pipeline run <file>    run a pipeline until Ctrl-C or SIGTERM
 openduct workflow check <file>  check a workflow file: its trigger, every step, every expression
 openduct workflow test <file> --input <events>   run a workflow on sample events, sending nothing
+openduct workflow test <file> --cases            run a workflow on its kept cases
+openduct workflow compare|replay|compare-models  versions, kept runs and models tried on kept cases
+openduct workflow pull|diff|push|rollback|promote   workflows between a folder and a running studio (see cicd.md)
 openduct app new|check|test|try|list            build an app (see apps.md)
+openduct app from-openapi|from-mcp              make an app from an API description or an MCP server
+openduct packages install|list|forget           the packages code steps name, installed ahead of their runs
 openduct cluster status|rebalance|remove-broker  a cluster's brokers and partitions
 openduct user add|remove --file <file> --name <name>   a name that may sign in with SCRAM (password from standard input)
-openduct health                 exit 0 if a broker answers, 1 if not
+openduct health                 exit 0 if a broker answers, 1 if not (--ready: if it can be relied on)
 openduct --version              the version
 openduct <command> --help       the help for one command
 ```
 
 Every command exits with status 0 when it succeeds and 1 when it does not, printing the reason on standard error.
+
+A command whose reader goes away before it has written everything (`openduct workflow check orders.yaml | head -1`)
+stops quietly with status 141, the status a shell gives a program a closed pipe stopped: it had not reached its
+own verdict. `openduct read`, which only prints what a topic holds, ends with status 0.
 
 ## openduct start
 
@@ -34,24 +43,50 @@ settings:
 | `--studio-setup-token-file <file>` | A file holding the setup token (one line, 16 characters or more): the studio's first account is made only with it. Without this, a studio that listens beyond `127.0.0.1` makes a token at its start and writes it to its output (`Setup token:`); one on `127.0.0.1` asks for none ([the first account](../security.md#the-first-account)). Also `OPENDUCT_STUDIO_SETUP_TOKEN_FILE`. |
 | `--studio-host <name>` | A name the studio is reached by (`flows.example.com`), beside localhost and its address. A request naming any other is refused. |
 | `--studio-secure-cookies` | Mark session cookies Secure: the studio is reached over HTTPS, through a proxy that ends TLS. |
+| `--studio-tls-cert <file>`, `--studio-tls-key <file>` | The studio serves HTTPS itself, and only HTTPS: TLS 1.3, with this certificate (PEM, the chain after it) and its key. Both or neither; read at start ([security](../security.md#the-studio-over-https)). |
+| `--studio-url <url>` | The address people reach the studio by (`https://flows.example.com`): what the one-time addresses of waiting runs start with, and where vendors send people back after an app sign-in (`<url>/oauth/callback`). Without it, app sign-ins work only on this machine (`localhost`). |
+| `--installation-id <name>` | The name app sign-ins' states give this installation (small letters, digits, `-`; at most 63): what tells installations apart when they share one callback address. Default: sixteen hex digits from the installation's key. |
 | `--allow-private-network` | Let workflows and the studio's pipelines reach this machine's own network (localhost, private ranges, link-local) - a model server or a database beside OpenDuct. Off by default. |
 | `--model-calls-unmasked` | Send workflows' models the text as it is. By default the values with a recognisable shape in a request to a model - e-mail addresses, phone numbers, cards, IBANs, IP addresses, national id numbers, keys, tokens, passwords in links - are replaced by numbered placeholders before it leaves and put back in the answer; names, postal addresses, free text and files' contents are not ([AI steps](../ai-steps.md#what-is-masked-before-a-model-is-asked)). For models of your own, on your own machines. Also `OPENDUCT_MODEL_CALLS_UNMASKED=true`. |
 | `--apps-dir <dir>` | A folder of apps of your own (`<dir>/<id>/app.yaml`), beside those OpenDuct comes with ([apps](../apps.md)). |
+| `--setup-admin <email>`, `--admin-token-file <file>` | Set the studio up as it starts: its admin and a first workspace, and a token that acts as the admin on the API. The first visit then makes no account ([unattended setup](../studio/unattended-setup.md)). |
+| `--no-password-sign-in` | Take no passwords: people come in from the site the studio is part of, or with a token. |
+| `--studio-key-file <file>` | The key credentials are sealed with, from a file kept outside the data directory. A wrong or missing key stops the start. |
+| `--script-memory-mib <n>`, `--scripts-at-once <n>` | The memory each script may take (1024 MiB unless set), and how many run at once (the rest wait their turn). |
+| `--fastest-schedule-secs <n>` | The shortest time a schedule may leave between two runs: a workflow asking for less is refused when saved. |
 
 ## openduct workflow, app, cluster, user
 
 | Command | What it does |
 |---|---|
 | `workflow check <file>` | Read a workflow file (YAML or JSON) and say what is wrong, and where, without running it. Then what to look at before it goes live: no `retry` or `on_error` on any step that reaches outside, a webhook with no `token`, a key written into a step, more than 30 steps, four steps in a row that only shape data, an HTTP step that takes any certificate. `--strict` fails on any of these. |
-| `workflow test <file> --input <events>` | Run it on sample events, one JSON value per line, sending nothing: each run, step by step. |
+| `workflow test <file> --input <events>` | Run it on sample events, one JSON value per line, sending nothing: each run, step by step. `--workflows-dir <dir>`: a folder of workflow files in which its `run_workflow` steps find the workflows they run, by a workflow's name or its file's name without the ending; they run as test runs too. |
 | `app new <id>` | Start an app: a folder with its definition, a README and a recorded test, ready to change. |
 | `app check [dirs]` / `app test [dirs]` | Check apps' definitions / run their recorded exchanges, with no account and no network. |
 | `app try <app> <action> --credential-file <file> [--send]` | Show the request one action makes, or send it as a workflow step would ([apps](../apps.md)). |
 | `app list` | The apps this build carries. |
+| `app from-openapi <description>` / `app from-mcp <server>` | Make an app from a vendor's API description, or from the tools of its MCP server ([apps](../apps.md)). |
+| `workflow test <file> --cases` | Run it on its kept cases: which passed, what differed ([kept cases](../studio/cases.md)). |
+| `workflow compare`, `workflow replay`, `workflow compare-models` | Two versions on the same kept cases; a kept run put through this version again, nothing sent; the kept cases run for each of several models ([kept cases](../studio/cases.md)). |
+| `workflow pull`, `diff`, `push`, `rollback`, `promote` | Workflows between a folder and a running studio, and from one environment to the next ([CI/CD](../cicd.md)). |
+| `packages install <files>`, `packages list`, `packages forget <id>` | The packages the code steps of workflow files name: installed ahead of their runs, listed, or forgotten to be resolved again ([code steps](../studio/code-steps.md)). |
 | `cluster status` | The brokers, how many partitions each holds and leads, and the moves under way. |
 | `cluster rebalance` | Spread the partitions evenly over the brokers, moving as few as possible. |
 | `cluster remove-broker <id>` | Take a broker out: its partitions move to the others first. |
 | `user add --file <file> --name <name>` / `user remove --file <file> --name <name>` | A name that may sign in with SCRAM, in the credentials file (`--file`, or `OPENDUCT_CREDENTIALS_FILE`); the password is read from standard input, never from an argument. |
+
+### More settings of `openduct start`
+
+These are documented with what they do:
+
+| Settings | Where |
+|---|---|
+| `--files-root`, `--allow-commands`, `--command`, `--script-shell`, `--ssh-trust-first-use`, `--agent-commands-unapproved` | [commands](../studio/commands.md), [storage](../studio/storage.md) |
+| `--browser`, `--desktop` | [browser](../studio/browser.md), [computer use](../studio/computer-use.md) |
+| `--keep-runs`, `--keep-values`, `--trim-every-secs` | [runs](../studio/runs.md), [keep nothing](../studio/keep-nothing.md) |
+| `--trusted-proxy`, `--webhook-sign-in-failures`, `--webhook-sign-in-window-secs`, `--webhook-cool-off-secs` | [security](../security.md), [triggers](../studio/triggers.md) |
+| `--installation-token-file` | [the installation's API](../studio/installation.md) |
+| `--python-interpreter`, `--node-interpreter`, `--npm`, `--python-index`, `--npm-registry`, `--allow-unconfined-code-steps` | [code steps](../studio/code-steps.md) |
 
 ## openduct serve
 
@@ -80,7 +115,7 @@ Each setting can be given as a flag or as an environment variable. A flag wins o
 
 | Flag | Environment | Default | Meaning |
 |---|---|---|---|
-| `--auto-create-topics` | `OPENDUCT_AUTO_CREATE_TOPICS` | off | Create a topic when a client writes to or asks for one that does not exist. |
+| `--auto-create-topics` | `OPENDUCT_AUTO_CREATE_TOPICS` | on | Create a topic when a Kafka client writes to it or asks for it before it exists, with `--default-partitions` partitions, as Kafka clients expect. A fetch never creates one. `false` (`--auto-create-topics false`, or the variable set to `false`) turns it off; access rules always do. |
 | `--default-partitions` | `OPENDUCT_DEFAULT_PARTITIONS` | `1` | Partitions of a topic created automatically or without a count. |
 
 ### Consumer groups
@@ -108,6 +143,16 @@ Each of these protects the broker from a client that sends too much, too slowly 
 |---|---|---|---|
 | `--log-format` | `OPENDUCT_LOG_FORMAT` | `text` | `text` for people, `json` for log collectors. |
 | | `RUST_LOG` | `info` | How much to log: `error`, `warn`, `info`, `debug` or `trace`. |
+| `--log-dir` | `OPENDUCT_LOG_DIR` | the data directory's `logs` | Where the log is also kept on disk, as OpenTelemetry log records, a file a day; `none`: no files. |
+| `--log-keep-days` | `OPENDUCT_LOG_KEEP_DAYS` | `14` | How many days of log files are kept. |
+| `--metrics-listen` | `OPENDUCT_METRICS_LISTEN` | off | Serve `/metrics` for Prometheus, and `/ready`, at this address ([observability](../observability.md)). |
+| `--metrics-token-file` | `OPENDUCT_METRICS_TOKEN_FILE` | none | The token Prometheus must send; needed beyond the loopback address. |
+
+### Clusters and tiered storage
+
+`--brokers`, `--replication-listen`, `--cluster-secret-file`, `--replication-factor` and the other cluster settings
+are in [cluster](../cluster.md); the `--tier-s3-*` settings of tiered storage in [storage](../storage.md) and
+[cluster](../cluster.md).
 
 ### Schema registry
 
@@ -204,6 +249,7 @@ openduct pipeline run <file> [--bootstrap host:port]
 | `--credentials-file` | `OPENDUCT_CREDENTIALS_FILE` | - | SCRAM-SHA-256/512 sign-in (`openduct user add`). |
 | `--sasl-plain` | `OPENDUCT_SASL_PLAIN` | off | Also PLAIN, over TLS only. |
 | `--token-issuer`, `--token-audience`, `--token-jwks-file` | `OPENDUCT_TOKEN_*` | - | OAUTHBEARER sign-in with signed tokens. |
+| `--token-principal-claim` | `OPENDUCT_TOKEN_PRINCIPAL_CLAIM` | `sub` | The token's claim that names the principal. |
 | `--acl-file` | `OPENDUCT_ACL_FILE` | - | The access rules (deny by default). |
 | `--max-session-secs` | `OPENDUCT_MAX_SESSION_SECS` | `3600` | Sign in again after this long. |
 | `--allow-anonymous` | `OPENDUCT_ALLOW_ANONYMOUS` | off | Let clients that do not sign in through as `User:ANONYMOUS`. |

@@ -8,6 +8,8 @@ import { useEffect, useState } from "react";
 import { ColumnsEditor, TableView, size } from "./TableView";
 import { tablesApi, type TableColumn, type TableLimits, type TableSummary, type WorkflowState } from "./tablesApi";
 import "./tables.css";
+import { usePages } from "./Pager";
+import { Sym } from "./Sym";
 
 /** A name a table or column may have: letters, digits and _, starting with a letter. */
 export function nameOf(text: string): string {
@@ -141,6 +143,8 @@ export function Tables(props: { canEdit: boolean }) {
     if (open === name) setOpen("");
     load();
   };
+  // Before the table opened in place returns: the same hooks, every render.
+  const { rows: listed, pager } = usePages(list ?? []);
   if (open) {
     return (
       <main className="page list-page tables-page">
@@ -167,13 +171,20 @@ export function Tables(props: { canEdit: boolean }) {
         </p>
         {props.canEdit && (
           <span className="row-tools">
-            <button onClick={() => setMaking(true)}>New table</button>
+            <button onClick={() => setMaking(true)}>
+              <Sym name="plus" />
+              New table
+            </button>
             <label className="button upload quiet">
+              <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                <path d="M12 16V4M7 9l5-5 5 5M4 20h16" />
+              </svg>
               Make one from a CSV file
               <input type="file" accept=".csv,text/csv" hidden onChange={(e) => e.target.files?.[0] && fromCsv(e.target.files[0])} />
             </label>
           </span>
         )}
+        {pager}
       </div>
       {trouble && <p className="error banner">{trouble}</p>}
       {making && (
@@ -200,7 +211,7 @@ export function Tables(props: { canEdit: boolean }) {
             </tr>
           </thead>
           <tbody>
-            {list.map((t) => (
+            {listed.map((t) => (
               <tr key={t.id}>
                 <td>
                   <button className="link" onClick={() => setOpen(t.name)}>
@@ -213,7 +224,7 @@ export function Tables(props: { canEdit: boolean }) {
                 <td className="muted">{ago(t.updated)}</td>
                 <td className="num">
                   {props.canEdit && (
-                    <button className="icon-button remove" title="Delete the table" aria-label={`Delete ${t.name}`} onClick={() => remove(t.name)}>
+                    <button className="icon-button remove danger-quiet" title="Delete the table" aria-label={`Delete ${t.name}`} onClick={() => remove(t.name)}>
                       ✕
                     </button>
                   )}

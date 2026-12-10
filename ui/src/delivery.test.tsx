@@ -35,7 +35,7 @@ const token = { id: "t1", name: "Nightly deploy", hint: "a1b2", role: "editor", 
 const delivery = { environment: null, order: 0, locked: false, git: null, last_deploy: null, manage: true };
 
 describe("API tokens", () => {
-  it("lists them, makes one shown once with a role, days and workflows, and revokes one", async () => {
+  it("lists them, makes one shown once with a role, days, workflows and requests a minute, and revokes one", async () => {
     const sent = stand_in({
       "GET /api/tokens": { body: { tokens: [token], default_days: 90, max_days: 365 } },
       "POST /api/tokens": (body) => ({ status: 201, body: { ...token, ...(body as object), id: "t2", token: "odapi_secret-once" } }),
@@ -43,15 +43,53 @@ describe("API tokens", () => {
     });
     render(<ApiTokens workspace="w1" role="admin" />);
     expect(await screen.findByText("Nightly deploy")).toBeTruthy();
+    expect(screen.getByText(/editor, every workflow, 120 a minute/)).toBeTruthy();
     fireEvent.change(screen.getByLabelText("What the API token is for"), { target: { value: "GitHub Actions" } });
     fireEvent.change(screen.getByLabelText("Its role"), { target: { value: "viewer" } });
     fireEvent.change(screen.getByLabelText("Days it lasts"), { target: { value: "30" } });
     fireEvent.change(screen.getByLabelText("Only these workflows"), { target: { value: "billing-*, Orders" } });
+    expect((screen.getByLabelText("Requests a minute") as HTMLInputElement).value).toBe("120");
+    fireEvent.change(screen.getByLabelText("Requests a minute"), { target: { value: "600" } });
     fireEvent.click(screen.getByRole("button", { name: /Make an API token/ }));
     expect(await screen.findByText("odapi_secret-once")).toBeTruthy();
-    expect(sent.find((s) => s.route === "POST /api/tokens")?.body).toEqual({ name: "GitHub Actions", role: "viewer", days: 30, workflows: ["billing-*", "Orders"] });
+    expect(sent.find((s) => s.route === "POST /api/tokens")?.body).toEqual({ name: "GitHub Actions", role: "viewer", days: 30, workflows: ["billing-*", "Orders"], per_minute: 600 });
     fireEvent.click(screen.getAllByRole("button", { name: /Revoke/ })[0]!);
     await waitFor(() => expect(sent.some((s) => s.route === "DELETE /api/tokens/t1")).toBe(true));
+  });
+
+  it("makes none past 1,000 requests a minute", async () => {
+    stand_in({ "GET /api/tokens": { body: { tokens: [], default_days: 90, max_days: 365 } } });
+    render(<ApiTokens workspace="w1" role="admin" />);
+    await screen.findByText("None yet");
+    fireEvent.change(screen.getByLabelText("What the API token is for"), { target: { value: "Approvals poller" } });
+    const make = screen.getByRole("button", { name: /Make an API token/ }) as HTMLButtonElement;
+    expect(make.disabled).toBe(false);
+    fireEvent.change(screen.getByLabelText("Requests a minute"), { target: { value: "1001" } });
+    expect(make.disabled).toBe(true);
+    fireEvent.change(screen.getByLabelText("Requests a minute"), { target: { value: "1000" } });
+    expect(make.disabled).toBe(false);
+  });
+
+  it("makes one that reaches only some parts of the public API, and lists them", async () => {
+    const scoped = { ...token, id: "t3", name: "Reports", scopes: ["workflows:read", "runs"] };
+    const sent = stand_in({
+      "GET /api/tokens": { body: { tokens: [scoped], default_days: 90, max_days: 365 } },
+      "POST /api/tokens": (body) => ({ status: 201, body: { ...token, ...(body as object), id: "t4", token: "odapi_once" } }),
+    });
+    render(<ApiTokens workspace="w1" role="admin" />);
+    expect(await screen.findByText(/workflows \(read\), runs/)).toBeTruthy();
+    expect(screen.getByRole("link", { name: "/api/openapi.json" })).toBeTruthy();
+    fireEvent.change(screen.getByLabelText("What the API token is for"), { target: { value: "Dashboard" } });
+    fireEvent.change(screen.getByLabelText("What it reaches"), { target: { value: "some" } });
+    expect(screen.queryByLabelText("Only these workflows")).toBeNull();
+    const credentials = Array.from((screen.getByLabelText("Credentials (names only)") as HTMLSelectElement).options).map((o) => o.value);
+    expect(credentials).toEqual(["", "read"]);
+    fireEvent.change(screen.getByLabelText("Runs"), { target: { value: "change" } });
+    fireEvent.change(screen.getByLabelText("Workflows"), { target: { value: "" } });
+    fireEvent.change(screen.getByLabelText("Variables"), { target: { value: "read" } });
+    fireEvent.click(screen.getByRole("button", { name: /Make an API token/ }));
+    expect(await screen.findByText("odapi_once")).toBeTruthy();
+    expect(sent.find((s) => s.route === "POST /api/tokens")?.body).toEqual({ name: "Dashboard", role: "editor", days: 90, workflows: null, scopes: ["runs", "variables:read"], per_minute: 120 });
   });
 
   it("offers no role above the maker's", async () => {
@@ -75,7 +113,7 @@ describe("the workspace's environment", () => {
     const lock = await screen.findByLabelText("Changes only by push or promotion");
     fireEvent.click(lock);
     await waitFor(() => expect(sent.filter((s) => s.route === "PUT /api/cicd/settings")[1]?.body).toEqual({ locked: true }));
-    expect(await screen.findByText("Saved.")).toBeTruthy();
+    expect(await screen.findByText("Saved: workflows here now change only by a push or a promotion")).toBeTruthy();
   });
 
   it("is only shown to others", async () => {
@@ -132,7 +170,7 @@ describe("promotion", () => {
       }),
     });
     render(<Promote name="Order alerts" dirty={false} />);
-    fireEvent.click(screen.getByRole("button", { name: /Promote/ }));
+    fireEvent.click(await screen.findByRole("button", { name: /Promote/ }));
     const to = (await screen.findByLabelText("Promote to")) as HTMLSelectElement;
     expect(Array.from(to.options).map((o) => o.value)).toEqual(["w2"]);
     expect((screen.getByRole("button", { name: /Promote it/ }) as HTMLButtonElement).disabled).toBe(true);
@@ -152,9 +190,27 @@ describe("promotion", () => {
       "POST /api/cicd/promote": { status: 422, body: { error: "the workspace lacks what the workflows name (Order alerts needs credential shop): nothing was changed" } },
     });
     render(<Promote name="Order alerts" dirty={false} />);
-    fireEvent.click(screen.getByRole("button", { name: /Promote/ }));
+    fireEvent.click(await screen.findByRole("button", { name: /Promote/ }));
     fireEvent.click(await screen.findByRole("button", { name: "Check" }));
     expect(await screen.findByText(/needs credential shop/)).toBeTruthy();
+  });
+
+  it("is not there where there is no environment after this one", async () => {
+    const sent = stand_in({
+      "GET /api/cicd/environments": { body: { environments: [{ id: "w2", name: "Production", environment: "production", order: 2, role: "admin", here: true }] } },
+    });
+    const { container } = render(<Promote name="Order alerts" dirty={false} />);
+    await waitFor(() => expect(sent.some((s) => s.route === "GET /api/cicd/environments")).toBe(true));
+    await new Promise((r) => setTimeout(r, 0));
+    expect(container.innerHTML).toBe("");
+  });
+
+  it("is not there where the workspace is no environment", async () => {
+    const sent = stand_in({ "GET /api/cicd/environments": { body: { environments: [] } } });
+    const { container } = render(<Promote name="Order alerts" dirty={false} />);
+    await waitFor(() => expect(sent.some((s) => s.route === "GET /api/cicd/environments")).toBe(true));
+    await new Promise((r) => setTimeout(r, 0));
+    expect(container.innerHTML).toBe("");
   });
 
   it("names where each version came from", () => {

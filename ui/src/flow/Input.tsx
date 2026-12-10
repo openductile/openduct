@@ -5,11 +5,12 @@
 // `index`, what each earlier step gave in the last test (`steps.<name>`), how the run started (`trigger`), and the
 // workspace's variables (`vars.<name>`). A field
 // clicked goes into the box last written in - in braces ({{ its.path }}), or as the bare path inside braces already
-// there and in an expression being written - and a field the step names that its input does not have is said, before a test runs it empty.
+// there, in an expression being written, and in a mapping's formula box (it shows what is inside the braces) - and a
+// field the step names that its input does not have is said, before a test runs it empty.
 
 import { useEffect, useState, type RefObject } from "react";
 import { api, type Definition, type Run, type Step } from "../api";
-import { JsonField, names } from "../Steps";
+import { names } from "../Steps";
 import { partsOf } from "./Output";
 import { listAt, type StepPath } from "./paths";
 
@@ -33,10 +34,10 @@ function inBraces(value: string, at: number): boolean {
 /**
  * What a box holds once `path` is put at its cursor, and where the cursor is then: `{{ path }}`, and what is around it
  * as it was. Between braces already there it is the bare path, and so it is in an expression being written without
- * them (`value.total > `).
+ * them (`value.total > `), and always in a box that is the inside of braces (`inside`: a mapping's formula).
  */
-export function withPath(value: string, start: number, end: number, path: string, expression: boolean): { next: string; at: number } {
-  const bare = inBraces(value, start) || (expression && value.trim() !== "" && !value.includes("{{"));
+export function withPath(value: string, start: number, end: number, path: string, expression: boolean, inside = false): { next: string; at: number } {
+  const bare = inside || inBraces(value, start) || (expression && value.trim() !== "" && !value.includes("{{"));
   const text = bare ? path : `{{ ${path} }}`;
   return { next: value.slice(0, start) + text + value.slice(end), at: start + text.length };
 }
@@ -46,7 +47,7 @@ export function putIn(box: Box, path: string): string {
   const text = path;
   const start = box.selectionStart ?? box.value.length;
   const end = box.selectionEnd ?? start;
-  const { next, at: cursor } = withPath(box.value, start, end, path, box.dataset.expr !== undefined);
+  const { next, at: cursor } = withPath(box.value, start, end, path, box.dataset.expr !== undefined, box.dataset.inside !== undefined);
   // The value set as the page's own boxes set it, so the form hears it as typing.
   const proto = box instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
   Object.getOwnPropertyDescriptor(proto, "value")?.set?.call(box, next);
@@ -150,7 +151,7 @@ export function triggerShape(trigger: unknown): Record<string, unknown> {
   }
 }
 
-/** The innermost loop the step is in: the sample's first item of its list, when the list is a plain path. */
+/** The innermost loop the step is in: the first item of its list in what the trigger gave, when the list is a plain path. */
 function loopOf(definition: Definition, at: StepPath, known: Record<string, unknown>): { in: boolean; item?: unknown } {
   const i = at.list.lastIndexOf("steps");
   if (i < 1) return { in: false };
@@ -160,6 +161,14 @@ function loopOf(definition: Definition, at: StepPath, known: Record<string, unkn
   if (!named || typeof items !== "string" || items.trim() !== named.shown) return { in: true };
   const list = lookup(known[named.base], named.path);
   return { in: true, item: list.found && Array.isArray(list.value) && list.value.length > 0 ? list.value[0] : undefined };
+}
+
+/** What a value is, for its colour: text, a number, null or true or false, or a count of what a record or a list holds. */
+export function typeOf(v: unknown): "text" | "number" | "literal" | "count" {
+  if (typeof v === "string") return "text";
+  if (typeof v === "number") return "number";
+  if (v === null || typeof v === "boolean") return "literal";
+  return "count";
 }
 
 function shortly(v: unknown): string {
@@ -195,7 +204,7 @@ function Fields(props: { data: unknown; path: string; pick: (path: string) => vo
               onClick={() => props.pick(path)}
             >
               <span className="input-name">{typeof key === "number" ? `[${key}]` : key}</span>
-              <span className="input-value">{shortly(v)}</span>
+              <span className={`input-value is-${typeOf(v)}`}>{shortly(v)}</span>
             </button>
             <Fields data={v} path={path} pick={props.pick} depth={depth + 1} />
           </li>
@@ -223,13 +232,12 @@ export function InputPane(props: {
   definition: Definition;
   at: StepPath;
   step: Step;
-  sample: unknown;
-  setSample: (v: unknown) => void;
+  /** What the trigger really gave the last preview or run: none before the first. */
+  input: unknown;
   run: Run | null;
   /** The box last written in, in the step's settings. */
   box: RefObject<Box | null>;
 }) {
-  const [editing, setEditing] = useState(false);
   const [said, setSaid] = useState("");
   const [vars, setVars] = useState<Record<string, string> | null>(null);
   useEffect(() => {
@@ -243,8 +251,10 @@ export function InputPane(props: {
   const parts = partsOf(props.run);
   const results: Record<string, unknown> = {};
   for (const name of earlier) if (parts.has(name)) results[name] = parts.get(name)?.result;
-  const loop = loopOf(props.definition, props.at, { value: props.sample, steps: results });
-  const trigger = triggerShape(props.definition.trigger);
+  const loop = loopOf(props.definition, props.at, { value: props.input, steps: results });
+  // How the last preview or run really started, once there is one; until then, what a real run gives.
+  const real = props.run?.trigger;
+  const trigger = real && typeof real === "object" ? real : triggerShape(props.definition.trigger);
 
   const pick = (path: string) => {
     const box = props.box.current;
@@ -252,7 +262,7 @@ export function InputPane(props: {
       setSaid(`Put ${putIn(box, path)} in.`);
       return;
     }
-    const text = `=${path}`;
+    const text = `{{ ${path} }}`;
     void navigator.clipboard?.writeText(text).catch(() => undefined);
     setSaid(`Copied ${text}: click in a box first to put it there.`);
   };
@@ -263,14 +273,14 @@ export function InputPane(props: {
   const missing: string[] = [];
   for (const ref of textsOf(props.step).flatMap(namedIn)) {
     let why = "";
-    if (ref.base === "value" && !lookup(props.sample, ref.path).found) why = "is not in the sample input";
+    if (ref.base === "value" && props.input !== undefined && !lookup(props.input, ref.path).found) why = "is not in what the trigger gave";
     if (ref.base === "item" && loop.item !== undefined && !lookup(loop.item, ref.path).found) why = "is not in the list's first item";
     if (ref.base === "steps") {
       const [name, ...rest] = ref.path;
       if (typeof name !== "string") continue;
       if (name === own) why = "is this step's own result: it is not there yet";
       else if (!earlier.includes(name)) why = everyName.has(name) ? `- ${name} comes after this step` : `- there is no step called ${name}`;
-      else if (name in results && rest.length > 0 && !lookup(results[name], rest).found) why = `is not in what ${name} gave in the last test`;
+      else if (name in results && rest.length > 0 && !lookup(results[name], rest).found) why = `is not in what ${name} gave last time`;
     }
     if (ref.base === "vars" && vars && typeof ref.path[0] === "string" && !(ref.path[0] in vars)) why = "is not one of the workspace's variables: it is blank";
     const line = `${ref.shown} ${why}`;
@@ -280,7 +290,7 @@ export function InputPane(props: {
   return (
     <section className="popup-input" aria-label="Input">
       <div className="output-head">
-        <h4>Input</h4>
+        <h4 className="pane-tag">Input</h4>
       </div>
       <p className="hint">What this step can read. Click a field to put it in the box you are writing in.</p>
       {missing.length > 0 && (
@@ -295,17 +305,11 @@ export function InputPane(props: {
       <div className="input-part">
         <div className="input-part-head">
           <Root name="value" what="the record it started with" pick={pick} />
-          <button type="button" className="quiet input-edit" onClick={() => setEditing(!editing)} aria-expanded={editing}>
-            {editing ? "Done" : "Edit"}
-          </button>
         </div>
-        {editing ? (
-          <>
-            <JsonField label="Sample input" value={props.sample} onChange={props.setSample} />
-            <p className="hint">A test or a preview runs on it; a real run on what arrives.</p>
-          </>
+        {props.input === undefined ? (
+          <p className="hint">Preview to see what the trigger really gives.</p>
         ) : (
-          <Fields data={props.sample} path="value" pick={pick} />
+          <Fields data={props.input} path="value" pick={pick} />
         )}
       </div>
 
@@ -326,7 +330,7 @@ export function InputPane(props: {
         {earlier.length === 0 && <p className="hint">No step comes before this one.</p>}
         {earlier.map((name) => (
           <div key={name} className="input-step">
-            <Root name={down("steps", name)} what={name in results ? "" : props.run ? "did not run in the last test" : "- Test to see what it gives"} pick={pick} />
+            <Root name={down("steps", name)} what={name in results ? "" : props.run ? "did not run last time" : "- Preview to see what it gives"} pick={pick} />
             {name in results && <Fields data={results[name]} path={down("steps", name)} pick={pick} />}
           </div>
         ))}
@@ -335,7 +339,7 @@ export function InputPane(props: {
       <div className="input-part">
         <Root name="trigger" what="how the run started" pick={pick} />
         <Fields data={trigger} path="trigger" pick={pick} />
-        <p className="hint">As a real run gives it; a test gives trigger "test".</p>
+        <p className="hint">{real ? "What it really gave." : "As a real run gives it."}</p>
       </div>
 
       <div className="input-part">

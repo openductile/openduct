@@ -239,7 +239,11 @@ fn a_model_looks_clicks_types_and_presses_keys_on_a_desktop_the_admin_named() {
                 ),
                 member("t6", "screenshot", json!({})),
             ])),
-            says("I pressed the button and saved."),
+            // Most of this turn the service read from its cache, and says so beside what it read afresh.
+            json!({ "content": [{ "type": "text", "text": "I pressed the button and saved." }],
+                "stop_reason": "end_turn",
+                "usage": { "input_tokens": 40, "cache_read_input_tokens": 50, "cache_creation_input_tokens": 10,
+                           "output_tokens": 20 } }),
         ],
     );
     let record = go(&step("      desktop_credential: screen\n"), &effects);
@@ -659,4 +663,47 @@ fn a_test_run_connects_to_nothing_and_the_settings_are_checked_when_the_workflow
             .unwrap_or_else(|| panic!("read: {step}"));
         assert!(said.contains(why), "{step}: {said}");
     }
+}
+
+#[test]
+fn a_model_that_answers_in_words_and_never_uses_the_desktop_fails_the_step_saying_so() {
+    let (port, _screen) = computer_support::desktop(800, 600, false);
+    let people = Arc::new(People::default());
+    // A model with no computer tool: it tells the person to do it themselves.
+    let words =
+        "Since I am a language model and cannot click on your screen, you will need to do this yourself.";
+    let effects = with(port, "messages", &people, vec![says(words)]);
+    let record = go(&step(""), &effects);
+    let said = error(&record);
+    assert!(
+        said.starts_with(
+            "the model answered in words without once looking at the desktop or acting on it: a computer step \
+             takes a model that uses the computer tool it is offered"
+        ),
+        "{said}"
+    );
+    assert!(said.contains("It said: Since I am a language model"), "{said}");
+    assert!(
+        said.ends_with("(after 0 action(s) on the desktop office)"),
+        "{said}"
+    );
+    // What there was of it is in the failed step's record: its turn, its tokens, the desktop it reached.
+    let desk = result(&record, "desk");
+    assert_eq!((&desk["turns"], &desk["actions"]), (&json!(1), &json!([])));
+    assert_eq!(desk["tokens"], json!({ "input": 100, "output": 20 }));
+    assert_eq!(desk["desktop"]["width"], 800);
+    assert!(desk.get("text").is_none() || desk["text"].is_null(), "{desk}");
+    // A model that looks at the screen and then answers has used the desktop: its words are the step's answer.
+    let effects = with(
+        port,
+        "messages",
+        &people,
+        vec![
+            blocks(json!([member("t1", "screenshot", json!({}))])),
+            says("The button is blue."),
+        ],
+    );
+    let record = go(&step(""), &effects);
+    assert_eq!(record.outcome, Outcome::Done, "{}", record.to_json());
+    assert_eq!(result(&record, "desk")["text"], "The button is blue.");
 }

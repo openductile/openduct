@@ -5,5 +5,9 @@
 
 #![allow(dead_code, unreachable_pub)] // each test file uses some of them
 
+pub(crate) use ::bson;
+
+pub mod ldap;
+pub mod mongo;
 pub mod mysql;
 pub mod tds;

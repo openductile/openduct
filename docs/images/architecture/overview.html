@@ -1,0 +1,226 @@
+<!DOCTYPE html>
+<!--
+  The source of overview.png, the picture at the top of docs/architecture.md. Change it here, then draw the picture
+  again at 1800 x 1250 with any Chromium-based browser:
+
+    chrome --headless=new --hide-scrollbars --window-size=1800,1250 --screenshot=overview.png overview.html
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>OpenDuct: how it is built</title>
+<style>
+  * { box-sizing: border-box; margin: 0; }
+  body { width: 1800px; height: 1250px; position: relative; background: #fff; color: #101828; font: 13px/1.45 -apple-system, BlinkMacSystemFont, "Helvetica Neue", Helvetica, Arial, sans-serif; overflow: hidden; }
+  .abs { position: absolute; }
+  h1 { position: absolute; left: 40px; top: 22px; font-size: 31px; font-weight: 700; letter-spacing: -0.2px; }
+  .sub { position: absolute; left: 40px; top: 66px; font-size: 14.5px; color: #475467; }
+  .panel { position: absolute; border-radius: 12px; padding: 14px 18px; }
+  .panel > h2 { font-size: 18px; font-weight: 700; margin-bottom: 8px; }
+  .from { left: 30px; top: 110px; width: 330px; height: 725px; border: 1.5px dashed #98a2b3; background: #f6f7f9; }
+  .edge { left: 30px; top: 850px; width: 330px; height: 370px; border: 1.5px solid #12864a; background: #eaf6ee; }
+  .edge > h2 { color: #12864a; }
+  .broker { left: 410px; top: 110px; width: 600px; height: 720px; border: 2px solid #0b5fbf; background: #eaf2fc; }
+  .broker > h2 { color: #0b5fbf; font-size: 23px; }
+  .cluster { left: 410px; top: 850px; width: 600px; height: 370px; border: 1.5px solid #98a2b3; background: #f4f5f7; }
+  .box { position: absolute; background: #fff; border: 1.5px solid #667085; border-radius: 8px; padding: 9px 13px; }
+  .box b { display: block; font-size: 14.5px; font-weight: 700; margin-bottom: 3px; }
+  .box span { color: #475467; font-size: 12px; }
+  .src { left: 18px; width: 294px; height: 72px; }
+  .note { position: absolute; font-size: 12px; color: #667085; }
+  .edge .dev { top: 46px; width: 92px; height: 88px; border-color: #12864a; padding: 7px 9px; font-size: 11.5px; line-height: 1.32; }
+  .edge .dev b { font-size: 12.5px; font-weight: 600; margin-bottom: 2px; }
+  .gateway { left: 18px; top: 160px; width: 294px; height: 156px; border: 2px solid #12864a; padding: 8px 13px; }
+  .gateway b { color: #12864a; font-size: 14.5px; margin-bottom: 4px; }
+  ul { padding-left: 0; list-style: none; }
+  li { position: relative; padding-left: 9px; font-size: 12.5px; color: #101828; }
+  li::before { content: "•"; position: absolute; left: 0; }
+  .topic { position: absolute; left: 18px; width: 564px; height: 46px; border-radius: 7px; background: #fff; border: 2px solid #0b5fbf; padding: 4px 11px; }
+  .topic b { display: block; font-size: 13.5px; font-weight: 700; color: #0b5fbf; }
+  .topic span { font-size: 12px; color: #475467; }
+  .topic.rej { border-color: #dc6803; background: #fef6ee; } .topic.rej b { color: #dc6803; }
+  .topic.flow { border-color: #12864a; background: #eff8f2; } .topic.flow b { color: #12864a; }
+  .parts { position: absolute; right: 12px; top: 10px; display: flex; gap: 5px; }
+  .parts i { width: 22px; height: 22px; border: 1.5px solid currentColor; border-radius: 3px; display: block; }
+  .topic .parts { color: #0b5fbf; } .topic.rej .parts { color: #dc6803; } .topic.flow .parts { color: #12864a; }
+  .safe { left: 18px; top: 502px; width: 564px; height: 204px; border-color: #0b5fbf; padding: 8px 13px; }
+  .safe li { font-size: 12px; line-height: 1.38; }
+  .safe b { color: #0b5fbf; font-size: 15px; margin-bottom: 6px; }
+  .node { top: 52px; width: 180px; height: 118px; border: 2px solid #0b5fbf; }
+  .node b { color: #0b5fbf; }
+  .node div { font-size: 12.5px; }
+  .tier { left: 22px; top: 232px; width: 556px; height: 118px; border: 1.5px dashed #667085; }
+  .right { position: absolute; left: 1095px; width: 675px; border-radius: 8px; padding: 12px 14px; background: #fff; }
+  .right h3 { font-size: 16px; font-weight: 700; margin-bottom: 6px; }
+  .pipes { top: 110px; height: 200px; border: 2px solid #0b5fbf; } .pipes h3 { color: #0b5fbf; }
+  .flows { top: 328px; height: 322px; border: 2px solid #12864a; } .flows h3 { color: #12864a; }
+  .studio { top: 668px; height: 214px; border: 2px solid #101828; }
+  .seen { top: 900px; height: 150px; border: 1.5px solid #98a2b3; background: #f4f5f7; }
+  .runs { top: 1068px; height: 152px; border: 1.5px solid #98a2b3; background: #f4f5f7; }
+  svg { position: absolute; left: 0; top: 0; }
+  .lbl { font-size: 12px; }
+</style>
+</head>
+<body>
+<h1>OpenDuct: how it is built</h1>
+<div class="sub">One program: a Kafka-compatible broker, pipelines, workflows and the studio. The same binary runs on a server, in a cluster of three or more, or on an edge device.</div>
+
+<div class="panel from">
+  <h2>Where events come from</h2>
+  <div class="box src" style="top:50px"><b>Kafka clients</b><span>any Kafka library produces and consumes</span></div>
+  <div class="box src" style="top:138px"><b>Webhooks</b><span>answered 202 only once stored on a topic</span></div>
+  <div class="box src" style="top:226px"><b>Apps</b><span>polled every so often, or their own signed webhooks</span></div>
+  <div class="box src" style="top:314px"><b>HTTP APIs</b><span>asked again and again for what changed</span></div>
+  <div class="box src" style="top:402px"><b>Database changes</b><span>PostgreSQL, MySQL, MongoDB change capture</span></div>
+  <div class="box src" style="top:490px"><b>Business systems</b><span>Salesforce, ServiceNow, Snowflake</span></div>
+  <div class="box src" style="top:578px"><b>People and time</b><span>schedules, forms, chat, mailboxes, feeds</span></div>
+  <div class="note" style="left:18px; top:662px; width:290px">Kafka clients write topics directly; connectors write them through pipelines; webhooks, apps, schedules and forms start workflows</div>
+</div>
+
+<div class="panel edge">
+  <h2>At the edge</h2>
+  <div class="box dev" style="left:18px"><b>Machines</b>OPC UA, Modbus, BACnet/IP</div>
+  <div class="box dev" style="left:119px"><b>Sensors</b>MQTT 3.1.1 and 5, CAN, serial</div>
+  <div class="box dev" style="left:220px"><b>Robots</b>ROS 2, through rosbridge</div>
+  <div class="box gateway"><b>Edge gateway: OpenDuct</b>
+    <ul>
+      <li>One ARM binary (Raspberry Pi, Jetson)</li>
+      <li>Durable local topics, fsync on every write</li>
+      <li>Pipelines clean readings, alert on the spot and write back to devices and robots</li>
+      <li>Link down: events wait, then a pipeline forwards them to the central topics</li>
+    </ul>
+  </div>
+  <div class="note" style="left:18px; top:326px; width:290px">Robots and vehicles: the broker as a library inside their own program, on 127.0.0.1</div>
+</div>
+
+<div class="panel broker">
+  <h2>OpenDuct broker</h2>
+  <div class="note" style="left:18px; top:46px; font-size:11.6px; letter-spacing:-0.1px; white-space:nowrap; color:#475467">Speaks the Kafka protocol: topics, partitions, consumer groups, idempotent producers, transactions</div>
+  <div class="abs" style="left:18px; top:76px; font-size:14.5px; font-weight:700">Topics: publish once, every reader at its own pace</div>
+  <div class="note" style="left:458px; top:90px; font-size:11px">partitions</div>
+  <div class="topic" style="top:106px"><b>orders</b><span>your topics: what clients, webhooks and connectors write</span><div class="parts"><i></i><i></i><i></i><i></i></div></div>
+  <div class="topic" style="top:162px"><b>orders-clean</b><span>a pipeline's output, for the next reader</span><div class="parts"><i></i><i></i><i></i><i></i></div></div>
+  <div class="topic rej" style="top:218px"><b>orders-rejected</b><span>a pipeline's on_error: messages it could not handle, with why</span><div class="parts"><i></i><i></i><i></i><i></i></div></div>
+  <div class="topic flow" style="top:274px"><b>__openduct.flow.&lt;id&gt;.in</b><span>a workflow's trigger events (or any topic it reads)</span><div class="parts"><i></i><i></i><i></i><i></i></div></div>
+  <div class="topic flow" style="top:330px"><b>__openduct.flow.&lt;id&gt;.runs</b><span>the RUN LOG: every run, step by step, kept before it counts</span><div class="parts"><i></i><i></i><i></i><i></i></div></div>
+  <div class="topic rej" style="top:386px"><b>__openduct.flow.&lt;id&gt;.failed</b><span>CatchErr: records of failed runs, to run again</span><div class="parts"><i></i><i></i><i></i><i></i></div></div>
+  <div class="topic" style="top:442px"><b>_schemas</b><span>the schema registry: Avro, JSON Schema, Protobuf</span><div class="parts"><i></i><i></i><i></i><i></i></div></div>
+  <div class="box safe"><b>Safe by construction</b>
+    <ul>
+      <li>File store: segments of checksummed frames; fsync before a write is acknowledged</li>
+      <li>Recovery cuts off only an unacknowledged torn tail; any other damage refuses to open</li>
+      <li>Every resource bounded: request size and memory, connections, fetch size, every wait</li>
+      <li>Sign-in: SCRAM, PLAIN over TLS, OAUTHBEARER tokens, client certificates; access rules, quotas</li>
+      <li>Records pass through untouched: compressed batches cost the broker nothing</li>
+      <li>Committed offsets and each producer's state survive a restart: they are rebuilt from the log</li>
+      <li>Retention and compaction by whole segments; deleting a topic is one atomic rename</li>
+    </ul>
+  </div>
+</div>
+
+<div class="panel cluster">
+  <h2>Cluster and storage</h2>
+  <div class="box node" style="left:18px"><b>Node 1</b><div>broker + studio<br>+ workflows<br>a copy of each partition</div></div>
+  <div class="box node" style="left:210px"><b>Node 2</b><div>broker + studio<br>+ workflows<br>a copy of each partition</div></div>
+  <div class="box node" style="left:402px"><b>Node 3</b><div>broker + studio<br>+ workflows<br>a copy of each partition</div></div>
+  <div class="abs" style="left:22px; top:182px; font-size:12.5px">Raft per partition: a write is acknowledged once most copies hold it (2 of 3).<br>A lost node loses nothing acknowledged; the others carry on.</div>
+  <div class="box tier"><b>Tiered storage: S3 or any S3-compatible store</b>
+    <ul>
+      <li>Closed segments go to the bucket; appends never wait on it</li>
+      <li>Old offsets are read back from the bucket into a small local cache</li>
+      <li>Long retention costs little disk</li>
+    </ul>
+  </div>
+</div>
+
+<div class="right pipes"><h3>Pipelines: one short file each</h3>
+  <ul>
+    <li>from a topic or a connector → let, where, each, map, key (expressions) → to a topic or a connector</li>
+    <li>on_error: a message that cannot be handled goes to its own topic, with the reason</li>
+    <li>Connectors read: devices (mqtt with MQTT 3.1.1 and 5, opcua, modbus, bacnet, can, serial), robots (ros2, through rosbridge), http, webhook, kafka, PostgreSQL / MySQL / MongoDB changes, Salesforce, ServiceNow, Snowflake</li>
+    <li>Connectors write: devices and robots (mqtt, bacnet, can, serial, ros2), kafka, elasticsearch, s3, Salesforce, ServiceNow, Snowflake</li>
+    <li>One side of every pipeline is a topic, so everything that came in can be read again</li>
+  </ul>
+</div>
+
+<div class="right flows"><h3>Workflows: what happens for each event</h3>
+  <ul>
+    <li>Triggers: schedule, webhook, app (poll or webhook), topic, form, chat, mailbox, feed</li>
+    <li>Each workflow reads its trigger topic as a consumer group of its own, on every node</li>
+    <li>Up to 10 runs at once (1 to 50); events with the same key run one after another, in order</li>
+    <li>Steps: apps, HTTP, AI steps and agents (answers checked against a schema), MCP, SQL databases, files, data tables, code (in a locked-down process), browser and computer use</li>
+    <li>Logic: set fields, filter, branch, switch, loop, merge, group and summarise, date and time</li>
+    <li>Forms, approvals and waits stop the run and keep it on the log (up to 90 days), not in memory</li>
+    <li>Each run is written to the RUN LOG - and its record to CatchErr if it failed - before its place on the topic is committed</li>
+  </ul>
+</div>
+
+<div class="right studio"><h3>The studio (every node, in a browser)</h3>
+  <ul>
+    <li>Canvas; Preview (real reads, changes shown) and Run (changes made), on what the trigger really gives; versions of every save</li>
+    <li>Runs: each run step by step, from the run log. CatchErr: run failed records again with one click</li>
+    <li>Credentials sealed with the cluster's key; members are Admin, Editor or Viewer</li>
+    <li>Alerts: failed runs and silent workflows told on Slack, Teams, Google Chat, Discord, Telegram or WhatsApp</li>
+  </ul>
+</div>
+
+<div class="right seen"><h3>Seeing what happened</h3>
+  <ul>
+    <li>Logs, and the lineage of what each run read and wrote</li>
+    <li>Traces: each run an OpenTelemetry trace, a span per step</li>
+    <li>Metrics for Prometheus: runs by outcome, consumer lag, partitions without a leader</li>
+  </ul>
+</div>
+
+<div class="right runs"><h3>Where it runs</h3>
+  <ul>
+    <li>One binary: a single node, a systemd service, a container, Kubernetes, Docker Compose, an ARM board</li>
+    <li>Secrets are files, never environment variables; beyond the loopback address a broker asks for TLS, sign-in and access rules</li>
+    <li>Upgrades and roll-backs one node at a time: a node hands its partitions over before it stops</li>
+  </ul>
+</div>
+
+<svg width="1800" height="1250" viewBox="0 0 1800 1250" aria-hidden="true">
+  <defs>
+    <marker id="blue" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto"><path d="M0 0 L10 5 L0 10 z" fill="#0b5fbf"/></marker>
+    <marker id="green" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto"><path d="M0 0 L10 5 L0 10 z" fill="#12864a"/></marker>
+    <marker id="orange" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto"><path d="M0 0 L10 5 L0 10 z" fill="#dc6803"/></marker>
+    <marker id="ink" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto"><path d="M0 0 L10 5 L0 10 z" fill="#101828"/></marker>
+  </defs>
+  <g fill="none" stroke-width="1.6">
+    <!-- Kafka clients, HTTP APIs, database changes and business systems: into your topics -->
+    <path d="M342 197 H384 V236 H426" stroke="#0b5fbf" marker-end="url(#blue)"/>
+    <path d="M342 461 H384 V236" stroke="#0b5fbf"/>
+    <path d="M342 549 H384" stroke="#0b5fbf"/>
+    <path d="M342 637 H384 V549" stroke="#0b5fbf"/>
+    <!-- Webhooks, apps, people and time: a workflow's trigger events -->
+    <path d="M342 285 H368 V409 H426" stroke="#12864a" marker-end="url(#green)"/>
+    <path d="M342 373 H368" stroke="#12864a"/>
+    <path d="M342 725 H368 V409" stroke="#12864a"/>
+    <!-- The edge gateway forwards to the central topics -->
+    <path d="M342 1090 H398 V252 H426" stroke="#12864a" stroke-dasharray="6 5" marker-end="url(#green)"/>
+    <path d="M96 986 V1009" stroke="#12864a" marker-end="url(#green)"/>
+    <path d="M197 986 V1009" stroke="#12864a" marker-end="url(#green)"/>
+    <path d="M298 986 V1009" stroke="#12864a" marker-end="url(#green)"/>
+    <!-- Pipelines read and write topics; on_error -->
+    <path d="M994 236 H1093" stroke="#0b5fbf" marker-end="url(#blue)"/>
+    <path d="M1095 297 H996" stroke="#0b5fbf" marker-end="url(#blue)"/>
+    <path d="M1095 300 L996 349" stroke="#dc6803" marker-end="url(#orange)"/>
+    <!-- Workflows read their events; write the run log and CatchErr -->
+    <path d="M994 410 L1093 430" stroke="#12864a" marker-end="url(#green)"/>
+    <path d="M1095 488 L996 466" stroke="#12864a" marker-end="url(#green)"/>
+    <path d="M1095 558 L996 522" stroke="#dc6803" marker-end="url(#orange)"/>
+    <!-- The studio shows the workflows' runs -->
+    <path d="M1435 652 V666" stroke="#101828" marker-end="url(#ink)"/>
+  </g>
+  <g class="lbl">
+    <text x="1024" y="228" fill="#0b5fbf">reads</text>
+    <text x="1024" y="316" fill="#0b5fbf">writes</text>
+    <text x="1016" y="372" fill="#dc6803">on_error</text>
+    <text x="1024" y="404" fill="#12864a">events</text>
+    <text x="1022" y="500" fill="#12864a">run log</text>
+    <text x="1016" y="562" fill="#dc6803">CatchErr</text>
+  </g>
+</svg>
+</body>
+</html>

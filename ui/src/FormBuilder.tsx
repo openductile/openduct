@@ -292,7 +292,7 @@ export function FormTriggerSettings(props: { settings: Fields; address?: string 
     <div className="tg-section form-builder">
       {address ? (
         <p className="tg-note">
-          The form is at <a href={address} target="_blank" rel="noreferrer">{address}</a> once the workflow is on. Each answer starts a run: <code>value.&lt;field&gt;</code>.
+          The form is at <a href={address} target="_blank" rel="noreferrer">{address}</a> once the workflow is live. Each answer starts a run: <code>value.&lt;field&gt;</code>.
         </p>
       ) : (
         <p className="tg-note">Save the workflow to get its form's address.</p>

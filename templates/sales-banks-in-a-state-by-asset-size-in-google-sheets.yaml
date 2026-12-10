@@ -1,0 +1,120 @@
+format: 2
+name: Banks in a state by asset size, in Google Sheets
+description: >-
+  For anyone who sells to community and regional banks - software, audits, advice, marketing: each Monday the open
+  banks of one state with total assets in the range chosen are read from the FDIC's BankFind, the largest first, and
+  each bank not seen before becomes one row of a sheet: name, city, state, total assets and deposits in millions of
+  dollars, net income, return on assets, offices, holding company, regulator, website, FDIC certificate number and
+  the day of the figures. The first run writes every bank that fits; later runs add banks that newly fit. With
+  find_contacts on, Hunter adds a work e-mail address at the bank's website where it knows one; off, no Hunter key is
+  needed. A bank is written once. Nothing is sent to a model and no e-mail is sent. Needs: a Google Sheets sign-in
+  called sheets with a sheet named Banks, an FDIC credential called fdic (a key is optional), and - with
+  find_contacts on - a Hunter credential called hunter.
+category: Sales
+trigger:
+  schedule: { every: week, on: [monday], at: "07:00", timezone: America/New_York }
+timeout: 20m
+# What a test runs on: an event as this trigger gives it.
+sample:
+  scheduled_at: "2026-12-07T12:00:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own. The spreadsheet's id is in its address.
+      spreadsheet: '{{ "your-spreadsheet-id" }}'
+      sheet: '{{ "Banks" }}'
+      # The state, two letters.
+      state: '{{ "TX" }}'
+      # Total assets from and to, in millions of dollars (500 is 500 million dollars); 0 for no upper end.
+      min_assets_millions: "{{ 500 }}"
+      max_assets_millions: "{{ 2000 }}"
+      # true to look up a work e-mail address at each bank's website with Hunter (it spends Hunter credits);
+      # at most this many banks a run.
+      find_contacts: "{{ false }}"
+      most_lookups: "{{ 20 }}"
+  # The FDIC counts money in thousands of dollars.
+  - name: found
+    fdic:
+      action: list_institutions
+      credential: fdic
+      state: "{{ steps.settings.state }}"
+      min_assets: "{{ steps.settings.min_assets_millions * 1000 }}"
+      max_assets: "{{ If(steps.settings.max_assets_millions > 0, steps.settings.max_assets_millions * 1000, Blank()) }}"
+    retry: { attempts: 3, wait: 20s }
+  - name: banks
+    javascript: |
+      // One plain record a bank, money in millions of dollars; the website's domain for the look-up.
+      const list = Array.isArray(steps.found) ? steps.found : [];
+      const text = (v) => (v === null || v === undefined ? "" : String(v).replace(/\s+/g, " ").trim());
+      const millions = (v) => (typeof v === "number" ? Math.round(v / 100) / 10 : "");
+      const domain = (w) => text(w).toLowerCase().replace(/^https?:\/\//, "").replace(/^www\./, "").replace(/[\/?#].*$/, "");
+      const items = list.filter((b) => b && b.cert).map((b) => ({
+        key: text(b.cert),
+        name: text(b.name),
+        city: text(b.city),
+        state: text(b.state),
+        assets: millions(b.assets),
+        deposits: millions(b.deposits),
+        net_income: millions(b.net_income),
+        return_on_assets: typeof b.return_on_assets === "number" ? Math.round(b.return_on_assets * 100) / 100 : "",
+        offices: b.offices === null || b.offices === undefined ? "" : b.offices,
+        holding_company: text(b.holding_company),
+        regulator: text(b.regulator),
+        website: text(b.website),
+        domain: domain(b.website),
+        figures_of: text(b.report_date),
+      }));
+      return { items: items };
+  # A bank an earlier run wrote is passed over.
+  - name: fresh
+    only_new:
+      items: "{{ steps.banks.items }}"
+      key: "{{ item.key }}"
+      remember: 10000
+  - where: "{{ CountRows(steps.fresh) > 0 }}"
+  - name: need
+    javascript: |
+      // The new banks that have a website, at most so many a run.
+      const all = (steps.fresh || []).filter((b) => b.domain && b.domain.indexOf(".") > 0);
+      return { banks: all.slice(0, steps.settings.most_lookups).map((b) => ({ key: b.key, domain: b.domain })) };
+  - name: enrich
+    if:
+      when: "{{ steps.settings.find_contacts }}"
+      then:
+        - name: contacts
+          for_each:
+            items: "{{ steps.need.banks }}"
+            steps:
+              - name: lookup
+                hunter:
+                  action: domain_search
+                  credential: hunter
+                  domain: "{{ item.domain }}"
+                  type: personal
+                  limit: 1
+                retry: { attempts: 2, wait: 20s }
+                on_error: continue
+  - name: table
+    javascript: |
+      // One row a bank; the address Hunter found, if any, in the last columns.
+      const looked = steps.contacts || [];
+      const by_key = {};
+      (steps.need.banks || []).forEach((n, i) => {
+        const found = ((looked[i] || {}).lookup || {}).emails;
+        if (Array.isArray(found) && found[0]) by_key[n.key] = found[0];
+      });
+      const rows = (steps.fresh || []).map((b) => {
+        const e = by_key[b.key] || {};
+        const who = [e.first_name || "", e.last_name || ""].join(" ").trim();
+        return [b.name, b.city, b.state, b.assets, b.deposits, b.net_income, b.return_on_assets, b.offices,
+                b.holding_company, b.regulator, b.website, b.key, b.figures_of, e.value || "", who, e.position || ""];
+      });
+      return { rows: rows, count: rows.length };
+  - name: write
+    google_sheets:
+      action: add_rows
+      credential: sheets
+      spreadsheet_id: "{{ steps.settings.spreadsheet }}"
+      sheet: "{{ steps.settings.sheet }}"
+      rows: "{{ steps.table.rows }}"
+    retry: { attempts: 3, wait: 30s }

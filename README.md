@@ -18,6 +18,11 @@ any AI model you choose. It is open source under the Apache License 2.0, with no
 - **It runs where your data is.** On a laptop, a server, a small device. Your records, passwords and
   conversations stay on your machine, and your own databases, files, devices and MCP servers are reached inside your
   network ([the list](docs/capabilities.md#on-your-own-network)).
+- **A personal AI on your own machine.** With Ollama, the model runs on the same computer as OpenDuct: no online AI
+  service is asked, and there is no AI key to pay for. NVIDIA Nemotron (`nemotron-3.5-bolt:e4b`, 7.2 GB), on a
+  MacBook Pro with 16 GB, puts each new Gmail email under a label, answers questions about the inbox and about your
+  own documents, naming where each answer came from, and writes a morning briefing of the news
+  ([the tutorial, and how well it did](docs/tutorials/gmail-with-a-local-model.md)).
 - **It is open.** OpenDuct's own code in this repository - the studio, the apps, the AI steps, clustering and
   storage - is open source under Apache 2.0. A workflow is
   a plain file. What it speaks are open standards - the Kafka protocol, MCP both ways, CEL - and the model is any
@@ -27,7 +32,8 @@ any AI model you choose. It is open source under the Apache License 2.0, with no
   as they are ([what a model is sent](docs/security.md#what-a-model-is-sent)). A step can wait for a person's
   approval, and every run is kept step by step.
 - **It does not lose things.** Each event is written to disk before anything is done with it. If the machine
-  stops halfway, the run happens again when it comes back. Nothing is skipped.
+  stops halfway, the run goes on from the step that was going when it comes back: the steps that had ended are not
+  done again ([runs](docs/studio/runs.md#a-run-cut-short-and-run-again)). Nothing is skipped.
 - **It is small and quick.** It idles in about 21 MiB of memory and answers a workflow in about 10 milliseconds
   ([measured below](#how-fast-and-how-small)).
 
@@ -35,7 +41,7 @@ any AI model you choose. It is open source under the Apache License 2.0, with no
 
 ## A tour, in pictures
 
-Every picture below is the real program, running on a laptop on 30 November and 6 December 2026 with made-up shop data. Where a
+Every picture below is the real program, running on a laptop on 10 December 2026 with made-up shop data. Where a
 model answers, a real model was asked.
 
 ### 1. Start from a ready-made workflow
@@ -44,7 +50,7 @@ Templates are ready-made workflows for common work - a morning brief of the supp
 invoices, new leads sent to the right person - grouped by the kind of work: support, sales, finance, documents, AI
 and more. Pick one and change it to fit.
 
-![The templates page: ready-made workflows, grouped by the kind of work](docs/images/readme/templates.png)
+![The templates page with Support chosen: ready-made workflows for one kind of work](docs/images/readme/templates.png)
 
 ### 2. Or draw your own
 
@@ -62,24 +68,26 @@ mood. Extract pulls named fields out of free text. Summarise shortens a text or 
 
 ### 4. Try it before it goes live
 
-**Test** runs the workflow on a sample and sends nothing anywhere. **Preview** reads for real, asks the model for
-real, and only shows what it would have written. Each step gets a tick and its time. Here the message was read as
-negative, sorted as a refund, and would have gone to the refunds topic.
+**Preview** runs the workflow on what its trigger really gives - the newest item, or the last record it was given -
+reads for real, asks the model for real, and only shows what it would have written; **Run** writes it. Each step
+gets a tick and its time. Here the message was read as negative, sorted as a refund, and would have gone to the
+refunds topic.
 
 ![A preview: each step ticked with its time, the path that was taken highlighted](docs/images/readme/preview.png)
 
 ### 5. Give an AI agent tools and a memory
 
 An agent is a model that works towards a goal over several turns. You say what it may use: a web request, a few
-lines of JavaScript or Python, another workflow, an app's action, another agent. It can remember each conversation,
-and it may only run the tools you ticked.
+lines of JavaScript or Python, another workflow, an app's action, another agent, an MCP server's tools, or an agent
+elsewhere over A2A. It can remember each conversation, it may only run the tools you ticked, and a person can be
+asked to approve the tools you choose before they run ([AI agents](docs/studio/ai-agents.md)).
 
-![An AI agent step: its instructions, its tools, and which of them may run](docs/images/readme/agent-step.png)
+![An AI agent step's tools - an HTTP request and a little JavaScript - each one that may run or asks a person first, beside the conversation it remembers](docs/images/readme/agent-step.png)
 
 ### 6. Put a chat on your site
 
 Choose **Chat** as the trigger and the workflow gets a chat page of its own. One line of HTML puts it on your site.
-Each message is a run.
+Each message is a run. Other agents can reach the same workflow over A2A ([chat](docs/studio/chat.md)).
 
 ![The chat trigger: the chat's own page, the script tag for a site, a frame, and a request for your own front end](docs/images/readme/chat-setup.png)
 
@@ -95,7 +103,7 @@ what it said back.
 
 ![The Runs page: every run with how it ended, the workflow, what started it, when, and how long it took](docs/images/readme/runs.png)
 
-![One run opened: the words sent to the model, its answer, the model's name, tokens and time](docs/images/readme/run-steps.png)
+![One run opened: the words sent to the model, the tools it called, its answer, the model's name, tokens and time](docs/images/readme/run-steps.png)
 
 ### 8. Watch everything from one page
 
@@ -111,7 +119,7 @@ among them - and your own databases, files, devices and MCP servers, inside your
 ([the list](docs/capabilities.md#on-your-own-network)). Each app is a definition file, not code, and there is a kit
 to make one from any API's description. Databases, mail servers, file stores and AI models are credentials too. A credential is sealed when it is kept and never shown back.
 
-![Adding a credential: API keys, an AI model, databases, mail, file stores, vector databases](docs/images/readme/credentials.png)
+![Adding a credential: the ways an API signs in, an AI model, databases, and more further down](docs/images/readme/credentials.png)
 
 ### 10. Work things out with formulas
 
@@ -193,7 +201,29 @@ openduct start --data-dir ./data
 The first visit makes the owner's account. (A studio that other machines can reach - in a container, or with
 `--studio-listen 0.0.0.0:5480` - also asks for the setup token OpenDuct writes to its output at its start:
 [the first account](docs/security.md#the-first-account).) Add a credential for a model, pick a template, press **Preview**, and
-turn it on. [Your first workflow](docs/tutorials/first-workflow.md) goes through it step by step.
+switch it from **Draft** to **Live**. [Your first workflow](docs/tutorials/first-workflow.md) goes through it step by step.
+
+## Run it on your own server
+
+[![Deploy on Hostinger](https://assets.hostinger.com/vps/deploy.svg)](https://www.hostinger.com/docker-hosting?compose_url=https://raw.githubusercontent.com/openductile/openduct/refs/heads/main/docker-compose.yml)
+
+The button takes you to Hostinger to buy a virtual server, paid to Hostinger, with OpenDuct on it: started from
+[`docker-compose.yml`](docker-compose.yml) and the latest release. On any other server with Docker, the same file
+does the same: `docker compose up -d`.
+
+The studio answers on the server itself only. Reach it through an SSH tunnel from your own computer, and make the
+owner's account at once, with the setup token OpenDuct writes at its start (`docker compose logs openduct`, the line
+that begins `Setup token:`):
+
+```sh
+ssh -L 5480:127.0.0.1:5480 root@203.0.113.7    # your server's address
+# then open http://localhost:5480
+```
+
+Before people or webhooks reach it from the internet, put it behind HTTPS - a proxy in front of it, or the studio's
+own (`--studio-tls-cert`, `--studio-tls-key`: [the studio over HTTPS](docs/security.md#the-studio-over-https)) -
+and give it its name: [`docker-compose.yml`](docker-compose.yml) has the two settings, and
+[deployment](docs/deployment.md) the rest.
 
 ## Read more
 
@@ -236,10 +266,11 @@ Everything above runs on an event broker that is part of the same program. It is
 - **Pipelines with expressions.** Clean up, reshape, filter and split messages as they flow from topic to topic,
   with one short file and expressions in CEL, an open standard ([pipelines](docs/pipelines.md),
   [expressions](docs/expressions.md)).
-- **Connectors.** Pipelines read from HTTP APIs, webhooks, MQTT, Modbus, OPC UA, other Kafka clusters,
-  PostgreSQL, MySQL and MongoDB (every change, as it happens), Salesforce, ServiceNow and Snowflake, and write to
-  Elasticsearch, S3-compatible storage, MQTT, other Kafka clusters, Salesforce, ServiceNow and Snowflake, with
-  more coming ([connectors](docs/connectors.md)).
+- **Connectors.** Pipelines read from HTTP APIs, webhooks, MQTT (3.1.1 and 5), Modbus (TCP and RTU), OPC UA,
+  BACnet/IP, serial lines, CAN buses, ROS 2 topics, other Kafka clusters, PostgreSQL, MySQL and MongoDB (every
+  change, as it happens), Salesforce, ServiceNow and Snowflake, and write to Elasticsearch, S3-compatible storage,
+  MQTT, BACnet/IP, serial lines, CAN buses, ROS 2 topics, other Kafka clusters, Salesforce, ServiceNow and
+  Snowflake, with more coming ([connectors](docs/connectors.md)).
 - **Embeddable.** The broker is a library too. An edge gateway or vehicle computer can carry its own durable
   event log, with nothing else to install.
 
@@ -265,7 +296,7 @@ more); the `-slim` image leaves them out. A build from source without the studio
 14 MB ([small devices](docs/guide/running.md#small-devices-and-edge-gateways)).
 
 ```sh
-V=v0.2.0
+V=v0.3.0
 T=x86_64-unknown-linux-gnu    # or aarch64-unknown-linux-gnu, aarch64-apple-darwin
 curl -fsSLO https://github.com/openductile/openduct/releases/download/$V/openduct-$V-$T.tar.gz
 curl -fsSLO https://github.com/openductile/openduct/releases/download/$V/openduct-$V-$T.tar.gz.sha256
@@ -337,12 +368,15 @@ probes, small devices and sizing.
 | `openduct send <topic> [message...]` | Send messages, or one per line of standard input. |
 | `openduct read <topic> [--follow]` | Print the messages a topic holds, and optionally wait for more. |
 | `openduct pipeline run <file>` | Run a pipeline (also `check` and `test`). |
-| `openduct workflow check <file>` | Check a workflow file (also `test`, on sample events, sending nothing). |
+| `openduct workflow check <file>` | Check a workflow file (also `test`, on sample events, sending nothing; `test --cases`, on its kept cases). |
+| `openduct workflow compare`, `replay`, `compare-models` | Two versions on the same kept cases; a kept run put through a version again; the kept cases run for each of several models. |
+| `openduct workflow pull`, `diff`, `push`, `rollback`, `promote` | Workflows between a folder and a running studio, and from one environment to the next ([CI/CD](docs/cicd.md)). |
 | `openduct workflow to-formulas <files>` | Convert files made before formulas, so that what is between `{{` and `}}` is a formula (`--write` changes them). |
-| `openduct app new <id>` | Start an app (also `check`, `test`, `try` and `list`): see [apps](docs/apps.md). |
+| `openduct app new <id>` | Start an app (also `check`, `test`, `try`, `list`, and `from-openapi` and `from-mcp` to make one from a vendor's API description or MCP server): see [apps](docs/apps.md). |
+| `openduct packages install <files>` | Install the packages the code steps of workflow files name, ahead of their runs (also `list` and `forget`). |
 | `openduct cluster status` | A cluster's brokers, what each holds and leads, and the moves under way (also `rebalance` and `remove-broker <id>`). |
 | `openduct user add --file <file> --name <name>` | Let a name sign in with SCRAM: written to the credentials file, its password read from standard input (also `user remove`). |
-| `openduct health` | Exit 0 if the broker answers, 1 if not. |
+| `openduct health` | Exit 0 if the broker answers, 1 if not; `--ready`, if it can be relied on (in a cluster: joined, and level with its leaders). |
 
 ## Examples
 

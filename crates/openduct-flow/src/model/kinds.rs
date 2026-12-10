@@ -210,6 +210,8 @@ pub(crate) const KINDS: &[&str] = &[
     "where",
     "if",
     "for_each",
+    "parallel", // steps that go at the same time
+    "repeat",   // steps tried until good
     "http",
     "lookup",
     "postgres",
@@ -250,6 +252,8 @@ pub(crate) const KINDS: &[&str] = &[
     "computer",  // computer use
     "mysql",     // sql databases
     "sqlserver", // sql databases
+    "mongodb",
+    "ldap",
     // storage
     "storage",
     "compress",

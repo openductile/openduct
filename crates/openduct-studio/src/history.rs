@@ -9,6 +9,7 @@ use std::collections::BTreeMap;
 use hyper::StatusCode;
 use kafka_protocol::records::{Record, RecordBatchDecoder};
 use openduct_broker::client::{LATEST, Outgoing, Routed, records};
+use openduct_flow::journal::{AGAIN, STEPS};
 use openduct_flow::runner::{self, Topics};
 use serde_json::{Value, json};
 
@@ -40,11 +41,13 @@ async fn wanted_runs(
     let n = if wanted.any() { SEARCHED.max(limit) } else { limit };
     let found = last(state, &w.id, Topics::of(&w.id).runs, n, 0).await?;
     let hidden = crate::run_views::hides(&crate::workflows::definition_of(state, w).await);
+    // What each cost, by the installation's prices: worked out here, as the run is read, and never kept with it.
+    let prices = crate::costs::list(state).await;
     Ok(runs_of(&found)
         .into_iter()
         .filter(|r| wanted.keeps(r))
         .take(usize::try_from(limit).unwrap_or(50))
-        .map(|r| crate::run_views::shown(r, hidden))
+        .map(|r| crate::costs::with_cost(crate::run_views::shown(r, hidden), &prices))
         .collect())
 }
 
@@ -251,6 +254,14 @@ pub(crate) async fn runs(state: &State, call: &Call, id: &str) -> Answer {
     }
 }
 
+/// The run `run` of a workflow as its history keeps it, looked for among its last [`SEARCHED`] runs.
+pub(crate) async fn kept_run(state: &State, id: &str, run: &str) -> Result<Option<Value>, String> {
+    let found = last(state, id, Topics::of(id).runs, SEARCHED, 0).await?;
+    Ok(runs_of(&found)
+        .into_iter()
+        .find(|r| r.get("run").and_then(Value::as_str) == Some(run)))
+}
+
 /// The value at `share` (0 to 1) of sorted `values`.
 fn at(values: &[u64], share: f64) -> u64 {
     if values.is_empty() {
@@ -305,6 +316,7 @@ pub(crate) fn measure(runs: &[Value]) -> Value {
         }
     }
     durations.sort_unstable();
+    let goal = crate::goals::measure(runs);
     // installation: a scheduled time not run while runs were held is shown, and is no run.
     let total = runs.len() as u64 - by_status.get("held").copied().unwrap_or(0);
     let done = by_status.get("done").copied().unwrap_or(0) + by_status.get("skipped").copied().unwrap_or(0);
@@ -327,6 +339,7 @@ pub(crate) fn measure(runs: &[Value]) -> Value {
         "duration_ms": { "median": at(&durations, 0.5), "p95": at(&durations, 0.95), "max": durations.last().copied().unwrap_or(0) },
         "tokens": { "prompt_tokens": prompt, "completion_tokens": completion, "total_tokens": prompt + completion },
         "steps": per_step,
+        "goal": goal,
     })
 }
 
@@ -352,7 +365,16 @@ pub(crate) async fn metrics(state: &State, call: &Call, id: &str) -> Answer {
         return answer;
     }
     match last(state, id, Topics::of(id).runs, MEASURED_RUNS, 0).await {
-        Ok(found) => json(StatusCode::OK, &json!({ "metrics": measure(&runs_of(&found)) })),
+        Ok(found) => {
+            let runs = runs_of(&found);
+            let mut metrics = measure(&runs);
+            // What its runs used and cost, in all and by day, by the installation's prices.
+            let cost = crate::costs::measure(&runs, &crate::costs::list(state).await);
+            if let Some(fields) = metrics.as_object_mut() {
+                fields.insert("cost".to_owned(), cost);
+            }
+            json(StatusCode::OK, &json!({ "metrics": metrics }))
+        }
         Err(e) => problem(StatusCode::SERVICE_UNAVAILABLE, &e),
     }
 }
@@ -400,7 +422,8 @@ pub(crate) async fn failed(state: &State, call: &Call, id: &str) -> Answer {
     }
 }
 
-/// Runs every set-aside event again, once its cause is fixed.
+/// Runs every set-aside event again, once its cause is fixed: each from the step it failed at - the steps that had
+/// ended before it taken as the run's history kept them - or, with `{"from": "start"}`, from its first step.
 pub(crate) async fn run_failed(state: &State, call: &Call, id: &str) -> Answer {
     let access = match access(state, call, Role::Editor).await {
         Ok(a) => a,
@@ -409,6 +432,17 @@ pub(crate) async fn run_failed(state: &State, call: &Call, id: &str) -> Answer {
     if let Err(e) = openduct_flow::keep_values::needed_for("Run again") {
         return problem(StatusCode::CONFLICT, &e);
     }
+    let from_start = match call.body.get("from") {
+        None | Some(Value::Null) => false,
+        Some(from) if from == "failed_step" => false,
+        Some(from) if from == "start" => true,
+        Some(_) => {
+            return problem(
+                StatusCode::BAD_REQUEST,
+                "from: \"failed_step\" (the default: steps that had ended are not run again) or \"start\"",
+            );
+        }
+    };
     let mut record = match workflow_in(state, &access, id).await {
         Ok(w) => w,
         Err(answer) => return answer,
@@ -418,6 +452,18 @@ pub(crate) async fn run_failed(state: &State, call: &Call, id: &str) -> Answer {
         Ok(found) => found,
         Err(e) => return problem(StatusCode::SERVICE_UNAVAILABLE, &e),
     };
+    // The runs as the history kept them: the steps each had ended before it failed.
+    let kept: std::collections::HashMap<String, Value> = if from_start || found.is_empty() {
+        std::collections::HashMap::new()
+    } else {
+        match last(state, id, topics.runs.clone(), SEARCHED, 0).await {
+            Ok(runs) => runs_of(&runs)
+                .into_iter()
+                .filter_map(|r| Some((r.get("run")?.as_str()?.to_owned(), r)))
+                .collect(),
+            Err(e) => return problem(StatusCode::SERVICE_UNAVAILABLE, &e),
+        }
+    };
     let count = found.len();
     let through = found.last().map_or(record.failed_from, |r| r.offset + 1);
     let input = topics.input;
@@ -426,10 +472,21 @@ pub(crate) async fn run_failed(state: &State, call: &Call, id: &str) -> Answer {
             Box::pin(async move {
                 let partitions = client.partition_count(&input).await.map_err(|e| e.to_string())?;
                 for (i, r) in found.iter().enumerate() {
+                    let header = |name: &str| {
+                        r.headers
+                            .iter()
+                            .find(|(k, _)| k.as_str() == name)
+                            .and_then(|(_, v)| v.clone())
+                    };
+                    let headers = if from_start {
+                        Vec::new()
+                    } else {
+                        again_headers(header(AGAIN).or_else(|| header("openduct-run")), &kept)
+                    };
                     let message = Outgoing {
                         key: None,
                         value: r.value.clone(),
-                        headers: Vec::new(),
+                        headers,
                     };
                     let p = i32::try_from(i).unwrap_or(0).rem_euclid(partitions.max(1));
                     client
@@ -449,7 +506,50 @@ pub(crate) async fn run_failed(state: &State, call: &Call, id: &str) -> Answer {
     if let Err(e) = state.model.workflows.put(id, &record).await {
         return problem(StatusCode::SERVICE_UNAVAILABLE, &e);
     }
-    json(StatusCode::ACCEPTED, &json!({ "queued": count }))
+    json(
+        StatusCode::ACCEPTED,
+        &json!({ "queued": count, "from": if from_start { "start" } else { "failed_step" } }),
+    )
+}
+
+/// The headers a record run again from its failed step carries: the first run's id (`run`, from the record set
+/// aside), and the steps its run had ended, as `kept` (the runs as the history kept them) has them. A run the history
+/// kept no values of (`keep_runs: steps`), or whose steps are more than a run's journal holds, runs from its first
+/// step - its requests carrying the same keys as before.
+fn again_headers(
+    run: Option<bytes::Bytes>,
+    kept: &std::collections::HashMap<String, Value>,
+) -> Vec<(String, bytes::Bytes)> {
+    let Some(run) = run.filter(|r| r.len() <= 64) else {
+        return Vec::new();
+    };
+    let mut headers = vec![(AGAIN.to_owned(), run.clone())];
+    let steps = kept
+        .get(String::from_utf8_lossy(&run).as_ref())
+        .filter(|r| r.get("kept").is_none())
+        .and_then(ended_steps)
+        .map(|s| Value::Array(s).to_string())
+        .filter(|s| s.len() <= openduct_flow::waits::MAX_STATE);
+    if let Some(steps) = steps {
+        headers.push((STEPS.to_owned(), bytes::Bytes::from(steps.into_bytes())));
+    }
+    headers
+}
+
+/// The steps a failed run had ended, as its history kept them: those before the step it failed at (the last one
+/// with an error). None for a run that had begun undoing its steps: it runs again from its first step.
+fn ended_steps(run: &Value) -> Option<Vec<Value>> {
+    let steps = run.get("steps")?.as_array()?;
+    if steps
+        .iter()
+        .any(|s| s.get("undo_of").is_some_and(|u| !u.is_null()))
+    {
+        return None;
+    }
+    let failed = steps
+        .iter()
+        .rposition(|s| s.get("error").is_some_and(|e| !e.is_null()))?;
+    Some(steps.get(..failed)?.to_vec())
 }
 
 #[cfg(test)]
@@ -477,5 +577,42 @@ mod tests {
             json!({ "name": "ask", "runs": 2, "average_ms": 185, "failures": 1, "tokens": 15 })
         );
         assert_eq!(measure(&[])["success_percent"], Value::Null);
+    }
+
+    #[test]
+    fn a_run_again_from_its_failed_step_takes_the_steps_that_had_ended() {
+        let run = json!({ "run": "0-7", "status": "failed", "steps": [
+            { "name": "fetch", "kind": "http", "result": { "status": 200 }, "error": null, "print": "aa" },
+            { "name": "tidy", "kind": "http", "result": { "error": "x" }, "error": "x" },
+            { "name": "pay", "kind": "http", "result": { "error": "declined" }, "error": "declined" },
+        ] });
+        let ended = ended_steps(&run).unwrap();
+        assert_eq!(
+            ended.len(),
+            2,
+            "up to the step it failed at; a step that went on despite its error ended"
+        );
+        let kept = [("0-7".to_owned(), run.clone())].into();
+        let headers = again_headers(Some(bytes::Bytes::from_static(b"0-7")), &kept);
+        assert_eq!(headers[0], (AGAIN.to_owned(), bytes::Bytes::from_static(b"0-7")));
+        let steps: Value = serde_json::from_slice(&headers[1].1).unwrap();
+        assert_eq!(steps[0]["name"], "fetch");
+        // Its values not kept (keep_runs: steps): from its first step, with the same keys.
+        let outline = [(
+            "0-7".to_owned(),
+            json!({ "run": "0-7", "kept": "steps", "steps": [] }),
+        )]
+        .into();
+        assert_eq!(
+            again_headers(Some(bytes::Bytes::from_static(b"0-7")), &outline).len(),
+            1
+        );
+        // Undoing had begun: from its first step.
+        let undone = json!({ "steps": [
+            { "name": "pay", "error": "declined" },
+            { "name": "refund", "error": null, "undo_of": "charge" },
+        ] });
+        assert!(ended_steps(&undone).is_none());
+        assert!(again_headers(None, &kept).is_empty());
     }
 }

@@ -63,7 +63,7 @@ fn trigger_of(record: &WorkflowRecord, workflow: &Workflow, last_tick: Option<i6
         Trigger::Chat(_) => (Some(format!("/chat/{}", record.hook)), None, None), // chat trigger
         // forms-and-resume
         Trigger::Form(_) => (Some(format!("/forms/{}", record.hook)), None, None),
-        Trigger::Failed { workflow } => (
+        Trigger::Failed { workflow, .. } => (
             None,
             None,
             Some(openduct_flow::runner::Topics::of(workflow).failed),
@@ -130,7 +130,7 @@ impl Manager {
                         Trigger::Topic { name, .. } => {
                             *name = openduct_flow::workspace_topic(&record.workspace, name)
                         }
-                        Trigger::Failed { workflow } => {
+                        Trigger::Failed { workflow, .. } => {
                             let same = state
                                 .model
                                 .workflows
@@ -159,6 +159,20 @@ impl Manager {
                             "its on_failure names no workflow of its workspace"
                         );
                         w.runs.on_failure = None;
+                    }
+                    // So do its runs that missed their goal.
+                    if let Some(goal) = w.runs.goal.as_mut()
+                        && let Some(to) = goal.on_missed.clone()
+                        && !state.model.workflows.get(&to).await.is_some_and(|other| {
+                            other.workspace == record.workspace && other.deleted.is_none()
+                        })
+                    {
+                        tracing::warn!(
+                            workflow = id,
+                            to,
+                            "its goal's on_missed names no workflow of its workspace"
+                        );
+                        goal.on_missed = None;
                     }
                     wanted.insert(id, (record, w));
                 }

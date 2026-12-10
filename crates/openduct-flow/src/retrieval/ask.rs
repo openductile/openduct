@@ -171,9 +171,15 @@ pub(super) async fn run(
     let asked = Instant::now();
     // Personal data and secrets masked on the way, and put back in the answer.
     let mut answer = crate::masking::send(effects, crate::apps::request("ai", &credential, &fields)?).await?;
-    // A model that refuses an optional sampling setting is asked again without it, once, as the AI step does.
-    let refused = crate::ai::refused(&answer, &mut fields);
-    if !refused.is_empty() {
+    // A model that refuses an optional sampling setting, or the way thinking is said, is asked again with it put
+    // right - once for each, as the AI step does.
+    let mut refused = Vec::new();
+    for _ in 0..crate::ai::REFUSALS {
+        let more = crate::ai::refused(&answer, &mut fields, &refused);
+        if more.is_empty() {
+            break;
+        }
+        refused.extend(more);
         answer = crate::masking::send(effects, crate::apps::request("ai", &credential, &fields)?).await?;
     }
     let ms = millis(asked);

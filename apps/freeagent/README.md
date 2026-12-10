@@ -14,9 +14,9 @@ Labels and descriptions are our own words.
 ## Signing in
 
 **Sign in with FreeAgent** (`freeagent`), or a **sandbox account** (`freeagent_sandbox`, api.sandbox.freeagent.com).
-Once, the installation's admin registers an app at <https://dev.freeagent.com> (Create New App), with OpenDuct's
-callback address as its OAuth redirect URI, and enters its OAuth identifier and secret under *Settings → App
-sign-ins*. FreeAgent has no scopes: the app reaches what the person who signs in may (VAT returns need the Tax,
+Whoever adds the credential registers an app at <https://dev.freeagent.com> (Create New App), with the callback
+address shown in the credential's form as its OAuth redirect URI, and types its OAuth identifier and secret into the
+credential. FreeAgent has no scopes: the app reaches what the person who signs in may (VAT returns need the Tax,
 Accounting & Users access level, bank accounts Banking).
 
 ## Actions

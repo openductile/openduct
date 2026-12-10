@@ -13,7 +13,7 @@
 
 mod apply;
 mod git;
-mod plan;
+pub(crate) mod plan;
 mod promote;
 
 use hyper::{Method, StatusCode};

@@ -5,33 +5,41 @@
 // that workspace is found to have every credential, lookup file and table it names - checked first, then done. And
 // where each saved version came from, in the Versions view.
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { deliveryApi, type EnvironmentWorkspace, type PromoteAnswer, type VersionSource } from "./deliveryApi";
 import { Sym } from "./Sym";
 
-const ACTIONS: Record<string, string> = { create: "new there", update: "a new version there", unchanged: "the same there already", turn_off: "turned off" };
+const ACTIONS: Record<string, string> = { create: "new there", update: "a new version there", unchanged: "the same there already", turn_off: "made a draft" };
 
-/** The Promote button and its window: shown when the workspace is an environment with one after it. */
-export function Promote(props: { name: string; dirty: boolean }) {
+/** The Promote button and its window: shown only when the workspace is an environment with one after it that you may
+ *  change: shown everywhere, it only said "not an environment" once pressed. */
+export function Promote(props: { name: string; dirty: boolean; /** Pressed: the editor shows what to look at first. */ onOpen?: () => void }) {
+  // The environments after this one that you may change; null until known, empty where there is none.
+  const [later, setLater] = useState<EnvironmentWorkspace[] | null>(null);
+  useEffect(() => {
+    let live = true;
+    deliveryApi
+      .environments()
+      .then((all) => {
+        const here = all.find((w) => w.here);
+        if (live) setLater(here ? all.filter((w) => !w.here && w.order > here.order && w.role !== "viewer") : []);
+      })
+      .catch(() => live && setLater([]));
+    return () => {
+      live = false;
+    };
+  }, []);
   const [targets, setTargets] = useState<EnvironmentWorkspace[] | null>(null);
   const [to, setTo] = useState("");
   const [checked, setChecked] = useState<PromoteAnswer | null>(null);
   const [note, setNote] = useState<{ ok: boolean; text: string } | null>(null);
   const [busy, setBusy] = useState(false);
-  const open = async () => {
+  const open = () => {
+    props.onOpen?.();
     setNote(null);
     setChecked(null);
-    try {
-      const all = await deliveryApi.environments();
-      const here = all.find((w) => w.here);
-      const later = all.filter((w) => !w.here && here && w.order > here.order && w.role !== "viewer");
-      setTargets(later);
-      setTo(later[0]?.id ?? "");
-      if (!here) setNote({ ok: false, text: "This workspace is not an environment: mark it in Settings to promote from it." });
-      else if (later.length === 0) setNote({ ok: false, text: "No environment after this one that you may change." });
-    } catch (err) {
-      setNote({ ok: false, text: err instanceof Error ? err.message : "cannot list the environments" });
-    }
+    setTargets(later ?? []);
+    setTo(later?.[0]?.id ?? "");
   };
   const run = async (dryRun: boolean) => {
     setBusy(true);
@@ -51,6 +59,7 @@ export function Promote(props: { name: string; dirty: boolean }) {
       setBusy(false);
     }
   };
+  if (!later || later.length === 0) return null;
   if (!targets)
     return (
       <button className="quiet" onClick={open} title="Copy it to the next environment">

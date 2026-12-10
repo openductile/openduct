@@ -6,7 +6,9 @@
 //! **What a run used** - its AI calls and their tokens, the bytes that came in (what started it, and what its HTTP,
 //! app and AI steps were answered) and the bytes it sent out (what those steps sent) - is counted while it runs and
 //! kept with it in its history, as counts only: never a value. The installation's usage, by day and workspace, is
-//! added up from those histories, so it always equals them.
+//! added up from those histories, so it always equals them. A run that waits is kept once for each part of it: each
+//! record holds what the whole run used so far, and beside it what the parts before had used ([`carry`]), which
+//! their own records said already - so the run's last record is its total, and nothing is added up twice.
 //!
 //! **What is going** - how many runs and polls are going in this process now, and when the last run began and ended -
 //! tells whoever upgrades or stops the installation whether it is busy.
@@ -24,7 +26,21 @@ struct Used {
     ai_tokens_out: AtomicU64,
     bytes_in: AtomicU64,
     bytes_out: AtomicU64,
+    /// What the parts of the run before this one used: in the counts above too.
+    before: std::sync::OnceLock<Json>,
 }
+
+/// One of a run's counts.
+type Counter = fn(&Used) -> &AtomicU64;
+
+/// The counts of a run's usage, by the names its history keeps them under.
+const COUNTS: [(&str, Counter); 5] = [
+    ("ai_calls", |u| &u.ai_calls),
+    ("ai_tokens_in", |u| &u.ai_tokens_in),
+    ("ai_tokens_out", |u| &u.ai_tokens_out),
+    ("bytes_in", |u| &u.bytes_in),
+    ("bytes_out", |u| &u.bytes_out),
+];
 
 tokio::task_local! {
     /// The run going on this task: a run's steps all run on its own task.
@@ -62,16 +78,30 @@ pub(crate) fn sent(bytes: usize) {
 /// What the run going on this task used so far, as its history keeps it; none outside a run (a test, a preview).
 pub(crate) fn so_far() -> Option<Json> {
     RUN.try_with(|u| {
-        let n = |c: &AtomicU64| c.load(Ordering::Relaxed);
-        json!({
-            "ai_calls": n(&u.ai_calls),
-            "ai_tokens_in": n(&u.ai_tokens_in),
-            "ai_tokens_out": n(&u.ai_tokens_out),
-            "bytes_in": n(&u.bytes_in),
-            "bytes_out": n(&u.bytes_out),
-        })
+        let counts =
+            COUNTS.map(|(name, counter)| (name.to_owned(), json!(counter(u).load(Ordering::Relaxed))));
+        Json::Object(counts.into_iter().collect())
     })
     .ok()
+}
+
+/// The run going on this task is a later part of a run that waited: what its parts before used (`before`, as
+/// [`so_far`] gave it when the run stopped) is counted in, once, so that what the run used is the whole run's.
+pub(crate) fn carry(before: &Json) {
+    let _ = RUN.try_with(|used| {
+        if !before.is_object() || used.before.set(before.clone()).is_err() {
+            return;
+        }
+        for (name, counter) in COUNTS {
+            let n = before.get(name).and_then(Json::as_u64).unwrap_or(0);
+            counter(used).fetch_add(n, Ordering::Relaxed);
+        }
+    });
+}
+
+/// What the parts before this one used, when the run going on this task is a later part of a run that waited.
+pub(crate) fn before() -> Option<Json> {
+    RUN.try_with(|used| used.before.get().cloned()).ok().flatten()
 }
 
 /// The workflows whose history this process wrote to since it was last asked: what the installation's usage reads.
@@ -182,6 +212,34 @@ mod tests {
         // Another run starts from nothing.
         let other = counted(async { so_far().unwrap() }).await;
         assert_eq!(other["ai_calls"], 0);
+    }
+
+    #[tokio::test]
+    async fn a_later_part_of_a_run_counts_on_from_what_the_parts_before_used() {
+        let first = json!({ "ai_calls": 2, "ai_tokens_in": 12, "ai_tokens_out": 4, "bytes_in": 100, "bytes_out": 40 });
+        let (total, was) = counted(async {
+            received(7);
+            carry(&first);
+            ai_call(Some(5), Some(1));
+            // Carried once: a second time changes nothing.
+            carry(&first);
+            (so_far().unwrap(), before())
+        })
+        .await;
+        assert_eq!(
+            total,
+            json!({ "ai_calls": 3, "ai_tokens_in": 17, "ai_tokens_out": 5, "bytes_in": 107, "bytes_out": 40 })
+        );
+        assert_eq!(was, Some(first));
+        // A run's first part has nothing before it; a run kept before parts carried their usage has none to carry.
+        let plain = counted(async {
+            carry(&Json::Null);
+            (so_far().unwrap(), before())
+        })
+        .await;
+        assert_eq!((plain.0["ai_calls"].as_u64(), plain.1), (Some(0), None));
+        carry(&json!({ "ai_calls": 1 }));
+        assert_eq!(before(), None, "outside a run nothing is carried");
     }
 
     #[test]

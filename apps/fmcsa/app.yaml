@@ -1,0 +1,129 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# FMCSA, written by hand from the Company Census File's own description on the US Department of Transportation's
+# open-data site (https://data.transportation.gov/d/az4n-8mr2: its columns and their values, read 2026-12-06) and the
+# site's query documentation (https://dev.socrata.com/docs/queries/). The queries were not run
+# against the live site: it answered "Too many requests" to requests without an app token on that day.
+format: 2
+app: fmcsa
+name: FMCSA
+category: data
+description: US trucking and bus companies registered with the Federal Motor Carrier Safety Administration - carriers by state, fleet size and USDOT number, from the Company Census File.
+docs: "https://data.transportation.gov/d/az4n-8mr2"
+hosts: [data.transportation.gov]
+base_url: "https://data.transportation.gov/resource"
+sign_in:
+  - id: fmcsa
+    label: "No token (a small shared allowance), or a free app token from data.transportation.gov"
+    fields:
+      - { name: app_token, label: "The app token (data.transportation.gov, Developer Settings; none: the shared allowance)", secret: true, optional: true }
+    headers:
+      X-App-Token: "{{ credential.app_token }}"
+# A refusal is {message, errorCode}.
+error: "type(value) == map && has(value.message) ? value.message : null"
+default_action: list_carriers
+actions:
+  list_carriers:
+    label: "Search carriers"
+    description: >-
+      Carriers in the Company Census File that match, the latest registered first: each one's USDOT number, legal and
+      trade names, address, phone, power units, drivers, kind of operation, what it is classed as, its docket number,
+      and - as the file publishes them - a company officer's name and an e-mail address. By state, power units,
+      status, operation, hazardous materials, the day added, or words of the name; active carriers only unless asked.
+      500 a page, four pages.
+    method: GET
+    path: /az4n-8mr2.json
+    inputs:
+      - { name: state, label: "The state of its main office, two letters (TX)" }
+      - { name: min_power_units, label: "Power units (trucks, tractors, buses) at least", kind: number }
+      - { name: max_power_units, label: "Power units at most", kind: number }
+      - { name: status, label: "A active (by default), I inactive, P pending, or all" }
+      - { name: operation, label: "A interstate, B intrastate with hazardous materials, C intrastate without" }
+      - { name: hazmat, label: "Only carriers of hazardous materials (true), or only others (false)", kind: boolean }
+      - { name: added_since, label: "Added to the file on or after this day, as 20261201" }
+      - { name: name, label: "Words of the legal or trade name" }
+      - { name: where, label: "More conditions, in the site's query words (phy_city = 'HOUSTON')" }
+    query:
+      "$select": &carrier_columns "dot_number,legal_name,dba_name,status_code,carrier_operation,classdef,business_org_desc,phy_street,phy_city,phy_state,phy_zip,phy_country,phone,email_address,company_officer_1,company_officer_2,power_units,truck_units,bus_units,total_drivers,total_cdl,fleetsize,hm_ind,docket1prefix,docket1,add_date,mcs150_date,mcs150_mileage,mcs150_mileage_year,safety_rating,safety_rating_date"
+      "$where": >-
+        {{ join(filter([
+        If(IsBlank(input.state), "", "phy_state = '" & Upper(input.state) & "'"),
+        If(input.status = "all", "", "status_code = '" & If(IsBlank(input.status), "A", Upper(input.status)) & "'"),
+        If(IsBlank(input.min_power_units), "", "power_units::number >= " & Text(input.min_power_units)),
+        If(IsBlank(input.max_power_units), "", "power_units::number <= " & Text(input.max_power_units)),
+        If(IsBlank(input.operation), "", "carrier_operation = '" & Upper(input.operation) & "'"),
+        If(input.hazmat = true, "hm_ind = 'Y'", If(input.hazmat = false, "hm_ind = 'N'", "")),
+        If(IsBlank(input.added_since), "", "add_date >= '" & Text(input.added_since) & "'"),
+        If(IsBlank(input.name), "", "(upper(legal_name) like '%" & Substitute(Upper(input.name), "'", "''") & "%' OR upper(dba_name) like '%" & Substitute(Upper(input.name), "'", "''") & "%')"),
+        If(IsBlank(input.where), "", "(" & input.where & ")")
+        ], c -> Len(c) > 0), " AND ") }}
+      "$order": "dot_number DESC"
+      "$limit": "500"
+    items: value
+    next: "size(value) < 500 ? null : {'$offset': string((page == null ? 0 : int(page['$offset'])) + 500)}"
+    max_pages: 4
+    output: &carrier
+      dot_number: text
+      legal_name: text
+      dba_name: text
+      status_code: text
+      carrier_operation: text
+      classdef: text
+      business_org_desc: text
+      phy_street: text
+      phy_city: text
+      phy_state: text
+      phy_zip: text
+      phy_country: text
+      phone: text
+      email_address: text
+      company_officer_1: text
+      company_officer_2: text
+      power_units: text
+      truck_units: text
+      bus_units: text
+      total_drivers: text
+      total_cdl: text
+      fleetsize: text
+      hm_ind: text
+      docket1prefix: text
+      docket1: text
+      add_date: text
+      mcs150_date: text
+      mcs150_mileage: text
+      mcs150_mileage_year: text
+      safety_rating: text
+      safety_rating_date: text
+  get_carrier:
+    label: "Get a carrier"
+    description: "One carrier by its USDOT number, as the Company Census File has it."
+    method: GET
+    path: /az4n-8mr2.json
+    inputs:
+      - { name: dot_number, label: "The USDOT number, such as 80321", required: true, kind: number }
+    query:
+      "$select": *carrier_columns
+      dot_number: "{{ input.dot_number }}"
+      "$limit": "1"
+    result: "size(value) > 0 ? value[0] : null"
+    output: *carrier
+  count_carriers:
+    label: "Count carriers"
+    description: "How many active carriers a state has within a range of power units, without reading them."
+    method: GET
+    path: /az4n-8mr2.json
+    inputs:
+      - { name: state, label: "The state of its main office, two letters (TX)" }
+      - { name: min_power_units, label: "Power units at least", kind: number }
+      - { name: max_power_units, label: "Power units at most", kind: number }
+    query:
+      "$select": "count(*) AS total"
+      "$where": >-
+        {{ join(filter([
+        "status_code = 'A'",
+        If(IsBlank(input.state), "", "phy_state = '" & Upper(input.state) & "'"),
+        If(IsBlank(input.min_power_units), "", "power_units::number >= " & Text(input.min_power_units)),
+        If(IsBlank(input.max_power_units), "", "power_units::number <= " & Text(input.max_power_units))
+        ], c -> Len(c) > 0), " AND ") }}
+    result: "{'total': int(value[0].total)}"
+    output: { total: number }

@@ -16,6 +16,8 @@ use std::collections::BTreeMap;
 use openduct_pipeline::Connector;
 use tokio::sync::oneshot;
 
+mod bacnet;
+mod can;
 mod elasticsearch;
 #[doc(hidden)]
 pub mod hostile;
@@ -30,9 +32,11 @@ pub mod mysql; // sql databases: its SQL client, for workflows
 mod opcua;
 pub mod postgres;
 pub mod reach;
+mod ros2;
 mod s3;
 mod salesforce;
 pub mod scram; // vector stores: MongoDB's sign-in, from workflows
+mod serial;
 mod servicenow;
 pub mod settings;
 pub mod sigv4; // storage: S3 requests signed for the sink and for workflows' storage steps
@@ -52,6 +56,10 @@ pub const SOURCES: &[&str] = &[
     "mqtt",
     "modbus",
     "opcua",
+    "bacnet",
+    "serial",
+    "can",
+    "ros2",
     "kafka",
     "postgres_cdc",
     "mysql_cdc",
@@ -65,6 +73,10 @@ pub const SINKS: &[&str] = &[
     "elasticsearch",
     "s3",
     "mqtt",
+    "serial",
+    "bacnet",
+    "can",
+    "ros2",
     "kafka",
     "salesforce",
     "servicenow",
@@ -157,6 +169,10 @@ pub enum Source {
     ServiceNow(Box<servicenow::ServiceNowSource>),
     Snowflake(Box<snowflake::SnowflakeSource>),
     OpcUa(Box<opcua::OpcUaSource>),
+    Serial(Box<serial::SerialSource>),
+    Bacnet(Box<bacnet::BacnetSource>),
+    Can(Box<can::CanSource>),
+    Ros2(Box<ros2::Ros2Source>),
 }
 
 impl Source {
@@ -193,6 +209,14 @@ impl Source {
             "opcua" => Ok(Self::OpcUa(Box::new(opcua::OpcUaSource::build(
                 connector, limits,
             )?))),
+            "serial" => Ok(Self::Serial(Box::new(serial::SerialSource::build(
+                connector, limits,
+            )?))),
+            "bacnet" => Ok(Self::Bacnet(Box::new(bacnet::BacnetSource::build(
+                connector, limits,
+            )?))),
+            "can" => Ok(Self::Can(Box::new(can::CanSource::build(connector, limits)?))),
+            "ros2" => Ok(Self::Ros2(Box::new(ros2::Ros2Source::build(connector, limits)?))),
             "http" => Ok(Self::Http(Box::new(http::HttpSource::build(connector, limits)?))),
             "webhook" => Ok(Self::Webhook(Box::new(webhook::WebhookSource::build(
                 connector, limits,
@@ -216,13 +240,17 @@ impl Source {
             Self::ServiceNow(s) => format!("servicenow {}", s.describe()),
             Self::Snowflake(s) => format!("snowflake {}", s.describe()),
             Self::OpcUa(s) => format!("opcua {}", s.describe()),
+            Self::Serial(s) => format!("serial {}", s.describe()),
+            Self::Bacnet(s) => s.describe(),
+            Self::Can(s) => format!("can {}", s.describe()),
+            Self::Ros2(s) => format!("ros2 {}", s.describe()),
         }
     }
 
     /// Reach the system: listen, connect, subscribe.
     pub async fn start(&mut self) -> Result<(), String> {
         match self {
-            Self::Http(_) | Self::Modbus(_) => Ok(()),
+            Self::Http(_) | Self::Modbus(_) | Self::Bacnet(_) => Ok(()),
             Self::Webhook(s) => s.start().await,
             Self::Mqtt(s) => s.start().await,
             Self::Kafka(s) => s.start().await,
@@ -233,6 +261,9 @@ impl Source {
             Self::ServiceNow(s) => s.start().await,
             Self::Snowflake(s) => s.start().await,
             Self::OpcUa(s) => s.start().await,
+            Self::Serial(s) => s.start().await,
+            Self::Can(s) => s.start().await,
+            Self::Ros2(s) => s.start().await,
         }
     }
 
@@ -252,6 +283,10 @@ impl Source {
             Self::ServiceNow(s) => s.next(position).await,
             Self::Snowflake(s) => s.next(position).await,
             Self::OpcUa(s) => s.next(position).await,
+            Self::Serial(s) => s.next().await,
+            Self::Bacnet(s) => s.next().await,
+            Self::Can(s) => s.next().await,
+            Self::Ros2(s) => s.next().await,
         }
     }
 
@@ -264,12 +299,16 @@ impl Source {
             Self::MysqlCdc(s) => s.stop().await,
             Self::MongoCdc(s) => s.stop().await,
             Self::OpcUa(s) => s.stop().await,
+            Self::Ros2(s) => s.stop().await,
             Self::Http(_)
             | Self::Salesforce(_)
             | Self::ServiceNow(_)
             | Self::Snowflake(_)
             | Self::Webhook(_)
-            | Self::Modbus(_) => {}
+            | Self::Modbus(_)
+            | Self::Serial(_)
+            | Self::Bacnet(_)
+            | Self::Can(_) => {}
         }
     }
 
@@ -287,7 +326,11 @@ impl Source {
             | Self::Salesforce(_)
             | Self::ServiceNow(_)
             | Self::Snowflake(_)
-            | Self::OpcUa(_) => None,
+            | Self::OpcUa(_)
+            | Self::Serial(_)
+            | Self::Bacnet(_)
+            | Self::Can(_)
+            | Self::Ros2(_) => None,
         }
     }
 }
@@ -302,6 +345,10 @@ pub enum Sink {
     Salesforce(Box<salesforce::SalesforceSink>),
     ServiceNow(Box<servicenow::ServiceNowSink>),
     Snowflake(Box<snowflake::SnowflakeSink>),
+    Serial(Box<serial::SerialSink>),
+    Bacnet(Box<bacnet::BacnetSink>),
+    Can(Box<can::CanSink>),
+    Ros2(Box<ros2::Ros2Sink>),
 }
 
 impl Sink {
@@ -328,6 +375,14 @@ impl Sink {
             "snowflake" => Ok(Self::Snowflake(Box::new(snowflake::SnowflakeSink::build(
                 connector, limits,
             )?))),
+            "serial" => Ok(Self::Serial(Box::new(serial::SerialSink::build(
+                connector, limits,
+            )?))),
+            "bacnet" => Ok(Self::Bacnet(Box::new(bacnet::BacnetSink::build(
+                connector, limits,
+            )?))),
+            "can" => Ok(Self::Can(Box::new(can::CanSink::build(connector, limits)?))),
+            "ros2" => Ok(Self::Ros2(Box::new(ros2::Ros2Sink::build(connector, limits)?))),
             _ => Err(unknown(connector, SINKS, SOURCES, "to", "from")),
         }
     }
@@ -341,6 +396,10 @@ impl Sink {
             Self::Salesforce(s) => format!("salesforce {}", s.describe()),
             Self::ServiceNow(s) => format!("servicenow {}", s.describe()),
             Self::Snowflake(s) => format!("snowflake {}", s.describe()),
+            Self::Serial(s) => format!("serial {}", s.describe()),
+            Self::Bacnet(s) => s.describe(),
+            Self::Can(s) => format!("can {}", s.describe()),
+            Self::Ros2(s) => format!("ros2 {}", s.describe()),
         }
     }
 
@@ -359,6 +418,10 @@ impl Sink {
             Self::Salesforce(s) => s.send(records, through).await,
             Self::ServiceNow(s) => s.send(records, through).await,
             Self::Snowflake(s) => s.send(records, through).await,
+            Self::Serial(s) => s.send(records, through).await,
+            Self::Bacnet(s) => s.send(records, through).await,
+            Self::Can(s) => s.send(records, through).await,
+            Self::Ros2(s) => s.send(records, through).await,
         }
     }
 
@@ -370,7 +433,11 @@ impl Sink {
             | Self::Kafka(_)
             | Self::Salesforce(_)
             | Self::ServiceNow(_)
-            | Self::Snowflake(_) => Ok(SinkOutcome::default()),
+            | Self::Snowflake(_)
+            | Self::Serial(_)
+            | Self::Bacnet(_)
+            | Self::Can(_)
+            | Self::Ros2(_) => Ok(SinkOutcome::default()),
             Self::S3(s) => s.tick().await,
         }
     }
@@ -382,8 +449,18 @@ impl Sink {
             | Self::Kafka(_)
             | Self::Salesforce(_)
             | Self::ServiceNow(_)
-            | Self::Snowflake(_) => Ok(SinkOutcome::default()),
+            | Self::Snowflake(_)
+            | Self::Bacnet(_)
+            | Self::Can(_) => Ok(SinkOutcome::default()),
             Self::Mqtt(s) => {
+                s.close().await;
+                Ok(SinkOutcome::default())
+            }
+            Self::Serial(s) => {
+                s.close().await;
+                Ok(SinkOutcome::default())
+            }
+            Self::Ros2(s) => {
                 s.close().await;
                 Ok(SinkOutcome::default())
             }

@@ -194,6 +194,11 @@ pub(crate) fn walk(steps: &[Step], depth: usize, each: &mut dyn FnMut(&Step)) {
                 walk(otherwise, depth + 1, each);
             }
             Kind::ForEach { steps, .. } => walk(steps, depth + 1, each),
+            Kind::Parallel(_) | Kind::Repeat(_) => {
+                for held in step.kind.held() {
+                    walk(held, depth + 1, each);
+                }
+            }
             Kind::Switch { cases, otherwise } => {
                 for case in cases {
                     walk(&case.steps, depth + 1, each);

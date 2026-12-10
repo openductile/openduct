@@ -23,7 +23,7 @@ use serde_json::{Value, json};
 use crate::State;
 use crate::api::{access, signed_in};
 use crate::http::{Answer, Call, json, problem};
-use crate::model::{CredentialRecord, Model, PRODUCTION, Role, SCHEMA, credential_key, now};
+use crate::model::{CredentialRecord, Model, PRODUCTION, Role, credential_key, now};
 
 /// The longest value a field may have.
 const MAX_FIELD: usize = 16 * 1024;
@@ -207,9 +207,15 @@ pub(crate) async fn route(state: &State, call: &Call) -> Option<Answer> {
         (&Method::GET, ["api", "credential-kinds"]) => kinds(state, call).await,
         (&Method::GET, ["api", "credentials"]) => list(state, call).await,
         (&Method::GET, ["api", "credentials", name, "models"]) => models(state, call, name).await,
+        (&Method::POST, ["api", "credentials", name, "test"]) => {
+            crate::credential_check::check(state, call, name).await // a credential checked
+        }
         (&Method::POST, ["api", "credentials"]) => create(state, call).await,
         (&Method::PUT, ["api", "credentials", name]) => update(state, call, name).await,
         (&Method::DELETE, ["api", "credentials", name]) => delete(state, call, name).await,
+        (&Method::POST, ["api", "credentials", name, "rename"]) => {
+            crate::credential_rename::rename(state, call, name).await
+        }
         _ => return None,
     })
 }
@@ -230,15 +236,15 @@ async fn kinds(state: &State, call: &Call) -> Answer {
                 })
                 .collect();
             // An app a person signs in to at the vendor is connected (Connect), not typed in: its token fields are
-            // OpenDuct's to keep. `registered`: whether the install has its registration with the vendor yet.
+            // OpenDuct's to keep.
             let app = openduct_flow::app_files::by_credential(k.kind);
             let connect = app.is_some_and(|(_, s)| {
                 s.oauth2
                     .as_ref()
                     .is_some_and(|o| o.grant == openduct_flow::app_files::Grant::AuthorizationCode)
             });
-            // What a sign-in at a service of one's own asks first (its address, the client registered there) is
-            // typed in before Connect; such a client needs no registration of the install's.
+            // What such a sign-in asks first - the client of the person's own app at the vendor, and a service of
+            // one's own's address - is typed in before Connect.
             let fields: Vec<Value> = match app {
                 Some((_, s)) if connect => fields
                     .into_iter()
@@ -246,25 +252,64 @@ async fn kinds(state: &State, call: &Call) -> Answer {
                     .collect(),
                 _ => fields,
             };
-            let registered = connect
-                && app.is_some_and(|(a, s)| {
-                    s.oauth2.as_ref().is_some_and(|o| o.own_client)
-                        || registration(&state.vault, &a.id).is_some()
-                });
             json!({
                 "kind": k.kind, "label": k.label, "fields": fields,
-                "app": app.map(|(a, _)| a.id.clone()), "connect": connect, "registered": registered,
+                "app": app.map(|(a, _)| a.id.clone()), "service": app.map(|(a, _)| a.name.clone()),
+                "connect": connect,
             })
         })
         .collect();
     let mut kinds = kinds;
     kinds.extend(crate::custom_apps::credential_kinds(state, call).await); // app generator: the workspace's own apps
-    json(StatusCode::OK, &json!({ "kinds": kinds }))
+    // The address a person's app at the vendor must list, for the person to send it back here after signing in;
+    // without one, why app sign-ins cannot be made.
+    let (callback, needs) = match crate::oauth::callback_address(state) {
+        Some(c) => (Some(c), None),
+        None => (None, Some(crate::oauth::NO_RETURN)),
+    };
+    json(
+        StatusCode::OK,
+        &json!({ "kinds": kinds, "callback": callback, "callback_needs": needs }),
+    )
 }
 
-/// What is shown of a credential: never a value.
+/// What is shown of a credential: never a value. Its times are in seconds since 1970. `created` and `changed`
+/// (when a person last gave it its values) are null for one made before they were kept: `first_seen` is then when
+/// this studio first saw it, so its key is at least that old. `updated` is the record's last write, a run renewing a
+/// token included.
 fn shown(record: &CredentialRecord) -> Value {
-    json!({ "name": record.name, "kind": record.kind, "fields": record.fields, "updated": record.updated })
+    json!({
+        "name": record.name, "kind": record.kind, "fields": record.fields, "updated": record.updated,
+        "created": record.created, "changed": record.changed, "first_seen": record.first_seen,
+    })
+}
+
+/// When a token nothing renews runs out, in seconds since 1970: a sign-in's `expires_at` (not a secret) when the
+/// credential holds no refresh token. None for a token that is renewed, or one with no end.
+fn expires(fields: &BTreeMap<String, String>) -> Option<u64> {
+    if fields.contains_key("refresh_token") {
+        return None;
+    }
+    fields.get("expires_at")?.trim().parse::<u64>().ok()
+}
+
+/// Whether a credential kept was made before its times were kept, and is not yet marked as first seen.
+fn age_unknown(record: &CredentialRecord) -> bool {
+    record.deleted.is_none() && record.created.is_none() && record.first_seen.is_none()
+}
+
+/// Marks the credentials made before their times were kept as first seen now: each once, so the age shown for one
+/// is "at least" from here and never counted from a write that was only a token renewed.
+pub(crate) async fn mark_first_seen(model: &Model) {
+    for (key, mut record) in model.credentials.all().await {
+        if !age_unknown(&record) {
+            continue;
+        }
+        record.first_seen = Some(now());
+        if let Err(e) = model.credentials.put(&key, &record).await {
+            tracing::warn!(credential = key, "cannot mark a credential as first seen: {e}");
+        }
+    }
 }
 
 /// The models an ai credential's service offers, asked of the service itself, through the workspace's effects (so
@@ -314,7 +359,7 @@ async fn list(state: &State, call: &Call) -> Answer {
         Err(answer) => return answer,
     };
     let _ = state.model.credentials.refresh().await;
-    let out: Vec<Value> = state
+    let mut out: Vec<Value> = state
         .model
         .credentials
         .all()
@@ -323,8 +368,16 @@ async fn list(state: &State, call: &Call) -> Answer {
         .filter(|(_, c)| {
             c.workspace == access.workspace.id && c.environment == PRODUCTION && c.deleted.is_none()
         })
-        .map(|(_, c)| shown(c))
+        .map(|(_, c)| {
+            let mut one = shown(c);
+            let held = state.vault.get(&c.workspace, &c.environment, &c.name);
+            if let Some(fields) = one.as_object_mut() {
+                fields.insert("expires".to_owned(), json!(held.and_then(|h| expires(&h.fields))));
+            }
+            one
+        })
         .collect();
+    crate::organise::api::tag_credentials(state, &access.workspace.id, &mut out).await; // folders and tags
     json(StatusCode::OK, &json!({ "credentials": out }))
 }
 
@@ -380,6 +433,8 @@ pub(crate) async fn keep(
     };
     record.fields = fields.keys().cloned().collect();
     record.updated = now();
+    // A person's act - values typed in, a sign-in at the vendor: what a key's age is counted from.
+    record.changed = Some(record.updated);
     if let Err(e) = state.model.credentials.put(&key, record).await {
         return problem(StatusCode::SERVICE_UNAVAILABLE, &e);
     }
@@ -438,18 +493,7 @@ async fn create(state: &State, call: &Call) -> Answer {
         Ok(f) => f,
         Err(e) => return problem(StatusCode::UNPROCESSABLE_ENTITY, &e),
     };
-    let mut record = CredentialRecord {
-        schema: SCHEMA,
-        workspace: access.workspace.id,
-        environment: PRODUCTION.to_owned(),
-        name,
-        kind,
-        fields: Vec::new(),
-        sealed: String::new(),
-        updated: now(),
-        by: access.user.id,
-        deleted: None,
-    };
+    let mut record = CredentialRecord::new(&access.workspace.id, &name, &kind, &access.user.id);
     keep(state, &mut record, &fields, StatusCode::CREATED).await
 }
 
@@ -523,6 +567,7 @@ impl openduct_flow::waits::Seal for Vault {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::SCHEMA;
 
     #[test]
     fn a_credential_is_sealed_to_its_workspace_environment_and_name_and_to_its_key() {
@@ -551,6 +596,92 @@ mod tests {
             vault.seal("w1/production/bot", &fields).unwrap(),
             "a nonce each time"
         );
+    }
+
+    #[test]
+    fn a_credentials_times_are_shown_never_a_value_and_an_old_one_has_no_false_age() {
+        // One kept before its times were: read as it is, its age not known, due to be marked as first seen.
+        let old: CredentialRecord = serde_json::from_value(json!({
+            "schema": SCHEMA, "workspace": "w1", "environment": PRODUCTION, "name": "crm", "kind": "bearer",
+            "fields": ["token"], "sealed": "v1:c2VhbGVk", "updated": 1_700_000_000_u64, "by": "u1",
+        }))
+        .unwrap();
+        assert_eq!((old.created, old.changed, old.first_seen), (None, None, None));
+        assert!(age_unknown(&old));
+        let seen = CredentialRecord {
+            first_seen: Some(5),
+            ..old.clone()
+        };
+        assert!(!age_unknown(&seen), "marked once");
+        let shown_old = shown(&seen);
+        assert_eq!(shown_old["created"], Value::Null);
+        assert_eq!(
+            shown_old["changed"],
+            Value::Null,
+            "a renewed token's write is not a change"
+        );
+        assert_eq!(shown_old["first_seen"], 5);
+
+        // One made now: its making kept; nothing sealed is shown.
+        let new = CredentialRecord::new("w1", "chat", "slack", "u1");
+        assert!(new.created.is_some() && new.changed.is_none() && !age_unknown(&new));
+        let mut kept = new.clone();
+        kept.sealed = "v1:c2VhbGVk".to_owned();
+        kept.fields = vec!["token".to_owned()];
+        kept.changed = Some(9);
+        let shown_new = shown(&kept);
+        assert_eq!(shown_new["changed"], 9);
+        assert_eq!(shown_new["created"], json!(new.created));
+        assert!(!shown_new.to_string().contains("c2VhbGVk"));
+        let mut names: Vec<&str> = shown_new
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        names.sort_unstable();
+        assert_eq!(
+            names,
+            [
+                "changed",
+                "created",
+                "fields",
+                "first_seen",
+                "kind",
+                "name",
+                "updated"
+            ]
+        );
+        let gone = CredentialRecord {
+            deleted: Some(1),
+            ..old
+        };
+        assert!(!age_unknown(&gone));
+    }
+
+    #[test]
+    fn only_a_token_nothing_renews_has_an_end() {
+        let of = |pairs: &[(&str, &str)]| -> BTreeMap<String, String> {
+            pairs
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect()
+        };
+        assert_eq!(
+            expires(&of(&[("access_token", "a"), ("expires_at", "1800000000")])),
+            Some(1_800_000_000)
+        );
+        assert_eq!(
+            expires(&of(&[
+                ("access_token", "a"),
+                ("refresh_token", "r"),
+                ("expires_at", "1800000000")
+            ])),
+            None,
+            "renewed by itself"
+        );
+        assert_eq!(expires(&of(&[("api_key", "k")])), None);
+        assert_eq!(expires(&of(&[("expires_at", "soon")])), None);
     }
 
     #[test]

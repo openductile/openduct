@@ -20,10 +20,13 @@ each with its input and exact output.
 
 ### A factory gateway
 
-Machines speak OPC UA, Modbus or MQTT; the plant's systems want events. A gateway runs OpenDuct with pipelines that
+Machines speak OPC UA, Modbus (TCP or RTU), MQTT, BACnet/IP, a serial line or a CAN bus; the plant's systems want
+events. A gateway runs OpenDuct with pipelines that
 read the machines, turn readings into clean events on local topics, and raise alerts on the spot.
 
-- Relies on: the OPC UA, Modbus and MQTT connectors; durable local topics; a small ARM binary.
+- Relies on: the [OPC UA](connectors/opcua.md), [Modbus](connectors/modbus.md), [MQTT](connectors/mqtt.md),
+  [BACnet](connectors/bacnet.md), [serial](connectors/serial.md) and [CAN](connectors/can.md) connectors; durable
+  local topics; a small ARM binary.
 - Examples: [oven zones](../examples/pipelines/oven-zones) (OPC UA), [energy meter](../examples/pipelines/energy-meter)
   (Modbus), [machine states](../examples/pipelines/machine-states) (MQTT), [sensor
   alerts](../examples/pipelines/sensor-alerts).
@@ -41,7 +44,9 @@ what was confirmed written, so nothing is lost across the outage.
 
 The broker is a library. A robot controller or a vehicle computer starts it inside its own program and keeps a
 durable event log across restarts, with no second process to install, supervise or update. Any Kafka client on the
-machine - or the program itself - uses it on `127.0.0.1`.
+machine - or the program itself - uses it on `127.0.0.1`. A robot on ROS 2 reaches topics through rosbridge, both
+ways ([ROS 2](connectors/ros2.md)), and a vehicle's CAN bus is read and written by a pipeline
+([CAN](connectors/can.md)).
 
 - Relies on: `openduct-broker` and `openduct-storage` as crates; the file store's recovery
   ([storage](storage.md#recovery)).

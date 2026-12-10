@@ -155,7 +155,7 @@ function Packages(props: { runtime: string; packages: string[]; set: (packages: 
               onChange={(e) => put(rows.map((r, j) => (j === i ? { ...r, version: e.target.value } : r)))}
             />
           </label>
-          <button type="button" className="link" aria-label={`Remove package ${i + 1}`} onClick={() => put(rows.filter((_, j) => j !== i))}>
+          <button type="button" className="quiet danger-quiet" aria-label={`Remove package ${i + 1}`} onClick={() => put(rows.filter((_, j) => j !== i))}>
             Remove
           </button>
         </div>
@@ -197,7 +197,11 @@ export function ScriptRuntime(props: { kind: string; fields: Fields; change: (ch
           </option>
         </select>
       </label>
-      {here && here.state !== "ready" && <p className="tg-note">{here.message}</p>}
+      {here && here.state !== "ready" && (
+        <p className="tg-note">
+          This machine's {name} cannot be chosen: {here.message}
+        </p>
+      )}
       {on && here?.state === "ready" && here.warning && (
         <p className="tg-note warn" role="alert">
           Warning: {here.warning}.

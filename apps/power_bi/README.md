@@ -12,14 +12,14 @@ Written by hand from Microsoft's own description of the Power BI REST API,
 
 ## Signing in
 
-Both kinds need an app registered once in the organisation's directory (Microsoft Entra admin center → **App
+Both kinds need an app registered in the organisation's directory (Microsoft Entra admin center → **App
 registrations → New registration**), with permissions of the **Power BI Service** API.
 
-- **Sign in with Microsoft** (a person's work account): the install's registration, with the redirect address shown
-  under **Settings → App sign-ins** (`https://<your studio>/oauth/callback`) and these delegated permissions:
-  `Dataset.ReadWrite.All`, `Report.ReadWrite.All`, `Dashboard.Read.All`, `Workspace.Read.All`. The sign-in asks for
-  what the registration was given (`https://analysis.windows.net/powerbi/api/.default`) and for `offline_access`,
-  so the token can be renewed.
+- **Sign in with Microsoft** (a person's work account): an app registered by whoever adds the credential, with the
+  redirect address shown in the credential's form (`https://<your studio>/oauth/callback`) and these delegated
+  permissions: `Dataset.ReadWrite.All`, `Report.ReadWrite.All`, `Dashboard.Read.All`, `Workspace.Read.All`. Its client
+  id and secret are typed into the credential. The sign-in asks for what the app was given
+  (`https://analysis.windows.net/powerbi/api/.default`) and for `offline_access`, so the token can be renewed.
 - **An app of the organisation's own** (a service principal, no person signed in): the directory's tenant id, the
   app's client id and a client secret, traded for a token whenever one is needed. A Power BI admin must let service
   principals use the APIs, and the app must be added to each workspace it works in. It has no My workspace: every

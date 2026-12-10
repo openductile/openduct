@@ -28,6 +28,7 @@ mod jwt; // a signed token a sign-in makes itself
 mod jwt_tests;
 mod login; // a token asked for with a name and a password
 pub(crate) mod mcp_action; // app generator
+mod none_found; // a refusal that means a list is empty
 pub mod oauth;
 pub mod poll; // app triggers
 pub mod quality; // app generator

@@ -1,8 +1,8 @@
 // Copyright 2026 Ductile AI, Inc
 // SPDX-License-Identifier: Apache-2.0
 
-//! `from: modbus:` - machines, meters and PLCs over Modbus TCP. Named values are read on a schedule and each read
-//! becomes one message, a JSON object of the values by name.
+//! `from: modbus:` - machines, meters and PLCs over Modbus TCP, or over a serial line with Modbus RTU. Named values
+//! are read on a schedule and each read becomes one message, a JSON object of the values by name.
 //!
 //! ```yaml
 //! from:
@@ -15,6 +15,9 @@
 //!       pressure:    { table: holding, address: 101, type: f32 }
 //!       running:     { table: coil, address: 3 }
 //! ```
+//!
+//! Over a serial line: `url: modbus-rtu:///dev/ttyUSB0`, with the line's settings in `serial:` (9600 baud, 8 data
+//! bits, even parity and one stop bit unless said), or the port given there too.
 
 mod client;
 
@@ -25,13 +28,16 @@ use openduct_pipeline::Connector;
 use rust_decimal::Decimal;
 use tokio::time::{Instant, sleep_until};
 
+pub(crate) use self::client::replay;
 use self::client::{Client, Data, Failure, MAX_BITS, MAX_REGISTERS, Table};
+use crate::serial::{LINE_SETTINGS, Line, Parity};
 use crate::settings::{Limits, Settings};
 use crate::web::ATTEMPTS;
 use crate::{SourceBatch, SourceMessage};
 
 const SETTINGS: &[&str] = &[
     "url",
+    "serial",
     "unit",
     "device",
     "every",
@@ -110,10 +116,25 @@ struct Request {
     points: Vec<usize>,
 }
 
+/// Where the device is.
+#[derive(Debug, Clone)]
+enum Target {
+    Tcp { host: String, port: u16 },
+    Rtu(Line),
+}
+
+impl Target {
+    fn shown(&self) -> String {
+        match self {
+            Self::Tcp { host, port } => format!("modbus://{host}:{port}"),
+            Self::Rtu(line) => format!("modbus-rtu://{}", line.shown()),
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct ModbusSource {
-    host: String,
-    port: u16,
+    target: Target,
     unit: u8,
     device: String,
     every: Duration,
@@ -125,6 +146,44 @@ pub struct ModbusSource {
     client: Option<Client>,
     last: Option<Vec<u8>>,
     due: Option<Instant>,
+}
+
+/// The device: over TCP from `url`, or over a serial line from `url: modbus-rtu:///dev/...` or a `serial:` block.
+fn target(s: &Settings<'_>) -> Result<Target, String> {
+    let serial = s.pairs("serial")?;
+    let block = s.path("serial");
+    if let Some((unknown, _)) = serial.iter().find(|(k, _)| !LINE_SETTINGS.contains(&k.as_str())) {
+        return Err(format!(
+            "{block}.{unknown}: is not a setting: the settings are {}",
+            LINE_SETTINGS.join(", ")
+        ));
+    }
+    let at = |name: &str| format!("{block}.{name}");
+    let rtu = |path: Option<String>| -> Result<Target, String> {
+        let line = Line::read(&serial, &at, path, Parity::Even)?;
+        crate::serial::local_device_allowed(s, &s.path("url"), "a serial port")?;
+        Ok(Target::Rtu(line))
+    };
+    match s.text("url")? {
+        Some(url) => match url.trim().strip_prefix("modbus-rtu://") {
+            Some(path) => rtu(Some(path.to_owned())),
+            None => {
+                if !serial.is_empty() {
+                    return Err(format!(
+                        "{block}: is for a device on a serial line: url: modbus-rtu:///dev/ttyUSB0"
+                    ));
+                }
+                let (host, port) = endpoint(&url, &s.path("url"))?;
+                s.reach(&s.path("url"), &host, port)?;
+                Ok(Target::Tcp { host, port })
+            }
+        },
+        None if !serial.is_empty() => rtu(None),
+        None => Err(format!(
+            "{}: is required: modbus://host:port, or modbus-rtu:///dev/ttyUSB0 for a device on a serial line",
+            s.path("url")
+        )),
+    }
 }
 
 fn endpoint(url: &str, at: &str) -> Result<(String, u16), String> {
@@ -247,9 +306,14 @@ fn plan(points: &[Point]) -> Vec<Request> {
 impl ModbusSource {
     pub(crate) fn build(connector: &Connector, limits: Limits) -> Result<Self, String> {
         let s = Settings::new(connector, SETTINGS, limits)?;
-        let (host, port) = endpoint(&s.required("url")?, &s.path("url"))?;
-        s.reach(&s.path("url"), &host, port)?;
+        let target = target(&s)?;
         let unit = u8::try_from(s.number("unit", 1, 0..=255)?).unwrap_or(1);
+        if unit == 0 && matches!(target, Target::Rtu(_)) {
+            return Err(format!(
+                "{}: 0 is a broadcast on a serial line, which no device answers: give the device's address, 1 to 247",
+                s.path("unit")
+            ));
+        }
         let every = s.duration("every", Duration::from_secs(5))?;
         if every < Duration::from_millis(100) || every > Duration::from_secs(86_400) {
             return Err(format!("{}: is between 100ms and 1d", s.path("every")));
@@ -272,12 +336,13 @@ impl ModbusSource {
             return Err(format!("{}: reads at most {MAX_POINTS} values", s.path("read")));
         }
         let requests = plan(&points);
+        let device = match &target {
+            Target::Tcp { host, port } => format!("{host}:{port}/{unit}"),
+            Target::Rtu(line) => format!("{}/{unit}", line.path),
+        };
         Ok(Self {
-            device: s
-                .text("device")?
-                .unwrap_or_else(|| format!("{host}:{port}/{unit}")),
-            host,
-            port,
+            device: s.text("device")?.unwrap_or(device),
+            target,
             unit,
             every,
             wait,
@@ -293,9 +358,8 @@ impl ModbusSource {
 
     pub(crate) fn describe(&self) -> String {
         format!(
-            "modbus://{}:{} unit {}, {} values in {} reads every {:?}",
-            self.host,
-            self.port,
+            "{} unit {}, {} values in {} reads every {:?}",
+            self.target.shown(),
             self.unit,
             self.points.len(),
             self.requests.len(),
@@ -347,7 +411,10 @@ impl ModbusSource {
 
     async fn read_all(&mut self) -> Result<Vec<u8>, Failure> {
         if self.client.is_none() {
-            self.client = Some(Client::connect(&self.host, self.port, self.unit, self.wait).await?);
+            self.client = Some(match &self.target {
+                Target::Tcp { host, port } => Client::connect(host, *port, self.unit, self.wait).await?,
+                Target::Rtu(line) => Client::open_rtu(line, self.unit, self.wait)?,
+            });
         }
         let Some(client) = self.client.as_mut() else {
             return Err(Failure::Passing("not connected".to_owned()));
@@ -505,6 +572,85 @@ mod tests {
         );
         // NaN is not a number JSON has.
         assert_eq!(render(&f, &Data::Words(vec![0, 0x7fc0, 0]), 10, false), "null");
+    }
+
+    fn connector(settings: Vec<(&str, openduct_pipeline::Setting)>) -> Connector {
+        Connector {
+            language: "cel".to_owned(),
+            kind: "modbus".into(),
+            path: "from.modbus".into(),
+            settings: settings.into_iter().map(|(k, v)| (k.to_owned(), v)).collect(),
+        }
+    }
+
+    fn text(t: &str) -> openduct_pipeline::Setting {
+        openduct_pipeline::Setting::Text(t.to_owned())
+    }
+
+    fn map(items: &[(&str, &str)]) -> openduct_pipeline::Setting {
+        openduct_pipeline::Setting::Map(items.iter().map(|(k, v)| ((*k).to_owned(), text(v))).collect())
+    }
+
+    #[test]
+    fn a_device_on_a_serial_line_is_read_with_modbus_rtu() {
+        let read = || {
+            (
+                "read",
+                openduct_pipeline::Setting::Map(vec![("t".to_owned(), map(&[("address", "1")]))]),
+            )
+        };
+        let build = |settings| ModbusSource::build(&connector(settings), Limits::check(true));
+        let rtu = build(vec![
+            ("url", text("modbus-rtu:///dev/ttyUSB0")),
+            ("serial", map(&[("baud", "19200")])),
+            read(),
+        ])
+        .unwrap();
+        assert!(
+            rtu.describe()
+                .starts_with("modbus-rtu:///dev/ttyUSB0 19200 8E1 unit 1,"),
+            "{}",
+            rtu.describe()
+        );
+        assert_eq!(rtu.device, "/dev/ttyUSB0/1");
+        let block = build(vec![
+            ("serial", map(&[("port", "/dev/ttyS0"), ("parity", "none")])),
+            read(),
+        ])
+        .unwrap();
+        assert!(
+            block.describe().starts_with("modbus-rtu:///dev/ttyS0 9600 8N1"),
+            "{}",
+            block.describe()
+        );
+        let err = build(vec![
+            ("url", text("modbus://plc")),
+            ("serial", map(&[("baud", "9600")])),
+            read(),
+        ])
+        .unwrap_err();
+        assert!(err.contains("is for a device on a serial line"), "{err}");
+        let err = build(vec![
+            ("serial", map(&[("port", "/dev/ttyS0"), ("speed", "9600")])),
+            read(),
+        ])
+        .unwrap_err();
+        assert!(
+            err.starts_with("from.modbus.serial.speed: is not a setting"),
+            "{err}"
+        );
+        let err = build(vec![
+            ("url", text("modbus-rtu:///dev/ttyS0")),
+            ("unit", text("0")),
+            read(),
+        ])
+        .unwrap_err();
+        assert!(err.contains("broadcast"), "{err}");
+        let err = build(vec![read()]).unwrap_err();
+        assert!(
+            err.contains("modbus-rtu:///dev/ttyUSB0 for a device on a serial line"),
+            "{err}"
+        );
     }
 
     #[test]

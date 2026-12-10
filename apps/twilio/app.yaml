@@ -4,9 +4,11 @@ format: 2
 app: twilio
 name: Twilio
 category: messaging
-description: Text messages (SMS) sent and read through Twilio.
+description: >-
+  Text messages (SMS) sent and read through Twilio, with why one failed, and the business's texting registration for
+  US numbers (its brand, its campaigns, its toll-free verifications).
 docs: https://www.twilio.com/docs/messaging/api/message-resource
-hosts: [api.twilio.com]
+hosts: [api.twilio.com, messaging.twilio.com]
 base_url: https://api.twilio.com/2010-04-01
 sign_in:
   - id: twilio
@@ -20,6 +22,7 @@ error: value.message
 actions:
   send_sms:
     label: Send a text message
+    description: A text to one number from one of your Twilio numbers; Twilio queues it and says how it went later.
     write: true
     method: POST
     path: "/Accounts/{{ credential.account_sid }}/Messages.json"
@@ -29,15 +32,78 @@ actions:
       - { name: from, label: "From: your Twilio number", required: true }
       - { name: text, label: The message, required: true }
     send: { To: "{{ input.to }}", From: "{{ input.from }}", Body: "{{ input.text }}" }
+    output: { sid: text, status: text, to: text, from: text, num_segments: text, error_code: number, error_message: text, date_created: text }
   list_messages:
     label: List messages
+    description: >-
+      Messages sent and received, newest first, each with its state (delivered, undelivered, failed ...) and, for one
+      that did not arrive, Twilio's error code and why. Every page.
     method: GET
     path: "/Accounts/{{ credential.account_sid }}/Messages.json"
     inputs:
       - { name: to, label: Only those to this number }
-    query: { To: "{{ input.to }}", PageSize: "100" }
+      - { name: from, label: Only those from this number }
+      - { name: sent_after, label: "Only those sent on or after this day (2026-12-01)" }
+      - { name: sent_before, label: "Only those sent on or before this day (2026-12-07)" }
+    query:
+      To: "{{ input.to }}"
+      From: "{{ input.from }}"
+      DateSent>: "{{ input.sent_after }}"
+      DateSent<: "{{ input.sent_before }}"
+      PageSize: "100"
     items: value.messages
     next: "value.next_page_uri == null ? null : 'https://api.twilio.com' + value.next_page_uri"
+    output: { sid: text, status: text, error_code: number, error_message: text, direction: text, from: text, to: text, date_sent: text, num_segments: text, messaging_service_sid: text, price: text }
+  list_messaging_services:
+    label: List messaging services
+    description: >-
+      The account's messaging services - the senders a campaign texts from - each with whether its US campaign is
+      registered.
+    base_url: https://messaging.twilio.com/v1
+    method: GET
+    path: /Services
+    query: { PageSize: "50" }
+    items: "has(value.services) ? value.services : []"
+    next: "has(value.meta) && value.meta.next_page_url != null ? value.meta.next_page_url : null"
+    output: { sid: text, friendly_name: text, usecase: text, us_app_to_person_registered: boolean, date_created: text }
+  list_campaign_registrations:
+    label: List a messaging service's US campaign registrations
+    description: >-
+      The US A2P 10DLC campaign registered for a messaging service: its state (VERIFIED, IN_PROGRESS, FAILED ...),
+      its use case, the opt-in, opt-out and help words and messages it was registered with, and the carriers' limits.
+    base_url: https://messaging.twilio.com/v1
+    method: GET
+    path: "/Services/{{ input.messaging_service_sid }}/Compliance/Usa2p"
+    inputs:
+      - { name: messaging_service_sid, label: "The messaging service (MG...)", required: true }
+    query: { PageSize: "50" }
+    items: "has(value.compliance) ? value.compliance : []"
+    next: "has(value.meta) && value.meta.next_page_url != null ? value.meta.next_page_url : null"
+    output: { sid: text, brand_registration_sid: text, campaign_status: text, campaign_id: text, us_app_to_person_usecase: text, opt_out_keywords: list, opt_out_message: text, help_keywords: list, rate_limits: record, errors: list, date_updated: text }
+  list_brand_registrations:
+    label: List US brand registrations
+    description: >-
+      The business's brand registrations for US texting: each one's state (APPROVED, PENDING, IN_REVIEW, FAILED,
+      SUSPENDED ...), why it failed, and its score where there is one.
+    base_url: https://messaging.twilio.com/v1
+    method: GET
+    path: /a2p/BrandRegistrations
+    query: { PageSize: "50" }
+    items: "has(value.data) ? value.data : []"
+    next: "has(value.meta) && value.meta.next_page_url != null ? value.meta.next_page_url : null"
+    output: { sid: text, brand_type: text, status: text, tcr_id: text, failure_reason: text, errors: list, brand_score: number, identity_status: text, date_updated: text }
+  list_tollfree_verifications:
+    label: List toll-free verifications
+    description: >-
+      The verifications of the account's toll-free numbers for texting: each one's number, state (PENDING_REVIEW,
+      IN_REVIEW, TWILIO_APPROVED, TWILIO_REJECTED) and why it was turned down.
+    base_url: https://messaging.twilio.com/v1
+    method: GET
+    path: /Tollfree/Verifications
+    query: { PageSize: "50" }
+    items: "has(value.verifications) ? value.verifications : []"
+    next: "has(value.meta) && value.meta.next_page_url != null ? value.meta.next_page_url : null"
+    output: { sid: text, tollfree_phone_number: text, status: text, rejection_reason: text, error_code: number, date_updated: text }
 triggers:
   new_sms:
     label: A new message to a number

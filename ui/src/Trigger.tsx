@@ -174,13 +174,14 @@ export function TriggerSettings(props: { definition: Definition; record: Workflo
               ))}
             </div>
           </div>
+          <MayWait settings={settings} onChange={(s) => set("topic", s)} />
         </div>
       )}
       {/* forms-and-resume */}
       {kind === "form" && <FormTriggerSettings settings={settings} address={props.record.form} onChange={(s) => set("form", s)} />}
       {kind === "manual" && (
         <p className="tg-note">
-          <Symbol d={SYMBOLS.info} /> Turn it on, then press Run for real under the try bar's more menu - or call <code>POST /api/workflows/{props.record.id}/run</code>.
+          <Symbol d={SYMBOLS.info} /> Make it live, then press Run - or call <code>POST /api/workflows/{props.record.id}/run</code>.
         </p>
       )}
       {kind === "app" && <AppTrigger app={written} settings={settings} record={props.record} onChange={(t) => props.onChange({ ...props.definition, trigger: t })} />}
@@ -201,13 +202,14 @@ export function TriggerSettings(props: { definition: Definition; record: Workflo
             })}
           </div>
           {settings.workflow !== undefined && (
-            <WorkflowPicker label="Workflow" value={String(settings.workflow ?? "")} except={props.record.id} onChange={(v) => set("failed", { workflow: v })} />
+            <WorkflowPicker label="Workflow" value={String(settings.workflow ?? "")} except={props.record.id} onChange={(v) => set("failed", { ...settings, workflow: v })} />
           )}
+          {settings.workflow !== undefined && <MayWait settings={settings} onChange={(s) => set("failed", s)} />}
           <p className="tg-note">
             <Symbol d={SYMBOLS.info} />{" "}
             {settings.workflow === undefined
               ? "It runs for each failed run of every workflow that sends its failed runs here (When a run fails, in that workflow's settings). "
-              : "It runs for each record that workflow sends to CatchErr, from when this one is on. "}
+              : "It runs for each record that workflow sends to CatchErr, from when this one is live. "}
             <code>value</code> is the record, <code>trigger.error</code> why its run failed, <code>trigger.step</code> where, <code>trigger.name</code> in which workflow,{" "}
             <code>trigger.run</code> which run.
           </p>
@@ -266,6 +268,31 @@ const EXPECTED: [string, string][] = [
   ["1d", "1 day"],
   ["7d", "7 days"],
 ];
+
+/** A topic's or another workflow's failures' `may_wait`: its runs may stop to wait for an answer, and the messages after
+ * one that waits then run without waiting for it. */
+function MayWait(props: { settings: Record<string, unknown>; onChange: (s: Record<string, unknown>) => void }) {
+  const on = props.settings.may_wait === true;
+  return (
+    <>
+      <label className="tg-check">
+        <input
+          type="checkbox"
+          checked={on}
+          onChange={(e) => {
+            const { may_wait: _, ...rest } = props.settings;
+            props.onChange(e.target.checked ? { ...rest, may_wait: true } : rest);
+          }}
+        />{" "}
+        Its runs may wait for an answer
+      </label>
+      <p className="tg-note">
+        <Symbol d={SYMBOLS.info} /> A form, an approval, or an agent&apos;s call a person approves first. Messages run in order only up to a wait: one after a run that
+        waits - with the same key too - runs without waiting for it, and the waiting run goes on when its answer comes.
+      </p>
+    </>
+  );
+}
 
 /** The longest a workflow goes between runs: a longer silence is told, as a failed run is. */
 function ExpectedRuns(props: { definition: Definition; scheduled: boolean; onChange: (d: Definition) => void }) {

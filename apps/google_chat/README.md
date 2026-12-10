@@ -6,10 +6,11 @@ Messages, thread replies and cards in [Google Chat](https://chat.google.com) spa
 
 - **A webhook** (a Google Chat webhook credential): in the space, **Apps & integrations → Webhooks → Add webhook**;
   copy its address. It posts to that space.
-- **A person's sign-in** (a Google Chat credential): the installation registers with Google once (as for Gmail: an
-  OAuth client of the Google Cloud project with the Chat API turned on, the redirect URI shown under **Settings → App
-  sign-ins**, and the scope `https://www.googleapis.com/auth/chat.messages.create`); then **Connect** under
-  Credentials. It posts as that person to any space they are in (`space`: `spaces/AAAA`).
+- **A person's sign-in** (a Google Chat credential): whoever adds the credential makes an OAuth client at Google (as
+  for Gmail: an OAuth client of the Google Cloud project with the Chat API turned on, the redirect URI shown in the
+  credential's form, and the scope `https://www.googleapis.com/auth/chat.messages.create`), types its Client ID and
+  Client secret into the credential, and presses **Connect**. It posts as that person to any space they are in
+  (`space`: `spaces/AAAA`).
 - **A person's sign-in, to make spaces too** (`google_chat_spaces`): the same, with the scope
   `https://www.googleapis.com/auth/chat.spaces.create` as well; it can do all a person's sign-in does and make spaces.
 

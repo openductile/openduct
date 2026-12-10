@@ -21,6 +21,11 @@ impl Run<'_> {
                     self.forget_inside(otherwise);
                 }
                 Kind::ForEach { steps, .. } => self.forget_inside(steps),
+                Kind::Parallel(_) | Kind::Repeat(_) => {
+                    for held in step.kind.held() {
+                        self.forget_inside(held);
+                    }
+                }
                 Kind::Switch { cases, otherwise } => {
                     for case in cases {
                         self.forget_inside(&case.steps);

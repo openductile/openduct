@@ -111,7 +111,8 @@ steps:
         You help a support agent with a warranty question, using only the warranty terms given, numbered, and the
         product's warranty status (worked out already - do not work it out again). Say plainly whether what the
         customer describes is covered, what is not, and how to claim; end each point with the passage numbers it
-        rests on in brackets, like [2]. If the terms do not say, say so and end with [none].
+        rests on in brackets, like [2]. Only when the terms say nothing about the question at all, say so and end the
+        whole answer with [none].
       prompt: >-
         {{ "Product: " & steps.record.model & ". Bought " & steps.record.bought & ". Warranty " & steps.record.days & " days, " &
            If(steps.status.in_warranty, "in force until " & steps.record.ends, "ended on " & steps.record.ends) & "." & Char(10) & Char(10) &
@@ -123,9 +124,11 @@ steps:
   - name: reply
     javascript: |
       const r = steps.record, st = steps.status;
-      const head = steps.asked.serial + " - " + r.model + ", bought " + r.bought + ": " + (st.in_warranty ? "under warranty until " + r.ends + " (" + st.days_left + " days left)." : "out of warranty since " + r.ends + " (" + r.days + "-day warranty).");
-      const said = String((steps.answer || {}).text || "").trim();
-      if (!steps.passages.length || /\[none\]/i.test(said)) return { text: head + "\n\n" + (said.replace(/\s*\[none\]/gi, "").trim() || "The help centre has no warranty terms for " + r.model + ".") };
+      const head = steps.asked.serial + " - " + r.model + ", bought " + r.bought + ": " + (st.in_warranty ? "under warranty until " + r.ends + " (" + st.days_left + " days left)." : "out of warranty: the " + r.days + "-day warranty ended on " + r.ends + ".");
+      const raw = String((steps.answer || {}).text || "").trim();
+      const said = raw.replace(/\s*\[none\]/gi, "").trim();
+      // The links go with every passage the answer cites, even when it also says one point is not in the terms.
+      if (!steps.passages.length || (/\[none\]/i.test(raw) && !/\[\d+\]/.test(said))) return { text: head + "\n\n" + (said || "The help centre has no warranty terms for " + r.model + ".") };
       const used = [...new Set([...said.matchAll(/\[(\d+)\]/g)].map((x) => Number(x[1])))];
       const links = [...new Map(steps.passages.filter((p) => used.includes(p.n)).map((p) => [p.url, p.title + ": " + p.url])).values()];
       return { text: head + "\n\n" + said + (links.length ? "\n\n" + links.join("\n") : "") };

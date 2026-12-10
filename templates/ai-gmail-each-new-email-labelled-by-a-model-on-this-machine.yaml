@@ -1,0 +1,88 @@
+format: 2
+name: Each new email put under a label by a model on this machine
+description: >-
+  Each new email in your inbox is read by a model running on your own machine and put under one label: Needs reply,
+  Bills, Newsletters, Notifications or Personal. Newsletters and notifications also leave the inbox - archived, never
+  deleted - and an email the model cannot place is left as it was. A label that is not in Gmail yet is made the first
+  time it is needed. The email goes to Ollama on this machine, not to an online model, and what looks like an e-mail
+  address, a number or a key is masked even so. The first check notes the mail already there and sorts only what
+  arrives after it. Needs: a Gmail credential called gmail, made with "Sign in with Google, to sort mail too"; an AI
+  credential called local_model (Ollama, on this machine) with a model that answers in JSON, such as
+  nemotron-3.5-bolt:e4b; and OpenDuct started with --allow-private-network, which lets every workflow reach this
+  machine's own network.
+category: AI
+trigger:
+  gmail: { when: new_email, credential: gmail, q: "in:inbox", every: 1m }
+# What a test runs on: an email as this trigger gives it.
+sample:
+  id: 18c4b1c2d3e4f5a6
+  thread_id: 18c4b1c2d3e4f5a6
+  from: Hillside Office Supply <billing@hillside-supply.example>
+  to: ada@example.com
+  subject: "Invoice 58213: 412.50 EUR due 15 December"
+  date: "Mon, 7 Dec 2026 08:40:00 +0000"
+  snippet: Please find invoice 58213 for 412.50 EUR attached, due on 15 December.
+  labels: [INBOX, UNREAD]
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the model in Ollama, and the label each kind of email goes under.
+      model: '{{ "nemotron-3.5-bolt:e4b" }}'
+      needs_reply: '{{ "Needs reply" }}'
+      bills: '{{ "Bills" }}'
+      newsletters: '{{ "Newsletters" }}'
+      notifications: '{{ "Notifications" }}'
+      personal: '{{ "Personal" }}'
+  - name: email
+    gmail: { action: read_email_text, credential: gmail, message_id: "{{ id }}" }
+    retry: { attempts: 3, wait: 10s }
+  - name: sort
+    classify:
+      credential: local_model
+      model: "{{ steps.settings.model }}"
+      text: >-
+        {{ "From: " & from & Char(10) & "Subject: " & subject & Char(10) & Char(10) &
+        Left(Coalesce(steps.email.text, snippet), 3000) }}
+      categories:
+        - name: needs_reply
+          description: A person wrote to me and is waiting for my answer, a decision, or something I must do
+        - name: bills
+          description: An invoice, a receipt, a payment, a bank or card statement, a subscription renewal or a refund
+        - name: newsletters
+          description: A newsletter, a marketing email, an offer, a sale or a digest sent to many people
+        - name: notifications
+          description: >-
+            An automatic message from an app or a service - a sign-in, a security alert, shipping, a reminder, a
+            calendar change
+        - name: personal
+          description: Friends or family writing about life, not work and not a purchase
+  # An email the model could not place is left as it was.
+  - where: '{{ steps.sort.category <> "other" }}'
+  - name: label
+    set:
+      name: >-
+        {{ Switch(steps.sort.category, "needs_reply", steps.settings.needs_reply, "bills", steps.settings.bills,
+        "newsletters", steps.settings.newsletters, "notifications", steps.settings.notifications,
+        steps.settings.personal) }}
+      archive: '{{ Or(steps.sort.category = "newsletters", steps.sort.category = "notifications") }}'
+  - name: labels
+    gmail: { action: find_labels, credential: gmail }
+    retry: { attempts: 3, wait: 10s }
+  - name: found
+    set:
+      id: "{{ Lookup(steps.labels, Lower(name) = Lower(steps.label.name), id) }}"
+  # The label is made the first time an email needs it.
+  - name: missing
+    if:
+      when: "{{ IsBlank(steps.found.id) }}"
+      then:
+        - name: made
+          gmail: { action: make_label, credential: gmail, name: "{{ steps.label.name }}" }
+  - name: filed
+    gmail:
+      action: change_labels
+      credential: gmail
+      message_id: "{{ id }}"
+      add: "{{ [If(IsBlank(steps.found.id), steps.made.id, steps.found.id)] }}"
+      remove: '{{ If(steps.label.archive, ["INBOX"], []) }}'
+    retry: { attempts: 3, wait: 10s }

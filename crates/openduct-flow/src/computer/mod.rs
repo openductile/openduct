@@ -735,8 +735,16 @@ pub(crate) async fn run(
     }
     match outcome {
         Ok(_) => Ok(result),
-        // What was done before it failed is in the log; the step's failure says how far it got.
-        Err(why) => Err(format!("{why} (after {} action(s) on {at})", session.done)),
+        // What was done before it failed is in the log and in the failed step's record; the step's failure says how
+        // far it got.
+        Err(why) => {
+            let mut did: Json = serde_json::from_str(&result.to_json()).unwrap_or(Json::Null);
+            if let Some(fields) = did.as_object_mut() {
+                fields.remove("text");
+            }
+            crate::agent::partial::keep(Some(did));
+            Err(format!("{why} (after {} action(s) on {at})", session.done))
+        }
     }
 }
 
@@ -747,6 +755,8 @@ async fn converse(
     talk: &mut Talk,
     credential: &crate::apps::Credential,
 ) -> Result<String, String> {
+    // Whether the model has used the computer tool at all - to look at the screen, if nothing else.
+    let mut used = false;
     loop {
         if session.desktops.tick(session.id, session.done) {
             return Err("a person stopped this session".to_owned());
@@ -784,8 +794,19 @@ async fn converse(
             ));
         }
         if turn.calls.is_empty() {
+            // Words alone, from a model that never looked: it did not do the task, whatever it says. A model with
+            // no computer tool of its own answers so - it is not one for this step.
+            if !used {
+                let said: String = turn.text.chars().take(300).collect();
+                return Err(format!(
+                    "the model answered in words without once looking at the desktop or acting on it: a computer \
+                     step takes a model that uses the computer tool it is offered - check the model, and the step's \
+                     `tool`. It said: {said}"
+                ));
+            }
             return Ok(turn.text);
         }
+        used = true;
         let mut outcomes = Vec::with_capacity(turn.calls.len());
         let count = turn.calls.len();
         let mut failed = false;

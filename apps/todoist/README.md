@@ -12,12 +12,12 @@ ticked off copied to a spreadsheet - and the projects, sections and labels they 
 - **Sign in with Todoist** (`todoist_oauth`): each person connects their own account. It asks to read, change and
   delete tasks, projects, labels and comments (`data:read_write,data:delete`).
 
-### Registering this installation with Todoist (once, by its admin, for Sign in with Todoist)
+### Your app at Todoist (made by whoever adds the credential, for Sign in with Todoist)
 
 1. In Todoist's [App Management Console](https://developer.todoist.com/appconsole.html), **Create a new app**, and
-   give it the OAuth redirect URL shown in OpenDuct under **Settings → App sign-ins**
-   (`https://<your studio>/oauth/callback`).
-2. Copy its **Client ID** and **Client secret** into **Settings → App sign-ins → Todoist**.
+   give it the OAuth redirect URL shown in the credential's form in OpenDuct (`https://<your studio>/oauth/callback`).
+2. In OpenDuct, add a Todoist credential with **Sign in with Todoist**, type its **Client ID** and **Client secret**,
+   and **Connect**.
 
 ## Actions
 

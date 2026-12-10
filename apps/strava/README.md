@@ -5,11 +5,11 @@ clubs, routes, segments and gear.
 
 ## Signing in
 
-- **Sign in with Strava** (`strava`): the athlete signs in at Strava. The install registers its own app once: at
+- **Sign in with Strava** (`strava`): the athlete signs in at Strava. Whoever adds the credential makes an app: at
   <https://www.strava.com/settings/api>, create an API application; set its **Authorization Callback Domain** to the
-  studio's host, and enter its Client ID and Client Secret under **Settings → App sign-ins** (the callback address
-  is `https://<your studio>/oauth/callback`). The app asks for `read`, `profile:read_all`, `activity:read_all` and
-  `activity:write` (Strava takes them as one value, separated by commas). Strava gives a new refresh token each
+  host of the callback address shown in the credential's form (`https://<your studio>/oauth/callback`), and type its
+  Client ID and Client Secret into the credential. The app asks for `read`, `profile:read_all`, `activity:read_all`
+  and `activity:write` (Strava takes them as one value, separated by commas). Strava gives a new refresh token each
   time; the new one is kept.
 
 ## Actions

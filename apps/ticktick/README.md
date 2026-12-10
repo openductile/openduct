@@ -12,11 +12,10 @@ only the API's facts are used here, in our own words.
 - **An API token** (a TickTick credential): in TickTick on the web, your avatar → **Settings → Account → API
   Token**; create one and copy it. Sent as `Authorization: Bearer ...`. It reaches the whole account: keep it to
   yourself, and revoke it there if it gets out.
-- **Sign in with TickTick** (OAuth 2.0): the install registers an app once at the
-  [TickTick Developer Center](https://developer.ticktick.com/manage), with the redirect
-  address shown under **Settings → App sign-ins** (`https://<your studio>/oauth/callback`), and enters the client ID
-  and client secret there. Each workspace then connects its own account; the permissions asked for are
-  `tasks:read` and `tasks:write`.
+- **Sign in with TickTick** (OAuth 2.0): whoever adds the credential registers an app at the
+  [TickTick Developer Center](https://developer.ticktick.com/manage), with the redirect address shown in the
+  credential's form (`https://<your studio>/oauth/callback`), types the client ID and client secret into the
+  credential, and presses **Connect**; the permissions asked for are `tasks:read` and `tasks:write`.
 
 TickTick calls a list a project. A list's id is in **List my lists**; `inbox` names the inbox.
 

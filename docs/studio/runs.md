@@ -43,10 +43,52 @@ started). The record still goes to CatchErr, to run again once the cause is fixe
 - Only a workflow of the same workspace, started by **When one fails** with no workflow named, can be chosen; the
   studio refuses anything else when the workflow is saved.
 - A failed run is sent on as it is kept, before its place is committed: a crash repeats it rather than lose it. If
-  the workflow it goes to is off, the failures wait for it.
+  the workflow it goes to is a draft, the failures wait for it.
 - A workflow that looks after failures and fails itself can send its own on; such a chain stops after 3.
 - **When one fails** with a workflow named (*One workflow's*) still runs for every record that one workflow sets
   aside, without that workflow saying so.
+
+## A run cut short, and Run again
+
+A run keeps a journal of its steps as it goes: each step's record, as its history will show it, written to the
+cluster as the step ends. When a run is cut short - its node lost, the program stopped mid-run - it runs again on
+whichever node takes its workflow up, and goes on from the step that was going: the steps that had ended are taken
+from the journal as they were (their results, tries and time), not done again.
+
+**What is repeated, and what is not.**
+
+- A step that had ended is not repeated: a request it sent, a message, a row written, a model asked.
+- The step that was going when the run was cut short is run again. It may already have acted - a request sent
+  whose answer never came back - so it can act twice. To let a service see the repeat for what it is, an `http` step
+  that sends a `POST` or a `PATCH`, and an app's action, carry an `Idempotency-Key` header: the same each time that
+  step of that run is tried (its tries under `retry`, a run cut short, Run again from its failed step), and a new one
+  for each step, each loop item and each run. A service that takes such a key does the request once and gives the
+  same answer again. A step that names its own `Idempotency-Key` header keeps it; `idempotency_key: false` sends none.
+  A list read page after page, and a `GET`, carry none.
+- Steps that only work something out (`set`, `if`, `switch`, `list`, ...) are written with the next step that acts
+  outside: a crash can repeat those since the last one that did, which changes nothing outside.
+- A run that waits (a form, an approval) keeps its steps with its wait, as before; a step that waits is not asked
+  again once answered.
+
+**A workflow changed in between.** Each step's record carries a fingerprint of its settings. At the first step that
+is not what the run had done - added, taken away, moved, or with settings changed - the rest of the journal is set
+aside, and that step and every one after it run again. (A run that waits is stricter: one whose workflow changed
+while it waited fails, saying so, as before.)
+
+**Run again.** In a workflow's **CatchErr**, *Run all N again* (N, the records held) runs each record again from the step its run failed at:
+the steps that had ended before it are taken from the run's history, as above, and the step that failed carries the
+same key as when it failed. A service that keeps the answer it gave to a key gives the same answer again: to send
+every request anew, use *Run all N again from the start* (in the API, `POST /api/workflows/<id>/failed/run` with
+`{"from": "start"}`), which runs every step again with new keys. A run runs from its first step anyway when its
+history kept no values (`keep_runs` with `steps`), when its steps are more than a journal holds (8 MB), and when it
+had begun undoing its steps ([undo](flow-control.md#undo-what-was-done-undo)); a workflow a `run_workflow` step ran
+runs again from its first step.
+
+**Limits.** A run's journal holds at most 8 MB of step records; past it, its later steps are not kept, and a crash
+repeats them. Once a run is in its history its journal is taken away (within a second or so); a journal is kept 24
+hours at most. A journal that cannot be read whole - a gap, two nodes writing it - is not used: the run starts from
+its first step, as it did before journals. In Keep nothing, each journal record is sealed with the studio's key and
+bound to its run ([keep nothing](keep-nothing.md)).
 
 ## A run's own data: Save with the run
 
@@ -82,7 +124,7 @@ keep_runs:
   most: 1000          # the newest runs kept: 10 to 1,000,000
   successful: steps   # all (the whole run) or steps (only its steps)
   failed: all
-  by_hand: steps      # runs started by hand: the Run button, Run for real
+  by_hand: steps      # runs started by hand: POST .../run on a live workflow
 ```
 
 - **Only its steps** (`steps`): the run keeps how it ended, the step it ended at, how long it took, the data it saved
@@ -116,3 +158,8 @@ everything it does: it runs the sample input, not a real record.
 (`90s`, `5m`, `1h`, or a number of minutes; at most 8 hours). Each run that ends well (not one that fails or stops at
 a filter) counts it, as the workflow said when it ran. The dashboard shows the total for the period chosen - for the
 workspace, and for each workflow in its table - and the overview across a person's workspaces.
+
+## What a run was for
+
+A run that ended well says the steps ran, not that the work was done. A workflow's `goal` says what each run should
+achieve, with a number, and each run records whether it was met: see [a goal with a number](goals.md).

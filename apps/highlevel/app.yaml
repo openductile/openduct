@@ -34,6 +34,9 @@ sign_in:
         - calendars.readonly
         - calendars/events.readonly
         - calendars/events.write
+        - locations.readonly
+        - phonenumbers.read
+        - workflows.readonly
     headers: { Authorization: "Bearer {{ credential.access_token }}" }
 default_action: create_contact
 error: >-
@@ -210,8 +213,7 @@ actions:
     label: Search contacts
     description: >-
       Contacts by HighLevel's advanced search: a body of locationId, query, filters, sort, page and pageLimit, as its
-      search documentation writes them.
-    write: true
+      search documentation writes them. It reads only: nothing is changed.
     method: POST
     path: "/contacts/search"
     inputs:
@@ -236,6 +238,29 @@ actions:
       number: "{{ input.number }}"
       email: "{{ input.email }}"
     headers: { Version: "2021-07-28" }
+  list_contacts_with_tag:
+    label: List contacts with a tag
+    description: >-
+      Every contact who has the tag, with their phone, email, time zone and whether they asked for no messages (every
+      page; it reads only). The way a list for a campaign or a follow-up is usually kept in HighLevel.
+    method: POST
+    path: "/contacts/search"
+    inputs:
+      - { name: tag, label: The tag, required: true }
+      - { name: location_id, label: The sub-account's id (the credential's when empty), required: false }
+    headers: { Version: "2021-07-28" }
+    send:
+      locationId: >-
+        {{ If(And(Not(IsMissing(input.location_id)), (input.location_id <> Blank())), input.location_id, If(Not(IsMissing(credential.location_id)), credential.location_id, Blank())) }}
+      pageLimit: 500
+      filters: '{{ [{ field: "tags", operator: "eq", value: input.tag }] }}'
+    items: value.contacts
+    page_in: body
+    next: >-
+      !has(value.contacts) || size(value.contacts) < 500 ? null : {'searchAfter': value.contacts[size(value.contacts) -
+      1].searchAfter}
+    max_pages: 20
+    output: { id: text, firstName: text, lastName: text, contactName: text, email: text, phone: text, tags: list, dnd: boolean, dndSettings: record, timezone: text, state: text, country: text, assignedTo: text, dateAdded: text, lastActivity: text }
   add_tags:
     label: Tag a contact
     description: The tags are added to those the contact has.
@@ -518,7 +543,8 @@ actions:
   search_conversations:
     label: Search conversations
     description: >-
-      The sub-account's conversations, by contact, words, who they are assigned to or whether they are read.
+      The sub-account's conversations, by contact, words, who they are assigned to, whether they are read, and who
+      wrote last - the lead (inbound: waiting for an answer) or the business (outbound).
     method: GET
     path: "/conversations/search"
     inputs:
@@ -526,6 +552,10 @@ actions:
       - { name: query, label: Words to look for }
       - { name: status, label: "Only these: all, read, unread or starred" }
       - { name: assigned_to, label: "Only assigned to these users (ids, with commas)" }
+      - { name: last_message_direction, label: "Only those whose last message was inbound (from them) or outbound" }
+      - { name: last_message_type, label: "Only those whose last message was of this kind: TYPE_SMS, TYPE_EMAIL ..." }
+      - { name: last_message_action, label: "Only those whose last message was automated or manual" }
+      - { name: sort_by, label: "Ordered by last_message_date (the default) or last_manual_message_date" }
       - { name: sort, label: "Order: asc or desc" }
       - { name: limit, label: At most this many (20 when empty), kind: number }
       - { name: location_id, label: The sub-account's id (the credential's when empty), required: false }
@@ -535,6 +565,10 @@ actions:
       contactId: "{{ input.contact_id }}"
       assignedTo: "{{ input.assigned_to }}"
       query: "{{ input.query }}"
+      lastMessageDirection: "{{ input.last_message_direction }}"
+      lastMessageType: "{{ input.last_message_type }}"
+      lastMessageAction: "{{ input.last_message_action }}"
+      sortBy: "{{ input.sort_by }}"
       sort: "{{ input.sort }}"
       limit: "{{ input.limit }}"
       status: "{{ input.status }}"
@@ -544,8 +578,10 @@ actions:
       id: text
       contactId: text
       locationId: text
+      assignedTo: text
       lastMessageBody: text
       lastMessageType: text
+      lastMessageDate: number
       type: text
       unreadCount: number
       fullName: text
@@ -584,6 +620,34 @@ actions:
       userId: text
       conversationProviderId: text
       chatWidgetId: text
+  export_messages:
+    label: List the sub-account's messages
+    description: >-
+      Every message of the sub-account between two times - texts, emails, calls and the rest, or one channel - with
+      whether it went out or came in, and its state (delivered, failed, undelivered, opt_out ...). Every page.
+    method: GET
+    path: "/conversations/messages/export"
+    inputs:
+      - { name: start_date, label: "From (ISO 8601, such as 2026-12-01T00:00:00Z)" }
+      - { name: end_date, label: To (ISO 8601) }
+      - { name: channel, label: "Only one channel: SMS, Email, Call, WhatsApp, Instagram or Facebook" }
+      - { name: contact_id, label: Only with this contact (their id) }
+      - { name: location_id, label: The sub-account's id (the credential's when empty), required: false }
+    query:
+      locationId: >-
+        {{ If(And(Not(IsMissing(input.location_id)), (input.location_id <> Blank())), input.location_id, If(Not(IsMissing(credential.location_id)), credential.location_id, Blank())) }}
+      startDate: "{{ input.start_date }}"
+      endDate: "{{ input.end_date }}"
+      channel: "{{ input.channel }}"
+      contactId: "{{ input.contact_id }}"
+      sortBy: createdAt
+      sortOrder: asc
+      limit: "500"
+    headers: { Version: "2021-04-15" }
+    items: "has(value.messages) ? value.messages : []"
+    next: "has(value.nextCursor) && value.nextCursor != null && value.nextCursor != '' ? {'cursor': value.nextCursor} : null"
+    max_pages: 40
+    output: { id: text, messageType: text, contactId: text, conversationId: text, dateAdded: text, direction: text, status: text, source: text, meta: record, userId: text }
   create_appointment:
     label: Book an appointment
     description: >-
@@ -767,3 +831,44 @@ actions:
       calendarCoverImage: text
       lookBusyConfig: record
       id: text
+  get_location:
+    label: Look up the sub-account
+    description: >-
+      The sub-account's own details - the business's name, address, website, phone and time zone, and its settings.
+    method: GET
+    path: >-
+      /locations/{{ If(And(Not(IsMissing(input.location_id)), (input.location_id <> Blank())), input.location_id, If(Not(IsMissing(credential.location_id)), credential.location_id, Blank())) }}
+    inputs:
+      - { name: location_id, label: The sub-account's id (the credential's when empty), required: false }
+    headers: { Version: "2021-07-28" }
+    result: value.location
+    output: { id: text, name: text, address: text, city: text, state: text, country: text, postalCode: text, website: text, timezone: text, phone: text, business: record, social: record, settings: record }
+  list_phone_numbers:
+    label: List the sub-account's phone numbers
+    description: >-
+      The numbers the sub-account texts and calls from: each one's kind (local, toll-free, mobile), whether it can
+      send texts, and where it came from. Their texting registration is not given by HighLevel's API.
+    method: GET
+    path: >-
+      /phone-system/numbers/location/{{ If(And(Not(IsMissing(input.location_id)), (input.location_id <> Blank())), input.location_id, If(Not(IsMissing(credential.location_id)), credential.location_id, Blank())) }}
+    inputs:
+      - { name: location_id, label: The sub-account's id (the credential's when empty), required: false }
+    query: { pageSize: "100" }
+    headers: { Version: "2021-07-28" }
+    items: "has(value.numbers) ? value.numbers : []"
+    output: { phoneNumber: text, friendlyName: text, sid: text, countryCode: text, capabilities: record, type: text, isDefaultNumber: boolean, origin: text, dateAdded: text }
+  list_workflows:
+    label: List workflows
+    description: >-
+      The sub-account's workflows, each with its id, name and status (draft or published). HighLevel's API reads
+      them and starts one for a contact; it does not change what a workflow does.
+    method: GET
+    path: "/workflows/"
+    inputs:
+      - { name: location_id, label: The sub-account's id (the credential's when empty), required: false }
+    query:
+      locationId: >-
+        {{ If(And(Not(IsMissing(input.location_id)), (input.location_id <> Blank())), input.location_id, If(Not(IsMissing(credential.location_id)), credential.location_id, Blank())) }}
+    headers: { Version: "2021-07-28" }
+    items: "has(value.workflows) ? value.workflows : []"
+    output: { id: text, name: text, status: text, version: number, createdAt: text, updatedAt: text }

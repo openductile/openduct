@@ -12,10 +12,10 @@ help.lawmatics.com, read on 2026-12-04. Labels and descriptions are our own word
 ## Signing in
 
 - **Sign in with Lawmatics** (`lawmatics`). Lawmatics support (or the firm's account manager) first turns on
-  Developer Settings for the firm. Then, once, the installation's admin makes a Developer App at
-  <https://app.lawmatics.com/settings/developers> with OpenDuct's callback address
-  (`https://<your studio>/oauth/callback`) as its callback URL, and enters its client id and secret under
-  *Settings → App sign-ins*. Lawmatics has no scopes: the app reaches all of the firm's data. Its tokens do not run
+  Developer Settings for the firm. Then whoever adds the credential makes a Developer App at
+  <https://app.lawmatics.com/settings/developers> with the callback address shown in the credential's form
+  (`https://<your studio>/oauth/callback`) as its callback URL, and types its client id and secret into the
+  credential. Lawmatics has no scopes: the app reaches all of the firm's data. Its tokens do not run
   out; to cut one off, remove or reset the app in Lawmatics' settings.
 - **A webhook's signing secret** (`lawmatics_webhook`), for the `matter_event` trigger only: the `whsec_...` secret
   Lawmatics shows once when a webhook is made.

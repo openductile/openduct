@@ -5,17 +5,17 @@ through [Microsoft Graph](https://learn.microsoft.com/graph/api/resources/teams-
 posted; and a channel's incoming webhook. Teams has an app of its own, apart from Microsoft 365, so a workspace that
 only posts to Teams signs in with Teams' permissions alone.
 
-## Registering this installation with Microsoft (once, by its admin)
+## Your app at Microsoft (made by whoever adds the credential)
 
 1. In the [Microsoft Entra admin center](https://entra.microsoft.com), **Applications → App registrations → New
-   registration** (or the registration Microsoft 365 uses), with a **Web** redirect URI - the one shown in OpenDuct
-   under **Settings → App sign-ins** (`https://<your studio>/oauth/callback`). Teams' messages are work and school
+   registration** (or the one made for Microsoft 365), with a **Web** redirect URI - the one shown in the credential's
+   form in OpenDuct (`https://<your studio>/oauth/callback`). Teams' messages are work and school
    accounts' only.
 2. **API permissions → Add → Microsoft Graph → Delegated**: `offline_access`, `ChannelMessage.Send`,
    `ChatMessage.Send`, `ChannelMessage.Read.All` (an admin consents to it), `Chat.Read`, `Team.ReadBasic.All`,
    `Channel.ReadBasic.All`.
-3. **Certificates & secrets → New client secret**; copy the **Application (client) ID** and the secret's **Value**
-   into **Settings → App sign-ins → Microsoft Teams**.
+3. **Certificates & secrets → New client secret**; copy the **Application (client) ID** and the secret's **Value**:
+   the credential's form asks for them as its **Client ID** and **Client secret**.
 
 ## Connecting an account
 

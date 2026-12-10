@@ -66,9 +66,9 @@ or by e-mail - and wait for the answer: see [asking in a messenger](forms.md).
   at once that the bot is thinking - the workflow then answers with **Answer a slash command or a button**.
 - **Microsoft Teams** (signed in with Microsoft, or a channel's webhook), its own app: send to a channel or a chat,
   reply in a thread, post an Adaptive Card, list teams and channels, read a message. **A new message in a channel or
-  a chat** subscribes the workflow's address with Microsoft Graph as it is turned on, answers Graph's check, checks
+  a chat** subscribes the workflow's address with Microsoft Graph as it is made live, answers Graph's check, checks
   each notification's secret, renews the subscription every 20 minutes (once in a cluster) and deletes it as the
-  workflow is turned off.
+  workflow is made a draft.
 - **Slack**: send (Block Kit too), reply in a thread, update, delete, react, upload a file (a run's, or text), open a
   direct message, list channels, find a person by email, schedule a message; a channel's messages polled, or as they
   come through the Events API.

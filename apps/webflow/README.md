@@ -13,11 +13,11 @@ describes them. The vendor's API reference: <https://developers.webflow.com/data
 - **A site token** (`webflow`): in Webflow, the site's **Site settings → Apps & integrations → API access →
   Generate API token**, with read and write access to Sites, Pages, CMS, Forms and Ecommerce as the actions need.
   One token reaches one site.
-- **Sign in with Webflow** (`webflow_oauth`): a person signs in at Webflow and picks the sites. The installation
-  registers its own app once: in a Webflow workspace, **Apps & integrations → Develop → Create an app**, with a Data
-  Client, the redirect URI shown under **Settings → App sign-ins** (`https://<your studio>/oauth/callback`), and the
-  scopes `sites:read sites:write pages:read cms:read cms:write forms:read ecommerce:read ecommerce:write`. Its client
-  ID and secret go in **Settings → App sign-ins → Webflow**.
+- **Sign in with Webflow** (`webflow_oauth`): a person signs in at Webflow and picks the sites. Whoever adds the
+  credential makes an app: in a Webflow workspace, **Apps & integrations → Develop → Create an app**, with a Data
+  Client, the redirect URI shown in the credential's form (`https://<your studio>/oauth/callback`), and the scopes
+  `sites:read sites:write pages:read cms:read cms:write forms:read ecommerce:read ecommerce:write`. Its client ID and
+  secret go into the credential.
 
 ## Actions
 
@@ -52,7 +52,7 @@ sealed, for the workflow.
 
 ## Not done
 
-- With **Sign in with Webflow**, Webflow signs webhooks with the installation's OAuth client secret rather than a
+- With **Sign in with Webflow**, Webflow signs webhooks with the credential's OAuth client secret rather than a
   secret of the webhook's own; the triggers do not yet take that secret, so use them with a site token.
 - Webhooks added in Webflow's own pages carry no signature, so they cannot start a workflow: let the trigger add its
   own.

@@ -26,6 +26,9 @@ use openduct_flow::{
 };
 use serde_json::{Value as Json, json};
 
+/// A request to another agent: its headers and body.
+type Sent = (Vec<(String, String)>, Json);
+
 type Pending<'a> = Pin<Box<dyn Future<Output = Result<Value, String>> + Send + 'a>>;
 
 /// Effects with a scripted model: each request to it answered by the next answer given, in order.
@@ -38,6 +41,10 @@ struct Scripted {
     /// Every other request: its method, address and body.
     called: Mutex<Vec<(String, String, Json)>>,
     memory: Mutex<HashMap<String, Value>>,
+    /// Every text a model was asked to make a vector of.
+    embedded: Mutex<Vec<Json>>,
+    /// Every request to another agent over A2A: its headers and body.
+    a2a: Mutex<Vec<Sent>>,
     /// How long a tool's HTTP call takes.
     slow: Option<Duration>,
 }
@@ -75,6 +82,52 @@ impl Effects for Scripted {
                 };
                 return Ok(Value::from_json(
                     &json!({ "status": status, "headers": {}, "body": body }),
+                ));
+            }
+            // Another agent over A2A: a task under way, then done when it is looked at.
+            if r.url.starts_with("https://agents.example.com/") {
+                self.a2a.lock().unwrap().push((r.headers.clone(), body.clone()));
+                let task = |state: &str| json!({ "id": "task-1", "contextId": "ctx-1", "status": { "state": state } });
+                let result = match body["method"].as_str() {
+                    Some("SendMessage") => json!({ "task": task("TASK_STATE_WORKING") }),
+                    Some("GetTask") => {
+                        let mut done = task("TASK_STATE_COMPLETED");
+                        done["artifacts"] =
+                            json!([{ "artifactId": "a-1", "parts": [{ "text": "Refund for A-1 sent." }] }]);
+                        done
+                    }
+                    _ => {
+                        let body = json!({ "jsonrpc": "2.0", "id": body["id"], "error": { "code": -32601, "message": "no such method" } });
+                        return Ok(Value::from_json(
+                            &json!({ "status": 200, "headers": {}, "body": body }),
+                        ));
+                    }
+                };
+                let body = json!({ "jsonrpc": "2.0", "id": body["id"], "result": result });
+                return Ok(Value::from_json(
+                    &json!({ "status": 200, "headers": {}, "body": body }),
+                ));
+            }
+            // A vector for each text: which of a few words it holds.
+            if r.url.ends_with("/embeddings") {
+                let texts = body["input"].as_array().cloned().unwrap_or_default();
+                self.embedded.lock().unwrap().extend(texts.iter().cloned());
+                let data: Vec<Json> = texts
+                    .iter()
+                    .enumerate()
+                    .map(|(i, t)| {
+                        let t = t.as_str().unwrap_or_default().to_lowercase();
+                        let vector: Vec<f64> = ["refund", "parcel", "password", "invoice"]
+                            .iter()
+                            .map(|w| if t.contains(w) { 1.0 } else { 0.0 })
+                            .chain([0.1])
+                            .collect();
+                        json!({ "object": "embedding", "index": i, "embedding": vector })
+                    })
+                    .collect();
+                let body = json!({ "object": "list", "data": data, "model": "embed-1", "usage": { "prompt_tokens": 3, "total_tokens": 3 } });
+                return Ok(Value::from_json(
+                    &json!({ "status": 200, "headers": {}, "body": body }),
                 ));
             }
             self.called
@@ -339,7 +392,14 @@ fn the_messages_shape_carries_the_same_conversation() {
     assert_eq!(r["usage"]["total_tokens"], 94);
     assert_eq!(r["metrics"]["api"], "messages");
     let asked = effects.asked();
-    assert!(asked[0]["system"].as_str().unwrap().starts_with("You help"));
+    // Marked for the service's cache: one text block.
+    assert!(
+        asked[0]["system"][0]["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("You help")
+    );
+    assert_eq!(asked[0]["system"][0]["cache_control"]["type"], "ephemeral");
     assert_eq!(asked[0]["tools"][0]["input_schema"]["required"][0], "id");
     let turns = asked[1]["messages"].as_array().unwrap();
     assert_eq!(turns[1]["content"][1]["type"], "tool_use");
@@ -621,6 +681,148 @@ fn memory_keeps_the_last_turns_of_each_conversation_and_forgets_when_told() {
     assert_eq!(after["transcript"][0]["remembered"], true);
 }
 
+const BY_MEANING: &str = r#"
+name: Chat
+steps:
+  - name: chat
+    agent:
+      credential: model
+      input: "{{ value.text }}"
+      memory:
+        key: "{{ value.chat }}"
+        window: 1
+        by_meaning: { embed_with: model, embedding_model: embed-1, top_k: 1, keep: 10 }
+"#;
+
+#[test]
+fn memory_looked_through_by_meaning_gives_back_the_older_turn_nearest_the_message_beside_the_last() {
+    let effects = Scripted::new((1..=5).map(|n| says(&format!("answer {n}"))).collect());
+    let say = |chat: u32, text: &str| {
+        let record = go(BY_MEANING, json!({ "chat": chat, "text": text }), &effects);
+        assert_eq!(record.outcome, Outcome::Done, "{:?}", record.outcome);
+        result(&record, "chat")
+    };
+    say(7, "I want a refund for my order");
+    say(7, "Where is my parcel?");
+    say(7, "Please reset my password");
+    let fourth = say(7, "Is my refund done?");
+    let sent: Vec<String> = effects.asked()[3]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["content"].as_str().unwrap().to_owned())
+        .collect();
+    // The older turn nearest the message - the refund, not the parcel - then the last turn, then the message.
+    assert_eq!(
+        sent,
+        [
+            "I want a refund for my order",
+            "answer 1",
+            "Please reset my password",
+            "answer 3",
+            "Is my refund done?"
+        ]
+    );
+    assert_eq!(fourth["memory"]["by_meaning"]["looked_through"], 2);
+    assert_eq!(fourth["memory"]["by_meaning"]["given"], 1);
+    assert_eq!(fourth["memory"]["recalled"], 4);
+    // One vector a run, of its message; each turn kept with it, and none ever sent to the model.
+    assert_eq!(effects.embedded.lock().unwrap().len(), 4);
+    let kept: Json = serde_json::from_str(&effects.memory.lock().unwrap()["chat/chat/7"].to_json()).unwrap();
+    let meanings = kept
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|m| m.get("meaning").is_some())
+        .count();
+    assert_eq!(meanings, 4, "{kept}");
+    assert!(
+        effects
+            .asked()
+            .iter()
+            .all(|a| !a.to_string().contains("\"meaning\""))
+    );
+    // Another conversation finds nothing of this one's.
+    let other = say(8, "And my refund?");
+    assert_eq!(other["memory"]["recalled"], 0);
+    assert_eq!(effects.asked()[4]["messages"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn a_turn_the_memory_step_adds_is_kept_with_its_meaning_and_found_by_it() {
+    // A turn added by a memory step, and the agent not run: the run ends before it.
+    let note = BY_MEANING.replace(
+        "steps:\n",
+        "steps:\n  - name: note\n    memory: { agent: chat, add: { message: \"{{ value.note }}\", answer: Noted. } }\n  \
+         - name: noted\n    where: \"value.text != 'note'\"\n",
+    );
+    let effects = Scripted::new(vec![says("answer 1"), says("answer 2")]);
+    let record = go(
+        &note,
+        json!({ "chat": 3, "text": "note", "note": "The refund for order 5 was sent" }),
+        &effects,
+    );
+    assert!(
+        matches!(record.outcome, Outcome::Skipped { .. }),
+        "{:?}",
+        record.outcome
+    );
+    assert!(effects.asked().is_empty(), "the agent did not run");
+    for text in ["Where is my parcel?", "Was my refund sent?"] {
+        let record = go(BY_MEANING, json!({ "chat": 3, "text": text }), &effects);
+        assert_eq!(record.outcome, Outcome::Done, "{:?}", record.outcome);
+    }
+    let sent: Vec<String> = effects.asked()[1]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["content"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(
+        sent,
+        [
+            "The refund for order 5 was sent",
+            "Noted.",
+            "Where is my parcel?",
+            "answer 1",
+            "Was my refund sent?"
+        ]
+    );
+}
+
+#[test]
+fn memory_is_kept_as_the_model_was_shown_it_unless_the_step_says_to_keep_it_as_said() {
+    for (masked, kept_as_said) in [("", false), ("        masked: false\n", true)] {
+        let effects = Scripted::new(vec![says("I will write to [email 1].")]);
+        let yaml = format!("{CHAT}{masked}");
+        let record = go(
+            &yaml,
+            json!({ "chat": 9, "text": "Write to mira@mail.example" }),
+            &effects,
+        );
+        assert_eq!(record.outcome, Outcome::Done, "{:?}", record.outcome);
+        let r = result(&record, "chat");
+        // The answer has the value put back, as before.
+        assert_eq!(r["text"], "I will write to mira@mail.example.");
+        let kept = effects.memory.lock().unwrap()["chat/chat/9"].to_json();
+        if kept_as_said {
+            assert!(kept.contains("Write to mira@mail.example"), "{kept}");
+            assert!(r["memory"].get("masked").is_none(), "{r}");
+        } else {
+            assert!(!kept.contains("mira@"), "{kept}");
+            assert!(
+                kept.contains("Write to [email 1]") && kept.contains("I will write to [email 1]."),
+                "{kept}"
+            );
+            assert_eq!(
+                r["memory"]["masked"],
+                json!({ "email": 1 }),
+                "how many, never which: {r}"
+            );
+        }
+    }
+}
+
 const CHAT_WITH_A_TOOL: &str = r#"
 name: Shop chat
 steps:
@@ -665,8 +867,12 @@ fn a_remembered_turn_comes_back_with_the_tools_it_called_and_what_they_gave() {
         ["system", "user", "assistant", "tool", "assistant", "user"]
     );
     assert_eq!(
-        sent[0]["content"], "You answer the shop's customers.",
-        "its instructions, and nothing added"
+        sent[0]["content"],
+        format!(
+            "You answer the shop's customers.\n\n{}",
+            openduct_flow::agent::outside::RULE
+        ),
+        "its instructions and the line on tool results, nothing of its memory"
     );
     assert_eq!(sent[2]["tool_calls"][0]["id"], "c1");
     assert_eq!(sent[2]["tool_calls"][0]["function"]["name"], "order_status");
@@ -954,4 +1160,343 @@ fn the_template_with_an_agent_reads_and_runs_on_its_sample_with_a_scripted_model
     assert_eq!(r["calls"][0]["result"]["body"]["status"], "shipped");
     // The message, each of its two calls with what the tool gave, and the answer.
     assert_eq!(r["memory"]["kept"], 6);
+}
+
+const DESK: &str = r#"
+name: Desk
+steps:
+  - name: desk
+    agent:
+      credential: model
+      input: "{{ value.text }}"
+      memory: { key: "{{ value.chat }}" }
+      tools:
+        - name: billing
+          description: Answers questions about invoices and refunds.
+          handoff: true
+          agent:
+            credential: model
+            instructions: You answer questions about invoices and refunds.
+"#;
+
+#[test]
+fn an_agent_hands_the_conversation_to_a_specialist_whose_answer_is_the_step_s() {
+    let effects = Scripted::new(vec![
+        says("Hello, how can I help?"),
+        calls(&[("c1", "billing", json!({}))]),
+        says("Your refund is on its way."),
+    ]);
+    let say = |text: &str| {
+        let record = go(DESK, json!({ "chat": 4, "text": text }), &effects);
+        assert_eq!(record.outcome, Outcome::Done, "{:?}", record.outcome);
+        result(&record, "desk")
+    };
+    say("hi");
+    let handed = say("Where is the refund for my invoice?");
+    assert_eq!(handed["text"], "Your refund is on its way.");
+    assert_eq!(handed["handed_to"], "billing");
+    assert_eq!(handed["calls"][0]["handoff"], true);
+    // Three requests: the desk's two turns, then the specialist's one - the desk asked nothing after handing on.
+    let asked = effects.asked();
+    assert_eq!(asked.len(), 3);
+    let sent: Vec<(String, String)> = asked[2]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| {
+            (
+                m["role"].as_str().unwrap().to_owned(),
+                m["content"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect();
+    // The specialist goes on with the conversation: its own instructions, the turns before, the person's message.
+    assert_eq!(
+        sent,
+        [
+            (
+                "system".to_owned(),
+                "You answer questions about invoices and refunds.".to_owned()
+            ),
+            ("user".to_owned(), "hi".to_owned()),
+            ("assistant".to_owned(), "Hello, how can I help?".to_owned()),
+            (
+                "user".to_owned(),
+                "Where is the refund for my invoice?".to_owned()
+            ),
+        ]
+    );
+    // The turn is remembered with the specialist's answer.
+    let kept: Json = serde_json::from_str(&effects.memory.lock().unwrap()["desk/desk/4"].to_json()).unwrap();
+    assert_eq!(
+        kept.as_array().unwrap().last().unwrap()["content"],
+        "Your refund is on its way."
+    );
+    // Only an agent's tool is handed the conversation.
+    let refused = Workflow::parse(&DESK.replace(
+        "          agent:\n            credential: model\n            instructions: You answer questions about invoices and refunds.\n",
+        "          http: { url: 'https://shop.example.com/billing' }\n",
+    ))
+    .unwrap_err();
+    assert!(refused.contains("handoff: only an agent's tool"), "{refused}");
+}
+
+const ASKS_AN_AGENT: &str = r#"
+name: Refunds
+steps:
+  - name: desk
+    agent:
+      credential: model
+      input: "{{ value.text }}"
+      tools:
+        - name: billing_agent
+          description: Another team's agent, which sends refunds.
+          a2a_agent: { url: "https://agents.example.com/a2a/billing", credential: agent-token }
+"#;
+
+#[test]
+fn an_agent_asks_another_over_a2a_and_follows_its_task_until_it_is_done() {
+    let effects = Scripted::new(vec![
+        calls(&[("c1", "billing_agent", json!({ "message": "Refund order A-1" }))]),
+        says("The refund for A-1 is sent."),
+    ]);
+    let record = go(ASKS_AN_AGENT, json!({ "text": "Refund A-1 please" }), &effects);
+    assert_eq!(record.outcome, Outcome::Done, "{:?}", record.outcome);
+    let r = result(&record, "desk");
+    assert_eq!(r["calls"][0]["result"]["state"], "completed");
+    assert_eq!(r["calls"][0]["result"]["text"], "Refund for A-1 sent.");
+    let a2a = effects.a2a.lock().unwrap().clone();
+    let (headers, sent) = &a2a[0];
+    assert!(
+        headers.contains(&("a2a-version".to_owned(), "1.0".to_owned())),
+        "{headers:?}"
+    );
+    assert!(
+        headers.iter().any(|(k, _)| k == "authorization"),
+        "signed in with its credential"
+    );
+    assert_eq!(sent["method"], "SendMessage");
+    assert_eq!(sent["params"]["message"]["role"], "ROLE_USER");
+    assert_eq!(
+        sent["params"]["message"]["parts"],
+        json!([{ "text": "Refund order A-1" }])
+    );
+    assert_eq!(a2a[1].1["method"], "GetTask");
+    assert_eq!(a2a[1].1["params"]["id"], "task-1");
+    // What it answered is read by the model as data from outside.
+    let told = effects.asked()[1].to_string();
+    assert!(told.contains("Refund for A-1 sent."), "{told}");
+    // A call `approve` names is made only once a person says yes: here nobody can be asked, so nothing is sent.
+    let gated = ASKS_AN_AGENT.replace("      tools:\n", "      approve: [billing_agent]\n      tools:\n");
+    let effects = Scripted::new(vec![
+        calls(&[("c1", "billing_agent", json!({ "message": "Refund order A-1" }))]),
+        says("I could not reach the billing team."),
+    ]);
+    let record = go(&gated, json!({ "text": "Refund A-1 please" }), &effects);
+    assert_eq!(record.outcome, Outcome::Done, "{:?}", record.outcome);
+    assert!(result(&record, "desk")["calls"][0]["error"].is_string());
+    assert!(
+        effects.a2a.lock().unwrap().is_empty(),
+        "nothing went to the other agent"
+    );
+    // Nor is it offered when `allow` leaves it out.
+    let unlisted = ASKS_AN_AGENT.replace("      tools:\n", "      allow: []\n      tools:\n");
+    let effects = Scripted::new(vec![says("I have no tools.")]);
+    go(&unlisted, json!({ "text": "Refund A-1 please" }), &effects);
+    assert!(
+        effects.asked()[0]
+            .get("tools")
+            .is_none_or(|t| t.as_array().is_some_and(Vec::is_empty))
+    );
+}
+
+/// The shop's helper, planning first: `plan` as given.
+fn planning(plan: &str, allow: Option<&str>) -> String {
+    let mut workflow = SHOP.replace("      tools:\n", &format!("      plan: {plan}\n      tools:\n"));
+    if let Some(allow) = allow {
+        workflow = workflow.replace("      tools:\n", &format!("      allow: {allow}\n      tools:\n"));
+    }
+    workflow
+}
+
+/// The texts of a request's messages that answer a tool call.
+fn tool_answers(request: &Json) -> Vec<String> {
+    request["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|m| m["role"] == "tool")
+        .map(|m| m["content"].as_str().unwrap_or_default().to_owned())
+        .collect()
+}
+
+#[test]
+fn an_agent_that_plans_first_has_its_calls_made_in_order_without_it_then_answers_from_them() {
+    let effects = Scripted::new(vec![
+        calls(&[
+            ("c1", "order_status", json!({ "id": "A-1" })),
+            ("c2", "add", json!({ "a": 2, "b": 3 })),
+        ]),
+        says("A-1 has shipped, and 2 + 3 is 5."),
+    ]);
+    let record = go(
+        &planning("true", None),
+        json!({ "text": "Where is A-1, and 2 + 3?" }),
+        &effects,
+    );
+    assert_eq!(record.outcome, Outcome::Done, "{:?}", record.outcome);
+    let r = result(&record, "helper");
+    assert_eq!(r["text"], "A-1 has shipped, and 2 + 3 is 5.");
+    // The plan is the first turn's calls, made in its order; the model is asked once more, to answer, and may call
+    // nothing then.
+    assert_eq!(r["turns"][0]["plan"], json!(["order_status", "add"]));
+    assert_eq!(r["turns"].as_array().unwrap().len(), 2);
+    let made: Vec<&str> = r["calls"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["tool"].as_str().unwrap())
+        .collect();
+    assert_eq!(made, ["order_status", "add"]);
+    let asked = effects.asked();
+    assert!(
+        asked[0]["messages"][0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("You work by plan")
+    );
+    assert!(
+        asked[0].get("tool_choice").is_none(),
+        "the plan's turn may call tools"
+    );
+    assert_eq!(asked[1]["tool_choice"], "none", "the answer's turn may not");
+    assert_eq!(tool_answers(&asked[1]).len(), 2);
+}
+
+#[test]
+fn a_plan_s_call_that_fails_stops_the_calls_after_it_and_a_new_plan_is_made_as_many_times_as_it_may() {
+    // A call `allow` does not let run fails: the call after it is not made, and the model makes a new plan.
+    let effects = Scripted::new(vec![
+        calls(&[
+            ("c1", "refund", json!({ "order": "A-1", "amount": 5 })),
+            ("c2", "order_status", json!({ "id": "A-1" })),
+        ]),
+        calls(&[("c3", "order_status", json!({ "id": "A-1" }))]),
+        says("A-1 has shipped; I may not refund it."),
+    ]);
+    let workflow = planning("{ max_steps: 4, replans: 1 }", Some("[order_status, add]"));
+    let record = go(
+        &workflow,
+        json!({ "text": "Refund A-1, then tell me where it is." }),
+        &effects,
+    );
+    assert_eq!(record.outcome, Outcome::Done, "{:?}", record.outcome);
+    let r = result(&record, "helper");
+    assert_eq!(r["turns"][0]["plan"], json!(["refund", "order_status"]));
+    assert_eq!(r["turns"][1]["plan"], json!(["order_status"]));
+    assert_eq!(r["metrics"]["tool_calls"], 1, "only the new plan's call ran");
+    let asked = effects.asked();
+    let answers = tool_answers(&asked[1]);
+    assert!(
+        answers[0].contains("you may use: the tools are order_status, add"),
+        "{answers:?}"
+    );
+    assert_eq!(answers[1], "not made: the plan's call of refund failed before it");
+    let last = asked[1]["messages"].as_array().unwrap().last().unwrap().clone();
+    assert!(
+        last["content"]
+            .as_str()
+            .unwrap()
+            .contains("Make a new plan for what is left"),
+        "{last}"
+    );
+
+    // With no new plan left to make, the step fails, saying which call failed.
+    let effects = Scripted::new(vec![calls(&[
+        ("c1", "refund", json!({ "order": "A-1", "amount": 5 })),
+        ("c2", "order_status", json!({ "id": "A-1" })),
+    ])]);
+    let workflow = planning("{ replans: 0 }", Some("[order_status, add]"));
+    let record = go(&workflow, json!({ "text": "Refund A-1." }), &effects);
+    let Outcome::Failed { error, .. } = &record.outcome else {
+        panic!("{:?}", record.outcome)
+    };
+    assert!(
+        error.contains("the plan's call of refund failed, and the agent may make no new plan: it made 1 (plan.replans: 0)"),
+        "{error}"
+    );
+    assert_eq!(effects.asked().len(), 1);
+}
+
+#[test]
+fn a_plan_of_more_calls_than_it_may_hold_makes_none_and_a_tool_a_person_approves_is_asked_as_ever() {
+    let effects = Scripted::new(vec![
+        calls(&[
+            ("c1", "order_status", json!({ "id": "A-1" })),
+            ("c2", "order_status", json!({ "id": "A-2" })),
+        ]),
+        calls(&[("c3", "order_status", json!({ "id": "A-1" }))]),
+        says("A-1 has shipped."),
+    ]);
+    let record = go(
+        &planning("{ max_steps: 1 }", None),
+        json!({ "text": "Where are A-1 and A-2?" }),
+        &effects,
+    );
+    assert_eq!(record.outcome, Outcome::Done, "{:?}", record.outcome);
+    let r = result(&record, "helper");
+    assert_eq!(r["metrics"]["tool_calls"], 1, "the long plan made nothing");
+    let answers = tool_answers(&effects.asked()[1]);
+    assert_eq!(answers.len(), 2);
+    assert!(
+        answers
+            .iter()
+            .all(|a| a == "not made: the plan holds 2 calls, and a plan holds at most 1"),
+        "{answers:?}"
+    );
+
+    // A planned call of a tool `approve` names waits for a person's yes as any call of it: here nobody can be asked,
+    // so it is not made, which fails the plan.
+    let workflow =
+        planning("{ replans: 0 }", None).replace("      tools:\n", "      approve: [refund]\n      tools:\n");
+    let effects = Scripted::new(vec![calls(&[(
+        "c1",
+        "refund",
+        json!({ "order": "A-1", "amount": 5 }),
+    )])]);
+    let record = go(&workflow, json!({ "text": "Refund A-1." }), &effects);
+    let Outcome::Failed { error, .. } = &record.outcome else {
+        panic!("{:?}", record.outcome)
+    };
+    assert!(error.contains("the plan's call of refund failed"), "{error}");
+    assert_eq!(effects.asked().len(), 1, "no new plan, no answer");
+}
+
+#[test]
+fn a_plan_is_read_with_its_limits_and_only_for_an_agent_with_tools() {
+    let read = |plan: &str| Workflow::parse(&planning(plan, None)).map(|_| ());
+    assert!(read("true").is_ok());
+    assert!(read("{ max_steps: 20, replans: 3 }").is_ok());
+    assert!(
+        read("{ max_steps: 21 }")
+            .unwrap_err()
+            .contains("plan.max_steps: a whole number, 1 to 20")
+    );
+    assert!(
+        read("{ replans: 4 }")
+            .unwrap_err()
+            .contains("plan.replans: a whole number, 0 to 3")
+    );
+    assert!(
+        read("{ steps: 3 }")
+            .unwrap_err()
+            .contains("plan.steps: not a setting of a plan")
+    );
+    let no_tools =
+        "name: n\nsteps:\n  - name: helper\n    agent: { credential: model, input: hi, plan: true }\n";
+    assert!(
+        Workflow::parse(no_tools)
+            .unwrap_err()
+            .contains("plan: the agent has no tools to make a plan of")
+    );
 }

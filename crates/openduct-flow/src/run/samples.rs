@@ -54,8 +54,13 @@ pub(super) fn noted(sample: Value, request: Value) -> Done {
 }
 
 /// An app's action: in a test run, its recorded example in place of what it would have sent.
-pub(super) async fn app(run: &Run<'_>, d: &Defined, env: &Env<'_>) -> Result<Done, String> {
-    let answer = super::defined::run(run.effects, &run.files, d, env).await?;
+pub(super) async fn app(
+    run: &Run<'_>,
+    d: &Defined,
+    env: &Env<'_>,
+    key: Option<String>,
+) -> Result<Done, String> {
+    let answer = super::defined::run_keyed(run.effects, &run.files, d, env, key.as_deref()).await?;
     if run.effects.samples()
         && let Some(request) = not_sent(&answer)
     {

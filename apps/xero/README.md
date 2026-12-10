@@ -2,11 +2,11 @@
 
 Contacts and invoices in [Xero](https://www.xero.com).
 
-## Registering this installation with Xero (once, by its admin)
+## Your app at Xero (made by whoever adds the credential)
 
 1. At [developer.xero.com](https://developer.xero.com/app/manage), **New app**: a **Web app**, with the redirect URI
-   shown in OpenDuct under **Settings → App sign-ins** (`https://<your studio>/oauth/callback`).
-2. Generate a client secret, and copy the **Client id** and **Client secret** into **Settings → App sign-ins → Xero**.
+   shown in the credential's form in OpenDuct (`https://<your studio>/oauth/callback`).
+2. Generate a client secret, and copy the **Client id** and **Client secret**: the credential's form asks for them.
 
 ## Connecting an organisation
 

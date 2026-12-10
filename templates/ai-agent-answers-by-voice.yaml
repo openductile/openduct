@@ -1,0 +1,76 @@
+format: 2
+name: An assistant you talk to, that answers aloud
+description: >-
+  A question spoken into a phone app, a kiosk or a page of your own is sent to this workflow's address as a recording
+  ({"recording": {"base64": "..."}}, a WebM recording as a browser makes one), and the answer comes back as speech.
+  Your AI credential's transcription model writes the recording out; an AI agent answers it, looking orders up through
+  your shop's API before it says anything about one; the same credential's speech model reads the answer aloud, and
+  the audio file is the webhook's answer. The recording and the answer's text go to your model service, as every
+  model step's do. Recordings up to about 8 MB. Needs: an AI credential called model whose service offers
+  transcription and speech, and an HTTP credential called shop.
+category: AI
+trigger:
+  # Left empty here: each workflow made from the template is given a token of its own, for the caller to send.
+  webhook: { token: "" }
+# What a test runs on: a request as an app sends it (the recording is a few made-up bytes here).
+sample:
+  recording:
+    base64: GkXfo59ChoEBQveBAQ==
+steps:
+  - where: '{{ Not(IsBlank(value.recording.base64)) }}'
+  - name: settings
+    set:
+      # Your service's models and voice: these are OpenAI's names as its pages gave them on 2026-12-04. It says
+      # gpt-4o-mini-tts shuts down on 2027-01-06 - put the speech model it names in its place here.
+      listen_model: '{{ "gpt-transcribe" }}'
+      speech_model: '{{ "gpt-4o-mini-tts" }}'
+      voice: '{{ "marin" }}'
+  - name: recording
+    convert:
+      format: base64
+      base64: "{{ value.recording.base64 }}"
+      name: question.webm
+      # A recording in another format (m4a, mp3, wav, ogg) is named and typed as it is: the service reads it by both.
+      type: audio/webm
+  - name: heard
+    transcribe:
+      credential: model
+      file: "{{ steps.recording }}"
+      model: "{{ steps.settings.listen_model }}"
+      prompt: Order ids look like A-1042.
+  - where: '{{ Len(TrimEnds(Coalesce(steps.heard.text, ""))) > 0 }}'
+  - name: assistant
+    agent:
+      credential: model
+      instructions: >-
+        You answer the customers of a small online shop, kindly and in at most three short sentences: your answer is
+        read aloud, so write it as it is said - no lists, links or tables. When a customer asks about an order, look it
+        up by its id before you answer, and never guess its status. If you cannot find the order, ask for its id.
+      input: "{{ steps.heard.text }}"
+      tools:
+        - name: order_status
+          description: An order's status, items and the day it was sent, by its id (as A-1042).
+          parameters:
+            type: object
+            properties:
+              id: { type: string, description: "The order's id, as A-1042" }
+            required: [id]
+          http:
+            credential: shop
+            url: "https://shop.example.com/api/orders/{{ args.id }}"
+      max_turns: 4
+      max_tool_calls: 3
+  - name: voice
+    speak:
+      credential: model
+      model: "{{ steps.settings.speech_model }}"
+      voice: "{{ steps.settings.voice }}"
+      text: "{{ steps.assistant.text }}"
+      instructions: Warm and unhurried.
+      format: mp3
+      name: answer
+  - name: reply
+    respond:
+      status: 200
+      file: "{{ steps.voice.file }}"
+      disposition: inline

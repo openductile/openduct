@@ -118,6 +118,21 @@ pub fn in_history(run: Json) -> Json {
     }
 }
 
+/// What a history that keeps no record values says in place of an error's words: what happened, from its kind
+/// ([`error_kind`]) - `answered 403`, `timed out`, `could not be reached`, `refused`, `stopped` or `failed`, fixed words
+/// and a status code - and that the words themselves are not kept.
+pub fn said_of(kind: &Json) -> String {
+    let what = match (kind["kind"].as_str(), kind["status"].as_u64()) {
+        (Some("answered"), Some(code)) => format!("answered {code}"),
+        (Some("timed out"), _) => "timed out".to_owned(),
+        (Some("unreachable"), _) => "could not be reached".to_owned(),
+        (Some("refused"), _) => "refused".to_owned(),
+        (Some("stopped"), _) => "stopped".to_owned(),
+        _ => "failed".to_owned(),
+    };
+    format!("{what}; its words are {NOT_KEPT}")
+}
+
 /// What a poll keeps of the error it failed with, to say a failure once until it changes: its first 500 characters,
 /// or in Keep nothing its kind (so a failure is said again only when its kind changes).
 pub fn failing(error: &str) -> String {
@@ -207,5 +222,23 @@ mod tests {
             "failed",
             "not a status code"
         );
+    }
+
+    #[test]
+    fn what_is_said_in_place_of_an_errors_words_is_its_kind_in_fixed_words() {
+        let said = |error: &str| said_of(&error_kind(error));
+        assert_eq!(
+            said("Gmail answered 403: Request had insufficient authentication scopes for a@x.example"),
+            "answered 403; its words are not kept: this installation keeps no record values"
+        );
+        assert!(said("timed out waiting for a@x.example").starts_with("timed out; "));
+        assert!(said("cannot reach crm.example: dns").starts_with("could not be reached; "));
+        assert!(said("refused: not allowed").starts_with("refused; "));
+        assert!(said("the run was stopped").starts_with("stopped; "));
+        assert!(said("Order A-1 has no customer").starts_with("failed; "));
+        for error in ["timed out waiting for a@x.example", "Order A-1 has no customer"] {
+            let text = said(error);
+            assert!(!text.contains("a@x.example") && !text.contains("A-1"), "{text}");
+        }
     }
 }

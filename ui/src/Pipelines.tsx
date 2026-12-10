@@ -9,6 +9,7 @@ import { useEffect, useState } from "react";
 import { api, type PipelineCheck, type PipelineSummary } from "./api";
 import { Sym } from "./Sym";
 import { Grow } from "./Grow";
+import { usePages } from "./Pager";
 
 function starter(name: string): string {
   return `name: ${name}
@@ -75,6 +76,7 @@ export function Pipelines(props: { canEdit: boolean }) {
     }
   };
   const current = list?.find((p) => p.id === chosen) ?? null;
+  const { rows: listed, pager } = usePages(list ?? []);
   return (
     <main className="page list-page pipelines-page">
       <h1 className="visually-hidden">Pipelines</h1>
@@ -86,6 +88,7 @@ export function Pipelines(props: { canEdit: boolean }) {
             New pipeline
           </button>
         )}
+        {pager}
       </div>
       {trouble && <p className="error banner">{trouble}</p>}
       {list && list.length === 0 && (
@@ -94,7 +97,7 @@ export function Pipelines(props: { canEdit: boolean }) {
       {list && list.length > 0 && (
         <div className="pipes">
           <ul className="pipe-list" aria-label="Pipelines">
-            {list.map((p) => {
+            {listed.map((p) => {
               const s = stateOf(p);
               return (
                 <li key={p.id}>
@@ -191,7 +194,7 @@ function Editor(props: { pipeline: PipelineSummary; canEdit: boolean; onChanged:
                 </button>
               </>
             ) : (
-              <button className="icon-only quiet" aria-label="Delete the pipeline" title="Delete the pipeline" onClick={() => setDeleting(true)}>
+              <button className="icon-only quiet danger-quiet" aria-label="Delete the pipeline" title="Delete the pipeline" onClick={() => setDeleting(true)}>
                 <Sym name="trash" />
               </button>
             )}
@@ -247,7 +250,6 @@ function Editor(props: { pipeline: PipelineSummary; canEdit: boolean; onChanged:
             <span>Try it</span>
             <span className="hint">one message per line, nothing sent</span>
             <button className="quiet" onClick={test}>
-              <Sym name="arrow" />
               Test
             </button>
           </div>

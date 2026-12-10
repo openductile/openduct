@@ -51,6 +51,19 @@ pub fn warnings(workflow: &Workflow, definition: &Json) -> Vec<Warning> {
     long(workflow, &mut out);
     shaping_runs(&workflow.steps, &mut out);
     unchecked_certificates(workflow, &mut out);
+    // Those the workflow says were looked at and set aside (`looked_at`: a kind, or a kind and its step as
+    // `kind:step`) are not said again.
+    let set_aside: Vec<&str> = definition
+        .get("looked_at")
+        .and_then(Json::as_array)
+        .map(|all| all.iter().filter_map(Json::as_str).collect())
+        .unwrap_or_default();
+    out.retain(|w| {
+        let own = w.step.as_ref().map(|step| format!("{}:{step}", w.code));
+        !set_aside
+            .iter()
+            .any(|a| *a == w.code || own.as_deref() == Some(*a))
+    });
     out
 }
 
@@ -123,6 +136,8 @@ fn reaches_outside(kind: &Kind) -> bool {
             | Kind::Mcp(_)
             | Kind::Retrieval(_)
             | Kind::Database(_)
+            | Kind::Mongo(_)
+            | Kind::Ldap(_)
             | Kind::Storage(_)
             | Kind::Web(_)
             | Kind::Mailbox(_)
@@ -134,12 +149,18 @@ fn reaches_outside(kind: &Kind) -> bool {
 fn each<'a>(steps: &'a [Step], f: &mut dyn FnMut(&'a Step)) {
     for step in steps {
         f(step);
+        each(&step.undo, f); // what undoes it
         match &step.kind {
             Kind::If { then, otherwise, .. } => {
                 each(then, f);
                 each(otherwise, f);
             }
             Kind::ForEach { steps, .. } => each(steps, f),
+            Kind::Parallel(_) | Kind::Repeat(_) => {
+                for held in step.kind.held() {
+                    each(held, f);
+                }
+            }
             Kind::Switch { cases, otherwise } => {
                 for case in cases {
                     each(&case.steps, f);
@@ -290,8 +311,16 @@ fn scan(value: &Json, field: Option<&str>, kinds: &mut Vec<&'static str>) {
         Json::Array(items) => items.iter().for_each(|v| scan(v, field, kinds)),
         Json::Object(fields) => {
             for (k, v) in fields {
+                // A browse tool's and a command's `secrets` name credentials' fields (`password: portal.password`,
+                // `API_TOKEN: billing-api.token`), which is how a secret is kept out of a step: what each is called
+                // says nothing. A key's own shape is still found.
+                if matches!(field, Some("browse" | "command")) && k == "secrets" {
+                    v.as_object()
+                        .into_iter()
+                        .flat_map(|named| named.values())
+                        .for_each(|named| scan(named, None, kinds));
                 // A credential is named, not written: `credential: my-account` is how it should be.
-                if k != "credential" && k != "name" {
+                } else if k != "credential" && k != "name" {
                     scan(v, Some(k), kinds);
                 }
             }
@@ -300,9 +329,17 @@ fn scan(value: &Json, field: Option<&str>, kinds: &mut Vec<&'static str>) {
     }
 }
 
-fn long(workflow: &Workflow, out: &mut Vec<Warning>) {
+/// How many steps a workflow has: those of its branches, cases and loops too - every step a run may take. What
+/// `openduct workflow check` says it has, and what [`LONG`] is counted against.
+#[must_use]
+pub fn step_count(workflow: &Workflow) -> usize {
     let mut count = 0;
     each(&workflow.steps, &mut |_| count += 1);
+    count
+}
+
+fn long(workflow: &Workflow, out: &mut Vec<Warning>) {
+    let count = step_count(workflow);
     if count > LONG {
         out.push(Warning {
             code: "long-workflow",
@@ -351,6 +388,11 @@ fn shaping_runs(steps: &[Step], out: &mut Vec<Warning>) {
                 shaping_runs(otherwise, out);
             }
             Kind::ForEach { steps, .. } => shaping_runs(steps, out),
+            Kind::Parallel(_) | Kind::Repeat(_) => {
+                for held in step.kind.held() {
+                    shaping_runs(held, out);
+                }
+            }
             Kind::Switch { cases, otherwise } => {
                 for case in cases {
                     shaping_runs(&case.steps, out);
@@ -534,6 +576,98 @@ steps:
     }
 
     #[test]
+    fn a_browse_tool_s_secrets_name_credentials_fields_and_are_not_keys_written_in() {
+        const RESEARCH: &str = "
+name: Research
+trigger: { webhook: { token: a-long-token-of-its-own } }
+steps:
+  - name: research
+    agent:
+      credential: model
+      input: \"{{ value.q }}\"
+      tools:
+        - name: portal
+          description: The supplier portal, in a browser.
+          browse:
+            start: https://portal.shop.test
+            hosts: [portal.shop.test]
+            secrets: { password: portal.password, api_key: supplier-portal.key }
+    retry: { attempts: 2 }
+";
+        // `password: portal.password` names the credential portal's field: it is how a secret is kept out of a step.
+        assert_eq!(look(RESEARCH), Vec::new());
+        // A key of a known shape written there is still a key written in.
+        let key = format!("sk-{}", "a1B2c3D4e5".repeat(4));
+        let written = RESEARCH.replace("portal.password", &format!("portal.{key}"));
+        let said = look(&written);
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert_eq!(
+            (said[0].code, said[0].step.as_deref()),
+            ("key-in-step", Some("research"))
+        );
+        // And a password written under that name anywhere else in the step is found as before.
+        let elsewhere = RESEARCH.replace(
+            "          browse:",
+            "          note: { password: Zx9Qw8Er7Ty6Ui5Op4As3 }\n          browse:",
+        );
+        let definition = crate::yaml_to_json(&elsewhere).unwrap();
+        let mut kinds = Vec::new();
+        scan(&definition["steps"][0], None, &mut kinds);
+        assert_eq!(kinds, ["a secret"]);
+    }
+
+    #[test]
+    fn a_command_s_secrets_name_credentials_fields_and_are_not_keys_written_in() {
+        const BACKUP: &str = "
+name: Backup
+trigger: { webhook: { token: a-long-token-of-its-own } }
+steps:
+  - name: dump
+    command:
+      program: pg_dump
+      secrets: { PASSWORD: warehouse-db.password, API_KEY: storage-bucket.api_key }
+  - name: helper
+    agent:
+      credential: model
+      input: \"{{ value.q }}\"
+      tools:
+        - name: restart
+          description: Restarts the service.
+          command:
+            program: svc
+            secrets: { password: service-admin.password }
+    retry: { attempts: 2 }
+";
+        // Each names a credential's field - what the variable is called says nothing - as a browse tool's do.
+        assert_eq!(look(BACKUP), Vec::new());
+        // A key of a known shape written there is still a key written in, in a step and in a tool.
+        let key = format!("sk-{}", "a1B2c3D4e5".repeat(4));
+        for (field, step) in [
+            ("warehouse-db.password", "dump"),
+            ("service-admin.password", "helper"),
+        ] {
+            let written = BACKUP.replace(field, &format!("warehouse-db.{key}"));
+            let said = look(&written);
+            assert_eq!(said.len(), 1, "{said:?}");
+            assert_eq!(
+                (said[0].code, said[0].step.as_deref()),
+                ("key-in-step", Some(step))
+            );
+        }
+        // A password written into the program's `env` is found as before.
+        let in_env = BACKUP.replace(
+            "      secrets: { PASSWORD",
+            "      env: { PASSWORD: Zx9Qw8Er7Ty6Ui5Op4As3 }\n      secrets: { DB_PASSWORD",
+        );
+        let said = look(&in_env);
+        assert!(
+            said.iter()
+                .any(|w| w.code == "key-in-step" && w.text.contains("a secret")),
+            "{said:?}"
+        );
+    }
+
+    #[test]
     fn keys_in_an_address_and_under_a_secret_name_are_found_and_expressions_are_not() {
         let in_address = QUIET.replace(
             "https://api.example.com/orders/{{ value.id }}\", credential: shop",
@@ -581,5 +715,23 @@ steps:
             .collect::<Vec<_>>()
             .join("\n");
         assert_eq!(codes(&fewer), Vec::<&str>::new());
+    }
+
+    #[test]
+    fn a_reminder_looked_at_and_set_aside_is_not_said_again() {
+        let steps: Vec<Json> = (0..LONG + 1)
+            .map(|n| serde_json::json!({ "name": format!("s{n}"), "set": { "x": "{{ 1 }}" } }))
+            .collect();
+        let mut definition = serde_json::json!({ "name": "Long", "trigger": "manual", "steps": steps });
+        let said = |d: &Json| {
+            let w = Workflow::from_json(d, None).unwrap();
+            warnings(&w, d).into_iter().map(|w| w.code).collect::<Vec<_>>()
+        };
+        assert!(said(&definition).contains(&"long-workflow"));
+        definition["looked_at"] = serde_json::json!(["long-workflow"]);
+        assert!(!said(&definition).contains(&"long-workflow"));
+        // Set aside for another step only, or for another kind: still said.
+        definition["looked_at"] = serde_json::json!(["long-workflow:s3", "open-webhook"]);
+        assert!(said(&definition).contains(&"long-workflow"));
     }
 }

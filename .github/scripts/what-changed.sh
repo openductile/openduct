@@ -8,7 +8,7 @@
 #   crates  every other file is inside crates/<dir>/: those crates and every crate that depends on them are tested
 #           (`crates` holds the directories), and the jobs that build the program run as always
 #   full    anything else - the workflows, Cargo.lock, the toolchain, vendor/, ui/, templates/, deploy/, a new
-#           branch, the weekly run, a run started by hand: everything, as before
+#           branch, a run started by hand: everything, as before
 # A pull request is judged by all of its files; a push by what it changed since the commit before it.
 set -euo pipefail
 

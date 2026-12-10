@@ -59,6 +59,8 @@ const NOT_CHANGES: &[&[&str]] = &[
     &["schedule"],
     &["assistant", "build"],
     &["credentials", "*", "test"],
+    &["yaml", "written"],
+    &["yaml", "read"],
     &["apps", "custom", "check"],
     &["workspaces", "*", "alerts", "test"],
 ];
@@ -98,6 +100,13 @@ fn audited(method: &Method, path: &str) -> bool {
     }
     let parts = segments(path);
     !NOT_CHANGES.iter().any(|p| matches(p, &parts))
+}
+
+/// A push that only says what it would change (`openduct workflow diff`: `dry_run`) changes nothing, as a preview
+/// does: it is not kept, nor named a push.
+fn only_shows(path: &str, body: &Value) -> bool {
+    segments(path).as_slice() == ["cicd", "push"]
+        && body.get("dry_run").and_then(Value::as_bool) == Some(true)
 }
 
 /// The few words of a request's body that say what was done - never its secrets: names, an address, a role, on or
@@ -148,9 +157,17 @@ async fn who(state: &State, call: &Call) -> (Value, Option<String>) {
     if let Some((token, workspace)) = crate::api_tokens::named(state, call).await {
         return (token, Some(workspace));
     }
+    // embedding: a person in a frame of another site.
+    if let Some((framed, workspace)) = crate::embed::named(state, call).await {
+        return (framed, Some(workspace));
+    }
     let Ok((user, _)) = crate::api::signed_in(state, call).await else {
         return (json!({ "kind": "nobody" }), call.workspace.clone());
     };
+    // unattended setup: the admin token, named as the token it is.
+    let by = crate::install::named(state, call).unwrap_or_else(
+        || json!({ "kind": "person", "id": user.id, "email": user.email, "name": user.name }),
+    );
     let workspace = match &call.workspace {
         Some(id) => Some(id.clone()),
         None => state
@@ -161,15 +178,12 @@ async fn who(state: &State, call: &Call) -> (Value, Option<String>) {
             .next()
             .map(|(w, _)| w.id),
     };
-    (
-        json!({ "kind": "person", "id": user.id, "email": user.email, "name": user.name }),
-        workspace,
-    )
+    (by, workspace)
 }
 
 /// Reads who is asking and what, when the request is one the log keeps.
 pub(crate) async fn before(state: &State, call: &Call) -> Option<Asked> {
-    if !audited(&call.method, &call.path) {
+    if !audited(&call.method, &call.path) || only_shows(&call.path, &call.body) {
         return None;
     }
     let (by, workspace) = who(state, call).await;
@@ -237,12 +251,19 @@ pub(crate) fn action_of(method: &Method, path: &str, said: &Value) -> (String, V
             ))
         }
         ["workflows", id, "run"] => Some(("workflow.run-by-hand".to_owned(), target("workflow", Some(id)))),
+        ["workflows", id, "draft"] => Some((
+            "workflow.made-from-a-run".to_owned(),
+            target("workflow", Some(id)),
+        )),
         ["workflows", id, "failed", "run"] => Some((
             "workflow.failed-records-run-again".to_owned(),
             target("workflow", Some(id)),
         )),
         ["credentials"] => Some(("credential.added".to_owned(), target("credential", None))),
         ["credentials", name] => Some((format!("credential.{verb}"), target("credential", Some(name)))),
+        ["credentials", name, "rename"] => {
+            Some(("credential.renamed".to_owned(), target("credential", Some(name))))
+        }
         ["variables"] => Some(("variables.changed".to_owned(), target("variables", None))),
         ["pipelines"] => Some(("pipeline.added".to_owned(), target("pipeline", None))),
         ["pipelines", id] => Some((format!("pipeline.{verb}"), target("pipeline", Some(id)))),
@@ -515,6 +536,18 @@ mod tests {
         // What is not the studio's API is not its log's: a webhook's delivery is a run, in the history.
         assert!(!audited(&Method::POST, "/hooks/abc"));
         assert!(!audited(&Method::POST, "/chat/abc/messages"));
+        // A push is; the same push that only says what it would change (`workflow diff`) changes nothing.
+        assert!(audited(&Method::POST, "/api/cicd/push"));
+        assert!(!only_shows(
+            "/api/cicd/push",
+            &json!({ "workflows": [], "dry_run": false })
+        ));
+        assert!(!only_shows("/api/cicd/push", &json!({ "workflows": [] })));
+        assert!(only_shows(
+            "/api/cicd/push",
+            &json!({ "workflows": [], "dry_run": true })
+        ));
+        assert!(!only_shows("/api/workflows", &json!({ "dry_run": true })));
     }
 
     #[test]

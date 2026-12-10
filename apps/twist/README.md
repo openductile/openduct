@@ -7,7 +7,7 @@ Written by hand from Twist's API reference (v3), <https://developer.twist.com/v3
 ## Signing in
 
 - **An access token of your own Twist integration** (`twist`): in Twist, create a general integration; its OAuth page shows a test token that acts as you. It is sent as `Authorization: Bearer`. Twist means it for trying things out; an integration others use signs in instead.
-- **Sign in with Twist** (`twist_oauth`): a sign-in at Twist (OAuth 2.0). Once for the installation, its admin creates a general integration in Twist, sets its OAuth redirect URL to the callback address shown under **Settings → App sign-ins**, and enters the client id and secret there. It asks for the scopes `user:read`, `workspaces:read`, `channels:write`, `threads:write`, `comments:write` and `messages:write`. Each workspace then connects its own Twist account under Credentials.
+- **Sign in with Twist** (`twist_oauth`): a sign-in at Twist (OAuth 2.0). Whoever adds the credential creates a general integration in Twist, sets its OAuth redirect URL to the callback address shown in the credential's form, and types the client id and secret into the credential. It asks for the scopes `user:read`, `workspaces:read`, `channels:write`, `threads:write`, `comments:write` and `messages:write`. Then **Connect** signs in with the Twist account.
 
 ## Good to know
 

@@ -12,10 +12,10 @@ Written by hand from Help Scout's Mailbox API 2.0 reference, <https://developer.
 Help Scout signs in with OAuth 2.0 only, through an app made in Help Scout: **Your Profile → My apps → Create My
 App**. Every credential acts as a user of the account (one with the Access API permission).
 
-- **Sign in with Help Scout** (`help_scout`): for an installation that serves other Help Scout accounts. The
-  installation's admin creates the app once with the callback address shown under **Settings → App sign-ins**
-  (`https://<your studio>/oauth/callback`) as its redirection URL, and enters its App ID and App Secret there. Each
-  workspace then connects its own account. Help Scout has no scopes.
+- **Sign in with Help Scout** (`help_scout`): a person signs in at Help Scout. Whoever adds the credential creates the
+  app with the callback address shown in the credential's form (`https://<your studio>/oauth/callback`) as its
+  redirection URL, types its App ID and App Secret into the credential, and presses **Connect**. Help Scout has no
+  scopes.
 - **An app's id and secret** (`help_scout_app`): for your own account. Make an app in My apps (any redirection
   URL will do), and give its App ID and App Secret; OpenDuct asks Help Scout for a token as it needs one (each lasts
   two days).

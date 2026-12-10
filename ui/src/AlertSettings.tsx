@@ -73,11 +73,6 @@ export function AlertSettings(props: { workspace: string; onGo: (path: string) =
         </div>
         <div className="set-control">
           <span className="set-value">{on ? `${on} on` : "None on yet"}</span>
-          <button disabled={!dirty} onClick={save}>
-            <Sym name="check" />
-            Save
-          </button>
-          {note && <span className={note.ok ? "ok set-note" : "error set-note"}>{note.text}</span>}
         </div>
       </div>
       {MESSENGERS.map((m) => {
@@ -93,7 +88,7 @@ export function AlertSettings(props: { workspace: string; onGo: (path: string) =
               <span>{m.name}</span>
             </div>
             <div className="set-control channel-control">
-              <select aria-label={`${m.name}: credential`} value={c.credential} onChange={(e) => change(m.kind, { credential: e.target.value })}>
+              <select aria-label={`${m.name}: credential`} disabled={!usable.length && !c.credential} value={c.credential} onChange={(e) => change(m.kind, { credential: e.target.value })}>
                 <option value="">{usable.length ? "Choose its credential" : "No credential yet"}</option>
                 {usable.map((cr) => (
                   <option key={cr.name} value={cr.name}>
@@ -106,17 +101,20 @@ export function AlertSettings(props: { workspace: string; onGo: (path: string) =
               ) : (
                 <span className="channel-own hint">its webhook's own place</span>
               )}
-              <label className="switch small" title={ready ? (c.on ? "On: click to turn off" : "Off: click to turn on") : "Choose its credential first"}>
-                <input type="checkbox" aria-label={`${m.name}: on`} checked={c.on} disabled={!ready && !c.on} onChange={(e) => change(m.kind, { on: e.target.checked })} />
-                <span />
+              <label className={`on-off${c.on ? " on" : ""}`} title={ready ? (c.on ? "On: click to turn off" : "Off: click to turn on") : "Choose its credential first"}>
+                <span className="switch small">
+                  <input type="checkbox" aria-label={`${m.name}: on`} checked={c.on} disabled={!ready && !c.on} onChange={(e) => change(m.kind, { on: e.target.checked })} />
+                  <span />
+                </span>
+                {c.on ? "On" : "Off"}
               </label>
-              <button className="quiet" disabled={!ready} onClick={() => test(c)}>
+              <button className="quiet channel-test" disabled={!ready} onClick={() => test(c)} aria-label={`${m.name}: send a test`} title="Send a test">
                 <Sym name="send" />
-                Send a test
+                Test
               </button>
               {!usable.length && (
-                <button className="quiet link" onClick={() => props.onGo("/credentials")}>
-                  Add one ›
+                <button className="quiet" onClick={() => props.onGo("/credentials")}>
+                  Add one
                 </button>
               )}
               {tried[m.kind] && <span className={tried[m.kind]!.ok ? "ok set-note" : "error set-note"}>{tried[m.kind]!.text}</span>}
@@ -124,6 +122,15 @@ export function AlertSettings(props: { workspace: string; onGo: (path: string) =
           </div>
         );
       })}
+      <div className="set-foot">
+        <div className="set-foot-do">
+          <button className="primary" disabled={!dirty} onClick={save}>
+            <Sym name="check" />
+            Save
+          </button>
+          {note && <span className={note.ok ? "ok set-note" : "error set-note"}>{note.text}</span>}
+        </div>
+      </div>
     </>
   );
 }

@@ -6,10 +6,11 @@ behaviour waits until every broker can handle it.
 
 ## One broker at a time
 
-1. Stop one broker (SIGTERM; it finishes what is in flight).
+1. Stop one broker (SIGTERM: it hands over the partitions it leads, then finishes what is in flight).
 2. Start it again with the new release, same data directory, same settings.
-3. Wait until it has caught up (`openduct cluster status` shows it holding and leading its share again), then the
-   next broker.
+3. Wait until `openduct health --ready` exits 0 on it - it has joined the cluster and caught up - then the next
+   broker. `openduct cluster status` shows it holding and leading its share again once its partitions are handed
+   back.
 
 While brokers of two releases run side by side, they speak the newest protocol both know: a release speaks its
 own protocol between brokers and the one of the release before it. Two releases apart do not talk - upgrade
@@ -37,7 +38,7 @@ upgraded. After that, roll forward.
 | Level | What starts at it |
 |---|---|
 | 1 | Everything up to the first release. |
-| 2 | A topic's own settings beside `retention.ms`: `retention.bytes` and `max.message.bytes`. Until the last broker is upgraded, setting one answers `INVALID_CONFIG` and nothing changes. |
+| 2 | A topic's own settings beside `retention.ms` (`retention.bytes`, `max.message.bytes`, `message.timestamp.type`, `min.insync.replicas`). Until the last broker is upgraded, setting one answers `INVALID_CONFIG` and nothing changes. |
 | 3 | Log compaction: `cleanup.policy` with `compact`, `delete.retention.ms`, `min.compaction.lag.ms`; and `segment.ms` closing segments by time. |
 | 4 | Transactions: a partition's log holds a transaction's records and its commit and abort markers. |
 

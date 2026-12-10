@@ -29,6 +29,27 @@ pub(crate) async fn next(state: &State, call: &Call) -> Answer {
     }
 }
 
+/// Why a workflow's trigger is refused, when it would start runs more often than the installation's floor
+/// (`--fastest-schedule-secs`): a schedule faster than it, or a trigger that looks for new items more often.
+pub(crate) fn too_fast(floor: Option<std::time::Duration>, workflow: &Workflow) -> Option<String> {
+    let floor = floor?;
+    let fastest = openduct_flow::calendar::fastest(&workflow.trigger)?;
+    if fastest >= floor {
+        return None;
+    }
+    let (most, this) = (calendar::interval(floor), calendar::interval(fastest));
+    Some(match &workflow.trigger {
+        openduct_flow::Trigger::Every(_) | openduct_flow::Trigger::Calendar(_) => format!(
+            "trigger: this studio runs a schedule at most once every {most}, and this one runs as often as every \
+             {this}: choose a slower one"
+        ),
+        _ => format!(
+            "trigger: this studio looks for new items at most once every {most}, and this trigger looks every \
+             {this}: set its every to {most} or more"
+        ),
+    })
+}
+
 /// What a schedule's settings say, and the times it runs next after `now` (milliseconds since 1970).
 fn answer(settings: Option<&Value>, count: Option<&Value>, now: i64) -> Result<Value, String> {
     let definition = json!({
@@ -87,6 +108,32 @@ mod tests {
         assert_eq!(found["next"][0], "2026-11-27T10:15:00Z");
         let found = answer(Some(&json!({ "cron": "0 9 * * *" })), None, NOW).unwrap();
         assert_eq!(found["next"].as_array().unwrap().len(), SHOWN);
+    }
+
+    #[test]
+    fn a_trigger_faster_than_the_floor_is_refused_and_one_at_it_is_not() {
+        let workflow = |trigger: Value| {
+            Workflow::from_json(&json!({ "name": "w", "trigger": trigger }), Some("w")).unwrap()
+        };
+        let floor = Some(std::time::Duration::from_secs(300));
+        let every = |e: &str| workflow(json!({ "schedule": { "every": e } }));
+        let refused = too_fast(floor, &every("1m")).unwrap();
+        assert_eq!(
+            refused,
+            "trigger: this studio runs a schedule at most once every 5m, and this one runs as often as every 1m: \
+             choose a slower one"
+        );
+        assert_eq!(too_fast(floor, &every("5m")), None, "at the floor");
+        assert_eq!(too_fast(floor, &every("1h")), None);
+        assert!(too_fast(floor, &workflow(json!({ "schedule": { "cron": "*/2 * * * *" } }))).is_some());
+        assert_eq!(
+            too_fast(floor, &workflow(json!({ "schedule": { "cron": "*/5 * * * *" } }))),
+            None
+        );
+        let feed = workflow(json!({ "feed": { "url": "https://example.com/feed.xml", "every": "1m" } }));
+        assert!(too_fast(floor, &feed).unwrap().contains("looks for new items"));
+        assert_eq!(too_fast(floor, &workflow(json!("manual"))), None);
+        assert_eq!(too_fast(None, &every("1s")), None, "no floor unless set");
     }
 
     #[test]

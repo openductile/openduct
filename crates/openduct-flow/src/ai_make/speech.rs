@@ -68,7 +68,24 @@ pub(super) async fn run(
     let raw = effects.http_bytes(request).await?;
     let answer = as_json(&raw.answer);
     if answer.get("test").is_some() {
-        return Ok(answer); // a test run's request, shown
+        // A test run's request, shown - and a stand-in for the audio, a few words and not sound, so that what is
+        // done with it (a respond step's answer, an e-mail's attachment) is tried too.
+        let extension = if format.is_empty() { "mp3" } else { format.as_str() };
+        let file = files
+            .make(
+                effects,
+                &format!("{}.{extension}", name_of(fields)),
+                type_of(extension),
+                b"(the audio, in a real run)".to_vec(),
+            )
+            .await?;
+        let mut shown = answer;
+        put(
+            &mut shown,
+            "file",
+            serde_json::from_str::<Json>(&file.to_json()).unwrap_or(Json::Null),
+        );
+        return Ok(shown);
     }
     let status = answer.get("status").and_then(Json::as_u64).unwrap_or(0);
     let sent_as = answer
@@ -120,16 +137,25 @@ pub(super) async fn run(
         },
         f => (type_of(f).to_owned(), f),
     };
+    let file = files
+        .make(
+            effects,
+            &format!("{}.{extension}", name_of(fields)),
+            &media_type,
+            audio,
+        )
+        .await?;
+    Ok(json!({ "file": serde_json::from_str::<Json>(&file.to_json()).unwrap_or(Json::Null) }))
+}
+
+/// The audio file's name, without its extension: `speech` unless the step says.
+fn name_of(fields: &Fields) -> String {
     let name = text(fields, "name");
-    let name = if name.trim().is_empty() {
+    if name.trim().is_empty() {
         "speech".to_owned()
     } else {
         name.trim().to_owned()
-    };
-    let file = files
-        .make(effects, &format!("{name}.{extension}"), &media_type, audio)
-        .await?;
-    Ok(json!({ "file": serde_json::from_str::<Json>(&file.to_json()).unwrap_or(Json::Null) }))
+    }
 }
 
 /// The media type of an audio format the step asks for.

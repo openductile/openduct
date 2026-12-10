@@ -238,24 +238,29 @@ fn encoded(text: &str) -> String {
     out
 }
 
-/// The client a sign-in at the vendor goes through: the credential's own where the sign-in says so (a client
-/// registered at the instance), else the install's registration with the vendor.
+/// The client a sign-in at the vendor goes through: the credential's own - the person's app at the vendor. A
+/// credential connected before its client was its own has none, and goes on through the installation's earlier
+/// registration with the vendor, when there is one.
 pub fn client(
     sign_in: &SignIn,
     credential: &Credential,
     registration: Option<&Credential>,
 ) -> Result<(String, String), String> {
-    if sign_in.oauth2.as_ref().is_some_and(|o| o.own_client) {
+    let own = sign_in.oauth2.as_ref().is_some_and(|o| o.own_client);
+    if own && !credential.field("client_id").is_empty() {
         return Ok((credential.field("client_id"), credential.field("client_secret")));
     }
-    let reg = registration.ok_or(
-        "this install has no registration with the vendor: an admin adds its client id and secret under Settings",
-    )?;
-    Ok((reg.field("client_id"), reg.field("client_secret")))
+    match registration {
+        Some(reg) if !reg.field("client_id").is_empty() => Ok((reg.field("client_id"), reg.field("client_secret"))),
+        _ => Err("the credential has no client: change it, and give the Client ID and Client secret of your app at \
+                  the vendor"
+            .to_owned()),
+    }
 }
 
-/// `credential` with what the install's registration holds beside its client (`oauth2.registration`), for the
-/// sign-in's text to read as it reads the credential's own fields. For this request only: it is kept nowhere.
+/// `credential` with what a vendor wants beside the client (`oauth2.registration`: a developer token): the
+/// credential's own value, else - for one connected before it was the credential's - the installation's earlier
+/// registration's. For this request only: it is kept nowhere.
 pub fn with_registration(
     sign_in: &SignIn,
     credential: &Credential,
@@ -263,10 +268,12 @@ pub fn with_registration(
 ) -> Credential {
     let mut with = credential.clone();
     let wanted = sign_in.oauth2.iter().flat_map(|o| &o.registration_fields);
-    // A test run reads no secret, and shows ••• where one would go; a real one sends nothing for what the install
-    // has not given.
+    // A test run reads no secret, and shows ••• where one would go; a real one sends nothing for what is not given.
     let test = credential.kind == "test" || credential.fields.values().any(|v| v == MASK);
     for field in wanted {
+        if credential.fields.get(&field.name).is_some_and(|v| !v.is_empty()) {
+            continue;
+        }
         match registration.and_then(|r| r.fields.get(&field.name)) {
             Some(value) => {
                 with.fields.insert(field.name.clone(), value.clone());
@@ -322,6 +329,11 @@ pub fn wanted(sign_in: &SignIn, credential: &Credential, force: bool) -> bool {
     token.is_none() || ends.is_some_and(|e| e <= now() + EARLY)
 }
 
+/// A sign-in whose credential holds no token: its client was typed in, but nobody finished signing in.
+pub const NOT_CONNECTED: &str = "it is not connected yet: connect it under Credentials";
+/// A sign-in whose token ran out and that holds no refresh token to renew it with.
+pub const RUN_OUT: &str = "its sign-in has run out: connect it again under Credentials";
+
 /// The request for a fresh token: a refresh (authorization code, with the install's registration), or the
 /// credential's own client id and secret traded (client credentials). None when there is no way to one.
 pub fn refresh(
@@ -376,11 +388,13 @@ pub fn refresh(
             ))
         }
         Grant::AuthorizationCode => {
-            let token = credential
-                .fields
-                .get("refresh_token")
-                .filter(|t| !t.is_empty())
-                .ok_or("its sign-in has run out: connect it again under Credentials")?;
+            // Never connected (the client typed in, the sign-in never finished) is not a sign-in run out.
+            let held = |name: &str| credential.fields.get(name).filter(|t| !t.is_empty());
+            let token = held("refresh_token").ok_or(if held("access_token").is_some() {
+                RUN_OUT
+            } else {
+                NOT_CONNECTED
+            })?;
             let (client_id, client_secret) = client(sign_in, credential, registration)?;
             Ok(token_request(
                 oauth,
@@ -623,7 +637,7 @@ actions:
     }
 
     #[test]
-    fn a_sign_in_at_the_vendor_needs_the_install_s_registration_and_its_refresh_token() {
+    fn a_sign_in_at_the_vendor_goes_through_the_credential_s_own_client_and_its_refresh_token() {
         let text = PAY
             .replace(
                 "      - { name: client_id, label: Client id }\n      - { name: client_secret, label: Client secret, secret: true }\n",
@@ -636,28 +650,56 @@ actions:
             );
         let app = AppDef::parse(&text, "pay.yaml").unwrap();
         let sign_in = app.sign_in("pay_test").unwrap();
-        let c = Credential {
+        // The client is the credential's: asked of the person.
+        assert_eq!(sign_in.asked, ["client_id", "client_secret"]);
+        assert!(sign_in.oauth2.as_ref().unwrap().own_client);
+        let held = |pairs: &[(&str, &str)]| Credential {
             kind: "pay_test".to_owned(),
-            fields: [("access_token", "a"), ("refresh_token", "r"), ("expires_at", "1")]
-                .into_iter()
-                .map(|(k, v)| (k.to_owned(), v.to_owned()))
+            fields: pairs
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
                 .collect(),
         };
-        assert!(refresh(sign_in, &c, None).unwrap_err().contains("under Settings"));
-        let reg = Credential {
-            kind: "oauth_registration".to_owned(),
-            fields: [("client_id", "cid"), ("client_secret", "cs")]
-                .into_iter()
-                .map(|(k, v)| (k.to_owned(), v.to_owned()))
-                .collect(),
-        };
-        let r = refresh(sign_in, &c, Some(&reg)).unwrap();
+        let tokens = [("access_token", "a"), ("refresh_token", "r"), ("expires_at", "1")];
+        let c = held(
+            &[
+                tokens.as_slice(),
+                &[("client_id", "cid"), ("client_secret", "cs")],
+            ]
+            .concat(),
+        );
+        let r = refresh(sign_in, &c, None).unwrap();
         let body = String::from_utf8(r.body.unwrap().1).unwrap();
         assert!(
             body.contains("grant_type=refresh_token")
                 && body.contains("refresh_token=r")
                 && body.contains("client_id=cid"),
             "{body}"
+        );
+        // One connected before its client was its own goes on through the installation's earlier registration;
+        // without one, it is to be changed.
+        let before = held(&tokens);
+        assert!(
+            refresh(sign_in, &before, None)
+                .unwrap_err()
+                .contains("has no client")
+        );
+        let reg = Credential {
+            kind: "oauth_registration".to_owned(),
+            fields: [("client_id", "old"), ("client_secret", "os")]
+                .into_iter()
+                .map(|(k, v)| (k.to_owned(), v.to_owned()))
+                .collect(),
+        };
+        let r = refresh(sign_in, &before, Some(&reg)).unwrap();
+        let body = String::from_utf8(r.body.unwrap().1).unwrap();
+        assert!(body.contains("client_id=old"), "{body}");
+        // The credential's own client goes first, beside any registration.
+        let r = refresh(sign_in, &c, Some(&reg)).unwrap();
+        assert!(
+            String::from_utf8(r.body.unwrap().1)
+                .unwrap()
+                .contains("client_id=cid")
         );
         let (verifier, challenge) = pkce().unwrap();
         assert_ne!(verifier, challenge);

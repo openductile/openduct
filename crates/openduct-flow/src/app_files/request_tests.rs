@@ -621,3 +621,27 @@ fn an_action_that_waits_on_a_job_asks_until_it_is_done() {
         .contains("for a request that follows")
     );
 }
+
+#[test]
+fn a_check_names_an_action_that_reads_and_needs_nothing_given() {
+    let with = |check: &str| {
+        AppDef::parse(
+            &SHOP.replace("\nactions:\n", &format!("\ncheck: {check}\nactions:\n")),
+            "stock.yaml",
+        )
+    };
+    // None named: the first that reads and needs nothing given (chat needs its query).
+    let app = AppDef::parse(SHOP, "stock.yaml").unwrap();
+    assert_eq!(app.check_action().map(|(n, _)| n), Some("search"));
+    assert_eq!(
+        with("search").unwrap().check_action().map(|(n, _)| n),
+        Some("search")
+    );
+    for (named, why) in [
+        ("chat", "check: chat is not an action"),
+        ("nothing", "check: nothing is not an action"),
+    ] {
+        let wrong = with(named).unwrap_err();
+        assert!(wrong.contains(why), "{wrong}");
+    }
+}

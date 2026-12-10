@@ -176,8 +176,8 @@ fn an_agent_thinks_in_its_transcript_and_calls_an_mcp_server_s_tools_by_names_a_
         calls(&[
             (
                 "c1",
-                "think",
-                json!({ "thought": "The file is notes.txt: read it, then answer." }),
+                "notepad",
+                json!({ "note": "The file is notes.txt: read it, then answer." }),
             ),
             ("c2", "files_read", json!({ "path": "notes.txt" })),
         ]),
@@ -194,11 +194,11 @@ fn an_agent_thinks_in_its_transcript_and_calls_an_mcp_server_s_tools_by_names_a_
         .iter()
         .map(|t| t["function"]["name"].as_str().unwrap().to_owned())
         .collect();
-    assert_eq!(offered, ["think", "files_read", "search"]);
-    // The thought is kept in the record, and the model was told it was noted.
-    assert_eq!(r["calls"][0]["tool"], "think");
+    assert_eq!(offered, ["notepad", "files_read", "search"]);
+    // The note is kept in the record, and the model was told it was noted.
+    assert_eq!(r["calls"][0]["tool"], "notepad");
     assert_eq!(
-        r["calls"][0]["arguments"]["thought"],
+        r["calls"][0]["arguments"]["note"],
         "The file is notes.txt: read it, then answer."
     );
     assert_eq!(r["calls"][0]["result"], json!({ "noted": true }));
@@ -254,4 +254,16 @@ fn a_server_s_tools_are_named_with_care_and_counted() {
     assert_eq!(go(&yaml, &world).outcome, Outcome::Done);
     let offered = world.asked.lock().unwrap()[0]["tools"].clone();
     assert_eq!(offered.as_array().unwrap().len(), 1, "{offered}");
+    // The think tool is allowed by the word it is written with, or by the name the model is offered.
+    for allowed in ["think", "notepad"] {
+        let yaml = agent(KITS).replace(
+            "      tools:\n",
+            &format!("      allow: [{allowed}]\n      tools:\n"),
+        );
+        let world = World::new(vec![says("Done.")]);
+        assert_eq!(go(&yaml, &world).outcome, Outcome::Done, "{allowed}");
+        let offered = world.asked.lock().unwrap()[0]["tools"].clone();
+        assert_eq!(offered[0]["function"]["name"], "notepad", "{allowed}: {offered}");
+        assert_eq!(offered.as_array().unwrap().len(), 1, "{allowed}: {offered}");
+    }
 }

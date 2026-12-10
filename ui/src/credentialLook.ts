@@ -48,7 +48,8 @@ export const KIND_LOOK: Record<string, KindLook> = {
   milvus: { name: "Milvus or Zilliz", icon: "vector_store", family: "data", blurb: "A vector database for vector stores" },
   chroma: { name: "Chroma", icon: "vector_store", family: "data", blurb: "A vector database for vector stores" },
   pinecone: { name: "Pinecone", icon: "vector_store", family: "data", blurb: "A vector database for vector stores" },
-  mongodb: { name: "MongoDB Atlas", icon: "vector_store", family: "data", blurb: "Atlas Vector Search, for vector stores" },
+  mongodb: { name: "MongoDB", icon: "mongodb", family: "data", blurb: "Documents for mongodb steps, Atlas Vector Search, agents' memory" },
+  ldap: { name: "LDAP directory", icon: "ldap", family: "data", blurb: "OpenLDAP, Active Directory or another directory, for ldap steps" },
   imap: { name: "Mailbox (IMAP)", icon: "mailbox", family: "message", blurb: "Any mailbox: Gmail, Outlook, your host's" }, // messaging
 };
 
@@ -73,6 +74,11 @@ const VECTOR_FIELDS: Record<string, Record<string, FieldLook>> = {
     region: { label: "Region", placeholder: "us-east-1" },
     url: { label: "Control address", placeholder: "https://api.pinecone.io", hint: "only to reach another", wide: true },
   },
+  ldap: {
+    url: { label: "Server", placeholder: "ldaps://ldap.example.com, or ldap://host:389 (StartTLS)", wide: true },
+    bind_dn: { label: "Who signs in (bind DN)", placeholder: "cn=openduct,ou=services,dc=example,dc=com", wide: true },
+    security: { label: "Security", options: ["starttls", "tls", "none"], hint: "ldaps:// is TLS; none only on a network you trust" },
+  },
   mongodb: {
     url: { label: "Cluster", placeholder: "mongodb+srv://cluster0.abcde.mongodb.net", wide: true },
     auth_source: { label: "Users kept in", placeholder: "admin" },
@@ -80,9 +86,9 @@ const VECTOR_FIELDS: Record<string, Record<string, FieldLook>> = {
   },
 };
 
-/** How a kind of credential looks: OpenDuct's own as above; an app's sign-in with its app's icon. */
-export function kindLook(kind: string, label?: string, app?: string | null): KindLook {
-  return KIND_LOOK[kind] ?? { name: kind, icon: app ?? "http", family: "call", blurb: label ?? "" };
+/** How a kind of credential looks: OpenDuct's own as above; an app's sign-in by its app's name and icon. */
+export function kindLook(kind: string, label?: string, app?: string | null, service?: string | null): KindLook {
+  return KIND_LOOK[kind] ?? { name: service || kind, icon: app ?? "http", family: "call", blurb: label ?? "" };
 }
 
 export type FieldLook = { label: string; hint?: string; placeholder?: string; options?: string[]; multiline?: boolean; wide?: boolean };
@@ -94,6 +100,7 @@ const FIELDS: Record<string, FieldLook> = {
   embedding_model: { label: "Embedding model", hint: "for Embed text" },
   api: { label: "API shape", options: ["chat_completions", "messages"], hint: "chat_completions is the standard" },
   key_header: { label: "Key header", placeholder: "Authorization", hint: "if the service wants another" },
+  no_thinking: { label: "Turn thinking off with", placeholder: "reasoning_effort, reasoning, enable_thinking, thinking, think or none", hint: "chat_completions: the way this service takes" },
   headers: { label: "Extra headers", placeholder: '{"name": "value"}', multiline: true, wide: true, hint: "JSON" },
   token: { label: "Token" },
   name: { label: "Header name", placeholder: "X-Api-Key" },
@@ -131,7 +138,7 @@ const FIELDS: Record<string, FieldLook> = {
   // messaging: an imap credential's own fields (host, port, security, username and password are shared)
   refresh_token: { label: "Refresh token", hint: "with the token address and client id, the access token is kept fresh" },
   token_url: { label: "Token address", placeholder: "https://oauth2.googleapis.com/token", wide: true },
-  client_id: { label: "Client id" },
+  client_id: { label: "Client ID", hint: "of your app at the service" },
   client_secret: { label: "Client secret" },
 };
 

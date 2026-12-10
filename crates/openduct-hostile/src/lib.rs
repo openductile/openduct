@@ -248,6 +248,36 @@ pub fn mqtt(bytes: &[u8]) {
     openduct_connect::hostile::mqtt(bytes);
 }
 
+/// Packets from an MQTT 5 broker (the `mqtt` connector with `version: 5`).
+pub fn mqtt5(bytes: &[u8]) {
+    openduct_connect::hostile::mqtt5(bytes);
+}
+
+/// Bytes from a serial line (the `serial` connector), cut into frames each way it can.
+pub fn serial(bytes: &[u8]) {
+    openduct_connect::hostile::serial(bytes);
+}
+
+/// Answers from a Modbus device (the `modbus` connector), over a serial line (RTU) and over TCP.
+pub fn modbus(bytes: &[u8]) {
+    openduct_connect::hostile::modbus(bytes);
+}
+
+/// Datagrams from a BACnet/IP device (the `bacnet` connector), and the values in its answers.
+pub fn bacnet(bytes: &[u8]) {
+    openduct_connect::hostile::bacnet(bytes);
+}
+
+/// A CAN frame's data with signals decoded from it, and messages to write as frames (the `can` connector).
+pub fn can(bytes: &[u8]) {
+    openduct_connect::hostile::can(bytes);
+}
+
+/// What rosbridge sends (the `ros2` connector): WebSocket frames, and the rosbridge messages in them.
+pub fn ros2(bytes: &[u8]) {
+    openduct_connect::hostile::ros2(bytes);
+}
+
 /// Replication messages from PostgreSQL (`postgres_cdc`), as length-prefixed chunks (see [`chunks`]).
 pub fn postgres(bytes: &[u8]) {
     openduct_connect::hostile::postgres_replication(chunks(bytes));

@@ -49,7 +49,7 @@ describe("openduct", () => {
     expect(seen.body).toEqual({ credential: "studio", action: "turn_off" });
     fireEvent.change(screen.getByPlaceholderText("{{ item.id }}"), { target: { value: "{{ item.id }}" } });
     expect(seen.body).toEqual({ credential: "studio", action: "turn_off", workflow: "{{ item.id }}" });
-    expect(summaryOf("openduct", { openduct: seen.body })).toBe("Turn a workflow off: {{ item.id }}");
+    expect(summaryOf("openduct", { openduct: seen.body })).toBe("Make a workflow a draft: {{ item.id }}");
   });
 
   it("a run's input is JSON when it reads as JSON, a formula otherwise", () => {
@@ -60,5 +60,13 @@ describe("openduct", () => {
     fireEvent.change(input, { target: { value: "{{ value.order }}" } });
     expect(seen.body.input).toBe("{{ value.order }}");
     expect(summaryOf("openduct", { openduct: seen.body })).toBe("Start a run: w1");
+  });
+
+  it("lists the credentials with nothing but the token's credential", () => {
+    const seen = show({ credential: "studio", action: "list_runs", status: "failed", workflow: "w1", limit: 20 });
+    fireEvent.change(screen.getByLabelText("Action", { exact: false, selector: "select" }), { target: { value: "list_credentials" } });
+    expect(seen.body).toEqual({ credential: "studio", action: "list_credentials" });
+    expect(screen.queryByPlaceholderText("{{ item.id }}")).toBeNull();
+    expect(summaryOf("openduct", { openduct: seen.body })).toBe("List the credentials");
   });
 });

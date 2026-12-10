@@ -6,7 +6,7 @@ meeting with its join link sent on, or each recording copied to a shared drive.
 
 ## Signing in
 
-- **Sign in with Zoom** (`zoom`): a person signs in at Zoom, through this installation's own app there (below). The
+- **Sign in with Zoom** (`zoom`): a person signs in at Zoom, through the credential's own app there (below). The
   steps act as that person.
 - **A Server-to-Server OAuth app** (`zoom_server`): for the whole account, with no person signing in. In the
   [Zoom App Marketplace](https://marketplace.zoom.us), **Develop → Build App → Server-to-Server OAuth**, add the
@@ -14,18 +14,18 @@ meeting with its join link sent on, or each recording copied to a shared drive.
   secret**. They are traded at `https://zoom.us/oauth/token` (`grant_type=account_credentials`) for a token of an
   hour, asked for again as it runs out. Meetings are then named by a user's id or email where an action says `me`.
 
-## Registering this installation with Zoom (once, by its admin)
+## Your app at Zoom (made by whoever adds the credential)
 
 1. In the [Zoom App Marketplace](https://marketplace.zoom.us), **Develop → Build App → General App**, managed by
    each user (user-managed).
-2. In the app's OAuth settings, give the redirect URL shown in OpenDuct under **Settings → App sign-ins**
+2. In the app's OAuth settings, give the redirect URL shown in the credential's form in OpenDuct
    (`https://<your studio>/oauth/callback`).
 3. Under **Scopes**, add: `meeting:write:meeting`, `meeting:read:meeting`, `meeting:read:list_meetings`,
    `meeting:update:meeting`, `meeting:delete:meeting`, `meeting:write:registrant`, `meeting:read:list_registrants`,
    `meeting:read:list_past_participants`, `cloud_recording:read:list_user_recordings`,
    `cloud_recording:read:list_recording_files`, `meeting:read:summary` and `user:read:user`. Zoom asks a person for
    the scopes the app has; the sign-in names none of its own.
-4. Copy the **Client ID** and **Client secret** into **Settings → App sign-ins → Zoom**.
+4. Copy the **Client ID** and **Client secret**: the credential's form asks for them.
 
 ## Connecting an account
 

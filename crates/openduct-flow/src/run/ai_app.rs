@@ -128,13 +128,18 @@ impl Run<'_> {
             // Personal data and secrets masked on the way, and put back in the answer (a streamed one too).
             None => crate::masking::send(self.effects, request(fields).await?).await?,
         };
-        // A model that refuses an optional sampling setting is asked again without it, once.
-        let ignored = if app.app == "ai" {
-            crate::ai::refused(&answer, fields)
-        } else {
-            Vec::new()
-        };
-        if !ignored.is_empty() {
+        // A model that refuses an optional sampling setting, or the way thinking is said, is asked again with it put
+        // right: once for each.
+        let mut ignored = Vec::new();
+        for _ in 0..crate::ai::REFUSALS {
+            if app.app != "ai" {
+                break;
+            }
+            let more = crate::ai::refused(&answer, fields, &ignored);
+            if more.is_empty() {
+                break;
+            }
+            ignored.extend(more);
             answer = crate::masking::send(self.effects, request(fields).await?).await?;
         }
         Ok((answer, ignored))

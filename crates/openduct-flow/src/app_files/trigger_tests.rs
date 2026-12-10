@@ -162,6 +162,68 @@ fn the_first_poll_notes_what_is_there_and_runs_nothing() {
 }
 
 #[test]
+fn a_test_on_the_newest_asks_as_a_first_poll_and_takes_the_newest_read_in_full() {
+    let app = app();
+    let (_, t) = app.trigger(Some("new_order")).unwrap();
+    let page = json!({ "orders": [{ "id": "o3" }, { "id": "o2" }], "next": "p2" });
+    // The same first page a first poll asks for, and no other; then the newest read in full, and shaped by `event`.
+    let mut p = Polling::newest(&app, t, key(), &json!({}), "w", 0).unwrap();
+    let asked = drive(
+        &mut p,
+        vec![
+            page.clone(),
+            json!({ "order": { "id": "o3", "total": 3, "note": "not in the event" } }),
+        ],
+    );
+    assert_eq!(
+        asked,
+        [
+            "https://api.trig.example/orders?",
+            "https://api.trig.example/orders/o3?"
+        ]
+    );
+    let found = p.finish(0).unwrap();
+    let runs: Vec<(String, Json)> = found
+        .runs
+        .iter()
+        .map(|(id, v)| (id.clone(), json_of(v)))
+        .collect();
+    assert_eq!(runs, [("o3".to_owned(), json!({ "id": "o3", "total": 3 }))]);
+
+    // A first poll of the same list still takes nothing, and reads nothing in full.
+    let mut first = Polling::new(&app, t, key(), &json!({}), "w", None, 50, 0).unwrap();
+    assert_eq!(
+        drive(&mut first, vec![page]),
+        ["https://api.trig.example/orders?"]
+    );
+    assert!(first.finish(0).unwrap().runs.is_empty());
+
+    // Nothing listed: nothing taken, nothing read.
+    let mut empty = Polling::newest(&app, t, key(), &json!({}), "w", 0).unwrap();
+    drive(&mut empty, vec![json!({ "orders": [] })]);
+    assert!(empty.finish(0).unwrap().runs.is_empty());
+}
+
+#[test]
+fn the_newest_of_a_list_kept_oldest_first_is_its_last() {
+    let app = app();
+    let (_, t) = app.trigger(Some("row")).unwrap();
+    let mut p = Polling::newest(&app, t, key(), &json!({ "sheet": "S1" }), "w", 0).unwrap();
+    drive(
+        &mut p,
+        vec![json!({ "values": [["Name", "Qty"], ["tea", "1"], ["jam", "2"]] })],
+    );
+    let runs: Vec<Json> = p
+        .finish(0)
+        .unwrap()
+        .runs
+        .iter()
+        .map(|(_, v)| json_of(v))
+        .collect();
+    assert_eq!(runs, [json!({ "row_number": 3, "Name": "jam", "Qty": "2" })]);
+}
+
+#[test]
 fn new_items_run_oldest_first_each_read_in_full_and_listing_stops_at_a_page_seen() {
     let app = app();
     let (_, t) = app.trigger(Some("new_order")).unwrap();

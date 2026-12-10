@@ -233,14 +233,30 @@ pub fn find(text: &str, kinds: &[Sensitive]) -> Vec<Hit> {
                 start: m.start(),
                 end: m.end(),
             };
+            // A card's or a phone's digits that are part of a decimal number are a number.
+            let a_number = matches!(rule.kind, Sensitive::Card | Sensitive::Phone) && in_a_number(text, &hit);
             // In the order looked for: a later hit overlapping a kept one is let go.
-            if (rule.holds)(m.as_str()) && kept.iter().all(|k| hit.end <= k.start || hit.start >= k.end) {
+            if !a_number
+                && (rule.holds)(m.as_str())
+                && kept.iter().all(|k| hit.end <= k.start || hit.start >= k.end)
+            {
                 kept.push(hit);
             }
         }
     }
     kept.sort_by_key(|h| h.start);
     kept
+}
+
+/// Whether a hit is the digits of a decimal number: those after its point, or before it. A tool's computed rate,
+/// `0.02702702702702703`, has digits after its point that pass the Luhn check: it was masked as `0.[card 1]`, and
+/// the model read a card where the rate was (2026-12-08).
+fn in_a_number(text: &str, hit: &Hit) -> bool {
+    let mut before = text.get(..hit.start).unwrap_or("").chars().rev();
+    let mut after = text.get(hit.end..).unwrap_or("").chars();
+    let point_before = before.next() == Some('.') && before.next().is_some_and(|c| c.is_ascii_digit());
+    let point_after = after.next() == Some('.') && after.next().is_some_and(|c| c.is_ascii_digit());
+    point_before || point_after
 }
 
 /// The text with each hit replaced by its kind in brackets: `[email]`, `[card]`.
@@ -306,6 +322,17 @@ mod tests {
             kinds("Card 4111 1111 1111 1112 is wrong"),
             Vec::<&str>::new(),
             "fails Luhn: not a card"
+        );
+        // A decimal number's digits are not a card, though they pass the Luhn check, before its point or after it.
+        assert_eq!(
+            kinds(r#"{"variant_rate":0.02702702702702703}"#),
+            Vec::<&str>::new()
+        );
+        assert_eq!(kinds("4111111111111111.5 units"), Vec::<&str>::new());
+        assert_eq!(
+            kinds("Card 4111111111111111. Thanks"),
+            ["card"],
+            "a sentence's full stop"
         );
         assert_eq!(kinds("Pay to GB82 WEST 1234 5698 7654 32 now"), ["iban"]);
         // Failing mod 97 it is no IBAN (its digits may still read as a phone number).

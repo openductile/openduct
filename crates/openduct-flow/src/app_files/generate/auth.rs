@@ -308,10 +308,9 @@ fn oauth_readme(vendor: &str, docs: Option<&str>, scopes: &[String]) -> String {
         )
     };
     format!(
-        "a sign-in at {vendor}. Once for the installation, its admin registers an app (an OAuth client) in \
-         {where_}, gives it the callback address shown under **Settings → App sign-ins** \
-         (`https://<your studio>/oauth/callback`), allows {scopes}, and enters its client ID and secret there. Then \
-         each workspace **Connects** its account under Credentials"
+        "a sign-in at {vendor}. Whoever adds the credential registers an app (an OAuth client) in {where_}, gives \
+         it the redirect address the credential's form shows (`https://<your studio>/oauth/callback`), allows \
+         {scopes}, and types its client ID and secret into the credential. Then **Connect** signs in at {vendor}"
     )
 }
 

@@ -112,7 +112,7 @@ to any endpoint of that app - also the ones the app's actions do not cover:
 ```
 
 - The app's sign-in is applied as the app's steps apply it: its headers, its query values, a signature, HTTP basic,
-  AWS's signature, and what the install's registration with the vendor holds beside its client. An OAuth
+  AWS's signature, and what the credential holds beside its client (a developer token). An OAuth
   token is fetched when the credential has none or it is about to run out, fetched again after an answer of 401, and
   kept in the credential for the next run.
 - The credential goes only to the app's own hosts (those its app file names), over https. A credential that gives

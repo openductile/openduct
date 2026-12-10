@@ -10,8 +10,16 @@ export type Role = "admin" | "editor" | "viewer";
 export type WorkspaceSummary = { id: string; name: string; role: Role };
 /** What the installation keeps of its runs' values: nothing (`none`) or run data and tables (`all`). */
 export type Keeping = { mode: "none" | "all"; words: string };
-export type Session = { account: Account; workspaces: WorkspaceSummary[]; csrf: string; keeping?: Keeping };
-export type Status = { setup: boolean; setup_token?: boolean; version: string; keeping?: Keeping };
+export type Session = {
+  account: Account;
+  workspaces: WorkspaceSummary[];
+  csrf: string;
+  keeping?: Keeping;
+  /** In a frame of another site, signed in by it: that site, and the one workspace the frame reaches. */
+  embedded?: { site: string; workspace: string };
+};
+/** `password_sign_in`: false when the studio takes no passwords. */
+export type Status = { setup: boolean; setup_token?: boolean; version: string; keeping?: Keeping; password_sign_in?: boolean };
 
 /** A workflow as the studio keeps it: `definition` is what the editor edits. */
 export type Definition = {
@@ -27,6 +35,8 @@ export type Definition = {
   expect_run_every?: string;
   /** How long a run may take (`10m`, at most `3h`): a longer one is stopped and fails. */
   timeout?: string;
+  /** Reminders before it goes live looked at and set aside: a kind (`long-workflow`), or a kind and its step. */
+  looked_at?: string[];
   /** The event a test or a preview runs on, kept with the workflow. */
   sample?: unknown;
   /** MCP: offered as a tool to AI assistants (the workspace's MCP server) and agents. */
@@ -39,6 +49,15 @@ export type Definition = {
   hide_values?: boolean;
   /** What one run saves a person (`5m`). */
   time_saved?: string | number;
+  /** The most its model calls may cost, in a run and in a day (UTC), in the price list's currency. */
+  budget?: { per_run?: number | string; per_day?: number | string };
+  /** What each run should achieve, with a number: measured at the end of a run that ends well. */
+  goal?: { what: string; measure: string; of?: string; target: string; unit?: string; on_missed?: string };
+  /** Kept cases: inputs it is tried on before it is turned on, each with what is expected of its run. */
+  cases?: { name: string; input?: unknown; answers?: Record<string, unknown>; fails?: Record<string, string>; expect?: unknown; checks?: unknown }[];
+  /** Notes and groups on the canvas: kept with the workflow, never read by a run. */
+  notes?: import("./flow/notes").CanvasNote[];
+  groups?: import("./flow/notes").CanvasGroup[];
 };
 /** MCP: a workflow offered as a tool - what a model reads to choose it, and the arguments it takes. */
 export type ToolOffer = {
@@ -74,7 +93,17 @@ export type WorkflowRecord = {
   // forms-and-resume: a form trigger's page.
   form?: string | null;
 };
-export type VersionRecord = { number: number; hash: string; created: number; by: string; definition: Definition; source?: VersionSource }; // developer CI/CD: source
+export type VersionRecord = {
+  number: number;
+  hash: string;
+  created: number;
+  by: string;
+  definition: Definition;
+  source?: VersionSource; // developer CI/CD
+  /** named versions: its name and note, when it has them. */
+  name?: string | null;
+  note?: string | null;
+};
 /** What a node refused a workflow's webhook since it started, and the addresses shut out now. // webhook guards */
 export type HookRefusals = {
   since: number;
@@ -92,19 +121,107 @@ export type Metrics = {
   duration_ms: { median: number; p95: number; max: number };
   tokens: { prompt_tokens: number; completion_tokens: number; total_tokens: number };
   steps: { name: string; runs: number; average_ms: number; failures: number; tokens: number }[];
+  /** The workflow's goal across its measured runs; null when it has none. */
+  goal?: GoalMetrics | null;
+  /** The tokens of its runs that asked a model, and their cost where there are prices; null when none asked one. */
+  cost?: CostMetrics | null;
 };
-export type CredentialSummary = { name: string; kind: string; fields: string[]; updated: number };
+/** What a run's AI tokens cost: `says` and `amount` only where its models have a price. */
+export type RunCost = {
+  tokens_in: number;
+  tokens_out: number;
+  amount?: number;
+  currency?: string;
+  prices_set?: string;
+  says?: string;
+  unpriced_tokens?: number;
+  /** The cost of one of what the goal counted, when it counts. */
+  each?: { says: string; unit: string | null };
+};
+export type CostMetrics = RunCost & { runs: number; priced: boolean; by_day: (RunCost & { day: string; runs: number })[] };
+/** The installation's prices: for a million tokens, each with the day it was set. */
+export type PriceList = {
+  currency: string;
+  prices: { model: string; input: number; output: number; cache_read?: number; cache_write?: number; set?: string }[];
+  by?: string;
+  at?: number;
+};
+/** A kept run replayed through a version: each step against the kept run, and how the run ended and its goal, then and now. */
+export type Replayed = {
+  same: boolean;
+  says: string;
+  steps: { step: string; replay: string; differs: boolean; detail: string[] }[];
+  ended: { then: string; now: string };
+  goal: { then: string | null; now: string | null };
+  stored: string;
+};
+/** A workflow made from an agent's run: the workflow (switched off), and what became of the agent's calls. */
+export type Drafted = {
+  workflow: { id: string; name: string; active: boolean };
+  calls: number;
+  left_out: string[];
+  from_trigger: string[];
+  masked: Record<string, number>;
+};
+/** One kept case's result: whether it passed, what differed, and its goal as measured. */
+export type CaseResult = { case: string; passed: boolean; differed: string[]; goal?: RunGoal | null };
+export type CasesRun = { cases: CaseResult[]; passed: number; failed: number; proves: string };
+/** A run's goal, measured: whether it was met, its numbers, and the whole of it in one sentence. */
+export type RunGoal = {
+  status: "met" | "missed" | "not_measured";
+  what: string;
+  value: number | null;
+  of?: number | null;
+  share?: number | null;
+  target: string;
+  unit?: string;
+  says: string;
+  why?: string;
+};
+type GoalCount = { met: number; missed: number; not_measured: number; met_percent: number | null; value: number; of?: number };
+export type GoalMetrics = GoalCount & { what?: string; target?: string; unit?: string; latest: string | null; by_day: (GoalCount & { day: string })[] };
+export type CredentialSummary = {
+  name: string;
+  kind: string;
+  fields: string[];
+  updated: number;
+  /** When it was made, and when a person last changed its values (seconds since 1970); null for one made before these were kept. */
+  created?: number | null;
+  changed?: number | null;
+  /** For one made before its times were kept: when this installation first saw it. */
+  first_seen?: number | null;
+  tags?: string[];
+};
 export type CredentialKind = {
   kind: string;
   label: string;
   fields: { name: string; optional: boolean; secret: boolean }[];
-  /** The app it is a sign-in of, and whether it is connected by signing in at the vendor (and the install is registered). */
+  /** The app it is a sign-in of, its name, and whether it is connected by signing in at the vendor, through the
+   * person's own app there (its Client ID and secret are the credential's). */
   app?: string | null;
+  service?: string | null;
   connect?: boolean;
-  registered?: boolean;
 };
+/** The kinds of credential, and the address a person's app at a vendor lists to send them back here (or why none). */
+export type CredentialKinds = { kinds: CredentialKind[]; callback?: string | null; callback_needs?: string | null };
 export type AppInput = { name: string; label: string; required: boolean; description: string; kind: string };
-export type AppAction = { name: string; label: string; description: string; write: boolean; list: boolean; inputs: AppInput[] };
+export type AppAction = {
+  name: string;
+  label: string;
+  description: string;
+  write: boolean;
+  list: boolean;
+  inputs: AppInput[];
+  /** The fields its result has, each with its kind, as its definition says them (none: not said). */
+  output?: { name: string; kind: string }[];
+};
+/** A credential checked (`Check`): whether it works (null: nothing was asked), why, and the action asked. */
+export type CredentialCheck = {
+  works: boolean | null;
+  state: "works" | "not_connected" | "run_out" | "failed" | "no_check";
+  words: string;
+  asked: string | null;
+};
 /** A trigger of an app's: what it asks for, and whether it asks the app (a poll) or the app calls it (a webhook). */
 export type AppTriggerInfo = { name: string; label: string; description: string; inputs: AppInput[]; kind: "poll" | "webhook"; every_ms: number | null; registers: boolean; setup: string }; // app triggers
 /** An app workflows may use, as its definition says (apps/<id>/app.yaml). */
@@ -117,26 +234,25 @@ export type AppInfo = {
   default_action: string | null;
   sign_ins: { id: string; label: string; connect: boolean }[];
   actions: AppAction[];
-  registered: boolean;
   triggers?: AppTriggerInfo[]; // app triggers
-};
-/** An app a person signs in to at the vendor, and the install's registration with it. */
-export type OauthApp = {
-  app: string;
-  name: string;
-  sign_in: string;
-  sign_ins?: string[];
-  docs: string | null;
-  registered: boolean;
-  client_id: string | null;
-  /** What else the registration holds (a developer token): whether each is set, never its value. */
-  fields?: { name: string; label: string; secret: boolean; set: boolean }[];
 };
 export type FileSummary = { path: string; content_type: string; size: number; sha256: string; updated: number };
 export type FilePreview = { rows: number; columns: string[]; first: Record<string, unknown>[] };
 export type Member = { user: string; email: string; name: string; role: Role };
 export type TriggerSummary = { workflow: string; name: string | null; kind: string; hook: string | null; every_ms: number | null; topic: string | null };
-export type WorkflowSummary = { id: string; name: string; active: boolean; trigger: string; updated: number };
+export type WorkflowSummary = {
+  id: string;
+  name: string;
+  active: boolean;
+  trigger: string;
+  updated: number;
+  /** folders and tags: the folder it is in (its whole name too), and its tags. */
+  folder?: string | null;
+  folder_path?: string | null;
+  tags?: string[];
+  /** Things to look at before it goes live. */
+  look?: number;
+};
 /** A schedule's settings as the studio reads them: in plain words, and its next times in UTC and on its own clock. */
 export type ScheduleTimes = { says: string; timezone: string; next: string[]; local: string[] }; // cron-schedules
 export type StepRun = {
@@ -177,6 +293,10 @@ export type Run = {
   kept?: string;
   /** The time it saved a person, in milliseconds (time_saved). */
   saved_ms?: number;
+  /** Its workflow's goal, measured when it ended well. */
+  goal?: RunGoal;
+  /** What it cost, by the installation's prices: worked out as it is read; only for a run that asked a model, while there are prices. */
+  cost?: RunCost;
 };
 /** A run that waits now, with its one-time address. */
 // forms-and-resume
@@ -256,6 +376,8 @@ export class ApiError extends Error {
   constructor(
     readonly status: number,
     message: string,
+    /** What the studio answered beside its words (a refusal's list, say). */
+    readonly data?: unknown,
   ) {
     super(message);
   }
@@ -292,7 +414,7 @@ export async function call<T>(method: "GET" | "POST" | "PUT" | "DELETE", path: s
   const data: unknown = await response.json().catch(() => ({}));
   if (!response.ok) {
     const error = (data as { error?: string }).error;
-    throw new ApiError(response.status, error ?? `the studio answered ${response.status}`);
+    throw new ApiError(response.status, error ?? `the studio answered ${response.status}`, data);
   }
   return data as T;
 }
@@ -323,13 +445,26 @@ export const api = {
   workflows: async () => (await call<{ workflows: WorkflowSummary[] }>("GET", "/api/workflows")).workflows,
   workflow: (id: string) => call<WorkflowRecord>("GET", `/api/workflows/${encodeURIComponent(id)}`),
   create: (definition: Definition) => call<WorkflowRecord>("POST", "/api/workflows", { definition }),
-  save: (id: string, definition: Definition) =>
-    call<WorkflowRecord>("PUT", `/api/workflows/${encodeURIComponent(id)}`, { definition }),
+  save: (id: string, definition: Definition, confirm_failing_cases?: boolean) =>
+    call<WorkflowRecord>("PUT", `/api/workflows/${encodeURIComponent(id)}`, { definition, confirm_failing_cases }),
   remove: (id: string) => call("DELETE", `/api/workflows/${encodeURIComponent(id)}`),
-  setActive: (id: string, active: boolean) =>
-    call<WorkflowRecord>("POST", `/api/workflows/${encodeURIComponent(id)}/active`, { active }),
-  test: async (id: string, definition: Definition, input: unknown) =>
-    (await call<{ run: Run }>("POST", `/api/workflows/${encodeURIComponent(id)}/test`, { definition, input })).run,
+  setActive: (id: string, active: boolean, confirm_failing_cases?: boolean) =>
+    call<WorkflowRecord>("POST", `/api/workflows/${encodeURIComponent(id)}/active`, { active, confirm_failing_cases }),
+  /** what runs cost: the installation's price list, and its admin setting it */
+  prices: () => call<PriceList>("GET", "/api/installation/prices"),
+  setPrices: (list: PriceList) => call<PriceList>("PUT", "/api/installation/prices", list),
+  /** a kept run put through the workflow as it is now, nothing sent; and kept as a case, masked */
+  replay: (id: string, run: string, definition?: Definition) => call<Replayed>("POST", `/api/workflows/${encodeURIComponent(id)}/replay`, { run, definition }),
+  /** A run of an agent made into a new workflow of fixed steps, switched off: its calls, each its tool's own step. */
+  draftFromRun: (id: string, run: string, step?: string) =>
+    call<Drafted>("POST", `/api/workflows/${encodeURIComponent(id)}/draft`, { run, step }),
+  keepAsCase: (id: string, run: string, name: string) =>
+    call<{ case: unknown; version: number; result: CaseResult | null; stores: string }>("POST", `/api/workflows/${encodeURIComponent(id)}/cases`, { run, name }),
+  /** kept cases: the cases a workflow carries, each run as a test run - which passed, and what differed. */
+  runCases: (id: string, definition?: Definition) => call<CasesRun>("POST", `/api/workflows/${encodeURIComponent(id)}/cases/run`, { definition }),
+  /** A test run, sending nothing: on `input`, or with "newest" on the newest item the trigger finds in its app now, kept nowhere. */
+  test: async (id: string, definition: Definition, input: unknown, from?: "newest") =>
+    (await call<{ run: Run }>("POST", `/api/workflows/${encodeURIComponent(id)}/test`, from ? { definition, from } : { definition, input })).run,
   runNow: (id: string, input: unknown) => call("POST", `/api/workflows/${encodeURIComponent(id)}/run`, { input }),
   dashboard: (range: Range) => call<Dashboard>("GET", `/api/dashboard?range=${range}`),
   overview: async (range: Range) => (await call<{ workspaces: ClientSummary[] }>("GET", `/api/overview?range=${range}`)).workspaces,
@@ -364,15 +499,17 @@ export const api = {
   waiting: async (id: string) => (await call<{ waiting: WaitingRun[] }>("GET", `/api/workflows/${encodeURIComponent(id)}/waiting`)).waiting,
   failed: async (id: string) =>
     (await call<{ failed: SetAside[] }>("GET", `/api/workflows/${encodeURIComponent(id)}/failed`)).failed,
-  runFailed: (id: string) =>
-    call<{ queued: number }>("POST", `/api/workflows/${encodeURIComponent(id)}/failed/run`, {}),
+  /** Runs the failed records again: from the step each failed at (the steps that had ended taken as they were), or from the start. */
+  runFailed: (id: string, from: "failed_step" | "start" = "failed_step") =>
+    call<{ queued: number }>("POST", `/api/workflows/${encodeURIComponent(id)}/failed/run`, { from }),
   templates: async () => (await call<{ templates: Template[] }>("GET", "/api/templates")).templates,
-  preview: async (id: string, definition: Definition, input: unknown, fromLast: boolean) =>
-    call<{ run: Run; input: unknown }>(
-      "POST",
-      `/api/workflows/${encodeURIComponent(id)}/preview`,
-      fromLast ? { definition, from: "last" } : { definition, input },
-    ),
+  /** A preview: on `input`, on the last real record ("last"), or on the newest item the trigger finds in its app now ("newest"). */
+  /** The workflow as it is being edited, on what its trigger really gives: every change shown, none made. */
+  preview: (id: string, definition: Definition) =>
+    call<{ run: Run; input: unknown; trigger?: Record<string, unknown> }>("POST", `/api/workflows/${encodeURIComponent(id)}/preview`, { definition }),
+  /** The same, for real: its changes are made. */
+  run: (id: string, definition: Definition) =>
+    call<{ run: Run; input: unknown; trigger?: Record<string, unknown> }>("POST", `/api/workflows/${encodeURIComponent(id)}/run`, { definition, here: true }),
   hookRefusals: (id: string) => call<HookRefusals>("GET", `/api/workflows/${encodeURIComponent(id)}/hook`), // webhook guards
   metrics: async (id: string) =>
     (await call<{ metrics: Metrics }>("GET", `/api/workflows/${encodeURIComponent(id)}/metrics`)).metrics,
@@ -391,22 +528,28 @@ export const api = {
     (await call<{ models: { id: string; name: string | null }[] }>("GET", `/api/credentials/${encodeURIComponent(credential)}/models`)).models,
   credentials: async () => (await call<{ credentials: CredentialSummary[] }>("GET", "/api/credentials")).credentials,
   apps: async () => (await call<{ apps: AppInfo[] }>("GET", "/api/apps")).apps,
-  oauthApps: () => call<{ apps: OauthApp[]; callback: string }>("GET", "/api/oauth/apps"),
-  registerOauth: (app: string, client_id: string, client_secret: string, fields: Record<string, string> = {}) =>
-    call("PUT", `/api/oauth/apps/${encodeURIComponent(app)}`, {
-      client_id,
-      ...(client_secret ? { client_secret } : {}),
-      ...(Object.keys(fields).length ? { fields } : {}),
-    }),
-  unregisterOauth: (app: string) => call("DELETE", `/api/oauth/apps/${encodeURIComponent(app)}`),
-  oauthStart: async (sign_in: string, name: string, fields: Record<string, string> = {}) =>
-    (await call<{ url: string }>("POST", "/api/oauth/start", Object.keys(fields).length ? { sign_in, name, fields } : { sign_in, name })).url,
-  credentialKinds: async () => (await call<{ kinds: CredentialKind[] }>("GET", "/api/credential-kinds")).kinds,
+  // The address vendors send people back to: the studio's configured one, or null with what it needs.
+  // `update`: an existing connection signed in again - to another of its app's ways in, its access, when `sign_in` says.
+  oauthStart: async (sign_in: string, name: string, fields: Record<string, string> = {}, update = false) =>
+    (await call<{ url: string }>("POST", "/api/oauth/start", { sign_in, name, ...(Object.keys(fields).length ? { fields } : {}), ...(update ? { update } : {}) }))
+      .url,
+  credentialKinds: () => call<CredentialKinds>("GET", "/api/credential-kinds"),
   addCredential: (name: string, kind: string, fields: Record<string, string>) =>
     call<CredentialSummary>("POST", "/api/credentials", { name, kind, fields }),
   changeCredential: (name: string, fields: Record<string, string>) =>
     call<CredentialSummary>("PUT", `/api/credentials/${encodeURIComponent(name)}`, { fields }),
   removeCredential: (name: string) => call("DELETE", `/api/credentials/${encodeURIComponent(name)}`),
+  /** A credential renamed, and the workflows that name it, its tags, alert channels and the assistant with it. */
+  renameCredential: (name: string, to: string) =>
+    call<{ workflows: { id: string; name: string; version: number }[]; alert_channels: number; assistant: boolean }>(
+      "POST",
+      `/api/credentials/${encodeURIComponent(name)}/rename`,
+      { to },
+    ),
+  checkCredential: (name: string) => call<CredentialCheck>("POST", `/api/credentials/${encodeURIComponent(name)}/test`, {}),
+  /** A part of a workflow as YAML, written as a workflow's file is; and YAML read back. */
+  yamlWritten: async (value: unknown) => (await call<{ text: string }>("POST", "/api/yaml/written", { value })).text,
+  yamlRead: async (text: string) => (await call<{ value: unknown }>("POST", "/api/yaml/read", { text })).value,
   files: async () => (await call<{ files: FileSummary[] }>("GET", "/api/files")).files,
   uploadFile: (path: string, content: { text?: string; base64?: string }, contentType = "") =>
     call<FileSummary>("POST", "/api/files", {
@@ -427,6 +570,8 @@ export const api = {
     call("PUT", `/api/workspaces/${encodeURIComponent(id)}/members/${encodeURIComponent(user)}`, { role }),
   changePassword: (password: string, newPassword: string) => call("POST", "/api/password", { password, new_password: newPassword }),
   renameWorkspace: (id: string, name: string) => call("PUT", `/api/workspaces/${encodeURIComponent(id)}`, { name }),
+  /** The installation's admin deletes a workspace; refused while one of its workflows is live, or if it is the last. */
+  removeWorkspace: (id: string) => call<{ removed: string }>("DELETE", `/api/workspaces/${encodeURIComponent(id)}`),
   removeMember: (id: string, user: string) =>
     call("DELETE", `/api/workspaces/${encodeURIComponent(id)}/members/${encodeURIComponent(user)}`),
   /** The workspace's variables (`vars`), and whether this member may change them. */

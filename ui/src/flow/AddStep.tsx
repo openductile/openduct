@@ -48,6 +48,8 @@ const WORDS: Record<string, string> = {
   respond: "respond answer reply webhook response status return caller http",
   run_workflow: "run call workflow subworkflow sub reuse another execute",
   for_each: "loop each list items repeat iterate",
+  repeat: "repeat retry again until poll try tries good enough",
+  parallel: "parallel at once same time concurrent branches together fan out",
   http: "api rest request call get post webhook",
   mcp: "mcp model context protocol tool tools server assistant agent ai", // MCP
   lookup: "csv file table find row rates",
@@ -56,6 +58,8 @@ const WORDS: Record<string, string> = {
   postgres: "sql database query insert pgvector rag",
   mysql: "sql database query insert select mariadb", // sql databases
   sqlserver: "sql database query insert select mssql microsoft azure t-sql", // sql databases
+  mongodb: "mongo nosql document database collection find insert update delete aggregate atlas",
+  ldap: "ldap directory active directory openldap freeipa people users groups members dn search",
   email: "mail smtp send",
   telegram: "chat message bot notify",
   slack: "chat message channel notify",

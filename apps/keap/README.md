@@ -10,10 +10,10 @@ Labels are reworded in plain words. The vendor's API reference: <https://develop
 
 ## Signing in
 
-- **Sign in with Keap** (`keap`), OAuth 2.0: the installation registers an app with Keap once, in Keap's developer
-  portal (<https://developer.keap.com>), with the callback address shown under **Settings → App sign-ins**
-  (`https://<your studio>/oauth/callback`); Keap gives a client id and a secret, entered there. Keap has one scope,
-  `full`. Each workspace then connects its own Keap account under Credentials.
+- **Sign in with Keap** (`keap`), OAuth 2.0: whoever adds the credential registers an app with Keap, in Keap's
+  developer portal (<https://developer.keap.com>), with the callback address shown in the credential's form
+  (`https://<your studio>/oauth/callback`); Keap gives a client id and a secret, typed into the credential before
+  **Connect**. Keap has one scope, `full`.
 - **A personal access token or service account key** (`keap_key`): made in Keap for one user (a personal access
   token acts as that user) or, by an admin, for the whole account (a service account key); sent as
   `Authorization: Bearer`, as Keap's own SDK samples send it. Keap allows such keys fewer requests than an app's sign-in.

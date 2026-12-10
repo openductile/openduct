@@ -10,6 +10,7 @@ import { api, type CredentialSummary, type Role } from "./api";
 import { deliveryApi, type ApiToken, type Delivery, type Environment, type GitSettings } from "./deliveryApi";
 import { Sym } from "./Sym";
 import { Copy } from "./Trigger";
+import { TokenScopes, scopesInWords } from "./TokenScopes"; // scopes of the public API
 
 function Row(props: { name: string; about?: string; children: ReactNode }) {
   return (
@@ -43,7 +44,7 @@ export function ApiTokens(props: { workspace: string; role: Role }) {
   if (!tokens) return <p className="hint set-loading">{trouble || "…"}</p>;
   return (
     <div className="api-tokens">
-      <Row name="Tokens" about="Sent as Authorization: Bearer odapi_… by the command line and CI">
+      <Row name="Tokens" about="Sent as Authorization: Bearer odapi_… by the command line, CI and other programs">
         {tokens.length === 0 ? (
           <span className="set-value">None yet</span>
         ) : (
@@ -52,10 +53,11 @@ export function ApiTokens(props: { workspace: string; role: Role }) {
               <li key={t.id}>
                 <span>{t.name}</span> <code className="hint">…{t.hint}</code>{" "}
                 <span className="hint">
-                  {t.role}, {t.workflows ? t.workflows.join(", ") : "every workflow"}, {t.expired ? "expired" : `until ${day(t.expires)}`}
+                  {t.role}, {t.scopes ? scopesInWords(t.scopes) : t.workflows ? t.workflows.join(", ") : "every workflow"}, {t.per_minute} a minute,{" "}
+                  {t.expired ? "expired" : `until ${day(t.expires)}`}
                 </span>
                 <button
-                  className="quiet"
+                  className="quiet danger-quiet"
                   onClick={() =>
                     deliveryApi
                       .revokeToken(t.id)
@@ -88,6 +90,13 @@ export function ApiTokens(props: { workspace: string; role: Role }) {
           }}
         />
         {trouble && <span className="error set-note">{trouble}</span>}
+        <span className="hint">
+          The public API is described at{" "}
+          <a href="/api/openapi.json" target="_blank" rel="noreferrer">
+            /api/openapi.json
+          </a>{" "}
+          (OpenAPI 3.1).
+        </span>
       </Row>
     </div>
   );
@@ -99,7 +108,9 @@ function NewToken(props: { role: Role; onMade: (t: ApiToken) => void }) {
   const [name, setName] = useState("");
   const [role, setRole] = useState<Role>("editor");
   const [days, setDays] = useState(90);
+  const [perMinute, setPerMinute] = useState(120);
   const [scopes, setScopes] = useState("");
+  const [parts, setParts] = useState<string[] | null>(null); // scopes of the public API
   const [note, setNote] = useState("");
   const allowed = ROLES.slice(0, ROLES.indexOf(props.role) + 1);
   const submit = async (e: FormEvent) => {
@@ -110,7 +121,14 @@ function NewToken(props: { role: Role; onMade: (t: ApiToken) => void }) {
       .map((s) => s.trim())
       .filter(Boolean);
     try {
-      const t = await deliveryApi.makeToken({ name: name.trim(), role, days, workflows: workflows.length ? workflows : null });
+      const t = await deliveryApi.makeToken({
+        name: name.trim(),
+        role,
+        days,
+        workflows: parts === null && workflows.length ? workflows : null,
+        ...(parts !== null ? { scopes: parts } : {}),
+        per_minute: perMinute,
+      });
       setName("");
       setScopes("");
       props.onMade(t);
@@ -132,8 +150,15 @@ function NewToken(props: { role: Role; onMade: (t: ApiToken) => void }) {
         Days
         <input type="number" min={1} max={365} aria-label="Days it lasts" value={days} onChange={(e) => setDays(Number(e.target.value))} />
       </label>
-      <input aria-label="Only these workflows" placeholder="Only these workflows (billing-*, …): all if empty" value={scopes} onChange={(e) => setScopes(e.target.value)} />
-      <button disabled={!name.trim() || days < 1 || days > 365}>
+      <label className="narrow">
+        A minute
+        <input type="number" min={1} max={1000} aria-label="Requests a minute" value={perMinute} onChange={(e) => setPerMinute(Number(e.target.value))} />
+      </label>
+      <TokenScopes value={parts} onChange={setParts} />
+      {parts === null && (
+        <input aria-label="Only these workflows" placeholder="Only these workflows (billing-*, …): all if empty" value={scopes} onChange={(e) => setScopes(e.target.value)} />
+      )}
+      <button disabled={!name.trim() || days < 1 || days > 365 || perMinute < 1 || perMinute > 1000 || parts?.length === 0}>
         <Sym name="key" />
         Make an API token
       </button>
@@ -164,13 +189,21 @@ export function EnvironmentSettings(props: { workspace: string; admin: boolean; 
       .catch((e: Error) => setNote({ ok: false, text: e.message }));
   }, [props.workspace]);
   if (!d) return <p className="hint set-loading">{note?.text || "…"}</p>;
+  // What a change did, said where it was made: these save at once, with no Save button.
+  const said = (changes: Parameters<typeof deliveryApi.saveSettings>[0]) => {
+    if (changes.locked === true) return "Saved: workflows here now change only by a push or a promotion";
+    if (changes.locked === false) return "Saved: people can change workflows here again";
+    if ("environment" in changes) return `Saved: this workspace is ${KINDS.find((k) => k.kind === changes.environment)?.label ?? "None"}`;
+    if ("order" in changes) return `Saved: order ${changes.order}`;
+    return "Saved.";
+  };
   const save = async (changes: Parameters<typeof deliveryApi.saveSettings>[0]) => {
     setNote(null);
     try {
       const got = await deliveryApi.saveSettings(changes);
       setD(got);
       props.onLoaded?.(got);
-      setNote({ ok: true, text: "Saved." });
+      setNote({ ok: true, text: said(changes) });
     } catch (err) {
       setNote({ ok: false, text: err instanceof Error ? err.message : "cannot save it" });
     }
@@ -200,12 +233,21 @@ export function EnvironmentSettings(props: { workspace: string; admin: boolean; 
         </Row>
       )}
       <Row name="Changes only by push or promotion" about="People cannot edit, add or delete workflows here in the studio">
-        <label className="switch">
-          <input type="checkbox" aria-label="Changes only by push or promotion" checked={d.locked} disabled={!props.admin} onChange={(e) => save({ locked: e.target.checked })} />
-          <span />
+        <label className={`on-off${d.locked ? " on" : ""}`}>
+          <span className="switch small">
+            <input type="checkbox" aria-label="Changes only by push or promotion" checked={d.locked} disabled={!props.admin} onChange={(e) => save({ locked: e.target.checked })} />
+            <span />
+          </span>
+          {d.locked ? "On" : "Off"}
         </label>
       </Row>
-      {note && <span className={note.ok ? "ok set-note" : "error set-note"}>{note.text}</span>}
+      {note && (
+        <div className="set-said">
+          <span className={note.ok ? "ok set-note" : "error set-note"} role="status">
+            {note.text}
+          </span>
+        </div>
+      )}
     </div>
   );
 }
@@ -217,7 +259,7 @@ const HOSTS: { provider: GitSettings["provider"]; label: string }[] = [
 ];
 
 /** The workspace's repository: where its workflows are saved to and deployed from. */
-export function GitSync(props: { workspace: string; admin: boolean }) {
+export function GitSync(props: { workspace: string; admin: boolean; onGo?: (to: string) => void }) {
   const [d, setD] = useState<Delivery | null>(null);
   const [credentials, setCredentials] = useState<CredentialSummary[]>([]);
   const [form, setForm] = useState<GitSettings>({ provider: "github", url: "", branch: "main", folder: "workflows", credential: "", changes: "commit" });
@@ -260,7 +302,7 @@ export function GitSync(props: { workspace: string; admin: boolean }) {
     <div className="git-sync">
       {props.admin && (
         <form
-          className="set-row git-form"
+          className="set-row set-stack git-form"
           aria-label="The repository"
           onSubmit={(e) => {
             e.preventDefault();
@@ -274,42 +316,73 @@ export function GitSync(props: { workspace: string; admin: boolean }) {
             <span>Repository</span>
             <span className="hint">Its https address, a branch, a folder, and a bearer credential holding a token that may write to it</span>
           </div>
-          <div className="set-control set-inline">
-            <select aria-label="Git host" value={form.provider} onChange={(e) => set("provider", e.target.value)}>
-              {HOSTS.map((h) => (
-                <option key={h.provider} value={h.provider}>
-                  {h.label}
-                </option>
-              ))}
-            </select>
-            <input aria-label="Repository address" placeholder="https://github.com/owner/repo" value={form.url} onChange={(e) => set("url", e.target.value)} required />
-            <input aria-label="Branch" value={form.branch} onChange={(e) => set("branch", e.target.value)} required />
-            <input aria-label="Folder" placeholder="The repository's top" value={form.folder} onChange={(e) => set("folder", e.target.value)} />
-            <select aria-label="Token credential" value={form.credential} onChange={(e) => set("credential", e.target.value)} required>
-              <option value="">A bearer credential…</option>
-              {bearers.map((c) => (
-                <option key={c.name} value={c.name}>
-                  {c.name}
-                </option>
-              ))}
-            </select>
-            <select aria-label="Changes go" value={form.changes} onChange={(e) => set("changes", e.target.value)}>
-              <option value="commit">As a commit to the branch</option>
-              <option value="pull_request">As a pull request</option>
-            </select>
+          <div className="set-control git-grid">
+            <label className="git-field git-host">
+              <span>Host</span>
+              <select aria-label="Git host" value={form.provider} onChange={(e) => set("provider", e.target.value)}>
+                {HOSTS.map((h) => (
+                  <option key={h.provider} value={h.provider}>
+                    {h.label}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label className="git-field git-url">
+              <span>Address</span>
+              <input aria-label="Repository address" placeholder="https://github.com/owner/repo" value={form.url} onChange={(e) => set("url", e.target.value)} required />
+            </label>
+            <label className="git-field">
+              <span>Branch</span>
+              <input aria-label="Branch" value={form.branch} onChange={(e) => set("branch", e.target.value)} required />
+            </label>
+            <label className="git-field">
+              <span>Folder</span>
+              <input aria-label="Folder" placeholder="The repository's top" value={form.folder} onChange={(e) => set("folder", e.target.value)} />
+            </label>
+            <label className="git-field git-half">
+              <span>Token credential</span>
+              <select aria-label="Token credential" value={form.credential} disabled={!bearers.length && !form.credential} onChange={(e) => set("credential", e.target.value)} required>
+                <option value="">{bearers.length ? "Choose a bearer credential" : "No bearer credential yet"}</option>
+                {bearers.map((c) => (
+                  <option key={c.name} value={c.name}>
+                    {c.name}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label className="git-field git-half">
+              <span>Changes go</span>
+              <select aria-label="Changes go" value={form.changes} onChange={(e) => set("changes", e.target.value)}>
+                <option value="commit">As a commit to the branch</option>
+                <option value="pull_request">As a pull request</option>
+              </select>
+            </label>
             {form.provider === "gitlab" && (
-              <input aria-label="GitLab signing token" placeholder="GitLab's signing token (whsec_…), if set" value={String(form.signing_token ?? "")} onChange={(e) => set("signing_token", e.target.value)} />
+              <label className="git-field git-half">
+                <span>GitLab signing token</span>
+                <input aria-label="GitLab signing token" placeholder="whsec_…, if set" value={String(form.signing_token ?? "")} onChange={(e) => set("signing_token", e.target.value)} />
+              </label>
             )}
-            <button disabled={busy}>
-              <Sym name="check" />
-              Save the repository
-            </button>
-            {d.git && (
-              <button type="button" className="quiet" disabled={busy} onClick={() => act(async () => (shown(await deliveryApi.saveSettings({ git: null })), "Git sync is off."))}>
-                <Sym name="close" />
-                Stop syncing
+            {!bearers.length && props.onGo && (
+              <p className="git-none hint">
+                The token goes in a credential of the Bearer token kind.{" "}
+                <button type="button" className="quiet" onClick={() => props.onGo!("/credentials")}>
+                  Add one
+                </button>
+              </p>
+            )}
+            <div className="git-do">
+              <button className="primary" disabled={busy || !form.url.trim() || !form.branch.trim() || !form.credential}>
+                <Sym name="check" />
+                Save the repository
               </button>
-            )}
+              {d.git && (
+                <button type="button" className="quiet" disabled={busy} onClick={() => act(async () => (shown(await deliveryApi.saveSettings({ git: null })), "Git sync is off."))}>
+                  <Sym name="close" />
+                  Stop syncing
+                </button>
+              )}
+            </div>
           </div>
         </form>
       )}

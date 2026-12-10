@@ -9,9 +9,11 @@ pub mod braces;
 mod crypto;
 pub mod from_cel;
 pub(crate) mod helpers;
+mod layout;
 mod more;
 pub mod read;
 mod shared;
+mod tables;
 pub mod to_cel;
 mod xml;
 

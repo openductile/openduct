@@ -45,13 +45,17 @@ for head in $heads; do
   for run in $runs; do
     # Every job of that run passed: none failed, none was skipped, and the run was a whole one - except the full test
     # (ci.yml `full`, its shards, and `release`), which runs only when started by hand and is skipped on every pull
-    # request. A matrix job skipped whole is named with its expressions unread ("shard ${{ matrix.shard }}"), so the
-    # shards are known by the start of their name.
+    # request, and the container image (with Docker Compose and Kubernetes, which run it) and fuzzing, which in a
+    # private repository run only before a release. A
+    # matrix job skipped whole is named with its expressions unread ("shard ${{ matrix.shard }}"), so the shards are
+    # known by the start of their name.
     verdict="$(gh api "repos/$repo/actions/runs/$run/jobs?filter=latest&per_page=100" \
       --jq '[.jobs | length, ([.[] | select(.conclusion != "success"
                                 and (.conclusion != "skipped"
                                      or ((.name | startswith("Integration tests, shard") or . == "Release builds"
-                                          or . == "Integration tests and release builds") | not)))]
+                                          or . == "Integration tests and release builds"
+                                          or . == "The container image" or . == "Fuzzing"
+                                          or . == "Docker Compose" or . == "Kubernetes") | not)))]
              | length)] | join(" ")' 2>/dev/null)" || continue
     jobs="${verdict%% *}"
     not_passed="${verdict##* }"

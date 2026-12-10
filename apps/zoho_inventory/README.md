@@ -13,9 +13,9 @@ Written by hand from Zoho Inventory's API v1 reference, <https://www.zoho.com/in
 
 **Sign in with Zoho**, one sign-in per data center: United States (`zoho_inventory`), Europe (`zoho_inventory_eu`),
 India (`_in`), Australia (`_au`), Japan (`_jp`), Canada (`_ca`), Saudi Arabia (`_sa`) and China (`_cn`) - the one
-the Zoho account is in. Once, the installation's admin registers a server-based client at
-<https://api-console.zoho.com> with OpenDuct's callback address as its redirect URI, and enters its client id and
-secret under *Settings → App sign-ins*. Signing in asks for `ZohoInventory.items.ALL`, `contacts.READ`,
+the Zoho account is in. Whoever adds the credential registers a server-based client at <https://api-console.zoho.com>
+with the callback address shown in the credential's form as its redirect URI, and types its client id and secret into
+the credential. Signing in asks for `ZohoInventory.items.ALL`, `contacts.READ`,
 `purchaseorders.CREATE` and `settings.READ`, and keeps the default organization's id; each action takes another
 organization's id when given.
 

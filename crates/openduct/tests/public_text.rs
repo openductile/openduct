@@ -57,6 +57,14 @@ const RUN: &str = "Run against a live test account on 20";
 #[test]
 fn every_app_says_in_one_of_two_sentences_whether_it_was_run_live_and_the_notes_count_the_same() {
     let (mut live, mut not, mut wrong) = (0, 0, Vec::new());
+    // The day this version was released, as the changelog's heading for it says: none while it is not yet.
+    let changelog = read("CHANGELOG.md");
+    let heading = format!("## [{}] - ", env!("CARGO_PKG_VERSION"));
+    let released: Option<String> = changelog
+        .lines()
+        .find_map(|l| l.strip_prefix(&heading))
+        .map(|day| day.chars().take(10).collect());
+    let released = released.as_deref();
     for entry in std::fs::read_dir(root().join("apps")).unwrap().flatten() {
         if !entry.path().join("app.yaml").exists() {
             continue;
@@ -70,7 +78,13 @@ fn every_app_says_in_one_of_two_sentences_whether_it_was_run_live_and_the_notes_
             .trim_start();
         match (tested.starts_with(NOT_RUN), tested.starts_with(RUN)) {
             (true, false) if text.matches(RUN).count() == 0 => not += 1,
-            (false, true) if text.matches(NOT_RUN).count() == 0 => live += 1,
+            // Counted for this release if run by its date: one run live since is the next release's to count.
+            (false, true) if text.matches(NOT_RUN).count() == 0 => {
+                let on = tested.get(RUN.len() - 2..RUN.len() + 8).unwrap_or_default();
+                if released.is_none_or(|day| on <= day) {
+                    live += 1;
+                }
+            }
             _ => wrong.push(format!(
                 "apps/{id}/README.md: Tested begins with neither sentence, or holds both"
             )),

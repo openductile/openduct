@@ -30,8 +30,15 @@ mod merge;
 mod more;
 pub use hook_stream::HookStream;
 pub use more::{MAX_RESPOND_WITHIN, RESPOND_WITHIN, Respond};
+mod repeat; // steps tried until good
 mod retrieval; // retrieval
+mod retry; // a step's tries, and an agent tool's
 mod shell; // command and SSH
+mod step_more; // a step's fingerprint and its key
+mod undo; // what undoes a step
+pub(crate) use repeat::Repeat;
+mod together; // steps that go at the same time
+pub(crate) use together::Branch;
 mod storage; // storage
 pub(crate) mod tables; // data tables
 mod waits; // forms-and-resume
@@ -40,6 +47,7 @@ mod web; // web
 pub use app_trigger::AppTrigger; // app triggers
 pub(crate) use merge::{Join, Merge, MergeMode, Prefer};
 pub use more::duration;
+pub(crate) use step_more::StepMore;
 
 /// The most steps a workflow has, branches and loops included.
 pub const MAX_STEPS: usize = 200;
@@ -64,6 +72,8 @@ pub struct Workflow {
     pub timeout: Option<Duration>,
     /// Where its failed runs go, what its history keeps and shows, the time each run saves (see [`crate::runs`]).
     pub runs: crate::runs::RunSettings,
+    /// What each step has besides its kind and its tries, by the step's name.
+    pub(crate) more: std::collections::HashMap<String, StepMore>,
 }
 
 /// What starts a run.
@@ -84,12 +94,18 @@ pub enum Trigger {
     /// A run at set times - a cron expression, or every day, weekday, week or month at a time, or every hour at a
     /// minute - in the schedule's time zone.
     Calendar(crate::calendar::Calendar),
-    /// A run for every message of a topic.
-    Topic { name: String, earliest: bool },
+    /// A run for every message of a topic. `may_wait`: its runs may stop to wait for an answer - and the messages
+    /// after one that waits run without waiting for it.
+    Topic {
+        name: String,
+        earliest: bool,
+        may_wait: bool,
+    },
     /// A run when someone asks for one: the studio's Run button, or `POST /api/workflows/<id>/run`.
     Manual,
-    /// A run for each record another workflow sends to CatchErr: that record, with why its run failed.
-    Failed { workflow: String },
+    /// A run for each record another workflow sends to CatchErr: that record, with why its run failed. `may_wait`:
+    /// its runs may stop to wait for an answer, as a topic's may.
+    Failed { workflow: String, may_wait: bool },
     /// A run for each failed run another workflow sends here, naming this one in its `on_failure`.
     FailedRuns,
     /// A run for each message of a conversation, on the studio's chat page, a site's or a front end's: see
@@ -121,6 +137,43 @@ pub struct Step {
     pub retry_wait: Duration,
     /// Whether the run goes on when the step fails at its last try (its result is then `{"error": ...}`).
     pub continue_on_error: bool,
+    /// What undoes it, when a later step makes the run fail ([`undo`]): none for most steps.
+    pub undo: Vec<Step>,
+}
+
+impl Kind {
+    /// The lists of steps a step holds and runs itself: a branch's, a loop's, a case's, a parallel step's branches'
+    /// (not an AI step's routes).
+    pub(crate) fn held(&self) -> Vec<&[Step]> {
+        match self {
+            Kind::If { then, otherwise, .. } => vec![then, otherwise],
+            Kind::ForEach { steps, .. } => vec![steps],
+            Kind::Switch { cases, otherwise } => cases
+                .iter()
+                .map(|c| c.steps.as_slice())
+                .chain([otherwise.as_slice()])
+                .collect(),
+            Kind::Parallel(branches) => branches.iter().map(|b| b.steps.as_slice()).collect(),
+            Kind::Repeat(r) => vec![&r.steps],
+            _ => Vec::new(),
+        }
+    }
+
+    /// The same, to change.
+    pub(crate) fn held_mut(&mut self) -> Vec<&mut Vec<Step>> {
+        match self {
+            Kind::If { then, otherwise, .. } => vec![then, otherwise],
+            Kind::ForEach { steps, .. } => vec![steps],
+            Kind::Switch { cases, otherwise } => cases
+                .iter_mut()
+                .map(|c| &mut c.steps)
+                .chain([otherwise])
+                .collect(),
+            Kind::Parallel(branches) => branches.iter_mut().map(|b| &mut b.steps).collect(),
+            Kind::Repeat(r) => vec![&mut r.steps],
+            _ => Vec::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -137,7 +190,13 @@ pub enum Kind {
     ForEach {
         items: Compiled,
         steps: Vec<Step>,
+        /// How many items go at the same time: 1 (one after another, the default) to 10.
+        at_once: usize,
     },
+    /// Branches of steps that go at the same time ([`together`]).
+    Parallel(Vec<Branch>),
+    /// Steps tried again until a condition holds ([`repeat`]).
+    Repeat(Box<Repeat>),
     Http(Http),
     /// A step that talks to a model (see [`crate::apps`]).
     App(App),
@@ -227,6 +286,10 @@ pub enum Kind {
     /// A model works a desktop the admin runs, from pictures of it (see [`crate::computer`]).
     Computer(Box<crate::computer::ComputerStep>),
     Database(Box<crate::databases::Query>), // sql databases: MySQL, SQL Server, newer PostgreSQL
+    /// A MongoDB collection's documents found, inserted, updated, deleted or aggregated (see [`crate::databases::mongo`]).
+    Mongo(Box<crate::databases::mongo::MongoStep>),
+    /// A directory's entries searched, added, changed or deleted over LDAP (see [`crate::ldap`]).
+    Ldap(Box<crate::ldap::LdapStep>),
     /// Files in a folder or on a server, an archive, or Redis's keys (see [`crate::storage`]).
     Storage(crate::storage::StorageStep),
     /// A page of a real browser opened, acted on and read (see [`crate::browser`]).
@@ -395,12 +458,15 @@ impl Workflow {
                     | "expect_run_every"
                     | "sample"
                     | "timeout"
+                    | "looked_at" // reminders before it goes live, looked at and set aside
                     | "tool" // MCP
+                    | "notes"
+                    | "groups" // notes and groups on the canvas
             ) && !crate::runs::SETTINGS.contains(&key.as_str())
             {
                 return Err(format!(
                     "{key:?} is not a workflow setting: name, trigger, steps, description, category, format, language, \
-                     runs_at_once, expect_run_every, timeout, sample, {}",
+                     runs_at_once, expect_run_every, timeout, sample, looked_at, notes, groups, {}",
                     crate::runs::SETTINGS.join(", ")
                 ));
             }
@@ -428,7 +494,7 @@ impl Workflow {
         openduct_expr::language(&language).map_err(|e| format!("language: {e}"))?;
         let trigger = trigger(top.get("trigger")).map_err(|e| format!("trigger: {e}"))?;
         crate::watch::expected(top.get("expect_run_every"))?;
-        if matches!(&trigger, Trigger::Failed { workflow } if *workflow == id) {
+        if matches!(&trigger, Trigger::Failed { workflow, .. } if *workflow == id) {
             return Err("trigger: failed.workflow: another workflow, not this one".to_owned());
         }
         let mut reader = Reader {
@@ -436,8 +502,10 @@ impl Workflow {
             format: crate::template::Format::read(top.get("format"))?,
             names: HashSet::new(),
             count: 0,
+            more: std::collections::HashMap::new(),
         };
         let mut steps = reader.steps(top.get("steps"), "steps")?;
+        crate::canvas::check(top.get("notes"), top.get("groups"), &reader.names)?; // never read by a run
         crate::agent::memory_step::link(&mut steps)?; // memory step: the agent's memory it reaches
         let tool = crate::tool::offered(top.get("tool"), &name, &trigger)?; // MCP
         if let Trigger::Chat(chat) = &trigger {
@@ -468,7 +536,8 @@ impl Workflow {
                     .ok_or("timeout: how long a run may take before it is stopped and failed, as 30s, 10m or 2h: at most 3h")?,
             ),
         };
-        let runs = crate::runs::read(top, &id)?;
+        let runs = crate::runs::read(top, &id, &|source, at| reader.template(source, at))?;
+        crate::cases::check(&steps, &runs.cases)?;
         if runs.keep.keeps_steps_only() && answers_from_history(&trigger, tool.as_ref()) {
             return Err("keep_runs: a chat's and a tool's answers are read from their runs: keep its successful runs \
                         whole (all)"
@@ -483,6 +552,7 @@ impl Workflow {
             tool, // MCP
             timeout,
             runs,
+            more: reader.more,
         })
     }
 }
@@ -573,7 +643,7 @@ fn trigger(value: Option<&Json>) -> Result<Trigger, String> {
             Ok(Trigger::Every(every))
         }
         "topic" => {
-            only(&["name", "start"])?;
+            only(&["name", "start", "may_wait"])?;
             let name = text(settings.get("name"))
                 .ok_or("topic.name: the topic to read")?
                 .to_owned();
@@ -582,7 +652,11 @@ fn trigger(value: Option<&Json>) -> Result<Trigger, String> {
                 Some("earliest") => true,
                 Some(other) => return Err(format!("topic.start: earliest or latest, not {other:?}")),
             };
-            Ok(Trigger::Topic { name, earliest })
+            Ok(Trigger::Topic {
+                name,
+                earliest,
+                may_wait: may_wait(&settings, "topic")?,
+            })
         }
         "manual" => {
             only(&[])?;
@@ -591,17 +665,30 @@ fn trigger(value: Option<&Json>) -> Result<Trigger, String> {
         // forms-and-resume
         "form" => Ok(Trigger::Form(Box::new(crate::forms::trigger(&settings, "form")?))),
         "failed" => {
-            only(&["workflow"])?;
-            // Without a workflow: the failed runs every workflow naming this one in its `on_failure` sends.
-            match settings.get("workflow") {
-                None | Some(Json::Null) => Ok(Trigger::FailedRuns),
-                Some(Json::String(w)) if w.trim().is_empty() => Ok(Trigger::FailedRuns),
-                Some(Json::String(w)) => Ok(Trigger::Failed {
-                    workflow: w.trim().to_owned(),
-                }),
+            only(&["workflow", "may_wait"])?;
+            let waits = may_wait(&settings, "failed")?;
+            let workflow = match settings.get("workflow") {
+                None | Some(Json::Null) => None,
+                Some(Json::String(w)) if w.trim().is_empty() => None,
+                Some(Json::String(w)) => Some(w.trim().to_owned()),
                 Some(_) => {
-                    Err("failed.workflow: the id of the workflow whose failed runs start this one".to_owned())
+                    return Err(
+                        "failed.workflow: the id of the workflow whose failed runs start this one".to_owned(),
+                    );
                 }
+            };
+            match workflow {
+                Some(workflow) => Ok(Trigger::Failed {
+                    workflow,
+                    may_wait: waits,
+                }),
+                None if waits => Err(
+                    "failed.may_wait: for failed.workflow - a workflow that other workflows' \
+                                      on_failure names may wait already, as one started by a webhook may"
+                        .to_owned(),
+                ),
+                // Without a workflow: the failed runs every workflow naming this one in its `on_failure` sends.
+                None => Ok(Trigger::FailedRuns),
             }
         }
         "chat" => Ok(Trigger::Chat(Box::new(crate::chat::Chat::parse(&settings)?))), // chat trigger
@@ -619,13 +706,25 @@ fn trigger(value: Option<&Json>) -> Result<Trigger, String> {
     }
 }
 
+/// A topic's or another workflow's failures' `may_wait`: whether its runs may stop to wait for an answer.
+fn may_wait(settings: &Map<String, Json>, kind: &str) -> Result<bool, String> {
+    match settings.get("may_wait") {
+        None | Some(Json::Null) => Ok(false),
+        Some(Json::Bool(b)) => Ok(*b),
+        Some(_) => Err(format!(
+            "{kind}.may_wait: true, to let its runs wait for an answer - a form, an approval, an agent's call a person \
+             approves first. The messages after one that waits run without waiting for it"
+        )),
+    }
+}
+
 /// The longest script, and how long one runs: by default and at most.
 const MAX_SCRIPT: usize = 256 * 1024;
 const SCRIPT_TIME: Duration = Duration::from_secs(10);
 const MAX_SCRIPT_TIME: Duration = Duration::from_secs(60);
 /// The most parameters a `postgres` step passes.
 const MAX_PARAMS: usize = 100;
-const COMMON: &[&str] = &["name", "retry", "on_error"];
+const COMMON: &[&str] = &["name", "retry", "on_error", "idempotency_key", "undo", "off"];
 
 struct Reader {
     language: String,
@@ -633,6 +732,8 @@ struct Reader {
     format: crate::template::Format,
     names: HashSet<String>,
     count: usize,
+    /// What each step read has besides its kind and its tries.
+    more: std::collections::HashMap<String, StepMore>,
 }
 
 impl Reader {
@@ -745,21 +846,7 @@ impl Reader {
         if !self.names.insert(name.clone()) {
             return Err(format!("{at}: another step has this name"));
         }
-        let (mut attempts, mut retry_wait) = (1, Duration::from_secs(1));
-        if let Some(retry) = fields.get("retry") {
-            let r = retry
-                .as_object()
-                .ok_or_else(|| format!("{at}.retry: {{attempts: 3, wait: 2s}}"))?;
-            attempts = r
-                .get("attempts")
-                .and_then(Json::as_u64)
-                .filter(|n| (1..=10).contains(n))
-                .and_then(|n| u32::try_from(n).ok())
-                .ok_or_else(|| format!("{at}.retry.attempts: 1 to 10"))?;
-            if let Some(w) = text(r.get("wait")) {
-                retry_wait = duration(w).ok_or_else(|| format!("{at}.retry.wait: as 2s or 1m"))?;
-            }
-        }
+        let (attempts, retry_wait) = retry::read(fields, &at)?;
         let continue_on_error = match text(fields.get("on_error")) {
             None | Some("stop") => false,
             Some("continue") => true,
@@ -767,12 +854,18 @@ impl Reader {
         };
         let body = fields.get(kind.as_str()).unwrap_or(&Json::Null);
         let kind = self.kind(kind, &name, body, &format!("{at}.{kind}"))?;
+        together::tried_as_one(fields, &kind, &at)?;
+        let undo = self.undo(fields.get("undo"), &format!("{at}.undo"))?;
+        repeat::tried_itself(fields, &kind, &at)?;
+        self.more
+            .insert(name.clone(), step_more::more(fields, &kind, &at)?);
         Ok(Step {
             name,
             kind,
             attempts,
             retry_wait,
             continue_on_error,
+            undo,
         })
     }
 
@@ -802,11 +895,20 @@ impl Reader {
             }
             "for_each" => {
                 let s = settings()?;
+                let at_once = together::at_once(s, at)?;
+                let steps = self.steps(s.get("steps"), &format!("{at}.steps"))?;
+                undo::none_inside(&steps, &format!("{at}.steps"), "a loop")?;
+                if at_once > 1 {
+                    together::goes_alone(&steps, &format!("{at}.steps"))?;
+                }
                 Kind::ForEach {
                     items: self.expression(s.get("items").unwrap_or(&Json::Null), &format!("{at}.items"))?,
-                    steps: self.steps(s.get("steps"), &format!("{at}.steps"))?,
+                    steps,
+                    at_once,
                 }
             }
+            "parallel" => self.parallel(body, at)?,
+            "repeat" => self.repeat(body, at)?,
             "http" => Kind::Http(self.http(settings()?, at)?),
             "lookup" => self.lookup(body, at)?,
             "postgres" => self.postgres(body, at)?,
@@ -830,6 +932,12 @@ impl Reader {
             "guard" => self.guard(body, at)?,
             "computer" => self.computer(body, at)?, // computer use
             "mysql" | "sqlserver" => self.database(kind, body, at)?, // sql databases
+            "mongodb" => Kind::Mongo(Box::new(crate::databases::mongo::parse(body, at, &|v, a| {
+                self.template(v, a)
+            })?)),
+            "ldap" => Kind::Ldap(Box::new(crate::ldap::parse(body, at, &|v, a| {
+                self.template(v, a)
+            })?)),
             "topic" => {
                 let s = settings()?;
                 let name = text(s.get("name"))

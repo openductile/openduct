@@ -45,7 +45,7 @@ export function ComputerBody(props: { fields: Fields; set: Put }) {
         <label className="narrow">
           Desktop
           <select value={desktop} onChange={(e) => set("desktop", e.target.value)}>
-            <option value="">choose</option>
+            <option value="">{desktops?.length || desktop ? "choose" : "none here"}</option>
             {[...new Set([...(desktops ?? []), ...(desktop ? [desktop] : [])])].map((d) => (
               <option key={d} value={d}>
                 {d}

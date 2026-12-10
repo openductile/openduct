@@ -12,8 +12,9 @@ Written by hand from Google's discovery document, <https://translation.googleapi
 - **An API key** (`google_translate`): in the [Google Cloud console](https://console.cloud.google.com), pick a project
   with billing, turn on the **Cloud Translation API**, then **APIs & Services → Credentials → Create credentials → API
   key**, and restrict the key to the Cloud Translation API. It is sent as the `key` query parameter.
-- **Sign in with Google** (`google_translate_oauth`): the installation registers an OAuth client once, as for the
-  other Google apps (**Settings → App sign-ins**), with the scope `https://www.googleapis.com/auth/cloud-translation`;
+- **Sign in with Google** (`google_translate_oauth`): whoever adds the credential makes an OAuth client at Google, as
+  for the other Google apps, with the redirect URI shown in the credential's form and the scope
+  `https://www.googleapis.com/auth/cloud-translation`, and types its Client ID and Client secret into the credential;
   the person signing in needs access to a project with the Cloud Translation API turned on.
 
 ## Actions

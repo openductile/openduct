@@ -10,9 +10,10 @@ descriptions are our own words.
 
 ## Signing in
 
-- **Sign in with Clio** (`clio`). Once, the installation's admin makes an app in Clio's developer portal, with
-  OpenDuct's callback address as its redirect URL and these permissions: Contacts, Matters and Tasks (read and
-  write), Users (read), and Activities (read) for time entries, and enters its key and secret under *Settings → App sign-ins*. Clio's permissions are set on the app, not asked for at sign-in. Once signed in, the user's id is read
+- **Sign in with Clio** (`clio`). Whoever adds the credential makes an app in Clio's developer portal, with the
+  callback address shown in the credential's form as its redirect URL and these permissions: Contacts, Matters and
+  Tasks (read and write), Users (read), and Activities (read) for time entries, and types its key and secret into the
+  credential. Clio's permissions are set on the app, not asked for at sign-in. Once signed in, the user's id is read
   (`who_am_i`): tasks go to that user when no one else is named.
 - Clio's **US region** (app.clio.com). Its EU, Canadian and Australian regions are separate services, each with its
   own developer portal; they are not covered here.

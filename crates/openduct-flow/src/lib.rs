@@ -41,6 +41,8 @@ pub mod apps;
 pub mod browser; // browser
 // cron-schedules: schedules at set times, in a time zone.
 pub mod calendar;
+pub mod canvas; // notes and groups on the canvas
+pub mod cases; // kept cases: a workflow tried on inputs with what is expected of each
 pub mod chat; // chat trigger
 pub mod computer; // computer use
 pub mod data; // data steps: tokens
@@ -53,9 +55,11 @@ pub mod ip_range; // webhook guards: the addresses allowed to call a webhook, an
 pub mod keep_values; // Keep nothing: what the installation keeps of its runs' values
 pub mod mcp; // MCP
 // forms-and-resume
+pub mod budget; // money caps: an agent's max_cost, a workflow's budget per run and per day
 pub mod files; // files
 pub mod forms;
 pub mod guard; // text checked: personal data masked, words, links, topics, JSON refused
+pub mod ldap; // LDAP directories
 pub mod lineage;
 pub mod mailbox; // messaging
 pub mod masking; // personal data and secrets of a known shape masked in requests to a model, put back in its answer
@@ -65,6 +69,7 @@ mod model;
 pub mod own_api; // the openduct step: the studio's own API from a workflow
 pub mod preflight; // what to look at before a workflow goes live
 mod preview;
+pub mod prices; // what a run cost: its tokens times the price list the installation's admin sets
 mod retrieval; // retrieval
 mod run;
 pub mod runner;
@@ -73,6 +78,7 @@ mod schema; // more AI steps: JSON schemas a model's answer must meet
 pub mod script_runtime; // steps on this machine's Python and Node.js, with packages
 pub mod shell; // command and SSH
 pub mod storage; // storage
+pub mod switched_off; // the steps a workflow's own settings switch off, found without running it
 pub mod tables; // data tables
 mod template;
 pub mod to_formulas; // a file written with {{ }}, as formulas
@@ -81,6 +87,7 @@ pub mod traces; // OpenTelemetry traces // OpenLineage
 pub mod usage; // what a run used, and what runs are going: the installation's usage and activity
 pub mod variables; // a workspace's variables
 // forms-and-resume
+pub mod journal; // a run's steps kept as it goes, for a run cut short to go on from where it was
 pub mod waits;
 pub mod watch; // the run that should have started and did not
 pub mod web; // web
@@ -105,6 +112,7 @@ pub use run::{
     DryRun, Effects, EmailRequest, Event, HttpRequest, MAX_ITEMS, MAX_RESULT, Outcome, RunRecord,
     ScriptRequest, SqlRequest, StepRecord, run,
 };
+pub use runner::polling::{Newest, newest}; // a test on the newest item an app trigger finds
 pub use template::{Format, Template, as_text, is_worked_out};
 pub use tool::{Input, InputKind, MAX_INPUTS, MAX_TOOL_TIME, TOOL_TIME, Tool, tool_name_ok}; // MCP
 

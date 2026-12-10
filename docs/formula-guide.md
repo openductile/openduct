@@ -40,6 +40,7 @@ Every example on this page was run before it was written down, on this order:
   `lines[0]` is the first line (counted from 0, and from the end with `-1`).
 - **What earlier steps gave** is `steps.<step's name>`, as `steps.stock.in_stock`. In a loop, `item` is this round's
   item and `index` its place. `value` is the whole record the run started with, when you want it all.
+- **A name that is not plain letters and digits is in single quotes**: `customer.'cost-center'`, `'x-request-id'`.
 - **Text is in double quotes**, and `&` joins: `"Order " & order`. A quote inside text is written twice: `"say ""hi"""`.
 - **Names of functions are in any case**: `If`, `IF` and `if` are the same.
 - **A field that is one `{{ }}` and nothing else gives its value as it is**: a number stays a number, a list a list, a
@@ -64,9 +65,14 @@ Every example on this page was run before it was written down, on this order:
 | `{{ Sum(lines, qty * price) }}` | `51` |
 | `{{ Text(Sum(lines, qty * price), "$#,##0.00") }}` | `"$51.00"` |
 | `{{ With({ sub: Sum(lines, qty * price) }, Round(sub * 1.05, 2)) }}` | `53.55` |
+| `{{ Text(1234.5, "#,##0.00", "de-DE") }}` | `"1.234,50"` |
+| `{{ RandBetween(1, 6) <= 6 }}` | `true` |
 
 Numbers are exact decimals: `0.1 + 0.2` is `0.3`. `With` gives a name to something worked out once, to use it
-several times.
+several times. `Text` writes a number as a layout of `#`, `0`, `,` and `.` says; a language as a third value puts a
+comma before the decimals and a point between the thousands, for German, Spanish, Italian, Dutch, Portuguese,
+Turkish, Indonesian and Danish (`"de-DE"`, `"pt-BR"`). `Rand()` is a number from 0 up to 1 that nobody chose, and
+`RandBetween(low, high)` a whole one from `low` to `high`, both included.
 
 ## Choosing
 
@@ -95,8 +101,36 @@ A blank joined into text adds nothing. A blank in arithmetic makes the answer bl
 | `{{ Text(DateValue(placed), "d MMM yyyy") }}` | `"14 Sep 2026"` |
 | `{{ Text(DateAdd(DateValue(placed), 30, "days"), "yyyy-MM-dd") }}` | `"2026-10-14"` |
 | `{{ DateDiff(DateValue(placed), DateValue("2026-10-01"), "days") }}` | `17` |
+| `{{ Text(DateTimeValue(placed), "EEEE, MMM d, h:mm a") }}` | `"Monday, Sep 14, 3:42 PM"` |
+| `{{ Text(DateTimeValue(placed), "yyyy-MM-dd HH:mm", { timeZone: "America/New_York" }) }}` | `"2026-09-14 11:42"` |
+| `{{ Text(DateValue("09/14/2026", "MM/dd/yyyy"), "yyyy-MM-dd") }}` | `"2026-09-14"` |
+| `{{ Text(DateTime(2026, 9, 14, 8, 30, 0), "yyyy-MM-dd'T'HH:mm:ss") }}` | `"2026-09-14T08:30:00"` |
+| `{{ Time(17, 30) }}` | `"17:30:00.000"` |
+| `{{ Text(DateTimeValue(placed), "hh:mm") & " or " & Text(DateTimeValue(placed), "HH:mm") }}` | `"03:42 or 15:42"` |
+| `{{ Text(DateAdd(Date(2026, 1, 31), 1, "months"), "yyyy-MM-dd") }}` | `"2026-02-28"` |
+| `{{ Text(DateAdd(Date(2028, 2, 29), 1, "years"), "yyyy-MM-dd") }}` | `"2029-02-28"` |
 
-Times are UTC. `ConvertTimeZone(time, "Europe/London")` gives the clock time in a zone, to write with `Text`.
+Times are UTC. `ConvertTimeZone(time, "Europe/London")` gives the clock time in a zone, to write with `Text`; `Text`
+itself writes a time by a zone's clock when its third value names one: `{ timeZone: "America/New_York" }`.
+
+A date's layout is made of letters: `yyyy` the year (`yy` its last two digits), `MM` the month (`M` without a leading
+zero, `MMM` its short name, `MMMM` its name), `dd` the day, `EEEE` the day's name (`EEE` its short name), `HH` the
+hour of the day (0 to 23), `h` the hour of a 12-hour clock (1 to 12) - with or without `a` (AM or PM) beside it -
+`mm` the minutes and `ss` the seconds; `HH` and `hh` have a leading zero. Words between single
+quotes are written as they are. `DateValue` and `DateTimeValue` read a text by the same letters when a layout is
+their second value - a run of two or more letters takes at most that many digits, so `yyyyMMdd` reads `20260914` -
+and refuse a text that is not written so. `DateTime(year, month, day, hour, minute, second)` makes a moment of its
+parts, midnight when the time is left out.
+
+A date or a time there is none of is refused, never carried over into the next month, day or hour: `Date(2026, 2,
+30)`, `DateTime(2026, 13, 1)`, hour 24 or minute 60, and `DateValue("30/02/2026", "dd/MM/yyyy")` each fail the step,
+saying which part is out of range (*day 30: February 2026 has days 1 to 28*).
+
+Adding months, quarters or years (`DateAdd`, `EDate`, `add_time`) keeps the day of the month where the month it
+lands in has it, and takes that month's last day where it has not: a month after 31 January is 28 February (29 in a
+leap year), a year after 29 February is 28 February, and a month before 31 March is 28 February too. So a month on
+and a month back is not always the day it started from. Days and weeks are counted, never cut short. `Time(hour, minute, second, thousandths)` and `TimeValue` give a time of day as text,
+`17:30:00.000`.
 
 ## Lists and tables
 
@@ -111,8 +145,41 @@ line's own.
 | `{{ Lookup(lines, sku = "MUG").price }}` | `12` |
 | `{{ ForAll(Sort(lines, price, "desc"), sku) }}` | `["TOTE", "MUG"]` |
 | `{{ { id: order, items: CountRows(lines) } }}` | `{"id": "A-1042", "items": 2}` |
+| `{{ Lookup(lines, sku = "MUG", price) }}` | `12` |
+| `{{ ForAll(AddColumns(lines, "total", qty * price), total) }}` | `[39, 12]` |
+| `{{ ShowColumns(lines, "sku", "qty") }}` | `[{"sku": "TOTE", "qty": 2}, {"sku": "MUG", "qty": 1}]` |
+| `{{ RenameColumns(ShowColumns(lines, "sku", "qty"), "qty", "quantity") }}` | `[{"sku": "TOTE", "quantity": 2}, {"sku": "MUG", "quantity": 1}]` |
+| `{{ DropColumns(lines, "price", "qty") }}` | `[{"sku": "TOTE"}, {"sku": "MUG"}]` |
+| `{{ Column(customer, "coun" & "try") }}` | `"CA"` |
+| `{{ ColumnNames(ShowColumns(lines, "sku", "price")) }}` | `["sku", "price"]` |
+| `{{ JSON({ sku: "MUG", qty: 1 }) }}` | `"{\"sku\":\"MUG\",\"qty\":1}"` |
+| `{{ JSON(customer) }}` | `"{\"name\":\"  sam lee \",\"email\":\" Sam.Lee@Example.com \",\"country\":\"CA\"}"` |
+| `{{ ColumnNames(lines) }}` | `["sku", "qty", "price"]` |
+| `{{ CanonicalJSON({ sku: "MUG", qty: 1.50 }) }}` | `"{\"qty\":1.5,\"sku\":\"MUG\"}"` |
+| `{{ Left(sha256(CanonicalJSON(value)), 12) = Left(sha256(CanonicalJSON(ParseJSON(JSON(value)))), 12) }}` | `true` |
 
 To name the row yourself - when a loop is inside a loop - write `ForAll(lines As line, line.sku)`.
+
+A table is a list of records, and its columns are their fields. `AddColumns(rows, "name", value, ...)` gives each
+row a column worked out from the row, a column added earlier in reach of the next; `RenameColumns(rows, "old",
+"new", ...)` keeps a column's place; `ShowColumns` keeps only the columns named, in the order named, and
+`DropColumns` every column but those. `Column(record, name)` reads a field by a name worked out as the formula runs,
+and `ColumnNames(record)` gives a record's names (of a table, its first row's). A row that is not a record is left as
+it is, and no table at all stays blank. With a third value, `Lookup` gives that value for the row it finds instead
+of the row.
+
+**A record keeps the order of its fields**: the order they arrived in for what a message, an answer, a row or a
+file holds, and the order written for a record written in a formula. `JSON`, `ToXML`, `keys`, `values`,
+`ColumnNames` and going through a record by its names all follow it. It is plain arrival order: a name that reads as
+a number is not moved in front. When incoming JSON has one name twice, the field keeps its first place and its last
+value. Two records with the same fields in another order are equal (`=`).
+
+**For a duplicate-check key or a digest, use `CanonicalJSON(value)`** (also `canonical_json`): the value as JSON text
+that is the same whatever order its fields arrived in - the names of every record sorted, no spaces, a number
+without the zeros that say nothing (`1.50` is `1.5`), a time as ISO 8601 in UTC. `sha256(CanonicalJSON(value))` is
+then one key for one event, however its sender ordered the fields; `sha256(JSON(value))` is not. A list keeps its
+order, which is part of what it says. To check a signature, use the text the sender signed, never a text written
+again from the record.
 
 ## The lower-case names
 
@@ -197,17 +264,17 @@ only as far as it is safe to: a DOCTYPE is passed over unread, and a document is
 | Blanks and kinds | `Blank`, `IsBlank`, `IsEmpty`, `IsMissing`, `IsText`, `IsNumeric`, `IsRecord`, `IsTable`, `Error` |
 | Text | `Trim`, `TrimEnds`, `Lower`, `Upper`, `Proper`, `Len`, `LenB`, `Left`, `Right`, `Mid`, `Find`, `Replace`, `Substitute`, `Rept`, `Concat`, `Concatenate`, `Split`, `StartsWith`, `EndsWith`, `Words`, `FirstWords`, `Char`, `UniChar`, `Text`, `Value` |
 | Patterns | `IsMatch`, `Match`, `RegexReplace` |
-| Numbers | `Round`, `RoundUp`, `RoundDown`, `Trunc`, `Int`, `Abs`, `Sign`, `Mod`, `Power`, `Sqrt`, `Exp`, `Ln`, `Log`, `Pi`, `Min`, `Max`, `Sum`, `Average`, `StdevP`, `VarP`, `Dec2Hex`, `Hex2Dec` |
+| Numbers | `Round`, `RoundUp`, `RoundDown`, `Trunc`, `Int`, `Abs`, `Sign`, `Mod`, `Power`, `Sqrt`, `Exp`, `Ln`, `Log`, `Pi`, `Min`, `Max`, `Sum`, `Average`, `StdevP`, `VarP`, `Dec2Hex`, `Hex2Dec`, `Rand`, `RandBetween` |
 | Angles | `Sin`, `Cos`, `Tan`, `Cot`, `Asin`, `Acos`, `Atan`, `Acot`, `Atan2`, `Degrees`, `Radians` |
-| Dates and times | `Now`, `Today`, `Date`, `Time`, `DateValue`, `DateTimeValue`, `TimeValue`, `DateAdd`, `DateDiff`, `EDate`, `Year`, `Month`, `Day`, `Hour`, `Minute`, `Second`, `Weekday`, `ISOWeekNum`, `IsToday`, `ConvertTimeZone`, `TimeZoneOffset` |
-| Lists and tables | `ForAll`, `Filter`, `Lookup`, `Sort`, `SortByColumns`, `Search`, `Distinct`, `GroupBy`, `Ungroup`, `Table`, `Sequence`, `Shuffle`, `First`, `Last`, `FirstN`, `LastN`, `Index`, `Flatten`, `Count`, `CountA`, `CountRows`, `CountIf`, `With`, `Patch` |
-| Encodings | `JSON`, `ParseJSON`, `Base64Encode`, `Base64Decode`, `EncodeUrl`, `DecodeUrl`, `HtmlEncode`, `HtmlDecode`, `GUID`, `Compress`, `Decompress` |
+| Dates and times | `Now`, `Today`, `Date`, `DateTime`, `Time`, `DateValue`, `DateTimeValue`, `TimeValue`, `DateAdd`, `DateDiff`, `EDate`, `Year`, `Month`, `Day`, `Hour`, `Minute`, `Second`, `Weekday`, `ISOWeekNum`, `IsToday`, `ConvertTimeZone`, `TimeZoneOffset` |
+| Lists and tables | `ForAll`, `Filter`, `Lookup`, `Sort`, `SortByColumns`, `Search`, `Distinct`, `GroupBy`, `Ungroup`, `Table`, `Sequence`, `Shuffle`, `First`, `Last`, `FirstN`, `LastN`, `Index`, `Flatten`, `Count`, `CountA`, `CountRows`, `CountIf`, `With`, `Patch`, `AddColumns`, `RenameColumns`, `ShowColumns`, `DropColumns`, `Column`, `ColumnNames` |
+| Encodings | `JSON`, `ParseJSON`, `Base64Encode`, `Base64Decode`, `EncodeUrl`, `DecodeUrl`, `HtmlEncode`, `HtmlDecode`, `GUID`, `Compress`, `Decompress`, `CanonicalJSON` |
 | Digests and codes | `Hash`, `Md5`, `Hmac`, `RandomText`, `Totp` |
 | XML | `ParseXML`, `XPath`, `ToXML` |
-| The lower-case names | `format_time`, `parse_time`, `add_time`, `diff_time`, `trunc_time`, `from_unix`, `to_unix`, `contains`, `starts_with`, `ends_with`, `replace`, `substring`, `pad_left`, `pad_right`, `join`, `title`, `fixed`, `ceil`, `floor`, `to_number`, `to_text`, `case`, `regex_match`, `regex_extract`, `regex_replace`, `is_null`, `get`, `pick`, `omit`, `merge`, `keys`, `values`, `unique`, `reverse`, `find` (with a rule), `to_json`, `parse_json`, `sha256`, `hmac_sha256`, `uuid`, `url_encode`, `url_decode` |
+| The lower-case names | `format_time`, `parse_time`, `add_time`, `diff_time`, `trunc_time`, `from_unix`, `to_unix`, `contains`, `starts_with`, `ends_with`, `replace`, `substring`, `pad_left`, `pad_right`, `join`, `title`, `fixed`, `ceil`, `floor`, `to_number`, `to_text`, `case`, `regex_match`, `regex_extract`, `regex_replace`, `is_null`, `get`, `pick`, `omit`, `merge`, `keys`, `values`, `unique`, `reverse`, `find` (with a rule), `to_json`, `parse_json`, `canonical_json`, `sha256`, `hmac_sha256`, `uuid`, `url_encode`, `url_decode` |
 
 A function that is not there yet is refused by name when the workflow is saved, never while it runs:
-*OpenDuct does not have AddColumns yet*.
+*OpenDuct does not have IfError yet*.
 
 Conditions and values that are not text fields - a branch's `when`, a `set` step's values, a loop's `items` - are
 written as one formula in braces: `when: "{{ total > 100 }}"`. Without braces, they are
@@ -294,13 +361,6 @@ So what a file says decides, and nothing is rewritten by itself:
 | Not there yet | Use today |
 |---|---|
 | `IfError`, `IsError`: catching a failure inside a formula | A step's *When it fails*: carry on, then branch on its error |
-| A record's fields in the order written (they come out in the order of their names, in JSON and XML too) | Nothing: the order of its fields does not change what a record means |
-| `AddColumns`, `DropColumns`, `ShowColumns`, `RenameColumns`: a table with other columns | `ForAll` with the record wanted: `ForAll(lines, { sku: sku, total: qty * price })`; `omit` and `pick` for one record |
-| `Column`, `ColumnNames` | `keys(record)` gives a record's names |
-| `Lookup` with a third value | The field of what it found: `Lookup(lines, sku = "MUG").price` |
-| `Text` and `DateValue` with a language | `format_time` and `parse_time` with a format of their own |
-| `DateTime` | `DateTimeValue` of a text, or `Date` and `Time` |
-| `RandBetween` | `RandomText(n, "digits")`, or a code step |
 
 Every example on this page is run as a test (`crates/openduct-expr/tests/formula_guide.rs`): each formula in a
 *Formula | Gives* table, on the page's own sample order, must give the answer written beside it. What a formula covers is what

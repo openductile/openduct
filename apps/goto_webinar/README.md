@@ -9,11 +9,11 @@ reused: the labels and descriptions here are our own. Made with `openduct app fr
 
 ## Signing in
 
-- **Sign in with GoTo** (`goto_webinar`, OAuth 2.0). The installation registers its own OAuth client once: at
-  <https://developer.goto.com>, **OAuth Clients → Create a client**, with the redirect URI shown under **Settings →
-  App sign-ins** (`https://<your studio>/oauth/callback`) and the scopes of **GoTo Webinar** (`collab:`) and
-  **Admin** (`identity:`). GoTo shows the client secret once; enter the client id and secret under **Settings → App
-  sign-ins**. Each workspace then connects its own GoTo account under Credentials.
+- **Sign in with GoTo** (`goto_webinar`, OAuth 2.0). Whoever adds the credential makes an OAuth client: at
+  <https://developer.goto.com>, **OAuth Clients → Create a client**, with the redirect URI shown in the credential's
+  form (`https://<your studio>/oauth/callback`) and the scopes of **GoTo Webinar** (`collab:`) and
+  **Admin** (`identity:`). GoTo shows the client secret once; type the client id and secret into the credential, and
+  press **Connect**.
 - Every request names the organizer by key. Once connected, the key is read from GoTo's Admin API ("Get Me",
   `https://api.getgo.com/admin/rest/v1/me`, which is why `identity:` is asked for) and kept in the credential as
   `organizer_key`, with `account_key`.

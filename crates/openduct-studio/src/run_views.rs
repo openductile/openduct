@@ -13,16 +13,27 @@ use serde_json::Value;
 use crate::State;
 use crate::http::{Answer, problem};
 
-/// The workflow a workflow's failed runs go to, checked as it is saved: one of the same workspace, started by the
-/// failed runs sent to it.
+/// The workflows a workflow's failed runs (`on_failure`) and its runs that missed their goal (`goal.on_missed`) go
+/// to, checked as it is saved: each one of the same workspace, started by the failed runs sent to it.
 pub(crate) async fn check_on_failure(
     state: &State,
     workspace: &str,
     workflow: &Workflow,
 ) -> Result<(), Answer> {
-    let Some(to) = &workflow.runs.on_failure else {
-        return Ok(());
-    };
+    let missed = workflow.runs.goal.as_ref().and_then(|g| g.on_missed.as_ref());
+    for (setting, to) in [
+        ("on_failure", workflow.runs.on_failure.as_ref()),
+        ("goal.on_missed", missed),
+    ] {
+        if let Some(to) = to {
+            sent_to(state, workspace, setting, to).await?;
+        }
+    }
+    Ok(())
+}
+
+/// Whether the workflow `to`, named by `setting`, is one of `workspace` that takes the runs sent to it.
+async fn sent_to(state: &State, workspace: &str, setting: &str, to: &str) -> Result<(), Answer> {
     let wrong = |why: String| Err(problem(StatusCode::UNPROCESSABLE_ENTITY, &why));
     let Some(other) = state
         .model
@@ -31,15 +42,15 @@ pub(crate) async fn check_on_failure(
         .await
         .filter(|w| w.workspace == workspace && w.deleted.is_none())
     else {
-        return wrong(format!("on_failure: there is no workflow {to} in this workspace"));
+        return wrong(format!("{setting}: there is no workflow {to} in this workspace"));
     };
     let definition = crate::workflows::definition_of(state, &other).await;
     let takes = crate::custom_apps::workflow(workspace, &definition, Some(to))
         .is_ok_and(|w| matches!(w.trigger, Trigger::FailedRuns));
     if !takes {
         return wrong(format!(
-            "on_failure: {} is not started by failed runs - give it the trigger \"When one fails\", with no \
-             workflow named, so it takes the failed runs of every workflow that sends them",
+            "{setting}: {} is not started by failed runs - give it the trigger \"When one fails\", with no \
+             workflow named, so it takes the runs of every workflow that sends them",
             other.name
         ));
     }

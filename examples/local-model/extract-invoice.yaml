@@ -1,0 +1,123 @@
+format: 2
+name: Local model - read the fields of an invoice
+description: >-
+  The text of an invoice or of a message about one comes in on the webhook ({"text": ...}). A small model on this
+  machine pulls out six fields; a field the text does not give must come back empty. Code then checks the answer
+  against the text itself: an invoice number or a supplier that is not in the text word for word, a total whose
+  digits are not in the text, a date whose year or day is not, a currency outside the list, a due date before the
+  invoice date, or no invoice number, supplier or total at all sends the document to a person as an approval. The
+  others are written to the invoices_read data table. Needs: an AI credential called local-model (Ollama on this
+  machine) and a data table called invoices_read (columns item, supplier, invoice_number, invoice_date, due_date,
+  total, currency).
+category: AI
+# The model sign-in (local-model): for a model that thinks unless told not to, make it with the Messages shape
+# (api: messages, base_url http://localhost:11434/v1). The chat completions shape sends the model no word about
+# thinking, the thinking is counted against max_tokens, and the answer comes back empty: the step fails and the item
+# goes to a person. Seen on 2026-12-06 with nemotron-3.5-bolt:e4b through Ollama 0.40.21.
+trigger:
+  # Left empty here: give the webhook a token of its own before it is reachable by anyone else.
+  webhook: { token: "" }
+# What a test runs on: an invoice's text.
+sample:
+  id: doc-000
+  text: |-
+    Brightwell Ltd
+    Invoice INV-1001, dated 3 November 2026
+    Total due: EUR 120.50
+steps:
+  - name: read
+    on_error: continue
+    extract:
+      credential: local-model
+      temperature: 0
+      max_tokens: 300
+      text: "{{ value.text }}"
+      instructions: >-
+        Copy values from the text; never work one out and never guess. A field the text does not state is null.
+        A due date is given only when the text writes it as a date: payment terms such as "30 days net" are not a
+        due date. The total is the full amount of the invoice including tax, as a plain number with a dot for the
+        decimals.
+      fields:
+        - { name: supplier, description: "the company that issued the invoice, as written, with its legal form if given" }
+        - { name: invoice_number, description: "the invoice's own number, as written - not an order, customer or purchase order number" }
+        - { name: invoice_date, type: date, description: "the date the invoice was issued" }
+        - { name: due_date, type: date, description: "the date payment is due, only if written as a date" }
+        - { name: total, type: number, description: "the invoice's total amount including tax" }
+        - { name: currency, description: "the total's currency as a three-letter code: $ is USD, € is EUR, £ is GBP" }
+  # The rule for "doubtful" is code: every value must be found in the text it is said to come from.
+  - name: check
+    javascript: |
+      const a = steps.read || {};
+      const f = a.json || null;
+      const text = String(value.text || "");
+      const flat = (s) => String(s).toLowerCase().replace(/\s+/g, " ").trim();
+      const why = [];
+      if (a.error || !f) why.push("no usable answer");
+      else {
+        for (const need of ["invoice_number", "supplier", "total"])
+          if (f[need] === null || f[need] === undefined || f[need] === "") why.push(need + " is empty");
+        if (f.invoice_number && !flat(text).replace(/ /g, "").includes(flat(f.invoice_number).replace(/ /g, "")))
+          why.push("invoice_number is not in the text");
+        if (f.supplier && !flat(text).includes(flat(f.supplier))) why.push("supplier is not in the text");
+        if (typeof f.total === "number") {
+          // The digits of 1234.5 are 123450; the text may write 1,234.50 or 1.234,50 or 1 234,50 - or 1234.5.
+          const cents = String(Math.round(f.total * 100));
+          const whole = Number.isInteger(f.total) ? String(f.total) : null;
+          const digits = (found) => (found || []).map((r) => r.replace(/\D/g, ""));
+          // Number runs with and without spaces inside them: "1 234,56" is one number, "120.50 14" is two.
+          const runs = digits(text.match(/\d[\d.,']*\d|\d/g)).concat(digits(text.match(/\d[\d.,' \u00a0\u202f]*\d/g)));
+          const tenths = Math.round(f.total * 100) % 10 === 0 ? String(Math.round(f.total * 10)) : null;
+          if (!runs.some((r) => r === cents || (whole && r === whole) || (tenths && r === tenths)))
+            why.push("total is not in the text");
+        }
+        for (const d of ["invoice_date", "due_date"]) {
+          if (f[d] === null || f[d] === undefined) continue;
+          const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(f[d]));
+          if (!m) { why.push(d + " is not a date"); continue; }
+          const year = m[1], day = String(Number(m[3]));
+          const numbers = text.match(/\d+/g) || [];
+          if (!numbers.some((n) => n === year || n === year.slice(2))) why.push(d + ": its year is not in the text");
+          if (!numbers.some((n) => String(Number(n)) === day)) why.push(d + ": its day is not in the text");
+        }
+        if (f.invoice_date && f.due_date && String(f.due_date) < String(f.invoice_date)) why.push("due before the invoice date");
+        const known = ["USD", "EUR", "GBP", "CHF", "CAD", "AUD", "SEK", "NOK", "DKK", "PLN", "JPY"];
+        if (f.currency !== null && f.currency !== undefined && !known.includes(String(f.currency))) why.push("currency is not a known code");
+        if (typeof f.total === "number" && (f.currency === null || f.currency === undefined)) why.push("currency is empty");
+      }
+      return { doubtful: why.length > 0, why: why.join("; "), fields: f };
+  - name: answer
+    respond:
+      status: 200
+      within: 3m
+      body:
+        id: "{{ value.id }}"
+        fields: "{{ steps.check.fields }}"
+        doubtful: "{{ steps.check.doubtful }}"
+        why: "{{ steps.check.why }}"
+        error: "{{ steps.read.error }}"
+        usage: "{{ steps.read.usage }}"
+        metrics: "{{ steps.read.metrics }}"
+  - name: route
+    if:
+      when: "{{ steps.check.doubtful }}"
+      then:
+        - name: ask_a_person
+          approval:
+            title: "Check this invoice by hand: {{ steps.check.why }}"
+            description: "{{ value.text }}"
+            comment: true
+            timeout: 7d
+            on_timeout: continue
+      else:
+        - name: keep_it
+          table:
+            name: invoices_read
+            action: insert
+            row:
+              item: "{{ value.id }}"
+              supplier: "{{ steps.check.fields.supplier }}"
+              invoice_number: "{{ steps.check.fields.invoice_number }}"
+              invoice_date: "{{ steps.check.fields.invoice_date }}"
+              due_date: "{{ steps.check.fields.due_date }}"
+              total: "{{ steps.check.fields.total }}"
+              currency: "{{ steps.check.fields.currency }}"

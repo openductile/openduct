@@ -14,10 +14,10 @@ Written by hand after `openduct app from-openapi` showed the operations. The ven
 
 - **An API key** (`kit`): make a V4 API key in the developer settings of your Kit account. It goes in the header `X-Kit-Api-Key`.
   Kit does not let a key read or record purchases; those need the sign-in below.
-- **Sign in with Kit** (`kit_oauth`): a sign-in at Kit (OAuth 2.0, scope `public`). Once for the installation, its
-  admin creates an app in Kit's developer settings, turns on API access for it, gives it the callback
-  address shown under **Settings → App sign-ins** (`https://<your studio>/oauth/callback`) as a redirect URI, and
-  enters its client ID and secret there. Then each workspace **Connects** its account under Credentials.
+- **Sign in with Kit** (`kit_oauth`): a sign-in at Kit (OAuth 2.0, scope `public`). Whoever adds the credential
+  creates an app in Kit's developer settings, turns on API access for it, gives it the callback address shown in the
+  credential's form (`https://<your studio>/oauth/callback`) as a redirect URI, types its client ID and secret into
+  the credential, and presses **Connect**.
 
 ## Actions
 

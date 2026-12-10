@@ -113,6 +113,19 @@ pub async fn ask_streaming(
     credential: &Credential,
     reply: &str,
 ) -> Result<Value, String> {
+    // Held to the run's caps on what its models cost, as a request asked whole is.
+    let asked = crate::budget::before(&request)?;
+    let answer = streaming(effects, request, credential, reply).await?;
+    crate::budget::after(asked.as_deref(), &answer)?;
+    Ok(answer)
+}
+
+async fn streaming(
+    effects: &dyn Effects,
+    request: HttpRequest,
+    credential: &Credential,
+    reply: &str,
+) -> Result<Value, String> {
     let (request, masker) = crate::masking::masked(effects, request);
     let masker = masker.as_ref();
     let messages = credential

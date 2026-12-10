@@ -7,9 +7,14 @@
 import { Sym } from "./Sym";
 import { useEffect, useMemo, useState } from "react";
 import { api, type Definition, type Step, type Template, type WorkflowSummary } from "./api";
+import { withCases } from "./Cases"; // kept cases
 import { Icon } from "./flow/Icon";
 import { FAMILY, type Family } from "./flow/look";
 import { innerLists, kindOf } from "./Steps";
+import { LookCount, lookWords } from "./LookFirst";
+import { FolderList, FolderTrail, NewFolder, PlaceEditor, TagChips, TagFilter } from "./Organise"; // folders and tags
+import { type Organised, organiseApi } from "./organiseApi";
+import { CARDS_PAGE_SIZE, usePages } from "./Pager";
 
 const BLANK: Definition = { format: 2, name: "New workflow", trigger: { webhook: {} }, steps: [] };
 
@@ -87,35 +92,59 @@ export function Workflows(props: { onOpen: (id: string) => void; onTemplates: ()
   const [workflows, setWorkflows] = useState<WorkflowSummary[] | null>(null);
   const [trouble, setTrouble] = useState("");
   const [query, setQuery] = useState("");
-  const load = () =>
+  // folders and tags: the folder shown, the tags the list is narrowed to, and the workflow whose place is changed.
+  const [organised, setOrganised] = useState<Organised | null>(null);
+  const [here, setHere] = useState<string | null>(null);
+  const [chosenTags, setChosenTags] = useState<string[]>([]);
+  const [placing, setPlacing] = useState<string | null>(null);
+  const load = () => {
     api
       .workflows()
       .then(setWorkflows)
       .catch((e: Error) => setTrouble(e.message));
+    organiseApi
+      .folders()
+      .then(setOrganised)
+      .catch(() => setOrganised(null));
+  };
   useEffect(() => {
     load();
   }, []);
   const make = useMake(props.onOpen, setTrouble);
   const toggle = async (w: WorkflowSummary) => {
     try {
-      await api.setActive(w.id, !w.active);
+      await withCases((confirmed) => api.setActive(w.id, !w.active, confirmed));
       load();
     } catch (e) {
       setTrouble(e instanceof Error ? e.message : "cannot change it");
     }
   };
   const words = query.toLowerCase().split(/\s+/).filter(Boolean);
-  const shown = (workflows ?? []).filter((w) => words.every((word) => `${w.name} ${w.trigger}`.toLowerCase().includes(word)));
+  // A search or a tag looks in every folder; otherwise the list is the folder's own.
+  const everywhere = words.length > 0 || chosenTags.length > 0;
+  const tagged = (w: WorkflowSummary) => chosenTags.every((t) => (w.tags ?? []).some((own) => own.toLowerCase() === t.toLowerCase()));
+  const shown = (workflows ?? []).filter((w) =>
+    everywhere
+      ? tagged(w) && words.every((word) => `${w.name} ${w.trigger} ${(w.tags ?? []).join(" ")}`.toLowerCase().includes(word))
+      : (w.folder ?? null) === here,
+  );
+  const go = (id: string | null) => {
+    setHere(id);
+    setQuery("");
+    setChosenTags([]);
+  };
   const on = (workflows ?? []).filter((w) => w.active).length;
+  const { rows: page, pager } = usePages(shown, `${everywhere ? "" : here}|${query}|${chosenTags.join(",")}`);
   return (
     <main className="page list-page workflows-page">
       <div className="page-head">
         <div>
           <h1 className="visually-hidden">Workflows</h1>
-          <p className="hint">{workflows === null ? "" : workflows.length === 0 ? "None yet: start from nothing or from a template." : `${workflows.length} in this workspace, ${on} on.`}</p>
+          <p className="hint">{workflows === null ? "" : workflows.length === 0 ? "None yet: start from nothing or from a template." : `${workflows.length} in this workspace, ${on} live.`}</p>
         </div>
         <div className="head-tools">
           <input className="search" type="search" placeholder="Search workflows" aria-label="Search workflows" value={query} onChange={(e) => setQuery(e.target.value)} />
+          {organised && <NewFolder organised={organised} here={here} onMade={load} setTrouble={setTrouble} />}
           <button className="quiet" onClick={props.onTemplates}>
             <Sym name="template" />
             From a template
@@ -124,13 +153,21 @@ export function Workflows(props: { onOpen: (id: string) => void; onTemplates: ()
             <Sym name="plus" />
             New workflow
           </button>
+          {pager}
         </div>
       </div>
       {trouble && <p className="error banner">{trouble}</p>}
+      {organised && (organised.folders.length > 0 || organised.tags.length > 0) && (
+        <>
+          <FolderTrail folders={organised.folders} here={everywhere ? null : here} onGo={go} />
+          {!everywhere && <FolderList organised={organised} here={here} onGo={go} onChanged={load} setTrouble={setTrouble} />}
+          <TagFilter organised={organised} chosen={chosenTags} onChange={setChosenTags} />
+        </>
+      )}
       {shown.length > 0 && (
         <ul className="workflow-list">
-          {shown.map((w) => (
-            <li key={w.id} className={w.active ? "on" : ""}>
+          {page.map((w) => (
+            <li key={w.id} className={`${w.active ? "on" : ""}${placing === w.id ? " placing" : ""}`}>
               <span className="icon family-start">
                 <Icon kind={w.trigger} />
               </span>
@@ -148,17 +185,39 @@ export function Workflows(props: { onOpen: (id: string) => void; onTemplates: ()
                   {TRIGGERS[w.trigger] ?? w.trigger}
                   <span aria-hidden="true"> · </span>
                   <span title={new Date(w.updated * 1000).toLocaleString()}>{ago(w.updated)}</span>
+                  {everywhere && w.folder_path && <span> · {w.folder_path}</span>}
                 </span>
+                <TagChips tags={w.tags} />
               </a>
-              <label className="switch small" title={w.active ? "On: click to turn off" : "Off: click to turn on"}>
+              {!!w.look && <LookCount n={w.look} label={lookWords(w.look)} className="wf-look" />}
+              {organised?.change && placing !== w.id && (
+                <button className="quiet wf-organise" onClick={() => setPlacing(w.id)} aria-label={`Folder and tags of ${w.name}`} title="Folder and tags">
+                  <Sym name="folder" />
+                </button>
+              )}
+              <label className="switch small" title={w.active ? "Live: click to make it a draft" : "Draft: click to make it live"}>
                 <input type="checkbox" checked={w.active} onChange={() => toggle(w)} aria-label={`${w.name} on`} />
                 <span />
               </label>
+              {organised && placing === w.id && (
+                <PlaceEditor
+                  workflow={w}
+                  organised={organised}
+                  onCancel={() => setPlacing(null)}
+                  onDone={() => {
+                    setPlacing(null);
+                    load();
+                  }}
+                  setTrouble={setTrouble}
+                />
+              )}
             </li>
           ))}
         </ul>
       )}
-      {workflows && workflows.length > 0 && shown.length === 0 && <p className="hint">No workflow matches "{query}".</p>}
+      {workflows && workflows.length > 0 && shown.length === 0 && (
+        <p className="hint">{everywhere ? `No workflow matches${query ? ` "${query}"` : ""}${chosenTags.length ? ` with ${chosenTags.join(", ")}` : ""}.` : "No workflow in this folder yet: move one here with its folder button."}</p>
+      )}
       {workflows && workflows.length === 0 && (
         <div className="empty-start">
           <button onClick={() => make(BLANK)}>
@@ -196,6 +255,7 @@ export function Templates(props: { onOpen: (id: string) => void }) {
       (category === "All" || t.category === category) &&
       words.every((w) => `${t.name} ${t.description} ${t.category} ${kindsIn(t.definition.steps).join(" ")}`.toLowerCase().includes(w)),
   );
+  const { rows: cards, pager: cardPager } = usePages(gallery, `${category}|${query}`, CARDS_PAGE_SIZE);
   return (
     <main className="page list-page templates-page">
       <div className="page-head">
@@ -205,6 +265,7 @@ export function Templates(props: { onOpen: (id: string) => void }) {
         </div>
         <div className="head-tools">
           <input className="search" type="search" placeholder="Search templates" aria-label="Search templates" value={query} onChange={(e) => setQuery(e.target.value)} />
+          {cardPager}
         </div>
       </div>
       {trouble && <p className="error banner">{trouble}</p>}
@@ -216,7 +277,7 @@ export function Templates(props: { onOpen: (id: string) => void }) {
         ))}
       </div>
       <div className="gallery">
-        {gallery.map((t) => {
+        {cards.map((t) => {
           const kinds = kindsIn(t.definition.steps);
           const family = CATEGORY[t.category] ?? "control";
           return (
@@ -237,7 +298,9 @@ export function Templates(props: { onOpen: (id: string) => void }) {
               </span>
               <strong>{t.name}</strong>
               <span className="tc-text">{t.description}</span>
-              <span className="tc-use">Use this template →</span>
+              <span className="tc-foot">
+                <span className="tc-use">Use this template</span>
+              </span>
             </button>
           );
         })}

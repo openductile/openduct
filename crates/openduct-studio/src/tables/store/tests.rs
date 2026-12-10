@@ -241,6 +241,60 @@ async fn two_nodes_changing_one_workflow_s_state_at_once_lose_no_change() {
     assert!(b.state("w", "flow-1").await.unwrap().is_empty());
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_nodes_adding_to_a_workflow_s_spend_at_once_lose_nothing_and_earlier_days_go() {
+    let (_broker, a, b) = two_nodes().await;
+    let cent = Decimal::new(1, 2);
+    // Two days ago's spend, kept before.
+    a.spend("w", "flow-1", "2026-12-06", "USD", cent).await.unwrap();
+    let mut runs = Vec::new();
+    for n in 0..6 {
+        let store = Arc::clone(if n % 2 == 0 { &a } else { &b });
+        runs.push(tokio::spawn(async move {
+            for _ in 0..5 {
+                store
+                    .spend("w", "flow-1", "2026-12-08", "USD", cent)
+                    .await
+                    .unwrap();
+            }
+        }));
+    }
+    for run in runs {
+        run.await.unwrap();
+    }
+    assert_eq!(
+        a.spent("w", "flow-1", "2026-12-08", "USD").await.unwrap(),
+        Decimal::new(30, 2)
+    );
+    assert_eq!(
+        b.spent("w", "flow-1", "2026-12-08", "USD").await.unwrap(),
+        Decimal::new(30, 2)
+    );
+    // A day before yesterday is let go of; another workspace, workflow or currency holds nothing of it.
+    assert_eq!(
+        b.spent("w", "flow-1", "2026-12-06", "USD").await.unwrap(),
+        Decimal::ZERO
+    );
+    assert_eq!(
+        b.spent("other", "flow-1", "2026-12-08", "USD").await.unwrap(),
+        Decimal::ZERO
+    );
+    assert_eq!(
+        b.spent("w", "flow-2", "2026-12-08", "USD").await.unwrap(),
+        Decimal::ZERO
+    );
+    assert_eq!(
+        b.spent("w", "flow-1", "2026-12-08", "EUR").await.unwrap(),
+        Decimal::ZERO
+    );
+    // A node started later reads the same.
+    let c = Store::open(&a.broker).await.unwrap();
+    assert_eq!(
+        c.spent("w", "flow-1", "2026-12-08", "USD").await.unwrap(),
+        Decimal::new(30, 2)
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_turn_its_holder_never_gave_back_runs_out_and_a_failed_plan_writes_nothing() {
     let (_broker, a, b) = two_nodes().await;

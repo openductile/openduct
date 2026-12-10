@@ -1,7 +1,7 @@
 # Adding your own apps and your own functions
 
 OpenDuct comes with apps and with functions for expressions. When the one you need is not there, you add it. This
-page shows how, with examples that were run before they were written down (a laptop, 30 November 2026, made-up
+page shows how, with examples that were run before they were written down (a laptop, 10 December 2026, made-up
 shop data, and a small stand-in "stock service" on the same machine).
 
 - [Adding an app](#adding-an-app)
@@ -24,9 +24,9 @@ not a program. There are three ways to add one.
 Open **Apps** and press **Add an app**. Give the address of the service's API description, upload the file, give
 an MCP server's address, or paste an `app.yaml`.
 
-![The Apps page with "Add an app" open: an address, a file, an MCP server or an app.yaml](images/extending/apps-add.png)
+![The Apps page with "Add an app" open: an address, a file, an MCP server or an app.yaml; under it, the app made from the stock service's description](images/extending/apps-add.png)
 
-**The example.** This description of the stand-in stock service was uploaded, as a file of 30 lines:
+**The example.** This description of the stand-in stock service was uploaded, as a file of 15 lines:
 
 ```json
 {
@@ -47,13 +47,16 @@ an MCP server's address, or paste an `app.yaml`.
 ```
 
 **What OpenDuct made of it**: an app called `stock_service` with one action, `get_stock`, one input (`sku`), an
-output of `sku` and `in_stock`, and a sign-in that sends an access token. It also wrote a README and a recorded
-test. This is the definition it wrote:
+output of `sku` and `in_stock`, and a sign-in that sends an access token. It also wrote a README and recorded
+tests: one of the action, one of a refusal. This is the definition it wrote:
 
 ```yaml
+# Stock service: made by `openduct app from-openapi` from a description uploaded (Stock service 1.0.0, OpenAPI 3.0).
+# Checked as made. Change what you like, then run `openduct app check` and `openduct app test` again.
 format: 2
 app: stock_service
 name: "Stock service"
+category: other
 description: "How many of an item are left."
 hosts: ["127.0.0.1"]
 base_url: "http://127.0.0.1:15499"
@@ -61,12 +64,12 @@ sign_in:
   - id: stock_service
     label: "An access token"
     fields: [{ name: token, label: "The access token (or API key) it sends as a bearer token", secret: true }]
-    headers: { Authorization: 'Bearer {{ credential.token }}' }
+    headers: { Authorization: "Bearer {{ credential.token }}" }
 actions:
   get_stock:
     label: "How many of an item are in stock"
     method: GET
-    path: '/stock/{{ input.sku }}'
+    path: "/stock/{{ input.sku }}"
     inputs: [{ name: sku, label: "The item's code", required: true }]
     output: { sku: text, in_stock: number }
 ```
@@ -160,7 +163,9 @@ CPython on the machine. `openduct workflow test <file>` runs a workflow on its s
   loop `item` and `index`. JavaScript `return`s its answer; Python sets `result`. `console.log` and `print` are kept
   as the step's logs, beside its input and output in the studio.
 - **Limits:** 10 seconds unless the step sets `timeout` (up to 60 s); 256 KiB of code; a 4 MiB answer; 1 GiB of
-  memory; 64 KiB of logs.
+  memory; 64 KiB of logs. An installation may give each script another amount of memory, and run only so many at
+  once (`--script-memory-mib`, `--scripts-at-once`:
+  [unattended setup](studio/unattended-setup.md#scripts-and-schedules)).
 - **A sandbox:** each script runs in a process of its own, with no environment, no files and no network. On Linux the
   process also gives up, before the script starts, file access (Landlock, from Linux 5.13) and TCP connections (from
   Linux 6.7); an older kernel keeps the rest of the sandbox. JavaScript is the language
@@ -169,11 +174,13 @@ CPython on the machine. `openduct workflow test <file>` runs a workflow on its s
   none of the modules that open a socket or start a process. A script cannot reach OpenDuct's data, keys or
   credentials: it computes an answer from what it is given.
 - **Packages from pip or npm:** a step with `runtime: python` or `runtime: node` runs on the machine's own Python or
-  Node.js instead, with the packages it names at exact versions, installed when the workflow is saved
-  ([code steps](studio/code-steps.md)). For a long-running service of your own (a model kept in memory, say), run
+  Node.js instead, with the packages it names at exact versions (at most 50), installed when the workflow is saved,
+  and the network open to them. Such a step has 30 seconds unless it says (10 minutes at most) and 1 GiB of memory
+  (16 GiB at most), and runs only where it can be kept from OpenDuct's files - Linux with Landlock - unless the admin
+  starts OpenDuct with `--allow-unconfined-code-steps` ([code steps](studio/code-steps.md)). For a long-running service of your own (a model kept in memory, say), run
   it with any Kafka client: it reads a topic and writes its results to another, and OpenDuct carries both as Kafka
   would ([connecting](guide/connecting.md)).
-- **Pipelines** (topic to topic, at the broker's speed) use [CEL expressions](expressions.md) only.
+- **Pipelines** (topic to topic) use [CEL expressions](expressions.md).
 
 Two [templates](../templates) start from code: `code-score-a-lead.yaml` (Python) and `code-dedupe-contacts.yaml`
 (JavaScript).
@@ -214,7 +221,10 @@ to it is a change to OpenDuct's source, in Rust:
 1. Write the function in `crates/openduct-expr/src/functions.rs`, beside the others, with its limits: how long a
    text or a list it takes, and what it answers for a value that is missing.
 2. Add its tests there, and a line for it in [expressions](expressions.md) with an example that was run.
-3. `cargo xtask check`, then open a pull request.
+3. For it to be used in `{{ }}` formulas too, give it its formula name in `crates/openduct-expr/src/formula/`
+   (`to_cel.rs`, and `helpers.rs` for one CEL lacks): a name the reader does not know is refused. The
+   [formula guide](formula-guide.md) lists them.
+4. `cargo xtask check`, then open a pull request.
 
 A whole other language can be plugged in the same way: it implements the `Language` trait of `openduct-expr`
 (a name, and a `compile` that reads and checks an expression), registers itself when the program starts, and a

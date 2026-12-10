@@ -160,7 +160,7 @@ The app is a step like any other, its form made from the definition:
 ![Add a step: search for the app by its name](../images/tutorials/11-add-step.png)
 
 Add an **ntfy** credential with your token under Credentials, then the step: a topic, and a message such as
-`New order {{ value.id }}: {{ value.total }}`. Test it - the request shows, nothing is sent - and turn the workflow on.
+`New order {{ value.id }}: {{ value.total }}`. Test it - the request shows, nothing is sent - and switch the workflow from **Draft** to **Live**.
 
 ## 6. Write its README and share it
 
@@ -172,8 +172,6 @@ everyone, put the folder in `apps/` and open a pull request; it is reviewed agai
 ## An app people sign in to at the service
 
 For a service where a person signs in at the service itself - Google, Microsoft 365, QuickBooks, Xero - the sign-in
-says `oauth2`, and each installation registers with the service once. The installation's admin enters its client id
-and secret under **Settings → App sign-ins**, where the address to give the service is shown; each workspace then
-presses **Connect** under Credentials. OpenDuct takes no part beyond the installation's own registration.
-
-![Settings, App sign-ins: the address to give each service, and each app's client id and secret](../images/tutorials/13-app-sign-ins.png)
+says `oauth2`. Whoever adds a credential of it makes an app at the service, with the redirect address the
+credential's form shows, then types that app's **Client ID** and **Client secret** into the credential and presses
+**Connect**. The client is the credential's, as a key is; the installation holds none of its own.

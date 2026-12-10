@@ -19,14 +19,19 @@ and tables".
 |---|---|---|
 | Workflows, their versions, credentials (sealed), variables, settings, members, files you upload to build with (lookup files, documents to answer from) | Kept | Kept |
 | The audit log | Kept | Kept |
-| A run's history | Its outline only. No input, no step results, nothing a step logged, no saved run data, no error words: an error is kept as its kind (`answered`, `timed out`, `unreachable`, `refused`, `stopped`, `failed`) and, for an answer, its status code | Whole runs, as `keep_runs` says |
+| A run's history | Its outline only. No input, no step results, nothing a step logged, no saved run data, no error words: an error is kept as its kind (`answered`, `timed out`, `unreachable`, `refused`, `stopped`, `failed`) and, for an answer, its status code, and says them in its words' place: *answered 403; its words are not kept* | Whole runs, as `keep_runs` says |
+| A workflow's goal, measured ([a goal with a number](goals.md)) | Kept with the outline: whether it was met, the measured numbers and the sentence - counts, never a record's own value. The formula's own words for why it could not be worked out are left out | Kept with the run |
+| What a run used: its AI calls and tokens, the name of the model that used them, bytes in and out | Kept with the outline: counts and a name, never a value. A run's cost is worked out from them when it is read ([what a run cost](cost.md)) | Kept with the run |
+| Replaying a kept run, and keeping a run as a case ([kept cases](cases.md#replaying-a-kept-run)) | Refused: there is no input and no result to replay, and nothing of a run is put into a workflow | On: a person replays a run, or keeps it as a case, masked |
+| An AI agent's whole exchange ([AI agents](ai-agents.md)) | Not kept: the outline holds the step's token counts and the model's name only | Kept with the run, masked as the requests were, up to 512 KiB |
 | A failed record | Not set aside. The workflow `on_failure` names still gets it as the run fails, so it can tell someone or send it on. There is no "Run again" | Set aside in CatchErr until it is run again |
-| Data tables, a workflow's state, an agent's memory kept by OpenDuct, an `only_new` step's memory of what it has seen | Off. A workflow that uses one is refused when it is saved, checked or turned on, saying what "needs Keep run data and tables"; one saved before does not run | On |
+| Data tables, a workflow's state, an agent's memory kept by OpenDuct, an `only_new` step's memory of what it has seen, a workflow's spend for the day (`budget.per_day`) | Off. A workflow that uses one is refused when it is saved, checked or turned on, saying what "needs Keep run data and tables"; one saved before does not run | On |
 | A workflow started by another workflow's set-aside failures | Refused (there are none): name it in that workflow's `on_failure` instead | As today |
 | A chat | Earlier turns are held in the engine's memory for the open conversation only: forgotten 30 minutes after its last message, and at a restart. The chat page says so | Kept with its runs |
 | The answer a caller waits for (a webhook's *Respond*, a chat's reply, a tool's answer) | Held in memory until it is read, at most 10 minutes | Read from the run's history |
-| A run that waits (a form, an approval, a call) | Its record, and the answer given to it, are kept sealed with the studio's key, only until it goes on or its time runs out - at most 30 days, whatever the workflow asks - and then deleted within a minute or so. Its page shows what the workflow chose to show, and says it is not kept | Kept as today |
-| The events that start runs (a webhook's call, a form, a message, the Run button) | Deleted once the run has read them, within a minute | Kept for the topic's retention |
+| A run that waits (a form, an approval, an agent's call a person approves first, a call) | Its record - where a waiting agent stood among it - and the answer given to it, are kept sealed with the studio's key, only until it goes on or its time runs out - at most 30 days, whatever the workflow asks - and then deleted within a minute or so. Its page shows what the workflow chose to show, and says it is not kept | Kept as today |
+| A run's journal of its steps, for a run cut short to go on from where it was ([runs](runs.md#a-run-cut-short-and-run-again)) | Sealed with the studio's key and bound to its run; taken away once the run is in its history, and kept 24 hours at most. With no key to seal with, none is kept, and a run cut short runs from its first step | Kept the same way, not sealed |
+| The events that start runs (a webhook's call, a form, a message, a run by hand) | Deleted once the run has read them, within a minute | Kept for the topic's retention |
 | Other topics (a `topic` step's records, files runs make) | Deleted once every workflow started by the topic has run them, and at most an hour after they were written | Kept for the topic's retention |
 | Previews | The sample input only: a preview on the last real record is refused | As today |
 | The engine's log, traces and lineage | No record value at `warn` and above; traces and lineage keep an error's kind only | The same log; traces and lineage keep an error's first words |
@@ -47,7 +52,7 @@ and tables".
   and wins over `--keep-values` at the next start.
 - **Turning keeping on** keeps from that moment: nothing earlier exists to keep.
 - **Turning keeping off** deletes, for good, what was kept: every run's history, set-aside failures, data tables and
-  workflows' state, agents' memories, the files runs made, and the runs' traces and lineage. So it must be confirmed
+  workflows' state, agents' memories, the files runs made, runs' journals, and the runs' traces and lineage. So it must be confirmed
   (`"delete_kept": true`); without it the request is refused. Workflows, credentials, uploaded files, settings, the
   audit log and the engine's own log stay. Asked again while off, it deletes again.
 

@@ -98,8 +98,9 @@ describe("code on this machine's interpreter", () => {
     await screen.findByText(/Could not install: requests==9.9: the package index has no such version/);
     cleanup();
     render(<Card start={{ name: "j", javascript: "return 1" }} seen={() => {}} />);
-    await screen.findByText(/no Node.js 18 or newer/);
-    const option = screen.getByText(/This machine's Node.js/) as HTMLOptionElement;
+    // Why it cannot be chosen, said as such: not as a step that was not run.
+    expect((await screen.findByText(/no Node.js 18 or newer/)).textContent).toMatch(/^This machine's Node.js cannot be chosen: this machine has no/);
+    const option = screen.getByRole("option", { name: /This machine's Node.js/ }) as HTMLOptionElement;
     expect(option.disabled).toBe(true);
   });
 

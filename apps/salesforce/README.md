@@ -15,15 +15,14 @@ answer. Salesforce's documentation is not openly licensed: only its facts are us
 
 Every request goes to the org's own address, `MyDomainName.my.salesforce.com`. Three ways:
 
-- **Sign in with Salesforce** (a Salesforce sign-in) or **Sign in with Salesforce (a sandbox)**: the installation's
-  admin creates an **external client app** once, in a Salesforce org's **Setup → External Client App Manager → New
-  External Client App**, with OAuth on, the callback address shown under **Settings → App sign-ins**
+- **Sign in with Salesforce** (a Salesforce sign-in) or **Sign in with Salesforce (a sandbox)**: whoever adds the
+  credential creates an **external client app** in a Salesforce org's **Setup → External Client App Manager → New
+  External Client App**, with OAuth on, the callback address shown in the credential's form
   (`https://<your studio>/oauth/callback`) and the scopes `api`, `refresh_token` and `id` (the identity service, to
-  learn the org's address); then copies its consumer key and secret there. A workspace then **Connects** under
-  Credentials and signs in at
-  `login.salesforce.com` (or `test.salesforce.com` for a sandbox); once connected, the org's address is read from the
-  sign-in's user info (`urls.rest`) and kept with the token. Salesforce gives no time a token lasts: it is renewed
-  when Salesforce stops taking it.
+  learn the org's address); then types its consumer key and secret into the credential as its Client ID and Client
+  secret, presses **Connect** and signs in at `login.salesforce.com` (or `test.salesforce.com` for a sandbox); once
+  connected, the org's address is read from the sign-in's user info (`urls.rest`) and kept with the token. Salesforce
+  gives no time a token lasts: it is renewed when Salesforce stops taking it.
 - **An external client app's id and secret** (server to server): in the org's own external client app, turn on the
   client credentials flow and name the user it runs as; give the org's address, the consumer key and the consumer
   secret. A token is asked of `https://<your org's address>/services/oauth2/token` whenever one is needed.

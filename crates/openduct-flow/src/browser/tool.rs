@@ -435,6 +435,11 @@ impl<'r> BrowseTool<'r> {
 }
 
 impl Tool for BrowseTool<'_> {
+    /// A page action done twice is done twice: two scrolls go twice as far.
+    fn repeats(&self) -> bool {
+        true
+    }
+
     fn spec(&self) -> &ToolSpec {
         self.spec
     }

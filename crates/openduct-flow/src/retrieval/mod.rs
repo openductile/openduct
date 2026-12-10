@@ -35,6 +35,7 @@ mod store;
 mod tokens; // split_text by tokens, estimated
 pub(crate) mod vectors; // vector stores
 
+pub(crate) use api::{Vectors, embed}; // memory by meaning
 pub(crate) use sql::table_name;
 pub(crate) use vectors::RunVectors; // vector stores
 pub(crate) use vectors::Target; // vector stores
@@ -266,7 +267,7 @@ fn shown(answer: &Value) -> bool {
 }
 
 /// A credential, refused when it is not of the kind a step takes.
-fn credential_of(
+pub(crate) fn credential_of(
     effects: &dyn Effects,
     name: &str,
     kind: &str,

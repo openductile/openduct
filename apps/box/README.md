@@ -6,7 +6,7 @@ Made by `openduct app from-openapi` from https://github.com/box/box-openapi/blob
 
 ## Signing in
 
-- **Sign in with Box** (`box`): a sign-in at Box. Once for the installation, its admin registers an app (an OAuth client) in Box's pages for developers (https://developer.box.com), gives it the callback address shown under **Settings → App sign-ins** (`https://<your studio>/oauth/callback`), allows the permissions the actions need, and enters its client ID and secret there. Then each workspace **Connects** its account under Credentials.
+- **Sign in with Box** (`box`): a sign-in at Box. Whoever adds the credential registers an app (an OAuth client) in Box's pages for developers (https://developer.box.com), gives it the callback address shown in the credential's form (`https://<your studio>/oauth/callback`), allows the permissions the actions need, types its client ID and secret into the credential, and presses **Connect**.
 
 ## Actions
 

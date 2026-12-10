@@ -33,6 +33,7 @@ mod app_cmd;
 mod app_gen; // app generator
 #[cfg(feature = "studio")]
 mod app_try;
+mod closed_pipe;
 mod cluster;
 mod cluster_cmd;
 mod codec;
@@ -51,6 +52,14 @@ mod serve;
 mod start;
 #[cfg(feature = "studio")]
 mod workflow;
+#[cfg(feature = "studio")]
+mod workflow_cases; // kept cases: a workflow run on them, and two versions compared
+#[cfg(feature = "studio")]
+mod workflow_folder; // test runs: the workflows a run_workflow step finds in a folder
+#[cfg(feature = "studio")]
+mod workflow_models; // a model-swap check: the same cases, another model
+#[cfg(feature = "studio")]
+mod workflow_replay; // a kept run put through a workflow file again, and kept as a case
 
 use std::process::ExitCode;
 
@@ -120,6 +129,8 @@ fn main() -> ExitCode {
     {
         return openduct_script::child::main();
     }
+    // A command whose reader went away (`| head -1`) ends quietly, whichever line it was writing.
+    closed_pipe::end_quietly();
     let cli = Cli::parse();
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()

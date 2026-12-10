@@ -70,6 +70,26 @@ describe("files between steps", () => {
     expect(screen.getByText("Sheet")).toBeTruthy();
   });
 
+  it("makes a PDF: offered as its own step, a document of text or a table of rows", () => {
+    expect(KINDS.find((k) => k.kind === "pdf")?.label).toBe("Make a PDF");
+    const made = fresh("pdf", new Set());
+    expect(made.name).toBe("pdf_1");
+    expect(made.convert).toMatchObject({ format: "pdf", name: "document.pdf" });
+    expect(String((made.convert as { text: string }).text)).toContain("| Item | Price |");
+    expect(summaryOf("convert", made)).toBe("pdf file document.pdf");
+    let last: Record<string, unknown> = {};
+    render(<Card start={fresh("convert", new Set())} seen={(s) => (last = s)} />);
+    // Rows made into a PDF stay rows: a table, with its columns.
+    fireEvent.change(screen.getByDisplayValue("csv"), { target: { value: "pdf" } });
+    expect(last.convert).toEqual({ format: "pdf", rows: "{{ value.items }}", name: "items.csv" });
+    expect(screen.getByText("Columns")).toBeTruthy();
+    expect(screen.getByText("A table, its header row again at the top of each page.")).toBeTruthy();
+    fireEvent.change(screen.getByLabelText("Made of"), { target: { value: "text" } });
+    expect(last.convert).toEqual({ format: "pdf", text: "{{ value.items }}", name: "items.csv" });
+    expect(screen.queryByText("Columns")).toBeNull();
+    expect(screen.getByText(/# a heading, \*\*bold\*\*/)).toBeTruthy();
+  });
+
   it("an HTTP step sends a file or a form with files, and says what its answer is made", () => {
     let last: Record<string, unknown> = {};
     render(<Card start={{ name: "send", http: { method: "POST", url: "https://example.com", json: {} } }} seen={(s) => (last = s)} />);

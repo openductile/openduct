@@ -12,10 +12,10 @@ both read on 2026-12-04. Labels and descriptions are our own words.
 
 ## Signing in
 
-**Sign in with Pinterest** (`pinterest`). Once, the installation's admin makes an app in
-[Pinterest's developer pages](https://developers.pinterest.com/apps/), adds OpenDuct's callback address
-(`https://<your studio>/oauth/callback`) as its redirect URI, and enters the app's id and secret under
-**Settings → App sign-ins → Pinterest**. Scopes: `boards:read`, `boards:write`, `pins:read`, `pins:write` and
+**Sign in with Pinterest** (`pinterest`). Whoever adds the credential makes an app in
+[Pinterest's developer pages](https://developers.pinterest.com/apps/), adds the callback address shown in the
+credential's form (`https://<your studio>/oauth/callback`) as its redirect URI, and types the app's id and secret into
+the credential. Scopes: `boards:read`, `boards:write`, `pins:read`, `pins:write` and
 `user_accounts:read`. Pinterest takes the app's id and secret as HTTP basic when it gives and renews a token.
 
 Pinterest reviews each app: a new app has **Trial access**, and the pins and boards it makes are seen only by their

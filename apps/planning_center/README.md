@@ -17,8 +17,9 @@ Donation, Person). Labels and descriptions are our own words.
   by the person whose access the workflows should have; its application ID and secret are sent as HTTP Basic. Planning
   Center allows these for a church's own use only.
 - **Sign in with Planning Center** (`planning_center_oauth`): OAuth 2.0 with the scopes `services`, `giving` and
-  `people`. The install registers an OAuth application at <https://api.planningcenteronline.com/oauth/applications>
-  (only organization administrators can make one) with the callback address OpenDuct shows.
+  `people`. Whoever adds the credential registers an OAuth application at
+  <https://api.planningcenteronline.com/oauth/applications> (only organization administrators can make one) with the
+  callback address shown in the credential's form, and types its client ID and secret into the credential.
 
 Every request is made as that person: what they cannot see in Planning Center, the API does not show either. Planning
 Center allows 100 requests in 20 seconds a person.

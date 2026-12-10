@@ -52,7 +52,7 @@ function ByPlace(props: { kind: string; params: unknown[]; onChange: (v: string[
             {props.kind === "mysql" ? `? ${i + 1}` : place(props.kind, i)}
             <input className="code" data-expr value={p} onChange={(e) => change(params.map((q, j) => (j === i ? e.target.value : q)))} />
           </label>
-          <button type="button" className="quiet" onClick={() => change(params.filter((_, j) => j !== i))} aria-label={`Remove value ${i + 1}`}>
+          <button type="button" className="quiet danger-quiet" onClick={() => change(params.filter((_, j) => j !== i))} aria-label={`Remove value ${i + 1}`}>
             Remove
           </button>
         </div>
@@ -96,7 +96,7 @@ export function SqlValues(props: { kind: string; params: unknown; onChange: (v: 
             {`:${name}`}
             <input className="code" data-expr value={formula} onChange={(e) => change(rows.map((r, j) => (j === i ? [r[0], e.target.value] : r)))} />
           </label>
-          <button type="button" className="quiet" onClick={() => change(rows.filter((_, j) => j !== i))} aria-label={`Remove :${name}`}>
+          <button type="button" className="quiet danger-quiet" onClick={() => change(rows.filter((_, j) => j !== i))} aria-label={`Remove :${name}`}>
             Remove
           </button>
         </div>

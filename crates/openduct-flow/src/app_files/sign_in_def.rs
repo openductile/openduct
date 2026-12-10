@@ -144,8 +144,8 @@ pub(super) fn sign_in(s: SignInFile, at: &str, format: Format) -> Result<SignIn,
         ));
     }
     let mut fields = Vec::new();
-    // A sign-in at the vendor has no fields - its token is OpenDuct's to keep - unless the vendor is a service of
-    // one's own, whose addresses the credential names (its instance, and the client registered there).
+    // A sign-in at the vendor declares no fields - its token is OpenDuct's to keep, its client the two fields added
+    // below - unless the vendor is a service of one's own, whose addresses the credential names (its instance).
     if s.oauth2.as_ref().is_some_and(|o| {
         matches!(o.grant.as_deref(), None | Some("authorization_code"))
             && !is_worked_out(&o.token)
@@ -176,7 +176,28 @@ pub(super) fn sign_in(s: SignInFile, at: &str, format: Format) -> Result<SignIn,
     {
         return Err(format!("{at}.url_field: there is no field {u}"));
     }
-    let asked: Vec<String> = fields.iter().map(|f| f.name.clone()).collect();
+    // A person's sign-in at the vendor goes through the person's own app there: its client id and secret are the
+    // credential's, asked before Connect, as any other credential's are - never the installation's.
+    let at_vendor = s.login.is_none()
+        && s.oauth2
+            .as_ref()
+            .is_some_and(|o| matches!(o.grant.as_deref(), None | Some("authorization_code")));
+    let has = |fields: &[Field], name: &str| fields.iter().any(|f| f.name == name);
+    if at_vendor && !has(&fields, "client_id") && !has(&fields, "client_secret") {
+        fields.push(Field {
+            name: "client_id".to_owned(),
+            label: "Client ID".to_owned(),
+            secret: false,
+            optional: false,
+        });
+        fields.push(Field {
+            name: "client_secret".to_owned(),
+            label: "Client secret".to_owned(),
+            secret: true,
+            optional: false,
+        });
+    }
+    let mut asked: Vec<String> = fields.iter().map(|f| f.name.clone()).collect();
     // A token the sign-in signs itself: read by its own text as `credential.jwt`, so no field may take that name.
     let jwt = s
         .jwt
@@ -250,9 +271,13 @@ pub(super) fn sign_in(s: SignInFile, at: &str, format: Format) -> Result<SignIn,
             }
         }
     }
-    // What the registration holds is read as a field of the credential, which never holds it.
+    // What a vendor wants beside the client (a developer token) is the credential's too, asked with the client. A
+    // credential connected before its client was its own still reads it from the installation's earlier registration.
     if let Some(o) = &oauth2 {
-        fields.extend(o.registration_fields.iter().cloned());
+        for f in &o.registration_fields {
+            asked.push(f.name.clone());
+            fields.push(f.clone());
+        }
     }
     // A token the vendor gives is kept in fields of OpenDuct's own: secret, and never asked of a person.
     if oauth2.is_some() {
@@ -366,13 +391,24 @@ fn oauth2(o: OAuth2File, at: &str, format: Format, fields: &[Field]) -> Result<O
     };
     let token_named = address_named(&o.token, "token")?;
     let authorize_named = address_named(&authorize, "authorize")?;
-    if (token_named.is_some() || authorize_named.is_some()) && fields.is_empty() {
-        return Err(format!(
-            "{at}.oauth2: its addresses name the credential's fields, and the sign-in has none (fields:)"
-        ));
+    // Every field an address names is one the sign-in asks for (the client's two are always there).
+    for url in [&o.token, &authorize] {
+        let mut rest = url.as_str();
+        while let Some(i) = rest.find("credential.") {
+            rest = &rest[i + "credential.".len()..];
+            let name: String = rest
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .collect();
+            if !fields.iter().any(|f| f.name == name) {
+                return Err(format!(
+                    "{at}.oauth2: its addresses name the credential's field {name}, and the sign-in has none (fields:)"
+                ));
+            }
+        }
     }
-    // A person's sign-in at a service of one's own is through the client registered there, which the
-    // credential holds: both its id and its secret, or neither (the install's registration).
+    // A person's sign-in at the vendor is through the client of the person's own app there, which the
+    // credential holds: both its id and its secret.
     let has = |name: &str| fields.iter().any(|f: &Field| f.name == name);
     let own_client = grant == Grant::AuthorizationCode && has("client_id") && has("client_secret");
     if grant == Grant::AuthorizationCode && has("client_id") != has("client_secret") {
@@ -437,10 +473,10 @@ fn oauth2(o: OAuth2File, at: &str, format: Format, fields: &[Field]) -> Result<O
         let taken = matches!(f.name.as_str(), "client_id" | "client_secret")
             || TOKEN_FIELDS.contains(&f.name.as_str())
             || fields.iter().any(|x: &Field| x.name == f.name);
-        if !named(&f.name) || taken || grant != Grant::AuthorizationCode || own_client {
+        if !named(&f.name) || taken || grant != Grant::AuthorizationCode {
             return Err(format!(
                 "{at}.oauth2.registration: {:?} is a new field's name (lowercase letters, digits and '_'), \
-                 of a sign-in through the install's registration",
+                 of a sign-in where a person signs in at the vendor",
                 f.name
             ));
         }

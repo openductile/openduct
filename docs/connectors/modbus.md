@@ -2,18 +2,17 @@
 
 ## From modbus
 
-Reads named values from a machine, meter or PLC over Modbus TCP on a schedule. Each read is one message: a JSON
-object of the values by name, keyed by `device`. A device that speaks Modbus RTU over a serial line is read through
-a Modbus TCP gateway.
+Reads named values from a machine, meter or PLC over Modbus TCP, or over a serial line with Modbus RTU, on a
+schedule. Each read is one message: a JSON object of the values by name, keyed by `device`.
 
 | Setting | Default | Meaning |
 |---|---|---|
-| `url` | required | `modbus://host:port` (port 502 if none is given). |
-| `unit` | `1` | The unit (slave) id, 0 to 255. Behind a gateway, the id of the device on its serial line. |
+| `url` | required | `modbus://host:port` (port 502 if none is given), or `modbus-rtu:///dev/ttyUSB0` for a device on a serial line ([below](#modbus-rtu)). |
+| `unit` | `1` | The unit (slave) id, 0 to 255; 1 to 247 on a serial line. Behind a gateway, the id of the device on its serial line. |
 | `read` | required | The values to read, each a name with its own settings (below). |
 | `every` | `5s` | How often to read: `500ms`, `5s`, `1m`. |
 | `changes_only` | `false` | `true` writes a reading only when a value differs from the last one written. |
-| `device` | `host:port/unit` | The key of each message, and its `modbus-device` header. |
+| `device` | `host:port/unit`, or `port/unit` | The key of each message, and its `modbus-device` header. |
 | `word_order` | `big` | `big` (high word first, as the standard has it) or `little`, for values in two or four registers. |
 | `timeout` | `3s` | How long the device has to answer. |
 
@@ -50,3 +49,36 @@ A refused read (an address the device does not have, for example) or an answer t
 pipeline with the reason. A busy device, a gateway that cannot reach its device, a timeout or a dropped
 connection is asked again, as other failures that pass are. The
 [energy-meter example](../../examples/pipelines/energy-meter) reads a panel's meter.
+
+## Modbus RTU
+
+A device on a serial line (RS-232, or RS-485 through an adapter that switches direction itself) is read directly:
+`url: modbus-rtu:///dev/ttyUSB0`, with the line's settings in `serial:`. Without `url`, `serial:` names the port
+too. Everything above holds; requests and answers are Modbus RTU frames, each checked by its CRC.
+
+| Setting in `serial` | Default | Meaning |
+|---|---|---|
+| `port` | from `url` | The serial device, when `url` is left out. |
+| `baud` | `9600` | The speed, in bits a second. |
+| `data_bits` | `8` | `5`, `6`, `7` or `8`. |
+| `parity` | `even` | `none`, `even` or `odd`. Modbus RTU's own default is even; many devices are set to `none`. |
+| `stop_bits` | `1` | `1` or `2`. |
+| `flow_control` | `none` | `none`, `rts_cts` or `xon_xoff`. |
+
+```yaml
+from:
+  modbus:
+    url: modbus-rtu:///dev/ttyUSB0
+    serial: { baud: 19200, parity: none }
+    unit: 7
+    every: 2s
+    read:
+      voltage: { table: input, address: 0, type: f32 }
+      current: { table: input, address: 6, type: f32 }
+```
+
+One request is on the line at a time, with the quiet the standard asks for before each (3.5 characters' time). An
+answer that fails its CRC, comes from another unit, or does not come within `timeout` is asked again, as other
+failures that pass are; a port that cannot be opened is tried again the same way. The pipeline opens the port alone,
+and in the studio only when OpenDuct is started with `--allow-private-network`, as for the
+[`serial`](serial.md) connector. Unit 0 (broadcast) is refused: no device answers it.

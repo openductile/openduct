@@ -27,7 +27,11 @@ const NO_ACCOUNT: &str =
 /// asked read before it is handled (audit.rs).
 pub(crate) async fn route(state: &State, call: Call) -> Answer {
     let asked = crate::audit::before(state, &call).await; // audit log
-    let answer = routed(state, call).await;
+    let frame = crate::embed::frame_for(state, &call).await; // embedding: a page its site may frame
+    let mut answer = routed(state, call).await;
+    if let Some(site) = frame {
+        crate::embed::allow_frame(&mut answer, &site);
+    }
     if let Some(asked) = asked {
         crate::audit::after(state, asked, answer.status()).await;
     }
@@ -51,16 +55,28 @@ async fn routed(state: &State, call: Call) -> Answer {
         (&Method::GET, "/api/dashboard") => crate::dashboard::dashboard(state, &call).await,
         (&Method::GET, "/api/overview") => crate::dashboard::overview(state, &call).await,
         (&Method::GET, "/api/session") => match signed_in(state, &call).await {
-            Ok((user, cookie)) => json(StatusCode::OK, &session_body(state, &user, &cookie).await),
+            Ok((user, cookie)) => {
+                let mut body = session_body(state, &user, &cookie).await;
+                crate::embed::narrow(state, &call, &mut body).await; // embedding: a frame's one workspace
+                json(StatusCode::OK, &body)
+            }
             Err(answer) => answer,
         },
         _ if let Some(answer) = crate::keeping::route(state, &call).await => answer, // Keep nothing
+        _ if let Some(answer) = crate::costs::route(state, &call).await => answer,   // what runs cost
         _ if let Some(answer) = crate::installation::route(state, &call).await => answer, // installation
         _ if let Some(answer) = crate::workspaces::route(state, &call).await => answer,
         _ if let Some(answer) = crate::cicd::route(state, &call).await => answer, // developer CI/CD
         _ if let Some(answer) = crate::api_tokens::route(state, &call).await => answer, // developer CI/CD
+        _ if let Some(answer) = crate::public_api::route(state, &call).await => answer, // public API description
+        _ if let Some(answer) = crate::embed::route(state, &call).await => answer,      // embedding
+        _ if let Some(answer) = crate::organise::api::route(state, &call).await => answer, // folders and tags
+        _ if let Some(answer) = crate::versions::route(state, &call).await => answer,   // named versions
+        _ if let Some(answer) = crate::uses::route(state, &call).await => answer,       // what uses what
+        _ if let Some(answer) = crate::chat::a2a::route(state, &call).await => answer,  // served over A2A
         _ if let Some(answer) = crate::workflows::route(state, &call).await => answer,
         _ if let Some(answer) = crate::credentials::route(state, &call).await => answer,
+        _ if let Some(answer) = crate::step_text::route(state, &call).await => answer, // a step as text
         _ if let Some(answer) = crate::variables::route(state, &call).await => answer,
         _ if let Some(answer) = crate::oauth::route(state, &call).await => answer,
         _ if let Some(answer) = crate::files::route(state, &call).await => answer,
@@ -92,7 +108,8 @@ async fn status(state: &State) -> Answer {
     if let Err(e) = state.model.users.refresh().await {
         return problem(StatusCode::SERVICE_UNAVAILABLE, &e);
     }
-    let setup = state.model.users.is_empty().await;
+    // A studio set up as it starts, or taking no passwords, is never set up by a visit.
+    let setup = state.install.first_visit_sets_up() && state.model.users.is_empty().await;
     json(
         StatusCode::OK,
         &json!({
@@ -101,6 +118,7 @@ async fn status(state: &State) -> Answer {
             "setup_token": setup && state.setup_token.is_some(),
             "version": env!("CARGO_PKG_VERSION"),
             "keeping": crate::keeping::shown(), // Keep nothing
+            "password_sign_in": state.install.passwords(),
         }),
     )
 }
@@ -111,6 +129,20 @@ pub(crate) fn text<'a>(body: &'a Value, name: &str) -> &'a str {
 
 /// What is wrong with the details of a new account, if anything.
 pub(crate) fn account_problem(email: &str, name: &str, password: &str) -> Option<String> {
+    if let Some(why) = details_problem(email, name) {
+        return Some(why);
+    }
+    let length = password.chars().count();
+    if !(MIN_PASSWORD..=MAX_PASSWORD).contains(&length) {
+        return Some(format!(
+            "a password of {MIN_PASSWORD} to {MAX_PASSWORD} characters"
+        ));
+    }
+    None
+}
+
+/// What is wrong with a new account's address and name, if anything.
+pub(crate) fn details_problem(email: &str, name: &str) -> Option<String> {
     let at = email.find('@');
     if email.len() > 254
         || at.is_none_or(|i| i == 0 || i + 1 >= email.len())
@@ -120,12 +152,6 @@ pub(crate) fn account_problem(email: &str, name: &str, password: &str) -> Option
     }
     if name.trim().is_empty() || name.chars().count() > 100 {
         return Some("a name, of at most 100 characters".to_owned());
-    }
-    let length = password.chars().count();
-    if !(MIN_PASSWORD..=MAX_PASSWORD).contains(&length) {
-        return Some(format!(
-            "a password of {MIN_PASSWORD} to {MAX_PASSWORD} characters"
-        ));
     }
     None
 }
@@ -156,6 +182,9 @@ const SETUP_TOKEN_NEEDED: &str = "this studio can be reached from other machines
     was given one with --studio-setup-token-file";
 
 async fn setup(state: &State, call: &Call) -> Answer {
+    if !state.install.first_visit_sets_up() {
+        return problem(StatusCode::FORBIDDEN, crate::install::SET_UP_ALREADY); // unattended setup
+    }
     // One at a time, so two first visits cannot both make an admin.
     let _one = state.setup.lock().await;
     if let Err(e) = state.model.users.refresh().await {
@@ -226,6 +255,9 @@ async fn setup(state: &State, call: &Call) -> Answer {
 }
 
 async fn sign_in(state: &State, call: &Call) -> Answer {
+    if !state.install.passwords() {
+        return problem(StatusCode::FORBIDDEN, crate::install::NO_PASSWORDS); // unattended setup
+    }
     if !state.failures.may_try(call.peer) {
         return problem(
             StatusCode::TOO_MANY_REQUESTS,
@@ -247,9 +279,12 @@ async fn sign_in(state: &State, call: &Call) -> Answer {
         .get(&email)
         .await
         .filter(|u| u.deleted.is_none());
+    // An account without a password takes as long to refuse as one with.
     let stored = user
         .as_ref()
-        .map_or(NO_ACCOUNT, |u| u.password.as_str())
+        .map(|u| u.password.as_str())
+        .filter(|p| !p.is_empty())
+        .unwrap_or(NO_ACCOUNT)
         .to_owned();
     let matches = tokio::task::spawn_blocking(move || password_ok(&stored, &password))
         .await
@@ -287,6 +322,9 @@ async fn sign_out(state: &State, call: &Call) -> Answer {
 
 /// A new password for the signed-in user, given the present one; every other session ends.
 async fn password(state: &State, call: &Call) -> Answer {
+    if !state.install.passwords() {
+        return problem(StatusCode::FORBIDDEN, crate::install::NO_PASSWORDS); // unattended setup
+    }
     let (mut user, _) = match changing(state, call).await {
         Ok(signed) => signed,
         Err(answer) => return answer,
@@ -320,8 +358,15 @@ async fn password(state: &State, call: &Call) -> Answer {
 
 /// The signed-in user, and the session's cookie value; a 401 answer if there is none.
 pub(crate) async fn signed_in(state: &State, call: &Call) -> Result<(User, String), Answer> {
+    // unattended setup: the admin token acts as the installation's admin, with no session.
+    if let Some(by_token) = crate::install::admin_by_token(state, call).await {
+        return by_token.map(|user| (user, String::new()));
+    }
     let refused = || problem(StatusCode::UNAUTHORIZED, "sign in first");
-    let cookie = call.cookie.clone().ok_or_else(refused)?;
+    let Some(cookie) = call.cookie.clone() else {
+        // embedding: a framed session, for what only reads.
+        return crate::embed::signed_in(state, call).await.ok_or_else(refused);
+    };
     let (email, generation) = state.keys.check(&cookie).ok_or_else(refused)?;
     let user = state.model.users.get(&email).await.ok_or_else(refused)?;
     if user.generation != generation || user.deleted.is_some() {
@@ -332,6 +377,10 @@ pub(crate) async fn signed_in(state: &State, call: &Call) -> Result<(User, Strin
 
 /// As [`signed_in`], for a change: the session's token must come with it.
 pub(crate) async fn changing(state: &State, call: &Call) -> Result<(User, String), Answer> {
+    // unattended setup: a token is not sent by a browser on its own, so it needs no session's token beside it.
+    if let Some(by_token) = crate::install::admin_by_token(state, call).await {
+        return by_token.map(|user| (user, String::new()));
+    }
     let (user, cookie) = signed_in(state, call).await?;
     match &call.csrf {
         Some(token) if state.keys.csrf_ok(&cookie, token) => Ok((user, cookie)),
@@ -353,9 +402,15 @@ pub(crate) struct Access {
 /// The signed-in user in the workspace the request names, if its role there is at least `need`; a change must carry
 /// the session's token.
 pub(crate) async fn access(state: &State, call: &Call, need: Role) -> Result<Access, Answer> {
-    // developer CI/CD: a request signed with an API token instead of a session.
-    if let Some(by_token) = crate::api_tokens::access(state, call, need).await {
+    // developer CI/CD: a request signed with an API token instead of a session (the admin token is the admin's).
+    if !crate::install::carries_admin_token(state, call)
+        && let Some(by_token) = crate::api_tokens::access(state, call, need).await
+    {
         return by_token;
+    }
+    // embedding: a request of a framed session.
+    if let Some(framed) = crate::embed::access(state, call, need).await {
+        return framed;
     }
     let change = call.method != Method::GET && call.method != Method::HEAD;
     let (user, _) = if change {

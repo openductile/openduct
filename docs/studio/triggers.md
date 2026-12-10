@@ -4,14 +4,50 @@
 |---|---|
 | **Webhook** | Another system calls the workflow's address. The address is random; a token may be asked for as well (header, bearer token, or `?token=`), or callers [sign in](#signing-in-a-webhooks-callers) with a user name and password or a JWT; calls may be taken [only from some addresses](#calls-only-from-some-addresses), and a caller who keeps failing to sign in is [shut out for a while](#too-many-failed-sign-ins). An AI step's or an agent's words may be [sent as they are written](#answering-as-it-is-written). The delivery is kept on the workflow's topic before it is answered `202`, or, with a *Respond to webhook* step, answered with the status and body - or file - the step gives: see [answering the caller](#answering-the-caller). |
 | **Schedule** | Every so often - `30s`, `15m`, `1h`, `1d` - counted from midnight UTC (every 15m runs at :00, :15, :30 and :45); or at [set times](#schedules-at-set-times), in a time zone. In a cluster each time runs once. |
-| **Topic** | A message arrives on a topic. |
-| **By hand** | Someone presses Run. |
+| **Topic** | A message arrives on a topic. Its runs [wait for an answer](#runs-that-wait-in-a-workflow-started-by-a-topic-or-a-failure) only when it says `may_wait: true`. |
+| **By hand** | Someone presses **Run** in the editor, or a program calls `POST /api/workflows/<id>/run` (a live workflow's run is queued). |
 | **When one fails** | A run of another workflow fails: its record, its error and the step it failed at. *Those sent here*: the failed runs of every workflow that names this one under *When a run fails, also send it to* - one workflow for the failures of many ([runs](runs.md#one-workflow-for-the-failures-of-many)). *One workflow's*: every record that workflow sets aside. |
+| **Form** | Someone fills in a form the studio serves at the workflow's own address, `/forms/<random>`. Each answer, checked, is a run: `value.<field>`. See [forms and runs that wait](forms.md). |
+| **An app** | Something new in an app: an email, a row, a file, a message, an order, a payment, a form answered. Some apps are asked every so often (a poll), others send each one as it happens (a webhook). See below. |
 | **Chat** | Someone writes in the workflow's chat: on a page of its own, on a site (a script tag or a frame), or from a front end of one's own (JSON). See [the chat](chat.md). |
 | **A database** | A row is added to a table, or changed, in MySQL, SQL Server or PostgreSQL: see [database triggers](sql-databases.md#database-triggers). |
-| **New files** | A new (or changed) file is in a folder: on an SFTP or FTP server, in S3, or in a folder of this machine. See [storage](storage.md#triggers-new-files-and-a-redis-channel). |
+| **New files** | A new (or changed) file is in a folder: on an SFTP or FTP server, in S3, Azure, Google Cloud Storage, Dropbox, Box, OneDrive or Google Drive, or in a folder of this machine. See [storage](storage.md#triggers-new-files-and-a-redis-channel). |
 | **Redis** | A message is published on a Redis channel. See [storage](storage.md#triggers-new-files-and-a-redis-channel). |
 | **A feed** | A new item is in an RSS, Atom or JSON feed: a blog's post, a site's news. See [a feed's new items](web-pages.md#a-feeds-new-items). |
+| **New email** | A new message is in a folder of any mailbox, over IMAP. See [a mailbox, over IMAP](email-and-messengers.md#a-mailbox-over-imap). |
+
+## Runs that wait, in a workflow started by a topic or a failure
+
+A workflow started by a topic, or by one workflow's failed runs (*One workflow's*), waits for an answer - a form, an
+approval, a wait for a call, an agent's call a person approves first, a workflow it runs whose step waits
+([forms](forms.md)) - only when its trigger says so:
+
+```yaml
+trigger:
+  topic: { name: refunds, may_wait: true }     # or: failed: { workflow: orders, may_wait: true }
+steps:
+  - name: ok
+    approval: { title: 'Refund {{ value.amount }} on {{ value.order }}?', timeout: 2d }
+  - name: refund
+    http: { method: POST, url: https://shop.example.com/refunds, json: '{{ value }}' }
+```
+
+Without it, a step that waits is refused when the workflow is saved, and an agent's call a person approves first is
+asked in the studio for up to 15 minutes, its run holding its place meanwhile - as before. Two things kept them apart:
+
+- **Where the answer comes.** A run that waits goes on when an event on its workflow's own topic says the answer is
+  in. A workflow started by another topic, or by another workflow's failures, did not read its own topic. With
+  `may_wait`, it reads it too - for those events only; anything else written there is passed over, not run. A
+  waiting run is kept on the log as any other's is, so it goes on after a restart, on any node.
+- **The order of messages.** Messages with the same key, in one partition of the topic, run one after another, in
+  order: the next waits while one runs. A run that waits for a person has stopped running, so **the order holds only
+  up to a wait**: the messages after it - with its key too - run without waiting for it, and when its answer comes
+  it goes on beside whatever runs then. A workflow whose runs must keep the topic's order to the end does not wait;
+  one that can take a later message first - each record decided on its own - may.
+
+The other limits of [runs that wait](forms.md) hold: at most 10,000 runs of one workflow wait at once, a run waits at
+most 90 days, and a workflow run by another does not wait. Failures *sent here* by other workflows' `on_failure`
+arrive on the workflow's own topic, so such a workflow waits as one started by a webhook does, with no setting.
 
 ## Signing in a webhook's callers
 
@@ -153,8 +189,6 @@ trigger:
   node was down is not run afterwards.
 - `value.scheduled_at` is the time it was due, in UTC; `trigger.slot` the same in milliseconds.
 - `openduct workflow check` says when a schedule runs next, too.
-| **Form** | Someone fills in a form the studio serves at the workflow's own address, `/forms/<random>`. Each answer, checked, is a run: `value.<field>`. See [forms and runs that wait](forms.md). |
-| **An app** | Something new in an app: an email, a row, a file, a message, an order, a payment, a form answered. Some apps are asked every so often (a poll), others send each one as it happens (a webhook). See below. |
 
 ## App triggers
 
@@ -164,13 +198,13 @@ credential, and the trigger's own settings - a search, a sheet, a channel, which
 - **A trigger that asks the app** (Gmail, Google Sheets, Drive and Calendar, Telegram, Slack, Notion, Airtable,
   Zendesk, Microsoft 365 mail, HubSpot, Mailchimp, Twilio) asks every few minutes - *Every*, 1m to 1d - and runs each
   new item once, the oldest first, up to *At most* each time (the rest the next time). The first time, it only notes
-  what is already there: only what comes after the workflow is turned on runs. What it has seen is kept with the
+  what is already there: only what comes after the workflow is made live runs. What it has seen is kept with the
   workflow's runs, so a restart or a node's loss neither repeats an item nor passes one by; in a cluster one node
   asks at a time. When the app refuses (a credential no longer valid, the app down), the run history says why, once,
   and nothing is lost: the next time asks from the same place.
 - **A trigger the app calls** (Stripe, Shopify, Typeform, Calendly, WooCommerce, Square, Telegram, Slack's Events API,
   WhatsApp) has an address, shown in the window. For Stripe, Shopify, Typeform, Calendly, WooCommerce, Square and
-  Telegram, turning the workflow on gives the app the address (and takes it away when turned off): nothing to copy.
+  Telegram, making the workflow live gives the app the address (and takes it away when it is made a draft): nothing to copy.
   Slack and WhatsApp are set up in their own pages, as the window says; their credential holds the app's signing
   secret (and WhatsApp's, a verify token of your choice). Each delivery is checked against the app's signature: one
   unsigned, forged, or signed more than five minutes ago is refused and runs nothing, and one the node has taken

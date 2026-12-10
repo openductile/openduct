@@ -7,9 +7,10 @@ on:
   push:
     branches: [main]
   pull_request:
-  # The full matrix, macOS included, once a week and whenever it is started by hand.
-  schedule:
-    - cron: "0 6 * * 1"
+  # BEFORE A PUBLIC RELEASE, started by hand with `full`: the full matrix, macOS included, the integration tests, the
+  # release builds and the packaging builds (the container image, fuzzing, older Linux, other targets). A pull request
+  # or a push in this private repository runs only the checks of the change itself: format, lint, the unit tests, the
+  # deployment files. In the public repository, where runs cost nothing, every pull request runs the packaging builds.
   workflow_dispatch:
     inputs:
       full:
@@ -34,7 +35,7 @@ jobs:
   # with every check passed, as one commit holding exactly its files - so the push to main that follows was every
   # check a second time on code already checked. On a push this job compares the commit's files with its pull
   # request's last commit and looks for that commit's run with every job passed; found, the jobs below are not run
-  # again. On a pull request, the weekly run and a run started by hand it decides nothing: everything runs.
+  # again. On a pull request and a run started by hand it decides nothing: everything runs.
   same:
     name: The same code as a pull request already checked?
     runs-on: ubuntu-latest
@@ -89,11 +90,9 @@ jobs:
       fail-fast: false
       matrix:
         # Linux and macOS on every run, and a pull request needs this check on both to merge. (A private fork
-        # runs Linux only on a push or pull request, to save macOS minutes; its weekly run and a run started by
-        # hand run macOS too.)
+        # runs Linux only on a push or pull request, to save macOS minutes; a run started by hand runs macOS too.)
         os: >-
           ${{ fromJSON(github.event.repository.private
-                       && github.event_name != 'schedule'
                        && github.event_name != 'workflow_dispatch'
                        && '["ubuntu-latest"]'
                        || '["ubuntu-latest", "macos-latest"]') }}
@@ -126,7 +125,6 @@ jobs:
       matrix:
         os: >-
           ${{ fromJSON(github.event.repository.private
-                       && github.event_name != 'schedule'
                        && github.event_name != 'workflow_dispatch'
                        && '["ubuntu-latest"]'
                        || '["ubuntu-latest", "macos-latest"]') }}
@@ -199,7 +197,6 @@ jobs:
       matrix:
         os: >-
           ${{ fromJSON(github.event.repository.private
-                       && github.event_name != 'schedule'
                        && github.event_name != 'workflow_dispatch'
                        && '["ubuntu-latest"]'
                        || '["ubuntu-latest", "macos-latest"]') }}
@@ -321,19 +318,19 @@ jobs:
       matrix:
         target: [aarch64-unknown-linux-gnu, armv7-unknown-linux-gnueabihf, x86_64-unknown-linux-musl]
     runs-on: ubuntu-latest
-    # A DOCUMENTATION-ONLY CHANGE: the job starts and each step is skipped, so it passes under its required name. A
-    # matrix job skipped whole reports as "Builds for ${{ matrix.target }}", a name no required check has,
-    # and the pull request would wait for these three forever.
+    # A DOCUMENTATION-ONLY CHANGE, OR NO RELEASE (a packaging build: see `on`): the job starts and each step is
+    # skipped, so it passes under its required name. A matrix job skipped whole reports as "Builds for
+    # ${{ matrix.target }}", a name no required check has, and the pull request would wait for these three forever.
     env:
-      DOCS: ${{ needs.same.outputs.scope == 'docs' }}
+      SKIP: ${{ needs.same.outputs.scope == 'docs' || !(!github.event.repository.private || (github.event_name == 'workflow_dispatch' && inputs.full)) }}
     steps:
-      - if: env.DOCS != 'true'
+      - if: env.SKIP != 'true'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - if: env.DOCS != 'true'
+      - if: env.SKIP != 'true'
         run: rustup target add ${{ matrix.target }}
       # The TLS library (ring) compiles C and assembly for its target, so each target needs its C compiler.
       - name: C compiler for ${{ matrix.target }}
-        if: env.DOCS != 'true'
+        if: env.SKIP != 'true'
         run: |
           sudo apt-get update -qq
           case "${{ matrix.target }}" in
@@ -344,12 +341,12 @@ jobs:
               echo "CC_x86_64_unknown_linux_musl=musl-gcc" >> "$GITHUB_ENV"
               ;;
           esac
-      - if: env.DOCS != 'true'
+      - if: env.SKIP != 'true'
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: ${{ matrix.target }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - if: env.DOCS != 'true'
+      - if: env.SKIP != 'true'
         run: cargo check --locked --release --target ${{ matrix.target }} -p openduct
 
   # The released Linux programs, built as the release builds them (against glibc 2.28), and run on the oldest
@@ -366,25 +363,26 @@ jobs:
           - { target: x86_64-unknown-linux-gnu, os: ubuntu-latest }
           - { target: aarch64-unknown-linux-gnu, os: ubuntu-24.04-arm }
     runs-on: ${{ matrix.os }}
-    # A documentation-only change: every step skipped, the job passes under its required name (as in cross).
+    # A documentation-only change, or no release: every step skipped, the job passes under its required name (as in
+    # cross).
     env:
-      DOCS: ${{ needs.same.outputs.scope == 'docs' }}
+      SKIP: ${{ needs.same.outputs.scope == 'docs' || !(!github.event.repository.private || (github.event_name == 'workflow_dispatch' && inputs.full)) }}
     steps:
-      - if: env.DOCS != 'true'
+      - if: env.SKIP != 'true'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - if: env.DOCS != 'true'
+      - if: env.SKIP != 'true'
         run: rustup show active-toolchain || rustup toolchain install
-      - if: env.DOCS != 'true'
+      - if: env.SKIP != 'true'
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: older-linux-${{ matrix.target }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - if: env.DOCS != 'true'
+      - if: env.SKIP != 'true'
         uses: ./.github/actions/linux-programs
         with:
           target: ${{ matrix.target }}
       - name: Debian 10, Ubuntu 20.04 and Ubuntu 22.04
-        if: env.DOCS != 'true'
+        if: env.SKIP != 'true'
         env:
           PROGRAMS: target/${{ matrix.target }}/release
         run: |
@@ -434,7 +432,8 @@ jobs:
   image:
     name: The container image
     needs: same
-    if: ${{ !cancelled() && needs.same.outputs.carried != 'true' && needs.same.outputs.scope != 'docs' }}
+    # A packaging build: before a release (see `on`). Skipped, it passes under its required name.
+    if: ${{ !cancelled() && needs.same.outputs.carried != 'true' && needs.same.outputs.scope != 'docs' && (!github.event.repository.private || (github.event_name == 'workflow_dispatch' && inputs.full)) }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -554,7 +553,8 @@ jobs:
   fuzz:
     name: Fuzzing
     needs: same
-    if: ${{ !cancelled() && needs.same.outputs.carried != 'true' && needs.same.outputs.scope != 'docs' }}
+    # Before a release (see `on`), as the container image.
+    if: ${{ !cancelled() && needs.same.outputs.carried != 'true' && needs.same.outputs.scope != 'docs' && (!github.event.repository.private || (github.event_name == 'workflow_dispatch' && inputs.full)) }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

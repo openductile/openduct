@@ -129,8 +129,8 @@ The editor and the run say it in plain words, for example:
   installed`
 - `this machine has no Node.js 18 or newer for steps: install it (node, with npm), or the admin names it with
   --node-interpreter /path/to/node`
-- `this system cannot keep the step away from OpenDuct's files (only Linux can, with Landlock): the step was not
-  run. An admin may run such steps anyway with --allow-unconfined-code-steps, and they can then read OpenDuct's own
-  files`
+- `this system cannot keep the step away from OpenDuct's files (only Linux can, with Landlock), so steps on this
+  machine's Python and Node.js are not run. An admin may run them anyway with --allow-unconfined-code-steps, and they
+  can then read OpenDuct's own files`
 - `this machine's Python cannot make environments for packages: install python3-venv (Debian, Ubuntu)`
 - `the script ran longer than 30 s: it was stopped`

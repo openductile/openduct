@@ -6,6 +6,8 @@
 import { Sym } from "./Sym";
 import { useEffect, useState, type FormEvent } from "react";
 import { api, type Member, type Role } from "./api";
+import { PasswordInput } from "./PasswordInput";
+import { usePages } from "./Pager";
 
 const ROLES: { role: Role; label: string }[] = [
   { role: "admin", label: "Admin - members too" },
@@ -26,9 +28,11 @@ export function Members(props: { workspace: string; me: string }) {
     await done.catch((e: Error) => setTrouble(e.message));
     load();
   };
+  const { rows: listed, pager } = usePages(members ?? []);
   return (
     <main className="page">
       <h1 className="visually-hidden">Members</h1>
+      {pager && <div className="pager-row">{pager}</div>}
       {trouble && <p className="error banner">{trouble}</p>}
       {members && (
         <table className="list">
@@ -41,7 +45,7 @@ export function Members(props: { workspace: string; me: string }) {
             </tr>
           </thead>
           <tbody>
-            {members.map((m) => (
+            {listed.map((m) => (
               <tr key={m.user}>
                 <td>{m.name}</td>
                 <td>{m.email}</td>
@@ -93,7 +97,7 @@ function AddMember(props: { onAdd: (m: { email: string; name: string; password: 
       <div className="add-member-row">
         <input type="email" aria-label="E-mail address" placeholder="E-mail address" value={email} onChange={(e) => setEmail(e.target.value)} required />
         <input aria-label="Name" placeholder="Name (if new)" value={name} onChange={(e) => setName(e.target.value)} />
-        <input type="password" aria-label="First password" placeholder="First password (if new)" autoComplete="new-password" value={password} onChange={(e) => setPassword(e.target.value)} />
+        <PasswordInput aria-label="First password" what="first password" placeholder="First password (if new)" autoComplete="new-password" value={password} onChange={(e) => setPassword(e.target.value)} />
         <select aria-label="Role" value={role} onChange={(e) => setRole(e.target.value as Role)}>
           {ROLES.map((r) => (
             <option key={r.role} value={r.role}>

@@ -18,14 +18,13 @@ Two ways:
 
 Both send the `API-Version: 2026-10` header.
 
-### Registering this installation with monday.com (once, by its admin)
+### Your app at monday.com (made by whoever adds the credential)
 
 1. In monday.com's **Developer Center**, create an app.
-2. Under **OAuth & Permissions**, add the redirect URL shown in OpenDuct under **Settings → App sign-ins**
+2. Under **OAuth & Permissions**, add the redirect URL shown in the credential's form in OpenDuct
    (`https://<your studio>/oauth/callback`), and on the **Scopes** tab choose `boards:read`, `boards:write`,
    `updates:read`, `updates:write`, `users:read` and `me:read`.
-3. Copy the app's **Client ID** and **Client secret** (its general settings) into **Settings → App sign-ins →
-   monday.com**.
+3. Copy the app's **Client ID** and **Client secret** (its general settings): the credential's form asks for them.
 
 Then, under Credentials, add a monday.com credential and **Connect**.
 

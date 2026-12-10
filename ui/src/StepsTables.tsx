@@ -75,7 +75,7 @@ function Which(props: { fields: Fields; required: boolean; columns: string[]; pu
               {!String(t.op ?? "").includes("empty") && (
                 <input className="code" aria-label="Value" placeholder="value, or a formula" value={t.value ?? ""} onChange={(e) => props.put("where", tests.map((x, j) => (j === i ? { ...x, value: e.target.value } : x)))} />
               )}
-              <button type="button" className="quiet" title="Remove" onClick={() => props.put("where", tests.filter((_, j) => j !== i))}>
+              <button type="button" className="quiet x-remove" title="Remove" aria-label="Remove the test" onClick={() => props.put("where", tests.filter((_, j) => j !== i))}>
                 ✕
               </button>
             </div>

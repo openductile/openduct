@@ -85,7 +85,7 @@ export function ToolOffer(props: { definition: Definition; onChange: (d: Definit
                   <input type="checkbox" checked={input.required === true} onChange={(e) => putInputs(inputs.map((x, j) => (j === i ? [x[0], { ...x[1], required: e.target.checked || undefined }] : x)))} />
                   needed
                 </label>
-                <button type="button" className="quiet" aria-label={`Remove ${name}`} onClick={() => putInputs(inputs.filter((_, j) => j !== i))}>
+                <button type="button" className="quiet x-remove" aria-label={`Remove ${name}`} onClick={() => putInputs(inputs.filter((_, j) => j !== i))}>
                   ✕
                 </button>
               </div>
@@ -101,7 +101,7 @@ export function ToolOffer(props: { definition: Definition; onChange: (d: Definit
             <input className="code" value={offer.timeout ?? ""} placeholder="60s, at most 5m" aria-label="How long a call waits" onChange={(e) => write({ ...offer, timeout: e.target.value || undefined })} />
           </label>
           <p className="tg-note">
-            A call runs this workflow with its arguments as <code>value</code>; its answer is what its last step (or a respond step) gives. Turn it on to offer it: the address and tokens are
+            A call runs this workflow with its arguments as <code>value</code>; its answer is what its last step (or a respond step) gives. Make it live to offer it: the address and tokens are
             on the Settings page.
           </p>
         </>

@@ -44,6 +44,7 @@ pub(crate) struct OtlpFile {
 static DIR: OnceLock<PathBuf> = OnceLock::new();
 
 /// The log directory in use, if any.
+#[cfg(feature = "studio")] // used by `openduct start` only
 pub(crate) fn dir() -> Option<PathBuf> {
     DIR.get().cloned()
 }

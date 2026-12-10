@@ -42,6 +42,11 @@ pub trait Effects: Send + Sync {
     fn model_calls_masked(&self) -> bool {
         true
     }
+    /// Where the installation's price list is read and each workflow's spend for the day kept, for the caps on what
+    /// its models cost ([`crate::budget`]): none outside a studio.
+    fn ledger(&self) -> Option<&dyn crate::budget::Ledger> {
+        None
+    }
     /// The credential called `name`.
     fn credential(&self, name: &str) -> Result<Credential, String>;
     /// The install's own registration with app `app`'s vendor (OAuth client id and secret), if it has one.
@@ -133,6 +138,18 @@ pub trait Effects: Send + Sync {
     fn keep_file<'a>(&'a self, bytes: std::sync::Arc<Vec<u8>>) -> Kept<'a> {
         let _ = bytes;
         Box::pin(async { Ok(None) })
+    }
+    /// What stands in for the step called `step`: a kept case's answer, or a recording's ([`crate::cases`]). None
+    /// in any run but a case's: the step runs.
+    fn stand_in(&self, step: &str) -> Option<crate::cases::Stand> {
+        let _ = step;
+        None
+    }
+    /// The model's recorded turns for the agent step called `step`, played in place of asking a model
+    /// ([`crate::agent::recorded`]): a kept case's. None in any other run.
+    fn recorded_turns(&self, step: &str) -> Option<std::sync::Arc<Vec<crate::agent::recorded::Turn>>> {
+        let _ = step;
+        None
     }
     /// The desktops computer steps may work: the admin's (a real run's), or none.
     fn computer(&self) -> crate::computer::Reach<'_> {
@@ -246,6 +263,8 @@ pub struct DryRun {
     pub tables: Option<std::sync::Arc<dyn crate::tables::Tables>>, // data tables
     /// The workspace's variables: no secrets, so a test run reads them as a live run does.
     pub variables: Option<std::sync::Arc<dyn crate::Variables>>,
+    /// A kept case's answers: what its steps give in place of running, by name.
+    pub answers: Option<std::sync::Arc<crate::cases::Answers>>,
 }
 
 impl Effects for DryRun {
@@ -299,6 +318,14 @@ impl Effects for DryRun {
     // test runs
     fn samples(&self) -> bool {
         true
+    }
+
+    fn stand_in(&self, step: &str) -> Option<crate::cases::Stand> {
+        self.answers.as_ref()?.stand_in(step)
+    }
+
+    fn recorded_turns(&self, step: &str) -> Option<std::sync::Arc<Vec<crate::agent::recorded::Turn>>> {
+        self.answers.as_ref()?.turns(step)
     }
 
     // data tables

@@ -97,6 +97,8 @@ pub struct Live {
     /// The studio the runs are in, for the openduct step.
     studio: Option<Arc<dyn crate::own_api::Studio>>,
     tables: Option<Arc<dyn crate::tables::Tables>>, // data tables
+    /// The price list, and each workflow's spend for the day: money caps.
+    ledger: Option<Arc<dyn crate::budget::Ledger>>,
     variables: Option<Arc<dyn Variables>>,
     /// What the topics a run names are named on the broker: a workspace's own, kept apart from every other's.
     topic_prefix: String,
@@ -169,6 +171,7 @@ impl Live {
             workflows: None,
             studio: None, // the openduct step
             tables: None, // data tables
+            ledger: None,
             variables: None,
             topic_prefix: String::new(),
             shared: None,
@@ -302,6 +305,14 @@ impl Live {
     #[must_use]
     pub fn with_tables(mut self, tables: Arc<dyn crate::tables::Tables>) -> Self {
         self.tables = Some(tables);
+        self
+    }
+
+    /// These effects, with the price list and each workflow's spend for the day read from `ledger`: what the caps on
+    /// what its models cost are held by ([`crate::budget`]).
+    #[must_use]
+    pub fn with_ledger(mut self, ledger: Arc<dyn crate::budget::Ledger>) -> Self {
+        self.ledger = Some(ledger);
         self
     }
 
@@ -657,6 +668,10 @@ impl Effects for Live {
 
     fn registration(&self, app: &str) -> Option<Credential> {
         self.secrets.as_ref()?.registration(app)
+    }
+
+    fn ledger(&self) -> Option<&dyn crate::budget::Ledger> {
+        self.ledger.as_deref()
     }
 
     // data tables

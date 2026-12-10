@@ -27,9 +27,13 @@ export const FAMILY: Record<string, Family> = {
   postgres: "data",
   mysql: "data", // sql databases
   sqlserver: "data", // sql databases
+  mongodb: "data",
+  ldap: "data",
   where: "logic",
   if: "logic",
   for_each: "logic",
+  parallel: "logic",
+  repeat: "logic",
   switch: "logic",
   list: "data",
   group: "data",
@@ -74,6 +78,7 @@ export const FAMILY: Record<string, Family> = {
   // files
   extract_file: "data",
   convert: "data",
+  pdf: "data", // a convert step that makes a PDF, in the list of steps to add
   file_details: "data",
   computer: "ai", // computer use
   // storage
@@ -105,6 +110,8 @@ export const ICON: Record<string, string> = {
   database: "M4 6c0-2 16-2 16 0s-16 2-16 0zM4 6v12c0 2 16 2 16 0V6M4 12c0 2 16 2 16 0", // sql databases
   mysql: "M4 6c0-2 16-2 16 0s-16 2-16 0zM4 6v12c0 2 16 2 16 0V6M4 12c0 2 16 2 16 0", // sql databases
   sqlserver: "M4 6c0-2 16-2 16 0s-16 2-16 0zM4 6v12c0 2 16 2 16 0V6M4 12c0 2 16 2 16 0", // sql databases
+  mongodb: "M12 3c3 3 4 6 4 9s-2 6-4 9c-2-3-4-6-4-9s1-6 4-9zM12 13v8",
+  ldap: "M12 4v5M6 15v-3h12v3M4 15h4v5H4zM10 15h4v5h-4zM16 15h4v5h-4zM10 4h4v5h-4z",
   switch: "M12 3v6M12 9l-7 6v6M12 9v12M12 9l7 6v6",
   list: "M8 6h12M8 12h12M8 18h12M4 6h.01M4 12h.01M4 18h.01",
   group: "M4 4h7v7H4zM13 4h7v7h-7zM8.5 15v5M15.5 15v5M5 20h14",
@@ -118,6 +125,8 @@ export const ICON: Record<string, string> = {
   where: "M4 5h16l-6 8v6l-4-2v-4z",
   if: "M6 3v6a4 4 0 0 0 4 4h4a4 4 0 0 1 4 4v4M6 21v-8",
   for_each: "M17 2l3 3-3 3M4 11V9a4 4 0 0 1 4-4h12M7 22l-3-3 3-3M20 13v2a4 4 0 0 1-4 4H4",
+  parallel: "M12 3v4M12 7 5 12v9M12 7l7 5v9M12 7v14",
+  repeat: "M21 12a9 9 0 1 1-3-6.7M21 3v6h-6",
   ai: "M12 3l1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8zM19 16l.8 2.2L22 19l-2.2.8L19 22l-.8-2.2L16 19l2.2-.8z",
   embed: "M4 12h4M16 12h4M12 4v4M12 16v4M8 8l8 8M16 8l-8 8",
   // more AI steps
@@ -157,6 +166,7 @@ export const ICON: Record<string, string> = {
   // files: a page with rows coming out, a page made of rows, a page with a tag.
   extract_file: "M6 3h8l4 4v14H6zM14 3v4h4M9 12h6M9 16h6",
   convert: "M6 3h8l4 4v14H6zM14 3v4h4M12 10v8M9 15l3 3 3-3",
+  pdf: "M6 3h8l4 4v14H6zM14 3v4h4M9 12h6M9 16h6M9 20h3",
   file_details: "M6 3h8l4 4v14H6zM14 3v4h4M12 11h.01M12 14v4",
   // storage: a folder, a box with a band, a stack of discs - and the triggers' own.
   storage: "M3 6h6l2 2h10v11H3zM3 10h18",
@@ -202,7 +212,13 @@ export function summaryOf(kind: string, step: Step): string {
     case "if":
       return short(f.when);
     case "for_each":
-      return `each of ${short(f.items, 30)}`;
+      return `each of ${short(f.items, 30)}${typeof f.at_once === "number" && f.at_once > 1 ? `, ${f.at_once} at once` : ""}`;
+    case "repeat":
+      return `until ${short(f.until, 26)}, ${typeof f.max === "number" ? f.max : 3} tries at most`;
+    case "parallel": {
+      const n = Object.keys((f.branches ?? {}) as object).length;
+      return `${n} branches at once`;
+    }
     case "switch": {
       const n = Array.isArray(f.cases) ? f.cases.length : 0;
       return `${n} case${n === 1 ? "" : "s"} and a default`;
@@ -281,6 +297,10 @@ export function summaryOf(kind: string, step: Step): string {
       return `from ${short(f.table ?? f.collection, 30)}`; // vector stores
     case "lookup":
       return short(f.file);
+    case "mongodb":
+      return `${String(f.action ?? "find")} ${short(f.collection, 30)}`;
+    case "ldap":
+      return f.action === "search" || f.action === undefined ? `search ${short(f.filter ?? f.base, 34)}` : `${String(f.action)} ${short(f.dn, 34)}`;
     case "mysql": // sql databases
     case "sqlserver": // sql databases
     case "postgres":

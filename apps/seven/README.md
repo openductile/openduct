@@ -12,11 +12,11 @@ key sign-in (the description names only OAuth), return codes read as refusals, a
 ## Signing in
 
 - **An API key** (`seven`): in seven's dashboard, **Developer → API keys**. Sent as `X-Api-Key`.
-- **Sign in with seven** (`seven_oauth`): each install registers its own app with seven, once: in the dashboard,
-  **Developer → OAuth apps**, with the redirect URL shown in OpenDuct under **Settings → App sign-ins**
+- **Sign in with seven** (`seven_oauth`): whoever adds the credential registers an app with seven: in the dashboard,
+  **Developer → OAuth apps**, with the redirect URL shown in the credential's form in OpenDuct
   (`https://<your studio>/oauth/callback`) and the scopes `sms`, `voice`, `rcs`, `waba`, `status`, `journal`,
-  `contacts`, `groups`, `lookup`, `balance`, `pricing`, `analytics`, `numbers`; enter its client ID and client secret
-  there. Its tokens last an hour and are refreshed.
+  `contacts`, `groups`, `lookup`, `balance`, `pricing`, `analytics`, `numbers`; type its client ID and client secret
+  into the credential. Its tokens last an hour and are refreshed.
 
 ## Actions
 

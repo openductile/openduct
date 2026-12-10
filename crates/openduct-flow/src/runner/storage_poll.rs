@@ -13,7 +13,7 @@ use bytes::Bytes;
 use openduct_broker::client::{GroupState, Membership, Outgoing, Shared};
 use serde_json::{Value as Json, json};
 
-use super::polling::{last_seen, seen_record, turn};
+use super::polling::{last_seen, seen_record, turn, watching};
 use super::{SCHEDULE_PARTITION, Topics, envelope, iso, now_ms};
 use crate::app_files::poll::Seen;
 use crate::model::{Trigger, Workflow};
@@ -65,9 +65,11 @@ async fn poll_once(
     };
     let turn = turn(&workflow.id);
     let _turn = turn.lock().await;
+    // What it looks at now: what was seen where it looked before is not taken for what is seen here.
+    let watching = watching(&workflow.trigger);
     let before = {
         let mut client = shared.lend().await.map_err(|e| e.to_string())?;
-        last_seen(&mut client, &topics.input).await?
+        last_seen(&mut client, &topics.input, &watching).await?
     };
     if before.as_ref().is_some_and(|b| b.slot >= slot) {
         return Ok(());
@@ -110,7 +112,7 @@ async fn poll_once(
                     }
                 })
                 .collect();
-            batch.push(seen_record(&found.seen));
+            batch.push(seen_record(&found.seen, &watching));
             batch
         }
         Err(error) => {
@@ -124,7 +126,7 @@ async fn poll_once(
             }
             seen.failing = Some(said);
             seen.slot = slot;
-            vec![seen_record(&seen)]
+            vec![seen_record(&seen, &watching)]
         }
     };
     client

@@ -14,9 +14,9 @@ and descriptions are our own words.
 
 Oura takes only OAuth 2.0 (personal access tokens ended in December 2025):
 
-1. The install registers once: at <https://cloud.ouraring.com/oauth/applications>, create an API application with the
-   callback address shown under **Settings → App sign-ins** (`https://<your studio>/oauth/callback`), and enter its
-   client ID and secret there.
+1. Whoever adds the credential makes an app: at <https://cloud.ouraring.com/oauth/applications>, create an API
+   application with the callback address shown in the credential's form (`https://<your studio>/oauth/callback`), and
+   type its client ID and secret into the credential.
 2. The person whose ring it is connects under **Credentials → Connect**, signs in at Oura and chooses which data to
    share. The app asks for `daily`, `heartrate`, `workout`, `tag`, `session` and `spo2` - never `email` or
    `personal`.

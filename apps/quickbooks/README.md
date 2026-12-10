@@ -2,13 +2,13 @@
 
 Customers, invoices and estimates in [QuickBooks Online](https://quickbooks.intuit.com).
 
-## Registering this installation with Intuit (once, by its admin)
+## Your app at Intuit (made by whoever adds the credential)
 
 1. At [developer.intuit.com](https://developer.intuit.com), **Dashboard → Create an app → QuickBooks Online and
    Payments**, with the scope `com.intuit.quickbooks.accounting`.
-2. In the app's **Keys & credentials**, add the redirect URI shown in OpenDuct under **Settings → App sign-ins**
+2. In the app's **Keys & credentials**, add the redirect URI shown in the credential's form in OpenDuct
    (`https://<your studio>/oauth/callback`).
-3. Copy the **Client ID** and **Client Secret** into **Settings → App sign-ins → QuickBooks Online**. Use the
+3. Copy the **Client ID** and **Client Secret**: the credential's form asks for them. Use the
    Development keys with a sandbox company; Production keys need Intuit's app assessment.
 
 ## Connecting a company

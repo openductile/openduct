@@ -14,8 +14,9 @@ Written by hand from Zoho People's API pages, read on 2026-12-04: OAuth
 ## Signing in
 
 **Sign in with Zoho**, choosing the data centre your Zoho account is in (United States zoho.com, Europe zoho.eu, India
-zoho.in, Australia zoho.com.au, Japan zoho.jp, Canada zohocloud.ca). Each install registers its own client in the
-[Zoho API Console](https://api-console.zoho.com) (a server-based application, with OpenDuct's redirect address); the
+zoho.in, Australia zoho.com.au, Japan zoho.jp, Canada zohocloud.ca). Whoever adds the credential registers a client in
+the [Zoho API Console](https://api-console.zoho.com) (a server-based application, with the redirect address shown in
+the credential's form) and types its client ID and secret into the credential; the
 scopes asked for are `ZOHOPEOPLE.leave.ALL` and `ZOHOPEOPLE.forms.READ`. What a person may see and do is what their Zoho
 People role allows: an admin or HR manager sees everyone's leave.
 

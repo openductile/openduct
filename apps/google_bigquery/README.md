@@ -4,16 +4,15 @@ Questions asked of [Google BigQuery](https://cloud.google.com/bigquery) in SQL, 
 projects, datasets and tables listed - such as yesterday's sales read each morning for a report, or each new order
 from the shop added to a table.
 
-## Registering this installation with Google (once, by its admin)
+## Your OAuth client at Google (made by whoever adds the credential)
 
 1. In the [Google Cloud console](https://console.cloud.google.com), make (or pick) a project and turn on the
    **BigQuery API**.
 2. **APIs & Services → OAuth consent screen**: set it up (Internal, for your own Google Workspace; External
    otherwise), with the scope `https://www.googleapis.com/auth/bigquery`.
 3. **APIs & Services → Credentials → Create credentials → OAuth client ID**: a **Web application**, with the
-   authorised redirect URI shown in OpenDuct under **Settings → App sign-ins** (`https://<your studio>/oauth/callback`).
-4. Copy its **Client ID** and **Client secret** into **Settings → App sign-ins → Google BigQuery**. One OAuth client
-   serves every Google app of this installation: give it each app's scope, and the same ID and secret to each.
+   authorised redirect URI shown in the credential's form in OpenDuct (`https://<your studio>/oauth/callback`).
+4. Copy its **Client ID** and **Client secret**: the credential's form asks for them.
 
 ## Connecting an account
 
