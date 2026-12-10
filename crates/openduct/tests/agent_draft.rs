@@ -250,15 +250,31 @@ fn an_agent_s_run_is_made_into_a_workflow_switched_off_that_asks_no_model() {
         ["/orders/2001"],
         "one call, and no model asked"
     );
-    // A run it cannot be made from says why.
-    let wrong = call(
+    // A run it cannot be made from says why. A run's id is where its trigger's message sits (`<partition>-<offset>`),
+    // so it names one run of ONE workflow: the new workflow's first run may have the same id as the first one's had.
+    // Its own run, which has no agent step, and an id none of its runs has, each asked for by itself.
+    let own = runs(&studio, &signed, new)[0]["run"].as_str().unwrap().to_owned();
+    let no_agent = call(
         &studio,
         &signed,
         "POST",
         &format!("/api/workflows/{new}/draft"),
-        Some(&json!({ "run": run }).to_string()),
+        Some(&json!({ "run": own }).to_string()),
     );
-    assert_eq!(wrong.status, 404, "{}", wrong.body);
+    assert_eq!(no_agent.status, 422, "{}", no_agent.body);
+    assert!(
+        no_agent.body.to_string().contains("no agent step"),
+        "{}",
+        no_agent.body
+    );
+    let missing = call(
+        &studio,
+        &signed,
+        "POST",
+        &format!("/api/workflows/{new}/draft"),
+        Some(&json!({ "run": format!("{own}-0") }).to_string()),
+    );
+    assert_eq!(missing.status, 404, "{}", missing.body);
     stop(running);
 }
 
