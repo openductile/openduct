@@ -90,7 +90,8 @@ export function pathsOf(value: unknown, most = 40): { path: string; shown: strin
     if (isList && (v as unknown[]).length > 0) walk((v as unknown[])[0], `${path}[0]`, depth + 1);
     if (isRecord) {
       for (const [k, inner] of Object.entries(v as Record<string, unknown>)) {
-        walk(inner, `${path}${/^[A-Za-z_]\w*$/.test(k) ? `${path ? "." : ""}${k}` : `["${k.replace(/"/g, '\\"')}"]`}`, depth + 1);
+        // A formula's text doubles a quote and keeps a backslash as it is (the formula guide).
+        walk(inner, `${path}${/^[A-Za-z_]\w*$/.test(k) ? `${path ? "." : ""}${k}` : `["${k.replace(/"/g, '""')}"]`}`, depth + 1);
       }
     }
   };

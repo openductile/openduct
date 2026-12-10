@@ -157,6 +157,8 @@ describe("a step's output, in its window", () => {
     expect(paths).toEqual(["id", "labels", "labels[0].name", '["odd key"]', "none"]);
     expect(pathsOf([{ id: 7 }]).map((p) => p.path)).toEqual(["[0].id"]);
     expect(pathsOf({ labels: [1, 2, 3] })[0]).toEqual({ path: "labels", shown: "3 items" });
+    // A quote in a name is written twice, as a formula's text has it; a backslash stays as it is.
+    expect(pathsOf({ 'say "hi" \\d': 1 }).map((p) => p.path)).toEqual(['["say ""hi"" \\d"]']);
   });
 
   it("writes the formula a later step reads a field by", () => {
