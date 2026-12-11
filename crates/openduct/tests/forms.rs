@@ -250,6 +250,10 @@ fn an_approval_waits_across_a_crash_and_takes_one_answer_from_its_page() {
     until(30, "the run to wait", || {
         waiting(&studio, &signed, &id).len() == 1
     });
+    // The run's own record is written beside the wait, not with it: on a busy machine it is listed a moment later.
+    until(30, "the waiting run to be listed", || {
+        runs(&studio, &signed, &id).len() == 1
+    });
     let shown = runs(&studio, &signed, &id);
     assert_eq!(shown.len(), 1);
     assert_eq!(shown[0]["status"], "waiting");
