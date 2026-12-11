@@ -1,0 +1,132 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# ClinicalTrials.gov, written by hand from the ClinicalTrials.gov API's own documentation, version 2
+# (https://clinicaltrials.gov/data-api/api and its search-areas pages, read 2026-12-06; the live API answered 2.0.5).
+# Field names were checked against the live API on that day.
+format: 2
+app: clinicaltrials_gov
+name: ClinicalTrials.gov
+category: data
+description: The US registry of clinical studies - search studies by status, phase, sponsor, condition and dates, and read one.
+docs: "https://clinicaltrials.gov/data-api/api"
+hosts: [clinicaltrials.gov]
+base_url: "https://clinicaltrials.gov/api/v2"
+# Open to all: no key and no sign-in. A refusal is plain text.
+error: "type(value) == string ? value : null"
+default_action: search_studies
+actions:
+  search_studies:
+    label: "Search studies"
+    description: >-
+      Studies that match, the most recently updated first unless asked otherwise: each one's NCT number, title,
+      status, phases, lead sponsor and its class, conditions, treatments, enrollment, dates, countries and link. By
+      status, phase, sponsor class, condition, treatment, sponsor, place and dates; up to 1,000 a page, five pages.
+      People's names and contact details are left out (Get a study gives the whole record).
+    method: GET
+    path: /studies
+    inputs:
+      - { name: status, label: "Statuses, separated by commas: RECRUITING, NOT_YET_RECRUITING, ACTIVE_NOT_RECRUITING, COMPLETED, ..." }
+      - { name: phases, label: "Phases, separated by commas: EARLY_PHASE1, PHASE1, PHASE2, PHASE3, PHASE4, NA" }
+      - { name: sponsor_class, label: "The lead sponsor's class: INDUSTRY, NIH, FED, OTHER_GOV, NETWORK, INDIV, OTHER" }
+      - { name: condition, label: "A condition or disease" }
+      - { name: treatment, label: "A treatment: a drug, a device, a procedure" }
+      - { name: sponsor, label: "Words of a sponsor's or collaborator's name" }
+      - { name: place, label: "A place: a country, a state, a city, a site" }
+      - { name: words, label: "Other words to look for" }
+      - { name: started_since, label: "Started on or after this day (2026-12-01)" }
+      - { name: first_posted_since, label: "First posted on or after this day" }
+      - { name: updated_since, label: "Last update posted on or after this day" }
+      - { name: study_type, label: "INTERVENTIONAL, OBSERVATIONAL or EXPANDED_ACCESS" }
+      - { name: advanced, label: "More conditions, in the registry's own search words (AREA[EnrollmentCount]RANGE[100,MAX])" }
+      - { name: sort, label: "Order: LastUpdatePostDate:desc (by default), StartDate:desc, StudyFirstPostDate:desc, EnrollmentCount:desc" }
+      - { name: page_size, label: "How many a page (100 by default, up to 1,000)", kind: number }
+    query:
+      "filter.overallStatus": "{{ input.status }}"
+      "query.cond": "{{ input.condition }}"
+      "query.intr": "{{ input.treatment }}"
+      "query.spons": "{{ input.sponsor }}"
+      "query.locn": "{{ input.place }}"
+      "query.term": "{{ input.words }}"
+      "filter.advanced": >-
+        {{ join(filter([
+        If(IsBlank(input.phases), "", "AREA[Phase](" & Substitute(Substitute(input.phases, " ", ""), ",", " OR ") & ")"),
+        If(IsBlank(input.sponsor_class), "", "AREA[LeadSponsorClass]" & input.sponsor_class),
+        If(IsBlank(input.study_type), "", "AREA[StudyType]" & input.study_type),
+        If(IsBlank(input.started_since), "", "AREA[StartDate]RANGE[" & input.started_since & ",MAX]"),
+        If(IsBlank(input.first_posted_since), "", "AREA[StudyFirstPostDate]RANGE[" & input.first_posted_since & ",MAX]"),
+        If(IsBlank(input.updated_since), "", "AREA[LastUpdatePostDate]RANGE[" & input.updated_since & ",MAX]"),
+        If(IsBlank(input.advanced), "", "(" & input.advanced & ")")
+        ], c -> Len(c) > 0), " AND ") }}
+      sort: '{{ If(IsBlank(input.sort), "LastUpdatePostDate:desc", input.sort) }}'
+      pageSize: "{{ If(IsBlank(input.page_size), 100, Min(input.page_size, 1000)) }}"
+      fields: "NCTId,BriefTitle,OfficialTitle,OverallStatus,StudyType,Phase,LeadSponsorName,LeadSponsorClass,Condition,InterventionName,EnrollmentCount,StartDate,PrimaryCompletionDate,StudyFirstPostDate,LastUpdatePostDate,LocationCountry"
+    items: >-
+      value.studies.map(s, s.protocolSection).map(p, {
+      'nct_id': p.identificationModule.nctId,
+      'title': p.identificationModule.briefTitle,
+      'official_title': has(p.identificationModule.officialTitle) ? p.identificationModule.officialTitle : null,
+      'status': p.statusModule.overallStatus,
+      'study_type': has(p.designModule) && has(p.designModule.studyType) ? p.designModule.studyType : null,
+      'phases': has(p.designModule) && has(p.designModule.phases) ? p.designModule.phases : [],
+      'sponsor': has(p.sponsorCollaboratorsModule) && has(p.sponsorCollaboratorsModule.leadSponsor) ? p.sponsorCollaboratorsModule.leadSponsor.name : null,
+      'sponsor_class': has(p.sponsorCollaboratorsModule) && has(p.sponsorCollaboratorsModule.leadSponsor) && has(p.sponsorCollaboratorsModule.leadSponsor.class) ? p.sponsorCollaboratorsModule.leadSponsor.class : null,
+      'conditions': has(p.conditionsModule) && has(p.conditionsModule.conditions) ? p.conditionsModule.conditions : [],
+      'treatments': has(p.armsInterventionsModule) && has(p.armsInterventionsModule.interventions) ? p.armsInterventionsModule.interventions.map(i, i.name) : [],
+      'enrollment': has(p.designModule) && has(p.designModule.enrollmentInfo) && has(p.designModule.enrollmentInfo.count) ? p.designModule.enrollmentInfo.count : null,
+      'start_date': has(p.statusModule.startDateStruct) ? p.statusModule.startDateStruct.date : null,
+      'primary_completion_date': has(p.statusModule.primaryCompletionDateStruct) ? p.statusModule.primaryCompletionDateStruct.date : null,
+      'first_posted': has(p.statusModule.studyFirstPostDateStruct) ? p.statusModule.studyFirstPostDateStruct.date : null,
+      'last_updated': has(p.statusModule.lastUpdatePostDateStruct) ? p.statusModule.lastUpdatePostDateStruct.date : null,
+      'countries': has(p.contactsLocationsModule) && has(p.contactsLocationsModule.locations) ? p.contactsLocationsModule.locations.map(l, l.country) : [],
+      'link': 'https://clinicaltrials.gov/study/' + p.identificationModule.nctId
+      })
+    next: "has(value.nextPageToken) ? {'pageToken': value.nextPageToken} : null"
+    max_pages: 5
+    output:
+      nct_id: text
+      title: text
+      official_title: text
+      status: text
+      study_type: text
+      phases: list
+      sponsor: text
+      sponsor_class: text
+      conditions: list
+      treatments: list
+      enrollment: number
+      start_date: text
+      primary_completion_date: text
+      first_posted: text
+      last_updated: text
+      countries: list
+      link: text
+  get_study:
+    label: "Get a study"
+    description: >-
+      A study's whole record by its NCT number: what it tests and on whom, its design, sponsors, sites, dates and - as
+      the registry publishes them - the names and contact details of its contacts and officials.
+    method: GET
+    path: "/studies/{{ input.nct_id }}"
+    inputs:
+      - { name: nct_id, label: "The NCT number, such as NCT07889648", required: true }
+      - { name: fields, label: "Only these fields or sections, separated by commas (NCTId,BriefTitle,ContactsLocationsModule)" }
+    query: { fields: "{{ input.fields }}" }
+    output: { protocolSection: record, derivedSection: record, hasResults: boolean }
+  count_studies:
+    label: "Count studies"
+    description: "How many studies match a status and the registry's own search words, without reading them."
+    method: GET
+    path: /studies
+    inputs:
+      - { name: status, label: "Statuses, separated by commas: RECRUITING, NOT_YET_RECRUITING, ..." }
+      - { name: words, label: "Words to look for" }
+      - { name: advanced, label: "Conditions in the registry's own search words (AREA[LeadSponsorClass]INDUSTRY)" }
+    query:
+      "filter.overallStatus": "{{ input.status }}"
+      "query.term": "{{ input.words }}"
+      "filter.advanced": "{{ input.advanced }}"
+      countTotal: "true"
+      pageSize: "1"
+      fields: NCTId
+    result: "{'total': value.totalCount}"
+    output: { total: number }

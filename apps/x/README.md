@@ -2,14 +2,14 @@
 
 Posts on [X](https://x.com): written, answered, found, liked and reposted.
 
-## Registering this installation with X (once, by its admin)
+## Your app at X (made by whoever adds the credential)
 
 1. In the [X developer portal](https://developer.x.com), make a project and an app (X's plans decide how many posts
    it may write and read each month).
 2. Under the app's **User authentication settings**, turn on OAuth 2.0 as a **Web App** with **Read and write**
-   permissions, and give the callback URI shown in OpenDuct under **Settings → App sign-ins**
+   permissions, and give the callback URI shown in the credential's form in OpenDuct
    (`https://<your studio>/oauth/callback`).
-3. Copy the OAuth 2.0 **Client ID** and **Client Secret** into **Settings → App sign-ins → X (Twitter)**.
+3. Copy the OAuth 2.0 **Client ID** and **Client Secret**: the credential's form asks for them.
 
 ## Connecting an account
 

@@ -76,6 +76,11 @@ impl Lineage {
                     self.steps(otherwise, records, own);
                 }
                 Kind::ForEach { steps, .. } => self.steps(steps, records, own),
+                Kind::Parallel(_) | Kind::Repeat(_) => {
+                    for held in step.kind.held() {
+                        self.steps(held, records, own);
+                    }
+                }
                 Kind::Switch { cases, otherwise } => {
                     for case in cases {
                         self.steps(&case.steps, records, own);
@@ -260,6 +265,7 @@ mod tests {
                 inputs: ["topics/orders".to_owned(), "tables/stock".to_owned()].into(),
                 outputs: ["topics/shipments".to_owned()].into(),
             },
+            goal: None,
         };
         let events = events_of("openduct", "wf-1", "0-42", &record);
         assert_eq!(events.len(), 2);

@@ -77,7 +77,9 @@ Both steps may be an agent's tools. When the tool gives no `args`, the model fil
 Each call then waits - up to 15 minutes - for a person: the studio shows what would run and where, with Approve and
 Refuse (an editor's to answer; `GET /api/approvals`, `POST /api/approvals/<id>` with `{"approve": true}`). A refusal,
 or no answer, goes back to the model as the call's result. A call that waits is held in memory by the node its run
-is on: a restart ends it unanswered, and in a cluster the list shows the calls of the node that answers.
+is on: a restart ends it unanswered, and in a cluster the list shows the calls of the node that answers. An agent's
+other tools that its `approve` names wait this way only where their run cannot stop to wait; in a workflow's own run,
+the run waits on the log, for days if need be ([AI agents](ai-agents.md)).
 
 **Tested** with real child processes, and against OpenSSH's `sshd` started on the test machine (macOS). Not yet run
 against Windows servers or PowerShell, and the memory limit has not been exercised on Linux by a test.

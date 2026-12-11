@@ -5,6 +5,11 @@
 //! changed: every file checked as a workflow, every credential, lookup file, data table and other workflow it names
 //! found in the workspace, and for each workflow whether it is new, changed (step by step) or the same, and whether
 //! it will run. Any problem refuses the whole push, saying each one.
+//!
+//! What a workflow names only in steps its own settings switch off (see [`openduct_flow::switched_off`]) refuses
+//! nothing: those steps cannot run as it is set, so it is pushed, and each such credential, file, table or workflow
+//! the workspace lacks is said as a warning with the steps that name it - they fail, plainly, if they are switched on
+//! before it is added.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -12,7 +17,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::model::new_id;
-use crate::workflow_files::{Changes, changes, in_scope, name_of, needs, rename_workflows};
+use crate::workflow_files::{Changes, SwitchedOff, changes, in_scope, name_of, needs_now, rename_workflows};
 
 /// A workflow of the workspace, as it is now.
 #[derive(Debug, Clone)]
@@ -78,6 +83,9 @@ pub(crate) struct Planned {
     pub was_on: bool,
     pub on: bool,
     pub changes: Changes,
+    /// What it names that the workspace lacks, used only by steps its own settings switch off.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub switched_off: Vec<SwitchedOff>,
     /// The definition kept for a new or changed workflow, its other workflows named by their ids here.
     #[serde(skip)]
     pub definition: Option<Value>,
@@ -230,7 +238,7 @@ pub(crate) fn plan(
             problems.push(problem(&incoming.file, Some(name), &e));
             continue;
         }
-        let need = needs(&definition);
+        let (need, off) = needs_now(&definition);
         let lacks = |wanted: &BTreeSet<String>, held: &BTreeSet<String>| -> Vec<String> {
             wanted.difference(held).cloned().collect()
         };
@@ -251,6 +259,16 @@ pub(crate) fn plan(
             }));
             continue;
         }
+        // Lacking, but only where its settings keep a run from going: pushed, and said.
+        let switched_off: Vec<SwitchedOff> = off
+            .into_iter()
+            .filter(|o| match o.kind {
+                "credential" => !inventory.credentials.contains(&o.name),
+                "lookup file" => !inventory.files.contains(&o.name),
+                "table" => !inventory.tables.contains(&o.name),
+                _ => !known.contains(o.name.as_str()),
+            })
+            .collect();
         let existing = here.get(name.as_str()).and_then(|f| f.first());
         let was_on = existing.is_some_and(|c| c.active);
         let on = incoming.on.unwrap_or(options.activate || was_on);
@@ -265,6 +283,7 @@ pub(crate) fn plan(
                 was_on,
                 on,
                 changes: changes(&json!({}), &definition),
+                switched_off,
                 definition: Some(definition),
             },
             Some(c) => {
@@ -283,6 +302,7 @@ pub(crate) fn plan(
                     was_on,
                     on,
                     changes: changes(&c.definition, &definition),
+                    switched_off,
                     definition: changed.then_some(definition),
                 }
             }
@@ -311,6 +331,7 @@ pub(crate) fn plan(
                 was_on: true,
                 on: false,
                 changes: Changes::default(),
+                switched_off: Vec::new(),
                 definition: None,
             });
         }
@@ -321,6 +342,26 @@ pub(crate) fn plan(
 /// Whether a planned workflow changes anything at all.
 pub(crate) fn changes_anything(p: &Planned) -> bool {
     p.action != Action::Unchanged || p.was_on != p.on
+}
+
+/// What to know before switching on what a workflow's settings keep off: each credential, lookup file, table or
+/// workflow it lacks that only those steps name, in words.
+pub(crate) fn warnings(planned: &[Planned]) -> Vec<String> {
+    planned
+        .iter()
+        .flat_map(|p| {
+            p.switched_off.iter().map(|o| {
+                format!(
+                    "{}: the workspace has no {} {}, which only steps its own settings switch off use ({}). Add it \
+                     before switching them on, or those steps fail.",
+                    p.name,
+                    o.kind,
+                    o.name,
+                    o.steps.join(", ")
+                )
+            })
+        })
+        .collect()
 }
 
 /// What a plan comes to, counted.

@@ -11,6 +11,8 @@ export type ApiToken = {
   hint: string;
   role: Role;
   workflows: string[] | null;
+  /** The parts of the public API it reaches (workflows:read, runs); null: everything its role allows. */
+  scopes?: string[] | null;
   per_minute: number;
   created: number;
   expires: number;
@@ -47,7 +49,7 @@ export type PromoteAnswer = { workflows: PlanItem[]; summary: Record<string, num
 
 export const deliveryApi = {
   tokens: async () => (await call<{ tokens: ApiToken[]; default_days: number; max_days: number }>("GET", "/api/tokens")).tokens,
-  makeToken: (asked: { name: string; role: Role; days: number; workflows: string[] | null; per_minute?: number }) => call<ApiToken>("POST", "/api/tokens", asked),
+  makeToken: (asked: { name: string; role: Role; days: number; workflows: string[] | null; scopes?: string[]; per_minute?: number }) => call<ApiToken>("POST", "/api/tokens", asked),
   revokeToken: (id: string) => call("DELETE", `/api/tokens/${encodeURIComponent(id)}`),
   settings: () => call<Delivery>("GET", "/api/cicd/settings"),
   saveSettings: (changes: { environment?: Environment | null; order?: number; locked?: boolean; git?: Partial<GitSettings> | null }) =>

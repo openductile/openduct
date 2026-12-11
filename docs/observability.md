@@ -36,7 +36,8 @@ the log (`--log-keep-days`). With `--log-dir none` no trace is kept.
 - **What a span holds**: the step's name, when it started and ended, its kind (`openduct.step.kind`), how many
   times it was tried (`openduct.step.attempts`), and whether it failed. An HTTP step's answer's status
   (`http.response.status_code`); an AI step's model and tokens (`gen_ai.request.model`,
-  `gen_ai.usage.input_tokens`, `gen_ai.usage.output_tokens`). The run's span has the workflow's id and name, the
+  `gen_ai.usage.input_tokens`, `gen_ai.usage.output_tokens`, and with a service's cache
+  `gen_ai.usage.cache_read.input_tokens` and `gen_ai.usage.cache_creation.input_tokens`). The run's span has the workflow's id and name, the
   run's id, what started it and how it ended (`openduct.workflow.id`, `openduct.workflow.name`, `openduct.run.id`,
   `openduct.run.started_by`, `openduct.run.outcome`). The resource is the log's: the service, its version, the node.
 - **What a span never holds**: what a step was given or what it gave. A failed step's span says what went wrong
@@ -124,6 +125,8 @@ given.
 | `openduct_consumer_group_lag{group,topic,partition}` | gauge | Messages a group has still to read, for the groups this broker coordinates |
 | `openduct_partitions_led` | gauge | Partitions this broker leads |
 | `openduct_partitions_without_leader` | gauge | Partitions with no leader now (none on a single broker): nothing can be written to them until one is chosen |
+| `openduct_ready`, `openduct_partitions_held`, `openduct_partitions_pending`, `openduct_partitions_not_started`, `openduct_partitions_recovering`, `openduct_partitions_behind` | gauge | In a cluster only: whether this broker can be relied on (1 when it has joined and every partition it holds is started, led and level with its leader), and why not - the copies it holds, waits for, could not start, is rebuilding and that are behind their leader. In a cluster `openduct_partitions_without_leader` is also given for the partitions held here |
+| `openduct_workflow_goals_total{result}` | counter | `openduct start` only: runs of workflows with a goal, by `met`, `missed` and `not_measured` |
 | `openduct_workflow_runs_total{outcome}`, `openduct_workflow_run_duration_seconds` | counter, histogram | `openduct start` only: workflow runs by how they ended (`done`, `skipped`, `failed`) and how long they took |
 | `openduct_ai_calls_total`, `openduct_ai_tokens_total{kind}` | counter | `openduct start` only: AI calls answered and the tokens models reported (`prompt`, `completion`) |
 

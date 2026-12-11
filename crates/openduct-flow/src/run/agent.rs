@@ -11,9 +11,12 @@
 use openduct_expr::{Env, Value};
 use serde_json::Value as Json;
 
+use super::pause::Mode;
 use super::{Done, Run};
+use crate::agent::a2a::A2aTool;
 use crate::agent::kits::{McpServerTools, McpTool, ThinkTool};
-use crate::agent::{Agent, Pending, Tool, ToolKind, ToolSpec};
+use crate::agent::park::{self, Approvals, Resumed};
+use crate::agent::{Agent, Pending, Tool, ToolKind, ToolSpec, Turned};
 use crate::model::{Kind, Step, Tree};
 
 /// A step the model may call.
@@ -24,6 +27,58 @@ struct StepTool<'r, 'a> {
     /// An app's action's inputs the model fills.
     fills: &'r [String],
     scope: &'r [(String, Value)],
+    /// The conversation is handed to it.
+    handoff: bool,
+}
+
+/// The name a tool the conversation is handed to reads it by: `{message, conversation}`.
+const HANDED: &str = "handed";
+
+impl StepTool<'_, '_> {
+    async fn run_with(&self, args: Value, handed: Option<&Json>) -> Result<Value, String> {
+        let filled;
+        let step: &Step = if self.fills.is_empty() {
+            self.step
+        } else {
+            filled = with_args(self.step, self.fills, &args);
+            &filled
+        };
+        let mut scope = self.scope.to_vec();
+        scope.push(("args".to_owned(), args));
+        if let Some(handed) = handed {
+            scope.push((HANDED.to_owned(), Value::from_json(handed)));
+        }
+        // Tried again, as its `retry` says, before the model is told it failed - and then told how often.
+        let mut wait = step.retry_wait;
+        let mut attempt = 1;
+        let done = loop {
+            match self.run.once(step, &scope).await {
+                Ok(done) => break done,
+                Err(error) if attempt < step.attempts && super::not_again::worth_again(&error) => {
+                    tracing::debug!(
+                        tool = step.name,
+                        attempt,
+                        error,
+                        "a tool's call failed: trying again"
+                    );
+                    tokio::time::sleep(wait).await;
+                    wait = wait.saturating_mul(2).min(MAX_RETRY_WAIT);
+                    attempt += 1;
+                }
+                Err(error) if attempt > 1 => return Err(format!("{error} (tried {attempt} times)")),
+                Err(error) => return Err(error),
+            }
+        };
+        match done {
+            Done::Value(v) | Done::Logged(v, _) | Done::Noted(v, _) => Ok(match step.kind {
+                Kind::Http(_) => answer_for_model(v),
+                _ => v,
+            }), // test runs: Noted
+            Done::Skip | Done::End(_) => Ok(Value::Null),
+            // An agent run as a tool asks in the studio: its turns cannot wait with the one calling it.
+            Done::Pause(_) => Err("this call cannot wait for a person's answer".to_owned()),
+        }
+    }
 }
 
 impl Tool for StepTool<'_, '_> {
@@ -32,23 +87,84 @@ impl Tool for StepTool<'_, '_> {
     }
 
     fn call<'b>(&'b self, args: Value) -> Pending<'b> {
-        Box::pin(async move {
-            let filled;
-            let step: &Step = if self.fills.is_empty() {
-                self.step
-            } else {
-                filled = with_args(self.step, self.fills, &args);
-                &filled
-            };
-            let mut scope = self.scope.to_vec();
-            scope.push(("args".to_owned(), args));
-            match self.run.once(step, &scope).await? {
-                Done::Value(v) | Done::Logged(v, _) | Done::Noted(v, _) => Ok(v), // test runs: Noted
-                Done::Skip | Done::End(_) => Ok(Value::Null),
-            }
-        })
+        Box::pin(self.run_with(args, None))
+    }
+
+    fn hands_off(&self) -> bool {
+        self.handoff
+    }
+
+    fn call_handed<'b>(&'b self, args: Value, handed: &Json) -> Pending<'b> {
+        let handed = handed.clone();
+        Box::pin(async move { self.run_with(args, Some(&handed)).await })
+    }
+
+    fn kind(&self) -> &str {
+        super::kind_name::kind_name(&self.step.kind)
+    }
+
+    fn place(&self) -> String {
+        match &self.step.kind {
+            Kind::Http(_) => "the web".to_owned(),
+            Kind::Agent(_) => "another agent".to_owned(),
+            other => super::kind_name::kind_name(other).to_owned(),
+        }
     }
 }
+
+/// An A2A agent as a tool, the conversation handed to it when its tool says so.
+struct HandedA2a<'e> {
+    tool: A2aTool<'e>,
+    handoff: bool,
+}
+
+impl Tool for HandedA2a<'_> {
+    fn spec(&self) -> &ToolSpec {
+        self.tool.spec()
+    }
+
+    fn call<'b>(&'b self, args: Value) -> Pending<'b> {
+        self.tool.call(args)
+    }
+
+    fn kind(&self) -> &str {
+        self.tool.kind()
+    }
+
+    fn place(&self) -> String {
+        self.tool.place()
+    }
+
+    fn hands_off(&self) -> bool {
+        self.handoff
+    }
+}
+
+/// The headers of an HTTP tool's answer the model is given: where to go next, and when to try again.
+const HEADERS_FOR_MODEL: [&str; 3] = ["location", "link", "retry-after"];
+
+/// An HTTP tool's answer as the model is given it: its status and body, and of its headers only
+/// [`HEADERS_FOR_MODEL`]. The rest - the date, the server, cookies, caching - cost every later turn tokens, and a
+/// response's date told a model the time, which it used to judge a slot "today" already passed (2026-12-08).
+fn answer_for_model(v: Value) -> Value {
+    let Ok(Json::Object(mut answer)) = serde_json::from_str::<Json>(&v.to_json()) else {
+        return v;
+    };
+    let Some(Json::Object(headers)) = answer.remove("headers") else {
+        return v;
+    };
+    let kept: serde_json::Map<String, Json> = headers
+        .into_iter()
+        .filter(|(name, _)| HEADERS_FOR_MODEL.contains(&name.to_ascii_lowercase().as_str()))
+        .collect();
+    if !kept.is_empty() {
+        answer.insert("headers".to_owned(), Json::Object(kept));
+    }
+    Value::from_json(&Json::Object(answer))
+}
+
+/// The longest wait between a tool's tries, as between a step's.
+const MAX_RETRY_WAIT: std::time::Duration = std::time::Duration::from_secs(300);
 
 /// An app's action, the inputs the model fills taken from its arguments as they are.
 fn with_args(step: &Step, fills: &[String], args: &Value) -> Step {
@@ -69,24 +185,49 @@ fn with_args(step: &Step, fills: &[String], args: &Value) -> Step {
 }
 
 impl Run<'_> {
-    /// The agent's turns, its tools run here; its memory kept under this workflow and step.
+    /// The agent's turns, its tools run here; its memory kept under this workflow and step. A call a person approves
+    /// first stops a workflow's own run to wait for their answer (the run goes on from here with it), but for an agent
+    /// run as another's tool - whose turns could not wait with it - which asks in the studio.
     pub(super) async fn agent(
         &self,
         step: &Step,
         agent: &Agent,
         env: &Env<'_>,
         scope: &[(String, Value)],
-    ) -> Result<Value, String> {
+    ) -> Result<Done, String> {
+        let as_a_tool = scope.iter().any(|(name, _)| name == "args");
+        // It waits where it has an address to wait at: not inside a repeat, whose tries do not wait.
+        let parks = self.segment.mode() == Mode::Pause && self.segment.token(&step.name).is_some();
+        let approvals = match &agent.approve_wait {
+            Some(_) if parks && !as_a_tool => Approvals::Park(
+                self.segment
+                    .take_answer(&step.name)
+                    .map(Resumed::of)
+                    .transpose()?
+                    .map(Box::new),
+            ),
+            _ => Approvals::Ask,
+        };
+        // Going on from a wait: the guard's verdict on the input, kept with where the agent stood, holds.
+        let verdict = match &approvals {
+            Approvals::Park(Some(resumed)) => resumed
+                .held
+                .guard
+                .clone()
+                .map(|record| (resumed.held.input.clone(), record)),
+            _ => None,
+        };
         // guards: the input checked first - a refused one is answered without the model.
-        let guarded = match &agent.guard {
-            Some(guard) => {
+        let guarded = match (&agent.guard, verdict) {
+            (Some(_), Some(kept)) => Some(kept),
+            (Some(guard), None) => {
                 let input = agent.input.render(env).map_err(|e| format!("input: {e}"))?;
                 match crate::guard::agent::input(self.effects, guard, &input).await? {
                     Ok(passed) => Some(passed),
-                    Err(refused) => return Ok(refused),
+                    Err(refused) => return Ok(Done::Value(refused)),
                 }
             }
-            None => None,
+            (None, _) => None,
         };
         let mut tools: Vec<Box<dyn Tool + '_>> = Vec::with_capacity(agent.tools.len());
         // browser: each browse tool's session lasts the step, and is closed when the step is over.
@@ -120,8 +261,20 @@ impl Run<'_> {
                     step,
                     fills,
                     scope,
+                    handoff: def.handoff,
                 })),
                 ToolKind::Think => tools.push(Box::new(ThinkTool { spec: &def.spec })),
+                // Another agent over A2A: its address worked out now, one conversation for the step's turns.
+                ToolKind::A2a(a2a) => {
+                    let url = a2a
+                        .url
+                        .render(env)
+                        .map_err(|e| format!("{}.a2a_agent.url: {e}", def.spec.name))?;
+                    tools.push(Box::new(HandedA2a {
+                        tool: A2aTool::new(self.effects, &def.spec, a2a, url),
+                        handoff: def.handoff,
+                    }));
+                }
                 ToolKind::Browse(_) | ToolKind::McpServer(_) => {} // made above
             }
         }
@@ -144,13 +297,22 @@ impl Run<'_> {
         // A guarded agent is not streamed: its answer is shown once it is checked.
         let stream =
             crate::chat::streams(&self.event.details, &step.name, "agent").filter(|_| agent.guard.is_none());
+        // Handed the conversation by another agent: the turns remembered before the message, in its memory's place.
+        let handed: Option<Vec<Json>> = scope
+            .iter()
+            .find(|(name, _)| name == HANDED)
+            .and_then(|(_, h)| serde_json::from_str::<Json>(&h.to_json()).ok())
+            .and_then(|h| h.get("conversation").and_then(Json::as_array).cloned());
         let hooks = crate::agent::Hooks {
             files: &given,
             stream: stream.as_deref(),
             input: guarded.as_ref().map(|(text, _)| text.as_str()),
+            guard: guarded.as_ref().map(|(_, record)| record),
+            history: handed.as_deref(),
             ..crate::agent::Hooks::default()
         };
-        let answer = crate::agent::converse_with(self.effects, agent, env, &tools, &scope_key, &hooks).await;
+        let answer =
+            crate::agent::converse(self.effects, agent, env, &tools, &scope_key, &hooks, approvals).await;
         drop(tools);
         drop(served);
         for browser in &browsers {
@@ -159,11 +321,52 @@ impl Run<'_> {
         for server in servers {
             server.close().await;
         }
+        let answer = match answer? {
+            Turned::Answer(answer) => answer,
+            Turned::Parked(parked) => {
+                let (Some(wait), Some(token)) = (&agent.approve_wait, self.segment.token(&step.name)) else {
+                    return Err("this step has no address to wait at".to_owned());
+                };
+                let shown = park::shown(wait, env, &parked.asked)?;
+                // send and wait in a messenger: the call asked there too, with its page's address, before the run waits.
+                let sent = match &wait.via {
+                    Some(via) => {
+                        let link = self
+                            .segment
+                            .links
+                            .get(&step.name)
+                            .map(crate::template::as_text)
+                            .unwrap_or_default();
+                        let answer = crate::messenger_wait::send(
+                            self.effects,
+                            &self.files,
+                            via,
+                            &shown.notice,
+                            &link,
+                            env,
+                        )
+                        .await?;
+                        Some(serde_json::from_str::<Json>(&answer.to_json()).unwrap_or(Json::Null))
+                    }
+                    None => None,
+                };
+                return Ok(Done::Pause(Box::new(park::waiting(
+                    &step.name,
+                    token,
+                    wait,
+                    &shown.page,
+                    sent,
+                    &parked,
+                )?)));
+            }
+        };
         match (&agent.guard, guarded) {
             (Some(guard), Some((_, input))) => {
-                crate::guard::agent::answer(self.effects, guard, answer?, input).await
+                crate::guard::agent::answer(self.effects, guard, answer, input)
+                    .await
+                    .map(Done::Value)
             }
-            _ => answer,
+            _ => Ok(Done::Value(answer)),
         }
     }
 }

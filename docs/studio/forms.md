@@ -48,9 +48,10 @@ the run has gone on. Reached again in a loop, the step has a new address each ti
 A form or a call waits `timeout` (7 days unless it says; at most 90 days); with `on_timeout: fail` (the default) the
 step then fails, with `on_timeout: continue` the run goes on with `timed_out: true` - an *if* after it takes the
 other way. Texts of a form step may be formulas, worked out when the run reaches it (`Refund {{ value.amount }}?`),
-and a dropdown's choices may come from the run (`options: '{{ steps.list.names }}'`). **Test** and **Preview** do not
-wait: a step that waits takes a sample answer (each field's *filled in with*, or a sample of its kind; an approval is
-approved, by the first person it names).
+and a dropdown's choices may come from the run (`options: '{{ steps.list.names }}'`). **Preview** does not wait: a
+step that waits takes a stand-in answer (each field's *filled in with*, or a sample of its kind; an approval is
+approved, by the first person it names) and nothing is changed. **Run** in the editor cannot wait, and says so
+before it starts; a live workflow's runs wait there.
 
 **Who answered an approval.** `answered_by` is the e-mail address of the person who pressed the button, when they
 were signed in to the studio in that browser and are one of the workflow's workspace - otherwise null, as on a
@@ -110,11 +111,26 @@ when the question went (a Slack message's `ts`, a Telegram message's id) is the 
 answer that message later. Anyone the message reaches can answer: send it to the people who decide. A test run or a
 preview shows the message it would send, and takes a sample answer.
 
-Limits: a workflow that waits is started by a webhook, a form, a schedule or by hand (not by a topic or another
-workflow's failure); a workflow run by another (`run_workflow`) does not wait - its step that waits fails; at most
-10,000 runs of one workflow wait at once, each keeping at most 8 MB of what its steps did; a form's answer is at most
-3 MB, its files 2 MB together. The addresses start with `--studio-url` (`OPENDUCT_STUDIO_URL`, as
-`https://flows.example.com`), else the first `--studio-host`, else the studio's own address. A run edited while it
-waits goes on with the workflow as it is then; if the steps before its wait changed, it fails, saying so. A link shown
-in a chat may be opened by the chat's preview: give people a form or an approval (opening its page answers nothing),
-not a wait for a call.
+**A workflow run by another that waits.** A step of a workflow a `run_workflow` step runs that waits - a form, an
+approval, a call, a time, an agent's tool a person approves first - makes the run that ran it wait too, at that step:
+the wait is listed among that workflow's own waiting runs (its question, its form, until when), and is answered there,
+on its page or in a messenger, as any; while it waits, the run's history shows what the other workflow did so far,
+under the step (`place`: `<step>:run`). The answer goes to the step that waited, and both workflows go on from where
+they were: neither runs again a step that had ended. A workflow run by one run by another waits the same way, as deep
+as workflows run one inside another (4). Its time runs out as its own step says (`timeout`, `on_timeout`): failing,
+it fails that workflow, and the step that ran it; the run ends with its answer or its time, as any run that waits.
+Its address is the `run_workflow` step's - `{{ links.<step> }}` in the workflow that runs it - and the same for each
+of the other workflow's steps that wait, one at a time: hand it out just before the step that waits, or let that step
+send it (`via`). The other workflow does not wait where the run that runs it cannot: in a test run or a preview (a
+sample answer stands in), in a branch or an item that goes at the same time as others, in a repeat, as an agent's
+tool, or under a workflow started by a topic or by failures whose trigger does not say `may_wait: true` - there, its
+step that waits fails, saying so.
+
+Limits: a workflow started by a topic, or by one workflow's failures, waits only when its trigger says
+`may_wait: true`, and then the messages after a run that waits do not wait for it
+([triggers](triggers.md#runs-that-wait-in-a-workflow-started-by-a-topic-or-a-failure)); at most 10,000 runs of one
+workflow wait at once, each keeping at most 8 MB of what its steps did; a form's answer is at most 3 MB, its files
+2 MB together. The addresses start with `--studio-url` (`OPENDUCT_STUDIO_URL`, as `https://flows.example.com`), else
+the first `--studio-host`, else the studio's own address. A run edited while it waits goes on with the workflow as it
+is then; if the steps before its wait changed, it fails, saying so. A link shown in a chat may be opened by the chat's
+preview: give people a form or an approval (opening its page answers nothing), not a wait for a call.

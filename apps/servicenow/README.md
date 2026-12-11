@@ -27,7 +27,7 @@ The instance is named as in its address: `acme` for `acme.service-now.com`.
   `oauth_token.do` for a token whenever one is needed.
 - **Signing in at the instance** (`servicenow_oauth`, OAuth's authorization code): in the instance, **System OAuth →
   Application Registry**, create an OAuth API endpoint for external clients whose redirect URL is the studio's
-  callback address (shown under Settings → App sign-ins: `https://<your studio>/oauth/callback`). Give the
+  callback address (shown in the credential's form: `https://<your studio>/oauth/callback`). Give the
   credential the instance's name and that client's ID and secret, then **Connect**: you sign in at
   `<instance>.service-now.com/oauth_auth.do`, and the token is renewed at its `oauth_token.do` as it runs out. The
   steps then act as the person who signed in.

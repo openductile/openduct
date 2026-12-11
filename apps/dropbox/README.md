@@ -13,16 +13,16 @@ licence, OpenAPI 3.1), on 2026-11-27, with `openduct app from-openapi` as a guid
 address (`.../continue`) with only the cursor, which each list here follows. The vendor's API reference:
 <https://www.dropbox.com/developers/documentation/http/documentation>.
 
-## Registering this installation with Dropbox (once, by its admin)
+## Your app at Dropbox (made by whoever adds the credential)
 
 1. In the [Dropbox App Console](https://www.dropbox.com/developers/apps), **Create app**: **Scoped access**, and
    **Full Dropbox** (or **App folder**, to reach only a folder of its own).
 2. On its **Permissions** tab, tick `account_info.read`, `files.metadata.read`, `files.metadata.write`,
    `files.content.read`, `files.content.write`, `sharing.read`, `sharing.write`, `file_requests.read` and
    `file_requests.write`, and **Submit**.
-3. On its **Settings** tab, add the redirect URI shown in OpenDuct under **Settings → App sign-ins**
-   (`https://<your studio>/oauth/callback`), and copy the **App key** and **App secret** into **Settings → App
-   sign-ins → Dropbox**.
+3. On its **Settings** tab, add the redirect URI shown in the credential's form in OpenDuct
+   (`https://<your studio>/oauth/callback`), and copy the **App key** and **App secret**: the credential's form asks
+   for them as its **Client ID** and **Client secret**.
 
 Then, under Credentials, add a Dropbox credential and **Connect**. The sign-in asks for a refresh token
 (`token_access_type=offline`), so the connection lasts.

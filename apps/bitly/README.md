@@ -11,10 +11,10 @@ domains and tags given whole, a sign-in at Bitly, a trigger. The vendor's API re
 
 - **An access token** (`bitly`): in Bitly, **Settings → Developer settings → API → Generate token**
   (<https://app.bitly.com/settings/api/>). Sent as `Authorization: Bearer`.
-- **Sign in with Bitly** (`bitly_oauth`): each install registers its own app with Bitly, once. In Bitly's
-  **Developer settings**, **Register new app**, with the redirect URI shown in OpenDuct
-  under **Settings → App sign-ins** (`https://<your studio>/oauth/callback`), and enter its client ID and client
-  secret there. Bitly asks for no scopes; its tokens do not run out, so there is nothing to refresh.
+- **Sign in with Bitly** (`bitly_oauth`): whoever adds the credential registers an app with Bitly. In Bitly's
+  **Developer settings**, **Register new app**, with the redirect URI shown in the credential's form in OpenDuct
+  (`https://<your studio>/oauth/callback`), and type its client ID and client secret into the credential. Bitly asks
+  for no scopes; its tokens do not run out, so there is nothing to refresh.
 
 Most actions need a group's GUID: **Get the signed-in user** gives the default one (`default_group_guid`), **List
 groups** all of them.

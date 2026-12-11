@@ -12,9 +12,9 @@ Webhooks. Labels and descriptions are our own words.
 ## Signing in
 
 - **Sign in with MyCase** (`mycase`). MyCase's API is part of its Advanced tier, and MyCase issues the client itself:
-  a firm admin asks MyCase support, in writing, for API credentials, giving OpenDuct's callback address
-  (`https://<your studio>/oauth/callback`) as the redirect URL and whether it may read only or also write. The
-  client id and secret MyCase sends are entered under *Settings → App sign-ins*. The person who connects needs the
+  a firm admin asks MyCase support, in writing, for API credentials, giving the callback address shown in the
+  credential's form (`https://<your studio>/oauth/callback`) as the redirect URL and whether it may read only or also
+  write. The client id and secret MyCase sends are typed into the credential. The person who connects needs the
   MyCase permission "Manage your firm's preferences, billing, and payment options". Access tokens last a day and
   are renewed with the refresh token (which lasts two weeks), so a credential not used for two weeks must be
   connected again. MyCase shows its token exchange as JSON; OpenDuct sends it as a form, as OAuth 2.0 sets out.

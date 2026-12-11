@@ -13,6 +13,9 @@
 //! gives the turn back (`free`). Two runs changing the same row, on one node or two, so change it one after the
 //! other: neither change is lost.
 //!
+//! Each workflow's spend for the day, under a `budget` with `per_day`, is kept here too: a record of its own for each
+//! day, added to in a turn ([`Store::spend`]), so two runs on two nodes adding at once both count.
+//!
 //! A writer that stops while holding a turn holds it at most [`TURN`]; it gives up its change itself when the work
 //! takes longer than [`WORK`], so it writes nothing once another may hold the turn (nodes' clocks agreeing to within
 //! a second).
@@ -25,6 +28,7 @@ use bytes::Bytes;
 use kafka_protocol::records::RecordBatchDecoder;
 use openduct_broker::client::{ClientError, Outgoing, Routed, records};
 use openduct_expr::{Record, Value};
+use openduct_flow::budget::Decimal;
 use openduct_flow::tables::{
     Changes, Column, ColumnType, MAX_WORKSPACE_BYTES, Plan, Row, StatePlan, TableData, check_changes,
     check_state, coerce_kept,
@@ -101,6 +105,14 @@ struct StateRecord {
     updated: i64,
 }
 
+/// What a workflow's model calls cost in a day, in the price list's currency.
+#[derive(Debug, Serialize, Deserialize)]
+struct SpendRecord {
+    amount: String,
+    currency: String,
+    updated: i64,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 struct TurnRecord {
     /// `take` or `free`.
@@ -129,6 +141,10 @@ fn state_id(workspace: &str, workflow: &str) -> String {
 fn turn_key(name: &str) -> String {
     format!("l/{name}")
 }
+/// What a workflow's spend on a day is held by: `<workspace>/<workflow>/<day>`.
+fn spend_id(workspace: &str, workflow: &str, day: &str) -> String {
+    format!("{workspace}/{workflow}/{day}")
+}
 
 /// A record to write: its key, and its value (`None` takes the key away).
 pub(crate) type Write = (String, Option<Json>);
@@ -142,6 +158,8 @@ struct Inner {
     bytes: HashMap<String, usize>,
     states: HashMap<String, (Arc<Record>, i64)>,
     turns: HashMap<String, (String, i64)>,
+    /// Each workflow's spend for a day, and its currency, by [`spend_id`].
+    spends: HashMap<String, (Decimal, String)>,
 }
 
 /// The tables and states of every workspace, as the topic holds them.
@@ -169,6 +187,7 @@ impl Store {
         inner.bytes.clear();
         inner.states.clear();
         inner.turns.clear();
+        inner.spends.clear();
     }
 
     /// The store on the broker at `broker`: its topic made if it is not there, and read.
@@ -508,6 +527,81 @@ impl Store {
         outcome
     }
 
+    /// What workflow `workflow`'s model calls cost on `day`, in `currency`: 0 when none is kept, or it was kept in
+    /// another currency.
+    pub(crate) async fn spent(
+        &self,
+        workspace: &str,
+        workflow: &str,
+        day: &str,
+        currency: &str,
+    ) -> Result<Decimal, String> {
+        self.catch_up().await?;
+        let inner = self.inner.lock().await;
+        Ok(inner
+            .spends
+            .get(&spend_id(workspace, workflow, day))
+            .filter(|(_, c)| c == currency)
+            .map_or(Decimal::ZERO, |(amount, _)| *amount))
+    }
+
+    /// Adds `amount` to what workflow `workflow`'s model calls cost on `day`, in its turn; answers the day's spend
+    /// after. The workflow's earlier days are let go of: only today's and yesterday's are kept.
+    pub(crate) async fn spend(
+        &self,
+        workspace: &str,
+        workflow: &str,
+        day: &str,
+        currency: &str,
+        amount: Decimal,
+    ) -> Result<Decimal, String> {
+        let turn = format!("spend/{workspace}/{workflow}");
+        let held = self.take(&turn).await?;
+        let outcome = async {
+            let id = spend_id(workspace, workflow, day);
+            let prefix = spend_id(workspace, workflow, "");
+            let (before, older) = {
+                let inner = self.inner.lock().await;
+                let before = inner
+                    .spends
+                    .get(&id)
+                    .filter(|(_, c)| c == currency)
+                    .map_or(Decimal::ZERO, |(a, _)| *a);
+                let yesterday = chrono::NaiveDate::parse_from_str(day, "%Y-%m-%d")
+                    .ok()
+                    .and_then(|d| d.pred_opt())
+                    .map(|d| d.to_string())
+                    .unwrap_or_default();
+                let older: Vec<String> = inner
+                    .spends
+                    .keys()
+                    .filter_map(|k| k.strip_prefix(&prefix))
+                    .filter(|d| *d < yesterday.as_str())
+                    .map(|d| format!("c/{prefix}{d}"))
+                    .collect();
+                (before, older)
+            };
+            let total = before + amount;
+            let record = SpendRecord {
+                amount: total.normalize().to_string(),
+                currency: currency.to_owned(),
+                updated: now_ms(),
+            };
+            let mut writes = vec![(
+                format!("c/{id}"),
+                Some(serde_json::to_value(&record).map_err(|e| e.to_string())?),
+            )];
+            writes.extend(older.into_iter().map(|k| (k, None)));
+            held.in_time()?;
+            self.write(writes).await?;
+            self.catch_up().await?;
+            Ok(total)
+        }
+        .await;
+        self.give_back(&turn, &held).await;
+        outcome
+    }
+
     /// Takes the turn called `name`: on this node first, then in the topic, waiting for it at most [`WAIT`].
     async fn take(&self, name: &str) -> Result<Held, String> {
         let local = {
@@ -584,6 +678,8 @@ impl Store {
 fn busy(name: &str) -> String {
     let what = if name.starts_with("state/") {
         "the workflow's state"
+    } else if name.starts_with("spend/") {
+        "the workflow's spend today"
     } else {
         "the table"
     };
@@ -814,6 +910,16 @@ fn apply(inner: &mut Inner, key: &str, value: Option<Json>) {
         }
         ("s", None) => {
             inner.states.remove(rest);
+        }
+        ("c", Some(v)) => {
+            if let Ok(spend) = serde_json::from_value::<SpendRecord>(v)
+                && let Ok(amount) = spend.amount.parse::<Decimal>()
+            {
+                inner.spends.insert(rest.to_owned(), (amount, spend.currency));
+            }
+        }
+        ("c", None) => {
+            inner.spends.remove(rest);
         }
         ("l", Some(v)) => {
             let Ok(turn) = serde_json::from_value::<TurnRecord>(v) else {

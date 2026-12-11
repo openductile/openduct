@@ -79,20 +79,37 @@ pub(crate) async fn serve(listener: TcpListener, state: Arc<State>, stop: impl F
         };
         let state = Arc::clone(&state);
         tokio::spawn(async move {
-            let service = hyper::service::service_fn(move |request| {
-                let state = Arc::clone(&state);
-                async move { Ok::<_, Infallible>(answer(&state, peer, request).await) }
-            });
-            let connection = hyper::server::conn::http1::Builder::new()
-                .timer(TokioTimer::new())
-                .header_read_timeout(HEADER_TIMEOUT)
-                .max_buf_size(64 * 1024)
-                .serve_connection(TokioIo::new(stream), service);
-            if let Err(e) = connection.await {
-                tracing::debug!(error = %e, "studio connection ended");
+            // the studio over HTTPS: with a certificate, every connection is TLS, its handshake within the time a
+            // request's headers are given.
+            match state.tls.clone() {
+                Some(tls) => {
+                    if let Some(secured) = tls.accept(stream, HEADER_TIMEOUT).await {
+                        converse(secured, state, peer).await;
+                    }
+                }
+                None => converse(stream, state, peer).await,
             }
             drop(slot);
         });
+    }
+}
+
+/// One connection's requests, over HTTP/1.1, each answered in turn.
+async fn converse<S>(stream: S, state: Arc<State>, peer: SocketAddr)
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    let service = hyper::service::service_fn(move |request| {
+        let state = Arc::clone(&state);
+        async move { Ok::<_, Infallible>(answer(&state, peer, request).await) }
+    });
+    let connection = hyper::server::conn::http1::Builder::new()
+        .timer(TokioTimer::new())
+        .header_read_timeout(HEADER_TIMEOUT)
+        .max_buf_size(64 * 1024)
+        .serve_connection(TokioIo::new(stream), service);
+    if let Err(e) = connection.await {
+        tracing::debug!(error = %e, "studio connection ended");
     }
 }
 
@@ -167,12 +184,18 @@ async fn checked(state: &State, peer: SocketAddr, request: Request<Incoming>) ->
             .collect()
     } else {
         // developer CI/CD: an API request may be signed with a token (`Authorization: Bearer odapi_...`).
+        // embedding: or come from a frame of another site, with its framed session's cookie.
+        // served over A2A: an agent's request says the version of the protocol it speaks.
         request
             .headers()
-            .get(header::AUTHORIZATION)
-            .and_then(|v| v.to_str().ok())
-            .map(|v| vec![("authorization".to_owned(), v.to_owned())])
-            .unwrap_or_default()
+            .iter()
+            .filter(|(k, v)| {
+                *k == header::AUTHORIZATION
+                    || *k == "a2a-version"
+                    || (*k == header::COOKIE && v.as_bytes().windows(15).any(|w| w == b"openduct_embed="))
+            })
+            .filter_map(|(k, v)| v.to_str().ok().map(|v| (k.as_str().to_owned(), v.to_owned())))
+            .collect()
     };
     let cookie = session_cookie(request.headers());
     let csrf = request
@@ -312,6 +335,10 @@ fn session_cookie(headers: &hyper::HeaderMap) -> Option<String> {
         .map(|(_, value)| value.to_owned())
 }
 
+/// The policy of every answer that brings none of its own.
+pub(crate) const POLICY: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' \
+     data:; connect-src 'self'; frame-ancestors 'none'; object-src 'none'; base-uri 'none'; form-action 'self'";
+
 /// Headers on every answer: no framing by another site, no guessing of types, no referrer, scripts from here only.
 fn secure(headers: &mut hyper::HeaderMap) {
     let set = |headers: &mut hyper::HeaderMap, name: &'static str, value: &'static str| {
@@ -319,12 +346,7 @@ fn secure(headers: &mut hyper::HeaderMap) {
     };
     // chat trigger: a chat's page brings its own policy - framed only by the sites its workflow names.
     if !headers.contains_key("content-security-policy") {
-        set(
-            headers,
-            "content-security-policy",
-            "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; \
-             connect-src 'self'; frame-ancestors 'none'; object-src 'none'; base-uri 'none'; form-action 'self'",
-        );
+        set(headers, "content-security-policy", POLICY);
         set(headers, "x-frame-options", "DENY");
     }
     set(headers, "x-content-type-options", "nosniff");

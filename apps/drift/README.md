@@ -7,7 +7,7 @@ Written by hand from Drift's developer documentation, <https://devdocs.drift.com
 ## Signing in
 
 - **An access token of your own Drift app** (`drift`): at <https://dev.drift.com/apps>, create an app, give it the scopes the actions need (`contact_read`, `contact_write`, `conversation_read`, `conversation_write`, and those for users and accounts), then **Install App to Drift**: Drift shows an access token that does not expire. For triggers, also give the app's **verification token** (App Credentials).
-- **Sign in with Drift** (`drift_oauth`): a sign-in at Drift (OAuth 2.0), for an app others install. Once for the installation, its admin creates an app at <https://dev.drift.com/apps>, sets its redirect URL (OAuth & Scopes) to the callback address shown under **Settings → App sign-ins**, picks its scopes there (Drift takes none in the sign-in address), and enters the client id and secret. Each workspace then connects its own Drift account under Credentials. Triggers need the first sign-in: the verification token is a field of it.
+- **Sign in with Drift** (`drift_oauth`): a sign-in at Drift (OAuth 2.0), for an app others install. Whoever adds the credential creates an app at <https://dev.drift.com/apps>, sets its redirect URL (OAuth & Scopes) to the callback address shown in the credential's form, picks its scopes there (Drift takes none in the sign-in address), types the app's client id and secret into the credential, and presses **Connect**. Triggers need the first sign-in: the verification token is a field of it.
 
 ## Good to know
 

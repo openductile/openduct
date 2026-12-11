@@ -223,3 +223,64 @@ async fn mistakes_are_explained() {
     );
     broker.shutdown().await;
 }
+
+/// Runs `openduct <args>` with nobody reading what it writes: the reading end of its output is closed before it
+/// writes its first line.
+fn unread(args: &[&str]) -> Output {
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let child = Command::new(OPENDUCT)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(writer)
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.wait_with_output().unwrap()
+}
+
+#[tokio::test]
+async fn a_command_whose_reader_went_away_stops_quietly_whatever_the_command() {
+    // As `openduct workflow check file | head -1` leaves it, once head has its line.
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("orders.yaml");
+    std::fs::write(
+        &file,
+        "name: Orders\ntrigger: { webhook: { token: '' } }\nsteps:\n  - name: tell\n    http: { url: 'https://api.example.com/tell', method: POST }\n",
+    )
+    .unwrap();
+    let read_whole = Command::new(OPENDUCT)
+        .args(["workflow", "check", file.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(read_whole.status.success(), "{}", err(&read_whole));
+    assert!(
+        out(&read_whole).lines().count() > 1,
+        "it writes several lines: {}",
+        out(&read_whole)
+    );
+    let (broker, addr) = broker().await;
+    openduct(&addr, &["topic", "create", "log"], "").await;
+    openduct(&addr, &["send", "log"], "first\nsecond\nthird\n").await;
+    let bootstrap = addr.clone();
+    let stopped = tokio::task::spawn_blocking(move || {
+        [
+            unread(&["workflow", "check", file.to_str().unwrap()]),
+            unread(&["read", "log", "--bootstrap", &bootstrap]),
+            unread(&["topic", "list", "--bootstrap", &bootstrap]),
+        ]
+    })
+    .await
+    .unwrap();
+    // Not a word of a panic from any of them.
+    for output in &stopped {
+        assert_eq!(err(output), "");
+    }
+    // A command stopped while it wrote its answer: the status a shell gives a program a closed pipe stopped - its
+    // own verdict was never reached.
+    assert_eq!(stopped[0].status.code(), Some(141));
+    assert_eq!(stopped[2].status.code(), Some(141));
+    // `read` only prints what a topic holds: a reader that has enough ends it well, as it did before.
+    assert_eq!(stopped[1].status.code(), Some(0));
+    broker.shutdown().await;
+}

@@ -39,7 +39,7 @@ impl Run<'_> {
                 .await
             {
                 Ok(did) => break Ok(did),
-                Err(error) if attempt < step.attempts => {
+                Err(error) if attempt < step.attempts && super::not_again::worth_again(&error) => {
                     tracing::debug!(step = step.name, attempt, error, "a step failed: trying again");
                     tokio::time::sleep(wait).await;
                     wait = wait.saturating_mul(2).min(Duration::from_secs(300));

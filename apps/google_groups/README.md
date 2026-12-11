@@ -16,14 +16,14 @@ Written from Google's own description of the Admin SDK Directory API (its discov
 `members.hasMember`, the scopes each takes, and Google's `{error: {code, message}}` refusals. Labels and descriptions
 are our own words.
 
-## Registering this installation with Google (once, by its admin)
+## Your OAuth client at Google (made by whoever adds the credential)
 
 1. In the [Google Cloud console](https://console.cloud.google.com), enable the **Admin SDK API** for a project.
 2. Under **APIs & Services → Credentials**, create an **OAuth client ID** (a web application) with the redirect URI
-   shown in OpenDuct under **Settings → App sign-ins** (`https://<your studio>/oauth/callback`).
+   shown in the credential's form in OpenDuct (`https://<your studio>/oauth/callback`).
 3. On the consent screen, add the scopes `https://www.googleapis.com/auth/admin.directory.group.member` and
    `https://www.googleapis.com/auth/admin.directory.group.readonly`.
-4. Copy the client ID and secret into **Settings → App sign-ins → Google Groups**.
+4. Copy the client ID and secret: the credential's form asks for them.
 
 ## Connecting an account
 

@@ -82,7 +82,7 @@ pub(crate) async fn deliver(state: &State, call: &Call, record: &WorkflowRecord,
         };
     }
     if !record.active {
-        return problem(StatusCode::SERVICE_UNAVAILABLE, "the workflow is off");
+        return problem(StatusCode::SERVICE_UNAVAILABLE, "the workflow is a draft");
     }
     let Some(credential) = state.vault.get(&record.workspace, PRODUCTION, &t.credential) else {
         return problem(

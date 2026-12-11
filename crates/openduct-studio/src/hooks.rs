@@ -99,7 +99,10 @@ async fn take(state: &State, call: &Call, hook: &str) -> Result<Taken, Answer> {
         return Err(problem(StatusCode::NOT_FOUND, "no such webhook"));
     };
     if !record.active {
-        return Err(problem(StatusCode::SERVICE_UNAVAILABLE, "the workflow is off"));
+        return Err(problem(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "the workflow is a draft",
+        ));
     }
     let (claims, hidden) = match guarded(
         state,
@@ -360,6 +363,8 @@ pub(crate) fn answers(steps: &[Step]) -> Option<Duration> {
             Kind::Respond(r) => Some(r.within.unwrap_or(openduct_flow::RESPOND_WITHIN)),
             Kind::If { then, otherwise, .. } => answers(then).max(answers(otherwise)),
             Kind::ForEach { steps, .. } => answers(steps),
+            Kind::Parallel(branches) => branches.iter().filter_map(|b| answers(&b.steps)).max(),
+            Kind::Repeat(r) => answers(&r.steps),
             Kind::Switch { cases, otherwise } => cases
                 .iter()
                 .filter_map(|c| answers(&c.steps))

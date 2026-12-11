@@ -54,7 +54,7 @@ describe("the workspace's MCP server", () => {
     render(<McpSettings workspace="w1" onGo={() => undefined} />);
     expect(await screen.findByText(`${location.origin}/mcp/w1`)).toBeTruthy();
     expect(screen.getByText("price_an_item")).toBeTruthy();
-    expect(screen.getByText(/off: turn it on to offer it/)).toBeTruthy();
+    expect(screen.getByText(/a draft: make it live to offer it/)).toBeTruthy();
     expect(screen.getByText("Desk assistant")).toBeTruthy();
     fireEvent.change(screen.getByLabelText("What the token is for"), { target: { value: "Front desk assistant" } });
     fireEvent.click(screen.getByRole("button", { name: /Make a token/ }));
@@ -121,7 +121,8 @@ describe("the MCP step", () => {
     render(<Step seen={(f) => (last = f)} />);
     fireEvent.click(screen.getByRole("button", { name: "List the server's tools" }));
     const pick = await screen.findByRole("combobox", { name: "Tool" });
-    expect(sent[0]?.body).toEqual({ url: "https://tools.example.com/mcp" });
+    // Its credential's picker asks for the kinds of credential too: the server's tools are asked by their own request.
+    expect(sent.find((s) => s.route === "POST /api/mcp/discover")?.body).toEqual({ url: "https://tools.example.com/mcp" });
     fireEvent.change(pick, { target: { value: "get_forecast" } });
     expect(await screen.findByText("The weather for a city")).toBeTruthy();
     fireEvent.change(screen.getByLabelText("city"), { target: { value: "{{ value.city }}" } });

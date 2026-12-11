@@ -11,24 +11,24 @@ CC BY 4.0; the labels and descriptions here are our own. Written by hand.
 
 ## Signing in
 
-Two things are needed: the install's registration with Google, and a **developer token**.
+Two things are needed: an OAuth client at Google, and a **developer token**. Both go into the credential.
 
-1. **The install registers with Google**, once ([Signing in with OAuth 2.0](../../docs/apps.md#signing-in-with-oauth-20)).
+1. **An OAuth client at Google**, made by whoever adds the credential
+   ([Signing in with OAuth 2.0](../../docs/apps.md#signing-in-with-oauth-20)).
    In the [Google Cloud console](https://console.cloud.google.com): enable the **Google Ads API**, set up the OAuth
-   consent screen, and create an OAuth client of type **Web application** whose redirect address is the studio's
-   `https://<your studio>/oauth/callback`. Enter its client id and secret under **Settings → App sign-ins → Google
-   Ads**. The permission asked for is `https://www.googleapis.com/auth/adwords`.
+   consent screen, and create an OAuth client of type **Web application** whose redirect address is the one shown in
+   the credential's form (`https://<your studio>/oauth/callback`). Its client id and secret go into the credential.
+   The permission asked for is `https://www.googleapis.com/auth/adwords`.
 2. **A developer token**: in a Google Ads *manager* account, **Admin → API Center**. A new token works only with test
    accounts until Google grants it Basic or Standard access. Google ties a token to the Google Cloud project that
-   first uses it, so it belongs to the install: enter it beside the client id and secret, under **Settings → App
-   sign-ins → Google Ads**. It is kept sealed with the registration, in no workspace's credential, and sent as the
-   `developer-token` header on every call.
+   first uses it, so use it with a client of that project: type it into the credential, beside the client id and
+   secret. It is kept sealed with them and sent as the `developer-token` header on every call.
 3. **A workspace connects its account**: under Credentials, **Connect** sends the person to Google's sign-in.
 
 Each action then takes:
 
-- `developer_token` - only to use another developer token than the install's for that step: it takes the place of
-  the install's in the `developer-token` header. Keep it out of shared workflow files.
+- `developer_token` - only to use another developer token than the credential's for that step: it takes the place of
+  the credential's in the `developer-token` header. Keep it out of shared workflow files.
 - `customer_id` - the account to act on, as Google Ads shows it (`123-456-7890`; the dashes are taken out).
 - `login_customer_id` - only when the person reaches the account through a manager account: the manager's id, sent as
   the `login-customer-id` header.

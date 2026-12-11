@@ -25,7 +25,7 @@ use crate::model::{Kind, Step, Trigger};
 mod resume;
 mod store;
 
-pub(crate) use resume::{Taken, launch, takes};
+pub(crate) use resume::{Taken, is_resume, launch, takes};
 pub use store::{
     Answered, KEEP_NOTHING_MOST, MAX_STATE, MAX_WAITING, Seal, Summary, TOPIC, Waits, keep_sweeping,
 };
@@ -109,6 +109,14 @@ pub struct Waiting {
     /// What the messenger answered when the question was sent (`via`): its message, to change or answer later.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sent: Option<Json>,
+    /// An agent that waits for a person to approve a tool's call: where its turns stood, to go on from
+    /// ([`crate::agent::park`]). Kept with the run, never shown on its page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<Json>,
+    /// A wait inside a workflow `step` ran (`run_workflow`): the step that waits there, after the steps that ran the
+    /// workflows between - `[deeper, ask]` for a step `ask` of a workflow run by a step `deeper` of the one `step` ran.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub within: Vec<String>,
 }
 
 impl Waiting {
@@ -123,43 +131,94 @@ impl Waiting {
 /// Every step of these (and of their branches and loops) that waits.
 pub(crate) fn pauses(steps: &[Step]) -> Vec<&Step> {
     let mut out = Vec::new();
-    walk(steps, &mut out);
+    walk(steps, &mut out, &|k| matches!(k, Kind::Pause(_)));
     out
 }
 
-fn walk<'a>(steps: &'a [Step], out: &mut Vec<&'a Step>) {
+/// The names of a workflow's steps that wait - a form, an approval, a time, a call, a message - in its branches and
+/// loops too. A run made outside the runner cannot wait: it names them before it starts, rather than failing at the
+/// first of them once the steps before it have made their changes.
+pub fn steps_that_wait(workflow: &crate::model::Workflow) -> Vec<String> {
+    pauses(&workflow.steps)
+        .into_iter()
+        .map(|s| s.name.clone())
+        .collect()
+}
+
+/// Whether a workflow's runs may stop to wait under its trigger. A run that waits goes on when an event on its
+/// workflow's own topic says its answer is in: a workflow started by another topic, or by another workflow's
+/// failures, reads that topic for those events alone, and only when its trigger says `may_wait` - for then the
+/// messages after one that waits are not held back behind it, as they are behind a run still going.
+pub(crate) fn may_wait(trigger: &Trigger) -> bool {
+    match trigger {
+        Trigger::Topic { may_wait, .. } | Trigger::Failed { may_wait, .. } => *may_wait,
+        _ => true,
+    }
+}
+
+/// Every step of a workflow that may stop its run to wait: those that wait, and - in a workflow whose runs may wait
+/// ([`may_wait`]) - an agent with tools a person approves first, whose run waits for each such call
+/// ([`crate::agent::park`]), and a step that runs another workflow, whose run waits while that one does.
+pub(crate) fn waiting_steps(workflow: &crate::model::Workflow) -> Vec<&Step> {
+    if !may_wait(&workflow.trigger) {
+        return pauses(&workflow.steps);
+    }
+    waiting_within(&workflow.steps)
+}
+
+/// The same, for a workflow run by a step of a run that may wait: whatever its own trigger, each of these waits.
+pub(crate) fn waiting_within(steps: &[Step]) -> Vec<&Step> {
+    let mut out = Vec::new();
+    walk(steps, &mut out, &|k| match k {
+        Kind::Pause(_) | Kind::RunWorkflow { .. } => true,
+        Kind::Agent(a) => !a.approve.is_empty(),
+        _ => false,
+    });
+    out
+}
+
+/// A parallel step's branches are not walked: they hold no step that waits (refused when the workflow is read), and an
+/// agent there that asks a person first asks in the studio, as one in a workflow another runs does.
+fn walk<'a>(steps: &'a [Step], out: &mut Vec<&'a Step>, waits: &dyn Fn(&Kind) -> bool) {
     for step in steps {
+        if waits(&step.kind) {
+            out.push(step);
+        }
         match &step.kind {
-            Kind::Pause(_) => out.push(step),
             Kind::If { then, otherwise, .. } => {
-                walk(then, out);
-                walk(otherwise, out);
+                walk(then, out, waits);
+                walk(otherwise, out, waits);
             }
-            Kind::ForEach { steps, .. } => walk(steps, out),
+            Kind::ForEach { steps, .. } => walk(steps, out, waits),
             Kind::Switch { cases, otherwise } => {
                 for case in cases {
-                    walk(&case.steps, out);
+                    walk(&case.steps, out, waits);
                 }
-                walk(otherwise, out);
+                walk(otherwise, out, waits);
             }
             _ => {}
         }
     }
 }
 
-/// Whether a workflow's steps that wait may wait under its trigger: a run that waits goes on through its workflow's
-/// own topic, which a workflow started by another topic, or by another workflow's failures, does not read.
+/// Whether a workflow's steps that wait may wait under its trigger ([`may_wait`]).
 pub(crate) fn check(trigger: &Trigger, steps: &[Step]) -> Result<(), String> {
     let Some(first) = pauses(steps).first().map(|s| s.name.clone()) else {
         return Ok(());
     };
-    match trigger {
-        Trigger::Topic { .. } | Trigger::Failed { .. } => Err(format!(
-            "steps.{first}: a workflow whose runs wait for an answer is started by a webhook, a form, a schedule or \
-             by hand - not by a topic or another workflow's failures"
-        )),
-        _ => Ok(()),
+    if may_wait(trigger) {
+        return Ok(());
     }
+    let kind = if matches!(trigger, Trigger::Topic { .. }) {
+        "topic"
+    } else {
+        "failed"
+    };
+    Err(format!(
+        "steps.{first}: a run of a workflow started by a topic or by another workflow's failures waits for an answer \
+         only when its trigger says so ({kind}: {{ ..., may_wait: true }}) - and then the messages after one that \
+         waits run without waiting for it"
+    ))
 }
 
 /// The token of a step's one-time address: the same for the same workflow, part of a run and step, on every node -
@@ -191,7 +250,7 @@ pub(crate) fn tokens(
     kept: &BTreeMap<String, String>,
     fresh: &str,
 ) -> BTreeMap<String, String> {
-    pauses(&workflow.steps)
+    waiting_steps(workflow)
         .into_iter()
         .map(|s| {
             let made = match kept.get(&s.name) {
@@ -232,7 +291,7 @@ mod tests {
     }
 
     #[test]
-    fn a_workflow_started_by_a_topic_cannot_wait() {
+    fn a_workflow_started_by_a_topic_waits_only_when_its_trigger_says_so() {
         let w = |trigger: &str| {
             crate::Workflow::parse(&format!(
                 "name: w\ntrigger: {trigger}\nsteps:\n  - name: ok\n    approval: {{ title: Fine? }}\n"
@@ -241,6 +300,51 @@ mod tests {
         assert!(w("webhook").is_ok());
         assert!(w("manual").is_ok());
         let refused = w("{ topic: { name: orders } }").unwrap_err();
-        assert!(refused.contains("not by a topic"), "{refused}");
+        assert!(
+            refused.contains("only when its trigger says so (topic:"),
+            "{refused}"
+        );
+        assert!(w("{ topic: { name: orders, may_wait: true } }").is_ok());
+    }
+
+    #[test]
+    fn an_agent_whose_calls_a_person_approves_waits_in_a_workflow_started_by_a_topic_only_when_it_may() {
+        let w = |trigger: &str| {
+            crate::Workflow::parse(&format!(
+                "name: w\ntrigger: {trigger}\nsteps:\n  - name: desk\n    agent:\n      credential: model\n      \
+                 input: hi\n      approve: [refund]\n      tools:\n        - name: refund\n          description: \
+                 Refunds.\n          http: {{ url: 'https://shop.example.com/refund' }}\n"
+            ))
+            .unwrap()
+        };
+        // Without may_wait its run asks in the studio, holding its place, as it did.
+        assert!(waiting_steps(&w("{ topic: { name: orders } }")).is_empty());
+        assert!(waiting_steps(&w("{ failed: { workflow: orders } }")).is_empty());
+        for may in [
+            "{ topic: { name: orders, may_wait: true } }",
+            "{ failed: { workflow: orders, may_wait: true } }",
+            "webhook",
+        ] {
+            assert_eq!(waiting_steps(&w(may)).len(), 1, "{may}");
+        }
+    }
+
+    #[test]
+    fn a_workflow_another_runs_waits_with_it_in_a_workflow_started_by_a_topic_only_when_it_may() {
+        let w = |trigger: &str| {
+            crate::Workflow::parse(&format!(
+                "name: w\ntrigger: {trigger}\nsteps:\n  - name: refund\n    run_workflow: {{ workflow: refunds }}\n"
+            ))
+            .unwrap()
+        };
+        assert!(waiting_steps(&w("{ topic: { name: orders } }")).is_empty());
+        assert_eq!(
+            waiting_steps(&w("{ topic: { name: orders, may_wait: true } }")).len(),
+            1
+        );
+        assert_eq!(
+            waiting_steps(&w("{ failed: { workflow: orders, may_wait: true } }")).len(),
+            1
+        );
     }
 }

@@ -15,9 +15,11 @@ use crate::State;
 
 /// Whether `topic` holds what runs kept of their values.
 fn holds_kept_values(topic: &str) -> bool {
-    let a_workflows = topic
-        .strip_prefix(PREFIX)
-        .is_some_and(|rest| rest.ends_with(".runs") || rest.ends_with(".failed"));
+    let a_workflows = topic.strip_prefix(PREFIX).is_some_and(|rest| {
+        [".runs", ".failed", ".steps"]
+            .iter()
+            .any(|end| rest.ends_with(end))
+    });
     a_workflows
         || topic == crate::tables::store::TOPIC
         || topic == openduct_flow::agent::MEMORY_TOPIC
@@ -89,6 +91,7 @@ mod tests {
         for deleted in [
             "__openduct.flow.orders.runs",
             "__openduct.flow.orders.failed",
+            "__openduct.flow.orders.steps",
             "__openduct.model.tables",
             "__openduct.memory",
             "__openduct.run-files.ws-1",

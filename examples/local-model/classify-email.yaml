@@ -1,0 +1,97 @@
+format: 2
+name: Local model - sort an e-mail into a category
+description: >-
+  A support e-mail comes in on the webhook ({"subject": ..., "text": ...}). A small model on this machine names one
+  of six categories and how sure it is. Code decides what happens next: an answer the model is less than 0.8 sure
+  of, an answer outside the six, or no usable answer goes to a person as an approval; the others are written to the
+  sorted_mail data table. Needs: an AI credential called local-model (Ollama on this machine) and a data table
+  called sorted_mail (columns item, category, confidence).
+category: AI
+# The model sign-in (local-model): for a model that thinks unless told not to, make it with the Messages shape
+# (api: messages, base_url http://localhost:11434/v1). The chat completions shape sends the model no word about
+# thinking, the thinking is counted against max_tokens, and the answer comes back empty: the step fails and the item
+# goes to a person. Seen on 2026-12-06 with nemotron-3.5-bolt:e4b through Ollama 0.40.21.
+trigger:
+  # Left empty here: give the webhook a token of its own before it is reachable by anyone else.
+  webhook: { token: "" }
+# What a test runs on: an e-mail as the mailbox's forwarder would send it.
+sample:
+  id: email-000
+  subject: Charged twice in November
+  text: My card statement shows two charges of 29.00 on 3 November. I only have one studio. Can you reverse one?
+steps:
+  - name: sort
+    on_error: continue
+    ai:
+      credential: local-model
+      temperature: 0
+      max_tokens: 100
+      system: >-
+        You sort e-mails sent to the support address of Larkfield, a booking and invoicing web app.
+        Choose exactly one category:
+        billing - a question or complaint about a charge, an invoice, a payment, a price already paid, a refund of a charge;
+        cancel - the sender wants to end, stop or not renew a subscription, or close or delete the account;
+        bug - something in the product does not work as it should;
+        sales - someone wants to buy, upgrade, add seats, get a quote, a demo or a trial, or asks about plans before buying;
+        spam - unwanted advertising, scams, phishing, or mail that has nothing to do with Larkfield's business;
+        other - anything else: how-to questions, thanks, feedback, press, jobs, notices.
+        Answer with JSON only: {"category": one of the six names, "confidence": a number from 0 to 1 saying how sure
+        you are}. Use a confidence below 0.8 when the e-mail could fairly belong to two categories.
+      prompt: |-
+        Subject: {{ value.subject }}
+
+        {{ value.text }}
+      schema:
+        type: object
+        properties:
+          category: { enum: [billing, cancel, bug, sales, spam, other] }
+          confidence: { type: number, minimum: 0, maximum: 1 }
+        required: [category, confidence]
+        additionalProperties: false
+  # The rule for "doubtful" is code, not the model's: no usable answer, or a stated confidence under 0.8.
+  - name: check
+    javascript: |
+      const a = steps.sort || {};
+      const answer = a.json || null;
+      let why = "";
+      if (a.error || !answer) why = "no usable answer";
+      else if (typeof answer.confidence !== "number" || answer.confidence < 0.8) why = "confidence under 0.8";
+      return {
+        doubtful: why !== "",
+        why,
+        category: answer ? answer.category : null,
+        confidence: answer ? answer.confidence : null,
+      };
+  - name: answer
+    respond:
+      status: 200
+      within: 3m
+      body:
+        id: "{{ value.id }}"
+        category: "{{ steps.check.category }}"
+        confidence: "{{ steps.check.confidence }}"
+        doubtful: "{{ steps.check.doubtful }}"
+        why: "{{ steps.check.why }}"
+        error: "{{ steps.sort.error }}"
+        usage: "{{ steps.sort.usage }}"
+        metrics: "{{ steps.sort.metrics }}"
+  - name: route
+    if:
+      when: "{{ steps.check.doubtful }}"
+      then:
+        - name: ask_a_person
+          approval:
+            title: "Which category is this e-mail? {{ value.subject }}"
+            description: "The model said {{ steps.check.category }} ({{ steps.check.why }}). {{ value.text }}"
+            comment: true
+            timeout: 7d
+            on_timeout: continue
+      else:
+        - name: file_it
+          table:
+            name: sorted_mail
+            action: insert
+            row:
+              item: "{{ value.id }}"
+              category: "{{ steps.check.category }}"
+              confidence: "{{ steps.check.confidence }}"

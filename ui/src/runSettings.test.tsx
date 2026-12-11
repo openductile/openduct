@@ -93,6 +93,18 @@ describe("a workflow's run settings", () => {
     expect(seen.d.time_saved).toBeUndefined();
   });
 
+  it("hold its model calls to a most in a run and in a day, written as the engine reads it", () => {
+    stand_in({ "GET /api/workflows": { body: { workflows: [] } } });
+    const seen = harness({ name: "Orders", trigger: "webhook" });
+    fireEvent.change(screen.getByLabelText("Most a run's model calls may cost"), { target: { value: "0.50" } });
+    expect(seen.d.budget).toEqual({ per_run: 0.5 });
+    fireEvent.change(screen.getByLabelText("Most its model calls may cost in a day"), { target: { value: "20" } });
+    expect(seen.d.budget).toEqual({ per_run: 0.5, per_day: 20 });
+    fireEvent.change(screen.getByLabelText("Most a run's model calls may cost"), { target: { value: "" } });
+    fireEvent.change(screen.getByLabelText("Most its model calls may cost in a day"), { target: { value: "" } });
+    expect(seen.d.budget).toBeUndefined();
+  });
+
   it("start a workflow from the failed runs sent to it, or from one workflow's", () => {
     stand_in({ "GET /api/workflows": { body: { workflows: [] } } });
     const seen = harness({ name: "Alerts", trigger: { failed: {} } }, TriggerSettings as unknown as typeof RunSettings);

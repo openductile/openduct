@@ -4,7 +4,14 @@
 //! A message's values to CEL's and back. Every number becomes a CEL `double`, so arithmetic mixes them freely; a
 //! number too large to calculate with stays text, as it came. A record made by an expression has its fields in
 //! name order (CEL's maps have none of their own), so the same expression always writes the same message.
+//!
+//! In a formula a record keeps its fields in the order they arrived in (a message's own, as its sender wrote them)
+//! or were written in (`{ sku: "MUG-11", qty: 2 }`): while a formula is worked out ([`in_order`]), a record carries
+//! the order of its names beside its fields, under a key no message can hold, and is read back in that order. The
+//! order is plain arrival order: a name that reads as a number is not moved. An expression's records are in name
+//! order, as they always were.
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -13,6 +20,32 @@ use cel::objects::{Key, Map, OptionalValue};
 use openduct_value::{Record, Value};
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
+
+thread_local! {
+    /// Whether the evaluation running on this thread is a formula's: its records keep their fields' order.
+    static IN_ORDER: Cell<bool> = const { Cell::new(false) };
+}
+
+/// The key a record's order of names is carried under while a formula is worked out. A message's fields are named
+/// by text, and a formula's records are too, so no field can have it.
+const ORDER: Key = Key::Uint(u64::MAX);
+
+/// Runs `work` with records keeping their fields' order (a formula's evaluation), or not (an expression's).
+pub(crate) fn in_order<T>(keep: bool, work: impl FnOnce() -> T) -> T {
+    /// Puts back what was asked before, also when the work stops half way.
+    struct Before(bool);
+    impl Drop for Before {
+        fn drop(&mut self) {
+            IN_ORDER.with(|o| o.set(self.0));
+        }
+    }
+    let _before = Before(IN_ORDER.with(|o| o.replace(keep)));
+    work()
+}
+
+fn keeps_order() -> bool {
+    IN_ORDER.with(Cell::get)
+}
 
 pub(crate) fn to_cel(value: &Value) -> Cel {
     match value {
@@ -23,6 +56,18 @@ pub(crate) fn to_cel(value: &Value) -> Cel {
         Value::Text(t) => Cel::String(Arc::new(t.to_string())),
         Value::Time(t) => Cel::Timestamp(t.fixed_offset()),
         Value::List(items) => Cel::List(Arc::new(items.iter().map(to_cel).collect())),
+        Value::Record(r) if keeps_order() => {
+            // Each name is made once, and stands both as its field's key and in the order.
+            let mut map: HashMap<Key, Cel> = HashMap::with_capacity(r.len() + 1);
+            let mut names = Vec::with_capacity(r.len());
+            for (k, v) in r.iter() {
+                let name = Arc::new(k.clone());
+                map.insert(Key::String(Arc::clone(&name)), to_cel(v));
+                names.push(Cel::String(name));
+            }
+            map.insert(ORDER, Cel::List(Arc::new(names)));
+            Cel::Map(Map { map: Arc::new(map) })
+        }
         Value::Record(r) => {
             let map: HashMap<Key, Cel> = r
                 .iter()
@@ -68,12 +113,43 @@ pub(crate) fn from_cel(value: Cel) -> Result<Value, String> {
                 .collect::<Result<Vec<_>, _>>()?,
         ),
         Cel::Map(m) => {
-            let mut fields: Vec<(String, Value)> = Vec::with_capacity(m.map.len());
-            for (k, v) in m.map.iter() {
-                fields.push((key(k), from_cel(v.clone())?));
+            let order = match m.map.get(&ORDER) {
+                Some(Cel::List(names)) if keeps_order() => Some(names),
+                _ => None,
+            };
+            match order {
+                None => {
+                    let mut fields: Vec<(String, Value)> = Vec::with_capacity(m.map.len());
+                    for (k, v) in m.map.iter() {
+                        fields.push((key(k), from_cel(v.clone())?));
+                    }
+                    fields.sort_by(|a, b| a.0.cmp(&b.0));
+                    Value::record(fields.into_iter().collect::<Record>())
+                }
+                // The names in the order carried, then any it does not list, by name.
+                Some(names) => {
+                    let mut record = Record::with_capacity(m.map.len());
+                    for name in names.iter() {
+                        if let Cel::String(name) = name
+                            && let Some(value) = m.map.get(&Key::String(Arc::clone(name)))
+                        {
+                            record.insert(name.to_string(), from_cel(value.clone())?);
+                        }
+                    }
+                    if record.len() + 1 < m.map.len() {
+                        let mut rest: Vec<(String, Value)> = Vec::new();
+                        for (k, v) in m.map.iter() {
+                            let name = key(k);
+                            if *k != ORDER && !record.contains_key(&name) {
+                                rest.push((name, from_cel(v.clone())?));
+                            }
+                        }
+                        rest.sort_by(|a, b| a.0.cmp(&b.0));
+                        record.extend(rest);
+                    }
+                    Value::record(record)
+                }
             }
-            fields.sort_by(|a, b| a.0.cmp(&b.0));
-            Value::record(fields.into_iter().collect::<Record>())
         }
         Cel::Function(name, _) => return Err(format!("{name} is a function, not a value")),
         // An optional (`regex.extract`, `m.?field`): its value, or null when it has none.
@@ -156,6 +232,35 @@ mod tests {
             from_cel(Cel::Float(f64::INFINITY)).is_err(),
             "no message can hold it"
         );
+    }
+
+    #[test]
+    fn a_formulas_record_keeps_the_order_of_its_fields() {
+        let v =
+            Value::parse_json(r#"{"zeta": 1, "alpha": {"mid": 2, "beta": 3}, "list": [{"b": 1, "a": 2}]}"#)
+                .unwrap();
+        let written = r#"{"zeta":1,"alpha":{"mid":2,"beta":3},"list":[{"b":1,"a":2}]}"#;
+        assert_eq!(
+            in_order(true, || from_cel(to_cel(&v)).unwrap()).to_json(),
+            written
+        );
+        // An expression's records are in name order, as they always were.
+        assert_eq!(
+            from_cel(to_cel(&v)).unwrap().to_json(),
+            r#"{"alpha":{"beta":3,"mid":2},"list":[{"a":2,"b":1}],"zeta":1}"#
+        );
+        // The order is asked for again once the formula is done, and a failure inside it does not leave it on.
+        in_order(true, || assert!(keeps_order()));
+        assert!(!keeps_order());
+        // An order that names a field the record has not, or misses one it has, loses nothing.
+        let mut map = HashMap::new();
+        for (k, n) in [("zeta", 1), ("alpha", 2), ("mid", 3)] {
+            map.insert(Key::String(Arc::new(k.into())), Cel::Int(n));
+        }
+        let names = ["mid", "gone", "mid"].map(|n| Cel::String(Arc::new(n.into())));
+        map.insert(ORDER, Cel::List(Arc::new(names.to_vec())));
+        let made = in_order(true, || from_cel(Cel::Map(Map { map: Arc::new(map) })).unwrap());
+        assert_eq!(made.to_json(), r#"{"mid":3,"alpha":2,"zeta":1}"#);
     }
 
     #[test]

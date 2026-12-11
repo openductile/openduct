@@ -10,16 +10,15 @@ Written by hand from Google's REST reference for Firestore v1, <https://firebase
 <https://firestore.googleapis.com/$discovery/rest?version=v1> (revision 20261109, fetched 2026-11-27). Labels and
 descriptions are our own words.
 
-## Registering this installation with Google (once, by its admin)
+## Your OAuth client at Google (made by whoever adds the credential)
 
 1. In the [Google Cloud console](https://console.cloud.google.com), make (or pick) a project and turn on the
    **Cloud Firestore API**.
 2. **APIs & Services → OAuth consent screen**: set it up (Internal, for your own Google Workspace; External
    otherwise), with the scope `https://www.googleapis.com/auth/datastore`.
 3. **APIs & Services → Credentials → Create credentials → OAuth client ID**: a **Web application**, with the
-   authorised redirect URI shown in OpenDuct under **Settings → App sign-ins** (`https://<your studio>/oauth/callback`).
-4. Copy its **Client ID** and **Client secret** into **Settings → App sign-ins → Google Cloud Firestore**. One OAuth
-   client serves every Google app of this installation: give it each app's scope.
+   authorised redirect URI shown in the credential's form in OpenDuct (`https://<your studio>/oauth/callback`).
+4. Copy its **Client ID** and **Client secret**: the credential's form asks for them.
 
 ## Connecting an account
 

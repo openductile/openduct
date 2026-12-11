@@ -21,9 +21,10 @@ for there: pick the sign-in for yours - `zoho_mail` (zoho.com), `zoho_mail_eu`, 
 in to Zoho Mail at says which (mail.zoho.eu is the European one). Zoho's UK data centre is not offered: Zoho Mail's
 reference gives no mail address for it.
 
-Register a server-based client once at the [Zoho API console](https://api-console.zoho.com) of that data centre, with
-the redirect URI shown in OpenDuct under **Settings → App sign-ins**, then **Connect** a credential. The sign-in asks
-for `ZohoMail.accounts.READ`, `ZohoMail.folders.READ`, `ZohoMail.messages.READ` and `ZohoMail.messages.CREATE` only.
+Whoever adds the credential registers a server-based client at the [Zoho API console](https://api-console.zoho.com) of
+that data centre, with the redirect URI shown in the credential's form, types its client ID and secret into the
+credential, and presses **Connect**. The sign-in asks for `ZohoMail.accounts.READ`, `ZohoMail.folders.READ`,
+`ZohoMail.messages.READ` and `ZohoMail.messages.CREATE` only.
 
 Every action needs the mail account's id: **List my mail accounts** gives it (`accountId`), and **List folders** gives
 each folder's `folderId`.

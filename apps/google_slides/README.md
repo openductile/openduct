@@ -9,7 +9,7 @@ and its discovery document (`https://slides.googleapis.com/$discovery/rest?versi
 (<https://developers.google.com/workspace/drive/api/reference/rest/v3/files/copy>). The descriptions here are our own
 words.
 
-## Registering this installation with Google (once, by its admin)
+## Your OAuth client at Google (made by whoever adds the credential)
 
 1. In the [Google Cloud console](https://console.cloud.google.com), make (or pick) a project and turn on the
    **Google Slides API** and the **Google Drive API**.
@@ -17,9 +17,8 @@ words.
    `https://www.googleapis.com/auth/presentations` and `https://www.googleapis.com/auth/drive` (Drive's, to copy a
    template the person made; it is one of Google's restricted scopes, which a public app has verified).
 3. **APIs & Services → Credentials → Create credentials → OAuth client ID**: a **Web application**, with the
-   authorised redirect URI shown in OpenDuct under **Settings → App sign-ins** (`https://<your studio>/oauth/callback`).
-4. Copy its **Client ID** and **Client secret** into **Settings → App sign-ins → Google Slides**. One OAuth client
-   serves every Google app of this installation.
+   authorised redirect URI shown in the credential's form in OpenDuct (`https://<your studio>/oauth/callback`).
+4. Copy its **Client ID** and **Client secret**: the credential's form asks for them.
 
 ## Connecting an account
 

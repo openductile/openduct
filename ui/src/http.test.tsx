@@ -178,7 +178,7 @@ describe("the HTTP step", () => {
     expect(definition.trigger).toEqual({ webhook: { credential: "" } });
     rerender(shown());
     expect(screen.queryByLabelText("Token")).toBeNull();
-    expect(screen.getByText("id-hook (jwt)")).toBeTruthy();
+    expect(screen.getByText("id-hook (Token signing key)")).toBeTruthy();
     expect(screen.queryByText("shop-db (postgres)")).toBeNull();
     fireEvent.change(screen.getByLabelText(/Credential/), { target: { value: "shop-hook" } });
     expect(definition.trigger).toEqual({ webhook: { credential: "shop-hook" } });

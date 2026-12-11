@@ -19,8 +19,8 @@ HMAC-SHA1 of the body and the webhook's token). Labels and descriptions are our 
   (<https://app.companycam.com/access-keys>); choose *Read & Write* for the actions that change things and for the
   trigger. It acts as you.
 - **Sign in with CompanyCam** (OAuth 2.0): in CompanyCam, **Integrations** → **Applications** → register an
-  application with the callback address shown under **Settings → App sign-ins**, and give its client id and secret to
-  this install. It asks for `projects:read`, `projects:write`, `photos:read`, `comments:write`, `webhooks:read`,
+  application with the callback address shown in the credential's form, and type its client id and secret into the
+  credential. It asks for `projects:read`, `projects:write`, `photos:read`, `comments:write`, `webhooks:read`,
   `webhooks:write` and `webhooks:destroy`.
 
 ## Actions

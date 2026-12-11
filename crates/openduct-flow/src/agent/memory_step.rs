@@ -15,7 +15,7 @@
 //! It names an agent step of the same workflow that has a memory, and reaches that memory as the agent does: the
 //! same store, the same key (the agent's own `key` formula, worked out in this step, unless the step gives one), the
 //! same window and the same time to forget. A turn added is kept as the agent keeps its own: whole turns, the last
-//! `window` of them. A test run reads nothing and keeps nothing; a preview reads, and shows what it would keep.
+//! `window` of them (or, looked through by meaning, of its `keep`, the message's vector with it). A test run reads nothing and keeps nothing; a preview reads, and shows what it would keep.
 
 use openduct_expr::{Env, Value};
 use serde_json::{Map, Value as Json, json};
@@ -98,6 +98,11 @@ fn collect(steps: &[Step], depth: usize, out: &mut Vec<(String, Option<MemoryDef
                 collect(otherwise, depth + 1, out);
             }
             Kind::ForEach { steps, .. } => collect(steps, depth + 1, out),
+            Kind::Parallel(_) | Kind::Repeat(_) => {
+                for held in step.kind.held() {
+                    collect(held, depth + 1, out);
+                }
+            }
             Kind::Switch { cases, otherwise } => {
                 for case in cases {
                     collect(&case.steps, depth + 1, out);
@@ -146,6 +151,11 @@ fn fill(steps: &mut [Step], depth: usize, agents: &[(String, Option<MemoryDef>)]
                 fill(otherwise, depth + 1, agents)?;
             }
             Kind::ForEach { steps, .. } => fill(steps, depth + 1, agents)?,
+            Kind::Parallel(_) | Kind::Repeat(_) => {
+                for held in step.kind.held_mut() {
+                    fill(held, depth + 1, agents)?;
+                }
+            }
             Kind::Switch { cases, otherwise } => {
                 for case in cases.iter_mut() {
                     fill(&mut case.steps, depth + 1, agents)?;
@@ -246,10 +256,23 @@ pub(crate) async fn run(
                 Ok(cut(&text, REMEMBERED))
             };
             let (message, answer) = (said(message, "message")?, said(answer, "answer")?);
+            // Looked through by meaning: the message's vector kept with it, as the agent keeps its own.
+            let meaning = match &memory.by_meaning {
+                Some(by) => super::meaning::of(effects, by, env, &message).await?,
+                None => None,
+            };
             let mut messages: Vec<Json> = turns.into_iter().flatten().collect();
-            messages.push(json!({ "role": "user", "content": message }));
+            messages.push(super::meaning::asked(&message, meaning.as_ref()));
             messages.push(json!({ "role": "assistant", "content": answer }));
-            let kept = fit(messages, memory.window);
+            let mut kept = fit(messages, memory.kept_turns());
+            // Kept as the agent keeps its own turns: masked, unless its memory says `masked: false`.
+            if memory.masked && effects.model_calls_masked() {
+                let mut masker = crate::masking::Masker::new();
+                kept = super::meaning::masked(kept, &mut masker);
+                if !masker.is_empty() {
+                    out.insert("masked".to_owned(), json!(masker.counts()));
+                }
+            }
             out.insert("added".to_owned(), json!(1));
             out.insert("count".to_owned(), json!(turns_of(kept.clone()).len()));
             Some(kept)

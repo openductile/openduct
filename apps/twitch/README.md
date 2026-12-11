@@ -14,10 +14,10 @@ descriptions are our own words.
 
 ## Signing in
 
-**Sign in with Twitch** (`twitch`), as the channel's own account. Once, the installation's admin registers an
-application in the [Twitch developer console](https://dev.twitch.tv/console/apps) (category: Application
-Integration, client type Confidential), with OpenDuct's callback address (`https://<your studio>/oauth/callback`) as
-its OAuth redirect URL, and enters its client id and secret under **Settings → App sign-ins → Twitch**. Scopes:
+**Sign in with Twitch** (`twitch`), as the channel's own account. Whoever adds the credential registers an application
+in the [Twitch developer console](https://dev.twitch.tv/console/apps) (category: Application Integration, client type
+Confidential), with the callback address shown in the credential's form (`https://<your studio>/oauth/callback`) as
+its OAuth redirect URL, and types its client id and secret into the credential. Scopes:
 `channel:read:subscriptions` (subscribers) and `user:write:chat` (chat messages). Once signed in, Twitch's validation
 answer gives the account's id and login and the client id that every request carries.
 

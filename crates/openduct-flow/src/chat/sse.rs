@@ -5,7 +5,8 @@
 //! speaks - the chat completions API's (`choices[0].delta.content`, then `data: [DONE]`) or the messages API's
 //! (`message_start`, `content_block_delta`, `message_delta`). What has been read is then given back as the answer
 //! the same request would have had without streaming, so the AI step reads it as it always does - an agent's tool
-//! calls too, put together from their pieces (`delta.tool_calls`; a `tool_use` block and its `input_json_delta`s).
+//! calls too, put together from their pieces (`delta.tool_calls`; a `tool_use` block and its `input_json_delta`s), and
+//! a model's thinking blocks (`thinking_delta`s and its `signature_delta`), which an agent gives back with its turn.
 
 use serde_json::{Value as Json, json};
 
@@ -15,6 +16,8 @@ const MAX_LINE: usize = 1024 * 1024;
 const MAX_TEXT: usize = crate::effects::MAX_ANSWER;
 /// The most tool calls kept from one answer.
 const MAX_CALLS: usize = 128;
+/// The most thinking blocks kept from one answer.
+const MAX_THINKING: usize = 64;
 
 /// A tool call as it comes in pieces: its id, its tool's name, and its arguments' JSON so far.
 #[derive(Debug, Default, Clone)]
@@ -39,10 +42,16 @@ pub(crate) struct Reader {
     finish: Option<String>,
     prompt_tokens: Option<u64>,
     completion_tokens: Option<u64>,
+    /// Of the tokens in, what the service read from its cache and what it wrote to it ([`crate::ai::cache_tokens`]).
+    cache: (u64, u64),
     pub(crate) error: Option<String>,
     calls: Vec<CallSoFar>,
     /// The bytes of the calls' arguments, all together.
     arguments: usize,
+    /// The messages API's thinking blocks as they come, by their content block: given back whole, as they came.
+    thinking: Vec<(u64, Json)>,
+    /// The bytes of the thinking blocks, all together.
+    thought: usize,
     /// How many events were read: none means the answer was not events at all.
     pub(crate) events: usize,
     /// How many bytes were read.
@@ -136,6 +145,7 @@ impl Reader {
             self.model = Some(model.clone());
         }
         if let Some(usage) = event.get("usage").filter(|u| u.is_object()) {
+            self.cache = crate::ai::cache_tokens(usage);
             self.prompt_tokens = usage
                 .get("prompt_tokens")
                 .and_then(Json::as_u64)
@@ -184,6 +194,37 @@ impl Reader {
             .map(str::to_owned)
     }
 
+    /// The usage of a `messages` answer put together: what was read afresh, and from and to the cache, apart.
+    fn messages_usage(&self) -> Json {
+        let (read, written) = self.cache;
+        let afresh = self
+            .prompt_tokens
+            .map(|p| p.saturating_sub(read.saturating_add(written)));
+        let mut usage = json!({ "input_tokens": afresh, "output_tokens": self.completion_tokens });
+        if read > 0 {
+            crate::apps::put(&mut usage, "cache_read_input_tokens", json!(read));
+        }
+        if written > 0 {
+            crate::apps::put(&mut usage, "cache_creation_input_tokens", json!(written));
+        }
+        usage
+    }
+
+    /// The usage of a chat completions answer put together, with what of its tokens in the service read from its cache.
+    fn completions_usage(&self, total: Option<u64>) -> Json {
+        let mut usage = json!({
+            "prompt_tokens": self.prompt_tokens, "completion_tokens": self.completion_tokens, "total_tokens": total,
+        });
+        if self.cache.0 > 0 {
+            crate::apps::put(
+                &mut usage,
+                "prompt_tokens_details",
+                json!({ "cached_tokens": self.cache.0 }),
+            );
+        }
+        usage
+    }
+
     fn messages_event(&mut self, event: &Json) -> Option<String> {
         match event.get("type").and_then(Json::as_str)? {
             "message_start" => {
@@ -191,11 +232,26 @@ impl Reader {
                 if let Some(model) = message.get("model").filter(|m| m.is_string()) {
                     self.model = Some(model.clone());
                 }
-                self.prompt_tokens = message.pointer("/usage/input_tokens").and_then(Json::as_u64);
+                // With what the service read from its cache and wrote to it, said beside them as the service said.
+                self.prompt_tokens = message.get("usage").and_then(crate::ai::messages_tokens_in);
+                self.cache = message
+                    .get("usage")
+                    .map(crate::ai::cache_tokens)
+                    .unwrap_or_default();
                 None
             }
             "content_block_start" => {
                 let block = event.get("content_block")?;
+                let index = event.get("index").and_then(Json::as_u64).unwrap_or(u64::MAX);
+                if matches!(
+                    block.get("type").and_then(Json::as_str),
+                    Some("thinking" | "redacted_thinking")
+                ) && self.thinking.len() < MAX_THINKING
+                {
+                    self.thought += block.to_string().len();
+                    self.thinking.push((index, block.clone()));
+                    return None;
+                }
                 if block.get("type").and_then(Json::as_str) == Some("tool_use")
                     && self.calls.len() < MAX_CALLS
                 {
@@ -234,6 +290,25 @@ impl Reader {
                         }
                         None
                     }
+                    // A thinking block's words and its signature, each added to the block they belong to.
+                    kind @ ("thinking_delta" | "signature_delta") => {
+                        let field = if kind == "thinking_delta" {
+                            "thinking"
+                        } else {
+                            "signature"
+                        };
+                        let piece = delta.get(field).and_then(Json::as_str).unwrap_or_default();
+                        let block = event.get("index").and_then(Json::as_u64).unwrap_or(u64::MAX);
+                        if self.thought + piece.len() <= MAX_TEXT
+                            && let Some((_, thinking)) = self.thinking.iter_mut().find(|(b, _)| *b == block)
+                        {
+                            let so_far = thinking.get(field).and_then(Json::as_str).unwrap_or_default();
+                            let whole = format!("{so_far}{piece}");
+                            crate::apps::put(thinking, field, Json::String(whole));
+                            self.thought += piece.len();
+                        }
+                        None
+                    }
                     _ => None,
                 }
             }
@@ -258,7 +333,9 @@ impl Reader {
         let model = self.model.clone().unwrap_or(Json::Null);
         let calling = !self.calls.is_empty();
         Some(if self.messages {
-            let mut content = Vec::with_capacity(self.calls.len() + 1);
+            let mut content = Vec::with_capacity(self.thinking.len() + self.calls.len() + 1);
+            // The model's thinking first, as the answer gave it.
+            content.extend(self.thinking.iter().map(|(_, block)| block.clone()));
             if !self.text.is_empty() || !calling {
                 content.push(json!({ "type": "text", "text": self.text }));
             }
@@ -274,7 +351,7 @@ impl Reader {
                 "type": "message", "role": "assistant", "model": model,
                 "content": content,
                 "stop_reason": self.finish.clone().unwrap_or_else(|| stop.to_owned()),
-                "usage": { "input_tokens": self.prompt_tokens, "output_tokens": self.completion_tokens },
+                "usage": self.messages_usage(),
             })
         } else {
             let total = self.prompt_tokens.zip(self.completion_tokens).map(|(p, c)| p + c);
@@ -300,10 +377,7 @@ impl Reader {
                     "message": message,
                     "finish_reason": self.finish.clone().unwrap_or_else(|| finish.to_owned()),
                 }],
-                "usage": {
-                    "prompt_tokens": self.prompt_tokens, "completion_tokens": self.completion_tokens,
-                    "total_tokens": total,
-                },
+                "usage": self.completions_usage(total),
             })
         })
     }
@@ -359,6 +433,14 @@ mod tests {
         assert_eq!(body["stop_reason"], "max_tokens");
         assert_eq!(body["usage"]["input_tokens"], 12);
         assert_eq!(body["usage"]["output_tokens"], 4);
+        // What the service read from its cache and wrote to it is read too: the answer's tokens in are all of them.
+        let mut cached = Reader::new(true);
+        cached.feed(
+            b"data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":12,\"cache_read_input_tokens\":300,\"cache_creation_input_tokens\":8}}}\n\n",
+        );
+        let usage = cached.body().unwrap()["usage"].clone();
+        assert_eq!(crate::ai::messages_tokens_in(&usage), Some(320));
+        assert_eq!(crate::ai::cache_tokens(&usage), (300, 8));
 
         let mut failed = Reader::new(true);
         failed.feed(b"event: error\ndata: {\"type\":\"error\",\"error\":{\"message\":\"overloaded\"}}\n\n");
@@ -418,6 +500,36 @@ mod tests {
             json!({ "type": "tool_use", "id": "t1", "name": "order_status", "input": { "id": "A-1" } })
         );
         assert_eq!(body["stop_reason"], "tool_use");
+    }
+
+    #[test]
+    fn a_models_thinking_comes_together_with_its_signature_and_is_not_said_in_the_chat() {
+        let events = concat!(
+            "data: {\"type\":\"message_start\",\"message\":{\"model\":\"m-2\",\"usage\":{\"input_tokens\":9}}}\n\n",
+            "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"\"}}\n\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"Look the order \"}}\n\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"up first.\"}}\n\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"EqQB\"}}\n\n",
+            "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+            "data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"redacted_thinking\",\"data\":\"opaque\"}}\n\n",
+            "data: {\"type\":\"content_block_start\",\"index\":2,\"content_block\":{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"order_status\",\"input\":{}}}\n\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":2,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{}\"}}\n\n",
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":30}}\n\n",
+        );
+        let mut reader = Reader::new(true);
+        let mut said = reader.feed(events.as_bytes());
+        said.push_str(&reader.finish());
+        assert_eq!(said, "", "the model's thinking is not the chat's to read");
+        let body = reader.body().unwrap();
+        assert_eq!(
+            body["content"][0],
+            json!({ "type": "thinking", "thinking": "Look the order up first.", "signature": "EqQB" })
+        );
+        assert_eq!(
+            body["content"][1],
+            json!({ "type": "redacted_thinking", "data": "opaque" })
+        );
+        assert_eq!(body["content"][2]["type"], "tool_use");
     }
 
     #[test]

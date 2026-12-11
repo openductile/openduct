@@ -6,6 +6,7 @@
 
 import { useContext } from "react";
 import { CredentialsContext, Text } from "./Steps";
+import { kindLook } from "./credentialLook";
 
 type Fields = Record<string, unknown>;
 
@@ -54,7 +55,7 @@ export function MemoryStoreFields({ memory, put }: { memory: Fields; put: (m: Fi
               <option value="">{usable.length ? "choose one" : "none yet: add one"}</option>
               {usable.map((c) => (
                 <option key={c.name} value={c.name}>
-                  {c.name} ({c.kind})
+                  {c.name} ({kindLook(c.kind).name})
                 </option>
               ))}
             </select>

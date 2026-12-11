@@ -22,7 +22,7 @@ openduct serve \
 Each entry of `--brokers` is `id=replication-address@client-address`: where the other brokers reach it, and where
 clients do (its `--advertise`). Clients may bootstrap from any broker; every broker's metadata names each
 partition's leader, which takes its writes and reads, and the coordinator, which takes consumer groups. The secret
-can also come from a file (`--cluster-secret-file`).
+is read only from a file (`--cluster-secret-file`), never from the environment.
 
 - **Writes** are acknowledged once most of a partition's brokers hold them on disk (two of three), whatever `acks`
   a producer asks for. A partition takes writes while most of its brokers are up; with fewer it waits, and loses
@@ -48,18 +48,20 @@ can also come from a file (`--cluster-secret-file`).
 - **Tiered storage:** `--tier-s3-bucket <bucket>` (with `--tier-s3-region`, and `--tier-s3-endpoint` for an
   S3-compatible store) keeps only the recent segments on the brokers' disks - `--tier-local-retention-mib` per
   partition, 1024 by default - and the rest in the bucket, read back when asked for. Give the brokers an IAM role
-  that may get, put and delete objects under the prefix. See [storage](storage.md#tiered-storage---tier-s3-bucket).
+  that may get, put and delete objects under the prefix, or key files (`--tier-s3-access-key-file`,
+  `--tier-s3-secret-key-file`); `--tier-s3-create-bucket` and `--tier-prefix` are there for a store of your own. See
+  [storage](storage.md#tiered-storage---tier-s3-bucket).
 - **Security:** TLS on the client port, sign-in and access rules are required beyond the loopback address; see
   [security](security.md).
 - **Upgrades:** one broker at a time, clients running throughout; see [upgrades](upgrades.md).
 - **Leaders go home:** after a broker comes back, each partition it led first is handed back to it once it has
-  caught up, so the load spreads again by itself.
+  caught up, two minutes after it went (`--hand-back-after-secs`, 120), so the load spreads again by itself.
 - **TLS between brokers:** give each broker a certificate signed by the cluster's own authority, naming the host of
   its replication address, and usable as both server and client (`--replication-tls-cert`, `--replication-tls-key`,
   `--replication-tls-ca`, or `OPENDUCT_REPLICATION_TLS_*`). Every connection between brokers is then TLS 1.3, and a
   broker accepts another only if the same authority signed its certificate. Without TLS everything between
   brokers, the secret too, travels as written: keep the replication port (`--replication-listen`, 9093 here) on a
-  private network then. Clients' connections (the Kafka port) are not TLS yet.
+  private network then. Clients' connections take TLS with `--tls-cert` ([security](security.md#tls-on-the-client-port)).
 
 ### The studio and workflows in a cluster
 
@@ -73,6 +75,7 @@ openduct start \
   --listen 0.0.0.0:9092 --advertise 10.0.1.11:9092 \
   --replication-listen 10.0.1.11:9093 \
   --studio-listen 0.0.0.0:5480 --studio-host flows.example.com --studio-secure-cookies \
+  --studio-url https://flows.example.com \
   --data-dir /var/lib/openduct \
   --brokers 1=10.0.1.11:9093@10.0.1.11:9092,2=10.0.1.12:9093@10.0.1.12:9092,3=10.0.1.13:9093@10.0.1.13:9092
 ```
@@ -88,7 +91,8 @@ openduct start \
   keys when it joins (its `studio/` key files), so the credentials it sealed still open.
 - **Runs spread over the nodes:** each workflow is read by every node as one consumer group, so its events run on
   whichever node reads them, and a node lost hands its share to the others (once its session in the group runs out,
-  30 seconds). An event is run at least once: a run cut short by a lost node runs again on another.
+  30 seconds). An event is run at least once: a run cut short by a lost node runs again on another - from the step
+  that was going, the steps that had ended taken from the run's journal ([a run cut short](studio/runs.md#a-run-cut-short-and-run-again)).
 - **Schedules run once:** every node queues each scheduled time, to the same partition and naming the time; the
   one node reading that partition claims each time (commits past it) before it runs it, so each time runs once -
   also when that node is lost and another takes the partition over. A schedule goes on while any node is up. A

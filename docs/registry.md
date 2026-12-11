@@ -152,8 +152,8 @@ A subject does not change from one kind of schema to another under a level that 
 - A Protobuf schema may come as the text of its `.proto` file (Confluent's console producer sends that) or as the file's
   descriptor in base64 (the Python serializer sends that). The registry reads both, and keeps and gives back the
   text.
-- Confluent's console producers expect a topic to appear the first time it is written to. OpenDuct makes topics
-  when asked to; start the broker with `--auto-create-topics` for Kafka's behaviour.
+- Confluent's console producers expect a topic to appear the first time it is written to. OpenDuct makes it
+  unless the broker runs with `--auto-create-topics false` or with access rules.
 
 ## References
 

@@ -16,3 +16,13 @@ cargo run --release -p openduct -- serve --memory
 [ci](ci) holds ready-made CI for workflows kept in a repository - GitHub Actions and GitLab CI that check and test
 them on every change, push them to a test workspace after a merge and promote them to production - and two workflow
 files to start from ([CI/CD for workflows](../docs/cicd.md)).
+
+[cases](cases) holds a workflow with a goal and kept cases, and a changed version of it to compare
+([kept cases](../docs/studio/cases.md)):
+
+```sh
+openduct workflow test examples/cases/month-end.yaml --cases
+openduct workflow compare examples/cases/month-end.yaml examples/cases/month-end-counts-part-paid.yaml --cases examples/cases/month-end.cases
+openduct workflow compare-models examples/cases/sort-a-message.yaml --cases --models small-1,large-1
+openduct workflow test examples/cases/shop-assistant.yaml --cases    # an AI agent on recorded turns: no model asked
+```

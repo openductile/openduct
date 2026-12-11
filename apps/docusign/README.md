@@ -13,8 +13,8 @@ its event triggers and HMAC validation. Labels and descriptions are our own word
 ## Signing in
 
 - **Sign in with DocuSign** (`docusign`), or **a developer account** (`docusign_developer`, account-d.docusign.com).
-  Once, the installation's admin makes an app (an integration key) in DocuSign's **Apps and Keys** page, with a
-  secret key and OpenDuct's callback address as its redirect URI, and enters them under *Settings → App sign-ins*.
+  Whoever adds the credential makes an app (an integration key) in DocuSign's **Apps and Keys** page, with a secret
+  key and the callback address shown in the credential's form as its redirect URI, and types them into the credential.
   Scopes: `signature` and `extended` (so the sign-in keeps renewing). Once signed in, the account's id and address
   are read from the sign-in's user info (its default account). DocuSign reviews an integration key before it may be
   used with production accounts (its "go-live"): try it on a developer account first.

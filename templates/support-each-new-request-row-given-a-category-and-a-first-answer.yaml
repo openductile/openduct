@@ -1,0 +1,39 @@
+format: 2
+name: Each new request in a sheet given a category and a first answer
+description: >-
+  Each row added to the Requests tab of a Google Sheet - a request in its first column - gets a category and a first
+  answer written into the next two columns of the same row: Billing for a refund or an invoice, Account for a password
+  or signing in, General for the rest. So a team sees at a glance what came in, and who asked has an answer ready to
+  send. Fixed rules, no model: change the words and the answers in its first steps to your own. Needs: a Google Sheets
+  credential called google_sheets, and the spreadsheet's id in the trigger and the last step.
+category: Support
+trigger:
+  # Change this to your own: the spreadsheet's id, the end of its address.
+  google_sheets: { when: new_row, credential: google_sheets, spreadsheet_id: 1SpReAdShEeTIdFromItsAddress, sheet: Requests, every: 1m }
+# What a test runs on: a row as this trigger gives it.
+sample:
+  row_number: 12
+  request: I was charged twice for invoice 4417 - can I get a refund for one of them?
+steps:
+  - name: sorted
+    set:
+      category: >-
+        {{ If(Or(Find("refund", Lower(value.request)) > 0, Find("invoice", Lower(value.request)) > 0), "Billing",
+              If(Or(Find("password", Lower(value.request)) > 0, Find("sign in", Lower(value.request)) > 0), "Account",
+              "General")) }}
+  - name: answer
+    set:
+      text: >-
+        {{ Switch(steps.sorted.category,
+             "Billing", "Thanks - billing will reply within one working day.",
+             "Account", "You can reset your password from the sign-in page.",
+             "Thanks - your request has been received, and an answer follows soon.") }}
+  - name: written
+    google_sheets:
+      action: set_rows
+      credential: google_sheets
+      # Change this to your own, as in the trigger.
+      spreadsheet_id: 1SpReAdShEeTIdFromItsAddress
+      range: "Requests!B{{ value.row_number }}:C{{ value.row_number }}"
+      rows: [["{{ steps.sorted.category }}", "{{ steps.answer.text }}"]]
+    retry: { attempts: 3, wait: 10s }

@@ -89,6 +89,24 @@ impl Keys {
         B64.decode(signature)
             .is_ok_and(|t| hmac::verify(&self.session, format!("sign|{text}").as_bytes(), &t).is_ok())
     }
+
+    /// A key of its own for `purpose`, derived from this one: what signs one thing never signs another. Every node
+    /// of a cluster derives the same.
+    pub(crate) fn derived(&self, purpose: &str) -> hmac::Key {
+        let bytes = hmac::sign(&self.session, format!("derived key|{purpose}").as_bytes());
+        hmac::Key::new(hmac::HMAC_SHA256, bytes.as_ref())
+    }
+
+    /// A name for this installation when it is given none: sixteen hex digits derived from its key, the same after a
+    /// restart and on every node of a cluster, and saying nothing of the key.
+    pub(crate) fn installation(&self) -> String {
+        hmac::sign(&self.session, b"installation name")
+            .as_ref()
+            .iter()
+            .take(8)
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    }
 }
 
 /// The 32-byte key kept as `name` in `dir` (made the first time, readable by this user only), or one for this run
@@ -243,6 +261,27 @@ mod tests {
             "a salt each"
         );
         assert!(!password_ok("anything else", "x"));
+    }
+
+    #[test]
+    fn an_installation_s_name_and_derived_keys_follow_its_key() {
+        let keys = Keys::from_key(&[7; 32]);
+        let name = keys.installation();
+        assert_eq!(name.len(), 16);
+        assert!(
+            name.bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()),
+            "{name}"
+        );
+        // The same key, the same name and keys (after a restart, on another node).
+        let again = Keys::from_key(&[7; 32]);
+        assert_eq!(again.installation(), name);
+        let tag = hmac::sign(&keys.derived("oauth state"), b"x");
+        assert!(hmac::verify(&again.derived("oauth state"), b"x", tag.as_ref()).is_ok());
+        // Another purpose, another key; another installation, another name.
+        assert!(hmac::verify(&keys.derived("something else"), b"x", tag.as_ref()).is_err());
+        assert!(hmac::verify(&keys.session, b"x", tag.as_ref()).is_err());
+        assert_ne!(Keys::from_key(&[8; 32]).installation(), name);
     }
 
     #[test]

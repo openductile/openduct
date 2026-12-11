@@ -4,7 +4,11 @@
 //! The `openduct` step: the studio's own API, from a workflow. It lists the workspace's workflows and reads one, reads
 //! a workflow's runs (or every workflow's) and its metrics - how many runs, how they ended, the AI tokens they used -
 //! starts a run, and turns a workflow on or off: a watch over what the workspace's own AI workflows spend, with a
-//! switch for one that runs away.
+//! switch for one that runs away. It lists the workspace's credentials too - each one's name, kind, the names of its
+//! fields and when it was made and last changed, never a value - so a workflow can say which keys are due a change.
+//!
+//! A test run asks the studio nothing: the step's `sample`, when it has one, is its result there, so the steps after
+//! it are tried on something shaped like a real answer.
 //!
 //! It is called with an API token of the workspace (a credential of kind `openduct`), and may do what the token may:
 //! a viewer's reads; an editor's also runs and turns workflows on and off. The studio the run is in answers it, as
@@ -33,6 +37,7 @@ pub const ACTIONS: &[&str] = &[
     "run",
     "turn_on",
     "turn_off",
+    "list_credentials",
 ];
 /// How long the studio has to answer.
 const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
@@ -47,6 +52,7 @@ const SETTINGS: &[&str] = &[
     "since",
     "limit",
     "steps",
+    "sample",
 ];
 /// The most runs `list_runs` of one workflow reads, newest first; 50 unless it says.
 pub const MAX_RUNS: u64 = 500;
@@ -73,6 +79,9 @@ pub struct OwnApi {
     pub steps: bool,
     /// list_runs of one workflow: how many of its newest runs are read (50 unless it says, at most 500).
     pub limit: Option<u64>,
+    /// What a test run gives as the step's result in place of asking the studio: any JSON, shaped like the action's
+    /// real answer.
+    pub sample: Option<Json>,
 }
 
 /// What reads a step's settings: their templates and trees, as the workflow's reader reads them.
@@ -141,8 +150,9 @@ where
                 format!("{at}.limit: how many of the workflow's newest runs are read, 1 to {MAX_RUNS}")
             })?),
         },
+        sample: crate::run::http_sample(s.get("sample"), at)?,
     };
-    let needs_workflow = !matches!(action, "list_workflows" | "list_runs");
+    let needs_workflow = !matches!(action, "list_workflows" | "list_runs" | "list_credentials");
     if needs_workflow && step.workflow.is_none() {
         return Err(format!(
             "{at}.workflow: the id of the workflow to {}",
@@ -159,6 +169,11 @@ where
             Ok(())
         }
     };
+    only(
+        "workflow",
+        step.workflow.is_some() && action == "list_credentials",
+        "a workflow's actions",
+    )?;
     only("input", step.input.is_some() && action != "run", "run")?;
     only("run", step.run.is_some() && action != "get_run", "get_run")?;
     let lists = action == "list_runs";
@@ -201,6 +216,13 @@ pub(crate) async fn run(effects: &dyn Effects, step: &OwnApi, env: &Env<'_>) -> 
         })?;
     let request = request(step, env, &token)?;
     let answer = effects.studio(request).await?;
+    // A test run's: the sample the step was given, shaped like a real answer, beside what would have been asked.
+    if let Some(sample) = &step.sample
+        && effects.samples()
+        && not_asked(&answer)
+    {
+        return Ok(Value::from_json(sample));
+    }
     let filters = Filters {
         status: rendered(step.status.as_ref(), env)?,
         since: match rendered(step.since.as_ref(), env)? {
@@ -211,6 +233,11 @@ pub(crate) async fn run(effects: &dyn Effects, step: &OwnApi, env: &Env<'_>) -> 
         steps: step.steps,
     };
     answered(step.action, answer, &filters)
+}
+
+/// Whether `answer` is a request shown and not sent (a test run's): it has no status.
+fn not_asked(answer: &Value) -> bool {
+    !matches!(answer, Value::Record(r) if r.get("status").is_some_and(|s| !matches!(s, Value::Null)))
 }
 
 /// A setting worked out, trimmed: none when empty.
@@ -244,7 +271,10 @@ fn request(step: &OwnApi, env: &Env<'_>, token: &str) -> Result<HttpRequest, Str
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
         {
-            return Err(format!("workflow: {said:?} is not a workflow's id"));
+            return Err(format!(
+                "workflow: {said:?} is not a workflow's id. A step names a workflow by its id (list_workflows gives \
+                 each one's); a workflow file may name it by its name, which a push turns into its id"
+            ));
         }
         Ok(said)
     };
@@ -254,6 +284,7 @@ fn request(step: &OwnApi, env: &Env<'_>, token: &str) -> Result<HttpRequest, Str
         "list_runs" if step.workflow.is_none() => ("GET", "/api/runs".to_owned(), None),
         "list_runs" | "get_run" => ("GET", format!("/api/workflows/{}/runs", workflow()?), None),
         "metrics" => ("GET", format!("/api/workflows/{}/metrics", workflow()?), None),
+        "list_credentials" => ("GET", "/api/credentials".to_owned(), None),
         "run" => {
             let input = match &step.input {
                 Some(t) => crate::run::tree(t, env)?.to_json(),
@@ -308,6 +339,9 @@ fn answered(action: &str, answer: Value, filters: &Filters) -> Result<Value, Str
         match action {
             "list_workflows" => {
                 stand_in.insert("workflows".to_owned(), json!([]));
+            }
+            "list_credentials" => {
+                stand_in.insert("credentials".to_owned(), json!([]));
             }
             "list_runs" => {
                 stand_in.extend([
@@ -374,7 +408,8 @@ fn answered(action: &str, answer: Value, filters: &Filters) -> Result<Value, Str
     }))
 }
 
-/// A run as the step gives it: its id, workflow, status, error, start, time taken and the AI tokens its steps used -
+/// A run as the step gives it: its id, workflow, status, error, start, time taken, the AI tokens its steps used, its
+/// goal as measured (when its workflow has one) -
 /// and its steps by name, with their results only when asked for (they hold the run's data).
 fn shown_run(run: Json, with_results: bool) -> Json {
     let steps = run
@@ -416,6 +451,13 @@ fn shown_run(run: Json, with_results: bool) -> Json {
             out.insert(key.to_owned(), v.clone());
         }
     }
+    // What the workflow is for, measured: whether this run met its goal, in numbers and one sentence - and what the
+    // run cost, where the installation has prices for its models.
+    for name in ["goal", "cost"] {
+        if let Some(given) = run.get(name).filter(|g| g.is_object()) {
+            out.insert(name.to_owned(), given.clone());
+        }
+    }
     out.insert("failed_step".to_owned(), failed.map_or(Json::Null, Json::String));
     out.insert("tokens".to_owned(), json!(tokens));
     out.insert("steps".to_owned(), Json::Array(shown_steps));
@@ -427,7 +469,7 @@ pub fn example(action: &str) -> Map<String, Json> {
     let mut m = Map::new();
     m.insert("credential".to_owned(), json!("studio"));
     m.insert("action".to_owned(), json!(action));
-    if !matches!(action, "list_workflows" | "list_runs") {
+    if !matches!(action, "list_workflows" | "list_runs" | "list_credentials") {
         m.insert("workflow".to_owned(), json!("{{ value.workflow }}"));
     }
     m

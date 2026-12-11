@@ -13,6 +13,8 @@ pub(super) fn kind_name(kind: &Kind) -> &'static str {
         Kind::Where(_) => "where",
         Kind::If { .. } => "if",
         Kind::ForEach { .. } => "for_each",
+        Kind::Parallel(_) => "parallel",
+        Kind::Repeat(_) => "repeat",
         Kind::Http(_) => "http",
         Kind::Lookup { .. } => "lookup",
         Kind::Sql { .. } => "postgres",
@@ -44,13 +46,15 @@ pub(super) fn kind_name(kind: &Kind) -> &'static str {
         Kind::Convert(_) => "convert",          // files
         Kind::FileDetails(_) => "file_details", // files
         Kind::Database(q) => q.db.name(),       // sql databases
-        Kind::Storage(s) => s.kind_name(),      // storage
-        Kind::Browser(_) => "browser",          // browser
-        Kind::Web(_) => "web",                  // web
-        Kind::Mailbox(_) => "mailbox",          // messaging
-        Kind::Shell(s) => s.kind_name(),        // command and SSH
-        Kind::Data(d) => d.kind_name(),         // data steps
-        Kind::RunData(_) => "run_data",         // a run's own data
+        Kind::Mongo(_) => "mongodb",
+        Kind::Ldap(_) => "ldap",
+        Kind::Storage(s) => s.kind_name(), // storage
+        Kind::Browser(_) => "browser",     // browser
+        Kind::Web(_) => "web",             // web
+        Kind::Mailbox(_) => "mailbox",     // messaging
+        Kind::Shell(s) => s.kind_name(),   // command and SSH
+        Kind::Data(d) => d.kind_name(),    // data steps
+        Kind::RunData(_) => "run_data",    // a run's own data
         Kind::Extra(e) => e.kind_name(),
     }
 }

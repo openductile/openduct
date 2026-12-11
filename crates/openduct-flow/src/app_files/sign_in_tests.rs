@@ -277,14 +277,14 @@ fn what_a_token_answer_says_beside_the_token_is_kept_and_read_by_later_requests(
     use serde_json::json;
     let app = AppDef::parse(CRM, "crm.yaml").unwrap();
     let sign_in = app.sign_in("crm_test").unwrap();
-    // The kept fields are the credential's, and not for a person to type.
+    // The kept fields are the credential's, and not for a person to type: only the client of their app is.
     assert!(
         sign_in
             .fields
             .iter()
             .any(|f| f.name == "api_domain" && f.optional)
     );
-    assert!(sign_in.asked.is_empty());
+    assert_eq!(sign_in.asked, ["client_id", "client_secret"]);
     let before = credential("crm_test", &[("refresh_token", "r1")]);
     let answer = |body: serde_json::Value| Value::from_json(&json!({ "status": 200, "body": body }));
     let got = oauth::tokens_of(
@@ -565,7 +565,7 @@ fn a_token_address_that_takes_json_is_sent_json() {
 }
 
 #[test]
-fn what_the_install_s_registration_holds_beside_its_client_is_read_and_kept_in_no_credential() {
+fn what_a_vendor_wants_beside_the_client_is_the_credential_s_or_an_earlier_registration_s() {
     use openduct_expr::Value;
     let text = CRM
         .replace(
@@ -579,10 +579,18 @@ fn what_the_install_s_registration_holds_beside_its_client_is_read_and_kept_in_n
         );
     let app = AppDef::parse(&text, "crm.yaml").unwrap();
     let sign_in = app.sign_in("crm_test").unwrap();
-    assert!(
-        sign_in.asked.is_empty(),
-        "not for a person to type into a credential"
+    // Asked with the client, as the credential's own.
+    assert_eq!(sign_in.asked, ["client_id", "client_secret", "developer_token"]);
+    let own = credential(
+        "crm_test",
+        &[("access_token", "at-1"), ("developer_token", "mine")],
     );
+    let reg = credential("oauth_registration", &[("developer_token", "dev-7")]);
+    assert_eq!(
+        oauth::with_registration(sign_in, &own, Some(&reg)).fields["developer_token"],
+        "mine"
+    );
+    // One connected before it was the credential's reads the installation's earlier registration.
     let connected = credential("crm_test", &[("access_token", "at-1")]);
     let reg = credential(
         "oauth_registration",
@@ -608,11 +616,11 @@ fn what_the_install_s_registration_holds_beside_its_client_is_read_and_kept_in_n
         r.headers
             .contains(&("developer-token".to_owned(), "dev-7".to_owned()))
     );
-    // An install that has not given one sends none.
+    // Neither: none is sent.
     let bare = oauth::with_registration(sign_in, &connected, None);
     let r = super::request(&app, deals, &bare, &Value::Null, &Value::Null).unwrap();
     assert!(!r.headers.iter().any(|(k, _)| k == "developer-token"));
-    // Its name is a new one, and only a sign-in through the install's registration has such fields.
+    // Its name is a new one: not the client's, nor the token's.
     let wrong = |from: &str, to: &str| AppDef::parse(&text.replace(from, to), "crm.yaml").unwrap_err();
     assert!(wrong("name: developer_token", "name: client_secret").contains("oauth2.registration"));
     assert!(wrong("name: developer_token", "name: access_token").contains("oauth2.registration"));

@@ -2,16 +2,15 @@
 
 Documents in [Google Docs](https://docs.google.com): made, read, added to, and filled in.
 
-## Registering this installation with Google (once, by its admin)
+## Your OAuth client at Google (made by whoever adds the credential)
 
 1. In the [Google Cloud console](https://console.cloud.google.com), make (or pick) a project and turn on the
    **Google Docs API**.
 2. **APIs & Services → OAuth consent screen**: set it up, with the scope
    `https://www.googleapis.com/auth/documents`.
 3. **APIs & Services → Credentials → Create credentials → OAuth client ID**: a **Web application**, with the
-   authorised redirect URI shown in OpenDuct under **Settings → App sign-ins** (`https://<your studio>/oauth/callback`).
-4. Copy its **Client ID** and **Client secret** into **Settings → App sign-ins → Google Docs**. One OAuth client serves
-   every Google app of this installation: give it each app's scope, and the same ID and secret to each.
+   authorised redirect URI shown in the credential's form in OpenDuct (`https://<your studio>/oauth/callback`).
+4. Copy its **Client ID** and **Client secret**: the credential's form asks for them.
 
 ## Connecting an account
 

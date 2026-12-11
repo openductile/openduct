@@ -15,11 +15,12 @@ the step's values as the query's variables.
   (`read,write`). Linear's access tokens last a day and are renewed from the refresh token, which Linear replaces each
   time.
 
-### Registering this installation with Linear (once, by its admin, for Sign in with Linear)
+### Your app at Linear (made by whoever adds the credential, for Sign in with Linear)
 
 1. In Linear, make a new OAuth2 application (<https://linear.app/settings/api/applications/new>), with the callback
-   URL shown in OpenDuct under **Settings → App sign-ins** (`https://<your studio>/oauth/callback`).
-2. Copy its **Client ID** and **Client secret** into **Settings → App sign-ins → Linear**.
+   URL shown in the credential's form in OpenDuct (`https://<your studio>/oauth/callback`).
+2. In OpenDuct, add a Linear credential with **Sign in with Linear**, type its **Client ID** and **Client secret**,
+   and **Connect**.
 
 ## Actions
 

@@ -161,18 +161,18 @@ impl Language for Cel {
 
     fn compile(&self, source: &str) -> Result<Compiled, String> {
         guard::check(source)?;
-        compile_cel(source, source)
+        compile_cel(source, source, false)
     }
 }
 
 /// Compiles a formula: read as one, and worked out as the CEL it is written into.
 pub(crate) fn formula(source: &str) -> Result<Compiled, String> {
     let written = crate::formula::to_cel::translate(source).map_err(|e| e.to_string())?;
-    compile_cel(source, &written)
+    compile_cel(source, &written, true)
 }
 
 /// Compiles `written` (CEL), to be shown as `source`: the expression as the person wrote it.
-fn compile_cel(source: &str, written: &str) -> Result<Compiled, String> {
+fn compile_cel(source: &str, written: &str, formula: bool) -> Result<Compiled, String> {
     {
         let mut expr = environment()
             .parser()
@@ -205,6 +205,7 @@ fn compile_cel(source: &str, written: &str) -> Result<Compiled, String> {
             expr,
             variables,
             row_fields: fallback,
+            formula,
         }))
     }
 }
@@ -219,6 +220,9 @@ struct CelExpression {
     /// Names read only where a formula's rule reads a row's field by its name, as that field when the row has one
     /// (`f` in `With({ f: 1 }, f + 1)`): not names of the message, so not among those it says it reads.
     row_fields: Vec<String>,
+    /// Whether it was written as a formula: a formula's records keep their fields in the order they arrived or were
+    /// written in.
+    formula: bool,
 }
 
 /// The names `node` reads: `direct` where it reads them, `fallback` where it reads one only when a formula's row has
@@ -285,9 +289,16 @@ impl Expression for CelExpression {
     }
 
     fn evaluate(&self, env: &Message<'_>) -> Result<Value, String> {
+        convert::in_order(self.formula, || self.work_out(env))
+    }
+}
+
+impl CelExpression {
+    fn work_out(&self, env: &Message<'_>) -> Result<Value, String> {
         let mut ctx = root().new_inner_scope();
         for (name, null_if_absent) in &self.variables {
             match env.lookup(name) {
+                // In a formula, what the message holds is read with its fields in the order they arrived in.
                 Some(v) => ctx.add_variable_from_value(name.as_str(), convert::to_cel(v)),
                 None if *null_if_absent => ctx.add_variable_from_value(name.as_str(), cel::Value::Null),
                 None => {}

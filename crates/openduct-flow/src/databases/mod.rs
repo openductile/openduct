@@ -28,6 +28,7 @@
 
 pub(crate) mod check;
 mod live;
+pub mod mongo;
 mod named;
 pub mod trigger;
 

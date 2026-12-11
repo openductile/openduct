@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! What workflows measure across this process, in the Prometheus text format: runs by how they ended and how long
-//! they took, and AI calls with the tokens they used. Totals only - no workspace, workflow or model is named, so
+//! they took, how the goals of those with one came out, and AI calls with the tokens they used. Totals only - no workspace, workflow or model is named, so
 //! metrics never tell one workspace about another. A workflow's own figures are in the studio.
 //!
 //! Only real runs count (the runner's); a test or preview does not. An AI call counts wherever it is made, preview
@@ -20,6 +20,9 @@ static RUNS_SKIPPED: AtomicU64 = AtomicU64::new(0);
 static RUNS_FAILED: AtomicU64 = AtomicU64::new(0);
 static RUN_MICROS: AtomicU64 = AtomicU64::new(0);
 static RUN_BUCKETS: [AtomicU64; BUCKETS.len()] = [const { AtomicU64::new(0) }; BUCKETS.len()];
+static GOALS_MET: AtomicU64 = AtomicU64::new(0);
+static GOALS_MISSED: AtomicU64 = AtomicU64::new(0);
+static GOALS_NOT_MEASURED: AtomicU64 = AtomicU64::new(0);
 static AI_CALLS: AtomicU64 = AtomicU64::new(0);
 static AI_PROMPT_TOKENS: AtomicU64 = AtomicU64::new(0);
 static AI_COMPLETION_TOKENS: AtomicU64 = AtomicU64::new(0);
@@ -52,6 +55,17 @@ pub(crate) fn run(ended: Ended, took: Duration) {
     {
         bucket.fetch_add(1, Ordering::Relaxed);
     }
+}
+
+/// A real run of a workflow with a goal ended well, its goal measured.
+pub(crate) fn goal(status: crate::runs::goal::Status) {
+    use crate::runs::goal::Status;
+    match status {
+        Status::Met => &GOALS_MET,
+        Status::Missed => &GOALS_MISSED,
+        Status::NotMeasured => &GOALS_NOT_MEASURED,
+    }
+    .fetch_add(1, Ordering::Relaxed);
 }
 
 /// An AI call answered, with the tokens the model reported (none when it reported none).
@@ -106,6 +120,22 @@ pub fn prometheus() -> String {
     let sum = RUN_MICROS.load(Ordering::Relaxed) as f64 / 1e6;
     let _ = writeln!(out, "openduct_workflow_run_duration_seconds_sum {sum}");
     let _ = writeln!(out, "openduct_workflow_run_duration_seconds_count {total}");
+    let _ = writeln!(
+        out,
+        "# HELP openduct_workflow_goals_total Runs of workflows with a goal that ended well, by how the goal came out."
+    );
+    let _ = writeln!(out, "# TYPE openduct_workflow_goals_total counter");
+    for (result, count) in [
+        ("met", &GOALS_MET),
+        ("missed", &GOALS_MISSED),
+        ("not_measured", &GOALS_NOT_MEASURED),
+    ] {
+        let _ = writeln!(
+            out,
+            "openduct_workflow_goals_total{{result=\"{result}\"}} {}",
+            count.load(Ordering::Relaxed)
+        );
+    }
     let _ = writeln!(out, "# HELP openduct_ai_calls_total AI model calls answered.");
     let _ = writeln!(out, "# TYPE openduct_ai_calls_total counter");
     let _ = writeln!(
@@ -141,6 +171,7 @@ mod tests {
         let before = prometheus();
         run(Ended::Failed, Duration::from_millis(30));
         ai_call(Some(12), Some(5));
+        goal(crate::runs::goal::Status::Missed);
         let after = prometheus();
         let value = |text: &str, line: &str| -> u64 {
             text.lines()
@@ -152,6 +183,8 @@ mod tests {
         };
         let failed = "openduct_workflow_runs_total{outcome=\"failed\"}";
         assert_eq!(value(&after, failed), value(&before, failed) + 1);
+        let missed = "openduct_workflow_goals_total{result=\"missed\"}";
+        assert_eq!(value(&after, missed), value(&before, missed) + 1);
         let prompt = "openduct_ai_tokens_total{kind=\"prompt\"}";
         assert_eq!(value(&after, prompt), value(&before, prompt) + 12);
         assert!(after.contains("openduct_workflow_run_duration_seconds_bucket{le=\"+Inf\"}"));

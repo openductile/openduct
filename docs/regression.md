@@ -1,7 +1,7 @@
 # Test results
 
 What CI runs on every pull request, what is run before a release, the broker's test suites one by one with what each
-covers, and what has been measured.
+covers, and what has been measured. Throughput and latency are measured by `cargo xtask bench` ([benchmarks](benchmarks.md)).
 
 ## What runs, and when
 

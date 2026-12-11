@@ -15,11 +15,16 @@ use crate::model::{Kind, Step, Trigger, Workflow};
 /// What in `workflow` keeps values between its runs, in words (`step "count": the workflow's state`); none when
 /// nothing does.
 pub fn what_keeps(workflow: &Workflow) -> Option<String> {
-    if let Trigger::Failed { workflow: other } = &workflow.trigger {
+    if let Trigger::Failed { workflow: other, .. } = &workflow.trigger {
         return Some(format!(
             "its trigger: the failures workflow {other:?} sets aside (send them with on_failure in that workflow \
              instead)"
         ));
+    }
+    if workflow.runs.budget.as_ref().is_some_and(|b| b.per_day.is_some()) {
+        return Some(
+            "budget.per_day: what its runs' models cost each day, kept to hold them to it".to_owned(),
+        );
     }
     let mut found = None;
     crate::tables::wanted::walk(&workflow.steps, 0, &mut |step| {
@@ -111,6 +116,23 @@ mod tests {
             let w = workflow(steps.clone());
             assert_eq!(what_keeps(&w).as_deref(), Some(said), "{steps}");
         }
+    }
+
+    #[test]
+    fn a_budget_per_day_keeps_the_day_s_spend_and_a_budget_per_run_keeps_nothing() {
+        let steps = json!([{ "name": "shape", "set": { "id": "{{ value.id }}" } }]);
+        let with = |budget: Json| {
+            Workflow::from_json(
+                &json!({ "name": "Kept", "trigger": "manual", "budget": budget, "steps": steps }),
+                None,
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            what_keeps(&with(json!({ "per_run": 1, "per_day": 10 }))).as_deref(),
+            Some("budget.per_day: what its runs' models cost each day, kept to hold them to it")
+        );
+        assert_eq!(what_keeps(&with(json!({ "per_run": 1 }))), None);
     }
 
     #[test]

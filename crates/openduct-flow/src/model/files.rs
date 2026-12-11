@@ -58,7 +58,7 @@ fn media_type(s: &Map<String, Json>, at: &str) -> Result<Option<String>, String>
 }
 
 /// The formats a file is written in.
-const WRITTEN: &str = "csv, json, xlsx, xls, ods, text, html, rtf, ics or base64";
+const WRITTEN: &str = "csv, json, xlsx, xls, ods, text, html, pdf, rtf, ics or base64";
 
 impl Reader {
     pub(super) fn file_step(&self, kind: &str, body: &Json, at: &str) -> Result<Kind, String> {
@@ -140,12 +140,14 @@ impl Reader {
         )?;
         let format = text(s.get("format")).ok_or_else(|| format!("{at}.format: {WRITTEN}"))?;
         let format = Format::parse(format)
-            .filter(|f| !matches!(f, Format::Pdf | Format::Docx))
+            .filter(|f| *f != Format::Docx)
             .ok_or_else(|| format!("{at}.format: {WRITTEN} - not {format:?}"))?;
         let wanted: &[&str] = match format {
             Format::Csv | Format::Xlsx | Format::Xls | Format::Ods | Format::Ics => &["rows"],
             Format::Json => &["data", "rows"],
             Format::Text | Format::Html | Format::Rtf => &["text"],
+            // A document from text, or a table from rows.
+            Format::Pdf => &["text", "rows"],
             _ => &["base64"],
         };
         let given: Vec<&str> = ["rows", "data", "text", "base64"]

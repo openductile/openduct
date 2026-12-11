@@ -7,6 +7,7 @@
 import { Fragment, useEffect, useMemo, useState, type ReactNode } from "react";
 import { api, type LogLine, type WorkspaceRun } from "./api";
 import { RunData, RunView } from "./Editor";
+import { GoalLine } from "./Goal";
 import { statusWords } from "./HoldNotice";
 
 // forms-and-resume: "waiting"
@@ -96,6 +97,22 @@ export function Runs(props: { onOpen: (id: string) => void }) {
           value={query}
           onChange={(e) => setQuery(e.target.value)}
         />
+        {shown.length > PAGE && (
+          <nav className="pager" aria-label="Pages">
+            <span className="hint">
+              {at * PAGE + 1}-{Math.min(shown.length, at * PAGE + PAGE)} of {shown.length}
+            </span>
+            <button className="quiet" disabled={at === 0} onClick={() => setPage(at - 1)} aria-label="Newer runs">
+              ‹ Newer
+            </button>
+            <span className="pager-at">
+              {at + 1} / {pages}
+            </span>
+            <button className="quiet" disabled={at >= pages - 1} onClick={() => setPage(at + 1)} aria-label="Older runs">
+              Older
+            </button>
+          </nav>
+        )}
       </div>
       {trouble && <p className="error banner">{trouble}</p>}
       {runs === null && !trouble && <p className="hint empty-note">Reading the runs…</p>}
@@ -139,14 +156,14 @@ export function Runs(props: { onOpen: (id: string) => void }) {
                     </td>
                     <td className="num muted">{r.ms} ms</td>
                     <td className={r.error ? "error-text one-line" : "muted one-line"}>
-                      {r.error ?? `${r.steps.length} step${r.steps.length === 1 ? "" : "s"}`}
+                      {r.error ?? (r.goal ? <GoalLine goal={r.goal} /> : `${r.steps.length} step${r.steps.length === 1 ? "" : "s"}`)}
                       {r.data && <RunData data={r.data} />}
                     </td>
                   </tr>
                   {open === key && (
                     <tr className="detail">
                       <td colSpan={6}>
-                        <RunView run={r} />
+                        <RunView run={r} workflow={r.workflow.id} />
                       </td>
                     </tr>
                   )}
@@ -155,22 +172,6 @@ export function Runs(props: { onOpen: (id: string) => void }) {
             })}
           </tbody>
         </table>
-      )}
-      {shown.length > PAGE && (
-        <nav className="pager" aria-label="Pages">
-          <span className="hint">
-            {at * PAGE + 1}-{Math.min(shown.length, at * PAGE + PAGE)} of {shown.length}
-          </span>
-          <button className="quiet" disabled={at === 0} onClick={() => setPage(at - 1)} aria-label="Newer runs">
-            ‹ Newer
-          </button>
-          <span className="pager-at">
-            {at + 1} / {pages}
-          </span>
-          <button className="quiet" disabled={at >= pages - 1} onClick={() => setPage(at + 1)} aria-label="Older runs">
-            Older ›
-          </button>
-        </nav>
       )}
       {runs && runs.length > 0 && shown.length === 0 && <p className="hint empty-note">No run matches.</p>}
     </main>
@@ -266,10 +267,34 @@ export function Logs() {
           <span className="dot" aria-hidden="true" />
           Follow
         </label>
+        {(at > 0 || older) && (
+          <nav className="pager" aria-label="Pages">
+            <span className="hint" title={lines.length > 0 ? `${time(lines[0])} back to ${time(oldest)}` : undefined}>
+              Page {at + 1}
+            </span>
+            <button className="quiet" disabled={at === 0} onClick={() => setCursors([""])} aria-label="Newest lines" title="Newest">
+              «
+            </button>
+            <button className="quiet" disabled={at === 0} onClick={() => setCursors(cursors.slice(0, -1))} aria-label="Newer lines">
+              ‹ Newer
+            </button>
+            <button className="quiet" disabled={!older || !oldest} onClick={() => oldest && setCursors([...cursors, oldest.at])} aria-label="Older lines">
+              Older
+            </button>
+          </nav>
+        )}
       </div>
       {trouble && <p className="error banner">{trouble}</p>}
       {where && !where.kept && <p className="hint empty-note">{where.why}</p>}
       <div className="log-view" role="log" aria-label="Log">
+        {lines.length > 0 && (
+          <div className="log-head" aria-hidden="true">
+            <span>When</span>
+            <span>Level</span>
+            <span>From</span>
+            <span>What happened</span>
+          </div>
+        )}
         {lines.map((l, i) => (
           <div
             key={`${l.at}-${i}`}
@@ -303,22 +328,6 @@ export function Logs() {
         ))}
         {where?.kept && lines.length === 0 && <p className="hint log-empty">Nothing in the log matches.</p>}
       </div>
-      {(at > 0 || older) && (
-        <nav className="pager" aria-label="Pages">
-          <span className="hint">
-            {lines.length > 0 ? `${time(lines[0])} back to ${time(oldest)}` : ""} · page {at + 1}
-          </span>
-          <button className="quiet" disabled={at === 0} onClick={() => setCursors([""])} aria-label="Newest lines" title="Newest">
-            «
-          </button>
-          <button className="quiet" disabled={at === 0} onClick={() => setCursors(cursors.slice(0, -1))} aria-label="Newer lines">
-            ‹ Newer
-          </button>
-          <button className="quiet" disabled={!older || !oldest} onClick={() => oldest && setCursors([...cursors, oldest.at])} aria-label="Older lines">
-            Older ›
-          </button>
-        </nav>
-      )}
     </main>
   );
 }

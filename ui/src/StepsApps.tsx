@@ -4,7 +4,7 @@
 // Steps of apps defined by files (apps/<id>/app.yaml): each app's step and form are made from its definition - its
 // actions and their inputs - so a new app needs nothing here.
 
-import type { AppInfo, Step } from "./api";
+import type { AppAction, AppInfo, Step } from "./api";
 import { Area, CredentialPicker, JsonField, Text } from "./Steps";
 
 /** The apps this page makes forms for from their definitions. */
@@ -67,6 +67,7 @@ export function AppBody(props: { app: AppInfo; fields: Record<string, unknown>; 
         )}
       </div>
       {action?.description && <p className="hint">{action.description}</p>}
+      <ActionHelp app={app} action={action} />
       {action?.inputs.map((input) => {
         const label = `${input.label}${input.required ? "" : " (optional)"}`;
         const value = fields[input.name];
@@ -80,5 +81,32 @@ export function AppBody(props: { app: AppInfo; fields: Record<string, unknown>; 
         return <Text key={input.name} label={label} value={String(value ?? "")} onChange={set} placeholder={input.description || undefined} wide />;
       })}
     </>
+  );
+}
+
+/** What the action is, past its description: whether it reads or writes, what it gives back, and the app's own
+ * documentation. */
+function ActionHelp({ app, action }: { app: AppInfo; action: AppAction | undefined }) {
+  if (!action) return null;
+  return (
+    <p className="action-help">
+      <span>{action.write ? "Writes: a preview does not send it" : action.list ? "Reads a list" : "Reads"}</span>
+      {action.output && action.output.length > 0 && (
+        <span>
+          Gives back{action.list ? ", for each record" : ""}:{" "}
+          {action.output.map((o, i) => (
+            <span key={o.name}>
+              {i > 0 && ", "}
+              <code title={o.kind}>{o.name}</code>
+            </span>
+          ))}
+        </span>
+      )}
+      {app.docs && /^https?:\/\//.test(app.docs) && (
+        <a href={app.docs} target="_blank" rel="noreferrer noopener">
+          {app.name}'s documentation
+        </a>
+      )}
+    </p>
   );
 }

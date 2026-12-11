@@ -7,7 +7,7 @@ Made by `openduct app from-openapi` from Affinity's API description (API v2, ver
 ## Signing in
 
 - **An API key** (`affinity`): in Affinity, **Settings → Manage Apps** (you need the permission to generate an API key); it is sent as `Authorization: Bearer`.
-- **Sign in with Affinity** (`affinity_oauth`): a sign-in at Affinity (OAuth 2.0, scopes `api` and `offline_access`). Once for the installation, its admin registers an OAuth app with Affinity as its reference's *OAuth Apps* page says (<https://developer.affinity.co/pages/external-api-v2/oauth-apps>), gives it the callback address shown under **Settings → App sign-ins**, and enters the client id and secret there. Each workspace then connects its own Affinity account under Credentials.
+- **Sign in with Affinity** (`affinity_oauth`): a sign-in at Affinity (OAuth 2.0, scopes `api` and `offline_access`). Whoever adds the credential registers an OAuth app with Affinity as its reference's *OAuth Apps* page says (<https://developer.affinity.co/pages/external-api-v2/oauth-apps>), gives it the callback address shown in the credential's form, types the app's client id and secret into the credential, and presses **Connect**.
 
 ## Good to know
 

@@ -196,6 +196,8 @@ async fn runs_are_kept_by_status_and_time_with_their_tokens_and_without_their_da
         { "run": "r3", "status": "failed", "error": "429", "at": 3000, "ms": 40, "event": { "email": "a@example.com" },
           "steps": [{ "name": "ask", "kind": "ai", "ms": 30, "error": "429", "result": { "usage": { "prompt_tokens": 100, "completion_tokens": 20 }, "text": "secret" } }] },
         { "run": "r2", "status": "done", "error": null, "at": 2000, "ms": 50,
+          "goal": { "status": "met", "value": 412, "of": 415, "says": "412 of 415 (99.3%) - target at least 95%: met" },
+          "cost": { "amount": 0.0006, "currency": "USD", "says": "about 0.06 cents (prices set 2026-12-06)" },
           "steps": [{ "name": "ask", "kind": "ai", "ms": 40, "error": null, "result": { "usage": { "prompt_tokens": 300, "completion_tokens": 80 }, "text": "x" } }] },
         { "run": "r1", "status": "failed", "error": "boom", "at": 1000, "ms": 10, "steps": [] },
     ]});
@@ -226,6 +228,10 @@ async fn runs_are_kept_by_status_and_time_with_their_tokens_and_without_their_da
     );
     let one: Json = serde_json::from_str(&record.steps[1].result.to_json()).unwrap();
     assert_eq!(one["tokens"], 380);
+    assert_eq!(one["goal"]["status"], "met", "a run says whether it met its goal");
+    assert_eq!(one["goal"]["value"], 412);
+    assert_eq!(one["cost"]["says"], "about 0.06 cents (prices set 2026-12-06)");
+    assert!(r3.get("goal").is_none(), "a run that failed has none");
     assert_eq!(
         one["steps"][0]["result"]["text"], "x",
         "with steps: true, their results"
@@ -286,6 +292,22 @@ async fn every_workflows_runs_a_refusal_and_another_kind_of_credential() {
 }
 
 #[tokio::test]
+async fn a_workflow_named_by_its_name_fails_saying_how_one_is_named_and_asks_nothing() {
+    let w = workflow("  - openduct: { credential: studio, action: run, workflow: Notify team }\n").unwrap();
+    let studio = Studio::answering(Vec::new());
+    let record = crate::run::run(&w, &event(json!({})), &studio).await;
+    let Outcome::Failed { error, .. } = &record.outcome else {
+        panic!("{:?}", record.outcome);
+    };
+    assert_eq!(
+        error,
+        "workflow: \"Notify team\" is not a workflow's id. A step names a workflow by its id (list_workflows gives \
+         each one's); a workflow file may name it by its name, which a push turns into its id"
+    );
+    assert!(studio.asked.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn a_test_run_shows_what_it_would_ask_and_asks_nothing() {
     let w = workflow("  - openduct: { credential: studio, action: turn_off, workflow: w1 }\n").unwrap();
     let record = crate::run::run(&w, &event(json!({})), &DryRun::default()).await;
@@ -305,4 +327,65 @@ async fn a_test_run_shows_what_it_would_ask_and_asks_nothing() {
     assert_eq!(record.outcome, Outcome::Done, "{:?}", record.steps);
     assert_eq!(record.steps[1].result.to_json(), r#"{"n":0,"none":[]}"#);
     assert!(record.steps[0].result.to_json().contains("not sent"));
+}
+
+#[tokio::test]
+async fn the_credentials_are_listed_by_name_and_a_test_run_gives_the_steps_sample() {
+    let studio = Studio::answering(vec![ok(json!({ "credentials": [
+        { "name": "slack", "kind": "slack", "fields": ["token"], "created": 1_768_212_000, "changed": 1_772_460_000, "updated": 1_796_626_800 },
+    ]}))]);
+    let w =
+        workflow("  - name: keys\n    openduct: { credential: studio, action: list_credentials }\n").unwrap();
+    let record = crate::run::run(&w, &event(json!({})), &studio).await;
+    assert_eq!(record.outcome, Outcome::Done, "{:?}", record.steps);
+    {
+        let asked = studio.asked.lock().unwrap();
+        assert_eq!(
+            (asked[0].method.as_str(), asked[0].url.as_str(), asked[0].read),
+            ("GET", "/api/credentials", true)
+        );
+    }
+    let keys: Json = serde_json::from_str(&record.steps[0].result.to_json()).unwrap();
+    assert_eq!(keys["credentials"][0]["changed"], 1_772_460_000);
+    assert!(
+        workflow("  - openduct: { credential: studio, action: list_credentials, workflow: w1 }\n")
+            .unwrap_err()
+            .contains("only for a workflow's actions")
+    );
+
+    // A test run: an empty list with no sample; the sample, as the step's result, with one - and nothing asked.
+    let record = crate::run::run(&w, &event(json!({})), &DryRun::default()).await;
+    let none: Json = serde_json::from_str(&record.steps[0].result.to_json()).unwrap();
+    assert_eq!(none["credentials"], json!([]));
+    let w = workflow(concat!(
+        "  - name: keys\n    openduct:\n      credential: studio\n      action: list_credentials\n",
+        "      sample: { credentials: [{ name: crm, kind: hubspot, changed: 5 }] }\n",
+        "  - name: one\n    openduct: { credential: studio, action: get_workflow, workflow: w1, sample: { id: w1, version: 4, definition: { name: 'Orders {{ not a formula here }}' } } }\n",
+        "  - name: seen\n    set: { name: '{{ First(steps.keys.credentials).name }}', version: '{{ steps.one.version }}' }\n"
+    ))
+    .unwrap();
+    let record = crate::run::run(&w, &event(json!({})), &DryRun::default()).await;
+    assert_eq!(record.outcome, Outcome::Done, "{:?}", record.steps);
+    assert_eq!(record.steps[2].result.to_json(), r#"{"name":"crm","version":4}"#);
+    assert!(
+        record.steps[1]
+            .result
+            .to_json()
+            .contains("{{ not a formula here }}"),
+        "a sample is given as written"
+    );
+
+    // A real run asks the studio, whatever sample the step holds.
+    let studio = Studio::answering(vec![ok(json!({ "credentials": [] }))]);
+    let w = workflow(
+        "  - openduct: { credential: studio, action: list_credentials, sample: { credentials: [{ name: crm }] } }\n",
+    )
+    .unwrap();
+    let record = crate::run::run(&w, &event(json!({})), &studio).await;
+    assert_eq!(record.steps[0].result.to_json(), r#"{"credentials":[]}"#);
+    let big = format!(
+        "  - openduct: {{ credential: studio, action: list_workflows, sample: {{ x: \"{}\" }} }}\n",
+        "a".repeat(70 * 1024)
+    );
+    assert!(workflow(&big).unwrap_err().contains("sample"));
 }

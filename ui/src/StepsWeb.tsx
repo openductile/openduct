@@ -164,7 +164,7 @@ function FieldsEditor(props: { value: Fields; onChange: (v: Fields) => void }) {
             </label>
             <Check label="every one" on={s.all === true} set={(all) => put(i, name, { ...s, all })} />
             {inner && <span className="hint">and its own fields (in the workflow's file)</span>}
-            <button type="button" className="ghost" onClick={() => remove(i)} aria-label={`Remove ${name}`}>
+            <button type="button" className="ghost x-remove" onClick={() => remove(i)} aria-label={`Remove ${name}`}>
               ×
             </button>
           </div>

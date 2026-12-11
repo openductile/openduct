@@ -88,7 +88,7 @@ impl Effects for Telegram {
     }
 
     fn credential(&self, name: &str) -> Result<Credential, String> {
-        assert_eq!(name, "bot");
+        assert!(name == "bot" || name == "other bot", "{name}");
         Ok(Credential {
             kind: "telegram".to_owned(),
             fields: [("bot_token".to_owned(), "123:abc".to_owned())]
@@ -367,6 +367,121 @@ async fn a_first_poll_that_fails_is_said_once_and_the_next_still_starts_from_now
     })
     .await;
     assert_eq!(echoed(&shared, &topics).await, ["after"]);
+
+    stop.send(true).unwrap();
+    runner.await.unwrap().unwrap();
+    broker.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_trigger_changed_to_look_elsewhere_starts_from_now_and_takes_nothing_it_had_not_seen() {
+    let (broker, shared, workflow, topics) = ready().await;
+    let telegram = Arc::new(Telegram::new());
+    telegram.say(100, "waiting before the workflow was on");
+    let (stop, runner) = start(&workflow, &shared, &telegram);
+    tick(&shared, &topics, 60_000).await;
+    until("the first poll", || async {
+        seen(&shared, &topics).await.is_some()
+    })
+    .await;
+    telegram.say(101, "hello");
+    tick(&shared, &topics, 120_000).await;
+    until("a run", || async { !echoed(&shared, &topics).await.is_empty() }).await;
+    let before = seen(&shared, &topics).await.unwrap()["watching"].clone();
+    assert_eq!(
+        before.as_str().map(str::len),
+        Some(64),
+        "the record says what the trigger looked at"
+    );
+    stop.send(true).unwrap();
+    runner.await.unwrap().unwrap();
+
+    // The same workflow, now signing in as another bot: what was seen with the first is not what is seen here. A
+    // message that waits there is noted, not run - as on the day a trigger is first turned on.
+    let changed =
+        Arc::new(Workflow::parse(&BOT.replace("credential: bot", "credential: other bot")).unwrap());
+    assert_eq!(changed.id, workflow.id);
+    telegram.say(102, "waiting when the trigger was changed");
+    let (stop, runner) = start(&changed, &shared, &telegram);
+    tick(&shared, &topics, 180_000).await;
+    until("the first poll of the changed trigger", || async {
+        seen(&shared, &topics)
+            .await
+            .is_some_and(|s| s["watching"] != before)
+    })
+    .await;
+    assert_eq!(seen(&shared, &topics).await.unwrap()["cursor"], json!(103));
+    // Then what comes is run, as before.
+    telegram.say(103, "after the change");
+    tick(&shared, &topics, 240_000).await;
+    until("the run after the change", || async {
+        echoed(&shared, &topics).await.len() >= 2
+    })
+    .await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let mut ran = echoed(&shared, &topics).await;
+    ran.sort();
+    assert_eq!(ran, ["after the change", "hello"]);
+    // The changed trigger asked from the start, as a first poll does; then from after what it noted.
+    let asked = telegram.asked.lock().unwrap().clone();
+    assert_eq!(asked, ["0", "101", "0", "103"], "{asked:?}");
+
+    stop.send(true).unwrap();
+    runner.await.unwrap().unwrap();
+    broker.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_trigger_whose_credential_is_renamed_goes_on_where_it_was_and_passes_nothing_by() {
+    let (broker, shared, workflow, topics) = ready().await;
+    let telegram = Arc::new(Telegram::new());
+    let (stop, runner) = start(&workflow, &shared, &telegram);
+    tick(&shared, &topics, 60_000).await;
+    until("the first poll", || async {
+        seen(&shared, &topics).await.is_some()
+    })
+    .await;
+    telegram.say(101, "hello");
+    tick(&shared, &topics, 120_000).await;
+    until("a run", || async { !echoed(&shared, &topics).await.is_empty() }).await;
+    stop.send(true).unwrap();
+    runner.await.unwrap().unwrap();
+
+    // The same bot's credential, renamed ("other bot" is the same bot here): what was seen is kept for the new name.
+    let renamed =
+        Arc::new(Workflow::parse(&BOT.replace("credential: bot", "credential: other bot")).unwrap());
+    let held = openduct_flow::runner::hold_polls(&workflow.id).await;
+    let kept = {
+        let mut client = shared.lend().await.unwrap();
+        openduct_flow::runner::carry_seen(&mut client, &workflow.id, &workflow.trigger, &renamed.trigger)
+            .await
+    };
+    assert_eq!(kept, Ok(true));
+    drop(held);
+    // Done again, it has nothing more to do: the record already says the new name.
+    let mut client = shared.lend().await.unwrap();
+    let again =
+        openduct_flow::runner::carry_seen(&mut client, &workflow.id, &workflow.trigger, &renamed.trigger)
+            .await;
+    assert_eq!(again, Ok(false));
+    drop(client);
+
+    // A message that came in meanwhile is run: the next poll goes on from where the last one was.
+    telegram.say(102, "while it was renamed");
+    let (stop, runner) = start(&renamed, &shared, &telegram);
+    tick(&shared, &topics, 180_000).await;
+    until("the run after the rename", || async {
+        echoed(&shared, &topics).await.len() >= 2
+    })
+    .await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let mut ran = echoed(&shared, &topics).await;
+    ran.sort();
+    assert_eq!(ran, ["hello", "while it was renamed"]);
+    let asked = telegram.asked.lock().unwrap().clone();
+    // Nothing waited at first, so the first two polls asked from the start; after the rename, from after "hello" -
+    // not from the start again, as a first poll of a trigger that looks elsewhere does.
+    assert_eq!(asked, ["0", "0", "102"], "{asked:?}");
 
     stop.send(true).unwrap();
     runner.await.unwrap().unwrap();

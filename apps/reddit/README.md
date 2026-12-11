@@ -9,13 +9,13 @@ words.
 
 ## Signing in
 
-Reddit asks for its approval before an app may use its API (its Responsible Builder Policy, since November 2025): the
-installation's admin needs an approved app at <https://www.reddit.com/prefs/apps>, of the **web app** kind for a
-sign-in.
+Reddit asks for its approval before an app may use its API (its Responsible Builder Policy, since November 2025):
+whoever adds the credential needs an approved app at <https://www.reddit.com/prefs/apps>, of the **web app** kind for
+a sign-in.
 
-- **Sign in with Reddit** (a Reddit sign-in): the app's redirect URI is the callback address shown under **Settings →
-  App sign-ins** (`https://<your studio>/oauth/callback`); copy its client id (under its name) and secret there. A
-  workspace then **Connects** under Credentials. It asks for the scopes `identity`, `read`, `submit`, `edit`,
+- **Sign in with Reddit** (a Reddit sign-in): the app's redirect URI is the callback address shown in the credential's
+  form (`https://<your studio>/oauth/callback`); type its client id (under its name) and secret into the credential,
+  and press **Connect**. It asks for the scopes `identity`, `read`, `submit`, `edit`,
   `history`, `privatemessages` and `save`, and for a lasting sign-in (`duration=permanent`): Reddit's tokens last an
   hour, and are renewed.
 - **An app's id and secret** (reading only): the app's own token, with no person signed in - for reading communities,

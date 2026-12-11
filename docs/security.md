@@ -8,9 +8,9 @@ OpenDuct has two doors, and each is guarded in its own way.
   so many words to run insecurely (`OPENDUCT_ALLOW_INSECURE=true`). That setting is for a laptop, and for a broker
   whose port only its own nodes can reach: the container examples, the Helm chart and the Kubernetes manifest set
   it, and [say what that leaves open](#the-insecure-setting-in-the-chart-and-the-manifest).
-- **The studio** (the page and its API, `5480`) is HTTP with accounts, sessions and roles. It has no TLS of its own
-  and listens on this machine alone unless it is told otherwise: [the studio](#the-studio) says what it protects
-  and what must be put in front of it.
+- **The studio** (the page and its API, `5480`) is HTTP with accounts, sessions and roles - or HTTPS, with
+  `--studio-tls-cert` ([below](#the-studio-over-https)). It listens on this machine alone unless it is told
+  otherwise: [the studio](#the-studio) says what it protects and what must be put in front of it.
 
 ## The studio
 
@@ -26,19 +26,21 @@ by. By default it listens on `127.0.0.1:5480`: this machine only.
 | A token with every change (`x-openduct-csrf`), and changes taken only as JSON | another site a signed-in person has open acting for them | - |
 | The `Host` of every request must be `localhost`, the listen address or a `--studio-host` | a site that points a name of its own at this machine (DNS rebinding) | - |
 | Roles per workspace (admin, editor, viewer), and the installation's admin | a member reading or changing another workspace, or more than their role | what an editor's workflow does with the credentials of its workspace: an editor can use them, never read them |
-| Credentials sealed with AES-256-GCM under a key in the data folder, never shown again by the API | a copy of the broker's records without the key | whoever reads the data folder: the key is there |
+| Credentials sealed with AES-256-GCM under a key in the data folder - or in a file given with `--studio-key-file`, kept elsewhere; in a cluster, in a topic, sealed with a key derived from the cluster secret - never shown again by the API | a copy of the broker's records without the key | whoever reads the data folder, unless the key is given with `--studio-key-file` and kept elsewhere ([unattended setup](studio/unattended-setup.md)) |
 | A setup token for the first account, when the studio listens beyond this machine ([below](#the-first-account)) | someone else reaching a new studio first and making themselves its admin | - |
 | Answers carry a `Content-Security-Policy` (scripts from the studio itself only, no framing; a chat's page names the sites that may frame it), `X-Content-Type-Options: nosniff` and `Referrer-Policy: no-referrer` | the page framed by another site, or made to run a script from elsewhere | - |
+| Embedding: only the sites a workspace's admins name may frame the studio, its person signed in by a one-time code their server asks for with an API token; the framed session (`openduct_embed`: `Secure`, `SameSite=None`, `Partitioned`) reaches that workspace alone, at most the role given, 8 hours unless set ([embedding](studio/embedding.md)) | another site framing the studio, or a framed session reaching more than it was given | what the naming site's own server does with its token |
 
 **What it does not do**
 
-- **No TLS.** The studio speaks plain HTTP. Reached from another machine, everything - passwords, sessions,
-  credentials as they are typed, webhook bodies - crosses the network readable unless a proxy or a load balancer
-  ends TLS in front of it. Put one there, name the studio's host with `--studio-host`, and turn on
+- **TLS only if given.** Without `--studio-tls-cert` ([the studio over HTTPS](#the-studio-over-https)), the studio
+  speaks plain HTTP. Reached from another machine, everything - passwords, sessions, credentials as they are typed,
+  webhook bodies - then crosses the network readable unless a proxy or a load balancer ends TLS in front of it. Give
+  it a certificate, or put one there, name the studio's host with `--studio-host`, and turn on
   `--studio-secure-cookies`.
 - **No sign-on through an identity provider** (SAML, OIDC), no second factor, no SCIM: not yet.
-- **No limit on requests** beyond failed sign-ins and each webhook's own guards: a proxy in front is where to put
-  one.
+- **No limit on requests** beyond failed sign-ins, each webhook's own guards and each API token's requests a minute:
+  a proxy in front is where to put one.
 
 ### The first account
 
@@ -53,23 +55,29 @@ be reached by someone else first, so there the first account also needs a **setu
   `POST /api/setup`). Without it, or with another, the answer is 403 and no account is made; an address that keeps
   trying waits, as for failed sign-ins.
 - Once an account exists, setup is refused whatever is sent, and no token is made or asked for again.
+- Or make the admin as OpenDuct starts, with no first visit: `--setup-admin` with `--admin-token-file`;
+  `--no-password-sign-in` takes no passwords at all ([unattended setup](studio/unattended-setup.md)).
 - `--studio-setup-token-file <file>` (`OPENDUCT_STUDIO_SETUP_TOKEN_FILE`) gives a token of your own instead: one
   line of 16 characters or more. It is then asked for on any address - use it for a studio on `127.0.0.1` behind a
   proxy on the same machine, which is as reachable as one on `0.0.0.0` - and it is not written to the output.
 - The nodes of a cluster serve one studio, so each makes the same token, from the secret they share: whichever node
   the first visit reaches takes the one any of them wrote.
 
-**Before a studio is opened to a network:** TLS in front of it; `--studio-host` and `--studio-secure-cookies` set;
+**Before a studio is opened to a network:** TLS (its own, or in front of it); `--studio-host` and `--studio-secure-cookies` set;
 the first account made (with the setup token); and the broker's port not reachable by anyone but the nodes, or
 secured as the sections above say.
 
 ### Tokens
 
-- **A workspace's API tokens** (Settings, *API tokens*): for pipelines that push, pull and promote workflows. Each
-  has a role, an end date and, if wanted, the workflows it may touch; it is shown once and kept as a hash.
+- **A workspace's API tokens** (Settings, *API tokens*): how CI and other programs call the studio's API. Each has
+  a role (never above its maker's), an end date (90 days unless set, a year at most), if wanted the workflows or
+  the parts of the [public API](api.md) it may reach, and a number of requests a minute (120 unless set, 1,000 at
+  most); it is shown once and kept as a hash.
+- **The admin token** (`--admin-token-file`, with `--setup-admin`): acts as the installation's admin on the studio's
+  API, for a studio set up with no first visit ([unattended setup](studio/unattended-setup.md)).
 - **The installation's token** (`--installation-token-file`): lets a program of whoever runs the installation hold
-  and release runs and read usage counts ([the installation's API](studio/installation.md)). It is read from a
-  file, kept as its SHA-256, and nothing else can be done with it.
+  and release runs, and read usage and activity ([the installation's API](studio/installation.md)). It is read from
+  a file, kept as its SHA-256, and nothing else can be done with it.
 - **A webhook's own guards** are the workflow's: [webhooks](#webhooks), below.
 
 ### The insecure setting in the chart and the manifest
@@ -95,7 +103,8 @@ For anything other than a laptop or a closed network, in order:
    documents say whether it is enforced).
 3. TLS in front of the studio, `studio.hosts` set to its real name, secure cookies on (the chart's default).
 4. Make the first account with the setup token straight after the install.
-5. Keep the data volume private: the keys that open credentials and sign sessions are in it. A data folder OpenDuct
+5. Keep the data volume private: the keys that open credentials and sign sessions are in it, unless the key is
+   given with `--studio-key-file` from elsewhere. A data folder OpenDuct
    makes itself is its owner's alone (mode 0700); one that was there already is left as it is, so check an older
    one (`chmod 700`).
 
@@ -110,7 +119,28 @@ TLS 1.3 only. With `--tls-client-ca` and `--tls-client-certs optional|required`,
 certificate that authority signed; its first URI name (a workload identity such as `spiffe://example.org/hub`), or
 else its first DNS name, is the principal: `User:spiffe://example.org/hub`. The subject's common name is never used.
 
-Between brokers, replication has its own mutual TLS (`--replication-tls-*`, see [deployment](deployment.md)).
+Between brokers, replication has its own mutual TLS (`--replication-tls-*`, see [cluster](cluster.md)).
+
+## The studio over HTTPS
+
+```sh
+openduct start --studio-listen 0.0.0.0:5480 --studio-host flows.example.com \
+  --studio-tls-cert /etc/openduct/studio.pem --studio-tls-key /etc/openduct/studio.key
+```
+
+With a certificate (PEM, the studio's own first, then its chain) and its private key - or `OPENDUCT_STUDIO_TLS_CERT`
+and `OPENDUCT_STUDIO_TLS_KEY` - the studio serves HTTPS and nothing else, TLS 1.3 only:
+
+- A client that offers only TLS 1.2 is refused at the handshake. A plain HTTP request is answered `400` with "this
+  studio speaks HTTPS only", and nothing is served over it: no page, no API, no webhook, form or chat.
+- Session cookies are `Secure` without `--studio-secure-cookies`, and the one-time addresses of runs that wait start
+  with `https://` on the studio's port (`--studio-url` sets another).
+- `openduct start` stops at once, saying which, when only one of the two is given, a file cannot be read, the
+  certificate file holds no certificate, or the key is not the certificate's.
+- The files are read when OpenDuct starts: after renewing the certificate, restart it.
+
+Without them, the studio speaks plain HTTP as before: keep it on `127.0.0.1`, or put it behind a proxy that ends TLS
+(`--studio-secure-cookies`).
 
 ## Signing in
 
@@ -225,7 +255,10 @@ IPv6 addresses that carry one of those (mapped, NAT64, 6to4) - unless OpenDuct i
 |---|---|---|
 | HTTP steps, apps, web pages and pipelines' web connectors: every name is resolved by OpenDuct, only its public addresses are used, and the connection goes to an address that was checked; an address in a URL and every redirect are checked too | a workflow reading what sits beside OpenDuct; a name that answers with a public address once and a private one the next time (DNS rebinding) | a service on the internet that itself forwards to your network |
 | A workflow's other steps (SQL databases, mail, SFTP and FTP, Redis and the other stores): the host is resolved, every address it has is checked, and the connection goes to one of those | the same | the same |
-| A pipeline's other connectors (PostgreSQL and MySQL changes, MQTT, Modbus, OPC UA, Kafka): the host is resolved and checked when the pipeline is started | a host that is, or names, an address on the machine's network | **DNS rebinding**: the connector resolves the name again each time it connects, so a name whose owner answers differently later can lead inside. Only a workspace's editors write pipelines. Where that matters, keep OpenDuct in a network segment that cannot reach what it must not, or give such connectors addresses, not names |
+| A pipeline's other connectors (PostgreSQL, MySQL and MongoDB changes, MQTT, Modbus, OPC UA, BACnet, ROS 2, Kafka): the host is resolved and checked when the pipeline is started | a host that is, or names, an address on the machine's network | **DNS rebinding**: the connector resolves the name again each time it connects, so a name whose owner answers differently later can lead inside. Only a workspace's editors write pipelines. Where that matters, keep OpenDuct in a network segment that cannot reach what it must not, or give such connectors addresses, not names |
+
+CAN interfaces and serial ports are devices on this machine: in the studio, a pipeline opens one only when
+OpenDuct is started with `--allow-private-network`.
 
 ## What a model is sent
 
@@ -241,6 +274,15 @@ it off for every workflow with `openduct start --model-calls-unmasked`.
 | Guard | Protects against | Does not protect against |
 |---|---|---|
 | Placeholders for what has a shape: e-mail addresses, phone numbers, cards (Luhn), IBANs (mod 97), IP addresses, national id numbers (their checks), keys, tokens, private keys, passwords in links or beside their names | a model's service, or its logs, keeping the people and the keys a workflow handles | a name, an address, a value with no shape it knows (a password in plain words, a key of a shape not listed); what is in a file's bytes; a model told the values some other way (a tool that fetches them is answered with placeholders too, but a step that sends them anywhere else does) |
+## App sign-ins
+
+When a person connects an app at its vendor (OAuth 2.0, see [apps](apps.md#signing-in-with-oauth-20)), the vendor
+sends them back to an address the studio's settings give (`--studio-url`, else `localhost` on this machine alone) -
+never one built from the request, so a forged `Host` cannot send an authorization code elsewhere. The state that goes
+with them names the installation, is signed with the installation's key, lasts ten minutes and is taken once; one
+changed, replayed, too late or another installation's is refused. The client the sign-in goes through - the Client ID
+and secret of the person's own app at the vendor - is the credential's, sealed with it like any other credential's
+key; the installation holds no client of its own with any vendor.
 
 ## Checking a release
 
@@ -249,8 +291,8 @@ which workflow) and what is in it (bills of materials for `openduct`, `openduct-
 the [GitHub CLI](https://cli.github.com):
 
 ```sh
-gh attestation verify openduct-v0.2.0-x86_64-unknown-linux-gnu.tar.gz --repo openductile/openduct
-gh attestation verify oci://ghcr.io/openductile/openduct:v0.2.0 --repo openductile/openduct
+gh attestation verify openduct-v0.3.0-x86_64-unknown-linux-gnu.tar.gz --repo openductile/openduct
+gh attestation verify oci://ghcr.io/openductile/openduct:v0.3.0 --repo openductile/openduct
 ```
 
 A package that was changed after it was built, or built anywhere else, fails the check. The bills of materials are

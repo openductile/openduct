@@ -124,6 +124,12 @@ impl Calendar {
         self.zone.name()
     }
 
+    /// The shortest time between two of its runs, on its own clock (the clock's changes for daylight saving left
+    /// aside); `None` when it never runs.
+    pub fn shortest_gap(&self) -> Option<Duration> {
+        cron::shortest_gap(&self.entries).map(Duration::from_secs)
+    }
+
     /// The first time it runs after `after` (milliseconds since 1970), as milliseconds since 1970.
     pub fn next_after(&self, after: i64) -> Option<i64> {
         self.entries.iter().filter_map(|c| self.next_of(c, after)).min()
@@ -245,6 +251,22 @@ pub fn next_runs(trigger: &Trigger, after: i64, count: usize) -> Vec<i64> {
     }
 }
 
+/// How often a trigger starts runs at the most: the shortest time between two runs of a schedule, or between two
+/// looks of a trigger that looks for new items (a table's rows, a folder's files, a feed, a mailbox, an app's poll);
+/// `None` for a trigger that is not on a clock (a webhook, a topic, a form, a chat ...).
+pub fn fastest(trigger: &Trigger) -> Option<Duration> {
+    match trigger {
+        Trigger::Every(every) => Some(*every),
+        Trigger::Calendar(calendar) => calendar.shortest_gap(),
+        Trigger::App(app) => app.every,
+        Trigger::Rows(rows) => Some(rows.every),
+        Trigger::Storage(watch) => watch.every(),
+        Trigger::Feed(feed) => Some(feed.every()),
+        Trigger::Mailbox(mailbox) => Some(mailbox.every),
+        _ => None,
+    }
+}
+
 /// A schedule trigger in plain words - `every weekday at 09:00 (Europe/Berlin)`, `every 15m, counted from midnight
 /// UTC`; nothing for any other trigger.
 pub fn says(trigger: &Trigger) -> Option<String> {
@@ -264,7 +286,7 @@ pub fn local(trigger: &Trigger, at: i64) -> String {
 }
 
 /// An interval as it is written: `15m`, `1d`, `90s`, `500ms`.
-fn interval(every: Duration) -> String {
+pub fn interval(every: Duration) -> String {
     let ms = every.as_millis();
     [(86_400_000, "d"), (3_600_000, "h"), (60_000, "m"), (1_000, "s")]
         .into_iter()

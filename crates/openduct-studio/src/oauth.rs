@@ -3,21 +3,23 @@
 
 //! Connecting an app whose sign-in is OAuth 2.0 (a person signs in at the vendor):
 //!
-//! - **Registrations** (an install admin, under Settings): the install's own client id and secret with each vendor -
-//!   each install registers itself; OpenDuct takes no part. The address to give the vendor is shown:
-//!   `<this studio>/oauth/callback`.
-//! - **Start** (an editor of a workspace): the vendor's sign-in address, with a state sealed so only this studio can
-//!   read it - who asked, for which workspace and credential, the PKCE verifier, and when (ten minutes).
-//! - **Callback**: the same person back from the vendor; the code traded for tokens (through the same guarded web
-//!   client as a workflow's), kept as the workspace's credential; then back to Credentials.
+//! - **The client is the credential's**: the Client ID and Client secret of the person's own app at the vendor,
+//!   typed in with the credential, sealed with it, and used by the workflows that name it - never the
+//!   installation's. The address that app lists is shown in the credential's form: `<--studio-url>/oauth/callback`,
+//!   or `http://localhost:<port>/oauth/callback` on this machine alone. It is never built from what a request names,
+//!   so a forged `Host` cannot send an authorization code elsewhere.
+//! - **Start** (an editor of a workspace): what the sign-in asks first (the client; a service of one's own's address)
+//!   is kept as the credential, sealed; then the vendor's sign-in address, with a state that names this
+//!   installation, is signed with its key, and seals who asked, for which workspace and credential, and the PKCE
+//!   verifier; it lasts ten minutes and is taken once (see `oauth_state`). Nothing of the client travels in it.
+//! - **Callback**: the same person back from the vendor; the code traded for tokens with the credential's client
+//!   (through the same guarded web client as a workflow's), kept beside it; then back to Credentials.
 //!
-//! A service each customer runs at an address of their own (an instance, a server of one's own) asks first for that
-//! address and the client registered there: Start keeps them as the credential, sealed, and the callback adds the
-//! tokens to it. Nothing of them travels in the state.
+//! A credential connected before its client was its own goes on through the installation's earlier registration
+//! with the vendor, which nothing makes any more; changing it asks for a client of its own.
 //!
 //! An `oauth2` credential of the workspace's own (any OAuth 2.0 service, for the HTTP step) signs in the same way,
-//! with its own client id and secret and its own addresses in place of an app's and the install's registration;
-//! the tokens are kept beside them.
+//! with its own addresses in place of an app's; the tokens are kept beside them.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -28,15 +30,15 @@ use openduct_flow::app_files::{self, Grant, oauth};
 use serde_json::{Value, json};
 
 use crate::State;
-use crate::api::{access, changing, signed_in};
-use crate::credentials::{INSTALL, fields_of, keep, registration};
+use crate::api::{access, signed_in};
+use crate::credentials::{fields_of, keep, registration};
 use crate::http::{Answer, Call, json, problem};
-use crate::model::{CredentialRecord, PRODUCTION, Role, SCHEMA, credential_key, now};
+use crate::model::{CredentialRecord, PRODUCTION, Role, credential_key, now};
 
-/// How long a sign-in at the vendor may take.
-const STATE_LASTS: u64 = 600;
-/// What a state is sealed for: it opens as nothing else.
-const BOUND: &str = "oauth-state";
+/// What a person is told when the studio has no address for vendors to send them back to.
+pub(crate) const NO_RETURN: &str = "app sign-ins need the studio's public address: start OpenDuct with --studio-url \
+                         https://<the name people reach it by>, and give each vendor that address followed by \
+                         /oauth/callback";
 
 /// Apps a person signs in to at the vendor: their id, name, and that sign-in's id.
 fn connectable() -> Vec<(&'static app_files::AppDef, &'static app_files::SignIn)> {
@@ -55,183 +57,51 @@ fn connectable() -> Vec<(&'static app_files::AppDef, &'static app_files::SignIn)
         .collect()
 }
 
-/// What an app's registration holds beside its client id and secret (a developer token), over all its sign-ins.
-fn registration_fields(app: &str) -> Vec<&'static app_files::Field> {
-    let mut fields: Vec<&'static app_files::Field> = Vec::new();
-    for (_, s) in connectable().into_iter().filter(|(a, _)| a.id == app) {
-        for f in s.oauth2.iter().flat_map(|o| &o.registration_fields) {
-            if !fields.iter().any(|x| x.name == f.name) {
-                fields.push(f);
-            }
-        }
-    }
-    fields
+/// The address a person's app at the vendor lists, for the vendor to send the person back to: the studio's
+/// configured one, never one a request names; none without it.
+pub(crate) fn callback_address(state: &State) -> Option<String> {
+    state.sign_in_return.clone()
 }
 
-/// Where the vendor sends a person back: this studio, as the person reached it.
-fn callback(state: &State, call: &Call) -> String {
-    let scheme = if state.secure_cookies { "https" } else { "http" };
-    format!("{scheme}://{}/oauth/callback", call.host)
+/// Where the vendor sends a person back: the studio's configured address, never one a request names.
+fn callback(state: &State) -> Result<String, Answer> {
+    state
+        .sign_in_return
+        .clone()
+        .ok_or_else(|| problem(StatusCode::CONFLICT, NO_RETURN))
 }
 
 pub(crate) async fn route(state: &State, call: &Call) -> Option<Answer> {
     let segments: Vec<&str> = call.path.trim_matches('/').split('/').collect();
     Some(match (&call.method, segments.as_slice()) {
-        (&Method::GET, ["api", "oauth", "apps"]) => list(state, call).await,
-        (&Method::PUT, ["api", "oauth", "apps", app]) => register(state, call, app).await,
-        (&Method::DELETE, ["api", "oauth", "apps", app]) => unregister(state, call, app).await,
         (&Method::POST, ["api", "oauth", "start"]) => start(state, call).await,
         (&Method::GET, ["oauth", "callback"]) => finish(state, call).await,
         _ => return None,
     })
 }
 
-async fn admin(state: &State, call: &Call) -> Result<(), Answer> {
-    let user = if call.method == Method::GET {
-        signed_in(state, call).await?.0
-    } else {
-        changing(state, call).await?.0
-    };
-    if !user.admin {
-        return Err(problem(
-            StatusCode::FORBIDDEN,
-            "only the install's admin manages its registrations with vendors",
-        ));
-    }
-    Ok(())
-}
-
-async fn list(state: &State, call: &Call) -> Answer {
-    if let Err(answer) = admin(state, call).await {
-        return answer;
-    }
-    // One row for each app: its registration is the app's, whichever of its sign-ins (QuickBooks' live and sandbox
-    // companies) a workspace connects with.
-    let mut apps: Vec<Value> = Vec::new();
-    for (a, s) in connectable() {
-        if let Some(row) = apps.iter_mut().find(|r| r["app"] == a.id.as_str()) {
-            if let Some(ids) = row["sign_ins"].as_array_mut() {
-                ids.push(json!(s.id));
-            }
-            continue;
-        }
-        let reg = registration(&state.vault, &a.id);
-        // What else the registration holds: named, and whether it is there - never its value.
-        let more: Vec<Value> = registration_fields(&a.id)
-            .iter()
-            .map(|f| {
-                let set = reg.as_ref().is_some_and(|r| r.fields.contains_key(&f.name));
-                json!({ "name": f.name, "label": f.label, "secret": f.secret, "set": set })
-            })
-            .collect();
-        apps.push(json!({
-            "app": a.id, "name": a.name, "sign_in": s.id, "sign_ins": [s.id], "docs": a.docs,
-            "registered": reg.is_some(),
-            "client_id": reg.map(|r| r.field("client_id")),
-            "fields": more,
-        }));
-    }
-    json(
-        StatusCode::OK,
-        &json!({ "apps": apps, "callback": callback(state, call) }),
-    )
-}
-
-async fn register(state: &State, call: &Call, app: &str) -> Answer {
-    if let Err(answer) = admin(state, call).await {
-        return answer;
-    }
-    if !connectable().iter().any(|(a, _)| a.id == app) {
-        return problem(StatusCode::NOT_FOUND, "no app of that id signs in at its vendor");
-    }
-    let given = |k: &str| {
-        call.body
-            .get(k)
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|v| !v.is_empty())
-            .map(str::to_owned)
-    };
-    let before = registration(&state.vault, app);
-    let Some(client_id) = given("client_id") else {
-        return problem(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "client_id: the id the vendor gave this install",
-        );
-    };
-    let Some(client_secret) =
-        given("client_secret").or_else(|| before.as_ref().map(|b| b.field("client_secret")))
-    else {
-        return problem(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "client_secret: the secret the vendor gave this install",
-        );
-    };
-    let mut fields = BTreeMap::from([
-        ("client_id".to_owned(), client_id),
-        ("client_secret".to_owned(), client_secret),
-    ]);
-    // What else the app's registration holds (a developer token): what is given, or what was kept; an empty one
-    // given takes it away.
-    for f in registration_fields(app) {
-        let sent = call.body.get("fields").and_then(|m| m.get(&f.name));
-        let value = match sent.and_then(Value::as_str) {
-            Some(text) if text.len() > 8192 => {
-                return problem(
-                    StatusCode::UNPROCESSABLE_ENTITY,
-                    &format!("{}: at most 8192 bytes", f.name),
-                );
-            }
-            Some(text) => Some(text.trim().to_owned()),
-            None if sent.is_some() => {
-                return problem(StatusCode::UNPROCESSABLE_ENTITY, &format!("{}: text", f.name));
-            }
-            None => before.as_ref().and_then(|b| b.fields.get(&f.name).cloned()),
-        };
-        if let Some(value) = value.filter(|v| !v.is_empty()) {
-            fields.insert(f.name.clone(), value);
-        }
-    }
-    let mut record = CredentialRecord {
-        schema: SCHEMA,
-        workspace: INSTALL.to_owned(),
-        environment: PRODUCTION.to_owned(),
-        name: app.to_owned(),
-        kind: "oauth_registration".to_owned(),
-        fields: Vec::new(),
-        sealed: String::new(),
-        updated: now(),
-        by: String::new(),
-        deleted: None,
-    };
-    match keep(state, &mut record, &fields, StatusCode::OK).await.status() {
-        StatusCode::OK => json(StatusCode::OK, &json!({ "app": app, "registered": true })),
-        status => problem(status, "the registration could not be kept"),
-    }
-}
-
-async fn unregister(state: &State, call: &Call, app: &str) -> Answer {
-    if let Err(answer) = admin(state, call).await {
-        return answer;
-    }
-    let key = credential_key(INSTALL, PRODUCTION, app);
-    if let Some(mut record) = state.model.credentials.get(&key).await {
-        record.deleted = Some(now());
-        record.updated = now();
-        if let Err(e) = state.model.credentials.put(&key, &record).await {
-            return problem(StatusCode::SERVICE_UNAVAILABLE, &e);
-        }
-        state.vault.refresh(&state.model).await;
-    }
-    json(StatusCode::OK, &json!({ "app": app, "registered": false }))
-}
-
-fn valid_name(name: &str) -> bool {
+pub(crate) fn valid_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 64
         && name
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+}
+
+/// Whether `a` and `b` are two ways of signing in to one app: Gmail's, and Gmail's that sorts mail too.
+fn same_app(a: &str, b: &str) -> bool {
+    app_files::all()
+        .into_iter()
+        .any(|app| app.sign_in(a).is_some() && app.sign_in(b).is_some())
+}
+
+/// Of `fields`, what `sign_in` asks the person for (an address, a client): never a token, which the sign-in brings.
+fn asked_of(sign_in: &app_files::SignIn, fields: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+    fields
+        .iter()
+        .filter(|(k, _)| sign_in.asked.iter().any(|a| a == *k))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect()
 }
 
 async fn start(state: &State, call: &Call) -> Answer {
@@ -248,14 +118,20 @@ async fn start(state: &State, call: &Call) -> Answer {
             .to_owned()
     };
     let (kind, name) = (text("sign_in"), text("name"));
+    // An existing connection whose access is updated: signed in again, by another of its app's ways if asked.
+    let update = call.body.get("update").and_then(Value::as_bool) == Some(true);
     if !valid_name(&name) {
         return problem(
             StatusCode::UNPROCESSABLE_ENTITY,
             "name: letters, digits, '_' and '-', at most 64",
         );
     }
+    let back = match callback(state) {
+        Ok(b) => b,
+        Err(answer) => return answer,
+    };
     if kind == "oauth2" {
-        return own_start(state, call, &access, name);
+        return own_start(state, &access, name, back);
     }
     let Some((app, sign_in)) = connectable().into_iter().find(|(_, s)| s.id == kind) else {
         return problem(
@@ -263,14 +139,33 @@ async fn start(state: &State, call: &Call) -> Answer {
             "sign_in: not one where a person signs in at the vendor",
         );
     };
-    // What the sign-in asks of the person first (an instance's address, the client registered there) is kept as
-    // the credential now, with what it held before; the callback adds the tokens.
     let workspace = access.workspace.id.clone();
+    // Its access updated: a connection there is, of this app. It changes once the sign-in comes back, not now: one
+    // left at the vendor's page leaves it as it was.
+    let moving = if update {
+        match state.vault.get(&workspace, PRODUCTION, &name) {
+            None => return problem(StatusCode::NOT_FOUND, "no such credential"),
+            Some(c) if !same_app(&c.kind, &sign_in.id) => {
+                return problem(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    &format!("sign_in: {name} is not a connection to {}", app.name),
+                );
+            }
+            Some(c) => (c.kind != sign_in.id).then_some(c),
+        }
+    } else {
+        None
+    };
+    // What the sign-in asks of the person first (an instance's address, the client registered there) is kept as
+    // the credential now, with what it held before; the callback adds the tokens. A connection moving to another of
+    // its app's sign-ins signs in with the client it holds, kept as it is until then.
     let mut credential = openduct_flow::Credential {
         kind: sign_in.id.clone(),
         ..Default::default()
     };
-    if !sign_in.asked.is_empty() {
+    if let Some(held) = &moving {
+        credential.fields = asked_of(sign_in, &held.fields);
+    } else if !sign_in.asked.is_empty() {
         let before = state
             .vault
             .get(&workspace, PRODUCTION, &name)
@@ -282,12 +177,17 @@ async fn start(state: &State, call: &Call) -> Answer {
         if let Some(missing) = sign_in.asked.iter().find(|a| {
             !credential.fields.contains_key(*a) && sign_in.fields.iter().any(|f| &f.name == *a && !f.optional)
         }) {
+            let label = sign_in
+                .fields
+                .iter()
+                .find(|f| f.name == *missing)
+                .map_or(missing.as_str(), |f| f.label.as_str());
             return problem(
                 StatusCode::UNPROCESSABLE_ENTITY,
-                &format!("{missing}: this sign-in needs it"),
+                &format!("{missing}: this sign-in needs its {label}"),
             );
         }
-        let mut record = match existing(state, &workspace, &name, &sign_in.id, &access.user.id).await {
+        let mut record = match existing(state, &workspace, &name, &sign_in.id, &access.user.id, false).await {
             Ok(r) => r,
             Err(e) => return problem(StatusCode::CONFLICT, e),
         };
@@ -301,9 +201,9 @@ async fn start(state: &State, call: &Call) -> Answer {
         Ok((id, _)) => id,
         Err(_) => {
             return problem(
-                StatusCode::CONFLICT,
+                StatusCode::UNPROCESSABLE_ENTITY,
                 &format!(
-                    "this install is not registered with {} yet: the admin adds its client id and secret under Settings",
+                    "client_id: the Client ID and Client secret of your app at {}, made there for this sign-in",
                     app.name
                 ),
             );
@@ -313,7 +213,6 @@ async fn start(state: &State, call: &Call) -> Answer {
         Ok(p) => p,
         Err(e) => return problem(StatusCode::INTERNAL_SERVER_ERROR, &e),
     };
-    let back = callback(state, call);
     let held = BTreeMap::from([
         ("user".to_owned(), access.user.id.clone()),
         ("workspace".to_owned(), workspace),
@@ -321,9 +220,9 @@ async fn start(state: &State, call: &Call) -> Answer {
         ("sign_in".to_owned(), sign_in.id.clone()),
         ("verifier".to_owned(), verifier),
         ("callback".to_owned(), back.clone()),
-        ("at".to_owned(), now().to_string()),
+        ("update".to_owned(), if update { "1" } else { "" }.to_owned()),
     ]);
-    let sealed = match state.vault.seal(BOUND, &held) {
+    let sealed = match state.oauth_states.make(&state.vault, &held, now()) {
         Ok(s) => s,
         Err(e) => return problem(StatusCode::INTERNAL_SERVER_ERROR, &e),
     };
@@ -346,6 +245,7 @@ async fn existing(
     name: &str,
     kind: &str,
     by: &str,
+    update: bool,
 ) -> Result<CredentialRecord, &'static str> {
     let key = credential_key(workspace, PRODUCTION, name);
     let _ = state.model.credentials.refresh().await;
@@ -358,19 +258,15 @@ async fn existing(
     {
         // Connected again: the same credential, its new tokens.
         Some(r) if r.kind == kind => Ok(r),
+        // Its access updated: the same credential - its name, tags, history - signing in another of its app's ways
+        // (Gmail's that sorts mail too). Only when asked for: a new connection never takes over another's name.
+        Some(mut r) if update && same_app(&r.kind, kind) => {
+            r.kind = kind.to_owned();
+            Ok(r)
+        }
         Some(_) => Err("a credential of another kind has that name"),
-        None => Ok(CredentialRecord {
-            schema: SCHEMA,
-            workspace: workspace.to_owned(),
-            environment: PRODUCTION.to_owned(),
-            name: name.to_owned(),
-            kind: kind.to_owned(),
-            fields: Vec::new(),
-            sealed: String::new(),
-            updated: now(),
-            by: by.to_owned(),
-            deleted: None,
-        }),
+        None if update => Err("the connection to update is no longer there"),
+        None => Ok(CredentialRecord::new(workspace, name, kind, by)),
     }
 }
 
@@ -432,9 +328,30 @@ fn decode(text: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+/// The mark of the second visit to `/oauth/callback`: the person sent on by [`again`].
+const AGAIN: &str = "again";
+
+/// Back from the vendor's page - another site's - a browser leaves the studio's session cookie (SameSite=Strict) off
+/// the visit. This page sends the person on to the same address at once, from a page of the studio's own, and the
+/// cookie comes with them; the address is marked, so the studio asks once only.
+fn again(call: &Call) -> Answer {
+    crate::form_page::html(StatusCode::OK, again_page(&call.query))
+}
+
+fn again_page(query: &str) -> String {
+    let to = crate::form_page::escape(&format!("/oauth/callback?{query}&{AGAIN}=1"));
+    format!(
+        "<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"referrer\" content=\"no-referrer\">\
+         <meta http-equiv=\"refresh\" content=\"0;url={to}\"><title>Connecting</title></head>\
+         <body><p>Connecting... <a href=\"{to}\">go on</a></p></body></html>"
+    )
+}
+
 async fn finish(state: &State, call: &Call) -> Answer {
     let (user, _) = match signed_in(state, call).await {
         Ok(u) => u,
+        // No cookie at all, the first time: the vendor's page sent the person here, and the browser kept it back.
+        Err(_) if call.cookie.is_none() && !query(call).contains_key(AGAIN) => return again(call),
         Err(_) => return back("oauth_error", "sign in to the studio first, then connect again"),
     };
     let q = query(call);
@@ -445,17 +362,12 @@ async fn finish(state: &State, call: &Call) -> Answer {
     let (Some(code), Some(sealed)) = (q.get("code"), q.get("state")) else {
         return back("oauth_error", "the vendor sent no code back");
     };
-    let Some(held) = state.vault.open(BOUND, sealed) else {
-        return back("oauth_error", "that sign-in was not started here: connect again");
+    // This installation's, unchanged, in time, never taken before, and the person's own: then taken.
+    let held = match state.oauth_states.take(&state.vault, sealed, &user.id, now()) {
+        Ok(held) => held,
+        Err(refused) => return back("oauth_error", refused.words()),
     };
     let field = |k: &str| held.get(k).cloned().unwrap_or_default();
-    let started: u64 = field("at").parse().unwrap_or(0);
-    if field("user") != user.id {
-        return back("oauth_error", "that sign-in was started by someone else");
-    }
-    if now() > started + STATE_LASTS {
-        return back("oauth_error", "that sign-in took too long: connect again");
-    }
     if field("sign_in") == "oauth2" {
         return own_finish(state, &held, code).await;
     }
@@ -463,15 +375,20 @@ async fn finish(state: &State, call: &Call) -> Answer {
         return back("oauth_error", "that app is no longer here");
     };
     let (workspace, name) = (field("workspace"), field("name"));
-    // What Start kept of a sign-in that asks for an address and a client of its own; nothing, for any other.
-    let credential = state
-        .vault
-        .get(&workspace, PRODUCTION, &name)
-        .filter(|c| c.kind == sign_in.id && !sign_in.asked.is_empty())
-        .unwrap_or_else(|| openduct_flow::Credential {
+    let update = field("update") == "1";
+    // What Start kept of a sign-in that asks for an address and a client of its own; nothing, for any other. A
+    // connection moving to another of its app's sign-ins: the client it holds, not its tokens.
+    let credential = match state.vault.get(&workspace, PRODUCTION, &name) {
+        Some(c) if c.kind == sign_in.id && !sign_in.asked.is_empty() => c,
+        Some(c) if update && same_app(&c.kind, &sign_in.id) => openduct_flow::Credential {
+            kind: sign_in.id.clone(),
+            fields: asked_of(sign_in, &c.fields),
+        },
+        _ => openduct_flow::Credential {
             kind: sign_in.id.clone(),
             ..Default::default()
-        });
+        },
+    };
     let reg = registration(&state.vault, &app.id);
     let (Some(o), Ok((client_id, client_secret))) =
         (&sign_in.oauth2, oauth::client(sign_in, &credential, reg.as_ref()))
@@ -529,7 +446,7 @@ async fn finish(state: &State, call: &Call) -> Answer {
             Err(e) => return back("oauth_error", &e),
         }
     }
-    let mut record = match existing(state, &workspace, &name, &sign_in.id, &user.id).await {
+    let mut record = match existing(state, &workspace, &name, &sign_in.id, &user.id, update).await {
         Ok(r) => r,
         Err(e) => return back("oauth_error", e),
     };
@@ -544,7 +461,7 @@ async fn finish(state: &State, call: &Call) -> Answer {
 
 /// Sign in for an `oauth2` credential of the workspace's own, kept already with its addresses, client id and secret:
 /// to the service's sign-in page, as for an app.
-fn own_start(state: &State, call: &Call, access: &crate::api::Access, name: String) -> Answer {
+fn own_start(state: &State, access: &crate::api::Access, name: String, back: String) -> Answer {
     let Some(credential) = state
         .vault
         .get(&access.workspace.id, PRODUCTION, &name)
@@ -559,7 +476,6 @@ fn own_start(state: &State, call: &Call, access: &crate::api::Access, name: Stri
         Ok(p) => p,
         Err(e) => return problem(StatusCode::INTERNAL_SERVER_ERROR, &e),
     };
-    let back = callback(state, call);
     let held = BTreeMap::from([
         ("user".to_owned(), access.user.id.clone()),
         ("workspace".to_owned(), access.workspace.id.clone()),
@@ -567,9 +483,8 @@ fn own_start(state: &State, call: &Call, access: &crate::api::Access, name: Stri
         ("sign_in".to_owned(), "oauth2".to_owned()),
         ("verifier".to_owned(), verifier),
         ("callback".to_owned(), back.clone()),
-        ("at".to_owned(), now().to_string()),
     ]);
-    let sealed = match state.vault.seal(BOUND, &held) {
+    let sealed = match state.oauth_states.make(&state.vault, &held, now()) {
         Ok(s) => s,
         Err(e) => return problem(StatusCode::INTERNAL_SERVER_ERROR, &e),
     };
@@ -631,5 +546,22 @@ async fn own_finish(state: &State, held: &BTreeMap<String, String>, code: &str) 
     match keep(state, &mut record, &fields, StatusCode::OK).await.status() {
         StatusCode::OK => back("connected", &name),
         _ => back("oauth_error", "the sign-in could not be kept"),
+    }
+}
+
+#[cfg(test)]
+mod again_tests {
+    use super::again_page;
+
+    #[test]
+    fn the_page_sends_the_person_on_at_once_to_the_same_address_marked_and_escaped() {
+        let page = again_page("code=c-1&state=v1%3Aab\"<x>");
+        let to = "/oauth/callback?code=c-1&amp;state=v1%3Aab&quot;&lt;x&gt;&amp;again=1";
+        assert!(
+            page.contains(&format!("<meta http-equiv=\"refresh\" content=\"0;url={to}\">")),
+            "{page}"
+        );
+        assert!(page.contains(&format!("<a href=\"{to}\">")), "{page}");
+        assert!(!page.contains("<x>"), "{page}");
     }
 }

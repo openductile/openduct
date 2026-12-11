@@ -5,6 +5,7 @@
 
 import { useEffect, useState } from "react";
 import { api, type FilePreview, type FileSummary } from "./api";
+import { usePages } from "./Pager";
 
 const MAX = 5 * 1024 * 1024;
 
@@ -54,6 +55,7 @@ export function Files(props: { canEdit: boolean }) {
     if (d < 86400) return `${Math.floor(d / 3600)} h ago`;
     return new Date(s * 1000).toLocaleDateString();
   };
+  const { rows: listed, pager } = usePages(list ?? []);
   return (
     <main className="page list-page files-page">
       <h1 className="visually-hidden">Files</h1>
@@ -68,6 +70,7 @@ export function Files(props: { canEdit: boolean }) {
             <input type="file" accept=".csv,.json,.jsonl,.txt" hidden onChange={(e) => e.target.files?.[0] && upload(e.target.files[0])} />
           </label>
         )}
+        {pager}
       </div>
       {trouble && <p className="error banner">{trouble}</p>}
       {list && list.length === 0 && <div className="empty-note">No files yet: upload a CSV or JSON file for a lookup step to read.</div>}
@@ -82,7 +85,7 @@ export function Files(props: { canEdit: boolean }) {
             </tr>
           </thead>
           <tbody>
-            {list.map((f) => (
+            {listed.map((f) => (
               <tr key={f.path} className={shown?.path === f.path ? "open" : ""}>
                 <td>
                   <span className="file-name">

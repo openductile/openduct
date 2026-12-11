@@ -31,6 +31,7 @@ use crate::http::{Answer as Whole, Call, Streamed, json as answer_json, problem}
 use crate::model::{Role, WorkflowRecord, new_id};
 use crate::workflows::{definition_of, workflow_in};
 
+pub(crate) mod a2a; // served to other agents over A2A
 mod during; // chat during a run: questions and uploads
 mod limits;
 mod message;

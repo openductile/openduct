@@ -54,6 +54,11 @@ picture the model was sent, kept as the run's files. Each action is also written
 (`openduct::audit`). A desktop larger than 1280 by 800 is shown to the model smaller, in proportion; the places it
 names are turned back into the desktop's.
 
+A model that answers in words without once looking at the desktop or acting on it fails the step, with its words in
+the error: it did not do the task. A model with no computer tool of its own answers so - a general chat model, a
+small local one. A step that fails keeps what it had done in its record beside the `error`: its actions, pictures,
+turns and tokens.
+
 **Stopping.** While a session runs, the studio shows it with a Stop button (`GET /api/computer`, `POST
 /api/computer/sessions/<id>/stop`, an editor's): the session ends before its next action, and the step fails saying
 a person stopped it. Sessions are those of the node that answers. **Approving.** With `approve: all` each action

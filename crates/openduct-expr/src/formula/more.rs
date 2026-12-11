@@ -59,8 +59,8 @@ pub(super) const MORE: &[Helper] = &[
     h("decodeurl", "fx_decodeurl", 1, 1, |a| on_text(a, url_decode)),
     h("htmlencode", "fx_htmlencode", 1, 1, |a| on_text(a, html_encode)),
     h("htmldecode", "fx_htmldecode", 1, 1, |a| on_text(a, html_decode)),
-    h("datevalue", "fx_datevalue", 1, 1, |a| date_value(a, true)),
-    h("datetimevalue", "fx_datetimevalue", 1, 1, |a| {
+    h("datevalue", "fx_datevalue", 1, 2, |a| date_value(a, true)),
+    h("datetimevalue", "fx_datetimevalue", 1, 2, |a| {
         date_value(a, false)
     }),
     h("today", "fx_today", 0, 0, |_| {
@@ -85,7 +85,7 @@ pub(super) const MORE: &[Helper] = &[
     }),
     h("dateadd", "fx_dateadd", 2, 3, date_add),
     h("datediff", "fx_datediff", 2, 3, date_diff),
-    h("text", "fx_text", 1, 2, text),
+    h("text", "fx_text", 1, 3, text),
     h("pi", "fx_pi", 0, 0, |_| decimal(std::f64::consts::PI)),
     h("power", "fx_power", 2, 2, |a| float2(a, f64::powf)),
     h("sqrt", "fx_sqrt", 1, 1, |a| float1(a, f64::sqrt)),
@@ -433,8 +433,18 @@ pub(super) fn time_of(value: &Value) -> Result<Option<DateTime<Utc>>, String> {
     }
 }
 
+/// `DateValue(text)`, `DateTimeValue(text)`: the date the text holds. With a layout, the text is read as it says:
+/// `DateValue("09/14/2026", "MM/dd/yyyy")`.
 fn date_value(args: &[Value], day_only: bool) -> Result<Value, String> {
-    Ok(time_of(arg(args, 0))?.map_or(Value::Null, |t| {
+    let layout = joinable(arg(args, 1));
+    let time = match arg(args, 0) {
+        Value::Text(t) if t.trim().is_empty() && !layout.is_empty() => None,
+        value @ (Value::Text(_) | Value::Number(_) | Value::BigNumber(_)) if !layout.is_empty() => {
+            Some(super::layout::read(&value.to_text(), &layout)?)
+        }
+        value => time_of(value)?,
+    };
+    Ok(time.map_or(Value::Null, |t| {
         Value::Time(if day_only { midnight(t) } else { t })
     }))
 }
@@ -521,28 +531,31 @@ pub(super) fn date_diff(args: &[Value]) -> Result<Value, String> {
 
 // ---------------------------------------------------------------------------------------------- Text
 
-/// `Text(value)`: as text. `Text(number, "#,##0.00")`, `Text(date, "yyyy-MM-dd")`: written as the layout says.
+/// `Text(value)`: as text. `Text(number, "#,##0.00")`, `Text(date, "yyyy-MM-dd")`: written as the layout says. A
+/// third value says how: a language whose numbers have a decimal comma (`"de-DE"`), or the time zone whose clock a
+/// time is written by (`{ timeZone: "America/New_York" }`).
 fn text(args: &[Value]) -> Result<Value, String> {
     let (value, layout) = (arg(args, 0), joinable(arg(args, 1)));
     if value.is_null() {
         return Ok(Value::Null);
     }
+    let how = super::layout::how(arg(args, 2))?;
     if layout.is_empty() {
         return text_of(value.to_text());
     }
     if let Value::Time(time) = value {
-        return text_of(date_text(*time, &layout));
+        return text_of(date_text(super::layout::in_zone(*time, how.zone), &layout));
     }
     match number_of(value) {
-        Some(n) => text_of(number_text(n, &layout)),
+        Some(n) => text_of(number_text(n, &layout, how.decimal_comma)),
         None => match time_of(value) {
-            Ok(Some(time)) => text_of(date_text(time, &layout)),
+            Ok(Some(time)) => text_of(date_text(super::layout::in_zone(time, how.zone), &layout)),
             _ => text_of(value.to_text()),
         },
     }
 }
 
-const MONTHS: [&str; 12] = [
+pub(super) const MONTHS: [&str; 12] = [
     "January",
     "February",
     "March",
@@ -556,7 +569,7 @@ const MONTHS: [&str; 12] = [
     "November",
     "December",
 ];
-const DAYS: [&str; 7] = [
+pub(super) const DAYS: [&str; 7] = [
     "Sunday",
     "Monday",
     "Tuesday",
@@ -570,7 +583,6 @@ fn date_text(time: DateTime<Utc>, layout: &str) -> String {
     let chars: Vec<char> = layout.chars().collect();
     let mut out = String::new();
     let mut i = 0;
-    let twelve = layout.to_lowercase().contains("am/pm") || layout.contains("tt");
     let month = MONTHS
         .get(usize::try_from(time.month0()).unwrap_or(0))
         .copied()
@@ -579,14 +591,11 @@ fn date_text(time: DateTime<Utc>, layout: &str) -> String {
         .get(usize::try_from(time.weekday().num_days_from_sunday()).unwrap_or(0))
         .copied()
         .unwrap_or_default();
-    let hour = if twelve {
-        if time.hour().is_multiple_of(12) {
-            12
-        } else {
-            time.hour() % 12
-        }
+    // `h` is the hour of a 12-hour clock, with or without AM or PM beside it; `H` the hour of the day.
+    let hour = if time.hour().is_multiple_of(12) {
+        12
     } else {
-        time.hour()
+        time.hour() % 12
     };
     let half = if time.hour() < 12 { "AM" } else { "PM" };
     while let Some(c) = chars.get(i).copied() {
@@ -603,6 +612,8 @@ fn date_text(time: DateTime<Utc>, layout: &str) -> String {
             ('d', 2) => out.push_str(&format!("{:02}", time.day())),
             ('d', 3) => out.push_str(day.get(..3).unwrap_or(day)),
             ('d', _) => out.push_str(day),
+            ('E', 1..=3) => out.push_str(day.get(..3).unwrap_or(day)),
+            ('E', _) => out.push_str(day),
             ('H', 1) => out.push_str(&time.hour().to_string()),
             ('H', _) => out.push_str(&format!("{:02}", time.hour())),
             ('h', 1) => out.push_str(&hour.to_string()),
@@ -623,6 +634,7 @@ fn date_text(time: DateTime<Utc>, layout: &str) -> String {
                 out.push_str(half);
                 took = 5;
             }
+            ('a', _) => out.push_str(half),
             ('\'' | '"', _) => {
                 // Words kept as they are, between quotes.
                 let end = chars
@@ -645,7 +657,7 @@ fn date_text(time: DateTime<Utc>, layout: &str) -> String {
 
 /// A number written as a layout of `#`, `0`, `,` and `.` says, with whatever stands before and after them
 /// (`"$#,##0.00"`, `"0.0%"`).
-fn number_text(number: Decimal, layout: &str) -> String {
+fn number_text(number: Decimal, layout: &str, decimal_comma: bool) -> String {
     let is_digit = |c: char| matches!(c, '#' | '0' | ',' | '.');
     let start = layout.find(is_digit).unwrap_or(layout.len());
     let end = layout.rfind(is_digit).map_or(start, |e| e + 1);
@@ -682,7 +694,7 @@ fn number_text(number: Decimal, layout: &str) -> String {
         let mut grouped = String::new();
         for (n, c) in int.chars().rev().enumerate() {
             if n > 0 && n % 3 == 0 {
-                grouped.push(',');
+                grouped.push(if decimal_comma { '.' } else { ',' });
             }
             grouped.push(c);
         }
@@ -693,7 +705,11 @@ fn number_text(number: Decimal, layout: &str) -> String {
     } else {
         ""
     };
-    let point = if frac.is_empty() { "" } else { "." };
+    let point = match (frac.is_empty(), decimal_comma) {
+        (true, _) => "",
+        (false, true) => ",",
+        (false, false) => ".",
+    };
     format!("{sign}{before}{int}{point}{frac}{after}")
 }
 
@@ -737,12 +753,20 @@ mod tests {
 
     #[test]
     fn a_number_is_written_as_its_layout_says() {
-        assert_eq!(number_text(n("3920.5"), "#,##0.00"), "3,920.50");
-        assert_eq!(number_text(n("1250"), "$#,##0.00"), "$1,250.00");
-        assert_eq!(number_text(n("0.256"), "0.0%"), "25.6%");
-        assert_eq!(number_text(n("7"), "000"), "007");
-        assert_eq!(number_text(n("-1234.5"), "#,##0"), "-1,235");
-        assert_eq!(number_text(n("12.3"), "0.###"), "12.3");
+        assert_eq!(number_text(n("3920.5"), "#,##0.00", false), "3,920.50");
+        assert_eq!(number_text(n("1250"), "$#,##0.00", false), "$1,250.00");
+        assert_eq!(number_text(n("0.256"), "0.0%", false), "25.6%");
+        assert_eq!(number_text(n("7"), "000", false), "007");
+        assert_eq!(number_text(n("-1234.5"), "#,##0", false), "-1,235");
+        assert_eq!(number_text(n("12.3"), "0.###", false), "12.3");
+        // A decimal comma, and a point between the thousands: what stands around the number stays as written.
+        assert_eq!(number_text(n("1234.5"), "#,##0.00", true), "1.234,50");
+        assert_eq!(
+            number_text(n("-1234567.891"), "#,##0.0 EUR", true),
+            "-1.234.567,9 EUR"
+        );
+        assert_eq!(number_text(n("0.256"), "0.0%", true), "25,6%");
+        assert_eq!(number_text(n("1234"), "#,##0", true), "1.234");
     }
 
     #[test]
@@ -752,6 +776,24 @@ mod tests {
         assert_eq!(date_text(at, "d MMM yyyy, HH:mm:ss"), "14 Sep 2026, 15:42:10");
         assert_eq!(date_text(at, "dddd, MMMM d"), "Monday, September 14");
         assert_eq!(date_text(at, "h:mm tt"), "3:42 PM");
+        // `a` is AM or PM and makes the hours a 12-hour clock's; `E` is the day's name, short or in full.
+        assert_eq!(date_text(at, "MMM d, yyyy h:mm a"), "Sep 14, 2026 3:42 PM");
+        assert_eq!(date_text(at, "EEEE, MMMM d"), "Monday, September 14");
+        assert_eq!(date_text(at, "E EEE"), "Mon Mon");
+        assert_eq!(date_text(at, "hh 'a' a"), "03 a PM");
+        assert_eq!(date_text(at, "HH 'a'"), "15 a");
+        // `h` is the hour of a 12-hour clock with or without AM or PM beside it; `H` the hour of the day.
+        assert_eq!(date_text(at, "h:mm"), "3:42");
+        assert_eq!(date_text(at, "hh:mm / HH:mm / H"), "03:42 / 15:42 / 15");
+        let morning = parse_iso_time("2026-09-14T00:05:09Z").unwrap();
+        assert_eq!(date_text(morning, "hh:mm h / HH H"), "12:05 12 / 00 0");
+        let noon = parse_iso_time("2026-09-14T12:00:00Z").unwrap();
+        assert_eq!(date_text(noon, "h hh H HH"), "12 12 12 12");
+        let night = parse_iso_time("2028-02-29T00:05:00Z").unwrap();
+        assert_eq!(
+            date_text(night, "EEEE d MMMM, h:mm a"),
+            "Tuesday 29 February, 12:05 AM"
+        );
     }
 
     #[test]

@@ -194,10 +194,44 @@ pub(crate) struct CredentialRecord {
     /// The names of its fields; their values are in `sealed`.
     pub fields: Vec<String>,
     pub sealed: String,
+    /// When the record was last written: also by a run renewing a token, so not when a person last changed it.
     pub updated: u64,
     pub by: String,
     #[serde(default)]
     pub deleted: Option<u64>,
+    /// When it was made; none for one made before this was kept.
+    #[serde(default)]
+    pub created: Option<u64>,
+    /// When a person last gave it its values - typed them in, or signed in at the vendor again; none when that was
+    /// before this was kept. A run renewing a token does not count.
+    #[serde(default)]
+    pub changed: Option<u64>,
+    /// For one made before its times were kept: when this studio first saw it, so its age is "at least" and never
+    /// a false one.
+    #[serde(default)]
+    pub first_seen: Option<u64>,
+}
+
+impl CredentialRecord {
+    /// A credential made now by `by`, its values still to be sealed in.
+    pub(crate) fn new(workspace: &str, name: &str, kind: &str, by: &str) -> Self {
+        let at = now();
+        Self {
+            schema: SCHEMA,
+            workspace: workspace.to_owned(),
+            environment: PRODUCTION.to_owned(),
+            name: name.to_owned(),
+            kind: kind.to_owned(),
+            fields: Vec::new(),
+            sealed: String::new(),
+            updated: at,
+            by: by.to_owned(),
+            deleted: None,
+            created: Some(at),
+            changed: None,
+            first_seen: None,
+        }
+    }
 }
 
 pub(crate) fn credential_key(workspace: &str, environment: &str, name: &str) -> String {
@@ -372,6 +406,16 @@ pub(crate) struct Model {
     pub variables: Table<crate::variables::Variables>,
     /// What the installation keeps of its runs' values, as its admin chose.
     pub keeping: Table<crate::keeping::Keeping>,
+    /// The installation's price list, as its admin set it: what runs' costs are worked out from.
+    pub prices: Table<crate::costs::Prices>,
+    /// Folders, and each workflow's folder and tags.
+    pub folders: Table<crate::organise::Folder>,
+    pub places: Table<crate::organise::Place>,
+    /// Versions' names and notes.
+    pub version_names: Table<crate::versions::VersionName>,
+    /// Each workspace's embedding: the sites that frame it; and the one-time codes taken.
+    pub embed_sites: Table<crate::embed::Sites>,
+    pub embed_codes: Table<crate::embed::Used>,
 }
 
 impl Model {
@@ -392,6 +436,12 @@ impl Model {
             custom_apps: Table::open(broker, crate::custom_apps::CUSTOM_APPS).await?, // app generator
             variables: Table::open(broker, crate::variables::VARIABLES).await?,
             keeping: Table::open(broker, crate::keeping::KEEPING).await?, // Keep nothing
+            prices: Table::open(broker, crate::costs::PRICES).await?,     // what runs cost
+            folders: Table::open(broker, crate::organise::FOLDERS).await?, // folders and tags
+            places: Table::open(broker, crate::organise::PLACES).await?,
+            version_names: Table::open(broker, crate::versions::VERSION_NAMES).await?, // named versions
+            embed_sites: Table::open(broker, crate::embed::EMBED_SITES).await?,        // embedding
+            embed_codes: Table::open(broker, crate::embed::EMBED_CODES).await?,
         })
     }
 
@@ -407,6 +457,7 @@ impl Model {
         self.triggers.refresh().await?;
         self.variables.refresh().await?;
         self.keeping.refresh().await?; // Keep nothing
+        self.prices.refresh().await?; // what runs cost
         self.files.refresh().await
     }
 

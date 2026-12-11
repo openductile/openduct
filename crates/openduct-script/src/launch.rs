@@ -33,9 +33,10 @@ struct Launch {
     unconfined: bool,
 }
 
-/// What a step that cannot be confined is told, and how an admin may let it run anyway.
-const ALLOW: &str = "the step was not run. An admin may run such steps anyway with --allow-unconfined-code-steps, and \
-                     they can then read OpenDuct's own files";
+/// What a step that cannot be confined is told, and how an admin may let it run anyway. The editor and the start say
+/// it too, before any step runs: it reads right in both.
+const ALLOW: &str = "so steps on this machine's Python and Node.js are not run. An admin may run them anyway with \
+                     --allow-unconfined-code-steps, and they can then read OpenDuct's own files";
 
 fn paths(json: &Json, name: &str) -> Vec<PathBuf> {
     json.get(name)
@@ -129,10 +130,10 @@ fn confine(launch: &Launch) -> Result<(), String> {
         _ if launch.unconfined => Ok(()),
         Ok(_) => Err(format!(
             "this machine's kernel cannot keep the step away from OpenDuct's files (Landlock, Linux 5.13 or newer, \
-             allowed by the container's seccomp profile): {ALLOW}"
+             allowed by the container's seccomp profile), {ALLOW}"
         )),
         Err(e) => Err(format!(
-            "the step could not be kept away from OpenDuct's files ({e}): {ALLOW}"
+            "the step could not be kept away from OpenDuct's files ({e}), {ALLOW}"
         )),
     }
 }
@@ -145,7 +146,7 @@ fn confine(launch: &Launch) -> Result<(), String> {
         return Ok(());
     }
     Err(format!(
-        "this system cannot keep the step away from OpenDuct's files (only Linux can, with Landlock): {ALLOW}"
+        "this system cannot keep the step away from OpenDuct's files (only Linux can, with Landlock), {ALLOW}"
     ))
 }
 

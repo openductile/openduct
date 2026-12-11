@@ -24,10 +24,16 @@ pub(crate) struct StartArgs {
     #[arg(long = "studio-host", env = "OPENDUCT_STUDIO_HOSTS", value_delimiter = ',')]
     studio_hosts: Vec<String>,
     /// The address people and other systems reach the studio by (https://flows.example.com): the one-time addresses
-    /// of runs that wait for a form, an approval or a call start with it. Default: the first --studio-host, or the
-    /// studio's own address.
+    /// of runs that wait for a form, an approval or a call start with it (default: the first --studio-host, or the
+    /// studio's own address), and vendors send people back to <it>/oauth/callback after an app sign-in (default:
+    /// http://localhost:<port>, when the studio listens on this machine's own address; otherwise app sign-ins need it).
     #[arg(long = "studio-url", env = "OPENDUCT_STUDIO_URL")]
     studio_url: Option<String>,
+    /// The name app sign-ins' states give this installation (small letters, digits and '-', at most 63): what tells
+    /// installations apart when several give vendors one return address. Default: sixteen hex digits derived from the
+    /// installation's key.
+    #[arg(long = "installation-id", env = "OPENDUCT_INSTALLATION_ID")]
+    installation_id: Option<String>,
     /// A desktop a computer step may work, named: office=10.0.0.12:5900 (its VNC address). Repeated or
     /// comma-separated for several; none by default. Run each as a machine or a container of its own: a model acts
     /// on it. Every workspace may use every desktop given here.
@@ -36,6 +42,14 @@ pub(crate) struct StartArgs {
     /// Mark session cookies Secure: the studio is reached over HTTPS, through a proxy that ends TLS.
     #[arg(long, env = "OPENDUCT_STUDIO_SECURE_COOKIES")]
     studio_secure_cookies: bool,
+    /// The certificate the studio serves HTTPS with (PEM: its own first, then the chain), with --studio-tls-key.
+    /// The studio then speaks HTTPS only, TLS 1.3 only, and its cookies are Secure. Read when OpenDuct starts: a
+    /// renewed certificate is taken by a restart.
+    #[arg(long, env = "OPENDUCT_STUDIO_TLS_CERT", value_name = "FILE")]
+    studio_tls_cert: Option<std::path::PathBuf>,
+    /// The private key of --studio-tls-cert (PEM).
+    #[arg(long, env = "OPENDUCT_STUDIO_TLS_KEY", value_name = "FILE")]
+    studio_tls_key: Option<std::path::PathBuf>,
     /// Let workflows and the studio's pipelines reach this machine's own network: localhost, private ranges,
     /// link-local (a model server or a database beside OpenDuct, say). Off by default, so no workspace's workflow or
     /// pipeline can read what sits beside OpenDuct - a cloud's metadata service among it.
@@ -128,6 +142,59 @@ pub(crate) struct StartArgs {
     /// Steps on this machine's Python and Node.js: which interpreters, and where their packages come from.
     #[command(flatten)]
     runtimes: crate::packages_cmd::RuntimeArgs,
+    #[command(flatten)]
+    unattended: Unattended,
+}
+
+/// Setting the studio up without a first visit, and what it allows: for a studio that is part of a service of its own,
+/// or open to the internet from its first minute.
+#[derive(Debug, Args)]
+struct Unattended {
+    /// The installation's admin, made as it starts (ops@example.com): the first visit then makes no account. Needs
+    /// --admin-token-file. Where people sign in with a password, the admin's first password is the token.
+    #[arg(long, env = "OPENDUCT_SETUP_ADMIN", requires = "admin_token_file")]
+    setup_admin: Option<String>,
+    /// A file holding the token that acts as the installation's admin on the studio's API (Authorization: Bearer):
+    /// 32 to 256 characters, made beforehand (openssl rand -hex 32). Needs --setup-admin.
+    #[arg(long, env = "OPENDUCT_ADMIN_TOKEN_FILE", requires = "setup_admin")]
+    admin_token_file: Option<std::path::PathBuf>,
+    /// Take no passwords: signing in with one, the first visit's setup and changing one are refused, and members are
+    /// made without one. People come in another way: a frame a site makes for them, or a token.
+    #[arg(long, env = "OPENDUCT_NO_PASSWORD_SIGN_IN")]
+    no_password_sign_in: bool,
+    /// A file holding the key credentials are sealed with (32 random bytes, or their base64 or hex), kept outside the
+    /// data directory: a copy of the data alone opens no credential. Never made: a missing or wrong file stops the
+    /// start, and so does starting without it once it was used.
+    #[arg(long, env = "OPENDUCT_STUDIO_KEY_FILE")]
+    studio_key_file: Option<std::path::PathBuf>,
+    /// The memory each script's process may take, in MiB (1024 unless set).
+    #[arg(long, env = "OPENDUCT_SCRIPT_MEMORY_MIB", value_parser = clap::value_parser!(u64).range(512..=65_536))]
+    script_memory_mib: Option<u64>,
+    /// How many scripts run at once; more wait their turn, in order, none refused. Any number unless set.
+    #[arg(long, env = "OPENDUCT_SCRIPTS_AT_ONCE", value_parser = clap::value_parser!(u64).range(1..=4096))]
+    scripts_at_once: Option<u64>,
+    /// The shortest time in seconds a schedule may leave between two runs, or a trigger that looks for new items
+    /// between two looks: a workflow asking for more is refused when it is saved or turned on. Any unless set.
+    #[arg(long, env = "OPENDUCT_FASTEST_SCHEDULE_SECS", value_parser = clap::value_parser!(u64).range(1..=86_400))]
+    fastest_schedule_secs: Option<u64>,
+}
+
+impl Unattended {
+    fn install(&self) -> openduct_studio::Install {
+        openduct_studio::Install {
+            setup_admin: self.setup_admin.clone(),
+            admin_token_file: self.admin_token_file.clone(),
+            no_password_sign_in: self.no_password_sign_in,
+            key_file: self.studio_key_file.clone(),
+        }
+    }
+
+    fn scripts(&self) -> openduct_studio::ScriptLimits {
+        openduct_studio::ScriptLimits {
+            memory_mib: self.script_memory_mib,
+            at_once: self.scripts_at_once.and_then(|n| usize::try_from(n).ok()),
+        }
+    }
 }
 
 fn keep_values_of(text: &str) -> Result<openduct_flow::keep_values::KeepValues, String> {
@@ -147,6 +214,8 @@ pub(crate) async fn run(args: StartArgs) -> Result<(), String> {
     args.runtimes.check()?;
     // What the workflows' histories keep, where a workflow does not say.
     openduct_flow::runs::keep::set_installation(openduct_flow::runs::KeepRuns::from_flags(&args.keep_runs)?)?;
+    // the studio over HTTPS: the certificate and key are read before anything starts.
+    let studio_tls = studio_tls(args.studio_tls_cert.as_deref(), args.studio_tls_key.as_deref())?;
     // computer use: the desktops given are read before anything starts.
     let desktops = std::sync::Arc::new(openduct_flow::computer::Desktops::parse(&args.desktops)?);
     if !desktops.names().is_empty() {
@@ -269,6 +338,7 @@ pub(crate) async fn run(args: StartArgs) -> Result<(), String> {
         hosts: args.studio_hosts,
         key_dir,
         secure_cookies: args.studio_secure_cookies,
+        tls: studio_tls, // the studio over HTTPS
         allow_private_network: args.allow_private_network,
         model_calls_unmasked: args.model_calls_unmasked,
         cluster_secret,
@@ -278,6 +348,7 @@ pub(crate) async fn run(args: StartArgs) -> Result<(), String> {
         desktops, // computer use
         // forms-and-resume
         public_url: args.studio_url,
+        installation: args.installation_id,
         browser,                                 // browser
         files_roots,                             // storage
         commands: std::sync::Arc::new(commands), // command and SSH
@@ -293,6 +364,13 @@ pub(crate) async fn run(args: StartArgs) -> Result<(), String> {
         installation_token, // installation
         runtimes,
         setup_token,
+        // Set up as it starts, and what it allows.
+        install: args.unattended.install(),
+        scripts: args.unattended.scripts(),
+        fastest_schedule: args
+            .unattended
+            .fastest_schedule_secs
+            .map(std::time::Duration::from_secs),
     })
     .await;
     let studio = match studio {
@@ -305,9 +383,10 @@ pub(crate) async fn run(args: StartArgs) -> Result<(), String> {
     };
     let page = studio.addr();
     let built = studio.has_page();
+    let scheme = if studio.serves_https() { "https" } else { "http" };
     say("OpenDuct is running.");
     say(&format!(
-        "  Studio:  http://{}{}",
+        "  Studio:  {scheme}://{}{}",
         reachable(page),
         if built { "" } else { "   (built without its page)" }
     ));
@@ -353,6 +432,33 @@ pub(crate) async fn run(args: StartArgs) -> Result<(), String> {
         let _ = broker.await;
     }
     outcome
+}
+
+/// The studio's certificate and key, when both are given; refused, saying why, when only one is or they cannot be
+/// read.
+fn studio_tls(
+    cert: Option<&std::path::Path>,
+    key: Option<&std::path::Path>,
+) -> Result<Option<openduct_studio::Tls>, String> {
+    match (cert, key) {
+        (None, None) => Ok(None),
+        (Some(_), None) => {
+            Err("--studio-tls-cert needs --studio-tls-key, the certificate's private key: give both, or neither"
+                .to_owned())
+        }
+        (None, Some(_)) => {
+            Err("--studio-tls-key needs --studio-tls-cert, the certificate it is the key of: give both, or neither"
+                .to_owned())
+        }
+        (Some(cert), Some(key)) => {
+            let tls = openduct_studio::Tls::from_pem_files(cert, key)?;
+            tracing::info!(
+                certificate = %cert.display(),
+                "the studio serves HTTPS only (TLS 1.3)"
+            );
+            Ok(Some(tls))
+        }
+    }
 }
 
 /// A line for whoever started OpenDuct. Nobody may be reading (output closed, `| head -1`): that is no reason to

@@ -81,6 +81,41 @@ characters) - read back from the last 1,000 runs when it starts.
 - What a person writes, and what the site says about them, is a run's input: it is kept in the workflow's history
   of runs, as every run's input is, for 14 days.
 
+## Other agents, over A2A
+
+A chat whose trigger says `a2a: true` is served to other agents too, over A2A (the Agent2Agent protocol, version 1.0,
+its JSON-RPC binding), with a workspace API token ([API tokens](../api.md)) - its workspace, role, scopes and
+requests a minute holding as for any request of the public API:
+
+```yaml
+trigger:
+  chat:
+    a2a:
+      description: Answers questions about orders.   # its card's; the workflow's description when left out
+      examples: ["Where is order A-1042?"]          # up to 10
+```
+
+- `GET /api/workflows/<id>/a2a/.well-known/agent-card.json` is its agent card: the workflow's name, what it does,
+  its address, and that it takes a bearer token. It is given only to a caller with a token (a viewer's will do):
+  nothing of a workspace is shown to anyone without one.
+- `POST /api/workflows/<id>/a2a` takes JSON-RPC requests (an editor's token). `SendMessage`: the message's text and
+  data parts (data as JSON) are the chat's message, and its `contextId` is the conversation - one is made when it
+  has none, and given back. It runs as a chat message does: in order with the conversation's others, given its
+  earlier turns (`history`), within the chat's limits. The answer is a task whose id is its run's:
+  `TASK_STATE_COMPLETED` with the answer as an artifact (text, and the respond step's body as data when it is a
+  record); `TASK_STATE_INPUT_REQUIRED` when the run asks the conversation a question - the next message in the same
+  `contextId` is its answer; `TASK_STATE_FAILED` with the chat's error words, never the run's error;
+  `TASK_STATE_WORKING` when the run takes longer than the chat's `wait`. `GetTask` (`{id}`) reads a task again,
+  from the workflow's history, until it is done.
+- `CancelTask` is refused (`-32002`: a run goes on to its end); streaming, push notifications and listing tasks are
+  not served (`-32004`); a file part is refused (`-32005`); a request whose `A2A-Version` is of another major version
+  than 1 (as `0.3` or `2.0`) is refused (`-32009`); one that says none is taken as 1.0.
+
+A run started over A2A says so in its trigger (`trigger.via` is `a2a`, `trigger.caller` the token's name), and only
+such a run is a task there. In a workspace that keeps nothing, a task's answer is given once, when it is made; read
+again, a finished task says it is done and holds no answer. An agent of another workflow reaches this one with an
+`a2a_agent` tool ([agents elsewhere](ai-agents.md#agents-that-hand-over-and-agents-elsewhere)).
+
 ## During a run: saying, asking, files
 
 A run can talk to the person before its answer, ask them something and wait for the reply, and take the files they
@@ -95,7 +130,7 @@ steps:
   - name: size
     chat_message: { ask: "Which size would you like?", timeout: 30m, on_timeout: continue }
   - name: answer
-    set: { text: "'Sending size ' + steps.size.message" }
+    set: { text: '{{ "Sending size " & steps.size.message }}' }
 ```
 
 - **`say`** shows a message at once, before the answer: as a `message` event (`{"text"}`) when the answer streams,
@@ -114,6 +149,6 @@ steps:
   (`steps.<name>.files`). Without `uploads` a chat takes no files.
 - `say` and `ask` work only in a run a chat started; elsewhere `ask` fails the run, saying so.
 
-**Try the chat**, in the trigger's window, runs the workflow as it is in the editor - saved or not, on or off - on
+**Try the chat**, in the trigger's window, runs the workflow as it is in the editor - saved or not, draft or live - on
 each message, as Preview does: the model is asked for real, what writes is only shown. The panel keeps the
 conversation and sends it with each message; the last run's steps are shown below it.

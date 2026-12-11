@@ -2,12 +2,14 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // The open tabs across the top: every page and workflow opened from the side stays open as a tab until closed,
-// remembered in this browser for each workspace. Workflows is always the first.
+// remembered in this browser for each workspace. Workflows is always the first. A workflow's tab carries the red count of
+// what it has to look at before it goes live: pressed, it opens the list.
 
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { Glyph } from "./Sidebar";
+import { lookWords } from "./LookFirst";
 
-export type OpenTab = { path: string; title: string; dirty?: boolean };
+export type OpenTab = { path: string; title: string; dirty?: boolean; /** A workflow's things to look at before it goes live (the studio's count, never kept). */ look?: number };
 
 const HOME: OpenTab = { path: "/dashboard", title: "Dashboard" };
 
@@ -59,7 +61,15 @@ export function useTabs(workspace: string) {
   return { tabs, open, close, name };
 }
 
-export function TabBar(props: { tabs: OpenTab[]; current: string; onGo: (path: string) => void; onClose: (path: string) => void; end?: ReactNode }) {
+export function TabBar(props: {
+  tabs: OpenTab[];
+  current: string;
+  onGo: (path: string) => void;
+  onClose: (path: string) => void;
+  /** A tab's red count pressed: its workflow opens, the list under the count. */
+  onLook?: (path: string, from: HTMLElement) => void;
+  end?: ReactNode;
+}) {
   const row = useRef<HTMLDivElement>(null);
   // Whether there are tabs out of sight before or after those shown: the arrows page to them.
   const [more, setMore] = useState({ before: false, after: false });
@@ -88,11 +98,10 @@ export function TabBar(props: { tabs: OpenTab[]; current: string; onGo: (path: s
   };
   return (
     <div className="tabbar">
-      {(more.before || more.after) && (
-        <button className="tab-arrow" aria-label="Tabs before" title="Tabs before" disabled={!more.before} onClick={() => page(-1)}>
-          ‹
-        </button>
-      )}
+      {/* Always there, dim when there is nothing more that way: a move button each way, < and >. */}
+      <button className="tab-arrow" aria-label="Tabs before" title="Tabs before" disabled={!more.before} onClick={() => page(-1)}>
+        ‹
+      </button>
       <div className="open-tabs" role="tablist" aria-label="Open tabs" ref={row} onScroll={measure}>
         {props.tabs.map((t) => {
           const here = t.path === props.current;
@@ -116,6 +125,11 @@ export function TabBar(props: { tabs: OpenTab[]; current: string; onGo: (path: s
                 <Glyph name={glyphOf(t.path)} size={14} />
                 <span className="tab-title">{t.title}</span>
               </button>
+              {!!t.look && t.look > 0 && (
+                <button className="look-count tab-look" aria-label={lookWords(t.look)} title={lookWords(t.look)} aria-haspopup="dialog" onClick={(e) => props.onLook?.(t.path, e.currentTarget)}>
+                  {t.look}
+                </button>
+              )}
               {t.dirty && <span className="tab-dot" aria-label="not saved" />}
               {closable && (
                 <button className="tab-close" aria-label={`Close ${t.title}`} title="Close" onClick={() => props.onClose(t.path)}>
@@ -126,11 +140,9 @@ export function TabBar(props: { tabs: OpenTab[]; current: string; onGo: (path: s
           );
         })}
       </div>
-      {(more.before || more.after) && (
-        <button className="tab-arrow" aria-label="Tabs after" title="Tabs after" disabled={!more.after} onClick={() => page(1)}>
-          ›
-        </button>
-      )}
+      <button className="tab-arrow" aria-label="Tabs after" title="Tabs after" disabled={!more.after} onClick={() => page(1)}>
+        ›
+      </button>
       {props.end && <div className="tab-end">{props.end}</div>}
     </div>
   );

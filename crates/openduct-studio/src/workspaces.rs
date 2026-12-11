@@ -9,7 +9,7 @@ use hyper::{Method, StatusCode};
 use serde_json::{Value, json};
 
 use crate::State;
-use crate::api::{account_problem, changing, new_user, signed_in, text};
+use crate::api::{account_problem, changing, details_problem, new_user, signed_in, text};
 use crate::http::{Answer, Call, json, problem};
 use crate::model::{Member, Role, SCHEMA, Workspace, member_key, new_id, now};
 
@@ -140,7 +140,24 @@ async fn remove(state: &State, call: &Call, id: &str) -> Answer {
         .iter()
         .any(|(_, w)| w.workspace == id && w.active && w.deleted.is_none());
     if running {
-        return problem(StatusCode::CONFLICT, "turn the workspace's workflows off first");
+        return problem(
+            StatusCode::CONFLICT,
+            "make the workspace's workflows drafts first",
+        );
+    }
+    // The installation keeps one workspace at least: the studio has nowhere to be without one.
+    let others = state
+        .model
+        .workspaces
+        .all()
+        .await
+        .iter()
+        .any(|(other, w)| other != id && w.deleted.is_none());
+    if !others {
+        return problem(
+            StatusCode::CONFLICT,
+            "the last workspace stays: make another before removing this one",
+        );
     }
     workspace.deleted = Some(now());
     match state.model.workspaces.put(id, &workspace).await {
@@ -209,15 +226,26 @@ async fn add_member(state: &State, call: &Call, id: &str) -> Answer {
             // Someone new: an account, with the first password the admin gives them to change.
             let name = text(&call.body, "name").trim().to_owned();
             let password = text(&call.body, "password").to_owned();
-            if let Some(why) = account_problem(&email, &name, &password) {
+            // unattended setup: where the studio takes no passwords, the account has none: they sign in another way.
+            let passwords = state.install.passwords();
+            let why = if passwords {
+                account_problem(&email, &name, &password)
+            } else {
+                details_problem(&email, &name)
+            };
+            if let Some(why) = why {
                 return problem(
                     StatusCode::UNPROCESSABLE_ENTITY,
                     &format!("a new person needs {why}"),
                 );
             }
-            let user = match new_user(&email, &name, &password, false).await {
-                Ok(u) => u,
-                Err(e) => return problem(StatusCode::INTERNAL_SERVER_ERROR, &e),
+            let user = if passwords {
+                match new_user(&email, &name, &password, false).await {
+                    Ok(u) => u,
+                    Err(e) => return problem(StatusCode::INTERNAL_SERVER_ERROR, &e),
+                }
+            } else {
+                crate::install::passwordless(&email, &name)
             };
             if let Err(e) = state.model.users.put(&email, &user).await {
                 return problem(StatusCode::SERVICE_UNAVAILABLE, &e);

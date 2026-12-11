@@ -9,7 +9,7 @@ use std::process::ExitCode;
 
 use serde_json::{Value as Json, json};
 
-use crate::{MEMORY, Script, engine, on_big_stack};
+use crate::{MEMORY, MEMORY_MIB, Script, engine, on_big_stack};
 
 /// The most input read: the script and what it is given.
 const MAX_INPUT: u64 = 64 * 1024 * 1024;
@@ -27,14 +27,14 @@ pub fn main() -> ExitCode {
     let script = read
         .map_err(|e| e.to_string())
         .and_then(|_| serde_json::from_slice::<Json>(&input).map_err(|e| e.to_string()))
-        .and_then(|json| Script::from_json(&json));
+        .and_then(|json| Script::from_json(&json).map(|s| (s, memory_of(&json))));
     drop(input);
     let answer = match script {
         Err(e) => json!({ "error": format!("not a script: {e}") }),
-        Ok(script) => {
+        Ok((script, memory)) => {
             let ran = on_big_stack(move || {
                 // From here this process starts nothing more: not even a thread, so the script's is made first.
-                limit(&script);
+                limit(&script, memory);
                 confine();
                 engine(&script)
             });
@@ -56,21 +56,36 @@ pub fn main() -> ExitCode {
     }
 }
 
-/// Limits the operating system holds the process to. One it does not take (macOS keeps no address-space limit) is let
-/// go: the time limit and the engines' own confinement still hold.
-fn limit(script: &Script) {
-    use rustix::process::{Resource, Rlimit, setrlimit};
+/// The memory the process may take, as the program that started it says: within [`MEMORY_MIB`], [`MEMORY`] when it
+/// says nothing.
+fn memory_of(request: &Json) -> u64 {
+    const MIB: u64 = 1024 * 1024;
+    request.get("memory").and_then(Json::as_u64).map_or(MEMORY, |m| {
+        m.clamp(MEMORY_MIB.start() * MIB, MEMORY_MIB.end() * MIB)
+    })
+}
+
+/// The limits the process is held to, each with its value.
+fn limits(script: &Script, memory: u64) -> [(rustix::process::Resource, u64); 7] {
+    use rustix::process::Resource;
     // A backstop: the program stops the script at its time well before this.
     let cpu = script.time.as_secs() + 10;
-    for (resource, value) in [
-        (Resource::As, MEMORY),
-        (Resource::Data, MEMORY),
+    [
+        (Resource::As, memory),
+        (Resource::Data, memory),
         (Resource::Cpu, cpu),
         (Resource::Fsize, 0),
         (Resource::Core, 0),
         (Resource::Nofile, 16),
         (Resource::Nproc, 0),
-    ] {
+    ]
+}
+
+/// Limits the operating system holds the process to. One it does not take (macOS keeps no address-space limit) is let
+/// go: the time limit and the engines' own confinement still hold.
+fn limit(script: &Script, memory: u64) {
+    use rustix::process::{Rlimit, setrlimit};
+    for (resource, value) in limits(script, memory) {
         let _ = setrlimit(
             resource,
             Rlimit {
@@ -99,3 +114,29 @@ fn confine() {
 
 #[cfg(not(target_os = "linux"))]
 const fn confine() {}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+    use rustix::process::Resource;
+
+    #[test]
+    fn the_memory_is_the_one_the_program_gives_within_bounds_and_1_gib_unless_said() {
+        const MIB: u64 = 1024 * 1024;
+        assert_eq!(memory_of(&json!({})), MEMORY);
+        assert_eq!(memory_of(&json!({ "memory": 768 * MIB })), 768 * MIB);
+        assert_eq!(
+            memory_of(&json!({ "memory": MIB })),
+            MEMORY_MIB.start() * MIB,
+            "never less than the engine needs"
+        );
+        assert_eq!(memory_of(&json!({ "memory": "lots" })), MEMORY);
+        let script =
+            Script::from_json(&json!({ "language": "javascript", "code": "", "time_ms": 5000 })).unwrap();
+        let held = limits(&script, 768 * MIB);
+        assert!(held.contains(&(Resource::As, 768 * MIB)) && held.contains(&(Resource::Data, 768 * MIB)));
+        assert!(held.contains(&(Resource::Cpu, 15)) && held.contains(&(Resource::Nproc, 0)));
+    }
+}

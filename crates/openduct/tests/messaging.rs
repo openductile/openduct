@@ -172,7 +172,7 @@ fn discords_signed_interactions_are_answered_and_run_and_teams_check_is_answered
     credential(
         &studio,
         &signed,
-        json!({ "name": "teams", "kind": "teams", "fields": { "access_token": "eyJ0" } }),
+        json!({ "name": "teams", "kind": "teams", "fields": { "access_token": "eyJ0", "client_id": "cid", "client_secret": "csecret" } }),
     );
     let (_, teams_hook) = made(
         &studio,

@@ -1,0 +1,62 @@
+# The same workflow with one rule changed: an invoice paid in part counts as paid. Compared with month-end.yaml on
+# the same cases, it is worse - a case that expected a missed goal now meets it. Try it:
+#
+#   openduct workflow check examples/cases/month-end.yaml
+#   openduct workflow test examples/cases/month-end.yaml --cases
+#   openduct workflow compare examples/cases/month-end.yaml examples/cases/month-end-counts-part-paid.yaml --cases examples/cases/month-end.cases
+#
+# Nothing is sent: the two HTTP steps answer with a sample, or with what a case gives them.
+format: 2
+name: Month end
+description: >-
+  On the first of each month, reads last month's invoices from the accounting system, counts those paid in full and
+  tells the finance channel. Its goal: at least three in four invoices paid in full.
+trigger:
+  schedule: { every: month, on: [1], at: "07:00" }
+sample:
+  scheduled_at: "2026-12-01T07:00:00Z"
+# What each run is for, with a number: measured at the end of a run that ends well.
+goal:
+  what: Every invoice of the month is paid in full
+  measure: "{{ steps.tally.paid }}"
+  of: "{{ steps.tally.invoices }}"
+  target: at least 75%
+  unit: invoices paid in full
+# A case kept in the workflow itself, versioned with it. More are in the folder month-end.cases beside this file.
+cases:
+  - name: the-sample-month
+    expect:
+      goal: met
+      steps:
+        tally: { paid: 3, invoices: 4 }
+steps:
+  - name: invoices
+    http:
+      url: https://accounting.example.com/api/invoices
+      credential: accounting
+      sample:
+        invoices:
+          - { number: INV-1101, amount: 1200, open: 0 }
+          - { number: INV-1102, amount: 860, open: 0 }
+          - { number: INV-1103, amount: 2400, open: 0 }
+          - { number: INV-1104, amount: 310, open: 310 }
+    on_error: continue
+  # When the accounting system cannot be read, the run stops and says why, before anyone is told a wrong number.
+  - name: unread
+    if:
+      when: "{{ Not(IsBlank(steps.invoices.error)) }}"
+      then:
+        - name: stopped
+          stop: { error: "the invoices could not be read" }
+  - name: tally
+    set:
+      invoices: "{{ length(steps.invoices.body.invoices) }}"
+      paid: "{{ length(filter(steps.invoices.body.invoices, i -> i.open < i.amount)) }}"
+  - name: told
+    http:
+      method: POST
+      url: https://chat.example.com/api/messages
+      credential: chat
+      json:
+        channel: "#finance"
+        text: '{{ steps.tally.paid & " of " & steps.tally.invoices & " invoices paid in full" }}'

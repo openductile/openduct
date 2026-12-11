@@ -14,14 +14,14 @@ reference pages, <https://developers.google.com/books/docs/v1/reference> and
   library. In the [Google Cloud console](https://console.cloud.google.com), turn on the **Books API**, then
   **APIs & Services → Credentials → Create credentials → API key** (restrict it to the Books API). Sent as `key=`.
 
-### Registering this installation with Google (once, by its admin, for the sign-in)
+### Your OAuth client at Google (made by whoever adds the credential, for the sign-in)
 
 1. In the Google Cloud console, make (or pick) a project and turn on the **Books API**.
 2. **APIs & Services → OAuth consent screen**: set it up, with the scope `https://www.googleapis.com/auth/books`.
 3. **APIs & Services → Credentials → Create credentials → OAuth client ID**: a **Web application**, with the
-   authorised redirect URI shown in OpenDuct under **Settings → App sign-ins** (`https://<your studio>/oauth/callback`).
-4. Copy its **Client ID** and **Client secret** into **Settings → App sign-ins → Google Books**. One OAuth client
-   serves every Google app of this installation: give it each app's scope.
+   authorised redirect URI shown in the credential's form in OpenDuct (`https://<your studio>/oauth/callback`).
+4. In OpenDuct, add a Google Books credential with **Sign in with Google**, type its **Client ID** and **Client
+   secret**, and **Connect**.
 
 ## Actions
 

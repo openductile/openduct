@@ -11,19 +11,19 @@ Written by hand from Zoom's Chat API reference, <https://developers.zoom.us/docs
 /chat/users/me/messages`, `GET /chat/users/me/channels`, `GET /chat/users/me/messages`, their granular scopes and the
 `{code, message}` refusals. Labels and descriptions are our own words.
 
-## Registering this installation with Zoom (once, by its admin)
+## Your app at Zoom (made by whoever adds the credential)
 
 1. In the [Zoom App Marketplace](https://marketplace.zoom.us), **Develop → Build App → General App**, managed by
    each user (user-managed).
-2. In the app's OAuth settings, give the redirect URL shown in OpenDuct under **Settings → App sign-ins**
+2. In the app's OAuth settings, give the redirect URL shown in the credential's form in OpenDuct
    (`https://<your studio>/oauth/callback`).
 3. Under **Scopes**, add only: `team_chat:write:user_message` (post), `team_chat:read:list_user_channels` (list
    channels) and `team_chat:read:list_user_messages` (read messages). Zoom asks a person for the scopes the app has;
    the sign-in names none of its own.
-4. Copy the **Client ID** and **Client secret** into **Settings → App sign-ins → Zoom Team Chat**.
+4. Copy the **Client ID** and **Client secret**: the credential's form asks for them.
 
-This is a registration of its own, beside the Zoom (meetings) app's, so a workflow that only posts messages never
-holds a token that can change meetings.
+Make it an app of its own, apart from one made for the Zoom (meetings) app, so a workflow that only posts messages
+never holds a token that can change meetings.
 
 ## Connecting an account
 

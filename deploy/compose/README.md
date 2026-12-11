@@ -47,6 +47,6 @@ Everything listens on this machine only ([what that leaves open](../../docs/secu
 
 This setup speaks plain Kafka and HTTP on `127.0.0.1`. For other machines:
 
-- put the studio behind HTTPS (`--studio-host`, `--studio-secure-cookies`);
+- put the studio behind HTTPS (`--studio-host`, `--studio-secure-cookies`, and `--studio-url` for app sign-ins);
 - turn on Kafka TLS and sign-in ([docs/security.md](../../docs/security.md));
 - see [docs/deployment.md](../../docs/deployment.md) for more nodes.

@@ -15,14 +15,14 @@ Two ways:
   **Create new token**. It acts as you, with all you can see and do.
 - **Sign in with Asana** (`asana_oauth`), for a workspace that connects its own account.
 
-### Registering this installation with Asana (once, by its admin)
+### Your app at Asana (made by whoever adds the credential)
 
 1. In the [developer console](https://app.asana.com/0/my-apps), **Create new app**.
-2. Under **OAuth**, add the redirect URL shown in OpenDuct under **Settings → App sign-ins**
+2. Under **OAuth**, add the redirect URL shown in the credential's form in OpenDuct
    (`https://<your studio>/oauth/callback`), and choose the permission scopes `tasks:read`, `tasks:write`,
    `tasks:delete`, `projects:read`, `projects:write`, `stories:read`, `stories:write`, `workspaces:read`,
    `users:read`, `tags:read` and `teams:read`.
-3. Copy the **Client ID** and **Client secret** into **Settings → App sign-ins → Asana**.
+3. Copy the **Client ID** and **Client secret**: the credential's form asks for them.
 
 Then, under Credentials, add an Asana credential and **Connect**.
 

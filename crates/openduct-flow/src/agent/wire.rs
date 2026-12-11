@@ -6,7 +6,10 @@
 //! step's own ([`crate::ai::chat_request`]: the credential's address, key, headers and model), the conversation and
 //! the tools put in it. For a credential whose `api` is `messages`, the conversation and the tools are translated
 //! into that shape - the system messages as its `system`, each call as a `tool_use` block, each result as a
-//! `tool_result` block of a user turn - and its answer is translated back.
+//! `tool_result` block of a user turn - and its answer is translated back. A `messages` model that thinks first gives
+//! its thinking as blocks of their own (`thinking`, `redacted_thinking`): they are kept with its turn, as they came,
+//! and given back first in that turn - a service that lets a model think between tool calls asks for them back
+//! unchanged. The chat completions shape has no such blocks, and none are sent in it.
 
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -43,16 +46,27 @@ pub(crate) struct Call {
     pub id: String,
     pub name: String,
     pub arguments: String,
+    /// Why it may not run, when its arguments hold a masked value's placeholder that could not be put back
+    /// ([`crate::masking`]): said to the model in the place of the tool's result.
+    pub refused: Option<String>,
 }
+
+/// The most thinking blocks one answer keeps.
+const MAX_THINKING_BLOCKS: usize = 64;
 
 /// What the model answered.
 #[derive(Debug, Clone)]
 pub(crate) struct Reply {
     pub text: String,
     pub calls: Vec<Call>,
+    /// A `messages` model's thinking blocks, as they came: given back with its turn.
+    pub thinking: Vec<Json>,
     pub finish: String,
     pub prompt_tokens: Option<u64>,
     pub completion_tokens: Option<u64>,
+    /// Of the tokens in, what the service read from its cache and what it wrote to it.
+    pub cache_read: u64,
+    pub cache_write: u64,
     pub model: Option<String>,
 }
 
@@ -134,6 +148,79 @@ pub(crate) fn request(a: &Asked<'_>) -> Result<HttpRequest, String> {
     Ok(request)
 }
 
+/// A `messages` request with the marks that ask its service to keep the request's start in its cache, so the next
+/// request that begins the same reads it from there: one at the end of the instructions (or of the tools, with no
+/// instructions) - the start every turn of the step shares, and every run of it - and one at the end of the
+/// conversation so far, which the next turn begins with. Only a request that offers tools is marked - one that does not
+/// is the last of its run - and the conversation's mark only while the model may still call one (`answer_now`: it is
+/// asked to answer, and nothing follows it). A service writes a request's start to its cache only when it is long
+/// enough to be worth it; a shorter one is sent as it would be unmarked.
+pub(crate) fn mark_cache(request: &mut HttpRequest, answer_now: bool) {
+    let Some((kind, bytes)) = &request.body else {
+        return;
+    };
+    let Ok(mut body) = serde_json::from_slice::<Json>(bytes) else {
+        return;
+    };
+    if !body
+        .get("tools")
+        .and_then(Json::as_array)
+        .is_some_and(|t| !t.is_empty())
+    {
+        return;
+    }
+    let mark = json!({ "type": "ephemeral" });
+    let marked_instructions = match body.get_mut("system") {
+        Some(Json::String(text)) if !text.trim().is_empty() => {
+            let text = std::mem::take(text);
+            put(
+                &mut body,
+                "system",
+                json!([{ "type": "text", "text": text, "cache_control": mark }]),
+            );
+            true
+        }
+        _ => false,
+    };
+    if !marked_instructions
+        && let Some(last) = body
+            .get_mut("tools")
+            .and_then(Json::as_array_mut)
+            .and_then(|t| t.last_mut())
+    {
+        put(last, "cache_control", mark.clone());
+    }
+    if !answer_now
+        && let Some(last) = body
+            .get_mut("messages")
+            .and_then(Json::as_array_mut)
+            .and_then(|m| m.last_mut())
+    {
+        match last.get_mut("content") {
+            Some(Json::String(text)) if !text.is_empty() => {
+                let text = std::mem::take(text);
+                put(
+                    last,
+                    "content",
+                    json!([{ "type": "text", "text": text, "cache_control": mark }]),
+                );
+            }
+            Some(Json::Array(blocks)) => {
+                if let Some(block) = blocks.last_mut().filter(|b| {
+                    !matches!(
+                        b.get("type").and_then(Json::as_str),
+                        Some("thinking" | "redacted_thinking")
+                    ) && b.get("text").and_then(Json::as_str) != Some("")
+                }) {
+                    put(block, "cache_control", mark);
+                }
+            }
+            _ => {}
+        }
+    }
+    request.body = Some((kind.clone(), body.to_string().into_bytes()));
+}
+
 /// The conversation as the chat completions API takes it: only the fields it knows.
 fn to_chat(conversation: &[Json]) -> Vec<Json> {
     conversation
@@ -180,7 +267,12 @@ fn to_messages(conversation: &[Json]) -> (Vec<String>, Vec<Json>) {
         match m.get("role").and_then(Json::as_str).unwrap_or("user") {
             "system" => system.push(text_of(m)),
             "assistant" => {
-                let mut blocks = Vec::new();
+                // Its thinking first, unchanged, as the service gave it.
+                let mut blocks: Vec<Json> = m
+                    .get("thinking")
+                    .and_then(Json::as_array)
+                    .cloned()
+                    .unwrap_or_default();
                 let text = text_of(m);
                 if !text.is_empty() {
                     blocks.push(json!({ "type": "text", "text": text }));
@@ -201,7 +293,12 @@ fn to_messages(conversation: &[Json]) -> (Vec<String>, Vec<Json>) {
                         "input": input,
                     }));
                 }
-                if blocks.is_empty() {
+                if blocks.iter().all(|b| {
+                    matches!(
+                        b.get("type").and_then(Json::as_str),
+                        Some("thinking" | "redacted_thinking")
+                    )
+                }) {
                     blocks.push(json!({ "type": "text", "text": "(no answer)" }));
                 }
                 turns.push(json!({ "role": "assistant", "content": blocks }));
@@ -261,6 +358,7 @@ pub(crate) fn reply(credential: &Credential, answer: &Json) -> Result<Reply, Str
     let reply = if messages_api(credential) {
         let mut text = String::new();
         let mut calls = Vec::new();
+        let mut thinking = Vec::new();
         for (i, part) in body
             .get("content")
             .and_then(Json::as_array)
@@ -281,7 +379,11 @@ pub(crate) fn reply(credential: &Credential, answer: &Json) -> Result<Reply, Str
                         .unwrap_or_default()
                         .to_owned(),
                     arguments: part.get("input").map_or_else(|| "{}".to_owned(), Json::to_string),
+                    refused: None,
                 }),
+                Some("thinking" | "redacted_thinking") if thinking.len() < MAX_THINKING_BLOCKS => {
+                    thinking.push(part.clone());
+                }
                 _ => {}
             }
         }
@@ -291,12 +393,16 @@ pub(crate) fn reply(credential: &Credential, answer: &Json) -> Result<Reply, Str
             Some("refusal") => "content_filter",
             _ => "stop",
         };
+        let (cache_read, cache_write) = body.get("usage").map(crate::ai::cache_tokens).unwrap_or_default();
         Reply {
             text,
             calls,
+            thinking,
             finish: finish.to_owned(),
-            prompt_tokens: body.pointer("/usage/input_tokens").and_then(Json::as_u64),
+            prompt_tokens: body.get("usage").and_then(crate::ai::messages_tokens_in),
             completion_tokens: body.pointer("/usage/output_tokens").and_then(Json::as_u64),
+            cache_read,
+            cache_write,
             model,
         }
     } else {
@@ -332,11 +438,14 @@ pub(crate) fn reply(credential: &Credential, answer: &Json) -> Result<Reply, Str
                     Some(other) => other.to_string(),
                     None => "{}".to_owned(),
                 },
+                refused: None,
             })
             .collect();
+        let (cache_read, cache_write) = body.get("usage").map(crate::ai::cache_tokens).unwrap_or_default();
         Reply {
             text,
             calls,
+            thinking: Vec::new(),
             finish: body
                 .pointer("/choices/0/finish_reason")
                 .and_then(Json::as_str)
@@ -344,11 +453,38 @@ pub(crate) fn reply(credential: &Credential, answer: &Json) -> Result<Reply, Str
                 .to_owned(),
             prompt_tokens: body.pointer("/usage/prompt_tokens").and_then(Json::as_u64),
             completion_tokens: body.pointer("/usage/completion_tokens").and_then(Json::as_u64),
+            cache_read,
+            cache_write,
             model,
         }
     };
     if reply.text.trim().is_empty() && reply.calls.is_empty() {
+        if reply.finish == "length" {
+            return Err(
+                "the model reached max_tokens before it answered: raise max_tokens (with thinking on, it holds the \
+                 model's thinking and its answer together)"
+                    .to_owned(),
+            );
+        }
         return Err(format!("the model gave no answer (it stopped: {})", reply.finish));
+    }
+    let mut reply = reply;
+    for refused in answer
+        .get(crate::masking::REFUSED)
+        .and_then(Json::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let place = refused
+            .get("call")
+            .and_then(Json::as_u64)
+            .and_then(|n| usize::try_from(n).ok());
+        if let (Some(call), Some(why)) = (
+            place.and_then(|n| reply.calls.get_mut(n)),
+            refused.get("why").and_then(Json::as_str),
+        ) {
+            call.refused = Some(why.to_owned());
+        }
     }
     Ok(reply)
 }
@@ -361,6 +497,9 @@ pub(crate) fn assistant(reply: &Reply) -> Json {
         Json::String(reply.text.clone())
     };
     let mut message = json!({ "role": "assistant", "content": content });
+    if !reply.thinking.is_empty() {
+        put(&mut message, "thinking", Json::Array(reply.thinking.clone()));
+    }
     if !reply.calls.is_empty() {
         let calls: Vec<Json> = reply
             .calls
@@ -453,6 +592,30 @@ mod tests {
         assert_eq!(body["tools"][0]["function"]["name"], "status");
         assert_eq!(body["response_format"]["type"], "json_object");
         assert!(body.get("tool_choice").is_none());
+        assert!(
+            body.get("reasoning_effort").is_none(),
+            "no word about thinking unless the credential has one"
+        );
+        // A model on this machine, by the built-in choice: each turn asks for no thinking, tools and JSON as before.
+        let mut local = credential(None);
+        local.fields.insert("provider".to_owned(), "ollama".to_owned());
+        let r = request(&Asked {
+            credential: &local,
+            model: "",
+            max_tokens: 300,
+            temperature: Some(0.0),
+            thinking: None,
+            conversation: &conversation,
+            tools: &tools,
+            answer_now: false,
+            json: true,
+            timeout: Duration::from_secs(5),
+        })
+        .unwrap();
+        let asked = sent(&r);
+        assert_eq!(asked["reasoning_effort"], "none");
+        assert_eq!(asked["tools"], body["tools"]);
+        assert_eq!(asked["response_format"], body["response_format"]);
     }
 
     #[test]
@@ -489,6 +652,76 @@ mod tests {
     }
 
     #[test]
+    fn a_models_thinking_is_asked_for_as_the_step_says_and_given_back_first_in_its_turn() {
+        let c = credential(Some("messages"));
+        let tools = tools();
+        let answer = json!({ "status": 200, "body": {
+            "content": [
+                { "type": "thinking", "thinking": "Look it up.", "signature": "EqQB" },
+                { "type": "redacted_thinking", "data": "opaque" },
+                { "type": "tool_use", "id": "t1", "name": "status", "input": { "id": "A-1" } },
+            ],
+            "stop_reason": "tool_use",
+            "usage": { "input_tokens": 20, "output_tokens": 50 },
+        } });
+        let r = reply(&c, &answer).unwrap();
+        assert_eq!(r.thinking.len(), 2);
+        let conversation = vec![
+            json!({ "role": "user", "content": "Where is A-1?" }),
+            assistant(&r),
+            json!({ "role": "tool", "tool_call_id": "t1", "content": "sent" }),
+        ];
+        let asked = |thinking: Option<&str>, credential: &Credential| {
+            sent(
+                &request(&Asked {
+                    credential,
+                    model: "",
+                    max_tokens: 16_000,
+                    temperature: None,
+                    thinking,
+                    conversation: &conversation,
+                    tools: &tools,
+                    answer_now: false,
+                    json: false,
+                    timeout: Duration::from_secs(60),
+                })
+                .unwrap(),
+            )
+        };
+        let body = asked(Some("adaptive"), &c);
+        assert_eq!(body["thinking"], json!({ "type": "adaptive" }));
+        assert_eq!(body["max_tokens"], 16_000);
+        let blocks = body["messages"][1]["content"].as_array().unwrap();
+        assert_eq!(
+            blocks[0],
+            json!({ "type": "thinking", "thinking": "Look it up.", "signature": "EqQB" }),
+            "unchanged, and first"
+        );
+        assert_eq!(blocks[1]["type"], "redacted_thinking");
+        assert_eq!(blocks[2]["type"], "tool_use");
+        // `true`: the service's own default - nothing said of thinking.
+        assert!(asked(Some("true"), &c).get("thinking").is_none());
+        assert_eq!(asked(None, &c)["thinking"], json!({ "type": "disabled" }));
+        // The chat completions shape has no thinking blocks, and is not told "no thinking" when the step asks for it.
+        let mut local = credential(None);
+        local.fields.insert("provider".to_owned(), "ollama".to_owned());
+        let standard = asked(Some("true"), &local);
+        assert!(standard.get("reasoning_effort").is_none());
+        assert!(standard["messages"][1].get("thinking").is_none());
+        assert_eq!(asked(None, &local)["reasoning_effort"], "none");
+        // An answer that ran out of room before it said anything says what to raise.
+        let cut = json!({ "status": 200, "body": {
+            "content": [{ "type": "thinking", "thinking": "", "signature": "s" }],
+            "stop_reason": "max_tokens",
+        } });
+        assert!(
+            reply(&c, &cut)
+                .unwrap_err()
+                .contains("raise max_tokens (with thinking on")
+        );
+    }
+
+    #[test]
     fn a_reply_reads_the_same_from_either_shape() {
         let standard = json!({ "status": 200, "body": {
             "model": "m-1",
@@ -514,6 +747,12 @@ mod tests {
             ("Looking.", "{\"id\":\"A-1\"}")
         );
         assert_eq!(r.finish, "tool_calls");
+        assert_eq!((r.prompt_tokens, r.completion_tokens), (Some(20), Some(5)));
+        // A service that keeps the conversation's start in its cache reports most of a turn beside `input_tokens`.
+        let mut cached = other.clone();
+        cached["body"]["usage"] = json!({ "input_tokens": 6, "cache_read_input_tokens": 480, "cache_creation_input_tokens": 14, "output_tokens": 5 });
+        let r = reply(&credential(Some("messages")), &cached).unwrap();
+        assert_eq!((r.prompt_tokens, r.completion_tokens), (Some(500), Some(5)));
         let kept = assistant(&r);
         assert_eq!(kept["tool_calls"][0]["function"]["name"], "status");
         let refused = json!({ "status": 429, "body": { "error": { "message": "slow down" } } });
@@ -525,7 +764,7 @@ mod tests {
         assert!(
             reply(&credential(None), &empty)
                 .unwrap_err()
-                .contains("no answer (it stopped: length)")
+                .contains("reached max_tokens before it answered: raise max_tokens")
         );
     }
 }

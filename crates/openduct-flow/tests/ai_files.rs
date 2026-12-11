@@ -303,7 +303,9 @@ fn an_agent_is_given_the_run_s_files_with_its_input_on_every_turn() {
     let asked = models.asked();
     assert_eq!(asked.len(), 2);
     for (_, body) in &asked {
-        let user = &body["messages"][0];
+        // After the system message an agent with tools has.
+        let messages = body["messages"].as_array().unwrap();
+        let user = messages.iter().find(|m| m["role"] == "user").unwrap();
         assert_eq!(user["content"][0]["text"], "Is this item in stock?");
         assert_eq!(
             user["content"][1]["image_url"]["url"],
@@ -312,7 +314,13 @@ fn an_agent_is_given_the_run_s_files_with_its_input_on_every_turn() {
         assert!(user.get("files").is_none(), "the mark is not sent: {user}");
     }
     let r = result(&record, "helper");
-    assert_eq!(r["transcript"][0]["files"][0]["name"], "item.webp");
+    let said = r["transcript"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["role"] == "user")
+        .unwrap();
+    assert_eq!(said["files"][0]["name"], "item.webp");
     // The messages shape: the input's text block, then the picture's, in one user turn.
     let models = Models::new(&[("api.anthropic.com", 200, says_messages("Yes."))]);
     let yaml = with_file(

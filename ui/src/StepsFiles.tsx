@@ -11,8 +11,8 @@ import { Area, Expr, Text } from "./Steps";
 type Fields = Record<string, unknown>;
 type Put = (name: string, value: unknown) => void;
 
-/** The steps with a form here. */
-export const FILE_KINDS = ["extract_file", "convert", "file_details"];
+/** The steps with a form here; `pdf` only in the list of steps to add, where it makes a convert step writing a PDF. */
+export const FILE_KINDS = ["extract_file", "convert", "file_details", "pdf"];
 
 /** A new step of one of these kinds. */
 export function freshFile(kind: string, name: string): Record<string, unknown> {
@@ -21,13 +21,17 @@ export function freshFile(kind: string, name: string): Record<string, unknown> {
       return { name, extract_file: { file: "{{ value.upload }}" } };
     case "convert":
       return { name, convert: { format: "csv", rows: "{{ value.items }}", name: "items.csv" } };
+    case "pdf":
+      return { name, convert: { format: "pdf", name: "document.pdf", text: PDF_START } };
     default:
       return { name, file_details: { file: "{{ value.upload }}" } };
   }
 }
 
 const READ = ["auto", "csv", "json", "xlsx", "xls", "ods", "text", "html", "pdf", "docx", "rtf", "ics", "base64"];
-const WRITE = ["csv", "json", "xlsx", "xls", "ods", "text", "html", "rtf", "ics", "base64"];
+const WRITE = ["csv", "json", "xlsx", "xls", "ods", "text", "html", "pdf", "rtf", "ics", "base64"];
+/** A new PDF's text: each thing its template writes, once. */
+const PDF_START = "# Invoice {{ value.id }}\n\nFor **{{ value.name }}**\n\n| Item | Price |\n|---|---:|\n| {{ value.item }} | {{ value.price }} |\n\nThank you.";
 /** What each format a file is made in is made of: a calendar is made of rows, each an event. */
 const MADE_OF: Record<string, string> = {
   csv: "rows",
@@ -39,6 +43,7 @@ const MADE_OF: Record<string, string> = {
   text: "text",
   html: "text",
   rtf: "text",
+  pdf: "text", // or rows: a table
   base64: "base64",
 };
 /** The spreadsheets, whose sheet is named. */
@@ -94,12 +99,22 @@ export function FilesBody(props: { kind: string; fields: Fields; set: Put; setBo
   }
   if (props.kind === "convert") {
     const format = String(fields.format ?? "csv");
-    const from = MADE_OF[format] ?? "rows";
+    // A PDF is a document of text or a table of rows: whichever it has.
+    const from = format === "pdf" && "rows" in fields ? "rows" : (MADE_OF[format] ?? "rows");
+    const madeOf = (next: "text" | "rows") => {
+      const body: Fields = { ...fields };
+      const was = body[from];
+      delete body.text;
+      delete body.rows;
+      body[next] = was ?? "";
+      props.setBody(body);
+    };
     const setFormat = (next: string) => {
       const body: Fields = { ...fields, format: next };
       const was = body[from];
       for (const k of ["rows", "data", "text", "base64"]) delete body[k];
-      body[MADE_OF[next] ?? "rows"] = was ?? "";
+      // Rows made into a PDF stay rows: a table.
+      body[next === "pdf" && from === "rows" ? "rows" : (MADE_OF[next] ?? "rows")] = was ?? "";
       props.setBody(body);
     };
     const columns = Array.isArray(fields.columns) ? (fields.columns as string[]).join(", ") : "";
@@ -114,6 +129,15 @@ export function FilesBody(props: { kind: string; fields: Fields; set: Put; setBo
               ))}
             </select>
           </label>
+          {format === "pdf" && (
+            <label className="narrow">
+              Made of
+              <select aria-label="Made of" value={from} onChange={(e) => madeOf(e.target.value as "text" | "rows")}>
+                <option value="text">a document</option>
+                <option value="rows">a table of rows</option>
+              </select>
+            </label>
+          )}
           <Text label="File name" value={String(fields.name ?? "")} onChange={(v) => set("name", v || undefined)} placeholder="orders.csv" />
         </div>
         {from === "text" ? (
@@ -125,6 +149,13 @@ export function FilesBody(props: { kind: string; fields: Fields; set: Put; setBo
             onChange={(v) => set(from, v)}
           />
         )}
+        {format === "pdf" && from === "text" && (
+          <p className="hint">
+            # a heading, **bold**, - a list, --- a rule, and tables: | Item | Price | with |---|---:| under it (---: sets a
+            column of figures right). Each line stays a line; a blank line starts a paragraph.
+          </p>
+        )}
+        {format === "pdf" && from === "rows" && <p className="hint">A table, its header row again at the top of each page.</p>}
         {format === "ics" && (
           <p className="hint">
             Each record an event: start (a day, or a time), and its summary, end, location, description, attendees, timezone

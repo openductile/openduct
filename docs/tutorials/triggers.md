@@ -1,8 +1,11 @@
 # Creating triggers
 
-A workflow's trigger decides when it runs. Click **Starts when** at the top of the canvas and choose one of five:
+A workflow's trigger decides when it runs. Click **Starts when** at the top of the canvas and choose what starts it.
+This page covers the webhook, schedules, topics, by hand and failures; [triggers](../studio/triggers.md),
+[forms](../studio/forms.md) and [the chat](../studio/chat.md) cover the rest (an app, a database, new files, Redis,
+a feed, new email).
 
-![Starts when: Webhook, Schedule, Topic, By hand, When one fails](../images/tutorials/05-trigger-webhook.png)
+![Starts when, with the webhook chosen](../images/tutorials/05-trigger-webhook.png)
 
 Whatever the trigger, the run reads what started it as `value`, and how it started as `trigger`. Give each workflow
 a **sample input** shaped like what its trigger delivers, so a test runs on something real (the templates come with
@@ -42,7 +45,7 @@ For reports, checks and anything to do at regular times.
 2. Times are counted from midnight UTC: every `15m` runs at :00, :15, :30 and :45; every `1d` at midnight UTC.
 
 - **`value`** is `{ "scheduled_at": "2026-11-17T09:00:00Z" }` - the time it was due, so a run can ask for "the day
-  before" with `timestamp(value.scheduled_at) - duration('24h')`.
+  before" with `{{ DateAdd(DateTimeValue(value.scheduled_at), -1, "days") }}`.
 - **In a cluster** each time runs once, on one node, and goes on while any node is up.
 
 ## Schedule: at set times
@@ -81,8 +84,8 @@ month's last day; `@daily` and `@hourly` work too. `cron:` takes a list as well,
 For events your own programs write with any Kafka client, or other workflows write with a **Write to a topic** step.
 
 1. Choose **Topic**, and name it: `orders`.
-2. Choose where a new workflow starts: **latest** (only messages from now on, the default) or **earliest** (every
-   message the topic still holds).
+2. Choose where a new workflow starts: **New messages** (only messages from now on, the default) or **Every message
+   kept** (every message the topic still holds).
 
 - **`value`** is the message (its JSON, or its text); **`trigger`** holds the topic, partition, offset and key.
 - **Order:** messages with the same key run one after another, in order; others run several at once (up to
@@ -96,14 +99,16 @@ openduct send w.01a1e8a9-44e0-70ba-b1e6-c0267f1c72a3.orders '{"id": "A-100", "to
 
 ## By hand: someone presses Run
 
-For jobs run now and then - a clean-up, a report on request. **Run for real** (in the menu beside Test) runs the
-sample input as a real event; turn the workflow on first.
+For jobs run now and then - a clean-up, a report on request. **Run**, in the editor, runs it there and then, its
+changes made; a program calls `POST /api/workflows/<id>/run` for a live one.
 
 ## When one fails: another workflow's failed runs
 
 For telling someone, or putting things right, when a workflow fails at its last try.
 
-1. Choose **When one fails**, and the workflow to watch.
+1. Choose **When one fails**. **Those sent here** (the default) takes the failed runs of every workflow that names
+   this one under *When a run fails, also send it to* ([runs](../studio/runs.md#one-workflow-for-the-failures-of-many));
+   **One workflow's** watches the workflow you pick.
 
 - **`value`** is the record the failed run started with; **`trigger`** holds the workflow, the run, the error and
   how the failed run had started (`original`).

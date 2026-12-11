@@ -35,6 +35,30 @@ impl Scripts {
             runtimes,
         }
     }
+
+    /// Each script's process given `limits`' memory, and only so many at once; steps on this machine's interpreters
+    /// by `runtimes`.
+    pub(crate) fn with_limits(limits: &ScriptLimits, runtimes: Arc<Runtimes>) -> Self {
+        let runner = Isolated::this_program().and_then(|runner| {
+            let runner = match limits.memory_mib {
+                Some(mib) => runner.with_memory_mib(mib)?,
+                None => runner,
+            };
+            Ok(match limits.at_once {
+                Some(n) => runner.with_at_once(n),
+                None => runner,
+            })
+        });
+        Self { runner, runtimes }
+    }
+}
+
+/// What the installation gives scripts: memory for each process (1 GiB unless said), and how many run at once (any
+/// number unless said; more wait their turn).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ScriptLimits {
+    pub memory_mib: Option<u64>,
+    pub at_once: Option<usize>,
 }
 
 fn answered(ran: Result<Answer, Failure>) -> Result<Value, String> {

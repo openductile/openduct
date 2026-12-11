@@ -107,6 +107,7 @@ fn guard_in(steps: &[Step]) -> Option<&str> {
         Kind::Guard(_) => Some(s.name.as_str()),
         Kind::If { then, otherwise, .. } => guard_in(then).or_else(|| guard_in(otherwise)),
         Kind::ForEach { steps, .. } => guard_in(steps),
+        Kind::Parallel(_) | Kind::Repeat(_) => s.kind.held().into_iter().find_map(guard_in),
         Kind::Switch { cases, otherwise } => cases
             .iter()
             .find_map(|c| guard_in(&c.steps))

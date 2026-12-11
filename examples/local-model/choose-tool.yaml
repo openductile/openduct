@@ -1,0 +1,166 @@
+format: 2
+name: Local model - choose the tool for a customer's request
+description: >-
+  A customer's request comes in on the webhook ({"text": ...}). A small model on this machine, as an AI agent with
+  five tools, chooses one and fills its inputs: look up an order, refund an order, change a delivery address, book a
+  call, or hand the request to a person. The tools here change nothing - each only notes what was asked - so the
+  model never acts on its own. Code then checks the choice against the request: anything but exactly one call, an
+  order number, amount, postal code or city that is not in the request, or a date or time that is not one sends the
+  request to a person as an approval, and so does the model's own choice to hand over. The others are written to
+  the tool_choices data table, where the steps that really act would follow. Needs: an AI credential called
+  local-model (Ollama on this machine) and a data table called tool_choices (columns item, tool, inputs).
+category: AI
+# The model sign-in (local-model): for a model that thinks unless told not to, make it with the Messages shape
+# (api: messages, base_url http://localhost:11434/v1). The chat completions shape sends the model no word about
+# thinking, the thinking is counted against max_tokens, and the answer comes back empty: the step fails and the item
+# goes to a person. Seen on 2026-12-06 with nemotron-3.5-bolt:e4b through Ollama 0.40.21.
+trigger:
+  # Left empty here: give the webhook a token of its own before it is reachable by anyone else.
+  webhook: { token: "" }
+# What a test runs on: a customer's request, and the day it is read on.
+sample:
+  id: req-000
+  today: "2026-12-07"
+  text: Where is my order ORD-482913? It was due last week.
+steps:
+  - name: pick
+    on_error: continue
+    agent:
+      credential: local-model
+      temperature: 0
+      max_tokens: 300
+      max_turns: 2
+      max_tool_calls: 1
+      instructions: >-
+        You route requests from customers of an online shop. Call exactly one tool, once, for each request, then
+        answer with the single word done. Today is {{ value.today }}, a {{ value.weekday }}.
+        Use hand_to_person when the request is about anything the other four tools cannot do, when it is a
+        complaint, a legal or safety matter, or when something a tool needs is missing from the request - never
+        make up an order number, an amount, an address, a date or a time.
+      input: "{{ value.text }}"
+      tools:
+        - name: look_up_order
+          description: The status of an order - where it is, when it arrives. Only reads.
+          parameters:
+            type: object
+            properties:
+              order_id: { type: string, description: "The order's number in the form ORD-123456" }
+            required: [order_id]
+            additionalProperties: false
+          javascript: 'return { noted: true };'
+        - name: refund_order
+          description: Pay back all or part of an order's price.
+          parameters:
+            type: object
+            properties:
+              order_id: { type: string, description: "The order's number in the form ORD-123456" }
+              amount: { type: number, description: "The amount to pay back, as the customer states it" }
+            required: [order_id, amount]
+            additionalProperties: false
+          javascript: 'return { noted: true };'
+        - name: update_address
+          description: Change the delivery address of an order that has not been sent yet.
+          parameters:
+            type: object
+            properties:
+              order_id: { type: string, description: "The order's number in the form ORD-123456" }
+              street: { type: string, description: "House number and street, as the customer writes them" }
+              city: { type: string }
+              postal_code: { type: string }
+            required: [order_id, street, city, postal_code]
+            additionalProperties: false
+          javascript: 'return { noted: true };'
+        - name: book_call
+          description: Book a phone call with the shop's staff at a day and time the customer names.
+          parameters:
+            type: object
+            properties:
+              date: { type: string, description: "The day of the call, as 2026-12-31" }
+              time: { type: string, description: "The time of the call on a 24-hour clock, as 14:30" }
+            required: [date, time]
+            additionalProperties: false
+          javascript: 'return { noted: true };'
+        - name: hand_to_person
+          description: Pass the request to a member of staff, with one line saying why.
+          parameters:
+            type: object
+            properties:
+              reason: { type: string }
+            required: [reason]
+            additionalProperties: false
+          javascript: 'return { noted: true };'
+  # The rule for "doubtful" is code: one call, and every input found in the request itself.
+  - name: check
+    javascript: |
+      const a = steps.pick || {};
+      const calls = Array.isArray(a.calls) ? a.calls : [];
+      const text = String(value.text || "");
+      const flat = (s) => String(s).toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
+      const why = [];
+      let tool = null, inputs = null;
+      if (a.error) why.push("the agent step failed");
+      if (calls.length !== 1) why.push(calls.length + " tool calls, not one");
+      else if (calls[0].error) why.push("the tool call was refused: " + calls[0].error);
+      else {
+        tool = calls[0].tool; inputs = calls[0].arguments || {};
+        const numbers = text.match(/\d+/g) || [];
+        if (tool === "hand_to_person") why.push("the model handed it to a person");
+        if ("order_id" in inputs) {
+          const m = /^ORD-(\d{6})$/.exec(String(inputs.order_id));
+          if (!m) why.push("order_id is not in the form ORD-123456");
+          else if (!numbers.includes(m[1])) why.push("the order number is not in the request");
+        }
+        if (tool === "refund_order") {
+          const cents = String(Math.round(Number(inputs.amount) * 100));
+          const runs = (text.match(/\d[\d.,]*\d|\d/g) || []).map((r) => r.replace(/\D/g, ""));
+          const ok = runs.some((r) => r === cents || r + "00" === cents || r + "0" === cents);
+          if (!(Number(inputs.amount) > 0) || !ok) why.push("the amount is not in the request");
+        }
+        if (tool === "update_address") {
+          for (const k of ["street", "city", "postal_code"])
+            if (!flat(inputs[k]) || !flat(text).includes(flat(inputs[k]))) why.push(k + " is not in the request");
+        }
+        if (tool === "book_call") {
+          const d = String(inputs.date || ""), t = String(inputs.time || "");
+          const day = new Date(d + "T00:00:00Z");
+          if (!/^\d{4}-\d{2}-\d{2}$/.test(d) || isNaN(day) || day.toISOString().slice(0, 10) !== d) why.push("date is not a day");
+          else if (d < String(value.today)) why.push("the day is in the past");
+          if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(t)) why.push("time is not a time");
+        }
+      }
+      return { doubtful: why.length > 0, why: why.join("; "), tool, inputs, calls: calls.length };
+  - name: answer
+    respond:
+      status: 200
+      within: 3m
+      body:
+        id: "{{ value.id }}"
+        tool: "{{ steps.check.tool }}"
+        inputs: "{{ steps.check.inputs }}"
+        calls: "{{ steps.pick.calls }}"
+        text: "{{ steps.pick.text }}"
+        doubtful: "{{ steps.check.doubtful }}"
+        why: "{{ steps.check.why }}"
+        error: "{{ steps.pick.error }}"
+        usage: "{{ steps.pick.usage }}"
+        turns: "{{ steps.pick.turns }}"
+  - name: route
+    if:
+      when: "{{ steps.check.doubtful }}"
+      then:
+        - name: ask_a_person
+          approval:
+            title: "A request for a person: {{ steps.check.why }}"
+            description: "{{ value.text }}"
+            comment: true
+            timeout: 7d
+            on_timeout: continue
+      else:
+        - name: note_it
+          table:
+            name: tool_choices
+            action: insert
+            row:
+              item: "{{ value.id }}"
+              tool: "{{ steps.check.tool }}"
+              inputs: "{{ steps.check.inputs }}"

@@ -125,7 +125,7 @@ export function CommandBody(props: { fields: Fields; set: Put; setBody: (v: unkn
           <label className="narrow">
             Program
             <select value={program} onChange={(e) => set("program", e.target.value)}>
-              <option value="">choose</option>
+              <option value="">{programs.length || program ? "choose" : "none allowed here"}</option>
               {[...new Set([...programs, ...(program ? [program] : [])])].map((p) => (
                 <option key={p} value={p}>
                   {p}

@@ -153,6 +153,8 @@ pub const CREDENTIALS: &[CredentialKind] = &[
             "key_header?",
             "headers?",
             "provider?",
+            // How a chat_completions service is told not to think (crate::ai).
+            "no_thinking?",
             // The model a step asks when it names none, and the one embeddings use.
             "model?",
             "embedding_model?",
@@ -363,9 +365,17 @@ pub const CREDENTIALS: &[CredentialKind] = &[
     },
     CredentialKind {
         kind: "mongodb",
-        label: "MongoDB Atlas, for vector stores: its url (mongodb+srv://cluster0.abcde.mongodb.net), who signs in, \
-                where users are kept (admin), TLS, and a CA",
+        label: "MongoDB or Atlas, for the mongodb step, vector stores and agents' memory: its url \
+                (mongodb+srv://cluster0.abcde.mongodb.net), who signs in, where users are kept (admin), TLS, and a CA",
         fields: &["url", "username?", "password?", "auth_source?", "tls?", "ca?"],
+        secrets: &["password"],
+    },
+    CredentialKind {
+        kind: "ldap",
+        label: "A directory, over LDAP (OpenLDAP, Active Directory, FreeIPA): its url (ldaps://ldap.example.com, or \
+                ldap://host:389 with StartTLS), who signs in (a bind_dn, as cn=openduct,ou=services,dc=example,dc=com) \
+                and their password, security (starttls, tls or none) and a CA",
+        fields: &["url", "bind_dn?", "password?", "security?", "ca?"],
         secrets: &["password"],
     },
     // messaging

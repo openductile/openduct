@@ -9,7 +9,6 @@ use serde_json::{Value, json};
 
 use crate::State;
 use crate::api::signed_in;
-use crate::credentials::registration;
 use crate::http::{Answer, Call, json};
 
 /// An app's triggers as the editor shows them: each one's inputs, whether it polls (and how often by default) or is
@@ -37,7 +36,7 @@ fn triggers_of(a: &openduct_flow::app_files::AppDef) -> Vec<Value> {
 }
 
 /// An app as the editor's catalog shows it.
-pub(crate) fn shown(state: &State, a: &openduct_flow::app_files::AppDef) -> Value {
+pub(crate) fn shown(a: &openduct_flow::app_files::AppDef) -> Value {
     let sign_ins: Vec<Value> = a
         .sign_ins
         .iter()
@@ -60,9 +59,11 @@ pub(crate) fn shown(state: &State, a: &openduct_flow::app_files::AppDef) -> Valu
                     json!({ "name": i.name, "label": i.label, "required": i.required, "description": i.description, "kind": i.kind })
                 })
                 .collect();
+            // What it gives back, as its definition says it: the fields a later step reads.
+            let output: Vec<Value> = x.output.iter().map(|(n, k)| json!({ "name": n, "kind": k })).collect();
             json!({
                 "name": name, "label": x.label, "description": x.description, "write": x.write,
-                "list": x.items.is_some(), "inputs": inputs,
+                "list": x.items.is_some(), "inputs": inputs, "output": output,
             })
         })
         .collect();
@@ -70,7 +71,6 @@ pub(crate) fn shown(state: &State, a: &openduct_flow::app_files::AppDef) -> Valu
         "id": a.id, "name": a.name, "category": a.category, "description": a.description, "docs": a.docs,
         "default_action": a.default_action, "sign_ins": sign_ins, "actions": actions,
         "open": a.open, // it has no sign-in: a step of it names no credential
-        "registered": registration(&state.vault, &a.id).is_some(),
         "triggers": triggers_of(a), // app triggers
     })
 }
@@ -79,10 +79,7 @@ pub(crate) async fn list(state: &State, call: &Call) -> Answer {
     if let Err(answer) = signed_in(state, call).await {
         return answer;
     }
-    let mut apps: Vec<Value> = openduct_flow::app_files::all()
-        .into_iter()
-        .map(|a| shown(state, a))
-        .collect();
+    let mut apps: Vec<Value> = openduct_flow::app_files::all().into_iter().map(shown).collect();
     apps.extend(crate::custom_apps::catalog(state, call).await); // app generator: the workspace's own apps
     json(StatusCode::OK, &json!({ "apps": apps }))
 }

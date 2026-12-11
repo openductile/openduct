@@ -3,12 +3,12 @@
 Music and podcasts on [Spotify](https://open.spotify.com): playlists made and filled, the library, what is playing,
 and the catalogue searched - such as a shop's playlist kept up to date, or each liked song copied to a spreadsheet.
 
-## Registering this installation with Spotify (once, by its admin)
+## Your app at Spotify (made by whoever adds the credential)
 
 1. In the [Spotify Developer Dashboard](https://developer.spotify.com/dashboard), **Create app**; tick **Web API**.
-2. Under its settings, add the redirect URI shown in OpenDuct under **Settings → App sign-ins**
+2. Under its settings, add the redirect URI shown in the credential's form in OpenDuct
    (`https://<your studio>/oauth/callback`).
-3. Copy its **Client ID** and **Client secret** into **Settings → App sign-ins → Spotify**.
+3. Copy its **Client ID** and **Client secret**: the credential's form asks for them.
 
 A new app is in Spotify's *development mode*: the app's owner needs Spotify Premium, and only up to 5 Spotify
 accounts may use it, each added first under the app's **User Management**. Others can sign in but are refused (403).

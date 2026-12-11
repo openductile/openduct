@@ -55,12 +55,12 @@ has one line per message written, and one per message that failed, in the order 
 | `from.group` | no | The consumer group that keeps the pipeline's progress. The pipeline's name if not given. |
 | `from.start` | no | Where a new pipeline starts: `earliest` (every message kept) or `latest` (new messages only, the default). |
 | `from.format` | no | `json` (the default): the value is JSON. `text`: the value is text, read as `value`. |
-| `let` | no | Names and expressions: values worked out once, which `where`, `each`, `map`, `key` and `headers` can then use by name, and later `let` names too. |
+| `let` | no | Names and expressions: values worked out once, which `where`, `each`, `map`, `key` and `headers` can then use by name, and later `let` names too. A name is letters, digits and `_`, and not `value`, `message`, `item` or a word CEL keeps (`if`, `in`, `null` ...). |
 | `where` | no | An expression. Only messages for which it is true go on. |
 | `each` | no | An expression giving a list. The pipeline writes one message per item, with the item in reach as `item`. |
 | `map` | no | Field names and expressions: the value written. Without it, the value goes on unchanged. |
 | `key` | no | An expression for the key written. It reads the value as `map` made it. The key read, if not given. |
-| `headers` | no | Header names and expressions, added to the headers read. They read the value as `map` made it. |
+| `headers` | no | Header names and expressions, added to the headers read; one of a name already there takes its place. They read the value as `map` made it. |
 | `to.topic` | yes, or a connector | The topic to write. A [connector](connectors.md) (`elasticsearch:`, `s3:`) writes to another system instead. One side of a pipeline is always a topic. |
 | `on_error.topic` | no | Where a message that fails goes (see below). |
 
@@ -100,7 +100,8 @@ using a key it can de-duplicate on.
 openduct pipeline run orders-clean.yaml --bootstrap 127.0.0.1:9092
 ```
 
-`pipeline run` runs until Ctrl-C or SIGTERM. Run several pipelines, or several copies of one to share a busy
+`pipeline run` runs until Ctrl-C or SIGTERM. A pipeline that names secrets (`secret:NAME`) is given them with
+`--secrets-file`: one `NAME=value` a line, in a file only you may read. Run several pipelines, or several copies of one to share a busy
 topic's partitions between them. Copies of one pipeline form one consumer group, like any other consumer.
 
 ## In the studio

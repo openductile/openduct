@@ -56,7 +56,44 @@ pub(crate) enum WorkflowCommand {
         /// a test run answers their actions from their recorded exchanges (`<id>/tests`).
         #[arg(long, env = "OPENDUCT_APPS_DIR")]
         apps_dir: Option<PathBuf>,
+        /// A folder of workflow files its `run_workflow` steps find the workflows they run in: by a workflow's
+        /// name, or its file's name without the ending. They run as test runs too.
+        #[arg(long)]
+        workflows_dir: Option<PathBuf>,
+        /// Run its kept cases instead of a sample: those in the workflow (`cases:`) and those of a folder of case
+        /// files - the one given, or `<file>.cases` beside the workflow. Prints which passed and what differed.
+        #[arg(long, num_args = 0..=1, default_missing_value = "", value_name = "DIR")]
+        cases: Option<String>,
     },
+    /// Run two versions of a workflow on the same kept cases, sending nothing, and say for each case whether the new
+    /// version is better, the same or worse - by what the case expects, then by the workflow's goal. Fails when the
+    /// new version is worse.
+    Compare {
+        /// The version that runs now (YAML or JSON).
+        old: PathBuf,
+        /// The version to compare with it.
+        new: PathBuf,
+        /// A folder of case files; without it, the cases of the new file (in it, and in `<file>.cases` beside it).
+        #[arg(long, num_args = 0..=1, default_missing_value = "", value_name = "DIR")]
+        cases: Option<String>,
+        /// A folder its lookup files are read from.
+        #[arg(long)]
+        files_dir: Option<PathBuf>,
+        /// A folder of apps of your own, beside those OpenDuct comes with.
+        #[arg(long, env = "OPENDUCT_APPS_DIR")]
+        apps_dir: Option<PathBuf>,
+        /// A folder of workflow files the workflow's `run_workflow` steps find the workflows they run in.
+        #[arg(long)]
+        workflows_dir: Option<PathBuf>,
+    },
+    /// Put a kept run through a workflow file again - its outside steps answered from what the run recorded, nothing
+    /// sent - and say what this version would have done differently, step by step. Fails when it differs. With
+    /// --keep-as, keep the run as a case instead.
+    Replay(crate::workflow_replay::ReplayArgs),
+    /// Run a workflow's kept cases once for each of several models, its AI steps asking that model, and set the
+    /// results side by side: cases passed, the goal's measure, tokens in and out, time. Without --ask nothing is
+    /// sent: each AI step gives the answer its case holds for it.
+    CompareModels(crate::workflow_models::ModelsArgs),
 }
 
 /// How many next times `check` shows for a schedule.
@@ -182,7 +219,14 @@ pub(crate) async fn command(command: WorkflowCommand) -> Result<(), String> {
                 openduct_flow::app_files::add_dir(dir)?;
             }
             let (w, definition) = load_with_definition(&file)?;
-            println!("workflow {} ({}): {} steps, ready", w.name, w.id, w.steps.len());
+            // Every step, those in branches and loops too: as the warnings below count them.
+            let steps = openduct_flow::preflight::step_count(&w);
+            println!(
+                "workflow {} ({}): {steps} step{}, ready",
+                w.name,
+                w.id,
+                if steps == 1 { "" } else { "s" }
+            );
             // cron-schedules: a schedule says when it runs next.
             for line in schedule_lines(&w, now_ms()) {
                 println!("{line}");
@@ -193,6 +237,30 @@ pub(crate) async fn command(command: WorkflowCommand) -> Result<(), String> {
                     "offered as the tool {}, taking {} argument(s)",
                     tool.name,
                     tool.inputs.len()
+                );
+            }
+            // What it is for, and the number each run is held to.
+            if let Some(goal) = &w.runs.goal {
+                println!("goal: {}", goal.describe());
+                if let Some(to) = &goal.on_missed {
+                    println!("  a run that misses it is also sent to the workflow {to}");
+                }
+            }
+            // Values kept between runs (an agent's memory, a data table): an installation that keeps nothing of its
+            // runs refuses the workflow when it is pushed, which this check, made without one, cannot see.
+            if let Some(what) = openduct_flow::keep_values::needs::what_keeps(&w) {
+                println!(
+                    "keeps values between runs - {what}: the installation it is pushed to must keep run data and \
+                     tables (Settings, or PUT /api/installation/keeping); one that keeps nothing refuses it"
+                );
+            }
+            if !w.runs.cases.is_empty() || crate::workflow_cases::folder_of(&file).is_dir() {
+                let cases = crate::workflow_cases::of(&file, &w, None)?;
+                openduct_flow::cases::check(&w.steps, &cases)
+                    .map_err(|e| format!("{}: {e}", file.display()))?;
+                println!(
+                    "{} kept case(s): run them with openduct workflow test --cases",
+                    cases.len()
                 );
             }
             // Before it goes live: what works in a test and hurts afterwards.
@@ -217,11 +285,20 @@ pub(crate) async fn command(command: WorkflowCommand) -> Result<(), String> {
             input,
             files_dir,
             apps_dir,
+            workflows_dir,
+            cases,
         } => {
             if let Some(dir) = &apps_dir {
                 openduct_flow::app_files::add_dir(dir)?;
             }
             let workflow = load(&file)?;
+            if let Some(given) = &cases {
+                let beside = crate::workflow_cases::Beside {
+                    files_dir: files_dir.as_deref(),
+                    workflows_dir: workflows_dir.as_deref(),
+                };
+                return crate::workflow_cases::test(&file, &workflow, Some(Path::new(given)), &beside).await;
+            }
             let (text, from) = match &input {
                 Some(input) => (
                     std::fs::read_to_string(input)
@@ -251,6 +328,7 @@ pub(crate) async fn command(command: WorkflowCommand) -> Result<(), String> {
                 let test = DryRun {
                     scripts: Some(openduct_studio::script_runner()),
                     files: files_dir.as_deref().map(openduct_studio::local_files),
+                    workflows: workflows_dir.as_deref().map(crate::workflow_folder::of),
                     ..DryRun::default()
                 };
                 let record = openduct_flow::run(&workflow, &event, &test).await;
@@ -262,6 +340,32 @@ pub(crate) async fn command(command: WorkflowCommand) -> Result<(), String> {
             }
             Ok(())
         }
+        WorkflowCommand::Compare {
+            old,
+            new,
+            cases,
+            files_dir,
+            apps_dir,
+            workflows_dir,
+        } => {
+            if let Some(dir) = &apps_dir {
+                openduct_flow::app_files::add_dir(dir)?;
+            }
+            let (was, is) = (load(&old)?, load(&new)?);
+            let beside = crate::workflow_cases::Beside {
+                files_dir: files_dir.as_deref(),
+                workflows_dir: workflows_dir.as_deref(),
+            };
+            crate::workflow_cases::compare(
+                (&old, &was),
+                (&new, &is),
+                cases.as_deref().map(Path::new),
+                &beside,
+            )
+            .await
+        }
+        WorkflowCommand::CompareModels(args) => crate::workflow_models::command(args).await,
+        WorkflowCommand::Replay(args) => crate::workflow_replay::command(args).await,
         WorkflowCommand::Remote(remote) => crate::workflow_remote::command(remote).await, // developer CI/CD
     }
 }

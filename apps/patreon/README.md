@@ -13,8 +13,8 @@ scopes, the creator's access token, `GET /api/oauth2/v2/campaigns`, `/campaigns/
 ## Signing in
 
 - **Sign in with Patreon** (OAuth): register a client at <https://www.patreon.com/portal/registration/register-clients>
-  (API version 2) with the studio's callback address as a redirect URI, and enter its client id and secret under
-  **Settings → App sign-ins**. Scopes asked: `identity`, `campaigns`, `campaigns.members`,
+  (API version 2) with the callback address shown in the credential's form as a redirect URI, and type its client id
+  and secret into the credential. Scopes asked: `identity`, `campaigns`, `campaigns.members`,
   `campaigns.members[email]` and `w:campaigns.webhook`.
 - **The creator's access token**: for your own campaign, the Creator's Access Token shown on the same page for your
   client. It has every scope. Patreon lets it run out: refresh it there when it does.

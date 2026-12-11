@@ -26,9 +26,9 @@ use tokio::task::JoinSet;
 use tokio::time::MissedTickBehavior;
 
 use crate::model::{Trigger, Workflow};
-use crate::run::{Effects, Event, Outcome, run};
+use crate::run::{Effects, Event, Outcome};
 
-pub(crate) use keep::keep;
+pub(crate) use keep::{Aside, keep};
 
 mod feed_poll; // web
 mod hold; // the installation's hold
@@ -40,6 +40,7 @@ mod rows; // sql databases
 mod storage_poll; // storage
 
 pub use hold::{Hold, skipped_words};
+pub use polling::{carry_seen, hold_polls}; // a credential renamed: its triggers go on where they were
 
 /// The prefix of every topic and group a workflow has.
 pub const PREFIX: &str = "__openduct.flow.";
@@ -272,10 +273,46 @@ pub async fn serve_with_hold(
     workflow: Arc<Workflow>,
     shared: Arc<Shared>,
     effects: Arc<dyn Effects>,
-    mut stop: watch::Receiver<bool>,
+    stop: watch::Receiver<bool>,
     hold: Hold,
 ) -> Result<(), String> {
-    let mut runner = Runner::start(workflow, shared, effects, hold).await?;
+    // forms-and-resume: a workflow started by another topic, or by another workflow's failures, whose runs may wait
+    // reads its own topic too - for the events that say a waiting run's answer is in, and nothing else.
+    if answers_apart(&workflow) {
+        let answers = Runner::start(
+            Arc::clone(&workflow),
+            Arc::clone(&shared),
+            Arc::clone(&effects),
+            hold.clone(),
+            Reads::Answers,
+        );
+        let trigger = Runner::start(workflow, shared, effects, hold, Reads::Trigger);
+        let (answers, trigger) = tokio::try_join!(answers, trigger)?;
+        tokio::try_join!(serve_runner(answers, stop.clone()), serve_runner(trigger, stop))?;
+        return Ok(());
+    }
+    let runner = Runner::start(workflow, shared, effects, hold, Reads::Trigger).await?;
+    serve_runner(runner, stop).await
+}
+
+/// Whether a workflow reads the events that say its waiting runs' answers are in apart from what starts its runs: one
+/// started by another topic, or by another workflow's failures, with steps that wait.
+fn answers_apart(workflow: &Workflow) -> bool {
+    matches!(workflow.trigger, Trigger::Topic { .. } | Trigger::Failed { .. })
+        && !crate::waits::waiting_steps(workflow).is_empty()
+}
+
+/// What a runner reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Reads {
+    /// What starts the workflow's runs: its trigger's topic.
+    Trigger,
+    /// The workflow's own topic, for the events that say a waiting run's answer is in: everything else there passed.
+    Answers,
+}
+
+/// One runner's reading, until `stop` says so.
+async fn serve_runner(mut runner: Runner, mut stop: watch::Receiver<bool>) -> Result<(), String> {
     let mut hold = runner.hold.clone();
     let mut beat = tokio::time::interval(HEARTBEAT);
     beat.set_missed_tick_behavior(MissedTickBehavior::Delay);
@@ -305,7 +342,11 @@ pub async fn serve_with_hold(
                 runner.finished(done)?;
                 false
             }
-            _ = tick.tick() => runner.commit().await? == GroupState::Rebalancing,
+            _ = tick.tick() => {
+                let state = runner.commit().await?;
+                runner.trim_journals().await;
+                state == GroupState::Rebalancing
+            }
             _ = beat.tick() => runner.heartbeat().await? == GroupState::Rebalancing,
             // Held or released: what is being read is for the partitions read before - asked again, of the ones read
             // now. A read waits until something comes, and the schedule's partition may stay empty for long.
@@ -361,6 +402,12 @@ struct Item {
     /// A scheduled time: committed (claimed) before it runs, so it runs at most once - a run cut short by a node's
     /// loss is not run again by the member that takes the partition over.
     claimed: bool,
+    /// What it kept of its steps before it was cut short: its journal, found as the partition was taken up.
+    found: Option<crate::journal::Found>,
+    /// Run again from its failed step: the run it is (its requests' keys made from that run's id), and the steps
+    /// that had ended, as the record carries them.
+    again: Option<String>,
+    given: Option<Bytes>,
 }
 
 /// A run finished: where its record was, its key, and whether its run was kept.
@@ -403,6 +450,9 @@ struct Runner {
     shared: Arc<Shared>,
     effects: Arc<dyn Effects>,
     topics: Arc<Topics>,
+    /// The group whose members share its reading.
+    group: String,
+    reads: Reads,
     source: String,
     earliest: bool,
     enveloped: bool,
@@ -424,6 +474,10 @@ struct Runner {
     done: HashSet<(i32, i64)>,
     /// Whether the installation holds new runs (runner/hold.rs).
     hold: Hold,
+    /// How far its runs' journals may be taken away (journal/).
+    floors: Arc<crate::journal::Floors>,
+    /// The journals of the runs cut short, found as its partitions were taken up: each taken by its run.
+    found: std::collections::HashMap<(i32, i64), crate::journal::Found>,
 }
 
 impl Runner {
@@ -432,6 +486,7 @@ impl Runner {
         shared: Arc<Shared>,
         effects: Arc<dyn Effects>,
         hold: Hold,
+        reads: Reads,
     ) -> Result<Self, String> {
         let fail = |e: ClientError| format!("workflow {}: {e}", workflow.id);
         let topics = Topics::of(&workflow.id);
@@ -440,25 +495,35 @@ impl Runner {
         // How long its history keeps runs, as the workflow (or the installation) says.
         crate::runs::keep::retain(&mut client, &topics.runs, &workflow.runs.keep.keeping()).await;
         let (source, earliest, enveloped) = match &workflow.trigger {
-            Trigger::Topic { name, earliest } => (name.clone(), *earliest, false),
+            _ if reads == Reads::Answers => (topics.input.clone(), true, true),
+            Trigger::Topic { name, earliest, .. } => (name.clone(), *earliest, false),
             // The other workflow's CatchErr, from what fails from now on (its topics made, should it never have run).
-            Trigger::Failed { workflow: other } => {
+            Trigger::Failed { workflow: other, .. } => {
                 prepare(&mut client, other).await?;
                 (Topics::of(other).failed, false, true)
             }
             _ => (topics.input.clone(), true, true),
         };
         let failed_from = match &workflow.trigger {
-            Trigger::Failed { workflow: other } => Some(other.clone()),
+            Trigger::Failed { workflow: other, .. } if reads == Reads::Trigger => Some(other.clone()),
             _ => None,
         };
+        // Its own group: where it has read to is not the trigger's.
+        let group = match reads {
+            Reads::Trigger => topics.group.clone(),
+            Reads::Answers => format!("{}.answers", topics.group),
+        };
         let partitions = client.partition_count(&source).await.map_err(fail)?;
+        // journal: where its runs keep their steps as they go (the trigger's runs: a reader of answers keeps none).
+        if reads == Reads::Trigger {
+            crate::journal::prepare(&mut client, &workflow.id, partitions).await?;
+        }
         drop(client);
         let member = shared
             .lend_for_join()
             .await
             .map_err(fail)?
-            .join_group(&topics.group, &source, partitions, SESSION_MS, None)
+            .join_group(&group, &source, partitions, SESSION_MS, None)
             .await
             .map_err(fail)?;
         let at_once = usize::try_from(workflow.runs_at_once.clamp(1, MAX_RUNS_AT_ONCE)).unwrap_or(1);
@@ -467,6 +532,8 @@ impl Runner {
             shared,
             effects,
             topics: Arc::new(topics),
+            group,
+            reads,
             source,
             earliest,
             enveloped,
@@ -482,6 +549,8 @@ impl Runner {
             busy: HashSet::new(),
             done: HashSet::new(),
             hold,
+            floors: Arc::default(),
+            found: std::collections::HashMap::new(),
         };
         runner.read_positions().await?;
         Ok(runner)
@@ -496,7 +565,7 @@ impl Runner {
         let mut client = self.shared.lend().await.map_err(|e| self.fail(&e))?;
         let next = resume::positions(
             &mut client,
-            &self.topics.group,
+            &self.group,
             &self.source,
             &self.member,
             self.earliest,
@@ -507,9 +576,51 @@ impl Runner {
                 .last_slot
                 .max(slot_before(&mut client, &self.source, &next).await);
         }
-        self.done = resume::already_run(&mut client, &self.topics.runs, &next).await;
+        // Its history keys runs by where their records are in the trigger's topic: not where the answers are. So do
+        // the journals (journal/): a run going on from its answer keeps none - cut short, it goes on again from its
+        // answer, the steps before its wait kept with the wait.
+        if self.reads == Reads::Trigger {
+            self.done = resume::already_run(&mut client, &self.topics.runs, &next).await;
+            // journal: what the runs cut short had done, for each to take when it runs again.
+            let seal = self.effects.waits().and_then(|w| w.seal());
+            let (found, ends) = crate::journal::scan(
+                &mut client,
+                &crate::journal::topic_of(&self.workflow.id),
+                &self.workflow.id,
+                &next,
+                &self.done,
+                seal.as_ref(),
+            )
+            .await;
+            self.floors.begin(ends);
+            for (&(partition, offset), f) in &found {
+                self.floors.needs(partition, offset, f.first);
+            }
+            self.found = found;
+        }
         self.progress = Progress::new(next);
         Ok(())
+    }
+
+    /// Takes away what the journals of runs no longer going hold: up to the first record a run going needs.
+    async fn trim_journals(&mut self) {
+        if self.reads == Reads::Answers {
+            return; // it keeps no journals
+        }
+        let due = self.floors.due();
+        if due.is_empty() {
+            return;
+        }
+        let topic = crate::journal::topic_of(&self.workflow.id);
+        let Ok(mut client) = self.shared.lend().await else {
+            return;
+        };
+        for (partition, at) in due {
+            match client.delete_records_before(&topic, partition, at).await {
+                Ok(_) => self.floors.trimmed(partition, at),
+                Err(e) => tracing::debug!(error = %e, "a journal could not be trimmed yet"),
+            }
+        }
     }
 
     /// Whether to read more: it holds partitions, and few records wait to run.
@@ -567,6 +678,10 @@ impl Runner {
             (self.source.as_str(), partition, record.offset),
             self.enveloped,
         );
+        // Reading for answers: anything else on the workflow's own topic is not its to run.
+        if self.reads == Reads::Answers && !crate::waits::is_resume(&event) {
+            return;
+        }
         let mut hops = 0;
         if let Some(other) = &self.failed_from {
             hops = hops_of(record) + 1;
@@ -592,6 +707,16 @@ impl Runner {
                 .or_default()
                 .insert(record.offset);
         }
+        let header = |name: &str| {
+            record
+                .headers
+                .iter()
+                .find(|(k, _)| k.as_str() == name)
+                .and_then(|(_, v)| v.clone())
+        };
+        let again = header(crate::journal::AGAIN)
+            .map(|v| String::from_utf8_lossy(&v).into_owned())
+            .filter(|run| run.len() <= 64);
         self.held.push_back(Item {
             partition,
             offset: record.offset,
@@ -600,6 +725,9 @@ impl Runner {
             original: record.value.clone(),
             hops,
             claimed,
+            found: self.found.remove(&(partition, record.offset)),
+            given: again.as_ref().and_then(|_| header(crate::journal::STEPS)),
+            again,
         });
     }
 
@@ -647,7 +775,9 @@ impl Runner {
 
     fn launch(&mut self, item: Item) {
         // The installation's hold: a schedule's time is skipped, a poll's let go (runner/hold.rs).
+        let (partition, offset) = (item.partition, item.offset);
         let Some(item) = self.held_back(item) else {
+            self.floors.ended(partition, offset);
             return;
         };
         // sql databases: a claimed time of a workflow a table's rows start is a poll of the table, not a run.
@@ -716,6 +846,7 @@ impl Runner {
         let workflow = Arc::clone(&self.workflow);
         let effects = Arc::clone(&self.effects);
         let shared = Arc::clone(&self.shared);
+        let resume = self.resume_of(&item);
         // What the run uses is counted on its own task, and kept with it in its history (usage.rs).
         self.running.spawn(crate::usage::counted(async move {
             let _going = crate::usage::Going::run();
@@ -727,11 +858,12 @@ impl Runner {
                     event: &item.event,
                     original: item.original.as_ref(),
                     hops: item.hops,
+                    resume,
                 };
                 let kept = crate::waits::launch(&workflow, &shared, effects.as_ref(), taken).await;
                 return (item.partition, item.offset, item.key, kept);
             }
-            let outcome = run(&workflow, &item.event, effects.as_ref()).await;
+            let outcome = crate::run::run_resumed(&workflow, &item.event, effects.as_ref(), resume).await;
             crate::meters::run(
                 match outcome.outcome {
                     Outcome::Done => crate::meters::Ended::Done,
@@ -742,16 +874,12 @@ impl Runner {
                 std::time::Duration::from_millis(outcome.ms),
             );
             let id = format!("{}-{}", item.partition, item.offset);
-            let kept = keep(
-                &shared,
-                &workflow,
-                &id,
-                &item.event,
-                &outcome,
-                item.original.as_ref(),
-                item.hops,
-            )
-            .await;
+            let aside = Aside {
+                original: item.original.as_ref(),
+                hops: item.hops,
+                again: item.again.as_deref(),
+            };
+            let kept = keep(&shared, &workflow, &id, &item.event, &outcome, aside).await;
             (item.partition, item.offset, item.key, kept)
         }));
     }
@@ -762,10 +890,51 @@ impl Runner {
         if let Some(open) = self.progress.open.get_mut(&partition) {
             open.remove(&offset);
         }
+        // journal: a run kept in its history is done with its journal.
+        if kept.is_ok() {
+            self.floors.ended(partition, offset);
+        }
         if let Some(key) = key {
             self.busy.remove(&(partition, key));
         }
         kept
+    }
+
+    /// What a run starts with besides its event: the steps it kept before it was cut short, or was given to run
+    /// again from its failed step; where it writes its journal; what its requests' keys are made from.
+    fn resume_of(&mut self, item: &Item) -> crate::journal::Resume {
+        let run = format!("{}-{}", item.partition, item.offset);
+        let seal = self.effects.waits().and_then(|w| w.seal());
+        let found = item.found.as_ref();
+        let given = item
+            .given
+            .as_deref()
+            .and_then(|b| serde_json::from_slice::<Vec<Json>>(b).ok())
+            .unwrap_or_default();
+        // A reader of answers: its records' places are not the trigger's, so its runs keep no journal (it would be
+        // keyed as a run of the trigger's is), and their requests' keys are made apart from those runs'.
+        if self.reads == Reads::Answers {
+            return crate::journal::Resume {
+                chain: None,
+                given,
+                progress: None,
+                key_base: format!("answer-{run}"),
+            };
+        }
+        let progress = crate::journal::Progress::new(
+            Arc::clone(&self.shared),
+            &self.workflow.id,
+            (item.partition, item.offset),
+            found.map_or(0, |f| f.chain.entries.len()),
+            Arc::clone(&self.floors),
+            seal,
+        );
+        crate::journal::Resume {
+            chain: found.map(|f| f.chain.clone()),
+            given,
+            progress: Some(Arc::new(progress)),
+            key_base: item.again.clone().unwrap_or(run),
+        }
     }
 
     /// Lets the runs going finish, for at most `within`; those still going then are stopped, to run again.
@@ -859,7 +1028,7 @@ impl Runner {
             .await
             .map_err(|e| self.fail(&e))?
             .join_group(
-                &self.topics.group,
+                &self.group,
                 &self.source,
                 self.partitions,
                 SESSION_MS,

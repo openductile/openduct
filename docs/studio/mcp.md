@@ -34,7 +34,7 @@ steps:
   `trigger.token` the token's name), as any other run: it is in the workflow's history, and a failed one goes to
   CatchErr. Its **answer** is what the run ended with: its respond step's body if it has one, else its last step's
   result (a record is also sent as structured content). A failed run answers with where and why it failed.
-- Only a workflow that is **on** is offered. One started by a topic or by another workflow's failure reads its
+- Only a **live** workflow is offered. One started by a topic or by another workflow's failure reads its
   events from there, so it cannot be a tool; a webhook or schedule workflow can be one too.
 
 ## The workspace's MCP server

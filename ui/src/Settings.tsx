@@ -1,17 +1,20 @@
 // Copyright 2026 Ductile AI, Inc
 // SPDX-License-Identifier: Apache-2.0
 
-// Settings, as rows in groups - each setting's name and what it does on the left, its control on the right - in two
-// columns on a wide window: your account and its password; how the studio looks and opens; the workspace, its name
-// and what is in it; this browser's open tabs; the installation (for its admin); the keyboard; the version.
+// Settings: a rail at the left lists the sections in groups - what is yours (your account,
+// how the studio looks, the keyboard), the workspace's, and the installation's (for its admin) - and the one chosen
+// fills the rest, as rows: each setting's name and what it does on the left, its control on the right. The section
+// is the address's #part (/settings#alerts), so a link can open one.
 
-import { AppSignIns } from "./AppSignIns";
+import { PricesSettings } from "./Cost"; // what runs cost
 import { Sym } from "./Sym";
+import { PasswordInput } from "./PasswordInput";
 import { ApiTokens, EnvironmentSettings, GitSync } from "./Delivery"; // developer CI/CD
 import { useEffect, useState, type FormEvent, type ReactNode } from "react";
 import { api, type CredentialSummary, type FileSummary, type Session, type WorkflowSummary } from "./api";
 import { Glyph, useFolded, useTheme, type Theme } from "./Sidebar";
 import { AlertSettings } from "./AlertSettings";
+import { EmbedSettings } from "./EmbedSettings"; // embedding
 import { McpSettings } from "./McpSettings"; // MCP
 import { VariablesSettings } from "./Variables";
 
@@ -32,6 +35,10 @@ function Row(props: { name: string; about?: string; children: ReactNode }) {
     </div>
   );
 }
+
+/** A section of Settings: where it is in the rail, its title, whether this person sees it, and what it shows. */
+type SettingsSection = { id: string; group: (typeof GROUPS)[number]; label: string; title: string; show: boolean; body: () => ReactNode };
+const GROUPS = ["You", "Workspace", "Installation"] as const;
 
 /** What a workspace holds, counted: shown with a way to each page. */
 type Counts = { workflows: number; on: number; credentials: number; files: number; members: number | null };
@@ -70,16 +77,18 @@ export function Settings(props: { session: Session; workspace: string; onRenamed
   }, [props.workspace]);
   const go = (path: string, label: string) => (
     <button className="quiet set-go" onClick={() => props.onGo(path)}>
-      {label} ›
+      {label}
     </button>
   );
-  return (
-    <main className="page list-page settings-page">
-      <h1 className="visually-hidden">Settings</h1>
-      <div className="set-columns">
-        <div className="set-column">
-          <section className="set-group" aria-label="Account">
-            <h2>Account</h2>
+  const every: SettingsSection[] = [
+    {
+      id: "account",
+      group: "You",
+      label: "Account",
+      title: "Account",
+      show: true,
+      body: () => (
+          <>
             <Row name="You" about={account.admin ? "You run this installation" : undefined}>
               <span className="set-who">
                 <span className="avatar-lg" aria-hidden="true">
@@ -94,9 +103,17 @@ export function Settings(props: { session: Session; workspace: string; onRenamed
             <Row name="Password" about="At least 10 characters">
               <Password />
             </Row>
-          </section>
-          <section className="set-group" aria-label="Appearance">
-            <h2>Appearance</h2>
+          </>
+      ),
+    },
+    {
+      id: "appearance",
+      group: "You",
+      label: "Appearance",
+      title: "Appearance",
+      show: true,
+      body: () => (
+          <>
             <Row name="Theme" about="How the studio looks in this browser">
               <div className="segments" role="radiogroup" aria-label="Theme">
                 {THEMES.map((t) => (
@@ -121,132 +138,251 @@ export function Settings(props: { session: Session; workspace: string; onRenamed
             </Row>
             <Row name="Open tabs" about="Each page and workflow opened stays a tab until closed">
               <span className="set-value">{props.tabs === 1 ? "Dashboard only" : `${props.tabs} open`}</span>
-              <button className="quiet" disabled={props.tabs <= 1} onClick={props.onCloseTabs}>
-                <Sym name="close" />
-                Close all but Dashboard
+              <button className="quiet" disabled={props.tabs <= 1} onClick={props.onCloseTabs} title="Closes every tab but Dashboard">
+                Close the other tabs
               </button>
             </Row>
-          </section>
-          <section className="set-group" aria-label="Keyboard">
-            <h2>Keyboard</h2>
+          </>
+      ),
+    },
+    {
+      id: "keyboard",
+      group: "You",
+      label: "Keyboard",
+      title: "Keyboard",
+      show: true,
+      body: () => (
+          <>
             {SHORTCUTS.map(([keys, what]) => (
               <Row key={keys} name={what}>
                 <kbd className="set-keys">{keys}</kbd>
               </Row>
             ))}
-          </section>
-        </div>
-        <div className="set-column">
-          {mine && (
-            <section className="set-group" aria-label="Workspace">
-              <h2>Workspace</h2>
-              <Row name="Name" about={mine.role === "admin" ? "What everyone in it sees" : "Only its admins rename it"}>
-                <WorkspaceName id={mine.id} name={mine.name} admin={mine.role === "admin"} onRenamed={props.onRenamed} />
-              </Row>
-              <Row name="Topics" about="Its own: no other workspace reads or writes them">
-            <span className="set-value">
-              Outside OpenDuct (Kafka clients, the command line) <code className="set-path">orders</code> is <code className="set-path">w.{mine.id}.orders</code>
-            </span>
-          </Row>
-          <Row name="Your role" about="What you may do in it">
-                <span className="set-value">{{ admin: "Admin: everything, members too", editor: "Editor: builds and runs", viewer: "Viewer: looks only" }[mine.role]}</span>
-              </Row>
-              <Row name="Workflows">
-                <span className="set-value">{counts ? `${counts.workflows}, ${counts.on} on` : "…"}</span>
-                {go("/workflows", "Open")}
-              </Row>
-              <Row name="Credentials">
-                <span className="set-value">{counts ? counts.credentials : "…"}</span>
-                {go("/credentials", "Open")}
-              </Row>
-              <Row name="Files">
-                <span className="set-value">{counts ? counts.files : "…"}</span>
-                {go("/files", "Open")}
-              </Row>
-              {counts?.members != null && (
-                <Row name="Members">
-                  <span className="set-value">{counts.members}</span>
-                  {go("/members", "Open")}
+          </>
+      ),
+    },
+    {
+      id: "workspace",
+      group: "Workspace",
+      label: "General",
+      title: "Workspace",
+      show: !!mine,
+      body: () => (
+          <>
+                <Row name="Name" about={mine!.role === "admin" ? "What everyone in it sees" : "Only its admins rename it"}>
+                  <WorkspaceName id={mine!.id} name={mine!.name} admin={mine!.role === "admin"} onRenamed={props.onRenamed} />
                 </Row>
+                <Row name="Topics" about="Its own: no other workspace reads or writes them. Kafka clients and the command line name them with its prefix">
+                  <span className="set-topic">
+                    <code>orders</code>
+                    <span className="hint">is</span>
+                    <code title={`w.${mine!.id}.orders`}>w.{mine!.id}.orders</code>
+                  </span>
+                </Row>
+                <Row name="Your role" about="What you may do in it">
+                  <span className="set-value">{{ admin: "Admin: everything, members too", editor: "Editor: builds and runs", viewer: "Viewer: looks only" }[mine!.role]}</span>
+                </Row>
+                <Row name="In it" about="Click one to open it">
+                  <span className="set-counts">
+                    {[
+                      { path: "/workflows", count: counts?.workflows, one: "workflow", many: "workflows", more: counts ? `${counts.on} live` : "" },
+                      { path: "/credentials", count: counts?.credentials, one: "credential", many: "credentials", more: "" },
+                      { path: "/files", count: counts?.files, one: "file", many: "files", more: "" },
+                      ...(counts?.members != null ? [{ path: "/members", count: counts.members, one: "member", many: "members", more: "" }] : []),
+                    ].map((t) => (
+                      <span key={t.path} className="set-count">
+                        <button className="link" onClick={() => props.onGo(t.path)} aria-label={`${t.count ?? "…"} ${t.count === 1 ? t.one : t.many}: open them`}>
+                          {t.count ?? "…"} {t.count === 1 ? t.one : t.many}
+                        </button>
+                        {t.more && <span className="hint">{t.more}</span>}
+                      </span>
+                    ))}
+                  </span>
+                </Row>
+          </>
+      ),
+    },
+    {
+      id: "variables",
+      group: "Workspace",
+      label: "Variables",
+      title: "Variables",
+      show: !!mine,
+      body: () => (
+          <>
+            <VariablesSettings workspace={mine!.id} />
+          </>
+      ),
+    },
+    {
+      id: "alerts",
+      group: "Workspace",
+      label: "Alerts",
+      title: "Alerts",
+      show: mine?.role === "admin",
+      body: () => (
+          <>
+            <AlertSettings workspace={mine!.id} onGo={props.onGo} />
+          </>
+      ),
+    },
+    {
+      id: "mcp",
+      group: "Workspace",
+      label: "Tools for AI (MCP)",
+      title: "Tools for AI assistants (MCP)",
+      show: !!mine && mine.role !== "viewer",
+      body: () => (
+          <>
+            <McpSettings workspace={mine!.id} onGo={props.onGo} />
+          </>
+      ),
+    },
+    {
+      id: "api-tokens",
+      group: "Workspace",
+      label: "API tokens",
+      title: "API tokens",
+      show: mine?.role === "admin",
+      body: () => (
+          <>
+            <ApiTokens workspace={mine!.id} role={mine!.role} />
+          </>
+      ),
+    },
+    {
+      id: "embedding",
+      group: "Workspace",
+      label: "Embedding",
+      title: "Embedding",
+      show: mine?.role === "admin",
+      body: () => (
+          <>
+            <EmbedSettings workspace={mine!.id} />
+          </>
+      ),
+    },
+    {
+      id: "environment",
+      group: "Workspace",
+      label: "Environment",
+      title: "Environment",
+      show: !!mine,
+      body: () => (
+          <>
+            <EnvironmentSettings workspace={mine!.id} admin={mine!.role === "admin"} />
+          </>
+      ),
+    },
+    {
+      id: "git",
+      group: "Workspace",
+      label: "Git",
+      title: "Git",
+      show: !!mine && mine.role !== "viewer",
+      body: () => (
+          <>
+            <GitSync workspace={mine!.id} admin={mine!.role === "admin"} onGo={props.onGo} />
+          </>
+      ),
+    },
+    {
+      id: "installation",
+      group: "Installation",
+      label: "Installation",
+      title: "Installation",
+      show: account.admin,
+      body: () => (
+          <>
+            <Row name="Its admin" about="Makes workspaces, reads the log">
+              <span className="set-value">You</span>
+            </Row>
+            <Row name="Log" about="OpenTelemetry records, a file a day">
+              {logDir === null ? (
+                <span className="set-value">…</span>
+              ) : logDir ? (
+                <code className="set-path" title={logDir}>
+                  {logDir}
+                </code>
+              ) : (
+                <span className="set-value">Not kept on disk</span>
               )}
-            </section>
-          )}
-          {mine && (
-            <section className="set-group" aria-label="Variables">
-              <h2>Variables</h2>
-              <VariablesSettings workspace={mine.id} />
-            </section>
-          )}
-          {mine && mine.role !== "viewer" && ( // MCP
-            <section className="set-group" aria-label="Tools for AI assistants">
-              <h2>Tools for AI assistants (MCP)</h2>
-              <McpSettings workspace={mine.id} onGo={props.onGo} />
-            </section>
-          )}
-          {mine?.role === "admin" && (
-            <section className="set-group" aria-label="Alerts">
-              <h2>Alerts</h2>
-              <AlertSettings workspace={mine.id} onGo={props.onGo} />
-            </section>
-          )}
-          {/* developer CI/CD: API tokens, the workspace's environment, and Git sync */}
-          {mine?.role === "admin" && (
-            <section className="set-group" aria-label="API tokens">
-              <h2>API tokens</h2>
-              <ApiTokens workspace={mine.id} role={mine.role} />
-            </section>
-          )}
-          {mine && (
-            <section className="set-group" aria-label="Environment">
-              <h2>Environment</h2>
-              <EnvironmentSettings workspace={mine.id} admin={mine.role === "admin"} />
-            </section>
-          )}
-          {mine && mine.role !== "viewer" && (
-            <section className="set-group" aria-label="Git">
-              <h2>Git</h2>
-              <GitSync workspace={mine.id} admin={mine.role === "admin"} />
-            </section>
-          )}
-          {account.admin && (
-            <section className="set-group" aria-label="Installation">
-              <h2>Installation</h2>
-              <Row name="Its admin" about="Makes workspaces, reads the log">
-                <span className="set-value">You</span>
-              </Row>
-              <Row name="Log" about="OpenTelemetry records, a file a day">
-                {logDir === null ? (
-                  <span className="set-value">…</span>
-                ) : logDir ? (
-                  <code className="set-path" title={logDir}>
-                    {logDir}
-                  </code>
-                ) : (
-                  <span className="set-value">Not kept on disk</span>
-                )}
-                {go("/logs", "Logs")}
-              </Row>
-            </section>
-          )}
-          {account.admin && (
-            <section className="set-group" aria-label="App sign-ins">
-              <h2>App sign-ins</h2>
-              <AppSignIns />
-            </section>
-          )}
-          <section className="set-group" aria-label="About">
-            <h2>About</h2>
+              {go("/logs", "Logs")}
+            </Row>
+          </>
+      ),
+    },
+    {
+      id: "prices",
+      group: "Installation",
+      label: "Prices",
+      title: "Prices",
+      show: account.admin,
+      body: () => (
+          <>
+            <PricesSettings />
+          </>
+      ),
+    },
+    {
+      id: "about",
+      group: "Installation",
+      label: "About",
+      title: "About",
+      show: true,
+      body: () => (
+          <>
             <Row name="Version">
               <span className="set-value">OpenDuct {version || "…"}</span>
             </Row>
-          </section>
-        </div>
+          </>
+      ),
+    },
+  ];
+  const sections = every.filter((x) => x.show);
+  const [here, setHere] = useState(() => location.hash.slice(1));
+  // A link to another section while this one is open (/settings#alerts) opens it.
+  useEffect(() => {
+    const follow = () => setHere(location.hash.slice(1));
+    addEventListener("hashchange", follow);
+    return () => removeEventListener("hashchange", follow);
+  }, []);
+  const shown = sections.find((x) => x.id === here) ?? sections[0]!;
+  const pick = (id: string) => {
+    setHere(id);
+    history.replaceState(history.state, "", `${location.pathname}${location.search}#${id}`);
+  };
+  return (
+    <main className="page list-page settings-page">
+      <h1 className="visually-hidden">Settings</h1>
+      <div className="set-layout">
+        <nav className="set-rail" aria-label="Settings sections">
+          {GROUPS.map((g) => {
+            const of = sections.filter((x) => x.group === g);
+            return (
+              of.length > 0 && (
+                <div key={g} className="set-rail-group">
+                  <span className="set-rail-title">{g}</span>
+                  {of.map((x) => (
+                    <button key={x.id} className={x.id === shown.id ? "here" : ""} aria-current={x.id === shown.id ? "page" : undefined} onClick={() => pick(x.id)}>
+                      {x.label}
+                    </button>
+                  ))}
+                </div>
+              )
+            );
+          })}
+        </nav>
+        <section className="set-group set-panel" aria-label={shown.title}>
+          <h2 className="visually-hidden">{shown.title}</h2>
+          {shown.body()}
+        </section>
       </div>
     </main>
   );
 }
 
-function Password() {
+export function Password() {
   const [present, setPresent] = useState("");
   const [next, setNext] = useState("");
   const [note, setNote] = useState<{ ok: boolean; text: string } | null>(null);
@@ -268,18 +404,18 @@ function Password() {
   };
   return (
     <form className="set-inline" onSubmit={submit}>
-      <input
-        type="password"
+      <PasswordInput
         aria-label="Present password"
+        what="present password"
         placeholder="Present password"
         autoComplete="current-password"
         value={present}
         onChange={(e) => setPresent(e.target.value)}
         required
       />
-      <input
-        type="password"
+      <PasswordInput
         aria-label="New password"
+        what="new password"
         placeholder="New password"
         autoComplete="new-password"
         minLength={10}
@@ -315,10 +451,7 @@ function WorkspaceName(props: { id: string; name: string; admin: boolean; onRena
   return (
     <form className="set-inline" onSubmit={submit}>
       <input aria-label="Workspace name" value={name} onChange={(e) => setName(e.target.value)} maxLength={100} required />
-      <button disabled={name.trim() === props.name || !name.trim()}>
-        <Sym name="pencil" />
-        Rename
-      </button>
+      {name.trim() !== props.name && name.trim() !== "" && <button className="primary">Rename</button>}
       {note && <span className={note.ok ? "ok set-note" : "error set-note"}>{note.text}</span>}
     </form>
   );

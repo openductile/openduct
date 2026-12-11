@@ -7,11 +7,11 @@ Incidents, who is on call, and alerts sent to a service, in [PagerDuty](https://
 - **An API key** (`pagerduty`): an account-wide key from **Integrations → API Access Keys → Create New API Key**, or
   your own from **My Profile → User Settings → Create API User Token**. It is sent as
   `Authorization: Token token=<key>`. A read-only key can only find and read.
-- **Sign in with PagerDuty** (`pagerduty_oauth`): a person signs in at PagerDuty. The install registers its own app
-  once: in PagerDuty, **Integrations → App Registration → New App**, add **OAuth 2.0** (Classic User OAuth, with
-  the `write` permission; or Scoped OAuth with the scopes your workflows need), give it the callback address shown
-  under **Settings → App sign-ins** (`https://<your studio>/oauth/callback`), and enter the client id and secret
-  there.
+- **Sign in with PagerDuty** (`pagerduty_oauth`): a person signs in at PagerDuty. Whoever adds the credential
+  registers an app: in PagerDuty, **Integrations → App Registration → New App**, add **OAuth 2.0** (Classic User
+  OAuth, with the `write` permission; or Scoped OAuth with the scopes your workflows need), give it the callback
+  address shown in the credential's form (`https://<your studio>/oauth/callback`), and type the client id and secret
+  into the credential.
 
 Changes (opening, acknowledging, resolving, notes) say who makes them: their **From** input is a PagerDuty user's
 login email.

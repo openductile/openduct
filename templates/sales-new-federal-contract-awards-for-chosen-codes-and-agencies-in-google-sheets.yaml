@@ -1,0 +1,146 @@
+format: 2
+name: New federal contract awards for chosen codes and agencies, in Google Sheets
+description: >-
+  For anyone who sells to federal contractors, or watches who wins in a market: a new award is a company with money
+  to spend and work to staff. Each morning USAspending is asked for contracts first signed in the last days - for the
+  industry (NAICS) codes, agencies, state and smallest amount chosen - and each award not seen before becomes one row
+  of a sheet: day signed, award ID, company, amount, agency, industry and product codes, what it is for, state, end
+  day and a link to the award. With a Slack channel set, a short digest of the largest new awards is posted there
+  too. With find_contacts on, Hunter adds a work e-mail address at the company where it knows one; off, no Hunter
+  key is needed. An award is written once. Nothing is sent to a model and no e-mail is sent. Agencies report awards
+  some days after signing, so the search looks back a few weeks. Needs: a Google Sheets sign-in called sheets with a
+  sheet named Awards; with a channel set, a Slack credential called slack; with find_contacts on, a Hunter credential
+  called hunter. USAspending needs no key.
+category: Sales
+trigger:
+  schedule: { every: day, at: "07:00", timezone: America/New_York }
+timeout: 20m
+# What a test runs on: an event as this trigger gives it.
+sample:
+  scheduled_at: "2026-12-05T12:00:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own. The spreadsheet's id is in its address.
+      spreadsheet: '{{ "your-spreadsheet-id" }}'
+      sheet: '{{ "Awards" }}'
+      # Industry (NAICS) codes, whole or their first digits: 541512 computer systems design, 3391 medical equipment
+      # and supplies. [] for every industry.
+      naics_codes: '{{ ["541512", "3391"] }}'
+      # Awarding agencies by their full names (the app's List agencies gives them), or [] for all.
+      agencies: '{{ ["Department of Veterans Affairs"] }}'
+      # Where the work is done: a state's two letters, or "" for anywhere.
+      state: '{{ "" }}'
+      # Only awards of at least this many dollars.
+      min_amount: "{{ 100000 }}"
+      # How many days back to read: awards are reported some days after they are signed.
+      look_back_days: "{{ 21 }}"
+      # A Slack channel for a short digest of the day's new awards, or "" for none.
+      slack_channel: '{{ "" }}'
+      # true to look up a work e-mail address at each company with Hunter (it spends Hunter credits);
+      # at most this many companies a morning.
+      find_contacts: "{{ false }}"
+      most_lookups: "{{ 20 }}"
+  - name: period
+    set:
+      since: '{{ format_time(add_time(DateTimeValue(value.scheduled_at), 0 - steps.settings.look_back_days, "days"), "%Y-%m-%d") }}'
+      until: '{{ format_time(DateTimeValue(value.scheduled_at), "%Y-%m-%d") }}'
+  - name: found
+    usaspending:
+      action: search_awards
+      since: "{{ steps.period.since }}"
+      until: "{{ steps.period.until }}"
+      naics_codes: "{{ steps.settings.naics_codes }}"
+      agencies: "{{ steps.settings.agencies }}"
+      state: "{{ steps.settings.state }}"
+      min_amount: "{{ steps.settings.min_amount }}"
+    retry: { attempts: 3, wait: 20s }
+  - name: awards
+    javascript: |
+      // One plain record an award, the largest first.
+      const list = Array.isArray(steps.found) ? steps.found : [];
+      const text = (v) => (v === null || v === undefined ? "" : String(v).replace(/\s+/g, " ").trim());
+      const code = (c, words) => [text(c), text(words)].filter((x) => x).join(" ");
+      const items = list.filter((a) => a && a.id).map((a) => ({
+        key: text(a.id),
+        signed: text(a.first_obligated) || text(a.start_date),
+        award_id: text(a.award_id),
+        company: text(a.recipient),
+        amount: typeof a.amount === "number" ? a.amount : "",
+        agency: text(a.sub_agency) && text(a.sub_agency) !== text(a.agency) ? text(a.agency) + " / " + text(a.sub_agency) : text(a.agency),
+        industry: code(a.naics_code, a.naics),
+        product: code(a.psc_code, a.psc),
+        about: text(a.description).slice(0, 300),
+        state: text(a.state),
+        ends: text(a.end_date),
+        link: text(a.link),
+      }));
+      return { items: items };
+  # An award an earlier morning wrote is passed over.
+  - name: fresh
+    only_new:
+      items: "{{ steps.awards.items }}"
+      key: "{{ item.key }}"
+      remember: 5000
+  - where: "{{ CountRows(steps.fresh) > 0 }}"
+  - name: enrich
+    if:
+      when: "{{ steps.settings.find_contacts }}"
+      then:
+        - name: contacts
+          for_each:
+            items: "{{ FirstN(steps.fresh, steps.settings.most_lookups) }}"
+            steps:
+              - name: lookup
+                hunter:
+                  action: domain_search
+                  credential: hunter
+                  company: "{{ item.company }}"
+                  type: personal
+                  limit: 1
+                retry: { attempts: 2, wait: 20s }
+                on_error: continue
+  - name: table
+    javascript: |
+      // One row an award, the address Hunter found, if any, in the last columns; and the digest's lines, which
+      // name companies, agencies and amounts only.
+      const looked = steps.contacts || [];
+      const fresh = steps.fresh || [];
+      const rows = fresh.map((a, i) => {
+        const found = ((looked[i] || {}).lookup || {}).emails;
+        const e = (Array.isArray(found) && found[0]) || {};
+        const who = [e.first_name || "", e.last_name || ""].join(" ").trim();
+        return [a.signed, a.award_id, a.company, a.amount, a.agency, a.industry, a.product, a.about, a.state, a.ends,
+                a.link, e.value || "", who, e.position || ""];
+      });
+      const money = (n) => {
+        if (typeof n !== "number") return "";
+        if (n >= 1e9) return "USD " + (n / 1e9).toFixed(1) + " billion";
+        if (n >= 1e6) return "USD " + (n / 1e6).toFixed(1) + " million";
+        return "USD " + Math.round(n / 1000) + " thousand";
+      };
+      const lines = [fresh.length + (fresh.length === 1 ? " new federal contract award" : " new federal contract awards") + " in the sheet. The largest:"];
+      for (const a of fresh.slice(0, 10)) {
+        lines.push("- " + a.company + ": " + money(a.amount) + ", " + a.agency + (a.industry ? " (" + a.industry + ")" : "") + " " + a.link);
+      }
+      return { rows: rows, count: rows.length, digest: lines.join("\n") };
+  - name: write
+    google_sheets:
+      action: add_rows
+      credential: sheets
+      spreadsheet_id: "{{ steps.settings.spreadsheet }}"
+      sheet: "{{ steps.settings.sheet }}"
+      rows: "{{ steps.table.rows }}"
+    retry: { attempts: 3, wait: 30s }
+  - name: tell
+    if:
+      when: "{{ Not(IsBlank(steps.settings.slack_channel)) }}"
+      then:
+        - name: to_slack
+          slack:
+            action: send
+            credential: slack
+            channel: "{{ steps.settings.slack_channel }}"
+            text: "{{ steps.table.digest }}"
+          retry: { attempts: 3, wait: 15s }
+          on_error: continue

@@ -1,7 +1,7 @@
 # OpenDuct, step by step, in pictures
 
 Every example on this page was run before it was written down. Each shows the input it was given and the
-output it gave, and each picture is the real studio on a laptop on 30 November or 6 December 2026, with made-up shop data.
+output it gave, and each picture is the real studio on a laptop on 10 December 2026, with made-up shop data.
 
 - [Working things out: formulas](#working-things-out-formulas)
 - [Doing something for each item: loops](#doing-something-for-each-item-loops)
@@ -68,7 +68,8 @@ There are two ways to go through a list, and they are for different jobs.
 
 **With a Loop step**, when each item needs steps of its own: a lookup, a message, a row written. The loop runs its
 steps once for each item. Inside it, `item` is this time's item and `index` its place in the list. After it, the
-loop's result is a list with what each round gave.
+loop's result is a list with what each round gave. With *Items at once* (`at_once`), several items go at the same time
+([flow control](studio/flow-control.md#items-at-once-for_each-with-at_once)).
 
 This workflow takes an order and, for each line, asks another workflow whether there is enough stock. Then it works
 out whether the whole order is ready.
@@ -110,7 +111,8 @@ the order line of this round. The output shows the called workflow's own result 
 Good to know:
 
 - The result is read as `steps.<name>.result` - above, `steps.stock.result.in_stock`.
-- The called workflow runs as part of this run. It does not wait for forms or approvals.
+- The called workflow runs as part of this run. If it waits for a form or an approval, this run waits with it, at
+  this step.
 - An AI agent can be given a workflow as one of its tools ([agents](studio/ai-agents.md)).
 
 ## When something goes wrong
@@ -123,11 +125,13 @@ triggers of their own.
 
 | You want | Set | In a workflow file |
 |---|---|---|
-| Try the step again | *Tries* and *Wait between* | `retry: { attempts: 3, wait: 1s }` |
+| Try the step again (not when its credential is not connected, or the service refused the key or the access: a next try cannot mend those) | *Tries* and *Wait between* | `retry: { attempts: 3, wait: 1s }` |
 | Stop the run and keep the record to run again (the default) | *Then: stop - to CatchErr* | `on_error: stop` |
 | Carry on with the next step | *Then: carry on* | `on_error: continue` |
 | Catch the error and do something else | carry on, then a Branch on the step's error | `when: "{{ Not(IsBlank(steps.<name>.error)) }}"` |
 | Refuse bad input yourself | a Stop step with a reason | `stop: { error: "..." }` |
+| Undo what earlier steps did, when a later one fails | the workflow's file (no setting in the studio) | `undo: [...]` ([undo](studio/flow-control.md#undo-what-was-done-undo)) |
+| Try until the result is good | a Repeat until good step | `repeat: { steps: [...], until: ... }` ([repeat](studio/flow-control.md#repeat-until-good-repeat)) |
 | React to any failed run | a workflow started by a failure | `trigger: { failed: { workflow: ... } }` |
 | Tell people | the workspace's alerts | Settings |
 
@@ -171,7 +175,7 @@ came with no amount, and its run failed with: *The order A-1044 has no amount to
 
 **5. Nothing is lost: CatchErr.** Order A-1043's card was declined on all three tries. Its run failed - and its
 record is kept, with the reason, in the workflow's **CatchErr**. Fix the cause, press **Run again**, and it goes
-through from the start.
+on from the step it failed at: the steps that had ended are not done twice (**from the start** runs them all again).
 
 ![CatchErr: each record whose run failed, with the reason, and a button to run them all again](images/tour/catcherr.png)
 
@@ -189,8 +193,9 @@ for each failed order.
 **8. Tell someone.** A workspace's admin chooses where failed runs are told: Slack, Microsoft Teams, Google Chat,
 Discord, Telegram or WhatsApp. A run that should have started and did not is an alert as well.
 
-**And if the machine itself stops** halfway through a run, the event is still on disk. The run happens again when
-OpenDuct comes back. An event is never skipped.
+**And if the machine itself stops** halfway through a run, the event is still on disk. When OpenDuct comes back,
+the run goes on from the step that was going: the steps that had ended are not done again
+([runs](studio/runs.md#a-run-cut-short-and-run-again)). An event is never skipped.
 
 ## Seeing what happened
 
@@ -199,7 +204,11 @@ gave. For an AI step: the words sent to the model, its answer, the model's name 
 
 **Every version.** Each time a workflow is saved, the version is kept: when, and whether it came from the studio,
 a push from the command line, a promotion from another environment, a rollback or Git. Any version can be opened
-again.
+again, named with a note, set beside another to see what changed, or restored as the newest
+([versions](studio/organising.md#versions-named-side-by-side-restored)).
+
+**The workflow as a document.** A button beside Save lays the workflow out as a page - what starts it, each step in
+the order it runs, its settings, kept cases and notes - to save as a PDF and hand on.
 
 ![The Versions tab: each saved version, when, where it came from, and how many steps it had](images/tour/versions.png)
 
@@ -224,7 +233,7 @@ backend. This is one real line, shortened:
 
 ```json
 {"resourceLogs":[{"resource":{"attributes":[{"key":"service.name","value":{"stringValue":"openduct"}},
- {"key":"service.version","value":{"stringValue":"0.2.0"}}]},
+ {"key":"service.version","value":{"stringValue":"0.3.0"}}]},
  "scopeLogs":[{"scope":{"name":"openduct_studio::manager"},
  "logRecords":[{"severityText":"INFO","body":{"stringValue":"workflow running"}}]}]}]}
 ```
@@ -280,12 +289,13 @@ consumer is. Any Prometheus-compatible scraper reads them, an OpenTelemetry Coll
 ## Who can do what
 
 A workspace holds its own workflows, credentials, files and runs. Its members are **Admin**, **Editor** (builds and
-runs) or **Viewer** (looks). Programs sign in with API tokens that have a role, an expiry, and can be revoked with a
+runs) or **Viewer** (looks). A workspace's admins rename it from its menu in the side; the installation's admin makes
+and deletes workspaces (never the last one, nor one with a live workflow). Programs sign in with API tokens that have a role, an expiry, and can be revoked with a
 click.
 
 ![The Members page: each person and their role](images/tour/members.png)
 
-![Settings: the account, the look, the workspace, its variables, and the address AI assistants use to reach its workflows as tools](images/tour/settings.png)
+![Settings, at Tools for AI (MCP): the address AI assistants use to reach the workspace's workflows as tools, and their tokens](images/tour/settings.png)
 
 ## What is not there yet
 

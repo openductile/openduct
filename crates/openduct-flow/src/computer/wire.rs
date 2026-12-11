@@ -451,8 +451,16 @@ impl Talk {
                 .and_then(Json::as_u64)
                 .unwrap_or(0)
         };
+        // The messages shape reports what it read from its cache beside `input_tokens`; the responses shape within.
+        let tokens_in = match self.format {
+            Format::Responses => usage("input_tokens"),
+            Format::Toolset | Format::Tool(..) => body
+                .get("usage")
+                .and_then(crate::ai::messages_tokens_in)
+                .unwrap_or(0),
+        };
         let mut turn = Turn {
-            tokens_in: usage("input_tokens"),
+            tokens_in,
             tokens_out: usage("output_tokens"),
             ..Turn::default()
         };

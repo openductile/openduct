@@ -80,6 +80,17 @@ pub struct Chat {
     pub stream: Stream,
     /// The files a message may bring, when the chat takes any.
     pub uploads: Option<during::Uploads>,
+    /// Served to other agents over A2A, with a workspace API token, when it says so.
+    pub a2a: Option<Served>,
+}
+
+/// A chat served to other agents over A2A: what its agent card says of it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Served {
+    /// What it does, for another agent to choose it by: the workflow's description when none is given.
+    pub description: String,
+    /// Messages it answers well, as examples.
+    pub examples: Vec<String>,
 }
 
 /// The page's words.
@@ -135,12 +146,13 @@ impl Default for Chat {
             wait: Duration::from_secs(120),
             stream: Stream::Last,
             uploads: None,
+            a2a: None,
         }
     }
 }
 
 const SETTINGS: &[&str] = &[
-    "texts", "theme", "origins", "password", "history", "limits", "wait", "stream", "uploads",
+    "texts", "theme", "origins", "password", "history", "limits", "wait", "stream", "uploads", "a2a",
 ];
 
 impl Chat {
@@ -229,6 +241,7 @@ impl Chat {
             Some(_) => return Err("chat.stream: the name of an ai or agent step, or false".to_owned()),
         };
         chat.uploads = during::uploads(settings.get("uploads").unwrap_or(&Json::Null))?;
+        chat.a2a = served(settings.get("a2a"))?;
         Ok(chat)
     }
 
@@ -274,6 +287,9 @@ pub(crate) fn find<'s>(steps: &'s [Step], name: &str) -> Option<&'s Step> {
         match &s.kind {
             Kind::If { then, otherwise, .. } => find(then, name).or_else(|| find(otherwise, name)),
             Kind::ForEach { steps, .. } => find(steps, name),
+            Kind::Parallel(_) | Kind::Repeat(_) => {
+                s.kind.held().into_iter().find_map(|held| find(held, name))
+            }
             Kind::Switch { cases, otherwise } => cases
                 .iter()
                 .find_map(|c| find(&c.steps, name))
@@ -281,6 +297,38 @@ pub(crate) fn find<'s>(steps: &'s [Step], name: &str) -> Option<&'s Step> {
             _ => None,
         }
     })
+}
+
+/// A chat's `a2a`: off, `true`, or what its agent card says - a description and examples.
+fn served(value: Option<&Json>) -> Result<Option<Served>, String> {
+    let settings = match value {
+        None | Some(Json::Null | Json::Bool(false)) => return Ok(None),
+        Some(Json::Bool(true)) => return Ok(Some(Served::default())),
+        Some(v @ Json::Object(_)) => record(v, "chat.a2a", &["description", "examples"])?,
+        Some(_) => {
+            return Err(
+                "chat.a2a: true - served to other agents over A2A, with a workspace API token - or {description, \
+                 examples}"
+                    .to_owned(),
+            );
+        }
+    };
+    let description = match settings.get("description") {
+        Some(v) => words(v, "chat.a2a.description", 1_000, true)?,
+        None => String::new(),
+    };
+    let examples = match settings.get("examples") {
+        None | Some(Json::Null) => Vec::new(),
+        Some(Json::Array(list)) if list.len() <= 10 => list
+            .iter()
+            .map(|e| words(e, "chat.a2a.examples", 300, false))
+            .collect::<Result<_, _>>()?,
+        Some(_) => return Err("chat.a2a.examples: a list of at most 10 messages it answers well".to_owned()),
+    };
+    Ok(Some(Served {
+        description,
+        examples,
+    }))
 }
 
 fn record<'j>(value: &'j Json, at: &str, allowed: &[&str]) -> Result<&'j Map<String, Json>, String> {
@@ -610,6 +658,34 @@ mod tests {
 
     fn parse(yaml: serde_json::Value) -> Result<Chat, String> {
         Chat::parse(yaml.as_object().unwrap())
+    }
+
+    #[test]
+    fn a_chat_is_served_over_a2a_only_when_it_says_so_with_what_its_card_says() {
+        assert_eq!(parse(json!({})).unwrap().a2a, None);
+        assert_eq!(
+            parse(json!({ "a2a": true })).unwrap().a2a,
+            Some(Served::default())
+        );
+        let served = parse(
+            json!({ "a2a": { "description": "Answers about orders.", "examples": ["Where is A-1?"] } }),
+        )
+        .unwrap()
+        .a2a
+        .unwrap();
+        assert_eq!(served.description, "Answers about orders.");
+        assert_eq!(served.examples, ["Where is A-1?"]);
+        for (bad, said) in [
+            (json!({ "a2a": "yes" }), "chat.a2a: true"),
+            (json!({ "a2a": { "skills": [] } }), "chat.a2a.skills"),
+            (
+                json!({ "a2a": { "examples": "one" } }),
+                "chat.a2a.examples: a list",
+            ),
+        ] {
+            let e = parse(bad).unwrap_err();
+            assert!(e.contains(said), "{e}");
+        }
     }
 
     #[test]

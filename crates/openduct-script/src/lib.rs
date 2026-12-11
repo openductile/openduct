@@ -51,8 +51,11 @@ pub const MAX_LOGS: usize = 64 * 1024;
 /// How long a script runs unless its step says otherwise, and the most a step may say.
 pub const DEFAULT_TIME: Duration = Duration::from_secs(10);
 pub const MAX_TIME: Duration = Duration::from_secs(60);
-/// The memory a script's process may take.
+/// The memory a script's process may take, unless the installation says otherwise ([`Isolated::with_memory_mib`]).
 pub const MEMORY: u64 = 1024 * 1024 * 1024;
+/// The least and the most memory an installation may give each script, in MiB. The least leaves room for the engine
+/// itself (its stack is reserved before the script starts).
+pub const MEMORY_MIB: std::ops::RangeInclusive<u64> = 512..=65_536;
 
 /// The languages a step can be written in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

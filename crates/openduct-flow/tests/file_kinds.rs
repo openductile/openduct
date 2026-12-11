@@ -86,7 +86,8 @@ steps:
     for step in ["ods_rows", "xls_rows"] {
         let read = result(&record, step);
         assert_eq!(read["rows"], orders, "{step}: {read}");
-        assert_eq!(read["columns"], json!(["id", "note", "paid", "total"]));
+        // The columns in the order the rows' fields arrived in.
+        assert_eq!(read["columns"], json!(["id", "total", "paid", "note"]));
     }
     assert_eq!(result(&record, "ods_rows")["sheet"], "Orders");
     assert_eq!(result(&record, "calendar")["type"], "text/calendar");
@@ -148,16 +149,71 @@ steps:
 }
 
 #[test]
+fn a_pdf_written_from_text_or_rows_reads_back_as_it_was_written() {
+    let workflow = r##"
+name: files
+format: 2
+steps:
+  - name: invoice
+    convert:
+      format: pdf
+      name: "{{ \"invoice-\" & value.id & \".pdf\" }}"
+      text: "{{ \"# Invoice \" & value.id & \"\n\nFor **\" & value.name & \"**\n\n| Item | Price |\n|---|---:|\n| Boxes | € 20.00 |\n\nTotal: € 20.00\" }}"
+  - name: list
+    convert: { format: pdf, rows: "{{ value.orders }}" }
+  - name: invoice_text
+    extract_file: { file: "{{ steps.invoice }}" }
+  - name: list_text
+    extract_file: { file: "{{ steps.list }}" }
+"##;
+    let orders = json!([
+        { "id": "A-1", "total": 37.5, "note": "Grüße" },
+        { "id": "A-2", "total": 1999.99, "note": "two" },
+    ]);
+    let record = go(
+        workflow,
+        json!({ "id": "A-7", "name": "Café Rouge", "orders": orders }),
+    );
+    let invoice = result(&record, "invoice");
+    assert_eq!(invoice["type"], "application/pdf");
+    assert_eq!(invoice["name"], "invoice-A-7.pdf");
+    let text = result(&record, "invoice_text")["text"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    for wanted in [
+        "Invoice A-7",
+        "For Café Rouge",
+        "Item",
+        "Price",
+        "Boxes",
+        "€ 20.00",
+        "Total: € 20.00",
+    ] {
+        assert!(text.contains(wanted), "{wanted:?} not in {text:?}");
+    }
+    assert_eq!(result(&record, "list")["name"], "list.pdf");
+    let text = result(&record, "list_text")["text"].as_str().unwrap().to_owned();
+    for wanted in ["id", "total", "note", "A-1", "37.5", "Grüße", "A-2", "1999.99"] {
+        assert!(text.contains(wanted), "{wanted:?} not in {text:?}");
+    }
+}
+
+#[test]
 fn what_cannot_be_written_or_read_is_said_before_a_run() {
     let wrong = |text: &str| Workflow::parse(text).unwrap_err();
     let docx = wrong("name: x\nsteps:\n  - convert: { format: docx, text: x }\n");
     assert!(
-        docx.contains("csv, json, xlsx, xls, ods, text, html, rtf, ics or base64 - not \"docx\""),
+        docx.contains("csv, json, xlsx, xls, ods, text, html, pdf, rtf, ics or base64 - not \"docx\""),
         "{docx}"
     );
     assert!(wrong("name: x\nsteps:\n  - convert: { format: ics, text: x }\n").contains("is made of rows"));
     assert!(
         wrong("name: x\nsteps:\n  - convert: { format: rtf, rows: value.r }\n").contains("is made of text")
+    );
+    assert!(
+        wrong("name: x\nsteps:\n  - convert: { format: pdf, data: value.r }\n")
+            .contains("a pdf file is made of text or rows")
     );
     assert!(
         wrong("name: x\nsteps:\n  - extract_file: { file: value.f, format: doc }\n")

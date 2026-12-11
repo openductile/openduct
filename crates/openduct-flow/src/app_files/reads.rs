@@ -67,9 +67,10 @@ pub(super) fn only(e: Option<&Compiled>, at: &str, may: &[&str]) -> Result<(), S
     e.map_or(Ok(()), |e| named(e.names(), at, may))
 }
 
-/// An expression over an answer (`result`, `items`, `next`, `error`): `value` and its fields by their own names,
-/// `status`, `headers`, `links`, `page` and the step's `input` - never the credential, which no answer is given.
-fn over_answer(e: Option<&Compiled>, at: &str) -> Result<(), String> {
+/// An expression over an answer (`result`, `items`, `next`, `error`, `none_found.when`): `value` and its fields by
+/// their own names, `status`, `headers`, `links`, `page` and the step's `input` - never the credential, which no
+/// answer is given.
+pub(super) fn over_answer(e: Option<&Compiled>, at: &str) -> Result<(), String> {
     match e {
         Some(e) if e.names().iter().any(|n| n == "credential") => Err(format!(
             "{at}: reads credential, which means nothing here: it may read value, status, headers, links, page \

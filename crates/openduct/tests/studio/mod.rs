@@ -72,6 +72,7 @@ pub fn start_with(data: &std::path::Path, args: &[&str], env: &[(&str, &str)]) -
             studio = rest
                 .trim()
                 .trim_start_matches("http://")
+                .trim_start_matches("https://")
                 .split(' ')
                 .next()
                 .unwrap()

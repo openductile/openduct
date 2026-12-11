@@ -7,7 +7,9 @@ them again. Every store gives the same guarantees:
   all.
 - **Offsets are dense and never reused.** Each record gets the next offset in its partition.
 - **Records come back byte for byte.** OpenDuct never decodes, decompresses or re-encodes the records in a batch. It
-  sets the batch's base offset and leader epoch - fields Kafka's checksum does not cover - and nothing else.
+  sets the batch's base offset and leader epoch - fields Kafka's checksum does not cover - and nothing else, except
+  on a topic set to `message.timestamp.type=LogAppendTime`, whose batches are stamped with the broker's time (their
+  attributes, timestamp and checksum written again).
 - **Idempotent producers are honoured.** A retried batch gets the offset it was first stored at; a gap in sequence
   numbers or a stale producer epoch is refused, so a producer's records are never stored twice or out of order.
 
@@ -25,9 +27,15 @@ A durable log on local disk, for a single node: an edge gateway, a robot, a sing
 <dir>/topics/<topic>/topic.json              the topic's settings
 <dir>/topics/<topic>/<partition>/<base>.log  segments, named by their first offset (20 digits)
 <dir>/topics/<topic>/<partition>/start.json  where the partition starts, once DeleteRecords has moved it
+<dir>/topics/<topic>/<partition>/cleaner.json what compaction has cleaned
 <dir>/groups/<group, hex>.json               a consumer group's committed offsets
 <dir>/trash/                                 deleted topics on their way out; emptied on open
 ```
+
+Beside the store, `openduct start` keeps `logs/` (with `traces/` and `lineage/`), `studio/` (its keys, unless given
+with `--studio-key-file` or held by a cluster) and `packages/` (the Python and Node.js packages of code steps) in the
+same directory. What a workflow's runs keep, and for how long, is set by `--keep-runs` and `--keep-values`
+([runs](studio/runs.md), [keep nothing](studio/keep-nothing.md)).
 
 ### Segments and frames
 
@@ -45,7 +53,8 @@ one started once it reaches `--segment-mib` (64 MiB by default).
 
 By default (`--fsync always`) every append is flushed to the device (`fsync`) before Produce answers: nothing
 acknowledged is lost on power failure. `--fsync never` leaves flushing to the operating system - faster, but a power
-failure can lose recently acknowledged batches. Use it only for data that can be lost.
+failure can lose recently acknowledged batches. Use it only for data that can be lost. In a cluster (`--brokers`)
+the replicated log is always flushed before a write is acknowledged; `--fsync` does not apply.
 
 Settings files (`meta.json`, `topic.json`, `start.json`, group offsets) are replaced atomically: written to a temporary file,
 flushed, renamed, and the directory flushed, so a crash leaves the old file or the new one, never a torn one.
@@ -141,5 +150,10 @@ the partition (`remote-cache/`, a few segments). Retention removes segments from
 - A broker rebuilt from a snapshot gets only the local segments; older offsets come from the bucket when read.
 - Every broker must use the same `--segment-mib`: which offsets are stored follows segment boundaries.
 - Keys: `<prefix>/<topic id>/<partition>/<first offset>-<last offset>.log` (prefix `openduct/<cluster id>` by
-  default). Credentials as the AWS tools find them: the environment, a web identity (EKS service accounts), the
-  container endpoint (ECS tasks, EKS pod identity), the instance's metadata (EC2).
+  default, `--tier-prefix` to set another).
+- Credentials: the key files `--tier-s3-access-key-file` and `--tier-s3-secret-key-file`, or else a role: a web
+  identity (EKS service accounts), the container endpoint (ECS tasks, EKS pod identity) or the instance's metadata
+  (EC2). Keys are never read from the environment: `AWS_ACCESS_KEY_ID` set there stops the start.
+- `--tier-s3-create-bucket` makes the bucket at start, for an S3-compatible store of your own; on AWS, make it
+  beforehand. Leaders look for closed segments to store every `--tier-every-secs` (30 by default).
+- Tiered storage runs in a cluster (`--brokers`): a broker started without it does not use the bucket.

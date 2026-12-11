@@ -49,6 +49,9 @@ struct AppFile {
     sign_in: Vec<Json>,
     #[serde(default)]
     default_action: Option<String>,
+    /// The action a credential's check asks: one that reads and needs nothing given.
+    #[serde(default)]
+    check: Option<String>,
     actions: BTreeMap<String, Json>,
     #[serde(default)]
     error: Option<String>,
@@ -93,6 +96,9 @@ struct ActionFile {
     next: Option<String>,
     #[serde(default)]
     max_pages: Option<u32>,
+    /// The refusals that mean a list is empty: see [`super::none_found`].
+    #[serde(default)]
+    none_found: Option<Json>,
     #[serde(default)]
     page_in: Option<String>,
     #[serde(default)]
@@ -173,6 +179,8 @@ pub struct AppDef {
     /// carry nothing of one.
     pub open: bool,
     pub default_action: Option<String>,
+    /// The action a credential's check asks (`check:`): it reads, and needs nothing given.
+    pub check: Option<String>,
     pub actions: Vec<(String, Action)>,
     pub error: Option<Compiled>,
     /// What starts a workflow from the app: polls and webhooks (see [`super::triggers`]).
@@ -315,6 +323,8 @@ pub struct Action {
     pub items: Option<Compiled>,
     pub next: Option<Compiled>,
     pub max_pages: u32,
+    /// The refusals of a list's service that mean nothing matched: an empty list, not a failed step.
+    pub none_found: Option<super::none_found::NoneFound>,
     /// Where a next page's values go: the query (most services), or the JSON body (Notion).
     pub page_in_body: bool,
     /// How long one request may take: 30 seconds, or what the action says (a service that answers when its work is
@@ -339,6 +349,20 @@ pub struct Action {
     pub xml: Option<bool>,
     /// Fields of a JSON body sent as an empty record when they come empty, each by its names from the top.
     pub keep_empty: Vec<Vec<String>>,
+}
+
+impl Action {
+    /// Whether a credential's check may ask it: it reads, needs nothing given, answers at once (no wait, no steps
+    /// after it), and is not a file or another server's tool.
+    #[must_use]
+    pub fn checks(&self) -> bool {
+        !self.write
+            && self.mcp.is_none()
+            && !self.file
+            && self.wait.is_none()
+            && self.then.is_empty()
+            && self.inputs.iter().all(|i| !i.required)
+    }
 }
 
 /// How a request that follows waits on a job: asked every `every`, at most `tries` times, until `until` is true of
@@ -581,6 +605,13 @@ impl AppDef {
         {
             return Err(at(&format!("default_action: there is no action {d}")));
         }
+        if let Some(c) = &file.check
+            && !actions.iter().any(|(n, a)| n == c && a.checks())
+        {
+            return Err(at(&format!(
+                "check: {c} is not an action that reads and needs nothing given"
+            )));
+        }
         Ok(Self {
             id: file.app,
             name: file.name,
@@ -594,11 +625,22 @@ impl AppDef {
             sign_ins,
             open,
             default_action: file.default_action,
+            check: file.check,
             actions,
             error: expression(file.error.as_ref(), &at("error"))?,
             triggers,
             source: source.to_owned(),
         })
+    }
+
+    /// The action a credential's check asks: its own `check`, else the first that reads and needs nothing given.
+    #[must_use]
+    pub fn check_action(&self) -> Option<(&str, &Action)> {
+        match &self.check {
+            Some(c) => self.actions.iter().find(|(n, _)| n == c),
+            None => self.actions.iter().find(|(_, a)| a.checks()),
+        }
+        .map(|(n, a)| (n.as_str(), a))
     }
 
     /// The action called `name`, or the app's default when there is none.
@@ -817,6 +859,11 @@ fn action(a: ActionFile, at: &str, sign_ins: &[String], format: Format) -> Resul
         items: expression(a.items.as_ref(), &format!("{at}.items"))?,
         next: expression(a.next.as_ref(), &format!("{at}.next"))?,
         max_pages,
+        none_found: super::none_found::read(
+            a.none_found.as_ref(),
+            &format!("{at}.none_found"),
+            a.items.is_some(),
+        )?,
         page_in_body,
         timeout: std::time::Duration::from_secs(timeout),
         wait,

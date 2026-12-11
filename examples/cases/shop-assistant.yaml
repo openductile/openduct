@@ -1,0 +1,52 @@
+# An AI agent tried without a model: its kept cases carry the model's recorded turns, and the agent's loop, its
+# tools and its limits run on them for real. Try it:
+#
+#   openduct workflow test examples/cases/shop-assistant.yaml            # the step's own sample turns
+#   openduct workflow test examples/cases/shop-assistant.yaml --cases    # each case's turns
+#
+# Nothing is sent and no model is asked: this proves what the agent's steps do with those turns, not that a model
+# would say them.
+format: 2
+name: Shop assistant
+description: >-
+  Answers a customer's message about an order: the agent looks the order up before it says anything about it, and
+  may open a ticket for a person when it cannot help.
+trigger: webhook
+sample:
+  message: Where is my order 1182?
+steps:
+  - name: helper
+    agent:
+      credential: model
+      instructions: You answer the shop's customers. Look an order up before you say anything about it.
+      input: "{{ value.message }}"
+      tools:
+        - name: order_status
+          description: An order's status, by its id.
+          parameters: { type: object, properties: { id: { type: string } }, required: [id] }
+          http:
+            url: "https://shop.example.com/api/orders/{{ args.id }}"
+            credential: shop
+            sample: { id: "1182", status: sent, sent_on: Monday }
+        - name: open_ticket
+          description: Hands the message to a person, with a note of what was found.
+          parameters: { type: object, properties: { note: { type: string } }, required: [note] }
+          http:
+            method: POST
+            url: https://shop.example.com/api/tickets
+            credential: shop
+            json: { note: "{{ args.note }}" }
+      allow: [order_status, open_ticket]
+      max_turns: 4
+      max_tool_calls: 3
+      # What a plain test run plays in place of asking a model: the model's turns, as it gave them once.
+      sample:
+        - says: I will look the order up.
+          calls: [{ tool: order_status, args: { id: "1182" } }]
+          tokens: { in: 240, out: 18 }
+        - says: Your order 1182 was sent on Monday.
+          tokens: { in: 310, out: 12 }
+  - name: reply
+    set:
+      text: "{{ steps.helper.text }}"
+      looked_up: "{{ length(steps.helper.calls) }}"

@@ -243,6 +243,7 @@ impl Look<'_> {
         Ok(Polled {
             runs,
             seen: Seen {
+                watching: String::new(), // the record says it: see `runner::polling::seen_record`
                 cursor: serde_json::to_value(&self.state).unwrap_or(Json::Null),
                 items: self.known.into_iter().collect(),
                 slot,

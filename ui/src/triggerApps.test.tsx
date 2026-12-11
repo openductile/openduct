@@ -21,7 +21,6 @@ const gmail: AppInfo = {
   default_action: null,
   sign_ins: [{ id: "gmail", label: "Sign in with Google", connect: true }],
   actions: [{ name: "send_email", label: "Send an email", description: "", write: true, list: false, inputs: [] }],
-  registered: true,
   triggers: [
     {
       name: "new_email",

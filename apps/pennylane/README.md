@@ -7,10 +7,9 @@ Customers, invoices, suppliers, products and bank transactions in [Pennylane](ht
 - **A company API token** (`pennylane`): in Pennylane, **Settings → Connectivity → Developers**, add a token with
   the scopes your workflows need (reading only, or writing too, for customer invoices, customers, suppliers,
   products ...). It is sent as `Authorization: Bearer <token>`.
-- **Sign in with Pennylane** (`pennylane_oauth`): a person signs in at Pennylane. The install registers its own
-  OAuth application with Pennylane once, gives it the callback
-  address shown under **Settings → App sign-ins** (`https://<your studio>/oauth/callback`), and enters the client
-  id and secret there.
+- **Sign in with Pennylane** (`pennylane_oauth`): a person signs in at Pennylane. Whoever adds the credential
+  registers an OAuth application with Pennylane, gives it the callback address shown in the credential's form
+  (`https://<your studio>/oauth/callback`), and types the client id and secret into the credential.
 
 Conditions for a search are JSON text, each with a field, an operator (`eq`, `not_eq`, `lt`, `lteq`, `gt`, `gteq`,
 `in`, `not_in`) and a value: `[{"field":"date","operator":"gteq","value":"2026-01-01"}]`. Which fields each list

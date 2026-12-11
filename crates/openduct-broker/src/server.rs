@@ -36,6 +36,9 @@ use crate::handlers::{self, State};
 use crate::security::quota::Kind;
 use crate::security::{Authorize, ClientCerts, Operation, Principal, Session};
 
+mod hold;
+use hold::{fetched_bytes, hold, produced_bytes, throttle};
+
 /// Why the broker could not start or stopped with an error.
 #[derive(Debug, thiserror::Error)]
 pub enum BrokerError {
@@ -481,43 +484,12 @@ async fn begin<'a>(
                 // Held back for a principal over its share: this connection's answers wait. The hold is the
                 // throttle; throttle_time_ms stays 0, since some clients resend a request answered with one
                 // (a produce written twice, charged twice).
-                tokio::time::sleep(held).await;
+                hold(held).await;
                 encode_reply(key, version, correlation_id, &res)
             }
             None => Ok(None),
         }
     }))
-}
-
-/// How long a principal's answer is held back for its quota (none without rules, or without a quota).
-fn throttle(state: &State, principal: &Principal, kind: Kind, bytes: u64) -> std::time::Duration {
-    let Some(rules) = &state.config.security.rules else {
-        return std::time::Duration::ZERO;
-    };
-    let quota = rules.quota(principal);
-    let rate = match kind {
-        Kind::Produce => quota.produce_bytes_per_sec,
-        Kind::Fetch => quota.fetch_bytes_per_sec,
-    };
-    rate.map_or(std::time::Duration::ZERO, |r| {
-        state.config.security.meter.charge(principal, kind, bytes, r)
-    })
-}
-
-fn produced_bytes(req: &ProduceRequest) -> u64 {
-    req.topic_data
-        .iter()
-        .flat_map(|t| &t.partition_data)
-        .map(|p| p.records.as_ref().map_or(0, |r| r.len() as u64))
-        .sum()
-}
-
-fn fetched_bytes(res: &kafka_protocol::messages::FetchResponse) -> u64 {
-    res.responses
-        .iter()
-        .flat_map(|t| &t.partitions)
-        .map(|p| p.records.as_ref().map_or(0, |r| r.len() as u64))
-        .sum()
 }
 
 /// SaslHandshake and SaslAuthenticate: the connection's sign-in.
@@ -772,7 +744,7 @@ async fn handle(
             let bytes = fetched_bytes(&res);
             state.metrics.fetched(bytes);
             let held = throttle(state, authz.principal, Kind::Fetch, bytes);
-            tokio::time::sleep(held).await;
+            hold(held).await;
             encode_reply(key, version, correlation_id, &res)
         }
         ApiKey::ListOffsets => {

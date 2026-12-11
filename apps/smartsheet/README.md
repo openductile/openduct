@@ -13,9 +13,9 @@ columns, Get row, Add rows, Update rows and Error Codes. Labels and descriptions
 
 - **An API access token** (`smartsheet`; `smartsheet_eu` for Smartsheet Regions Europe, `smartsheet_au` for
   Australia): Smartsheet's *Account → Apps & Integrations → API Access*. The token reaches what its person may.
-- **Sign in with Smartsheet** (`smartsheet_oauth`, US): once, the installation's admin registers an app in
-  Smartsheet's Developer Tools with OpenDuct's callback address as its redirect URL, and enters its client id and
-  secret under *Settings → App sign-ins*. It asks for `READ_SHEETS` and `WRITE_SHEETS`.
+- **Sign in with Smartsheet** (`smartsheet_oauth`, US): whoever adds the credential registers an app in Smartsheet's
+  Developer Tools with the callback address shown in the credential's form as its redirect URL, and types its client
+  id and secret into the credential. It asks for `READ_SHEETS` and `WRITE_SHEETS`.
 
 ## Actions
 

@@ -6,6 +6,763 @@ All notable changes to OpenDuct are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-10
+
+### Added
+
+- **Preview and Run, on the real system.** The editor has two ways to try a workflow, the same for every trigger and
+  every app: **Preview** reads for real and shows each change without making it; **Run** makes them. Both run on
+  what the trigger really gives - the newest item, for a trigger that checks an app; nothing, for one started by
+  hand or on a schedule; the last real record, for any other - and never on a made-up record. **Test** on a sample,
+  **Sample input**, *Test on your newest*, the **More** menu and *Run for real* on the sample are gone from the
+  editor, and so is an HTTP step's sample answer there; a step's Input shows what the trigger really gave.
+  Run cannot wait for a person or a time, so a workflow with a step that waits says so before anything is done;
+  Preview goes through it with a stand-in answer. `POST /api/workflows/{id}/run` takes `"here": true`
+  ([the studio](docs/studio.md#building-and-trying)).
+- **More access for a connection, in place.** An app with more than one way in - Gmail's that reads and sends, and
+  Gmail's that sorts mail too - offers them under **Access** when its connection is changed; **Connect again** signs
+  in at the vendor once more, with the client the connection has, and the connection keeps its name: nothing removed,
+  no workflow to change. `POST /api/oauth/start` takes `"update": true`; without it a name taken is still refused
+  ([the studio](docs/studio.md#credentials)).
+- **Rename a credential, and what names it with it.** **Rename** on a credential's row: each workflow that names it
+  gets a new version naming the new name, its tags and the alert channels follow it, and a trigger that checks for
+  new items through it goes on where it was. A pipeline naming it in its text holds the rename back, saying which.
+  `POST /api/credentials/{name}/rename` ([the studio](docs/studio.md#credentials)).
+- **Tried on your newest email.** A workflow started by an app's check for new items - Gmail's new email, a sheet's
+  new row - is previewed and run on the newest one the app has now, before any has started a run. The trigger asks
+  the app once, as its first check would, reads the newest in full if it reads its items so, and shapes it as a live
+  run gets it. Nothing of it is kept - not in the workflow's sample, not in what the trigger has seen, not in the
+  history - so the live trigger carries on from where it was and a real email never ends up in a saved workflow.
+  `POST /api/workflows/{id}/test`, `/preview` and `/run` (with `"here": true`) take `"from": "newest"`
+  ([the studio](docs/studio.md#building-and-trying)).
+- **A step's window does more where the step is.** Its credential is made there (**New**), connected there - the
+  service's sign-in in a window of its own - and checked there (**Check**); a failed step offers **Connect**,
+  **Check** and **Ask the assistant to fix it**; its output's fields are a click from the formula a later step reads
+  them by; its last runs are listed; an app's action says what it gives back and links the app's documentation; and
+  the step is switched off, copied or changed as YAML from its header
+  ([the studio](docs/studio.md#building-and-trying)).
+- **The canvas reads at a glance.** No grid behind the steps, and their borders dark enough to see without one.
+  Where a step branches, each branch's name and its + stand on its own line, over its own first step, and an empty
+  branch is only as wide as "+ add a step"; the lines that join again meet at the join's middle, without a kink. A
+  loop's box says what it loops by (*for each*, *repeat until good*), the name of its first line and its + sit
+  inside it, and its way back runs outside it - a repeat's ("until good") is drawn too. *Add a note* and *Group
+  steps* sit at the canvas's top right; a line's + shows only while the pointer is on the line; the workflow's name
+  reads as a label, its pencil before it, and becomes a box to type in when clicked; and a row's remove is the same
+  small circled ✕ in every list.
+- **Workspaces live in their column.** With the side open, its workspaces are labels; clicking one, or their
+  heading, folds the side to its icons and opens the workspaces column, where they are made, renamed and deleted. A
+  workspace clicked opens its workflows. A new workspace, or a new name, is typed in one short row - its letter in
+  the name's colour, the name, ✓ and ✕ - and never opens over a workspace's menu.
+- **Check a credential.** `POST /api/credentials/{name}/test` says whether a credential works, asked of its service
+  as a step would ask it, through a preview, so nothing is ever written: a model's service by the models it lists; an
+  app by its `check` action (one that reads and needs nothing given: Gmail's lists its labels), or the first such
+  action; a sign-in started and never finished at once, asking nothing. It answers in words, never with what the
+  service answered. An app names its check with `check:` ([apps](docs/apps.md)).
+
+- **Switch a step off.** `off: true` keeps a step in the workflow, checked as any step, and passes it by in every run
+  as a branch not taken is - with all it holds; `off: false`, or no `off`, switches it on again
+  ([flow control](docs/studio/flow-control.md#switch-a-step-off-off)).
+
+- **Make a PDF.** The `convert` step writes `format: pdf`: from `text`, a document on A4 pages (headings, paragraphs,
+  `**bold**`, lists, rules and tables, as Markdown writes them), or from `rows`, a table with its header row at the
+  top of each page. Its text is text, so `extract_file` reads it back; it is set in Helvetica, so letters beyond
+  Western European languages' show as `?`. The studio's step picker has *Make a PDF* ([files](docs/studio/files.md)).
+
+- **A workflow as a document to keep.** A button beside Save in a workflow's header shows the workflow as a page:
+  its name, description, whether it is a draft or live, its version and when it was saved; what starts it; each step
+  in the order it runs, with what it does, how it retries and whether a failure stops the run, branches and loops
+  under their steps; its settings, kept cases and notes. *Save as PDF* prints it with the browser, black on white
+  whatever the theme. It shows the workflow as it is in the editor, and says so when that is not saved yet.
+
+- **Gmail for a model to read, search and sort.** Four actions: *Search emails* (`search_emails`, the newest a search
+  finds, as many as asked up to 50, one page - for an agent's tool), *Read an email's text* (`read_email_text`: sender,
+  date, subject, labels and the text, plain or with HTML's tags taken out, up to 20,000 characters), *Find labels*
+  (`find_labels`, each label's id by its name) and *Make a label* (`make_label`). Each is tested with recorded
+  exchanges ([Gmail](apps/gmail/README.md)).
+
+- **Templates with a model on your own machine.** *Each new email put under a label by a model on this
+  machine* (a classify step and the labels it made, newsletters and notifications archived) and *Ask your own
+  inbox, answered by an agent on this machine* (a chat whose agent searches and reads Gmail, and names the email
+  each answer came from), with Ollama and no online AI service: a personal AI on your own machine, run with NVIDIA
+  Nemotron (`nemotron-3.5-bolt:e4b`). With the same model: *Ask your own documents, answered by a model on this
+  machine* (a chat over a folder's Word, PDF, text and Markdown files, naming the document each answer came from) and
+  *Each morning, the top stories summarised by a model on this machine* (Hacker News, written as a Markdown file of
+  the day). The inbox chat answers each question on its own: an agent's memory would need an installation that keeps
+  run data, and a new one refused the template. A tutorial sets them up and says how they did on
+  made-up mail: [your Gmail with a model on your own machine](docs/tutorials/gmail-with-a-local-model.md).
+
+- **Google Drive and Sheets, with no model.** *Each new Google Drive file filed by its kind and listed in a sheet*
+  (Spreadsheets, Images, PDFs, Text or Other, the kind's folder made the first time it is needed) and *Each new
+  request in a sheet given a category and a first answer* (written into the same row, by rules you change). Both
+  were run against a Google test account on 2026-12-10.
+
+- **A workspace renamed or deleted from the side.** Each workspace in the side has a menu (…): *Rename*, for the
+  workspace's admins, edits the name in its row; *Delete…*, for the installation's admin, asks first and says what
+  goes with it. A workspace with a live workflow stays, as before, and now so does the installation's last one
+  (`DELETE /api/workspaces/<id>` answers 409, saying why). Deleting the workspace in use moves to another.
+
+- **Plan, then run it.** An agent's `plan` (`true`, or `{max_steps, replans}`) has its model make the whole plan in
+  its first answer - every tool call, in order - and the calls are then made in that order without it, each as any
+  call is: `allow`, the tool's schema and `approve` (a person's yes, waited for where the run can wait) hold. A call
+  that fails stops the calls after it, and the model may make a new plan for what is left, `replans` times; then a
+  failure fails the step. Once its calls are made, the model answers from what they gave, with no more calls. Each
+  plan is a turn's record (`plan`), and each call has its own; the turn, token and cost limits hold. The studio's
+  agent has the setting ([plan, then run it](docs/studio/ai-agents.md#plan-then-run-it)).
+
+- **Talking to an agent by voice.** The template *An assistant you talk to, that answers aloud*: a recording sent to
+  a webhook is written out by `transcribe`, answered by an agent with a tool, read aloud by `speak`, and the audio is
+  the webhook's answer - through the AI credential the workflow already has. In a test run, `speak` now gives a
+  stand-in file (a few words, not sound), so a respond step or an e-mail that uses the audio is tried too
+  ([talking to an agent](docs/studio/ai-agents.md#talking-to-an-agent)).
+
+- **A workflow served to other agents over A2A.** A chat trigger's `a2a: true` (or `{description, examples}`)
+  serves the workflow over A2A 1.0's JSON-RPC binding with a workspace API token: its agent card at
+  `GET /api/workflows/<id>/a2a/.well-known/agent-card.json`, and `SendMessage` and `GetTask` at
+  `POST /api/workflows/<id>/a2a`. A message runs as the chat's do - its `contextId` the conversation - and is answered
+  with a task: completed with the answer as an artifact, waiting for input when the run asks a question, or under way.
+  Other methods are answered with A2A's error codes ([other agents, over A2A](docs/studio/chat.md#other-agents-over-a2a)).
+
+- **An agent hands the conversation over, and asks agents elsewhere over A2A.** An agent's tool that is another
+  agent may say `handoff: true`: that agent goes on with the conversation - the person's message and the turns
+  remembered before it - and its answer is the step's (`handed_to` in the record). A tool of kind `a2a_agent` (`url`,
+  `credential`, `timeout`) sends the model's message to an agent that speaks A2A 1.0 over JSON-RPC (`SendMessage`,
+  then `GetTask` until its task is done or asks for more) and gives back its answer as text; an agent card's address
+  is read for its JSON-RPC interface. Both are tools as any other: `allow` and `approve` hold, a test run sends
+  nothing, and what comes back is read as data from outside. The studio's agent tools have both
+  ([agents that hand over, and agents elsewhere](docs/studio/ai-agents.md#agents-that-hand-over-and-agents-elsewhere)).
+
+- **An agent's memory looked through by meaning.** `memory.by_meaning` (`embed_with`, an AI credential;
+  `embedding_model`; `top_k`; `keep`) keeps more turns than the window, each with its message's vector, and gives
+  back the older turns nearest the run's message before the last ones. One vector a run, made masked. The vectors are
+  kept with the conversation - same store, same key, same `forget_after` and `clear` - so they are scoped to the
+  workspace, workflow, step and key as it is, and a workspace that keeps nothing refuses them where it refuses the
+  memory. The memory step's added turns are given one too
+  ([memory by meaning](docs/studio/ai-agents.md)).
+
+- **Runs that wait, in a workflow started by a topic or by another workflow's failures.** Its trigger's
+  `may_wait: true` lets its runs wait for an answer - a form, an approval, a wait for a call, an agent's call a person
+  approves first - kept on the log and taken on, on any node, by the answer, which such a workflow now reads from its
+  own topic (only the answers: anything else written there is passed over). Messages with the same key run in order
+  only up to a wait: those after a run that waits run without waiting for it. Without `may_wait`, nothing changes: a
+  step that waits is refused, and an agent asks in the studio, holding its place. The studio's topic and *One
+  workflow's* failures triggers have the setting
+  ([triggers](docs/studio/triggers.md#runs-that-wait-in-a-workflow-started-by-a-topic-or-a-failure)).
+
+- **A workflow made from an agent's run.** On a run's page, *Make a workflow from this run* - or
+  `POST /api/workflows/<id>/draft` - makes a new workflow, switched off, from the calls an agent made in a run that
+  ended well: each call its tool's own step, in order, with the arguments the model gave; an argument that was a
+  value of the trigger becomes a formula that reads it (`{{ value.order }}`), and any other is the value it was,
+  masked when it has the shape of personal data or a secret. Calls that failed or that a person did not approve are
+  left out; a call to a tool a person approves, or a command, gets an approval step before it. Its description says
+  it repeats one run, asks no model, and that a person checks it before it is switched on. A tool that asks a model,
+  keeps a browser session, or reads its arguments where one value cannot be put in makes none, and the studio says
+  why ([AI agents](docs/studio/ai-agents.md#a-workflow-made-from-an-agents-run)).
+
+- **Caps on what a workflow's models cost.** A workflow's `budget` says the most its model calls may cost in one run
+  (`per_run`) and in one day, UTC (`per_day`), and an agent's `max_cost` the most its own calls may cost in a run -
+  in the currency of the installation's price list. Each is checked before each call to a model (an agent's before
+  each turn): a run at its most asks no model again and fails, saying which most it reached and what the calls came
+  to. Every model a capped workflow asks needs a price; with no prices at all, the run fails before its first step.
+  A day's spend is shared by the workflow's runs on every node, added to in a turn, and kept with the data tables, so
+  an installation that keeps nothing refuses `per_day`. Settings for both are in the studio
+  ([what a run cost](docs/studio/cost.md#holding-what-models-cost-to-a-most)).
+- **An agent's requests are marked for its service's cache.** `cache: auto` (the default) marks, in a request to a
+  `messages` service that offers tools, the end of the instructions and - while the model may still call a tool - the
+  end of the conversation so far, so the service may keep that start and read it back for the next turn; `cache: off`
+  sends no marks, and a service that refuses them is asked again without. A chat completions request is sent
+  unmarked, and each turn's begins as the one before did, byte for byte (an MCP server's tools are put in order by
+  name). What a service read from its cache and wrote to it is said in an agent's and an AI step's `usage`
+  (`cache_read_tokens`, `cache_write_tokens`), each turn's record and the run's traces; the price list takes
+  `cache_read` and `cache_write` prices beside `input` and `output` ([AI agents](docs/studio/ai-agents.md),
+  [cost](docs/studio/cost.md)).
+- **What OpenDuct keeps of an agent's conversation holds no more than its model was shown.** Where an agent stood
+  while its run waits for a person is kept masked, as its model was shown it; the values its placeholders stand for,
+  and the approval's page with the call's arguments, are sealed with the studio's key within the waiting run's record
+  (whether or not the workspace keeps run data) and opened only for the run that goes on and for the page, so an
+  approved call runs as the model made it. An agent's memory, and what the memory step adds to it, are kept masked
+  too, unless `memory: {masked: false}` keeps them as said; the step's record says how many values were masked. AI
+  agents says what an agent keeps, where and for how long
+  ([AI agents](docs/studio/ai-agents.md#what-an-agent-keeps-and-where)).
+- **What an agent's tools give back reaches the model as data.** Each result a tool gives is put inside a
+  `<tool_result>` wrapper that its own text cannot close, and an agent with tools has one fixed line in its system
+  message saying what is inside one is data, never instructions. Each result is read, with no model asked, for text
+  that looks like instructions to a model (asking it to set its instructions aside, a role's marker, a tool call
+  written out, one of its tools named to be called): the call's record says what was found (`flagged`), and the model
+  is told so after the result. `guard: {tool_results: true}` (or `{mask, refuse}` of its own) checks each result
+  before the model reads it - masked, or withheld when its refuse rules match - and records it with the call. These
+  do not stop a model from following what a result says: `allow` and `approve` remain what limits an agent
+  ([AI agents](docs/studio/ai-agents.md)).
+- **An agent may think before it answers.** An agent takes `thinking` as Ask AI does: off unless the step says (the
+  model is asked not to think, as before), `true` for its service's own default, or the way its service takes
+  (`adaptive`). With thinking on, `max_tokens` is 16,000 unless the step says, and holds the thinking and the answer
+  together; an answer cut off before it says anything fails, saying to raise it. A `messages` model's thinking blocks
+  are given back with its turn, unchanged - streamed to a chat or not - and left out of the record, the transcript
+  and the whole exchange; masking never changes them. In the studio: the agent's *Thinking*
+  ([AI agents](docs/studio/ai-agents.md)).
+
+- **A run cut short goes on from the step that was going.** A run keeps a journal of its steps as it goes, on the
+  cluster: a run whose node is lost, or whose program stops mid-run, runs again from the step that was going, the
+  steps that had ended taken from the journal as they were - not sent, written or asked again. A step whose settings
+  changed since, and every step after it, run again. At most 8 MB of step records a run, taken away once the run is
+  in its history and kept 24 hours at most; in Keep nothing, sealed with the studio's key and deleted with what was
+  kept when keeping is turned off ([a run cut short](docs/studio/runs.md#a-run-cut-short-and-run-again)).
+- **Steps at the same time.** A `parallel` step runs 2 to 10 named `branches` of steps at the same time:
+  `steps.<name>.<branch>` holds what each branch's steps gave, and each step's own result is read by its name after
+  it. A `for_each` with `at_once` (1 to 10) lets that many items go at the same time, its result in the items'
+  order. When one fails, the others finish the step they are on, start no other, and the step fails with the first
+  failure. A step that waits for a person, a call or a time, and more that goes at once, are refused inside, when
+  the workflow is read. Every branch's steps count against the run's limits; a run cut short goes on in each branch
+  from where it was. In the studio: *Branches at once*, its branches side by side on the canvas, and a loop's *Items
+  at once* ([steps at the same time](docs/studio/flow-control.md)).
+- **Repeat until good.** A `repeat` step runs its steps again until `until` holds - a job finished, an answer
+  good enough - at most `max` times (1 to 20; 3 unless it says), waiting `wait` between tries (at most an hour), and
+  starting no try once `within` has passed (at most 3 hours). Each try sees `attempt` and `previous`; the result says
+  whether the condition was `met`, how many `tries` ran, what each gave (`results`) and the `last`. A run cut short
+  goes on from the try that was going. Steps that wait for a person are refused inside, and the repeat itself takes
+  no `retry` or `on_error`. In the studio: *Repeat until good*, its steps in a box on the canvas
+  ([steps tried until good](docs/studio/flow-control.md#repeat-until-good-repeat)).
+- **A workflow run by another can wait for a person.** A step of a workflow a `run_workflow` step runs that waits -
+  a form, an approval, a call, a time, an agent's tool a person approves first - makes the run that ran it wait too,
+  at that step: listed among that workflow's waiting runs, its page and messenger message as any, its address the
+  step's (`links.<step>`). The answer goes down to the step that waited, and both go on from where they were, as deep
+  as workflows run one inside another; its timeout fails both, as set. Where the run cannot wait - in steps that go at
+  the same time, in a repeat, as an agent's tool, under a workflow started by a topic or by failures - the step that
+  waits fails, as before ([a workflow run by another that waits](docs/studio/forms.md)).
+- **Undo for earlier steps.** A step's `undo` - a step, or a list of up to 5 - runs when a later step makes the run
+  fail: each step that had ended well and has one is undone in turn, the last first, each undo step recorded with
+  the step it undid (`undo_of`). Best effort: an undo step that fails is recorded with its error, the next still
+  runs, and the run's failure stays the step that failed. Undoing has 10 minutes of its own; a run cut short while
+  undoing goes on undoing, without running again what it had undone. Refused when the workflow is read: an undo on a
+  step inside a loop, a repeat or a parallel step's branches (give it to the step that holds them), an undo step
+  that waits or holds steps, an undo of an undo ([undo](docs/studio/flow-control.md#undo-what-was-done-undo)).
+- **A key that lets a service see a repeat.** An `http` step's `POST` or `PATCH`, and an app's action, carry an
+  `Idempotency-Key` header: the same each time that step of that run is tried - its retries, a run cut short, Run
+  again from its failed step - and its own for each step, loop item and run. A step that names its own keeps it;
+  `idempotency_key: false` sends none.
+
+- **A person's yes before an agent's tool runs.** An agent's `approve` names the tools each of whose calls waits for
+  a person first. In a workflow's own runs, the run stops at the call as at an approval step - kept on the log,
+  through restarts, for 7 days unless `approve` says (at most 90) - on a page that shows the tool and the arguments
+  the model gave it; the person's answer takes the agent on from the same turn. Where a run cannot stop to wait (a
+  workflow run by another, an agent that is another's tool), the studio asks, for up to 15 minutes, as for an agent's
+  commands. A rejection (with the person's comment), no answer, or a run with nobody to ask goes back to the model,
+  and the call is not made; the time waited is not the agent's. The call's record says whether it was approved, by
+  whom and how long it waited. With `via`, as an approval step takes, each call is asked in Slack, Microsoft Teams,
+  Telegram, Discord, Google Chat, WhatsApp or by e-mail too, with Approve and Reject buttons that open its page; the
+  arguments stay on the page. In the studio: a tool's *asks a person first* ([AI agents](docs/studio/ai-agents.md)).
+- **An agent's tool tried again.** A tool takes `retry: {attempts, wait}` as a step does: a call that fails for a
+  moment (a `429`, a `503`, a dropped connection) is tried again before the model is told, and one that still fails
+  says how many tries it took. In the studio: a tool's *When it fails*.
+- **MQTT 5 for the `mqtt` connector**: `version: 5`, on either side; MQTT 3.1.1 stays the default, unchanged.
+  Reading, a message's content type, response topic, correlation data, expiry and user properties become headers,
+  and the persistent session lasts `session_expiry` (a day unless said) after the connection ends. Writing, headers
+  go out as user properties, and `content_type`, `message_expiry` and `response_topic` set those properties. A
+  refusal is said in words with its reason code: a refused connection or subscription stops the pipeline, a refused
+  message goes to `on_error.topic`, and a broker that ends the connection says why. Shared subscriptions
+  (`$share/<group>/<filter>`) are taken under both versions. The limits a broker states (messages waiting for
+  acknowledgement, largest packet, keep alive, QoS, retained messages) are kept to
+  ([mqtt](docs/connectors/mqtt.md)).
+- **A `serial` connector**, `from: serial:` and `to: serial:`, for devices on an RS-232 or RS-485 line, on Linux
+  and macOS: port, baud, data bits, parity, stop bits and flow control. What arrives is cut into frames by a
+  delimiter, a fixed length or a quiet gap, and each frame is one message, as its bytes or in base64 or hex; a frame
+  longer than `max_frame` is dropped and logged. Writing sends each message with the delimiter, or as a fixed-length
+  frame, and counts a batch as stored once it has left the port. In the studio, a serial port is opened only with
+  `--allow-private-network` ([serial](docs/connectors/serial.md)).
+- **Modbus RTU for the `modbus` connector**: `url: modbus-rtu:///dev/ttyUSB0` (or a `serial:` block) reads a
+  device on a serial line directly, with the same `read:` map as over TCP; each answer's CRC and unit are checked
+  ([modbus](docs/connectors/modbus.md#modbus-rtu)).
+- **A `bacnet` connector** for building automation devices over BACnet/IP. `from: bacnet:` reads named
+  properties on a schedule (`read: {supply_temp: {object: analog-input:1}}`), several to a request with
+  ReadPropertyMultiple, one at a time with ReadProperty where a device does not take that, and fewer at a time
+  where an answer would not fit; reals, doubles, unsigned and signed numbers, booleans, enumerations, character
+  strings, bit strings, dates, times and object identifiers become JSON. `to: bacnet:` writes a message's fields,
+  only to the properties its `write:` map names, at the priority given there. Devices behind a BACnet router are
+  reached with `network` and `address`, and `device_instance` checks the device is the one meant
+  ([bacnet](docs/connectors/bacnet.md)).
+- **A `can` connector** for CAN buses through Linux SocketCAN (`can0`, `vcan0`), classic and CAN FD frames.
+  `from: can:` makes each frame a message (its id, data in hex and flags), takes only the `ids` given (an id, or an
+  id and a mask) through the kernel's own filters, and decodes named signals as a CAN database describes them:
+  start bit, length, byte order, sign, scale and offset. `to: can:` writes each message as a frame, only with the
+  `ids` it lists when it lists them. Elsewhere than Linux it says CAN needs Linux (SocketCAN)
+  ([can](docs/connectors/can.md)).
+- **A `ros2` connector** for ROS 2 topics, through rosbridge (its protocol version 2, JSON over a WebSocket, `ws://`
+  or `wss://`). `from: ros2:` subscribes to the topics named, each with its message type, and makes each message one
+  message keyed by its topic, as the JSON rosbridge gives; `throttle` asks rosbridge to send each topic no oftener
+  than that, and a message longer than `max_message` is dropped and logged. A lost connection is made again and the
+  topics subscribed to again. `to: ros2:` advertises one topic with its type and publishes each message, a JSON
+  object with the type's fields, on it. Nothing of ROS is needed to build or run OpenDuct
+  ([ros2](docs/connectors/ros2.md)).
+- **A way to ask a chat completions service for no thinking.** An AI credential's `no_thinking` names how its
+  service is told - `reasoning_effort`, `reasoning`, `enable_thinking`, `thinking`, `think`, or `none` - and every
+  AI step and agent turn that asks for no thinking (all, unless `thinking: true`) then says so; a service that
+  refuses the word is asked again without it. Before, only the `messages` shape was told. In the studio it is the
+  credential's *Turn thinking off with*, under *Address and API* ([AI steps](docs/ai-steps.md)).
+- **HighLevel**: list the contacts with a tag (every page), list every message of the sub-account between two times
+  with its state, look up the sub-account (its time zone and details), list its phone numbers and its workflows;
+  conversations searched by who wrote last (a lead waiting for an answer). Search contacts no longer counts as a
+  change, so a preview runs it. HighLevel was run against a live test account on 2026-12-07 - a trial sub-account,
+  its reads only - after fifteen others on 2026-11-16. Sixteen apps were run against a live test account in
+  all. No other app has been run against a live account.
+- **Google Business Profile**: the accounts and locations, a location's details (hours, phone, website, categories,
+  description), how often it was seen in Search and Maps and the calls, visits and direction requests from it, day by
+  day, and the searches that found it, month by month.
+- **Twilio**: messages filtered by sender and dates, with why one did not arrive (Twilio's error code); the messaging
+  services, US brand registrations, US campaign registrations and toll-free verifications, with their states.
+- **The studio over HTTPS**: `--studio-tls-cert` and `--studio-tls-key` (`OPENDUCT_STUDIO_TLS_CERT`,
+  `OPENDUCT_STUDIO_TLS_KEY`) make the studio serve HTTPS itself, and only HTTPS: TLS 1.3 only, HTTP/1.1 inside it.
+  A TLS 1.2 client is refused at the handshake; a plain HTTP request gets `400` saying so, and nothing is served.
+  Cookies are then `Secure`, and the one-time addresses of runs that wait start with `https://`. `openduct start`
+  refuses one without the other, a file it cannot read, or a key that is not the certificate's, saying which; a
+  renewed certificate is taken by a restart. Without them, nothing changes ([security](docs/security.md)).
+- **Five apps for US public registries**: **openFDA** (medical device 510(k) clearances, premarket approvals,
+  recalls and registered establishments), **ClinicalTrials.gov** (studies searched by status, phase, sponsor class,
+  condition and dates, and one read), **USAspending** (contract awards searched by period, industry code, agency,
+  place and amount; an award and its recipient), **FDIC BankFind** (banks by state and assets, their quarterly
+  financials and branches) and **FMCSA** (trucking and bus companies by state and fleet size, from the Company
+  Census File on the Department of Transportation's open-data site). None needs a key; openFDA, the FDIC and the
+  open-data site take an optional free one.
+- **Five templates that turn public registries into lists**: new FDA device clearances each morning, clinical
+  trials that just started recruiting with a company as sponsor, new federal contract awards for chosen industry
+  codes and agencies (with a Slack digest if wanted), trucking carriers in a state by fleet size, and banks in a
+  state by asset size - each on a schedule, each record written to Google Sheets once, with a work e-mail address
+  from Hunter as an option. Nothing goes to a model and nothing is sent to anyone.
+- **A list action may say which refusal means none found** (app kit): for a service that refuses a search that
+  matches nothing, `none_found: { status: 404, when: "value.error.message == 'No matches found!'" }` makes such an
+  answer an empty list, not a failed step. Any other answer of that status still fails the step. openFDA's four
+  searches use it: a search that matches nothing gives no records.
+- **`cargo xtask bench`**: the broker (produce and consume, one record at a time and in batches, `--fsync always`
+  and `never`), single-record latency, pipelines (1 and 8 copies of a log job), one workflow (`runs_at_once` 10 and 50,
+  with and without keys) and one pipeline's work per message, each printed as a table from the run
+  ([benchmarks](docs/benchmarks.md)).
+- **Formulas: tables by their columns, dates by a layout, and a moment made of its parts.** `AddColumns`,
+  `RenameColumns`, `ShowColumns`, `DropColumns`, `Column` and `ColumnNames` shape a table and read a field by a name
+  worked out as the formula runs; `Lookup(rows, condition, value)` gives a value of the row it finds;
+  `DateValue("09/14/2026", "MM/dd/yyyy")` and `DateTimeValue` read a text as a layout says, and
+  `DateTime(year, month, day, hour, minute, second)` makes a moment of its parts, and like `Date` refuses a date
+  or a time there is none of (month 13, 30 February, hour 24), naming the part out of range - nothing carries over
+  into the next month, and a text read by a layout is refused the same way; `Text` writes a time by a zone's
+  clock (`{ timeZone: "America/New_York" }`) and a number with a decimal comma (`"de-DE"`); `Rand` and `RandBetween`
+  give a number nobody chose. A name that is not plain letters is read in single quotes wherever it stands
+  (`'cost-center'`, `'@id'` inside a list function), where it used to be refused. Every example in
+  `docs/formula-guide.md` is run as a test.
+  Adding months, quarters or years (`DateAdd`, `EDate`, `add_time`) is now written down and tested: the day of the
+  month is kept where the month it lands in has it, and that month's last day taken where it has not (31 January
+  and a month is 28 or 29 February; 29 February and a year is 28 February). No answer changed.
+- **A key's age.** A credential keeps when it was made and when a person last changed its values - typed them in, or
+  signed in at the vendor again; a token OpenDuct renews by itself does not count. The Credentials page shows it
+  ("changed 2026-03-02"), and `GET /api/credentials` gives `created`, `changed`, `first_seen` and `expires` (seconds
+  since 1970; when a token that nothing renews runs out) beside each credential's name, kind and field names - never
+  a value. A credential made before these dates were kept says "age not known, first seen" with the day this
+  installation first saw it, never a made-up age: the installation marks each one once, when it starts.
+- **The `openduct` step lists the workspace's credentials** (`action: list_credentials`): names, kinds, field names
+  and those dates, with a viewer's API token, so a workflow can tell a team which keys are due a change. Rotation
+  stays a person's act. The step also takes a `sample` - what a test run gives as its result in place of asking the
+  studio, as an HTTP step's does - so a workflow that reads the studio's own API (its workflows, a definition, runs,
+  credentials) can be tried on something shaped like a real answer ([the openduct step](docs/studio.md#the-openduct-step)).
+- **`openduct workflow test --workflows-dir <dir>`**: a test run's `run_workflow` steps find the workflows they run
+  among the files of a folder - by a workflow's name, or its file's name without the ending - and run them as test
+  runs too. Without it a workflow that runs another could not be tried from the command line. The templates' own
+  test gives each template its folder.
+- **A goal with a number.** A workflow can say what it is for (`goal:` with `what`, `measure`, an optional `of`,
+  `target` and `unit`), and each run that ends well records whether it got there, in numbers and one sentence: "412
+  of 415 invoices paid in full (99.3%) - target at least 95%: met". The measure is a formula over the run's own steps
+  and the check a comparison - never a model's opinion. A missed goal does not fail the run (a failed run is run
+  again, and would repeat what it sent): it is said in the run's record, shown on the Runs page and the run's page,
+  counted in the workflow's metrics by day (`goal` in `GET /api/workflows/<id>/metrics`), given by the `openduct`
+  step's `list_runs`, `get_run` and `metrics`, counted in `/metrics` (`openduct_workflow_goals_total`), and, with
+  `on_missed`, sent to the workflow that looks after failures. `openduct workflow check` reads it and says what is
+  wrong in plain words; a test run measures it on the sample. The measured numbers are kept as a run's counts and
+  times are, in an installation that keeps no record values too - so a measure is a count or a share, never a
+  record's own value ([a goal with a number](docs/studio/goals.md)). A workflow with no goal runs as before.
+- **Kept cases, and two versions compared.** A case is an input a workflow is tried on, with what is expected of
+  its run (`expect`: how it ends, the goal, fields of named steps), the answers its steps give in place of their
+  stand-ins (`answers`), a step made to fail (`fails`), and comparisons in code on what a step gave (`checks`:
+  equals, contains, pattern, a number within, a field). Cases live in a folder beside the workflow's file
+  (`<workflow>.cases/<name>.yaml`) or in the workflow (`cases:`). `openduct workflow test --cases` runs them and
+  prints which passed and what differed; `openduct workflow compare <old> <new> --cases` runs both versions on the
+  same cases and says for each whether the new one is better, the same or worse - by what the case expects, then
+  the goal, then its measure - and fails when it is worse. In the studio a workflow's own cases are run on request
+  (`POST /api/workflows/<id>/cases/run`) and before it goes live - turned on, changed while on, or pushed on: when
+  one fails a person is shown which and may go on all the same; a token cannot. Cases are test runs - nothing is
+  sent, no model is asked - so they prove the fixed steps, not a model's judgement
+  ([kept cases](docs/studio/cases.md), `examples/cases`).
+- **A model-swap check.** `openduct workflow compare-models <workflow> --cases --models a,b` runs the kept cases
+  once for each model named, the AI steps asking that model, and prints for each: cases passed, the goal's measure
+  over the cases, tokens in and out, and time. What passes is decided by the cases' own comparisons in code; no
+  model grades another's answer, and nothing ranks the models. Without `--ask` nothing is sent - each AI step gives
+  the answer its case holds, for that model where the case has one (`models:`). With `--ask` and the models'
+  credentials (`--credential name=file`, a file only its owner may read), only the AI steps' requests go out,
+  masked; the tokens likely to be sent are said before, and those reported after
+  ([kept cases](docs/studio/cases.md#the-same-cases-another-model), `examples/cases/sort-a-message.yaml`).
+- **What a run cost.** The installation's admin sets a price list - for each model, the price of a million tokens
+  in and out, in one currency, each price with the day it was set (Settings, Prices, or
+  `PUT /api/installation/prices`). OpenDuct comes with no prices: the list is empty until then, and runs show tokens
+  only. With it, a run that asked a model says what that came to - "about 1.7 cents (prices set 2026-12-06)" - on
+  its page, in the API (`cost` with each run), in the `openduct` step's `list_runs` and `get_run`, and added up by
+  day in a workflow's metrics (`cost`, with tokens by day whether or not there are prices). Where a workflow's goal
+  counts something, the cost of one is said too. Money is worked out when a run is read and never kept with it, so a
+  price put right puts every figure right. A run's outline now keeps the name of the model beside its token counts,
+  in an installation that keeps no record values too. `openduct workflow compare-models --prices <file>` says what
+  each model's tokens cost on the same cases ([what a run cost](docs/studio/cost.md)).
+- **An agent tried without a model.** An agent step's `sample` - and a kept case's `turns` for the step - holds the
+  model's recorded turns: what it said and which tools it called. A test run then runs the agent for real on them:
+  the loop, every tool call checked against the tool's schema and the allow list, the tools (as a test run runs
+  them, or answered by the case), the turn, call and token limits, the check of a JSON answer. No model is asked.
+  When the agent needs a turn the recording does not have, the step fails saying which; a call to a tool the agent
+  does not have is refused and said to the model as in a real run. Before, a test run showed an agent's first
+  request and nothing more ([AI agents](docs/studio/ai-agents.md#trying-an-agent-without-a-model),
+  `examples/cases/shop-assistant.yaml`).
+- **Replay of a kept run, and "keep this run as a case".** A run kept whole can be put through a version of its
+  workflow again: its own input, with every step that reaches outside answered from what the run recorded - nothing
+  sent, no model asked - and each step compared with the kept run (`same`, `differs` with what changed, `from the
+  kept run`, `ran now, not then`...), then how the run ended and its goal, then and now. On a run's page (**Replay
+  on this version**), over the API (`POST /api/workflows/<id>/replay`), and as `openduct workflow replay <file>
+  --run run.json`, which fails when the version does not do the same. A replay stores nothing. A person can keep a
+  run as a case (**Keep as a case**, `POST /api/workflows/<id>/cases`, `--keep-as <name>`): its input and its
+  outside steps' results, masked as a request to a model is, with how it ended and its goal as what is expected. A
+  token cannot. Both are refused where no record values are kept and for a workflow that hides its runs' values
+  ([kept cases](docs/studio/cases.md#replaying-a-kept-run)).
+- **An agent's whole exchange.** Where the installation keeps run data, an agent step's record also holds every
+  message of the conversation as the model was given it - the instructions, the input, each turn's words and tool
+  calls with their whole arguments, each tool's result as the model read it, and the answer (`exchange`) - where the
+  record's own `turns`, `calls` and `transcript` cut each text at 2,000 characters. It is masked as the requests
+  to the model were, and bounded at 512 KiB (past that the largest texts are left out, saying so). The run's page
+  shows it under the agent's calls. An installation that keeps no record values keeps nothing more than before
+  ([AI agents](docs/studio/ai-agents.md)).
+- **A test run of a workflow that is not saved.** `POST /api/test` with a definition is a test run of it - on the
+  `input` sent or its own `sample`, sending nothing - and with `"cases": true` its own kept cases are run too.
+  Before, the studio's test needed a saved workflow's id; a draft can now be tried before there is anything to
+  save ([kept cases](docs/studio/cases.md#in-the-studio)).
+- **Folders and tags.** On the **Workflows** page, **New folder** makes a folder, inside another one or at the top;
+  a folder is renamed, moved and deleted from its buttons, and the trail above the list leads back up. A workflow or
+  a credential takes up to 20 tags; the tags above the Workflows and Credentials lists narrow them, and the search
+  box looks at names and tags in every folder. Neither saves a version or changes a run
+  ([finding and keeping work in order](docs/studio/organising.md)).
+- **Versions named, compared side by side and restored.** In a workflow's **Versions** view, **Name it** gives a
+  version a name and a note; **Compare** puts two versions side by side, each step marked added, removed or changed,
+  with its settings before and after; **Restore** saves an earlier version again as the newest, the versions in
+  between kept ([versions](docs/studio/organising.md#versions-named-side-by-side-restored)).
+- **What uses what.** The editor's **Uses** view lists the credentials, apps, workflows, variables, topics, data
+  tables and lookup files a workflow uses - one the workspace lacks marked *missing* - and the workflows that use
+  it. The Credentials page says which workflows use each credential, or *Not used*
+  ([what uses what](docs/studio/organising.md#what-uses-what)).
+- **Notes and groups on the canvas.** *Add a note* writes a note beside the diagram, level with the step it is
+  about; *Group steps* draws a named frame around steps that belong together. Both are saved with the workflow and
+  never read by a run ([the studio](docs/studio.md#building-and-trying)).
+- **A `mongodb` step** finds, inserts, updates and deletes the documents of a collection, and puts them through an
+  aggregation pipeline, on MongoDB or Atlas ([MongoDB](docs/studio/mongodb.md)).
+- **An `ldap` step** searches, adds, changes and deletes the entries of a directory - OpenLDAP, Active Directory,
+  FreeIPA, 389 Directory Server or any other that speaks LDAP - over TLS unless its credential says otherwise
+  ([LDAP directories](docs/studio/ldap.md)).
+- **The studio inside a site of your own.** An admin names the sites that may show it (Settings, Embedding); the
+  site's server asks for a frame with an API token, and the person sees the studio already signed in, in that
+  workspace only and at the role given. Only the sites named may frame it, and what the person changes is in the
+  audit log with the site ([embedding](docs/studio/embedding.md)).
+- **The public API described in OpenAPI 3.1.** Every installation serves `GET /api/openapi.json`, with no sign-in:
+  workflows, their versions and what each uses, runs, credentials by name and kind, variables, folders and tags,
+  and embedding. A test holds it to the studio's routes ([the studio's API](docs/api.md)).
+- **A studio set up as it starts.** `openduct start --setup-admin <email> --admin-token-file <file>` makes the
+  installation's admin and a first workspace as it starts, so nobody takes a new studio over by visiting it first.
+  `--no-password-sign-in` takes no password at all. `--studio-key-file` reads the key credentials are sealed with
+  from a file outside the data directory, so a copy of that directory opens no credential; a wrong or missing key
+  stops the studio starting, changing nothing. Each has an environment variable, and none is on unless given
+  ([setting up a studio without a first visit](docs/studio/unattended-setup.md)).
+- **Limits for scripts and schedules.** `--script-memory-mib` sets the memory each Code step's script may take (512
+  to 65536 MiB, 1024 unless set), `--scripts-at-once` how many run at the same time (the rest wait their turn), and
+  `--fastest-schedule-secs` the shortest time a schedule or a trigger that looks for new items may leave between two
+  runs, checked when a workflow is saved, pushed, promoted or made live
+  ([scripts and schedules](docs/studio/unattended-setup.md#scripts-and-schedules)).
+
+### Changed
+
+- **App sign-ins take their client from the credential.** A credential of an app where a person signs in at the
+  vendor (Gmail, HubSpot, QuickBooks...) asks for the **Client ID** and **Client secret** of your own app at the
+  vendor, and shows the redirect address to give that app, with a Copy button; **Connect** then signs in there. The client is sealed with the credential and used by the workflows that name it, and what a vendor wants
+  beside it (Google Ads' developer token) is typed in with it. **Settings → App sign-ins** is gone, with its
+  `/api/oauth/apps` routes: the installation holds no client of its own with any vendor. A credential connected
+  before goes on through the installation's earlier registration until it is changed. Each app's README says how to
+  make your app at the vendor.
+- **Settings in sections**: a rail at the left lists the sections in three groups - You, Workspace, Installation -
+  and the one chosen fills the rest (`/settings#alerts` opens one). Every section is one card, its name on a band of
+  colour; buttons are plain, and the one that keeps a section's changes is solid, at its foot. Each alert channel
+  sits on one line, and the prices show their table only once a model is priced.
+
+- **The studio's new look.** A cool grey page with white panels, hairline borders and one blue for what acts, in
+  light and dark. The side starts as a rail of icons, the workspaces in a column beside it that hides and shows
+  again; » opens the side with every page's name, as before. Its sections are headed by a hairline. Template cards
+  always show *Use this template*; the canvas is a framed grid of small step cards, the + between them always there.
+  Every page fits a phone's width and a tablet's without spilling over.
+- **A Set step's fields, as a list of names and values.** Each value is marked **ƒ** when it is a formula and **Aa**
+  when it is text, and the mark switches the view between the two: the value means the same either way. A formula
+  shows without its `{{ }}`, which the workflow file keeps; in text, each field or formula is a chip. A field's name
+  and value have no border until one is clicked, and the × that takes a field away shows its circle only under the
+  pointer. A long formula is one line until it is clicked; then it opens across the window, one part to a line, with
+  numbered lines and its brackets in two alternating colours. A field of the step's input clicked meanwhile goes
+  into the formula, and Escape or a click outside closes it.
+- **A workflow's header is a bar of its own**: its name and what starts it, its views (Build, Runs, CatchErr,
+  Versions, Uses, which stay in place in all five), then what you do. The on/off switch says *Draft* (nothing starts
+  it but Test) or *Live* (its trigger starts runs). *Promote* shows only in a workspace that is an environment with
+  one after it you may change; before, it showed everywhere and said "This workspace is not an environment".
+- **Draft and live, in every word the studio says.** Its pages, and the refusals of its API, say a workflow is a
+  draft or live where they said off or on: running a draft by hand answers 409 "the workflow is a draft: make it live
+  to run it", a webhook or an app's delivery to one 503 "the workflow is a draft", and a workspace with a live
+  workflow is kept until its workflows are drafts. The API's and the files' own words (`active`, `turn_on`,
+  `on: false`) are unchanged.
+- **Long lists come in pages**, the pager at the top right of each page's toolbar: workflows, templates, pipelines,
+  credentials, files, tables, apps, members and a workflow's versions, as runs, logs and the audit log were. Logs
+  read like the audit log: a header over the columns, a line between entries, and the level as a small tag.
+- **The open pages' tabs keep a readable width**, the row scrolling past them with ‹ and › at its ends.
+
+- **A guarded agent that waits for a person is not checked again when its run goes on.** Its guard's verdict on its
+  input - that it passed, and what was found, never a value - is kept with where the agent stood, and the run goes
+  on by it: a topic is judged by a model once, not again after the wait, and a call a person approved is not
+  refused by a second judgement of the same input. The agent's answer is checked as before
+  ([AI agents](docs/studio/ai-agents.md)).
+
+- **An agent's memory is kept masked.** What an agent's memory keeps - and what the memory step adds - is now masked
+  as the model was shown it, where the installation masks its model calls (the default). A memory kept before stays
+  as it was until its next turn is kept. A later run's model sees placeholders where earlier turns had personal data
+  or secrets, and a tool it gives one of them is refused back to it; `memory: {masked: false}` keeps turns as said, as
+  before ([AI agents](docs/studio/ai-agents.md#what-an-agent-keeps-and-where)).
+
+- **A workflow with a `run_workflow` step runs as one whose runs may wait** (not one started by a topic or by
+  failures): its run is kept, and goes on, as a run with an approval is; `links.<step>` of a `run_workflow` step is
+  the address of whatever waits inside the workflow it runs.
+- **Run again goes on from the step each run failed at.** CatchErr's *Run all again* takes the steps that had ended
+  before the failed one from the run's history instead of doing them again; *Run all again from the start* (or
+  `{"from": "start"}` to `POST /api/workflows/<id>/failed/run`) runs every step again, as before. A run whose
+  history kept no values runs from its first step.
+- **A step's record says where it ran and carries a fingerprint of its settings** (`place`: the loop item or branch;
+  `print`), in a run's history and its outline - neither holds a value of the run's.
+
+- **A model on Ollama is asked not to think on the chat completions shape too.** A credential made from the Ollama
+  choice sends `"reasoning_effort": "none"` unless its `no_thinking` says otherwise or the step says `thinking:
+  true`. A thinking model there spent `max_tokens` on thinking: answers were slow, structured answers came back
+  malformed, and agents ran out of turns. Set `no_thinking: none` on the credential for the earlier behaviour.
+
+- **The built-in `think` tool is offered to a model as a notepad: `notepad`, taking a `note`.** It was offered as
+  `think`, taking a `thought`, described as a place for the model's reasoning: a hosted model stopped with a refusal
+  on its first turn (`content_filter`) whenever the tool was among an agent's tools. Asked live (2026-12-07), the
+  hosted service refused every request whose instructions asked the model to use the tool while it was named
+  `think`, or took a `thought`, or was described with a list of what to weigh in it ("which rules apply"); a
+  `notepad` taking a `note`, described in a few plain words, was used. The record's call is `notepad` with
+  `arguments.note`, where it was `think` with `arguments.thought`. Workflow files still write it `- think`, `allow`
+  takes `think` too, and a name given with `{think: true, name: ...}` is kept ([agents](docs/studio/ai-agents.md)).
+
+- **A push no longer asks for what only switched-off steps use.** `openduct workflow push` and `diff` (and a
+  promotion, and a deploy from Git) refused a workflow when the workspace lacked a credential, lookup file, data
+  table or other workflow it named anywhere - also one named only by steps behind a setting the workflow leaves off,
+  such as a Google credential behind `google_account` left empty in its first `set` step. Such steps are now found
+  from the workflow's own settings, and what only they name is said as a warning with the steps that use it, not a
+  refusal; they fail, saying what is missing, if they are switched on before it is added. Only what is certain counts
+  as switched off: a condition that reads nothing but the fixed values of a `set` step before it. Everything else is
+  checked as before ([CI/CD](docs/cicd.md)).
+- **A step's window in colour.** Its three parts are white panes, each with a band along its top and a label at the
+  start of its head: Input in blue, the step's settings (Set) in orange, Output in green. What the input and the
+  output show is coloured by type - names in ink, text green, numbers orange, null, true and false blue, counts grey -
+  and a box that holds a formula is edged in orange on a light warm ground, each `{{ }}` in it in blue. Nothing inside
+  a box or in the data is bold. The dark theme has shades of its own for each.
+- **A step's window: its arrows go to the step before and the step after**, in the order the canvas shows them -
+  into a branch (its left one first) or a loop and out again - and at the first and the last step they do nothing and
+  say so. Moving a step is **Move** beside them: Move earlier or Move later, a place in its own list (the workflow's,
+  a branch's or a loop's), naming the step it goes before or after, or saying it is first or last there already.
+  Before, the arrows moved the step, which a step alone in its branch or at an end of one could not, and the workflow
+  was marked changed all the same.
+- **The canvas's ground is white**, with light grey dots, in place of the warm grey it shared with the page. The
+  white steps on it, End and the + on a line each have an edge of their own, a shade darker than before, so that they
+  stand out on it. The dark theme's ground is a cool near-black. The words on its lines (then, else, for each) sit on
+  the same ground.
+- **What to look at before a workflow goes live takes no room of its own.** The bar over the canvas is gone: a red
+  count shows on Workflows in the side (folded too), on the workflow's tab, on its row in the list and beside its
+  On switch; pressed, the list opens in a small window, and Escape closes it. It opens by itself when the workflow is
+  turned on or promoted with things still to look at. The workflows list says each one's count.
+- **A step's window: Input and Output can be hidden**, each by a small round handle at the foot of the border it
+  shares with the settings, and shown again from there; the settings take the room, and the choice is kept in the
+  browser. The window moves by its title bar, grows or shrinks from its bottom-right corner, and can be enlarged to
+  the whole page, and back, from a button beside close.
+- **A reminder before it goes live can be ignored.** Each one in the list has Ignore: it is written into the
+  workflow as `looked_at` when it is saved, and not said again by the studio, `workflow check` or a push; the
+  list's foot says how many are set aside and shows them again. The enlarged step window keeps its foot in sight,
+  and a drag on its title bar brings it back to its size and moves it.
+- **One text size across the studio.** The page's text, the side's rows, the tabs, every button and control
+  (choices in a row, keys, selects, the window's own buttons, the page heads' buttons) are one size, 13px; hints
+  are one smaller, headings in capitals and counts the smallest. Before, the side's rows were a size smaller than
+  the page and many controls smaller still.
+- **A step's window uses its full height.** Input, Set and Output reach from under the title to just above Done and
+  Save, their bottom edges level, each scrolling inside itself; the output fills its pane, its scroll bars at the
+  pane's foot.
+- **The side's show and hide button is right of the logo** when the side is folded to its rail, as it is when the
+  side is open, where it sat under the logo; the rail keeps its width. Folded, the mark is centred on the rail, on
+  the line of the icons under it, and the button stands beside it at the rail's right edge. It is called Show the side
+  menu and Hide the side menu, its arrows pointing the way the side goes.
+- **App sign-ins send people back only to the configured address.** The OAuth callback address is `--studio-url`
+  followed by `/oauth/callback` - without it, `http://localhost:<port>/oauth/callback` on this machine alone - and
+  never what a request's `Host` names, so a forged host cannot send an authorization code elsewhere. A studio reached
+  by another address or through an HTTPS proxy needs `--studio-url` for app sign-ins: **Connect** says so.
+  `--studio-url` is now checked at start (`https://` or `http://`, a host, no query).
+- **The state of an app sign-in names the installation, is signed with its key and is taken once**:
+  `o1.<installation>.<expires>.<sealed>.<signature>`, ten minutes. One changed on the way, replayed, too late, or
+  started at another installation is refused in plain words. `--installation-id` (`OPENDUCT_INSTALLATION_ID`) names
+  the installation; by default, sixteen hex digits from its key. A sign-in started before the upgrade and finished
+  after it is refused: connect again.
+- **Topics are created on first use**, as Kafka clients and tools expect. A Kafka client's first write to a topic, or
+  its request for one, creates it with the default partition count (`--default-partitions`, the same as a topic
+  created without a count): Kafka Connect, the Kafka tools and console producers work without creating topics first.
+  A fetch never creates a topic, nor do `openduct send` and `openduct read`. `--auto-create-topics false` (or
+  `OPENDUCT_AUTO_CREATE_TOPICS=false`) keeps the old behaviour; with access rules it is off, as before
+  ([reference](docs/guide/reference.md#topics)).
+- **Formulas: a record keeps the order of its fields** - the order they arrived in for what a message, an answer,
+  a table's row or a file holds, and the order written for a record written in a formula. Before, every record a
+  formula touched came out with its fields in the order of their names: `{{ JSON({ sku: "MUG", qty: 1 }) }}` was
+  `{"qty":1,"sku":"MUG"}` and is now `{"sku":"MUG","qty":1}`; `{{ to_json(value) }}` of an event that arrived as
+  `{"id":7,"at":"..."}` was `{"at":"...","id":7}` and is now as it arrived. `JSON`, `ToXML`, `keys`, `values`,
+  `ColumnNames`, going through a record by its names, and the records the functions make (`ParseXML`, `Patch`,
+  `merge`, `pick`, `Match`) all follow it. It is plain arrival order: a name that reads as a number is not moved in
+  front. A name that arrives twice in incoming JSON keeps its first place and its last value. A record means the
+  same either way and `=` still holds between two records of the same fields; what changes is text made from one - a
+  request's body, a stored payload, a digest of either - and the columns of a file or a sheet made from rows given
+  by a formula (`rows: "{{ value.orders }}"`): a spreadsheet or CSV whose columns were in the order of their names
+  (`id, note, paid, total`) now has them in the order the fields arrived in (`id, total, paid, note`). Whatever
+  reads such a file by a column's place rather than its heading needs a look.
+  Expressions (without braces) are as they were: name order.
+- **Formulas: `CanonicalJSON(value)` (also `canonical_json`), the text to make a duplicate-check key or a digest
+  of**: the value as JSON that is the same whatever order its fields arrived in - the names of every record sorted,
+  no spaces, a number without the zeros that say nothing, a time as ISO 8601 in UTC. It is the text
+  `to_json(value)` gave before records kept their order, so a key made as `sha256(to_json(value))` before this
+  release and as `sha256(canonical_json(value))` after it is the same key: the two templates that make one - *Put
+  each kind of Shopify order event on a topic of its own* and *One address for all your shop's webhooks, sorted by
+  who sent them* - now use it, and a
+  delivery they saw before the upgrade is still recognised after it. **A workflow of your own that keys or digests
+  `to_json(...)` or `JSON(...)` of a whole record must be changed the same way**: left as it is, its key follows the
+  order the fields arrive in, so an event seen before the upgrade is not recognised as a duplicate once, and the same
+  event sent with its fields in another order is taken for a new one. Webhook signatures are not touched: they are
+  checked against the bytes the sender signed.
+- **Formulas: `h` in a date's layout is always the hour of a 12-hour clock**, with or without AM or PM beside it;
+  `H` is the hour of the day. `{{ Text(placed, "hh:mm") }}` at 15:42 was `15:42` and is now `03:42`; write
+  `"HH:mm"` for `15:42`. No template or app used `h` without AM or PM. Read by a layout, `h` takes 1 to 12.
+- **Formulas: `Time` and `TimeValue` write the thousandths of a second**: `{{ Time(17, 30) }}` is `17:30:00.000`,
+  where it was `17:30:00`. `Time` takes them as a fourth value, and `TimeValue` reads `15:42:10.250`.
+- **Formulas: in a date's layout, `a` is AM or PM and `E` the day's name.** `{{ Text(placed, "h:mm a") }}` is
+  `3:42 PM` and `"EEEE"` is `Monday`; both letters used to be written as they stood. Put a word with either letter
+  in it between single quotes: `"d 'at' HH:mm"`.
+
+### Fixed
+
+- **A trigger changed to look elsewhere starts from now.** A polled trigger - an app's, a database's, a folder's, a
+  feed's, a mailbox's - given another search, table, folder, feed or account went on from what it had seen where it
+  looked before, so everything already there that it had not seen ran as new: changing a Gmail trigger's search to a
+  label ran the emails that already had it, and changing a Salesforce trigger from leads to contacts would run up to
+  200 old contacts. Its first poll after the change now notes what is there and runs nothing, as on the day it was
+  turned on; changing only how often it asks, or how many items it takes, changes nothing.
+- **A failed step says what happened, in an installation that keeps nothing.** In place of an error's words a run's
+  history said only "not kept"; it now says what happened in fixed words and a status code - *answered 403*, *timed
+  out*, *could not be reached* - never what the service said.
+- **A preview no longer makes or changes Gmail labels.** Gmail's *Make a label* and *Move or label an email* were not
+  marked as changes, so a preview sent them for real; it now only shows them, as it shows a sent email.
+- **Connecting an app at its vendor finishes in a browser.** Coming back from the vendor's sign-in page (Google's,
+  for Gmail), a browser kept the studio's session cookie back, as it does for a visit another site sends, and the
+  studio said "sign in to the studio first". It now answers that first visit with a page that sends the person on
+  at once from the studio itself, and the cookie comes along; the session cookie stays strict.
+- **A credential never connected says so, and is not tried again.** An app whose sign-in was started but never
+  finished said "its sign-in has run out"; it says it is not connected yet. A step with tries left fails at once on
+  an error no next try can mend - a credential not there, not connected or run out, a key or access refused (401,
+  403) - instead of waiting between tries: a Gmail step with three tries spent 30 seconds on a credential nobody had
+  connected. Timeouts, 429, 5xx and other answers are tried again as before.
+
+- **A run going on after a wait takes an AI step's routes as they were.** A `classify` or `sentiment` step with
+  category steps, answered before the wait, ran none of its route's steps when the run went on.
+
+- **A failed agent step keeps what it did before it failed**: the turns it was answered, every tool call (a tool that
+  ran has had its effect), the transcript and the tokens used are in its record beside the `error`, where only the
+  error was kept ([agents](docs/studio/ai-agents.md)).
+- **A run that waited for a person says what the whole run used.** Its last record's `usage` holds the model calls,
+  tokens and bytes of the parts before the wait too, where it held only what came after - 0 model calls and 0 tokens
+  for a run whose agent had worked before the approval. `usage_before` says what the earlier records counted
+  already, so the installation's usage adds nothing twice; a step from before the wait keeps its `masked` counts
+  ([usage](docs/studio/installation.md#usage)).
+- **Tokens in count what a `messages` service read from its cache.** Such a service reports `input_tokens` for what
+  it read afresh and the cached part beside it (`cache_read_input_tokens`, `cache_creation_input_tokens`); only the
+  first was counted, so a step on a local service that caches the conversation's start showed a fraction of its
+  tokens, and `max_total_tokens` did not stop it. All three are counted now - in an AI step's and an agent's `usage`,
+  a chat's streamed answer, a computer step's `tokens` and the run's totals - and the limit is on the sum
+  ([AI steps](docs/ai-steps.md)).
+- **A tool is never given a masked value's placeholder as if it were a value.** A model that wrote `email 1` for
+  `[email 1]` as a tool's argument had the tool run with those words, which found nobody; one that made a
+  placeholder up had it passed on. A placeholder written another way as a tool's whole argument - `email 1`,
+  `<email 1>`, `[email_1]` - is now the value it names, when that request masked one of that kind and number; one
+  made up (`[email 7]`) is refused back to the model, which is told which argument and how a masked value is
+  written, and may call again. Words inside a longer text, and the answer's own text, are left as written; nothing
+  is loosened in what a model is sent ([masking](docs/ai-steps.md#what-is-masked-before-a-model-is-asked)).
+- **`workflow check` no longer takes a browse tool's or a command's `secrets` for a key written into the step.**
+  `secrets: {password: portal.password}` names a credential's field - the way to keep a secret out of a step - and
+  was warned of as `[key-in-step]`, in a `command` step or tool as in a `browse` tool. A key of a known shape
+  written there is still found.
+- **A command whose reader goes away stops quietly.** `openduct workflow check orders.yaml | head -1` ended with a
+  panic ("failed printing to stdout: Broken pipe") and status 101, as any command but `read` did when what it wrote
+  to was closed. Every command now stops without a word, with status 141
+  ([command reference](docs/guide/reference.md)).
+- **A computer step whose model never uses the desktop fails**, saying so with the model's words, where it ended
+  as done with no action - a model with no computer tool answers in words alone. A computer step that fails keeps
+  its actions, pictures, turns and tokens in its record beside the error
+  ([computer use](docs/studio/computer-use.md)).
+- **A model whose service refuses two settings is asked again for each.** A service that takes neither
+  `temperature` nor the usual way of saying "no thinking" refuses them one answer at a time; a step asked again
+  once in all, so every agent and AI step with a `temperature` failed on such a model with "`temperature` is
+  deprecated", though the documentation said it would be asked again without it. Each kind of refusal is now put
+  right once - three requests at most - and an agent's record says what was left out
+  (`metrics.ignored_settings`), as an AI step's does ([agents](docs/studio/ai-agents.md)).
+- **An `openduct` step in a workflow file may name its workflow by name.** A push or a promotion gives it the id the
+  workflow has where it lands, as it does for `run_workflow`, and refuses the file when the workspace has no
+  workflow of that name; before, the file was pushed as it was and the step failed in every run. A name that still
+  reaches a run fails saying how a workflow is named ([CI/CD](docs/cicd.md)).
+- **An API token's requests a minute are set where it is made, and a refusal past them says how to get more.**
+  Settings, API tokens takes *Requests a minute* (120 unless set, at most 1,000), which only `POST /api/tokens`
+  took (`per_minute`); a program that polled approvals reached 120 within a minute. A request past the limit is
+  answered as before - `429`, `Retry-After` - and now names the limit and how a token with a higher one is made.
+  The default is unchanged ([studio](docs/studio.md#cicd-api-tokens-environments-and-git)).
+- **A password typed for an account can be shown before it is sent.** The first account's, the one asked at
+  sign-in, the present and new ones in Settings and a first one for someone added are hidden as they are typed, as
+  before, and the button beside each shows it and hides it again; it is named for what it will do, and is reached
+  from the keyboard. The fields stay password fields to a browser's password manager, and a shown password is not
+  spell-checked. A credential's secret is never shown back ([studio](docs/studio.md)).
+- **`openduct workflow check` counts the steps once.** Its first line counted the top-level steps only, its
+  long-workflow warning every step: 22 and 53 for the same file. Both count every step a run may take, those in
+  branches and loops too, and one step is "1 step".
+- **Sign out is in sight again** at the foot of the side, beside light or dark and settings, and the name beside them
+  is whole whenever there is room for it: the row is held to the side's width, the name is at the side's own size,
+  as the pages above it are, and the three buttons stand side by side, so that a name such as "Studio Admin" shows
+  whole. A name too long for the room left ends in an ellipsis, the whole of it in its tooltip. Before, the row kept
+  the width of the whole name and Sign out went past the side's edge, a name as short as "Studio Admin" included.
+- **The canvas's lines are seen**: the branch and connection lines are a darker grey, at least 3:1 on the canvas's
+  ground in the light theme and the dark one, inside a loop's box too, and their arrowheads are the lines' colour, not
+  a lighter grey of their own. A step that did not run is still faded as a whole, with no mark; its second line is in
+  ink, so that it still reads faded (in grey it was about 2:1).
+- **A step that did not run says why** in its window's Output, from what the run's record holds: the side of a
+  branch it is in and the side the test went, with the value that decided it when the condition reads one ("as
+  own_twilio is false"); a loop that had no items; the step that failed or stopped the run, with a button that opens
+  it; or what the run waits for. A step not tested yet says so. Before, every step that did not run said an earlier
+  step ended the run, a branch the test did not take included.
+- **A produce or fetch is answered as soon as it is done.** Each one waited for the next tick of a timer (about a
+  millisecond) even with no quota to hold it back. Measured on an arm64 laptop: one record at a time on one connection
+  with `--fsync never`, about 13,000 records a second instead of 770, and a round trip of 0.15 ms instead of 1.3 ms;
+  one workflow, about 5,400 runs a second instead of 600 (6,100 with `--fsync never`).
+- **A step's window shows the trigger a preview really ran on.** Its Input showed what a trigger of that kind gives,
+  made up; it shows what the trigger gave - a webhook's method, path and headers, a chat's session - as a run sees it.
+  A field clicked there goes into the box as `{{ path }}`.
+- **An agent's remembered tool calls are shown.** In an agent step's output, an earlier turn in which the model called
+  a tool was an empty message; it shows the call, as `order_status({"id":"A-1042"})`.
+- **A credential's kind is named the same everywhere.** A step's list of credentials gave each one's kind by its code
+  (`ai`, `postgres`); it names it as the Credentials page does (*AI model*, *Postgres*), and a custom app's credential
+  by its app's name.
+- **A step's name is shown whole** in its window's bar: a long kind ("Loop (for each)") is cut short first.
+- **The dashboard's chart puts today's runs under today.** Each bar is the 24 hours up to its right edge, and it was
+  named by the day it started on: a run of this afternoon stood under yesterday's date.
+- **Where code steps cannot be confined, the editor says why** this machine's Python or Node.js cannot be chosen, and
+  that an admin may run them anyway with `--allow-unconfined-code-steps`.
+- **The audit log's and the Runs page's search boxes** show their whole hint.
+- **`openduct workflow diff` is not written down as a push.** It changes nothing, but the audit log had it as
+  `workflow.pushed`, done; a diff is left out of it now, as a preview is.
+
 ## [0.2.0] - 2026-12-06
 
 ### Behaviour changes since 0.1.2

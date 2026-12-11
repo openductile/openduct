@@ -6,6 +6,7 @@
 
 import { useEffect, useState } from "react";
 import { tablesApi, type ColumnEdit, type ColumnType, type RowPage, type TableColumn, type TableLimits, type TableSummary } from "./tablesApi";
+import { Pager } from "./Pager";
 
 const PAGE = 50;
 
@@ -36,7 +37,7 @@ export function ColumnsEditor(props: { columns: (TableColumn & { from?: string }
             ))}
           </select>
           {c.from && c.from !== c.name && <span className="hint">was {c.from}</span>}
-          <button type="button" className="quiet" title="Remove the column" aria-label={`Remove ${c.name || "the column"}`} onClick={() => props.onChange(props.columns.filter((_, j) => j !== i))}>
+          <button type="button" className="quiet x-remove" title="Remove the column" aria-label={`Remove ${c.name || "the column"}`} onClick={() => props.onChange(props.columns.filter((_, j) => j !== i))}>
             ✕
           </button>
         </div>
@@ -219,6 +220,16 @@ export function TableView(props: { name: string; canEdit: boolean; limits: Table
             Export CSV
           </button>
         </span>
+        {page && page.matched > PAGE && (
+          <Pager
+            first={offset + 1}
+            last={Math.min(offset + PAGE, page.matched)}
+            total={page.matched}
+            at={Math.floor(offset / PAGE)}
+            pages={Math.ceil(page.matched / PAGE)}
+            onPage={(n) => setOffset(n * PAGE)}
+          />
+        )}
       </div>
       {trouble && <p className="error banner">{trouble}</p>}
       {note && <p className="hint">{note}</p>}
@@ -321,19 +332,6 @@ export function TableView(props: { name: string; canEdit: boolean; limits: Table
         </table>
       </div>
       {page && page.rows.length === 0 && <div className="empty-note">{applied ? "No row matches." : "No rows yet: add one, or import a CSV file."}</div>}
-      {page && page.matched > PAGE && (
-        <div className="row pager">
-          <button className="quiet" disabled={offset === 0} onClick={() => setOffset(Math.max(0, offset - PAGE))}>
-            ← Earlier
-          </button>
-          <span className="hint">
-            {offset + 1}-{Math.min(offset + PAGE, page.matched)} of {page.matched.toLocaleString()}
-          </span>
-          <button className="quiet" disabled={offset + PAGE >= page.matched} onClick={() => setOffset(offset + PAGE)}>
-            Later →
-          </button>
-        </div>
-      )}
     </section>
   );
 }

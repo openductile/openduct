@@ -18,8 +18,9 @@ setting and the workflow uses the new one. Different steps can use different mod
 
 ## 3. Nothing is lost
 
-Every event is written to disk before anything is done with it. If the machine stops halfway, the run happens
-again when it comes back. Events about the same thing stay in order. A run that fails keeps its record, to be run
+Every event is written to disk before anything is done with it. If the machine stops halfway, the run goes on
+from the step that was going when it comes back: the steps that had ended are not done again
+([runs](studio/runs.md#a-run-cut-short-and-run-again)). Events about the same thing stay in order. A run that fails keeps its record, to be run
 again once the cause is fixed.
 
 ## 4. Written in Rust: safe, fast, small

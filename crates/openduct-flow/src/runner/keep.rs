@@ -20,6 +20,15 @@ use crate::runs::{Kept, outline};
 /// The largest event kept in a run's history, in bytes as JSON; a larger one is shown cut short.
 const SHOWN_EVENT: usize = 64 * 1024;
 
+/// What a failed run's record is set aside with: the record as it came, how many workflows it went through, and the
+/// first run's id for a run run again from its failed step (its requests' keys are made from it).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Aside<'a> {
+    pub(crate) original: Option<&'a Bytes>,
+    pub(crate) hops: u32,
+    pub(crate) again: Option<&'a str>,
+}
+
 /// The run in the history; the event set aside when the run failed.
 // forms-and-resume: also kept by `waits`.
 pub(crate) async fn keep(
@@ -28,9 +37,13 @@ pub(crate) async fn keep(
     id: &str,
     event: &Event,
     outcome: &RunRecord,
-    original: Option<&Bytes>,
-    hops: u32,
+    aside: Aside<'_>,
 ) -> Result<(), String> {
+    let Aside {
+        original,
+        hops,
+        again,
+    } = aside;
     let topics = &Topics::of(&workflow.id);
     let mut shown: Json = serde_json::from_str(&event.value.to_json()).unwrap_or(Json::Null);
     if shown.to_string().len() > SHOWN_EVENT {
@@ -49,6 +62,10 @@ pub(crate) async fn keep(
         // What it used, when it ran as a real run does: counted on its own task (usage.rs).
         if let Some(used) = crate::usage::so_far() {
             fields.insert("usage".to_owned(), used);
+        }
+        // A later part of a run that waited: what the parts before used, which `usage` holds too.
+        if let Some(before) = crate::usage::before() {
+            fields.insert("usage_before".to_owned(), before);
         }
         fields.insert("run".to_owned(), json!(id));
         fields.insert("at".to_owned(), json!(now_ms()));
@@ -95,6 +112,11 @@ pub(crate) async fn keep(
         .map_err(|e| format!("cannot keep the run: {e}"))?;
     crate::usage::written(topics.id());
     crate::runs::keep::trim(shared, &topics.runs, &keeping, at).await;
+    // What the workflow is for: counted, and a run that missed sent on to the workflow `goal.on_missed` names.
+    if let Some(goal) = &outcome.goal {
+        crate::meters::goal(goal.status);
+        crate::runs::goal::send_missed(shared, workflow, id, event, goal).await;
+    }
     if let Outcome::Failed { at, error } = &outcome.outcome {
         // One workflow for the failures of many: sent on to the workflow `on_failure` names - in Keep nothing too,
         // the one moment its record is passed on.
@@ -112,7 +134,16 @@ pub(crate) async fn keep(
                 ),
                 ("openduct-run".to_owned(), Bytes::from(id.as_bytes().to_vec())),
                 (HOPS.to_owned(), Bytes::from(hops.to_string().into_bytes())),
-            ],
+            ]
+            .into_iter()
+            // Run again from its failed step once more: its keys are still the first run's.
+            .chain(again.filter(|a| *a != id).map(|a| {
+                (
+                    crate::journal::AGAIN.to_owned(),
+                    Bytes::from(a.as_bytes().to_vec()),
+                )
+            }))
+            .collect(),
         };
         shared
             .produce(&topics.failed, 0, vec![aside])

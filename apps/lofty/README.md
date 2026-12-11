@@ -16,10 +16,10 @@ descriptions are our own words.
 - **An API key** (`lofty`): in Lofty, **Settings → Integrations → API**, create a key with the permissions the
   workflow needs (Leads, Notes, Saved Searches, Webhooks). It acts as the user who made it, and sees the leads that user
   can see. Lofty may restrict a key that is used from many changing addresses.
-- **Sign in with Lofty** (`lofty_oauth`): once, the installation's admin registers an app in Lofty's Developer Portal
-  (<https://api.lofty.com/vendor/frontend/static/index.html#/login>) with OpenDuct's callback address as its redirect
-  URI and the permissions the workflows need, and enters its client ID and secret under *Settings → App sign-ins*. New
-  apps start in Lofty's development mode.
+- **Sign in with Lofty** (`lofty_oauth`): whoever adds the credential registers an app in Lofty's Developer Portal
+  (<https://api.lofty.com/vendor/frontend/static/index.html#/login>) with the callback address shown in the
+  credential's form as its redirect URI and the permissions the workflows need, and types its client ID and secret
+  into the credential. New apps start in Lofty's development mode.
 
 Every request asks Lofty to answer a refusal with an error status (`X-Error-Status: true`); a refusal says Lofty's
 own message.

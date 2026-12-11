@@ -7,7 +7,7 @@ Made by `openduct app from-openapi` from Close's API description, <https://devel
 ## Signing in
 
 - **An API key** (`close`): in Close, **Settings → Developer → API Keys → New API Key**. It is sent as the user name of HTTP basic, with no password, as Close asks.
-- **Sign in with Close** (`close_oauth`): a sign-in at Close (OAuth 2.0, scopes `all.full_access` and `offline_access`). Once for the installation, its admin registers an OAuth app with Close as <https://developer.close.com/api/overview/oauth-authentication> says, gives it the callback address shown under **Settings → App sign-ins**, and enters the client id and secret there. Each workspace then connects its own Close account under Credentials.
+- **Sign in with Close** (`close_oauth`): a sign-in at Close (OAuth 2.0, scopes `all.full_access` and `offline_access`). Whoever adds the credential registers an OAuth app with Close as <https://developer.close.com/api/overview/oauth-authentication> says, gives it the callback address shown in the credential's form, types the app's client id and secret into the credential, and presses **Connect**.
 
 ## Good to know
 

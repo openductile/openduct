@@ -244,6 +244,14 @@ fn a_custom_app_is_made_used_changed_and_kept_to_its_workspace() {
             .iter()
             .any(|k| k["kind"] == kind && k["custom"] == true)
     );
+    // Named by its app's name, as an app shipped with OpenDuct is: what a step's credential list shows.
+    let ours = kinds["kinds"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|k| k["kind"] == kind)
+        .unwrap();
+    assert!(ours["service"].as_str().is_some_and(|s| !s.is_empty()), "{ours}");
     let kinds_b = call(&studio, &b, "GET", "/api/credential-kinds", None).body;
     assert!(
         !kinds_b["kinds"]

@@ -5,6 +5,12 @@ things in a run: the model's answer, `model`, `usage` (tokens in and out), the `
 the answer) and `metrics` (latency, tokens a second). A **test run** asks no model: each step shows the request it
 would send, with the key as `•••`, and a stand-in for the answer. A **preview** asks the model for real.
 
+Tokens in (`usage.prompt_tokens`) are all the model's service says it read: a `messages` service reports what it read
+from its cache, and what it wrote to it, beside what it read afresh (`cache_read_input_tokens`,
+`cache_creation_input_tokens`), and the three are added. A service that reports no cached part is counted by what it
+does report. `usage` also says the cached parts on their own (`cache_read_tokens`, `cache_write_tokens`), and a price
+list may price them apart ([what models cost](studio/cost.md)).
+
 | Step | What it gives |
 |---|---|
 | **Ask AI** (`ai`) | The model's answer, in one form whatever the model; with a `schema`, JSON held to it |
@@ -14,15 +20,32 @@ would send, with the key as `•••`, and a stand-in for the answer. A **prev
 | **Summarise** (`summarise`) | A `summary` of a text, or of a list of texts, however long |
 | **Embed text** (`embed`) | Vectors, for search |
 
-Beside their own settings, classify, sentiment, extract and summarise take the model's: `credential`, `model` (the
-credential's when left out), `temperature`, `top_p`, `max_tokens`, and `instructions` - more for the model to go by,
-beside the step's own. A setting the model refuses (`temperature`, say) is left out and the model asked again.
+Ask AI takes `prompt` (or `messages`), `system`, `files`, `fallback`, `response_format` (or `json`), `temperature`,
+`top_p`, `max_tokens` and `stop`, beside `credential` and `model`. Embed text takes `input`, and a `model` - the
+credential's embedding model when left out. Agents, memory, documents and computer use are steps of their own:
+[AI agents](studio/ai-agents.md), [documents](studio/documents.md), [computer use](studio/computer-use.md).
 
-**`max_tokens` is the answer's.** Some services let a model think before it answers and count that against the same
-limit, so a short limit could give an answer cut off in its first lines, or none. A step therefore asks for no
-thinking; a service that wants that said another way is asked again its way. `thinking: true` lets the model think
-as its service does by default - give `max_tokens` room for it. An answer that ends at the limit with no text at all
-fails the step, saying to raise `max_tokens`, rather than passing on an empty text.
+Beside their own settings, classify, sentiment, extract and summarise take the model's: `credential`, `model` (the
+credential's when left out), `temperature`, `top_p`, `max_tokens`, `files`, `fallback`, and `instructions` - more for
+the model to go by, beside the step's own. A sampling setting the model refuses (`temperature`, `top_p`) is left out
+and the model asked again; so is a way of saying no thinking its service does not take - at most twice in all.
+`metrics.ignored_settings` names what was left out. A model has 180 seconds to answer a call.
+
+**`max_tokens` is the answer's** (1,024 unless set, at most 1,000,000). Some services let a model think before it
+answers and count that against the same limit, so a short limit could give an answer cut off in its first lines, or
+none. A step therefore asks for no thinking; a service that wants that said another way is asked again its way. An
+agent's `thinking: true` lets its model think as its service does by default - give `max_tokens` room for it
+([AI agents](studio/ai-agents.md)). A `messages` service is told so in the one
+way that shape has. The chat completions shape has no one word for it, so the credential says which its service
+takes, as its `no_thinking`: `reasoning_effort` (the request carries `"reasoning_effort": "none"`), `reasoning`
+(`"reasoning": {"effort": "none"}`), `enable_thinking` (`"chat_template_kwargs": {"enable_thinking": false}`,
+for servers that fill a model's own template), `thinking` (`"thinking": {"type": "disabled"}`), `think`
+(`"think": false`) or `none` - in the studio, the credential's *Turn thinking off with*, under *Address and
+API*. A credential that names none sends nothing - but one made from the Ollama choice, whose service takes
+`reasoning_effort`: a thinking model there is asked not to think, in an agent's turns too, so that structured
+answers and tool calls have the whole of `max_tokens`. A service that refuses the word is asked again without
+it. An answer that ends at the limit with no text at all fails the step, saying to raise `max_tokens`, rather
+than passing on an empty text.
 
 ## Answers held to a schema
 
@@ -38,8 +61,10 @@ Both calls are in the step's `transcript`, their tokens in its `usage`, and `met
 The schema keywords checked: `type`, `enum`, `const`, `properties`, `required`, `additionalProperties`, `items`,
 `minItems`, `maxItems`, `uniqueItems`, `minLength`, `maxLength`, `pattern`, `minimum`, `maximum`, `exclusiveMinimum`,
 `exclusiveMaximum`, `multipleOf`, `anyOf`, `oneOf`, `allOf`, `nullable`, `format` (`date`, `date-time` and `email` are
-checked), and `$ref` to the schema's own `$defs`. `description`, `title`, `examples` and `default` are notes for the
-model. Any other keyword is refused when the workflow is checked, rather than passed over. A schema is at most 64 KiB.
+checked), and `$ref` to the schema's own `$defs` (or `definitions`). `description`, `title`, `examples`, `example`,
+`default`, `$schema`, `$id`, `$comment`, `readOnly`, `writeOnly`, `deprecated`, `propertyOrdering`, `strict` and any
+`x-...` keyword are notes for the model. Any other keyword is refused when the workflow is checked, rather than passed
+over. A schema is at most 64 KiB, 32 levels deep, and follows at most 16 `$ref`s in a chain.
 
 ```yaml
 - name: plan
@@ -75,7 +100,8 @@ model. Any other keyword is refused when the workflow is checked, rather than pa
       - topic: { name: support.other, value: '{{ value }}' }
 ```
 
-- `categories`: 1 to 50, each a name or `{name, description, steps}`; names are unique (whatever their case).
+- `categories`: 1 to 50, each a name or `{name, description, steps}`; names are unique (whatever their case), 1 to
+  100 characters, and not `other`; a description is at most 2,000 characters.
 - `other` (true unless set to false): the model may answer `other` when none fits, and `default`'s steps run. With
   `other: false` it must choose one of the categories.
 - `several: true`: every category that fits, in `categories`; each one's steps run, in the order they are listed.
@@ -118,8 +144,9 @@ are; each label's steps run when it is the one.
 # steps.lead.json.email
 ```
 
-- `fields`: 1 to 100, each a name or `{name, type, description, required}`. Types: `string` (the default), `number`,
-  `integer`, `boolean`, `date` (as 2026-11-27) and `list` (of texts).
+- `fields`: 1 to 100, each a name or `{name, type, description, required}`; a name is letters, digits and `_`,
+  starting with a letter, at most 64. Types: `string` (the default), `number`, `integer`, `boolean`, `date` (as
+  2026-11-27) and `list` (of texts).
 - A field the text does not give is `null`, unless it is `required`, when the model is asked again and the step fails
   if it still is not there. A field the model adds that the step does not name is dropped.
 - Or `schema`: a JSON schema of your own in place of `fields` (lists of records, nested ones), checked as it is
@@ -135,6 +162,9 @@ are; each label's steps run when it is the one.
     length: short                  # short, medium, long - or your own words: 3 sentences, under 50 words
     style: bullets                 # bullets, prose - or your own words: for a customer, warmly
 ```
+
+`length` and `style` are at most 200 characters each. Summarise works on text: it takes no `files` - read a file's
+text with an Extract from a file step first.
 
 What fits in one piece (`piece_size`: 12,000 characters unless set, 1,000 to 100,000) is summarised in one call. A
 longer input is cut into pieces at paragraph or sentence ends, each piece noted (four at a time), the notes combined
@@ -262,7 +292,8 @@ does not answers so, and the step fails with its words.
 - A recording, a picture and an audio file are a run's files: at most 10 MiB each, 20 made in a run.
 - A picture's description is at most 32,000 characters; a text read aloud at most 10,000 (split a longer one with
   Split text and speak each piece).
-- A test run shows each request - a recording by its size - and sends nothing.
+- A test run shows each request - a recording by its size - and sends nothing. `transcribe` gives stand-in words and
+  `speak` a stand-in file (a few words, not sound), so the steps after them are tried too.
 - Video is not made: OpenAI's Videos API was shut down on 2026-09-24, and Gemini's video models are not offered
   through its OpenAI-compatible API.
 
@@ -277,20 +308,34 @@ is replaced by a numbered placeholder: `ann.lee@mail.example` becomes `[email 1]
 `[secret 1]`. The same value has the same placeholder wherever it is in the request, so the model can still tell two
 people apart and say which one it means. When the answer comes back, each placeholder the model wrote is replaced by
 its value again - in its text, and in the arguments of the tools an agent calls - so the step's result, and what a
-tool is given, has the real values. A placeholder the model made up is left as it wrote it.
+tool is given, has the real values. A placeholder the model made up is left as it wrote it in its text.
+
+A request that offers tools - an agent's turn - and had something masked also tells the model what the placeholders
+are, after the instructions: that each stands for a real value, and is written as it is where one is needed, in a
+tool's arguments above all. Without it, models took `[email 1]` for a blank to fill in and asked the customer for the
+address instead of looking it up with it.
+
+A tool is never given a placeholder as if it were a value. A model may write one another way as a tool's argument -
+`email 1`, `<email 1>`, `[email_1]` for `[email 1]`: when the whole argument is one, and names a value that request
+masked, it is that value, and the tool is given it. Words inside a longer text are not read so, nor is the answer's
+own text. When an agent's model calls a tool with a placeholder it made up (`[email 7]`), the tool is not run: the
+call is answered "the tool was not run", saying which argument and how a masked value is written, and the model may
+call again. The refused call is in the step's record with its `error`, as a call refused for its schema is. Words
+that only look alike and name no masked value - a column called `phone 2` where one phone number was masked - are
+passed as they are.
 
 It is done for each request OpenDuct sends a model as JSON, with no setting and no model of its own: the AI steps,
 every turn of an agent (what it asked its tools and what they returned among it, whatever the fields are called), a chat's answer as it is streamed, a guard's topics, retrieval (the question, the
 passages, the texts embedded, the reranking), computer use, a picture's description and a text read aloud.
 
 - **What is found**: what a guard finds ([below](#guard-a-text)) - e-mail addresses, phone numbers, payment cards
-  (that pass the Luhn check), IBANs (that pass theirs), IP addresses, national id numbers of the kinds listed there
+  (that pass the Luhn check and are not a decimal number's digits, as `0.02702702702702703`'s are), IBANs (that pass theirs), IP addresses, national id numbers of the kinds listed there
   (that pass their checks), keys and tokens of the well-known services' shapes, JSON web tokens, private keys,
   bearer and basic credentials, and passwords in links or beside their names. Nothing else is found.
 - **What is kept**: the values and their placeholders are held in memory for that one call, and let go when its
   answer is back. They are never written down, logged, or put in a run's record. A step's record says only how many
   of each kind its calls masked - `masked: {email: 2, secret: 1}`, added up over its calls (a value sent in three
-  calls counts three times).
+  calls counts three times). A run that waits for a person keeps those counts for the steps before the wait.
 - <a id="what-is-not-masked"></a>**What is not masked**: a person's name, a postal address, a date of birth, an
   account or customer number, a password or a key with no shape listed above, and anything a text says about someone
   in plain words - none has a shape to find. Nor is what is inside a file given to a model (a picture, a recording, a
@@ -339,7 +384,7 @@ shape refuse the text:
   end}`: where, never the value) and `masked` (how many).
 - **Found without a model**: e-mail addresses; phone numbers - 8 to 15 digits after a `+` or with spaces, dashes,
   dots or brackets between their groups (a bare run of digits, a date and time, an id that starts with a year, an
-  amount or an order's `#1001` is left alone); payment card numbers that pass the Luhn check; IBANs that pass their mod-97 check; IP addresses; national
+  amount or an order's `#1001` is left alone); payment card numbers that pass the Luhn check (not a decimal number's digits); IBANs that pass their mod-97 check; IP addresses; national
   id numbers that pass their own checks (a US Social Security number written `123-45-6789`, a Brazilian CPF, an
   Indian Aadhaar number, a Spanish DNI or NIE); and secrets - keys by the shapes services give them (OpenAI,
   Anthropic, Stripe, AWS, GitHub, GitLab, Slack, Google, SendGrid, Hugging Face, Shopify, npm and more), private key
@@ -353,7 +398,10 @@ shape refuse the text:
   agent's input before the model reads it - masked, or, refused, answered with its `refusal` (`I can't help with
   that.` unless it says) without asking the model - and its answer before it is given: masked, or replaced by the
   refusal. Its topics are judged by the agent's own model unless the guard names a credential. The record says what
-  each check found under `guard`.
+  each check found under `guard`. With `tool_results: true` it checks each of the agent's tool results too, before
+  the model reads it, by its mask and refuse rules (not its topics or `json`: no model is asked); `tool_results:
+  {mask, refuse}` gives results rules of their own, and `guard: {tool_results: {...}}` checks results alone
+  ([AI agents](studio/ai-agents.md)).
 - **Bounds**: a text of at most 512 KiB; at most 200 words, hosts and topics, 20 patterns of 500 characters each,
   each compiled when the workflow is read. A test run judges no topic, and says so.
 

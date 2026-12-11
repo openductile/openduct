@@ -9,10 +9,10 @@ Two ways:
 - **A personal access token** (a GitHub credential): at **Settings → Developer settings → Personal access tokens**, a
   fine-grained token for the repositories it needs, with **Issues** and **Contents** read and write (or **Pull
   requests** read, to list them).
-- **Sign in with GitHub** (a GitHub sign-in): the installation's admin registers an OAuth app once, at **Settings →
-  Developer settings → OAuth Apps → New OAuth App**, with the callback URL shown under **Settings → App sign-ins**
-  (`https://<your studio>/oauth/callback`), and copies its client ID and a client secret there. A workspace then
-  **Connects** under Credentials; it asks for the `repo` scope.
+- **Sign in with GitHub** (a GitHub sign-in): whoever adds the credential registers an OAuth app at **Settings →
+  Developer settings → OAuth Apps → New OAuth App**, with the callback URL shown in the credential's form
+  (`https://<your studio>/oauth/callback`), types its client ID and a client secret into the credential, and presses
+  **Connect**; it asks for the `repo` scope.
 
 ## Actions
 

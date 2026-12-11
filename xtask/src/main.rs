@@ -8,9 +8,12 @@
 //! cargo xtask build    the release build of the `openduct` binary: target/release/openduct
 //! cargo xtask test     tests only
 //! cargo xtask services up | down | env    the systems the connector tests run against, in containers
+//! cargo xtask bench    the benchmarks: broker, latency, pipeline, workflow, micro (docs/benchmarks.md)
 //! ```
 
 use std::process::{Command, ExitCode};
+
+mod bench;
 
 /// One step: a program and its arguments.
 type Step = (&'static str, &'static [&'static str]);
@@ -362,12 +365,15 @@ fn main() -> ExitCode {
     if task == "services" {
         return services(&std::env::args().nth(2).unwrap_or_default());
     }
+    if task == "bench" {
+        return bench::run(&std::env::args().skip(2).collect::<Vec<_>>());
+    }
     let steps: &[Step] = match task.as_str() {
         "check" => &[FORMAT, LINT, TEST, LICENCES],
         "build" => &[BUILD],
         "test" => &[TEST],
         _ => {
-            eprintln!("usage: cargo xtask <check | build | test>");
+            eprintln!("usage: cargo xtask <check | build | test | bench | services>");
             return ExitCode::from(2);
         }
     };

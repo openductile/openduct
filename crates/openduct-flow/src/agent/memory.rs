@@ -48,9 +48,15 @@ pub(super) struct Recalled {
     /// The messages given back, oldest first: each turn's message, the tools the agent called to answer it with what
     /// each gave back, and its answer.
     pub history: Vec<Json>,
+    /// The messages kept, with their meanings: what the run's turn is kept after. The last `window` turns, or -
+    /// looked through by meaning - every turn kept.
+    kept: Vec<Json>,
     /// The key as the step named it, and as it is kept (`<workflow>/<step>/<key>`); none when memory is off.
     key: Option<(String, String)>,
     cleared: bool,
+    /// The run's message's meaning, kept with its turn; and what was found by it.
+    meaning: Option<Json>,
+    found: Option<Json>,
 }
 
 fn now_ms() -> i64 {
@@ -65,12 +71,16 @@ pub(super) async fn recall(
     agent: &Agent,
     env: &Env<'_>,
     scope: &str,
+    input: &str,
 ) -> Result<Recalled, String> {
     let Some(m) = &agent.memory else {
         return Ok(Recalled {
             history: Vec::new(),
+            kept: Vec::new(),
             key: None,
             cleared: false,
+            meaning: None,
+            found: None,
         });
     };
     let key = m.key.render(env).map_err(|e| format!("memory.key: {e}"))?;
@@ -89,24 +99,48 @@ pub(super) async fn recall(
         ),
         None => false,
     };
-    let mut history = Vec::new();
+    // Looked through by meaning: the message's vector, kept with its turn whatever is found by it.
+    let meaning = match &m.by_meaning {
+        Some(by) => super::meaning::of(effects, by, env, input).await?,
+        None => None,
+    };
+    let (mut history, mut kept, mut found) = (Vec::new(), Vec::new(), None);
     // vector stores: kept on the broker, or in the store the step names.
     if cleared {
         super::stores::keep_in(effects, &m.store, &kept_as, None, m.forget_after).await?;
     } else {
-        let found = super::stores::recall_in(effects, &m.store, &kept_as).await?;
-        if let Json::Array(list) = serde_json::from_str::<Json>(&found.to_json()).unwrap_or(Json::Null) {
+        let read = super::stores::recall_in(effects, &m.store, &kept_as).await?;
+        if let Json::Array(list) = serde_json::from_str::<Json>(&read.to_json()).unwrap_or(Json::Null) {
             let mut turns = turns_of(list);
-            if turns.len() > m.window {
-                turns.drain(..turns.len() - m.window);
+            if turns.len() > m.kept_turns() {
+                turns.drain(..turns.len() - m.kept_turns());
             }
-            history = turns.into_iter().flatten().collect();
+            kept = turns.iter().flatten().cloned().collect();
+            let older = turns.len().saturating_sub(m.window);
+            let (before, last) = turns.split_at(older);
+            let mut given: Vec<&Vec<Json>> = Vec::new();
+            if let (Some(by), Some(meaning)) = (&m.by_meaning, &meaning) {
+                let near = super::meaning::nearest(before, meaning, by.top_k);
+                given.extend(near.iter().filter_map(|(i, _)| before.get(*i)));
+                let nearness: Vec<Json> = near
+                    .iter()
+                    .map(|(_, n)| json!((n * 1000.0).round() / 1000.0))
+                    .collect();
+                found = Some(
+                    json!({ "looked_through": before.len(), "given": near.len(), "nearness": nearness }),
+                );
+            }
+            given.extend(last);
+            history = super::meaning::plain(given.into_iter().flatten().cloned());
         }
     }
     Ok(Recalled {
         history,
+        kept,
         key: Some((key, kept_as)),
         cleared,
+        meaning,
+        found,
     })
 }
 
@@ -128,15 +162,32 @@ impl Recalled {
         answer: &str,
     ) -> Option<Json> {
         let ((key, kept_as), m) = (self.key.as_ref()?, agent.memory.as_ref()?);
-        let mut messages = self.history.clone();
-        messages.push(json!({ "role": "user", "content": cut(input, REMEMBERED) }));
+        let mut messages = self.kept.clone();
+        messages.push(super::meaning::asked(
+            &cut(input, REMEMBERED),
+            self.meaning.as_ref(),
+        ));
         messages.extend(calls_in(said));
         messages.push(json!({ "role": "assistant", "content": cut(answer, REMEMBERED) }));
-        let turns = fit(messages, m.window);
+        let mut turns = fit(messages, m.kept_turns());
+        // What is kept holds no more than the model was shown: masked as its requests are, unless the step says
+        // `masked: false`. What was kept masked before stays so; nothing is put back.
+        let mut masked = None;
+        if m.masked && effects.model_calls_masked() {
+            let mut masker = crate::masking::Masker::new();
+            turns = super::meaning::masked(turns, &mut masker);
+            masked = (!masker.is_empty()).then(|| masker.counts());
+        }
         let count = turns.len();
         let mut said = json!({
             "key": key, "recalled": self.history.len(), "kept": count, "cleared": self.cleared,
         });
+        if let Some(counts) = masked {
+            crate::apps::put(&mut said, "masked", json!(counts));
+        }
+        if let Some(found) = &self.found {
+            crate::apps::put(&mut said, "by_meaning", found.clone());
+        }
         // vector stores: kept on the broker, or in the store the step names.
         let turns = Some(Value::from_json(&Json::Array(turns)));
         let written = super::stores::keep_in(effects, &m.store, kept_as, turns, m.forget_after).await;
@@ -208,7 +259,11 @@ pub(super) fn turns_of(messages: Vec<Json>) -> Vec<Vec<Json>> {
         let role = message.get("role").and_then(Json::as_str).unwrap_or_default();
         let text = message.get("content").and_then(Json::as_str);
         match role {
-            "user" if text.is_some() => turns.push(vec![json!({ "role": "user", "content": text })]),
+            // A message keeps its meaning, when it was kept by meaning.
+            "user" if text.is_some() => turns.push(vec![super::meaning::asked(
+                text.unwrap_or_default(),
+                message.get(super::meaning::MEANING),
+            )]),
             "assistant" | "tool" => {
                 if let Some(turn) = turns.last_mut() {
                     turn.push(message);

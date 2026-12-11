@@ -190,7 +190,7 @@ fn records_lists_digests_and_identifiers() {
         (r#"pick(customer, "id", "nope")"#, r#"{"id": 7}"#),
         (
             r#"pick(customer, ["id", "email"])"#,
-            r#"{"email": "g@example.com", "id": 7}"#,
+            r#"{"id": 7, "email": "g@example.com"}"#,
         ),
         (r#"omit(customer, "email", "name")"#, r#"{"id": 7}"#),
         (r#"merge({a: 1, b: 1}, nothing, {b: 2})"#, r#"{"a": 1, "b": 2}"#),
@@ -244,7 +244,7 @@ fn xml_is_read_and_written() {
         ),
         (
             r#"ParseXML(po).PurchaseOrder.Note"#,
-            r##"{"#text": "Rush & <fragile>", "@lang": "en"}"##,
+            r##"{"@lang": "en", "#text": "Rush & <fragile>"}"##,
         ),
         (r#"ParseXML(po).PurchaseOrder.Empty"#, r#""""#),
         (

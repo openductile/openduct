@@ -21,11 +21,11 @@ action needs (each action's description says which).
   **Agents → the agent → SMTP/API → API Setup**, copy the agent's key. It goes in the header
   `Authorization: Zoho-enczapikey <key>`; enter the key alone.
 - **Sign in with Zoho** (`zoho_cpaas_oauth`), for the email logs, templates, suppressions, agents and domains: a
-  sign-in at Zoho (OAuth 2.0). Once for the installation, its admin registers a server-based client in Zoho's API
-  console (<https://api-console.zoho.com>), gives it the callback address shown under **Settings → App sign-ins**
-  (`https://<your studio>/oauth/callback`), and enters its client ID and secret there. Then each workspace
-  **Connects** its account under Credentials. The scopes asked for: `Zeptomail.email.READ`,
-  `Zeptomail.MailTemplates.READ`, `Zeptomail.Suppressions.ALL`, `Zeptomail.MailAgents.READ`, `Zeptomail.Domains.READ`.
+  sign-in at Zoho (OAuth 2.0). Whoever adds the credential registers a server-based client in Zoho's API console
+  (<https://api-console.zoho.com>), gives it the callback address shown in the credential's form
+  (`https://<your studio>/oauth/callback`), types its client ID and secret into the credential, and presses
+  **Connect**. The scopes asked for: `Zeptomail.email.READ`, `Zeptomail.MailTemplates.READ`,
+  `Zeptomail.Suppressions.ALL`, `Zeptomail.MailAgents.READ`, `Zeptomail.Domains.READ`.
 
 ## Actions
 

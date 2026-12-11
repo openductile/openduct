@@ -1,0 +1,217 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# FDIC BankFind, written by hand from the BankFind Suite API's own documentation and API description
+# (https://api.fdic.gov/banks/docs/ and its swagger.yaml and *_properties.yaml files, read 2026-12-06). Field names
+# were checked against the live API on that day.
+format: 2
+app: fdic
+name: FDIC BankFind
+category: finance
+description: US banks insured by the Federal Deposit Insurance Corporation - institutions by state and size, their quarterly financials and their branches.
+docs: "https://api.fdic.gov/banks/docs/"
+hosts: [api.fdic.gov]
+base_url: "https://api.fdic.gov/banks"
+sign_in:
+  - id: fdic
+    label: "No key, or a free API key from api.fdic.gov"
+    fields:
+      - { name: api_key, label: "The API key the FDIC sends by e-mail (not required for now)", secret: true, optional: true }
+    query: { api_key: "{{ credential.api_key }}" }
+# A refusal is {errors: [{title, detail}]}.
+error: "type(value) == map && has(value.errors) && size(value.errors) > 0 ? value.errors[0].title : null"
+default_action: list_institutions
+actions:
+  list_institutions:
+    label: "Search banks"
+    description: >-
+      Insured banks that match, the largest by assets first unless asked otherwise: each one's certificate number,
+      name, address, website, holding company, regulator, class, branches, and its latest assets, deposits, net income
+      - all money in thousands of dollars. By state, assets, name or city; open banks only unless asked.
+      Up to 1,000 a page, five pages.
+    method: GET
+    path: /institutions
+    inputs:
+      - { name: state, label: "The state's two letters (TX)" }
+      - { name: min_assets, label: "Total assets at least, in thousands of dollars (500000 is $500 million)", kind: number }
+      - { name: max_assets, label: "Total assets at most, in thousands of dollars", kind: number }
+      - { name: name, label: "Words of the bank's name" }
+      - { name: city, label: "The city of its main office" }
+      - { name: include_closed, label: "Closed banks too", kind: boolean }
+      - { name: filters, label: "More conditions, in the FDIC's filter words (BKCLASS:SM AND ESTYMD:[2020-01-01 TO *])" }
+      - { name: sort_by, label: "Order by an FDIC field: ASSET (by default), DEP, NAME, ESTYMD, ..." }
+      - { name: sort_order, label: "DESC (by default) or ASC" }
+      - { name: limit, label: "How many a page (200 by default, up to 1,000)", kind: number }
+    query:
+      filters: >-
+        {{ join(filter([
+        If(IsBlank(input.state), "", "STALP:" & input.state),
+        If(input.include_closed = true, "", "ACTIVE:1"),
+        If(And(IsBlank(input.min_assets), IsBlank(input.max_assets)), "", "ASSET:[" & If(IsBlank(input.min_assets), "*", Text(input.min_assets)) & " TO " & If(IsBlank(input.max_assets), "*", Text(input.max_assets)) & "]"),
+        If(IsBlank(input.name), "", "NAME:" & Char(34) & input.name & Char(34)),
+        If(IsBlank(input.city), "", "CITY:" & Char(34) & input.city & Char(34)),
+        If(IsBlank(input.filters), "", "(" & input.filters & ")")
+        ], c -> Len(c) > 0), " AND ") }}
+      fields: &bank_fields "CERT,NAME,ADDRESS,CITY,STALP,ZIP,COUNTY,WEBADDR,NAMEHCR,REGAGNT,BKCLASS,CHARTER,ESTYMD,ACTIVE,OFFDOM,ASSET,DEP,NETINC,ROA,ROE,REPDTE,DATEUPDT"
+      sort_by: '{{ If(IsBlank(input.sort_by), "ASSET", input.sort_by) }}'
+      sort_order: '{{ If(IsBlank(input.sort_order), "DESC", input.sort_order) }}'
+      limit: "{{ If(IsBlank(input.limit), 200, Min(input.limit, 1000)) }}"
+      offset: "0"
+    items: &bank_items >-
+      value.data.map(d, d.data).map(b, {
+      'cert': b.CERT,
+      'name': b.NAME,
+      'address': has(b.ADDRESS) ? b.ADDRESS : null,
+      'city': has(b.CITY) ? b.CITY : null,
+      'state': has(b.STALP) ? b.STALP : null,
+      'zip': has(b.ZIP) ? b.ZIP : null,
+      'county': has(b.COUNTY) ? b.COUNTY : null,
+      'website': has(b.WEBADDR) ? b.WEBADDR : null,
+      'holding_company': has(b.NAMEHCR) ? b.NAMEHCR : null,
+      'regulator': has(b.REGAGNT) ? b.REGAGNT : null,
+      'bank_class': has(b.BKCLASS) ? b.BKCLASS : null,
+      'established': has(b.ESTYMD) ? b.ESTYMD : null,
+      'active': has(b.ACTIVE) ? b.ACTIVE == 1 : null,
+      'offices': has(b.OFFDOM) ? b.OFFDOM : null,
+      'assets': has(b.ASSET) ? b.ASSET : null,
+      'deposits': has(b.DEP) ? b.DEP : null,
+      'net_income': has(b.NETINC) ? b.NETINC : null,
+      'return_on_assets': has(b.ROA) ? b.ROA : null,
+      'return_on_equity': has(b.ROE) ? b.ROE : null,
+      'report_date': has(b.REPDTE) ? b.REPDTE : null,
+      'updated': has(b.DATEUPDT) ? b.DATEUPDT : null
+      })
+    next: &next_offset "int(value.meta.parameters.offset) + size(value.data) < value.meta.total && size(value.data) > 0 ? {'offset': string(int(value.meta.parameters.offset) + size(value.data))} : null"
+    max_pages: 5
+    output: &bank
+      cert: number
+      name: text
+      address: text
+      city: text
+      state: text
+      zip: text
+      county: text
+      website: text
+      holding_company: text
+      regulator: text
+      bank_class: text
+      established: text
+      active: boolean
+      offices: number
+      assets: number
+      deposits: number
+      net_income: number
+      return_on_assets: number
+      return_on_equity: number
+      report_date: text
+      updated: text
+  get_institution:
+    label: "Get a bank"
+    description: "One bank by its FDIC certificate number, with its address, website, holding company and latest figures (in thousands of dollars)."
+    method: GET
+    path: /institutions
+    inputs:
+      - { name: cert, label: "The FDIC certificate number, such as 15809", required: true }
+    query:
+      filters: '{{ "CERT:" & Text(input.cert) }}'
+      fields: *bank_fields
+      limit: "1"
+      offset: "0"
+    result: >-
+      value.data.map(d, d.data).map(b, {
+      'cert': b.CERT,
+      'name': b.NAME,
+      'address': has(b.ADDRESS) ? b.ADDRESS : null,
+      'city': has(b.CITY) ? b.CITY : null,
+      'state': has(b.STALP) ? b.STALP : null,
+      'zip': has(b.ZIP) ? b.ZIP : null,
+      'county': has(b.COUNTY) ? b.COUNTY : null,
+      'website': has(b.WEBADDR) ? b.WEBADDR : null,
+      'holding_company': has(b.NAMEHCR) ? b.NAMEHCR : null,
+      'regulator': has(b.REGAGNT) ? b.REGAGNT : null,
+      'bank_class': has(b.BKCLASS) ? b.BKCLASS : null,
+      'established': has(b.ESTYMD) ? b.ESTYMD : null,
+      'active': has(b.ACTIVE) ? b.ACTIVE == 1 : null,
+      'offices': has(b.OFFDOM) ? b.OFFDOM : null,
+      'assets': has(b.ASSET) ? b.ASSET : null,
+      'deposits': has(b.DEP) ? b.DEP : null,
+      'net_income': has(b.NETINC) ? b.NETINC : null,
+      'return_on_assets': has(b.ROA) ? b.ROA : null,
+      'return_on_equity': has(b.ROE) ? b.ROE : null,
+      'report_date': has(b.REPDTE) ? b.REPDTE : null,
+      'updated': has(b.DATEUPDT) ? b.DATEUPDT : null
+      })[0]
+    output: *bank
+  list_financials:
+    label: "A bank's quarterly financials"
+    description: >-
+      A bank's quarterly reports, the latest first: total assets, deposits, net loans, equity, net income (in
+      thousands of dollars), return on assets and on equity, and net interest margin (in percent).
+    method: GET
+    path: /financials
+    inputs:
+      - { name: cert, label: "The FDIC certificate number", required: true }
+      - { name: since, label: "Reports dated on or after this day, as 20260331" }
+      - { name: limit, label: "How many quarters (8 by default, up to 200)", kind: number }
+    query:
+      filters: '{{ "CERT:" & Text(input.cert) & If(IsBlank(input.since), "", " AND REPDTE:[" & Text(input.since) & " TO *]") }}'
+      fields: "CERT,REPDTE,ASSET,DEP,LNLSNET,EQ,NETINC,ROA,ROE,NIMY"
+      sort_by: REPDTE
+      sort_order: DESC
+      limit: "{{ If(IsBlank(input.limit), 8, Min(input.limit, 200)) }}"
+      offset: "0"
+    items: >-
+      value.data.map(d, d.data).map(f, {
+      'cert': f.CERT,
+      'report_date': f.REPDTE,
+      'assets': has(f.ASSET) ? f.ASSET : null,
+      'deposits': has(f.DEP) ? f.DEP : null,
+      'net_loans': has(f.LNLSNET) ? f.LNLSNET : null,
+      'equity': has(f.EQ) ? f.EQ : null,
+      'net_income': has(f.NETINC) ? f.NETINC : null,
+      'return_on_assets': has(f.ROA) ? f.ROA : null,
+      'return_on_equity': has(f.ROE) ? f.ROE : null,
+      'net_interest_margin': has(f.NIMY) ? f.NIMY : null
+      })
+    output: { cert: number, report_date: text, assets: number, deposits: number, net_loans: number, equity: number, net_income: number, return_on_assets: number, return_on_equity: number, net_interest_margin: number }
+  list_branches:
+    label: "A bank's branches"
+    description: "The offices of a bank, or every bank's offices in a state or city: name, address, county, kind of service, and whether it is the main office."
+    method: GET
+    path: /locations
+    inputs:
+      - { name: cert, label: "The bank's FDIC certificate number" }
+      - { name: state, label: "The state's two letters" }
+      - { name: city, label: "The city" }
+      - { name: limit, label: "How many a page (200 by default, up to 1,000)", kind: number }
+    query:
+      filters: >-
+        {{ join(filter([
+        If(IsBlank(input.cert), "", "CERT:" & Text(input.cert)),
+        If(IsBlank(input.state), "", "STALP:" & input.state),
+        If(IsBlank(input.city), "", "CITY:" & Char(34) & input.city & Char(34))
+        ], c -> Len(c) > 0), " AND ") }}
+      fields: "CERT,NAME,OFFNAME,OFFNUM,ADDRESS,CITY,STALP,ZIP,COUNTY,MAINOFF,SERVTYPE_DESC,ESTYMD,LATITUDE,LONGITUDE"
+      sort_by: OFFNAME
+      sort_order: ASC
+      limit: "{{ If(IsBlank(input.limit), 200, Min(input.limit, 1000)) }}"
+      offset: "0"
+    items: >-
+      value.data.map(d, d.data).map(o, {
+      'cert': o.CERT,
+      'bank': has(o.NAME) ? o.NAME : null,
+      'office': has(o.OFFNAME) ? o.OFFNAME : null,
+      'office_number': has(o.OFFNUM) ? o.OFFNUM : null,
+      'address': has(o.ADDRESS) ? o.ADDRESS : null,
+      'city': has(o.CITY) ? o.CITY : null,
+      'state': has(o.STALP) ? o.STALP : null,
+      'zip': has(o.ZIP) ? o.ZIP : null,
+      'county': has(o.COUNTY) ? o.COUNTY : null,
+      'main_office': has(o.MAINOFF) ? o.MAINOFF == 1 : null,
+      'service': has(o.SERVTYPE_DESC) ? o.SERVTYPE_DESC : null,
+      'established': has(o.ESTYMD) ? o.ESTYMD : null,
+      'latitude': has(o.LATITUDE) ? o.LATITUDE : null,
+      'longitude': has(o.LONGITUDE) ? o.LONGITUDE : null
+      })
+    next: *next_offset
+    max_pages: 5
+    output: { cert: text, bank: text, office: text, office_number: number, address: text, city: text, state: text, zip: text, county: text, main_office: boolean, service: text, established: text, latitude: number, longitude: number }

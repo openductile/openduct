@@ -10,6 +10,8 @@
 import { useEffect, useState } from "react";
 import { customAppsApi, type Asked, type CustomApp, type CustomAppSummary, type Preview, type Quality } from "./customAppsApi";
 import "./apps.css";
+import { usePages } from "./Pager";
+import { Sym } from "./Sym";
 
 /** The largest description file the page sends. */
 const MOST = 12 * 1024 * 1024;
@@ -321,6 +323,7 @@ export function Apps(props: { canEdit: boolean }) {
       setTrouble(e instanceof Error ? e.message : "cannot read it");
     }
   };
+  const { rows: listed, pager } = usePages(list ?? []);
   return (
     <main className="page list-page apps-page">
       <h1 className="visually-hidden">Apps</h1>
@@ -329,7 +332,13 @@ export function Apps(props: { canEdit: boolean }) {
           Apps of this workspace's own, made from an API's description or an MCP server: their steps are offered in this workspace's workflows, and no
           other's. Up to {most}.
         </p>
-        {props.canEdit && !adding && <button onClick={() => setAdding(true)}>Add an app</button>}
+        {props.canEdit && !adding && (
+          <button onClick={() => setAdding(true)}>
+            <Sym name="plus" />
+            Add an app
+          </button>
+        )}
+        {pager}
       </div>
       {trouble && <p className="error banner">{trouble}</p>}
       {adding && (
@@ -363,7 +372,7 @@ export function Apps(props: { canEdit: boolean }) {
             </tr>
           </thead>
           <tbody>
-            {list.map((a) => (
+            {listed.map((a) => (
               <tr key={a.id}>
                 <td>
                   {a.name} <code className="hint">{a.id}</code>

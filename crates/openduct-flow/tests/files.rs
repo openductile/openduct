@@ -519,7 +519,7 @@ fn limits_and_mistakes_are_said_plainly() {
         wrong("name: x\nsteps:\n  - extract_file: { file: value.f, format: doc }\n")
             .contains("format: auto, csv")
     );
-    assert!(wrong("name: x\nsteps:\n  - convert: { format: pdf, text: x }\n").contains("csv, json, xlsx"));
+    assert!(wrong("name: x\nsteps:\n  - convert: { format: docx, text: x }\n").contains("csv, json, xlsx"));
     assert!(wrong("name: x\nsteps:\n  - convert: { format: csv, text: x }\n").contains("made of rows"));
     assert!(
         wrong("name: x\nsteps:\n  - convert: { format: csv, rows: value.r, delimiter: ';;' }\n")

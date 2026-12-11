@@ -3,8 +3,11 @@
 
 //! The tools an agent has beside its steps:
 //!
-//! - `think`: a place to write its reasoning down before it acts or answers. It changes and fetches nothing; what
-//!   the model writes stays in the step's transcript, as every tool call does.
+//! - `think`: a notepad for the model to use before it acts or answers. It changes and fetches nothing; what the
+//!   model writes stays in the step's transcript, as every tool call does. The model is offered it as `notepad`,
+//!   which takes a `note`, described in a few plain words: a hosted service that keeps a model's own reasoning to
+//!   itself refused requests with a tool named `think`, or one taking a `thought`, or one described as a list of
+//!   what to weigh, whenever the instructions asked the model to use it (found live, 2026-12-07).
 //! - `mcp_server`: every tool an MCP server offers - or those `include` names, or all but those `exclude` names -
 //!   listed when the run starts, each called on one session with the server for the step's turns.
 //!
@@ -25,12 +28,18 @@ use crate::mcp::{Reached, Server, Session};
 use crate::run::Effects;
 use crate::template::Template;
 
-/// The think tool's name, unless the agent names it otherwise.
+/// The word a workflow gives the think tool by, among an agent's `tools`.
 pub const THINK: &str = "think";
-const THINK_DESCRIPTION: &str = "Think before you act or answer: write down what you know, what the rules ask, what \
-     the tools have told you so far, and what to do next. It changes nothing and fetches nothing. Use it when a step \
-     needs care - checking a request against the rules, weighing what tools gave back, planning several calls.";
-/// The longest thought the model may write at once.
+/// The name the think tool is offered to a model by, unless the agent names it otherwise. Not `think`: a hosted
+/// service refused a request whose instructions asked the model to use a tool of that name.
+pub const NOTEPAD: &str = "notepad";
+/// What a model is told of the think tool, unless the agent describes it otherwise: what it is, in plain words, and
+/// no list of what to weigh in it - such a list, with instructions that asked for the tool, was refused too.
+const THINK_DESCRIPTION: &str =
+    "Keeps a short note in this step's record. It changes nothing and fetches nothing.";
+/// The one argument of the think tool: the note.
+const NOTE: &str = "note";
+/// The longest note the model may write at once.
 const MAX_THOUGHT: u64 = 20_000;
 /// The most names an `include` or `exclude` lists.
 const MAX_NAMES: usize = 200;
@@ -61,7 +70,7 @@ pub(crate) fn read(
     template: &dyn Fn(&Json, &str) -> Result<Template, String>,
 ) -> Result<Option<ToolDef>, String> {
     let t = match entry {
-        Json::String(name) if name == THINK => return Ok(Some(think(THINK, THINK_DESCRIPTION))),
+        Json::String(name) if name == THINK => return Ok(Some(think(NOTEPAD, THINK_DESCRIPTION))),
         Json::String(other) => {
             return Err(format!(
                 "{at}: {other:?} is not a tool written as a word (think is); a tool is a name, a description and the \
@@ -86,7 +95,7 @@ pub(crate) fn read(
         ) {
             return Err(format!("{at}.think: true"));
         }
-        let name = t.get("name").and_then(Json::as_str).unwrap_or(THINK);
+        let name = t.get("name").and_then(Json::as_str).unwrap_or(NOTEPAD);
         let description = t
             .get("description")
             .and_then(Json::as_str)
@@ -114,6 +123,7 @@ pub(crate) fn read(
             parameters: json!({}),
         },
         does: ToolKind::McpServer(Box::new(server_def(s, &at, template)?)),
+        handoff: false,
     }))
 }
 
@@ -124,14 +134,15 @@ fn think(name: &str, description: &str) -> ToolDef {
             description: description.to_owned(),
             parameters: json!({
                 "type": "object",
-                "properties": { "thought": {
-                    "type": "string", "maxLength": MAX_THOUGHT, "description": "Your reasoning, in plain words.",
+                "properties": { NOTE: {
+                    "type": "string", "maxLength": MAX_THOUGHT, "description": "The note, in plain words.",
                 } },
-                "required": ["thought"],
+                "required": [NOTE],
                 "additionalProperties": false,
             }),
         },
         does: ToolKind::Think,
+        handoff: false,
     }
 }
 
@@ -300,7 +311,10 @@ impl<'e> McpServerTools<'e> {
                 };
                 (spec, t.name, reads)
             })
-            .collect();
+            .collect::<Vec<_>>();
+        // By name, whatever order the server lists them in: each turn's request begins the same.
+        let mut tools = tools;
+        tools.sort_by(|a: &(ToolSpec, String, bool), b| a.0.name.cmp(&b.0.name));
         Ok(Some(Self {
             session: tokio::sync::Mutex::new(session),
             tools,
@@ -335,6 +349,14 @@ fn model_name(name: &str) -> String {
 }
 
 impl Tool for McpTool<'_, '_> {
+    fn kind(&self) -> &str {
+        "mcp"
+    }
+
+    fn place(&self) -> String {
+        "an MCP server".to_owned()
+    }
+
     fn spec(&self) -> &ToolSpec {
         self.server
             .tools
@@ -411,12 +433,102 @@ mod tests {
         })
     }
 
+    /// The request an agent with only the think tool sends, in one API shape: its body.
+    fn asked_with_think(api: Option<&str>) -> Json {
+        let mut fields: std::collections::BTreeMap<String, String> = [
+            ("base_url".to_owned(), "https://models.example.com/v1".to_owned()),
+            ("model".to_owned(), "m-1".to_owned()),
+        ]
+        .into();
+        if let Some(api) = api {
+            fields.insert("api".to_owned(), api.to_owned());
+        }
+        let credential = Credential {
+            kind: "ai".to_owned(),
+            fields,
+        };
+        let tools = [read_it(&json!("think")).unwrap().unwrap().spec];
+        let conversation = [json!({ "role": "user", "content": "Where is A-1?" })];
+        let request = super::super::wire::request(&super::super::wire::Asked {
+            credential: &credential,
+            model: "",
+            max_tokens: 300,
+            temperature: None,
+            thinking: None,
+            conversation: &conversation,
+            tools: &tools,
+            answer_now: false,
+            json: false,
+            timeout: Duration::from_secs(5),
+        })
+        .unwrap();
+        serde_json::from_slice(&request.body.unwrap().1).unwrap()
+    }
+
+    #[test]
+    fn the_think_tool_is_offered_as_a_notepad_and_never_asks_a_model_for_its_own_reasoning() {
+        // What a model is sent of it, in each shape: a name, a description and a schema of one text - nothing else.
+        let messages = asked_with_think(Some("messages"));
+        let tool = &messages["tools"][0];
+        let mut names: Vec<&str> = tool.as_object().unwrap().keys().map(String::as_str).collect();
+        names.sort_unstable();
+        assert_eq!(names, ["description", "input_schema", "name"]);
+        assert_eq!(tool["name"], "notepad");
+        assert_eq!(
+            tool["description"],
+            "Keeps a short note in this step's record. It changes nothing and fetches nothing."
+        );
+        assert_eq!(
+            tool["input_schema"],
+            json!({
+                "type": "object",
+                "properties": { "note": { "type": "string", "maxLength": 20_000, "description": "The note, in plain words." } },
+                "required": ["note"],
+                "additionalProperties": false,
+            })
+        );
+        let standard = asked_with_think(None);
+        assert_eq!(standard["tools"][0]["type"], "function");
+        assert_eq!(standard["tools"][0]["function"]["name"], "notepad");
+        assert_eq!(
+            standard["tools"][0]["function"]["parameters"],
+            tool["input_schema"]
+        );
+        assert_eq!(
+            standard["tools"][0]["function"]["description"],
+            tool["description"]
+        );
+        // A service that keeps a model's own reasoning to itself refused, live, every request whose instructions
+        // asked for the tool while it was named `think`, took a `thought`, or listed what to weigh in it: nothing the
+        // model is sent of it - its name, its description, its schema - says think, thought or reasoning, or what
+        // to weigh.
+        let said = format!(
+            "{} {} {}",
+            tool["name"], tool["description"], tool["input_schema"]
+        )
+        .to_lowercase();
+        for asks in [
+            "think",
+            "thought",
+            "reasoning",
+            "chain of",
+            "step by step",
+            "rules apply",
+            "weigh",
+        ] {
+            assert!(!said.contains(asks), "{asks:?} in {said}");
+        }
+        assert!(said.contains("changes nothing and fetches nothing"), "{said}");
+    }
+
     #[test]
     fn think_is_a_word_or_a_tool_named_otherwise_and_mcp_server_stands_alone() {
         let t = read_it(&json!("think")).unwrap().unwrap();
-        assert_eq!(t.spec.name, "think");
+        assert_eq!(t.spec.name, "notepad");
         assert!(matches!(t.does, ToolKind::Think));
-        assert_eq!(t.spec.parameters["required"], json!(["thought"]));
+        assert_eq!(t.spec.parameters["required"], json!(["note"]));
+        let unnamed = read_it(&json!({ "think": true })).unwrap().unwrap();
+        assert_eq!(unnamed.spec.name, "notepad");
         let named = read_it(&json!({ "think": true, "name": "plan", "description": "Plan first." }))
             .unwrap()
             .unwrap();

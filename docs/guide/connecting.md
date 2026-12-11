@@ -36,16 +36,18 @@ those machines can reach ([Running OpenDuct for real](running.md)).
 - Fetching, with long polling: a consumer waiting for data is answered the moment a message arrives.
 - Offsets: earliest, latest, and lookup by timestamp.
 - Consumer groups, with every standard assignment strategy (range, round-robin, sticky, cooperative-sticky).
-- Creating, listing and deleting topics from a client's admin API.
+- Transactions (`transactional.id`), and consumers that read only what was committed (`isolation.level=read_committed`).
+- Log compaction (`cleanup.policy=compact`): the newest record of each key is kept.
+- Admin calls: creating, listing and deleting topics and partitions, describing and changing a topic's settings,
+  listing, describing and deleting groups.
+- TLS, and sign-in (SCRAM, PLAIN or OAuth tokens), with access rules ([security](../security.md)).
 
 ## What does not work yet
 
 | Feature | What a client sees |
 |---|---|
-| Transactions (`transactional.id`) | The producer is refused. Use an idempotent producer. |
-| Log compaction (`cleanup.policy=compact`) | Creating the topic is refused. |
-| Admin calls beyond create, list and delete topics (describe configs, list groups, ...) | The connection is closed. Well-behaved clients do not send them, because OpenDuct does not offer them. |
-| TLS and authentication | Not available yet: run OpenDuct on a trusted network. |
+| The newer consumer group protocol (KIP-848) | A consumer set to `group.protocol=consumer` cannot join: keep `classic`, the default. |
+| Share groups (KIP-932) | OpenDuct does not offer them. |
 
 [The protocol reference](../protocol.md) lists every API and version OpenDuct supports.
 

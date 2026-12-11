@@ -3,7 +3,8 @@
 
 //! API tokens: how CI and other programs call the studio's API without a person's session. Each belongs to one
 //! workspace and is made there by an admin, in Settings: a name, a role (viewer, editor or admin - never above its
-//! maker's), an expiry (90 days unless said, a year at most), optional workflow scopes, and so many requests a minute.
+//! maker's), an expiry (90 days unless said, a year at most), optional workflow scopes or scopes of the public API
+//! ([`crate::public_api`]), and so many requests a minute.
 //! It is shown once and kept only as its SHA-256; a revoked one stops working on every node within seconds.
 //!
 //! A request sends it as `Authorization: Bearer odapi_...` and is then taken as its maker's would be, limited to the
@@ -62,6 +63,9 @@ pub(crate) struct ApiToken {
     /// The workflows it reaches, by name or a beginning ending in `*`; none: every workflow.
     #[serde(default)]
     pub workflows: Option<Vec<String>>,
+    /// The parts of the public API it reaches (`workflows:read`, `runs`); none: everything its role allows.
+    #[serde(default)]
+    pub scopes: Option<Vec<String>>,
     pub per_minute: u32,
     pub created: u64,
     /// When it stops working, in seconds since 1970.
@@ -361,6 +365,11 @@ async fn checked(state: &State, call: &Call, given: &str, need: Role) -> Result<
              promote requests",
         ));
     }
+    if let Some(scopes) = &token.scopes
+        && let Err(why) = crate::public_api::reaches(scopes, &call.method, &call.path)
+    {
+        return Err(problem(StatusCode::FORBIDDEN, &why));
+    }
     let role = token.role.min(maker_role);
     if role < need {
         let what = match need {
@@ -374,17 +383,7 @@ async fn checked(state: &State, call: &Call, given: &str, need: Role) -> Result<
         ));
     }
     if let Err(wait) = tokens.allow(&token) {
-        let mut answer = problem(
-            StatusCode::TOO_MANY_REQUESTS,
-            &format!(
-                "this token makes at most {} requests a minute: wait {wait}s",
-                token.per_minute
-            ),
-        );
-        if let Ok(v) = HeaderValue::from_str(&wait.to_string()) {
-            answer.headers_mut().insert(hyper::header::RETRY_AFTER, v);
-        }
-        return Err(answer);
+        return Err(too_many(&token, wait));
     }
     tracing::info!(
         token = %token.name,
@@ -412,6 +411,31 @@ async fn checked(state: &State, call: &Call, given: &str, need: Role) -> Result<
     })
 }
 
+/// The answer to a request past what `token` may make in a minute: try again in `wait` seconds - and, for a program
+/// that needs more than its token's limit, how a token with a higher one is made.
+fn too_many(token: &ApiToken, wait: u64) -> Answer {
+    let more = if token.per_minute < MAX_PER_MINUTE {
+        format!(
+            "A program that needs more uses a token made with a higher limit: an admin of the workspace makes one \
+             in Settings, API tokens, with up to {MAX_PER_MINUTE} requests a minute (`per_minute`, when it is made \
+             through the API)"
+        )
+    } else {
+        "That is the most a token makes: the requests are to be spread out".to_owned()
+    };
+    let mut answer = problem(
+        StatusCode::TOO_MANY_REQUESTS,
+        &format!(
+            "this token makes at most {} requests a minute: wait {wait}s. {more}",
+            token.per_minute
+        ),
+    );
+    if let Ok(v) = HeaderValue::from_str(&wait.to_string()) {
+        answer.headers_mut().insert(hyper::header::RETRY_AFTER, v);
+    }
+    answer
+}
+
 pub(crate) async fn route(state: &State, call: &Call) -> Option<Answer> {
     let segments: Vec<&str> = call.path.trim_matches('/').split('/').collect();
     Some(match (&call.method, segments.as_slice()) {
@@ -424,7 +448,7 @@ pub(crate) async fn route(state: &State, call: &Call) -> Option<Answer> {
 
 fn shown(t: &ApiToken) -> Value {
     json!({
-        "id": t.id, "name": t.name, "hint": t.hint, "role": t.role, "workflows": t.workflows,
+        "id": t.id, "name": t.name, "hint": t.hint, "role": t.role, "workflows": t.workflows, "scopes": t.scopes,
         "per_minute": t.per_minute, "created": t.created, "expires": t.expires, "by": t.by_email,
         "expired": t.expires <= now(),
     })
@@ -456,6 +480,7 @@ pub(crate) struct Asked {
     pub role: Role,
     pub days: u64,
     pub workflows: Option<Vec<String>>,
+    pub scopes: Option<Vec<String>>,
     pub per_minute: u32,
 }
 
@@ -512,6 +537,10 @@ pub(crate) fn asked(body: &Value, maker: Role) -> Result<Asked, String> {
         }
         Some(_) => return Err("workflows: a list of workflow names".to_owned()),
     };
+    let scopes = crate::public_api::asked_scopes(body.get("scopes"))?;
+    if scopes.is_some() && workflows.is_some() {
+        return Err("scopes: a token reaches some workflows or some parts of the API, not both".to_owned());
+    }
     let per_minute = match body.get("per_minute") {
         None | Some(Value::Null) => PER_MINUTE,
         Some(n) => n
@@ -525,6 +554,7 @@ pub(crate) fn asked(body: &Value, maker: Role) -> Result<Asked, String> {
         role,
         days,
         workflows,
+        scopes,
         per_minute,
     })
 }
@@ -540,6 +570,7 @@ async fn issue(state: &State, call: &Call) -> Answer {
         role,
         days,
         workflows,
+        scopes,
         per_minute,
     } = match asked(&call.body, access.role) {
         Ok(a) => a,
@@ -565,6 +596,7 @@ async fn issue(state: &State, call: &Call) -> Answer {
         hint: token.get(token.len() - 4..).unwrap_or_default().to_owned(),
         role,
         workflows,
+        scopes,
         per_minute,
         created: now(),
         expires: now().saturating_add(days * 24 * 3600),
@@ -635,6 +667,7 @@ mod tests {
                 role: Role::Editor,
                 days: DEFAULT_DAYS,
                 workflows: None,
+                scopes: None,
                 per_minute: PER_MINUTE
             }
         );
@@ -657,6 +690,14 @@ mod tests {
         assert!(refusal(json!({ "name": "x", "workflows": ["a*b"] })).starts_with("workflows"));
         assert!(refusal(json!({ "name": "x", "per_minute": 0 })).starts_with("per_minute"));
         assert!(refusal(json!({ "name": "x", "role": "owner" })).starts_with("role"));
+        assert_eq!(
+            asked(&json!({ "name": "x", "scopes": ["runs:read"] }), Role::Editor)
+                .unwrap()
+                .scopes,
+            Some(vec!["runs:read".to_owned()])
+        );
+        assert!(refusal(json!({ "name": "x", "scopes": ["runs"], "workflows": ["a"] })).contains("not both"));
+        assert!(refusal(json!({ "name": "x", "scopes": ["all"] })).starts_with("scopes"));
     }
 
     #[test]
@@ -673,9 +714,44 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_token_works_until_it_expires_or_is_revoked() {
-        let mut t = ApiToken {
+    #[tokio::test]
+    async fn a_token_past_its_minute_is_told_its_limit_when_to_try_again_and_how_to_get_more() {
+        use http_body_util::BodyExt as _;
+        let mut t = token();
+        t.per_minute = PER_MINUTE;
+        let answer = too_many(&t, 27);
+        assert_eq!(answer.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(answer.headers()[hyper::header::RETRY_AFTER], "27");
+        let body: Value =
+            serde_json::from_slice(&answer.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        let said = body["error"].as_str().unwrap();
+        assert!(
+            said.starts_with("this token makes at most 120 requests a minute: wait 27s"),
+            "{said}"
+        );
+        // How to get more: a token made with a higher limit, by whom, where, and up to what.
+        for told in [
+            "per_minute",
+            "up to 1000 requests a minute",
+            "admin",
+            "Settings, API tokens",
+        ] {
+            assert!(said.contains(told), "{told:?} in {said}");
+        }
+        // A token made with the most there is: no higher limit to offer.
+        t.per_minute = MAX_PER_MINUTE;
+        let body: Value =
+            serde_json::from_slice(&too_many(&t, 1).into_body().collect().await.unwrap().to_bytes()).unwrap();
+        let said = body["error"].as_str().unwrap();
+        assert!(
+            said.starts_with("this token makes at most 1000 requests a minute: wait 1s"),
+            "{said}"
+        );
+        assert!(said.contains("the most a token makes"), "{said}");
+    }
+
+    fn token() -> ApiToken {
+        ApiToken {
             schema: 1,
             id: "t".into(),
             workspace: "w".into(),
@@ -684,13 +760,19 @@ mod tests {
             hint: String::new(),
             role: Role::Editor,
             workflows: None,
+            scopes: None,
             per_minute: 10,
             created: 1000,
             expires: 1000 + DEFAULT_DAYS * 24 * 3600,
             by: "u".into(),
             by_email: "ada@example.com".into(),
             revoked: None,
-        };
+        }
+    }
+
+    #[test]
+    fn a_token_works_until_it_expires_or_is_revoked() {
+        let mut t = token();
         assert!(standing(&t, 1001).is_ok());
         assert!(standing(&t, t.expires).unwrap_err().contains("expired"));
         t.revoked = Some(1002);

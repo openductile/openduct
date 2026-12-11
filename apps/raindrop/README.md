@@ -11,9 +11,9 @@ words here are our own.
 - **An app's test token** (`raindrop`): in Raindrop.io, **Settings → Integrations** (the App Management Console,
   <https://app.raindrop.io/settings/integrations>), create an app, open its settings and copy its **Test token**. It reaches
   only your own account, which is what a workspace's credential is for. Sent as `Authorization: Bearer`.
-- **Sign in with Raindrop.io** (`raindrop_oauth`, OAuth): the installation's admin creates an app in the same
-  console, gives it the studio's callback address (Settings → App sign-ins: `https://<your studio>/oauth/callback`)
-  and enters its client id and secret there; each workspace then connects its own account. The code is traded, and
+- **Sign in with Raindrop.io** (`raindrop_oauth`, OAuth): whoever adds the credential creates an app in the same
+  console, gives it the callback address shown in the credential's form (`https://<your studio>/oauth/callback`),
+  types its client id and secret into the credential, and presses **Connect**. The code is traded, and
   the token renewed, at `https://raindrop.io/oauth/access_token` with a JSON body, as Raindrop.io documents it.
   Written from that documentation.
 

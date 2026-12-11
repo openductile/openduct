@@ -60,6 +60,9 @@ const INNER: &[(&str, Run)] = &[
     ("fx_sort_by", super::more::sort_by),
     ("fx_missing", super::more::missing),
     ("fx_join_all", join_all),
+    ("fx_record", super::tables::record),
+    ("fx_rows", super::tables::rows),
+    ("fx_with_column", super::tables::with_column),
 ];
 
 /// The functions a formula calls by name.
@@ -173,6 +176,8 @@ fn all() -> impl Iterator<Item = &'static Helper> {
         .chain(super::shared::SHARED.iter())
         .chain(super::xml::XML.iter())
         .chain(super::crypto::CRYPTO.iter())
+        .chain(super::tables::TABLES.iter())
+        .chain(super::layout::LAYOUT.iter())
 }
 
 /// The helper a formula's function (in lower case, by its usual name) is.
@@ -205,6 +210,9 @@ pub(crate) fn add(ctx: &mut Context<'_, '_>) -> Result<(), cel::DeclarationError
         ctx.add_function(
             name,
             move |ftx: &FunctionContext, Arguments(args): Arguments| -> Result<cel::Value, ExecutionError> {
+                if let Some(answer) = at_once(name, &args) {
+                    return Ok(answer);
+                }
                 let mut given = Vec::with_capacity(args.len());
                 for a in args.iter() {
                     given.push(convert::from_cel(a.clone()).map_err(|e| ftx.error(e))?);
@@ -214,6 +222,44 @@ pub(crate) fn add(ctx: &mut Context<'_, '_>) -> Result<(), cel::DeclarationError
         )?;
     }
     Ok(())
+}
+
+/// What the rules a formula uses for every row answer without the row being made a message's value and back: a
+/// field of a record is the field as CEL holds it, a list is itself, true is true. Each answers exactly as its rule
+/// below does; anything else is left to the rule.
+fn at_once(name: &str, args: &[cel::Value]) -> Option<cel::Value> {
+    use cel::Value as Cel;
+    use cel::objects::Key;
+    /// Whether a value is plainly a record, or plainly not one; `None` for what only its rule can tell.
+    fn plain(value: &Cel) -> Option<&'static str> {
+        match value {
+            Cel::Map(_) => Some("record"),
+            Cel::Null => Some("null"),
+            Cel::List(_) => Some("list"),
+            Cel::Bool(_)
+            | Cel::Int(_)
+            | Cel::UInt(_)
+            | Cel::Float(_)
+            | Cel::String(_)
+            | Cel::Timestamp(_) => Some("other"),
+            _ => None,
+        }
+    }
+    match (name, args) {
+        ("fx_field", [Cel::Map(record), Cel::String(field), otherwise]) => Some(
+            record
+                .map
+                .get(&Key::String(std::sync::Arc::clone(field)))
+                .cloned()
+                .unwrap_or_else(|| otherwise.clone()),
+        ),
+        ("fx_list", [list @ Cel::List(_)]) => Some(list.clone()),
+        ("fx_true", [truth @ Cel::Bool(_)]) => Some(truth.clone()),
+        ("fx_isrecord", [value]) => plain(value).map(|kind| Cel::Bool(kind == "record")),
+        ("fx_istable", [value]) => plain(value).map(|kind| Cel::Bool(kind == "list")),
+        ("fx_is_null", [value]) => plain(value).map(|kind| Cel::Bool(kind == "null")),
+        _ => None,
+    }
 }
 
 // ---------------------------------------------------------------------------------------------- the rules
@@ -784,6 +830,64 @@ fn record(fields: Vec<(String, Value)>) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What is answered at once is what the rule would answer, for every kind of value.
+    #[test]
+    fn what_is_answered_at_once_is_what_the_rule_answers() {
+        let values: Vec<Value> = [
+            r#"{"b": {"z": 1, "a": [1, {"y": 2, "x": 3}]}, "a": 12.50, "id": 12345678901234567890, "t": "x", "n": null}"#,
+            r#"[{"b": 1, "a": 2}, "loose", null]"#,
+            "[]",
+            "{}",
+            "null",
+            "true",
+            "false",
+            "\"true\"",
+            "7.5",
+            "\"b\"",
+        ]
+        .iter()
+        .map(|json| Value::parse_json(json).unwrap_or(Value::Null))
+        .chain([Value::Time(chrono::DateTime::UNIX_EPOCH)])
+        .collect();
+        let rules: [(&str, Run); 6] = [
+            ("fx_field", field),
+            ("fx_list", list),
+            ("fx_true", truth),
+            ("fx_isrecord", |a| {
+                Ok(Value::Bool(matches!(arg(a, 0), Value::Record(_))))
+            }),
+            ("fx_istable", |a| {
+                Ok(Value::Bool(matches!(arg(a, 0), Value::List(_))))
+            }),
+            ("fx_is_null", |a| Ok(Value::Bool(arg(a, 0).is_null()))),
+        ];
+        let mut answered = 0;
+        for keep in [true, false] {
+            convert::in_order(keep, || {
+                for (name, rule) in rules {
+                    for first in &values {
+                        for second in &values {
+                            let given = [first.clone(), second.clone(), Value::text("otherwise")];
+                            let given = if name == "fx_field" {
+                                &given[..]
+                            } else {
+                                &given[..1]
+                            };
+                            let as_cel: Vec<cel::Value> = given.iter().map(convert::to_cel).collect();
+                            let Some(at_once) = at_once(name, &as_cel) else {
+                                continue;
+                            };
+                            answered += 1;
+                            let by_rule = rule(given).map(|v| convert::to_cel(&v));
+                            assert_eq!(Ok(at_once), by_rule, "{name} of {given:?}");
+                        }
+                    }
+                }
+            });
+        }
+        assert!(answered > 300, "only {answered} answered at once");
+    }
 
     /// A function whose CEL name another has already runs the other one: `join` once ran the joiner of `&`.
     #[test]

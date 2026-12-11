@@ -1,0 +1,61 @@
+format: 2
+name: Each morning, the top stories summarised by a model on this machine
+description: >-
+  Each day at 7:00, the ten top stories of Hacker News are read through its public API (no key needed), a model
+  running on your own machine picks the five headlines that matter most - one plain line each - and says in a sentence
+  what connects them, and the briefing is written as a Markdown file named by the day into your briefings folder. A
+  story that cannot be read is left out; the rest go on. The headlines go to Ollama on this machine, never to an
+  online model. Needs: OpenDuct started with --files-root briefings=<your folder> and --allow-private-network, which
+  lets every workflow reach this machine's own network; and an AI credential called local_model (Ollama, on this
+  machine) with a model such as nemotron-3.5-bolt:e4b.
+category: AI
+trigger:
+  # Change the time zone to your own.
+  schedule: { every: day, at: "07:00", timezone: America/Los_Angeles }
+# What a test runs on: a scheduled run.
+sample:
+  scheduled_at: "2026-12-10T15:00:00Z"
+steps:
+  - name: settings
+    set:
+      # Change this to your own: the model in Ollama that writes the briefing.
+      model: '{{ "nemotron-3.5-bolt:e4b" }}'
+  - name: top
+    http:
+      url: https://hacker-news.firebaseio.com/v0/topstories.json
+      # A test answers with this, sending nothing: the ids of the top stories, as the API gives them.
+      sample: [41000001, 41000002, 41000003]
+    retry: { attempts: 3, wait: 10s }
+  - name: ten
+    list: { items: "{{ steps.top.body }}", limit: 10 }
+  - name: stories
+    for_each:
+      items: "{{ steps.ten }}"
+      steps:
+        - name: story
+          http:
+            url: "https://hacker-news.firebaseio.com/v0/item/{{ item }}.json"
+            # A test answers with this: a story as the API gives it.
+            sample: { id: 41000001, type: story, title: A new release of a popular database engine, score: 412 }
+          retry: { attempts: 3, wait: 10s }
+          on_error: continue
+  - name: headlines
+    set:
+      list: "{{ ForAll(Filter(steps.stories As s, Not(IsMissing(s.story.body.title))) As s, s.story.body.title) }}"
+  # A morning with no story read writes nothing.
+  - where: "{{ Not(IsEmpty(steps.headlines.list)) }}"
+  - name: briefing
+    ai:
+      credential: local_model
+      model: "{{ steps.settings.model }}"
+      system: >-
+        You write a short morning briefing: the five headlines that matter most, each as one plain line starting with
+        '- ', then one sentence on what connects them. No hype, no emoji.
+      prompt: "{{ Concat(steps.headlines.list, Value, Char(10)) }}"
+      max_tokens: 1500
+  - name: save
+    storage:
+      action: write
+      root: briefings
+      path: "Morning briefing {{ Left(Text(Today()), 10) }}.md"
+      file: "{{ steps.briefing.text }}"

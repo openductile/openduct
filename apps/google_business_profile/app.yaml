@@ -1,15 +1,23 @@
 # Copyright 2026 Ductile AI, Inc
 # SPDX-License-Identifier: Apache-2.0
 # Google Business Profile: reviews and posts, through Google's My Business API v4, written by hand from its
-# reference pages, https://developers.google.com/my-business/reference/rest (fetched 2026-11-27; CC BY 4.0).
+# reference pages, https://developers.google.com/my-business/reference/rest (fetched 2026-11-27; CC BY 4.0); the
+# accounts, the locations' details and the profile's performance from the Business Profile APIs' discovery documents
+# (Account Management, Business Information and Performance v1, revision 20261206, fetched 2026-12-07).
 # Labels and descriptions are our own words.
 format: 2
 app: google_business_profile
 name: Google Business Profile
 category: social
-description: Reviews of a business on Google, and replies to them, and the posts on its profile.
+description: >-
+  Reviews of a business on Google and replies to them, the posts on its profile, its details (hours, phone, website),
+  and how often it was seen and chosen in Search and Maps.
 docs: https://developers.google.com/my-business/reference/rest
-hosts: [mybusiness.googleapis.com]
+hosts:
+  - mybusiness.googleapis.com
+  - mybusinessaccountmanagement.googleapis.com
+  - mybusinessbusinessinformation.googleapis.com
+  - businessprofileperformance.googleapis.com
 base_url: https://mybusiness.googleapis.com/v4
 sign_in:
   - id: google_business_profile
@@ -128,6 +136,96 @@ actions:
       - { name: post_id, label: "The post's id", required: true }
     result: "{'deleted': true}"
     output: { deleted: boolean }
+  list_accounts:
+    label: List my accounts
+    description: The Business Profile accounts the person signed in may manage, each with its id (accounts/<id>).
+    base_url: https://mybusinessaccountmanagement.googleapis.com/v1
+    method: GET
+    path: /accounts
+    query: { pageSize: "20" }
+    items: "has(value.accounts) ? value.accounts : []"
+    next: "has(value.nextPageToken) ? {'pageToken': value.nextPageToken} : null"
+    output: { name: text, accountName: text, type: text, role: text, verificationState: text, vettedState: text }
+  list_locations:
+    label: List locations
+    description: >-
+      An account's business locations, each with its id (locations/<id>), name, phone, address, website, categories,
+      opening hours, description and whether it is open.
+    base_url: https://mybusinessbusinessinformation.googleapis.com/v1
+    method: GET
+    path: "/accounts/{{ input.account_id }}/locations"
+    inputs:
+      - { name: account_id, label: "The account's id (a number)", required: true }
+    query:
+      readMask: &details name,title,phoneNumbers,categories,storefrontAddress,websiteUri,regularHours,specialHours,profile,openInfo,metadata
+      pageSize: "100"
+    items: "has(value.locations) ? value.locations : []"
+    next: "has(value.nextPageToken) ? {'pageToken': value.nextPageToken} : null"
+    output: &location { name: text, title: text, phoneNumbers: record, categories: record, storefrontAddress: record, websiteUri: text, regularHours: record, specialHours: record, profile: record, openInfo: record, metadata: record }
+  get_location:
+    label: Look up a location's details
+    description: >-
+      One location as its owner last set it: name, phone, address, website, categories, opening hours (and special
+      hours), its description, whether it is open, and its Maps address.
+    base_url: https://mybusinessbusinessinformation.googleapis.com/v1
+    method: GET
+    path: "/locations/{{ input.location_id }}"
+    inputs:
+      - { name: location_id, label: "The location's id (a number)", required: true }
+    query: { readMask: *details }
+    output: *location
+  get_daily_metrics:
+    label: Count a location's views and actions by day
+    description: >-
+      Day by day between two dates: how often the profile was seen in Search and Maps (on computers and phones), and
+      how many people called, opened the website, asked for directions, sent a message or booked from it. Google
+      leaves out a day with nothing to count.
+    base_url: https://businessprofileperformance.googleapis.com/v1
+    method: GET
+    path: "/locations/{{ input.location_id }}:fetchMultiDailyMetricsTimeSeries"
+    inputs:
+      - { name: location_id, label: "The location's id (a number)", required: true }
+      - { name: start_date, label: "From this day (2026-12-01)", required: true }
+      - { name: end_date, label: "To this day, itself counted (2026-12-07)", required: true }
+      - name: metrics
+        label: >-
+          What to count, a list (all of these when empty): BUSINESS_IMPRESSIONS_DESKTOP_MAPS,
+          BUSINESS_IMPRESSIONS_DESKTOP_SEARCH, BUSINESS_IMPRESSIONS_MOBILE_MAPS, BUSINESS_IMPRESSIONS_MOBILE_SEARCH,
+          CALL_CLICKS, WEBSITE_CLICKS, BUSINESS_DIRECTION_REQUESTS, BUSINESS_CONVERSATIONS, BUSINESS_BOOKINGS
+        kind: list
+    query:
+      dailyMetrics: >-
+        {{ If(Or(IsMissing(input.metrics), IsBlank(input.metrics)), ["BUSINESS_IMPRESSIONS_DESKTOP_MAPS", "BUSINESS_IMPRESSIONS_DESKTOP_SEARCH", "BUSINESS_IMPRESSIONS_MOBILE_MAPS", "BUSINESS_IMPRESSIONS_MOBILE_SEARCH", "CALL_CLICKS", "WEBSITE_CLICKS", "BUSINESS_DIRECTION_REQUESTS", "BUSINESS_CONVERSATIONS", "BUSINESS_BOOKINGS"], input.metrics) }}
+      dailyRange.startDate.year: '{{ Value(format_time(input.start_date, "%Y")) }}'
+      dailyRange.startDate.month: '{{ Value(format_time(input.start_date, "%m")) }}'
+      dailyRange.startDate.day: '{{ Value(format_time(input.start_date, "%d")) }}'
+      dailyRange.endDate.year: '{{ Value(format_time(input.end_date, "%Y")) }}'
+      dailyRange.endDate.month: '{{ Value(format_time(input.end_date, "%m")) }}'
+      dailyRange.endDate.day: '{{ Value(format_time(input.end_date, "%d")) }}'
+    result: "has(value.multiDailyMetricTimeSeries) ? value.multiDailyMetricTimeSeries : []"
+    output: { dailyMetricTimeSeries: list }
+  list_search_keywords:
+    label: List the searches that found a location
+    description: >-
+      The words people searched on Google that showed the profile, month by month, each with how many people used
+      them (or, when few did, that it was fewer than a number Google gives).
+    base_url: https://businessprofileperformance.googleapis.com/v1
+    method: GET
+    path: "/locations/{{ input.location_id }}/searchkeywords/impressions/monthly"
+    inputs:
+      - { name: location_id, label: "The location's id (a number)", required: true }
+      - { name: start_month, label: "From this month (2026-11)", required: true }
+      - { name: end_month, label: "To this month, itself counted (2026-12)", required: true }
+    query:
+      monthlyRange.startMonth.year: '{{ Value(format_time(input.start_month & "-01", "%Y")) }}'
+      monthlyRange.startMonth.month: '{{ Value(format_time(input.start_month & "-01", "%m")) }}'
+      monthlyRange.endMonth.year: '{{ Value(format_time(input.end_month & "-01", "%Y")) }}'
+      monthlyRange.endMonth.month: '{{ Value(format_time(input.end_month & "-01", "%m")) }}'
+      pageSize: "100"
+    items: "has(value.searchKeywordsCounts) ? value.searchKeywordsCounts : []"
+    next: "has(value.nextPageToken) ? {'pageToken': value.nextPageToken} : null"
+    max_pages: 10
+    output: { searchKeyword: text, insightsValue: record }
 triggers:
   new_review:
     label: A new review

@@ -94,6 +94,11 @@ impl Effects for Preview {
         self.live.model_calls_masked()
     }
 
+    /// The live run's price list and spend: a preview's caps are checked as a run's are.
+    fn ledger(&self) -> Option<&dyn crate::budget::Ledger> {
+        self.live.ledger()
+    }
+
     fn credential(&self, name: &str) -> Result<Credential, String> {
         let credential = self.live.credential(name)?;
         let secrets = credential_kind(&credential.kind).map_or(&[][..], |k| k.secrets);

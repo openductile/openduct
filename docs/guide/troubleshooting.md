@@ -79,7 +79,7 @@ another name.
 
 **`cannot reach 127.0.0.1:9092: Connection refused`**
 
-No broker is listening there. Check that `openduct serve` is running, and that `--bootstrap` (or the client's
+No broker is listening there. Check that `openduct serve` or `openduct start` is running, and that `--bootstrap` (or the client's
 `bootstrap.servers`) names the right host and port.
 
 **A client connects, then cannot reach the broker, or times out**
@@ -89,28 +89,37 @@ with an `--advertise` address that the client's machine can reach.
 
 **A client reports an unknown topic**
 
-Topics are not created on first use unless the broker runs with `--auto-create-topics`. Create the topic, or start
-the broker with that flag.
-
-**A producer using transactions is refused**
-
-OpenDuct does not support transactions yet. Remove `transactional.id` and keep `enable.idempotence=true`. Each
-message is still stored exactly once per send, however often the client retries.
-
-**Creating a topic with `cleanup.policy=compact` is refused**
-
-Compaction is not supported yet, and accepting it silently would lose data you expect kept. Use the default
-`delete` policy with a retention time.
+A Kafka client's first write or request for a topic creates it, unless the broker runs with
+`--auto-create-topics false` or with access rules (which turn it off). A fetch never creates a topic, and
+`openduct send` and `openduct read` do not either: create the topic with `openduct topic create`, or check its name.
 
 **A client's connection is closed as soon as it sends something**
 
-It used an API or version OpenDuct does not offer, usually an admin call such as describing configs or listing
-groups. Look for the failing call in the client's log, and check [the protocol reference](../protocol.md).
+It used an API or version OpenDuct does not offer, such as the KIP-848 consumer protocol
+([the protocol reference](../protocol.md)). Look for the failing call in the client's log.
 
 **A producer's connection is closed whenever it sends a large batch**
 
 The request is over `--max-request-mib` (100 MiB by default), so the broker closes the connection before reading
 it. Raise the limit, or make the client send smaller batches (`batch.size`, `max.request.size`).
+
+## The studio
+
+**The first visit asks for a setup token**
+
+A studio that can be reached from other machines makes its first account only with the setup token. OpenDuct wrote
+it to its output when it started, on the line that begins `Setup token:`, unless it was given one with
+`--studio-setup-token-file` ([the first account](../security.md#the-first-account)).
+
+**`this studio is not reached by that name`**
+
+The studio answers only the names it was started with: localhost, its own address, and each `--studio-host`. Start
+it with `--studio-host flows.example.com` for the name people use ([reference](reference.md)).
+
+**`a change is sent as application/json`, or `a change from another site`**
+
+A program's request that changes something must say `Content-Type: application/json`, and a browser's must come
+from the studio's own pages ([the API](../api.md)).
 
 ## Getting help
 

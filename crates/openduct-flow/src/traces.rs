@@ -301,6 +301,13 @@ fn step_span(
         if let Some(n) = of(["completion_tokens", "output_tokens"]) {
             attributes.push(int("gen_ai.usage.output_tokens", n));
         }
+        // Of the tokens in, what the service read from its cache and wrote to it.
+        if let Some(n) = usage.get("cache_read_tokens").and_then(number) {
+            attributes.push(int("gen_ai.usage.cache_read.input_tokens", n));
+        }
+        if let Some(n) = usage.get("cache_write_tokens").and_then(number) {
+            attributes.push(int("gen_ai.usage.cache_creation.input_tokens", n));
+        }
     }
     let status = match &step.error {
         Some(why) => json!({ "code": ERROR, "message": cut(why) }),
@@ -403,6 +410,10 @@ mod tests {
             ended,
             parent,
             masked: std::collections::BTreeMap::new(),
+            place: String::new(),
+            print: String::new(),
+            undo_of: None,
+            journaled: false,
         }
     }
 
@@ -460,7 +471,7 @@ mod tests {
         let mut ask = step("ask", "ai", 40, 1_000_090_000_000, Some(2));
         ask.result = Value::from_json(&json!({
             "text": "the customer's own words", "model": "a-model",
-            "usage": { "prompt_tokens": 12, "completion_tokens": 3 }
+            "usage": { "prompt_tokens": 12, "completion_tokens": 3, "cache_read_tokens": 8 }
         }));
         let mut call = step("call", "http", 20, 1_000_050_000_000, Some(2));
         call.result = Value::from_json(&json!({ "status": 503, "body": "a secret answer" }));
@@ -481,6 +492,7 @@ mod tests {
             ms: 120,
             trace: Some(trace.clone()),
             lineage: crate::lineage::Lineage::default(),
+            goal: None,
         };
         let resource = json!({ "attributes": [text("service.name", "openduct")] });
         let line = line_of(
@@ -552,6 +564,7 @@ mod tests {
         assert!(has(ask, text("gen_ai.request.model", "a-model")));
         assert!(has(ask, int("gen_ai.usage.input_tokens", 12)));
         assert!(has(ask, int("gen_ai.usage.output_tokens", 3)));
+        assert!(has(ask, int("gen_ai.usage.cache_read.input_tokens", 8)));
         // Every span is in the one trace - and none holds what a step was given or gave.
         assert!(spans.iter().all(|s| s["traceId"] == trace.id.as_str()));
         let all = line.to_string();

@@ -6,10 +6,10 @@ admin manages them: someone joining gets an account and their groups, a leaver i
 ## Signing in
 
 - **Sign in with Google (a Workspace admin)** (`google_workspace_admin`): an admin of the Workspace account signs in
-  at Google. The install registers its own app once: in the Google Cloud console, **APIs & Services**, enable the
-  **Admin SDK API**, then **Credentials → Create credentials → OAuth client ID** (a web application), with the
-  callback address shown under **Settings → App sign-ins** (`https://<your studio>/oauth/callback`); enter the
-  client id and secret there. The app asks for the Directory scopes of users, groups, group members,
+  at Google. Whoever adds the credential makes an OAuth client: in the Google Cloud console, **APIs & Services**,
+  enable the **Admin SDK API**, then **Credentials → Create credentials → OAuth client ID** (a web application), with
+  the callback address shown in the credential's form (`https://<your studio>/oauth/callback`); type the client id and
+  secret into the credential. The app asks for the Directory scopes of users, groups, group members,
   organisational units, users' security (to sign someone out) and the domains (read only).
 
 The actions act on the signed-in admin's own account (`my_customer`); an admin with fewer rights than a super admin

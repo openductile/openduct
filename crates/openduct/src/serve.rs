@@ -74,8 +74,18 @@ pub(crate) struct ServeArgs {
     /// Close a connection that sends nothing for this many seconds.
     #[arg(long, env = "OPENDUCT_IDLE_TIMEOUT_SECS", default_value_t = 600, value_parser = clap::value_parser!(u64).range(1..))]
     idle_timeout_secs: u64,
-    /// Create a topic when a client writes to or asks for one that does not exist.
-    #[arg(long, env = "OPENDUCT_AUTO_CREATE_TOPICS")]
+    /// Create a topic when a client writes to or asks for one that does not exist, with the partitions of a topic
+    /// created without a count, as Kafka clients expect. `false` turns it off: a topic then exists only once created. Always off
+    /// with access rules.
+    #[arg(
+        long,
+        env = "OPENDUCT_AUTO_CREATE_TOPICS",
+        default_value_t = true,
+        num_args = 0..=1,
+        default_missing_value = "true",
+        action = clap::ArgAction::Set,
+        value_parser = clap::builder::BoolishValueParser::new()
+    )]
     auto_create_topics: bool,
     /// Partitions of a topic created automatically or without a partition count.
     #[arg(long, env = "OPENDUCT_DEFAULT_PARTITIONS", default_value_t = 1, value_parser = clap::value_parser!(i32).range(1..=10_000))]
@@ -196,6 +206,7 @@ pub(crate) enum LogFormat {
 
 impl ServeArgs {
     /// Whether this is the first node (or the only one): what runs once in a cluster runs here.
+    #[cfg(feature = "studio")] // used by `openduct start` only
     pub(crate) fn first_node(&self) -> bool {
         self.node_id <= 1
     }
@@ -616,7 +627,30 @@ pub(crate) async fn stopped() {
 
 #[cfg(test)]
 mod tests {
-    use super::split_host_port;
+    use clap::Parser;
+
+    use super::{ServeArgs, split_host_port};
+
+    #[derive(Debug, Parser)]
+    struct Serve {
+        #[command(flatten)]
+        serve: ServeArgs,
+    }
+
+    fn auto_create(args: &[&str]) -> bool {
+        let all = std::iter::once("serve").chain(args.iter().copied());
+        Serve::try_parse_from(all).unwrap().serve.auto_create_topics
+    }
+
+    #[test]
+    fn topics_are_created_on_first_use_unless_turned_off() {
+        assert!(auto_create(&[]));
+        assert!(auto_create(&["--auto-create-topics"]));
+        assert!(auto_create(&["--auto-create-topics", "true"]));
+        assert!(!auto_create(&["--auto-create-topics", "false"]));
+        assert!(!auto_create(&["--auto-create-topics=off"]));
+        assert!(!auto_create(&["--auto-create-topics=0"]));
+    }
 
     #[test]
     fn advertised_addresses_are_host_and_port() {

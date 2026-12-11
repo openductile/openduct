@@ -11,16 +11,15 @@ sent to it from elsewhere (an order taken by phone, a lead won in the CRM).
   give the secret and the stream's **Measurement ID** (`G-...`). Say `eu` under region for a stream whose data is
   collected in the EU.
 
-## Registering this installation with Google (once, by its admin)
+## Your OAuth client at Google (made by whoever adds the credential)
 
 1. In the [Google Cloud console](https://console.cloud.google.com), make (or pick) a project and turn on the
    **Google Analytics Data API** and the **Google Analytics Admin API**.
 2. **APIs & Services → OAuth consent screen**: set it up (Internal, for your own Google Workspace; External
    otherwise), with the scope `https://www.googleapis.com/auth/analytics.readonly`.
 3. **APIs & Services → Credentials → Create credentials → OAuth client ID**: a **Web application**, with the
-   authorised redirect URI shown in OpenDuct under **Settings → App sign-ins** (`https://<your studio>/oauth/callback`).
-4. Copy its **Client ID** and **Client secret** into **Settings → App sign-ins → Google Analytics**. One OAuth client
-   serves every Google app of this installation: give it each app's scope, and the same ID and secret to each.
+   authorised redirect URI shown in the credential's form in OpenDuct (`https://<your studio>/oauth/callback`).
+4. Copy its **Client ID** and **Client secret**: the credential's form asks for them.
 
 The read-only Analytics scope is one Google checks before an External app may use it with anyone's account; for your
 own Workspace (Internal), it is used at once.

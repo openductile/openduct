@@ -298,6 +298,56 @@ impl Cron {
     }
 }
 
+/// The shortest time between two of the times `entries` name together, in seconds, on the clock face: the times of a
+/// day one after another, and a day's last to the next day's first when they run two days in a row. The times of day
+/// of every entry are taken together, whatever days each runs on, so it is never more than the real shortest. `None`
+/// when they name no time at all.
+pub(super) fn shortest_gap(entries: &[Cron]) -> Option<u64> {
+    const DAY: u32 = 86_400;
+    let mut times = vec![false; DAY as usize];
+    for c in entries.iter().filter(|c| c.ever()) {
+        for h in (0..24).filter(|h| has(c.hours, *h)) {
+            for m in (0..60).filter(|m| has(c.minutes, *m)) {
+                for s in (0..60).filter(|s| has(c.seconds, *s)) {
+                    if let Some(t) = times.get_mut((h * 3600 + m * 60 + s) as usize) {
+                        *t = true;
+                    }
+                }
+            }
+        }
+    }
+    let at: Vec<u32> = (0..DAY)
+        .filter(|t| times.get(*t as usize) == Some(&true))
+        .collect();
+    let (first, last) = (*at.first()?, *at.last()?);
+    let within = at.windows(2).filter_map(|w| Some(w.get(1)? - w.first()?)).min();
+    // A day's last time to the next day's first, when two days in a row can run; else at least a day more.
+    let days = if two_days_running(entries) { 1 } else { 2 };
+    let across = days * DAY - last + first;
+    Some(u64::from(within.map_or(across, |w| w.min(across))))
+}
+
+/// Whether some two days in a row are both days `entries` run on: looked for over a whole 400-year turn of the
+/// calendar, as [`Cron::ever`] does.
+fn two_days_running(entries: &[Cron]) -> bool {
+    let runs = |d: NaiveDate| entries.iter().any(|c| c.on(d));
+    let Some(mut day) = NaiveDate::from_ymd_opt(2000, 1, 1) else {
+        return true;
+    };
+    let mut before = runs(day);
+    for _ in 0..(400 * 366) {
+        let Some(next) = day.succ_opt() else {
+            return true;
+        };
+        let now = runs(next);
+        if before && now {
+            return true;
+        }
+        (day, before) = (next, now);
+    }
+    false
+}
+
 /// One field: `*`, a value, a range, a step, or a list of them.
 fn read(text: &str, field: &Field) -> Result<Read, String> {
     let name = field.name;

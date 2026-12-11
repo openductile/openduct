@@ -57,7 +57,7 @@ export function McpSettings(props: { workspace: string; onGo: (path: string) => 
                   </button>{" "}
                   <span className="hint">
                     {t.workflow_name}
-                    {t.taken_by ? ` - not offered: ${t.taken_by} has this name` : t.active ? "" : " - off: turn it on to offer it"}
+                    {t.taken_by ? ` - not offered: ${t.taken_by} has this name` : t.active ? "" : " - a draft: make it live to offer it"}
                   </span>
                 </li>
               ))}
@@ -83,7 +83,7 @@ export function McpSettings(props: { workspace: string; onGo: (path: string) => 
                   </span>
                   {server.manage && (
                     <button
-                      className="quiet"
+                      className="quiet danger-quiet"
                       onClick={() =>
                         api
                           .revokeMcpToken(t.id)

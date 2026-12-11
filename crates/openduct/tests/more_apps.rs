@@ -2,9 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! The ten apps added beside the first 26 (more apps), in a running studio: each is offered to the editor with
-//! its actions and how it signs in, those a person signs in to at the vendor wait for the install's registration,
-//! and a workflow runs one end to end - Supabase, against a stand-in project on this machine - with its credential
-//! sealed, each step's result recorded, and the requests as Supabase's Data API takes them.
+//! its actions and how it signs in, those a person signs in to at the vendor ask first for the client of the
+//! person's own app there, and a workflow runs one end to end - Supabase, against a stand-in project on this machine -
+//! with its credential sealed, each step's result recorded, and the requests as Supabase's Data API takes them.
 
 // A test file: a failed step should stop the test where it failed.
 #![allow(
@@ -190,18 +190,75 @@ fn the_new_apps_are_offered_and_one_runs_in_a_workflow_end_to_end() {
         .unwrap();
     assert_eq!(run["write"], true);
 
-    // Those a person signs in to at the vendor wait for the install's registration.
-    let oauth = call(&studio, &signed, "GET", "/api/oauth/apps", None);
-    assert_eq!(oauth.status, 200, "{}", oauth.body);
-    for id in ["google_docs", "youtube", "linkedin", "x", "github"] {
-        let row = oauth.body["apps"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|a| a["app"] == id)
-            .unwrap_or_else(|| panic!("{id} is not among the app sign-ins: {}", oauth.body));
-        assert_eq!(row["registered"], false, "{id}");
+    // Each sign-in is a kind of credential of its app's. Those a person signs in to at the vendor are connected, and
+    // ask first for the client of the person's own app there; the address that app lists is shown beside them.
+    let kinds = call(&studio, &signed, "GET", "/api/credential-kinds", None);
+    assert_eq!(kinds.status, 200, "{}", kinds.body);
+    let port = studio.rsplit(':').next().unwrap();
+    assert_eq!(
+        kinds.body["callback"],
+        format!("http://localhost:{port}/oauth/callback")
+    );
+    for (id, sign_ins) in ADDED {
+        let name = &apps.iter().find(|a| a["id"] == *id).unwrap()["name"];
+        for (sign_in, connect) in *sign_ins {
+            let kind = kinds.body["kinds"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|k| k["kind"] == *sign_in)
+                .unwrap_or_else(|| panic!("{sign_in} is not a kind of credential"));
+            assert_eq!(
+                (
+                    kind["app"].as_str(),
+                    kind["service"].clone(),
+                    kind["connect"].as_bool()
+                ),
+                (Some(*id), name.clone(), Some(*connect)),
+                "{sign_in}"
+            );
+            assert!(kind.get("registered").is_none(), "{kind}");
+            if !connect {
+                continue;
+            }
+            let fields = kind["fields"].as_array().unwrap();
+            let asked: Vec<(&str, bool)> = fields
+                .iter()
+                .map(|f| (f["name"].as_str().unwrap(), f["secret"].as_bool().unwrap()))
+                .collect();
+            assert_eq!(
+                asked[..2],
+                [("client_id", false), ("client_secret", true)],
+                "{sign_in}"
+            );
+        }
     }
+    // Connect without that client is refused, saying what is missing; with it, the person is sent to X with its id,
+    // and never its secret.
+    let start = |fields: Value| {
+        call(
+            &studio,
+            &signed,
+            "POST",
+            "/api/oauth/start",
+            Some(&json!({ "sign_in": "x", "name": "x", "fields": fields }).to_string()),
+        )
+    };
+    let refused = start(json!({}));
+    assert_eq!(refused.status, 422, "{}", refused.body);
+    assert!(
+        refused.body["error"].as_str().unwrap().starts_with("client_id:"),
+        "{}",
+        refused.body
+    );
+    let started = start(json!({ "client_id": "x-client", "client_secret": "x-secret" }));
+    assert_eq!(started.status, 200, "{}", started.body);
+    let url = started.body["url"].as_str().unwrap();
+    assert!(url.starts_with("https://x.com/i/oauth2/authorize?"), "{url}");
+    assert!(
+        url.contains("client_id=x-client") && !url.contains("x-secret"),
+        "{url}"
+    );
 
     // A Supabase credential: the project's address and a secret key, sealed and never shown back.
     let cred = call(

@@ -1,0 +1,79 @@
+format: 2
+name: Ask your own documents, answered by a model on this machine
+description: >-
+  A chat page where you ask about your own papers - a lease, an insurance policy, a warranty - and a model running on
+  your own machine answers in a sentence or two, naming the document the answer came from. Each question reads the
+  Word, PDF, text and Markdown files of your documents folder again, splits them into pieces and finds the pieces
+  nearest the question, so it suits a folder of a few documents, and nothing is kept between questions. The documents
+  go to Ollama on this machine, never to an online model. The chat has a password of its own. Needs: OpenDuct started
+  with --files-root documents=<your folder> and --allow-private-network, which lets every workflow reach this
+  machine's own network; an AI credential called local_model (Ollama, on this machine) with a model such as
+  nemotron-3.5-bolt:e4b; and one called local_embeddings (Ollama) whose model makes embeddings, such as
+  nomic-embed-text.
+category: AI
+trigger:
+  chat:
+    texts:
+      title: Ask your documents
+      welcome: Ask about your lease, your insurance or a warranty. The answer names the document it came from.
+      placeholder: When does my car insurance renew?
+    origins: []
+    # Set a password of your own: the chat reads your documents.
+    password: change-this-password
+    history: 10
+    limits: { message: 1000, per_session: 40, per_address: 120 }
+# What a test runs on: a message as this trigger gives it.
+sample:
+  message: When does my car insurance renew?
+  session: 3c2b1a09f8e7d6c5b4a3928170f6e5d4
+  history: []
+  person: {}
+steps:
+  - name: settings
+    set:
+      # Change this to your own: the model in Ollama that answers.
+      model: '{{ "nemotron-3.5-bolt:e4b" }}'
+  - name: files
+    storage: { action: list, root: documents, path: ".", pattern: "*.docx, *.pdf, *.txt, *.md" }
+  - name: read
+    for_each:
+      items: "{{ steps.files.files }}"
+      steps:
+        - name: file
+          storage: { action: read, root: documents, path: "{{ item.path }}" }
+        - name: text
+          extract_file: { file: "{{ steps.file }}" }
+        - name: doc
+          set:
+            text: "{{ steps.text.text }}"
+            source: "{{ item.name }}"
+  - name: pieces
+    split_text:
+      documents: "{{ ForAll(steps.read As r, r.doc) }}"
+      size: 600
+  - name: keep
+    vector_store:
+      action: add
+      store: memory
+      collection: my_documents
+      embed_with: local_embeddings
+      pieces: "{{ steps.pieces.pieces }}"
+  - name: answer
+    ask_documents:
+      store: memory
+      collection: my_documents
+      embed_with: local_embeddings
+      answer_with: local_model
+      model: "{{ steps.settings.model }}"
+      question: "{{ value.message }}"
+      top_k: 3
+      max_tokens: 300
+      instructions: Answer in one or two short sentences, in plain words, and name the document.
+  # The answer without its [1] [2] [3] marks, then the documents it cited.
+  - name: reply
+    respond:
+      body:
+        text: >-
+          {{ Trim(Substitute(Substitute(Substitute(steps.answer.text, " [1]", ""), " [2]", ""), " [3]", "")) & Char(10)
+          & "From: " & Concat(Distinct(ForAll(Filter(steps.answer.sources As s, s.cited) As s,
+          Substitute(s.source, ".docx", ""))), Value, ", ") }}

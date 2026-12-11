@@ -1,0 +1,234 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# openFDA, written by hand from openFDA's own documentation (https://open.fda.gov/apis/, read 2026-12-06): the
+# device 510(k), PMA, recall and registration-and-listing endpoints, query syntax, paging, authentication and terms.
+# Field names were checked against the live API on that day.
+format: 2
+app: openfda
+name: openFDA
+category: data
+description: The US Food and Drug Administration's open data on medical devices - 510(k) clearances, premarket approvals, recalls, registered establishments.
+docs: "https://open.fda.gov/apis/"
+hosts: [api.fda.gov]
+base_url: "https://api.fda.gov"
+sign_in:
+  - id: openfda
+    label: "No key (1,000 requests a day for the address), or a free API key (120,000 a day)"
+    fields:
+      - { name: api_key, label: "The API key open.fda.gov sends by e-mail (none: the address's daily allowance)", secret: true, optional: true }
+    query: { api_key: "{{ credential.api_key }}" }
+# A refusal is {error: {code, message}}; a search that matches nothing is refused too (404, "No matches found!"):
+# the lists read that one as no records (none_found). A wrong address answers 404 with a page of HTML, and stays a
+# refusal.
+error: "type(value) == map && has(value.error) ? value.error.message : null"
+default_action: list_510k
+actions:
+  list_510k:
+    label: "Search 510(k) clearances"
+    description: >-
+      Medical devices cleared for sale through a 510(k), the newest decision first: the device, the applicant with its
+      address, the decision and its dates, the product code and review panel. By decision date, panel, product code,
+      applicant, country or state; up to 1,000 a page, five pages. A search that matches nothing gives no records.
+    method: GET
+    path: /device/510k.json
+    inputs:
+      - { name: decided_since, label: "Decided on or after this day (2026-12-01)" }
+      - { name: decided_until, label: "Decided on or before this day" }
+      - { name: committee, label: "Review panel's two letters (CV cardiovascular, OR orthopedic, RA radiology, ...)" }
+      - { name: product_code, label: "The device's three-letter product code" }
+      - { name: applicant, label: "Words of the applicant's name" }
+      - { name: country, label: "The applicant's country, two letters (US)" }
+      - { name: state, label: "The applicant's state, two letters (MN)" }
+      - { name: search, label: "More conditions, in openFDA's search words (device_name:catheter)" }
+      - { name: limit, label: "How many a page (100 by default, up to 1,000)", kind: number }
+    query:
+      search: >-
+        {{ join(filter([
+        If(And(IsBlank(input.decided_since), IsBlank(input.decided_until)), "", "decision_date:[" & If(IsBlank(input.decided_since), "1976-01-01", input.decided_since) & " TO " & If(IsBlank(input.decided_until), "2999-12-31", input.decided_until) & "]"),
+        If(IsBlank(input.committee), "", "advisory_committee:" & input.committee),
+        If(IsBlank(input.product_code), "", "product_code:" & input.product_code),
+        If(IsBlank(input.applicant), "", "applicant:" & Char(34) & input.applicant & Char(34)),
+        If(IsBlank(input.country), "", "country_code:" & input.country),
+        If(IsBlank(input.state), "", "state:" & input.state),
+        If(IsBlank(input.search), "", "(" & input.search & ")")
+        ], c -> Len(c) > 0), " AND ") }}
+      sort: "decision_date:desc"
+      limit: "{{ If(IsBlank(input.limit), 100, Min(input.limit, 1000)) }}"
+    items: value.results
+    next: &next_skip "value.meta.results.skip + size(value.results) < value.meta.results.total && value.meta.results.skip + size(value.results) <= 25000 ? {'skip': string(value.meta.results.skip + size(value.results))} : null"
+    none_found: &none_found { status: 404, when: "type(value) == map && has(value.error) && value.error.message == 'No matches found!'" }
+    max_pages: 5
+    output: &clearance
+      k_number: text
+      device_name: text
+      applicant: text
+      contact: text
+      address_1: text
+      address_2: text
+      city: text
+      state: text
+      zip_code: text
+      country_code: text
+      decision_date: text
+      date_received: text
+      decision_code: text
+      decision_description: text
+      clearance_type: text
+      product_code: text
+      advisory_committee: text
+      advisory_committee_description: text
+      statement_or_summary: text
+      third_party_flag: text
+      expedited_review_flag: text
+      openfda: record
+  get_510k:
+    label: "Get a 510(k) clearance"
+    description: "One clearance by its K number: the device, the applicant, the decision and its dates. A number openFDA does not have fails the step."
+    method: GET
+    path: /device/510k.json
+    inputs:
+      - { name: k_number, label: "The K number, such as K263868", required: true }
+    query:
+      search: '{{ "k_number:" & Char(34) & input.k_number & Char(34) }}'
+      limit: "1"
+    result: value.results[0]
+    output: *clearance
+  list_pma:
+    label: "Search premarket approvals (PMA)"
+    description: >-
+      Decisions on premarket approval applications and their supplements for high-risk devices, the newest first: the
+      trade name, the applicant, the decision and its date. A search that matches nothing gives no records.
+    method: GET
+    path: /device/pma.json
+    inputs:
+      - { name: decided_since, label: "Decided on or after this day (2026-12-01)" }
+      - { name: decided_until, label: "Decided on or before this day" }
+      - { name: committee, label: "Review panel's two letters (CV, OR, RA, ...)" }
+      - { name: product_code, label: "The device's three-letter product code" }
+      - { name: applicant, label: "Words of the applicant's name" }
+      - { name: search, label: "More conditions, in openFDA's search words" }
+      - { name: limit, label: "How many a page (100 by default, up to 1,000)", kind: number }
+    query:
+      search: >-
+        {{ join(filter([
+        If(And(IsBlank(input.decided_since), IsBlank(input.decided_until)), "", "decision_date:[" & If(IsBlank(input.decided_since), "1976-01-01", input.decided_since) & " TO " & If(IsBlank(input.decided_until), "2999-12-31", input.decided_until) & "]"),
+        If(IsBlank(input.committee), "", "advisory_committee:" & input.committee),
+        If(IsBlank(input.product_code), "", "product_code:" & input.product_code),
+        If(IsBlank(input.applicant), "", "applicant:" & Char(34) & input.applicant & Char(34)),
+        If(IsBlank(input.search), "", "(" & input.search & ")")
+        ], c -> Len(c) > 0), " AND ") }}
+      sort: "decision_date:desc"
+      limit: "{{ If(IsBlank(input.limit), 100, Min(input.limit, 1000)) }}"
+    items: value.results
+    next: *next_skip
+    none_found: *none_found
+    max_pages: 5
+    output:
+      pma_number: text
+      supplement_number: text
+      trade_name: text
+      generic_name: text
+      applicant: text
+      street_1: text
+      city: text
+      state: text
+      zip: text
+      decision_date: text
+      date_received: text
+      decision_code: text
+      supplement_type: text
+      supplement_reason: text
+      product_code: text
+      advisory_committee: text
+      advisory_committee_description: text
+      ao_statement: text
+      openfda: record
+  list_device_recalls:
+    label: "Search device recalls"
+    description: >-
+      Medical device recalls, the newest posted first: the product, the recalling firm with its address, the reason,
+      the status, and the 510(k) or PMA numbers it was cleared under. A search that matches nothing gives no records.
+    method: GET
+    path: /device/recall.json
+    inputs:
+      - { name: posted_since, label: "Posted on or after this day (2026-12-01)" }
+      - { name: posted_until, label: "Posted on or before this day" }
+      - { name: firm, label: "Words of the recalling firm's name" }
+      - { name: product_code, label: "The device's three-letter product code" }
+      - { name: state, label: "The firm's state, two letters" }
+      - { name: search, label: "More conditions, in openFDA's search words (root_cause_description:software)" }
+      - { name: limit, label: "How many a page (100 by default, up to 1,000)", kind: number }
+    query:
+      search: >-
+        {{ join(filter([
+        If(And(IsBlank(input.posted_since), IsBlank(input.posted_until)), "", "event_date_posted:[" & If(IsBlank(input.posted_since), "1976-01-01", input.posted_since) & " TO " & If(IsBlank(input.posted_until), "2999-12-31", input.posted_until) & "]"),
+        If(IsBlank(input.firm), "", "recalling_firm:" & Char(34) & input.firm & Char(34)),
+        If(IsBlank(input.product_code), "", "product_code:" & input.product_code),
+        If(IsBlank(input.state), "", "state:" & input.state),
+        If(IsBlank(input.search), "", "(" & input.search & ")")
+        ], c -> Len(c) > 0), " AND ") }}
+      sort: "event_date_posted:desc"
+      limit: "{{ If(IsBlank(input.limit), 100, Min(input.limit, 1000)) }}"
+    items: value.results
+    next: *next_skip
+    none_found: *none_found
+    max_pages: 5
+    output:
+      product_res_number: text
+      res_event_number: text
+      cfres_id: text
+      recalling_firm: text
+      address_1: text
+      city: text
+      state: text
+      postal_code: text
+      product_description: text
+      product_code: text
+      reason_for_recall: text
+      root_cause_description: text
+      recall_status: text
+      event_date_initiated: text
+      event_date_posted: text
+      k_numbers: list
+      pma_numbers: list
+      code_info: text
+      action: text
+      distribution_pattern: text
+      product_quantity: text
+      openfda: record
+  list_device_establishments:
+    label: "Search registered device establishments"
+    description: >-
+      Establishments registered with FDA to make, import or develop medical devices, each with the devices it lists:
+      name, address, what it does there, its owner or operator. By state, country, name or product code. A search that
+      matches nothing gives no records.
+    method: GET
+    path: /device/registrationlisting.json
+    inputs:
+      - { name: state, label: "The establishment's state, two letters (MN)" }
+      - { name: country, label: "The establishment's country, two letters (US)" }
+      - { name: name, label: "Words of the establishment's name" }
+      - { name: product_code, label: "A listed device's three-letter product code" }
+      - { name: search, label: "More conditions, in openFDA's search words" }
+      - { name: limit, label: "How many a page (100 by default, up to 1,000)", kind: number }
+    query:
+      search: >-
+        {{ join(filter([
+        If(IsBlank(input.state), "", "registration.state_code:" & input.state),
+        If(IsBlank(input.country), "", "registration.iso_country_code:" & input.country),
+        If(IsBlank(input.name), "", "registration.name:" & Char(34) & input.name & Char(34)),
+        If(IsBlank(input.product_code), "", "products.product_code:" & input.product_code),
+        If(IsBlank(input.search), "", "(" & input.search & ")")
+        ], c -> Len(c) > 0), " AND ") }}
+      limit: "{{ If(IsBlank(input.limit), 100, Min(input.limit, 1000)) }}"
+    items: value.results
+    next: *next_skip
+    none_found: *none_found
+    max_pages: 5
+    output:
+      registration: record
+      establishment_type: list
+      proprietary_name: list
+      products: list
+      k_number: text
+      pma_number: text

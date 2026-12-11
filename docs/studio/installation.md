@@ -16,6 +16,10 @@ one: they are read from the installation, on request.
 | `GET /api/installation/usage` | Counts of runs, AI tokens and bytes, for each day and each workspace |
 | `GET /api/installation/activity` | Runs going now, when the last one ran, and what is kept to run |
 
+Two more requests are the whole installation's, but take its admin or an Admin API token the admin made, not the
+installation's token: `GET`/`PUT /api/installation/keeping` ([keep nothing](keep-nothing.md)) and
+`GET`/`PUT /api/installation/prices` ([what models cost](cost.md)).
+
 ## Who may use it
 
 - **A program, with the installation's token.** Start OpenDuct with `--installation-token-file <file>` (or
@@ -82,7 +86,9 @@ every node holds runs within a few seconds.
 
 - **Runs**, by how they ended: `done` (ran through), `failed`, `skipped` (stopped at a condition) and `held` (a
   scheduled time not run because runs were held). A run that waits for a form or an approval is counted once, when
-  it ends.
+  it ends. Its history holds a record for each time it stopped and one for its end; each record's `usage` is what
+  the whole run had used by then, so the last is the run's total, and `usage_before` beside it is what the records
+  before had said already - which is how the counts here add nothing twice.
 - **AI**: the calls AI steps and agents made, and the tokens the model said it read (`tokens_in`) and wrote
   (`tokens_out`).
 - **Bytes**: what came in (what started each run, and the answers its HTTP, app and AI steps were given) and what
@@ -130,6 +136,7 @@ nothing and counts nothing twice. In a cluster one node adds them up and every n
 - `kept`: what is kept and not yet taken up by the workflows that are on: deliveries, form answers, chat messages,
   the Run button's runs. While runs are held, this is what will run when they are released.
 - `held`: whether new runs are held.
+- `trouble`: why `kept` could not be counted (then `kept` is null), else null.
 
 ```json
 {

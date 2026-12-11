@@ -2,21 +2,22 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! A run's steps that wait (see [`crate::waits`]): a workflow's own run stops at one, a test run or a preview stands
-//! in with a sample answer, and a run that cannot wait (one another workflow runs) fails there, saying why. A run
-//! going on from where it waited takes its steps' results from before, up to the step that waited - each checked to
-//! be the step the run had reached - and then runs on with the answer.
+//! in with a sample answer, and a run that cannot wait fails there, saying why. A run going on from where it waited
+//! takes its steps' results from before, up to the step that waited (see [`super::replay`]), and then runs on with
+//! the answer.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::time::Instant;
 
 use openduct_expr::{Env, Record, Value};
 use serde_json::{Value as Json, json};
 
-use super::kind_name::kind_name;
-use super::{Flow, Run, StepRecord, millis};
+use super::replay::Journal;
+use super::{Flow, Run, millis};
 use crate::forms::MAX_TIMEOUT;
-use crate::model::{Kind, Step, Workflow};
-use crate::waits::{Pause, PauseOn, Waiting, pauses};
+use crate::model::{Step, Workflow};
+use crate::waits::{Pause, PauseOn, Waiting};
 
 /// What a run's steps that wait do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -29,74 +30,46 @@ pub(crate) enum Mode {
     Refuse,
 }
 
-/// A step's record from before the wait, as it was kept.
-#[derive(Debug, Clone)]
-pub(crate) struct Kept {
-    name: String,
-    kind: String,
-    attempts: u32,
-    ms: u64,
-    result: Value,
-    error: Option<String>,
-    logs: Vec<String>,
-}
-
-impl Kept {
-    pub(crate) fn from_json(json: &Json) -> Option<Self> {
-        Some(Self {
-            name: json.get("name")?.as_str()?.to_owned(),
-            kind: json.get("kind")?.as_str()?.to_owned(),
-            attempts: json
-                .get("attempts")
-                .and_then(Json::as_u64)
-                .and_then(|n| u32::try_from(n).ok())
-                .unwrap_or(1),
-            ms: json.get("ms").and_then(Json::as_u64).unwrap_or(0),
-            result: Value::from_json(json.get("result").unwrap_or(&Json::Null)),
-            error: json.get("error").and_then(Json::as_str).map(str::to_owned),
-            logs: json
-                .get("logs")
-                .and_then(Json::as_array)
-                .map(|l| l.iter().filter_map(|x| x.as_str().map(str::to_owned)).collect())
-                .unwrap_or_default(),
-        })
-    }
-}
-
-/// A step's record as a run that waits keeps it.
-pub(crate) fn kept_json(s: &StepRecord) -> Json {
-    let mut step = json!({
-        "name": s.name, "kind": s.kind, "attempts": s.attempts, "ms": s.ms,
-        "result": serde_json::from_str::<Json>(&s.result.to_json()).unwrap_or(Json::Null),
-        "error": s.error,
-    });
-    if let (false, Some(fields)) = (s.logs.is_empty(), step.as_object_mut()) {
-        fields.insert("logs".to_owned(), json!(s.logs));
-    }
-    step
-}
-
 /// The answer a run went on with: its step's result, how long it waited - or why the step fails instead.
 #[derive(Debug, Clone)]
 pub(crate) struct Answer {
     pub(crate) step: String,
+    /// An answer for a step inside a workflow `step` ran: the steps down to it ([`Waiting::within`]).
+    pub(crate) within: Vec<String>,
     pub(crate) result: Value,
     pub(crate) waited_ms: u64,
     pub(crate) failed: Option<String>,
+    /// An agent that waited for a person's approval: where its turns stood ([`crate::agent::park`]).
+    pub(crate) agent: Option<Json>,
 }
 
 /// What a part of a run starts with.
 #[derive(Debug)]
 pub(crate) struct Segment {
-    journal: VecDeque<Kept>,
-    answer: Option<Answer>,
+    /// The steps it kept from before (see [`super::replay`]).
+    pub(super) journal: Journal,
+    /// Taken once, by the step it is for: a step that waits, or an agent going on from its wait.
+    answer: std::sync::Mutex<Option<Answer>>,
     /// `links.<step>`: each step that waits's address.
     pub(super) links: Record,
     tokens: BTreeMap<String, String>,
     mode: Mode,
+    /// Where it writes its journal as it goes: a workflow's own run, run by its runner ([`crate::journal`]).
+    pub(super) progress: Option<Arc<crate::journal::Progress>>,
+    /// What the keys its requests carry are made from: the run's id - the first run's, for a run run again. None
+    /// for a test run or a preview, whose requests are not sent.
+    pub(super) key_base: Option<String>,
+    /// Where in the run it is: empty for a run's own steps, the step's place for a workflow another one ran.
+    pub(super) place: String,
 }
 
 impl Segment {
+    /// The results of the steps taken before the run waited, or before it was cut short, as they were: what their
+    /// model calls cost is counted again in the run's spend ([`crate::budget`]).
+    pub(crate) fn earlier(&self) -> Vec<&Value> {
+        self.journal.iter().map(|k| &k.result).collect()
+    }
+
     /// A run that is not a workflow's own: a test run or a preview stands in for every wait (it has no place to keep
     /// one); a run with somewhere to keep waits that is not its workflow's own (one run by another) cannot wait.
     pub(crate) fn plain(workflow: &Workflow, effects: &dyn super::Effects) -> Self {
@@ -105,7 +78,7 @@ impl Segment {
         } else {
             Mode::StandIn
         };
-        let links = pauses(&workflow.steps)
+        let links = crate::waits::waiting_steps(workflow)
             .into_iter()
             .map(|s| {
                 (
@@ -118,11 +91,14 @@ impl Segment {
             })
             .collect();
         Self {
-            journal: VecDeque::new(),
-            answer: None,
+            journal: Journal::default(),
+            answer: std::sync::Mutex::new(None),
             links,
             tokens: BTreeMap::new(),
             mode,
+            progress: None,
+            key_base: None,
+            place: String::new(),
         }
     }
 
@@ -131,26 +107,93 @@ impl Segment {
     pub(crate) fn live(
         tokens: BTreeMap<String, String>,
         address: impl Fn(&str) -> String,
-        journal: &[Json],
+        journal: Journal,
         answer: Option<Answer>,
-    ) -> Result<Self, String> {
-        let journal = journal
-            .iter()
-            .map(|j| {
-                Kept::from_json(j)
-                    .ok_or_else(|| "a run that waited kept a step that does not read".to_owned())
-            })
-            .collect::<Result<_, _>>()?;
-        Ok(Self {
+    ) -> Self {
+        Self {
             journal,
-            answer,
+            answer: std::sync::Mutex::new(answer),
             links: tokens
                 .iter()
                 .map(|(step, token)| (step.clone(), Value::text(address(token))))
                 .collect(),
             tokens,
             mode: Mode::Pause,
-        })
+            progress: None,
+            key_base: None,
+            place: String::new(),
+        }
+    }
+
+    /// A branch of this part of a run that goes at `place`, at the same time as others: starting with `journal`,
+    /// writing to the same journal, with the same keys and addresses. Its steps cannot stop the run to wait.
+    pub(super) fn branch(&self, journal: Journal, place: String) -> Self {
+        Self {
+            journal,
+            answer: std::sync::Mutex::new(None),
+            links: self.links.clone(),
+            tokens: self.tokens.clone(),
+            mode: match self.mode {
+                Mode::Pause => Mode::Refuse,
+                other => other,
+            },
+            progress: self.progress.clone(),
+            key_base: self.key_base.clone(),
+            place,
+        }
+    }
+
+    /// The part of a workflow another one runs, for that one's step `name` (none for an agent's tool), starting with `journal`, going on with
+    /// `answer`. Where that run may stop to wait, and that step has an address, the workflow's steps that wait stop
+    /// it there, all at that one address (a run waits for one thing at a time); elsewhere, as for a run that is not a
+    /// workflow's own ([`Segment::plain`]).
+    pub(super) fn inside(
+        &self,
+        name: Option<&str>,
+        inner: &Workflow,
+        effects: &dyn super::Effects,
+        journal: Journal,
+        answer: Option<Answer>,
+    ) -> Self {
+        let token = name.and_then(|n| Some((n, self.tokens.get(n)?)));
+        let mut segment = match (self.mode, token) {
+            (Mode::Pause, Some((name, token))) => {
+                let link = self.links.get(name).cloned().unwrap_or(Value::Null);
+                let steps = crate::waits::waiting_within(&inner.steps);
+                Self {
+                    journal: Journal::default(),
+                    answer: std::sync::Mutex::new(answer),
+                    links: steps.iter().map(|s| (s.name.clone(), link.clone())).collect(),
+                    tokens: steps.iter().map(|s| (s.name.clone(), token.clone())).collect(),
+                    mode: Mode::Pause,
+                    progress: None,
+                    key_base: None,
+                    place: String::new(),
+                }
+            }
+            _ => Self::plain(inner, effects),
+        };
+        segment.journal = journal;
+        segment.progress.clone_from(&self.progress);
+        segment.key_base.clone_from(&self.key_base);
+        segment
+    }
+
+    /// The same, starting with the steps it kept from before (a run cut short, a run run again).
+    pub(crate) fn with_journal(mut self, journal: Journal) -> Self {
+        self.journal = journal;
+        self
+    }
+
+    /// The same, writing its journal as it goes, its requests' keys made from `key_base`.
+    pub(crate) fn writing(
+        mut self,
+        progress: Option<Arc<crate::journal::Progress>>,
+        key_base: String,
+    ) -> Self {
+        self.progress = progress;
+        self.key_base = Some(key_base);
+        self
     }
 }
 
@@ -185,89 +228,29 @@ fn ms(d: std::time::Duration) -> i64 {
     i64::try_from(d.as_millis()).unwrap_or(i64::MAX)
 }
 
+impl Segment {
+    /// The answer this part of the run goes on with, when it is the step's: taken, so it is used once.
+    pub(crate) fn take_answer(&self, step: &str) -> Option<Answer> {
+        let mut answer = self.answer.lock().ok()?;
+        answer
+            .as_ref()
+            .is_some_and(|a| a.step == step)
+            .then(|| answer.take())
+            .flatten()
+    }
+
+    /// What its steps that wait do.
+    pub(crate) fn mode(&self) -> Mode {
+        self.mode
+    }
+
+    /// The token of a step's one-time address, in a workflow's own run.
+    pub(crate) fn token(&self, step: &str) -> Option<String> {
+        self.tokens.get(step).cloned()
+    }
+}
+
 impl Run<'_> {
-    /// A step of a run going on from where it waited: taken from before, as it was (`None`: it is run).
-    pub(super) async fn replayed(
-        &mut self,
-        step: &Step,
-        scope: &[(String, Value)],
-    ) -> Result<Option<Flow>, (String, String)> {
-        // A loop's own record comes after its steps': the loop runs, its steps taken from before.
-        if matches!(step.kind, Kind::ForEach { .. }) {
-            return Ok(None);
-        }
-        let Some(front) = self.segment.journal.front() else {
-            return Ok(None);
-        };
-        let kind = kind_name(&step.kind);
-        if front.name != step.name || front.kind != kind {
-            return Err((
-                step.name.clone(),
-                format!(
-                    "the workflow changed while this run waited: the run had reached {} ({}), not {} ({kind}) - run \
-                     it again",
-                    front.name, front.kind, step.name
-                ),
-            ));
-        }
-        let Some(kept) = self.segment.journal.pop_front() else {
-            return Ok(None);
-        };
-        self.steps.insert(kept.name.clone(), kept.result.clone());
-        let branch = |v: &Value, field: &str| match v {
-            Value::Record(r) => r.get(field).map(crate::template::as_text).unwrap_or_default(),
-            _ => String::new(),
-        };
-        let flow = match &step.kind {
-            Kind::Where(_) if matches!(kept.result, Value::Bool(false)) => Flow::Skip(step.name.clone()),
-            Kind::Stop { .. } => Flow::End,
-            _ => Flow::Next,
-        };
-        let taken: Option<&[Step]> = match &step.kind {
-            Kind::If { then, otherwise, .. } => Some(if branch(&kept.result, "branch") == "then" {
-                then
-            } else {
-                otherwise
-            }),
-            Kind::Switch { cases, otherwise } => {
-                let label = branch(&kept.result, "case");
-                Some(
-                    cases
-                        .iter()
-                        .find(|c| c.label == label)
-                        .map_or(otherwise.as_slice(), |c| &c.steps),
-                )
-            }
-            _ => None,
-        };
-        self.records.push(StepRecord {
-            name: kept.name,
-            kind,
-            attempts: kept.attempts,
-            ms: kept.ms,
-            result: kept.result,
-            error: kept.error,
-            logs: kept.logs,
-            test: None, // test runs: a run that waits is no test run
-            ended: 0,   // traces: its time was in the part of the run before the wait
-            parent: None,
-            masked: std::collections::BTreeMap::new(), // counted in the part of the run before the wait
-        });
-        match taken {
-            Some(steps) => self.steps_of(steps, scope).await.map(Some),
-            None => Ok(Some(flow)),
-        }
-    }
-
-    /// A loop's own record from before the wait: the loop makes it again, so it is not kept twice.
-    pub(super) fn passed(&mut self, step: &Step) {
-        if matches!(step.kind, Kind::ForEach { .. })
-            && self.segment.journal.front().is_some_and(|k| k.name == step.name)
-        {
-            self.segment.journal.pop_front();
-        }
-    }
-
     /// A step that waits.
     pub(super) async fn pause(
         &mut self,
@@ -277,9 +260,7 @@ impl Run<'_> {
     ) -> Result<Flow, (String, String)> {
         let fail = |why: String| (step.name.clone(), why);
         // The answer this part of the run goes on with.
-        if self.segment.answer.as_ref().is_some_and(|a| a.step == step.name)
-            && let Some(answer) = self.segment.answer.take()
-        {
+        if let Some(answer) = self.segment.take_answer(&step.name) {
             if let Some(error) = answer.failed {
                 let result = Value::from_json(&json!({ "error": error, "timed_out": true }));
                 self.record(step, 1, answer.waited_ms, result, Some(error.clone()));
@@ -332,7 +313,10 @@ impl Run<'_> {
         }
         if self.segment.mode == Mode::Refuse {
             return Err(fail(
-                "this run cannot wait for an answer: a workflow run by another one does not wait".to_owned(),
+                "this run cannot wait for an answer: a workflow run by another one waits only where that one may - not \
+                 in steps that go at the same time, nor as an agent's tool, nor under a workflow started by a topic or \
+                 by failures"
+                    .to_owned(),
             ));
         }
         // send and wait in a messenger: the question sent, with its page's address, before the run waits.
@@ -398,6 +382,8 @@ impl Run<'_> {
                     on_timeout: pause.on_timeout,
                     since: now,
                     sent,
+                    agent: None,
+                    within: Vec::new(),
                 })))
             }
         }
@@ -432,16 +418,19 @@ mod tests {
     fn answer() -> Option<Answer> {
         Some(Answer {
             step: "ok".to_owned(),
+            within: Vec::new(),
             result: Value::from_json(&json!({ "approved": true })),
             waited_ms: 9,
             failed: None,
+            agent: None,
         })
     }
 
     async fn go_on(journal: &[Json]) -> crate::run::RunRecord {
         let workflow = Workflow::parse(ASK).unwrap();
         let tokens: BTreeMap<String, String> = [("ok".to_owned(), "t".repeat(22))].into();
-        let segment = Segment::live(tokens, |t| format!("http://x/waits/{t}"), journal, answer()).unwrap();
+        let journal = Journal::of(journal, true, None).unwrap();
+        let segment = Segment::live(tokens, |t| format!("http://x/waits/{t}"), journal, answer());
         // The value would take the other branch now: the run takes the one it took.
         let event = Event {
             value: Value::from_json(&json!({ "total": 500 })),
@@ -491,27 +480,40 @@ mod tests {
     }
 
     #[test]
-    fn a_kept_step_reads_back_as_it_was_kept() {
-        let record = StepRecord {
-            name: "a".to_owned(),
-            kind: "set",
-            attempts: 2,
-            ms: 7,
-            result: Value::from_json(&json!({ "x": 1 })),
-            error: None,
-            logs: vec!["hi".to_owned()],
-            test: None, // test runs
-            ended: 0,
-            parent: None,
-            masked: std::collections::BTreeMap::new(),
-        };
-        let kept = Kept::from_json(&kept_json(&record)).unwrap();
-        assert_eq!(
-            (kept.name.as_str(), kept.kind.as_str(), kept.attempts, kept.ms),
-            ("a", "set", 2, 7)
+    fn a_workflow_run_by_another_waits_at_that_ones_step_where_it_may_wait() {
+        let inner = Workflow::parse(
+            "name: ask\ntrigger: manual\nsteps:\n  - name: tell\n    set: { a: '1' }\n  - name: ok\n    \
+             approval: { title: Ok? }\n  - name: deeper\n    run_workflow: { workflow: more }\n",
+        )
+        .unwrap();
+        let tokens: BTreeMap<String, String> = [("call".to_owned(), "t".repeat(22))].into();
+        let outer = Segment::live(
+            tokens,
+            |t| format!("http://x/waits/{t}"),
+            Journal::default(),
+            None,
         );
-        assert_eq!(kept.result.to_json(), record.result.to_json());
-        assert_eq!(kept.logs, ["hi"]);
-        assert!(Kept::from_json(&json!({ "kind": "set" })).is_none());
+        let inside = outer.inside(Some("call"), &inner, &DryRun::default(), Journal::default(), None);
+        assert_eq!(inside.mode, Mode::Pause);
+        let at: Vec<(&str, String)> = inside
+            .links
+            .iter()
+            .map(|(step, link)| (step.as_str(), crate::template::as_text(link)))
+            .collect();
+        let link = format!("http://x/waits/{}", "t".repeat(22));
+        assert_eq!(
+            at,
+            [("ok", link.clone()), ("deeper", link)],
+            "the step's one address"
+        );
+        assert_eq!(inside.tokens.get("ok"), Some(&"t".repeat(22)));
+        // As an agent's tool, from a step with no address, or in a run that cannot wait: as a run not its own.
+        for (name, segment) in [(None, &outer), (Some("other"), &outer)] {
+            let not = segment.inside(name, &inner, &DryRun::default(), Journal::default(), None);
+            assert_ne!(not.mode, Mode::Pause);
+        }
+        let branch = outer.branch(Journal::default(), "both:a".to_owned());
+        let not = branch.inside(Some("call"), &inner, &DryRun::default(), Journal::default(), None);
+        assert_ne!(not.mode, Mode::Pause);
     }
 }

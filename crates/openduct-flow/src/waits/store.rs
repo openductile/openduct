@@ -81,6 +81,13 @@ pub(crate) struct Paused {
     pub tokens: BTreeMap<String, String>,
     /// How long it has run so far, waits left out.
     pub ms: u64,
+    /// What it used so far (its AI calls and tokens, its bytes: counts only), for the part that goes on to count on
+    /// from; null for a run that waits from before this was kept.
+    #[serde(default)]
+    pub used: Json,
+    /// What its requests' keys are made from, when not its own id: the first run's, for a run run again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_base: Option<String>,
     pub waiting: Waiting,
 }
 
@@ -160,6 +167,8 @@ pub struct Waits {
     inner: Mutex<Inner>,
     /// Keep nothing: the least time between two rewritings of the runs still waiting, in milliseconds.
     compact_every_ms: std::sync::atomic::AtomicI64,
+    /// Keep nothing: what values are sealed with, for runs' journals too ([`crate::journal`]).
+    seal: Option<Arc<dyn Seal>>,
 }
 
 impl std::fmt::Debug for Waits {
@@ -190,10 +199,11 @@ impl Waits {
             broker: broker.to_owned(),
             base: base.trim_end_matches('/').to_owned(),
             inner: Mutex::new(Inner {
-                seal,
+                seal: seal.clone(),
                 ..Inner::default()
             }),
             compact_every_ms: std::sync::atomic::AtomicI64::new(compact::EVERY_MS),
+            seal,
         };
         let deadline = tokio::time::Instant::now() + FORMING;
         loop {
@@ -213,6 +223,16 @@ impl Waits {
                 Err(e) => return Err(format!("cannot read the runs that wait: {e}")),
             }
         }
+    }
+
+    /// The studio's own address, as its pages' addresses begin.
+    pub fn base(&self) -> &str {
+        &self.base
+    }
+
+    /// What values are sealed with when the installation keeps none: none when the program gave no key.
+    pub(crate) fn seal(&self) -> Option<Arc<dyn Seal>> {
+        self.seal.clone()
     }
 
     /// The address a token's page and calls are at.

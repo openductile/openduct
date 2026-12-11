@@ -8,8 +8,9 @@ import { Files } from "./Files";
 import { Tables } from "./Tables"; // data tables
 import { Apps } from "./Apps"; // app generator: the workspace's own apps
 import { Members } from "./Members";
+import { PasswordInput } from "./PasswordInput";
 import { Audit } from "./Audit"; // audit log
-import { Sidebar, useFolded, useNarrow } from "./Sidebar";
+import { Sidebar, useFolded, useNarrow, usePane } from "./Sidebar";
 import { Editor } from "./Editor";
 import { Settings } from "./Settings";
 import { Wordmark } from "./Wordmark";
@@ -24,7 +25,7 @@ import { ComputerSessions } from "./StepsComputer"; // computer use
 import { TabBar, useTabs } from "./Tabs";
 import { Templates, Workflows } from "./Workflows";
 
-type View = { kind: "loading" } | { kind: "setup"; token: boolean } | { kind: "sign-in" } | { kind: "studio"; session: Session };
+type View = { kind: "loading" } | { kind: "setup"; token: boolean } | { kind: "sign-in" } | { kind: "elsewhere" } | { kind: "studio"; session: Session };
 
 export function App() {
   const [view, setView] = useState<View>({ kind: "loading" });
@@ -36,7 +37,9 @@ export function App() {
         const status = await api.status();
         if (status.setup) return setView({ kind: "setup", token: status.setup_token === true });
         const session = await api.session();
-        setView(session ? { kind: "studio", session } : { kind: "sign-in" });
+        if (session) return setView({ kind: "studio", session });
+        // unattended setup: a studio that takes no passwords is opened from the site it is part of.
+        setView({ kind: status.password_sign_in === false ? "elsewhere" : "sign-in" });
       } catch (e) {
         setTrouble(e instanceof Error ? e.message : "the studio does not answer");
       }
@@ -51,6 +54,12 @@ export function App() {
       return <Setup token={view.token} onDone={(session) => setView({ kind: "studio", session })} />;
     case "sign-in":
       return <SignIn onDone={(session) => setView({ kind: "studio", session })} />;
+    case "elsewhere": // unattended setup
+      return (
+        <Card title="Sign in elsewhere">
+          <p className="lead">This studio takes no passwords: open it from the site it is part of.</p>
+        </Card>
+      );
     case "studio":
       return <Studio session={view.session} onSignedOut={() => setView({ kind: "sign-in" })} />;
   }
@@ -108,19 +117,18 @@ function Setup(props: { token: boolean; onDone: (s: Session) => void }) {
           E-mail address
           <input type="email" value={email} onChange={(e) => setEmail(e.target.value)} autoComplete="email" required />
         </label>
-        <label>
-          <span className="label-line">
-            Password <span className="hint">at least 10 characters</span>
-          </span>
-          <input
-            type="password"
-            value={password}
-            onChange={(e) => setPassword(e.target.value)}
-            autoComplete="new-password"
-            minLength={10}
-            required
-          />
-        </label>
+        <PasswordInput
+          label={
+            <span className="label-line">
+              Password <span className="hint">at least 10 characters</span>
+            </span>
+          }
+          value={password}
+          onChange={(e) => setPassword(e.target.value)}
+          autoComplete="new-password"
+          minLength={10}
+          required
+        />
         {props.token && (
           <label>
             <span className="label-line">
@@ -156,16 +164,7 @@ function SignIn(props: { onDone: (s: Session) => void }) {
             autoFocus
           />
         </label>
-        <label>
-          Password
-          <input
-            type="password"
-            value={password}
-            onChange={(e) => setPassword(e.target.value)}
-            autoComplete="current-password"
-            required
-          />
-        </label>
+        <PasswordInput label="Password" value={password} onChange={(e) => setPassword(e.target.value)} autoComplete="current-password" required />
         {error && <p className="error">{error}</p>}
         <button className="primary" disabled={busy}>
           {busy ? "Signing in…" : "Sign in"}
@@ -230,7 +229,8 @@ function Studio(props: { session: Session; onSignedOut: () => void }) {
     history.pushState(null, "", path);
     setRoute(routeOf(path));
   };
-  const choose = (id: string) => {
+  /** Another workspace: its dashboard, or the place asked for (the side's list opens its workflows). */
+  const choose = (id: string, path = "/dashboard") => {
     try {
       localStorage.setItem("openduct.workspace", id);
     } catch {
@@ -239,7 +239,8 @@ function Studio(props: { session: Session; onSignedOut: () => void }) {
     setCurrent(id);
     // Another workspace: its own tabs, and none of this one's workflows kept.
     setAlive([]);
-    go("/dashboard");
+    setLooks({});
+    go(path);
   };
   /** A place in another workspace (an alert's, a client's): that workspace, then the place. */
   const openAt = (id: string, path: string) => {
@@ -258,6 +259,9 @@ function Studio(props: { session: Session; onSignedOut: () => void }) {
   const [chosenFold, setFolded] = useFolded();
   const narrow = useNarrow();
   const folded = chosenFold || narrow;
+  // The workspaces column beside the rail: folded on a wide window, until it is hidden.
+  const [paneChosen, setPane] = usePane();
+  const pane = folded && !narrow && paneChosen;
   const newWorkflow = async () => {
     try {
       const made = await api.create({ format: 2, name: "New workflow", trigger: { webhook: {} }, steps: [] });
@@ -270,6 +274,27 @@ function Studio(props: { session: Session; onSignedOut: () => void }) {
   const canEdit = role !== "viewer";
   const tabs = useTabs(workspace);
   const here = route.id ? `/workflows/${route.id}` : `/${route.page}`;
+  // What each workflow has to look at before it goes live, by id: the list's counts, read again on each move, and
+  // each open workflow's own as it is saved. The side counts the workflows with any; a workflow's tab, its own.
+  const [looks, setLooks] = useState<Record<string, number>>({});
+  useEffect(() => {
+    let live = true;
+    api
+      .workflows()
+      .then((all) => live && setLooks(Object.fromEntries(all.map((w) => [w.id, w.look ?? 0]))))
+      .catch(() => undefined);
+    return () => {
+      live = false;
+    };
+  }, [workspace, here]);
+  const lookOf = (path: string) => looks[routeOf(path).id ?? ""] ?? 0;
+  const [lookAsked, setLookAsked] = useState<{ id: string; from: HTMLElement; n: number } | null>(null);
+  const askLook = (path: string, from: HTMLElement) => {
+    const id = routeOf(path).id;
+    if (!id) return;
+    if (path !== here) go(path);
+    setLookAsked({ id, from, n: Date.now() });
+  };
   // Every page and workflow opened stays open as a tab.
   useEffect(() => tabs.open(here, route.id ? "Workflow" : PAGE_TITLES[route.page]), [here, tabs.open]);
   // The workflows opened in this visit, each kept as it is (its changes not yet saved too) while its tab is open.
@@ -289,17 +314,26 @@ function Studio(props: { session: Session; onSignedOut: () => void }) {
     const fresh = await api.session();
     if (fresh) setSession(fresh);
   };
+  /** A workspace deleted: the list again, and another workspace if it was this one. */
+  const removedWorkspace = async (id: string) => {
+    const fresh = await api.session();
+    if (fresh) setSession(fresh);
+    const next = fresh?.workspaces.find((w) => w.id !== id)?.id;
+    if (id === workspace && next) choose(next);
+  };
   return (
-    <div className={`shell${folded ? " folded" : ""}`}>
+    <div className={`shell${folded ? " folded" : ""}${pane ? " with-pane" : ""}`}>
       <Sidebar
         workspaces={session.workspaces}
         workspace={workspace}
         onChoose={choose}
-        canMake={session.account.admin}
+        canMake={session.account.admin && !session.embedded}
         installationAdmin={session.account.admin}
         onMade={madeWorkspace}
+        onRenamed={renamed}
+        onRemoved={removedWorkspace}
         account={session.account.name}
-        onSignOut={signOut}
+        onSignOut={session.embedded ? undefined : signOut}
         page={route.page}
         inWorkflow={!!route.id}
         admin={role === "admin"}
@@ -307,11 +341,20 @@ function Studio(props: { session: Session; onSignedOut: () => void }) {
         folded={folded}
         narrow={narrow}
         onFold={setFolded}
+        pane={pane}
+        onPane={setPane}
         onGo={go}
         onNewWorkflow={newWorkflow}
+        lookWorkflows={Object.values(looks).filter((n) => n > 0).length}
       />
       <div className="work">
-        <TabBar tabs={tabs.tabs} current={here} onGo={go} onClose={close} end={<><KeepingBadge keeping={session.keeping} /><Bell key={workspace} onOpenAt={openAt} /></>} />
+        <TabBar
+          tabs={tabs.tabs.map((t) => (t.path.startsWith("/workflows/") ? { ...t, look: lookOf(t.path) } : t))}
+          current={here}
+          onGo={go}
+          onClose={close}
+          onLook={askLook}
+          end={<><KeepingBadge keeping={session.keeping} /><Bell key={workspace} onOpenAt={openAt} /></>} />
         <HoldNotice /> {/* the installation's hold */}
         <Approvals key={`approvals/${workspace}`} /> {/* approvals */}
         <ComputerSessions key={`computer/${workspace}`} /> {/* computer use */}
@@ -320,7 +363,11 @@ function Studio(props: { session: Session; onSignedOut: () => void }) {
               <Editor
                 id={id}
                 active={route.id === id}
-                onTitle={(title, dirty) => tabs.name(`/workflows/${id}`, title, dirty)}
+                onTitle={(title, dirty, look) => {
+                  tabs.name(`/workflows/${id}`, title, dirty);
+                  setLooks((now) => (now[id] === look ? now : { ...now, [id]: look }));
+                }}
+                lookAsked={lookAsked?.id === id ? lookAsked : undefined}
                 onGone={() => close(`/workflows/${id}`)}
               />
             </div>

@@ -339,3 +339,175 @@ fn every_effects_masks_unless_told_not_to() {
     assert!(live.model_calls_masked());
     assert!(!live.with_model_calls_masked(false).model_calls_masked());
 }
+
+#[test]
+fn a_thinking_block_goes_back_to_its_service_as_it_came() {
+    let mut masker = Masker::new();
+    let mut request = json!({ "messages": [
+        { "role": "user", "content": [{ "type": "text", "text": "Write to ann.lee@mail.example" }] },
+        { "role": "assistant", "content": [
+            // A signature is the service's own: never taken for a secret, whatever its shape.
+            { "type": "thinking", "thinking": "The user wants [email 1] written to.", "signature": "EqQBCgIYAhIM1gbcDa9GJwZA2b3hGgxdkA" },
+        ] },
+    ] });
+    let signature = request["messages"][1]["content"][0]["signature"].clone();
+    masker.mask_json(&mut request);
+    assert_eq!(request["messages"][0]["content"][0]["text"], "Write to [email 1]");
+    assert_eq!(request["messages"][1]["content"][0]["signature"], signature);
+    // The answer's thinking keeps the placeholder it was written with; its text has the value put back.
+    let mut answer = json!({ "content": [
+        { "type": "thinking", "thinking": "Send it to [email 1].", "signature": "sig" },
+        { "type": "text", "text": "Sent to [email 1]." },
+    ] });
+    masker.restore_json(&mut answer);
+    assert_eq!(answer["content"][0]["thinking"], "Send it to [email 1].");
+    assert_eq!(answer["content"][1]["text"], "Sent to ann.lee@mail.example.");
+}
+
+#[test]
+fn what_is_kept_of_a_conversation_is_masked_whole_and_put_back_whole() {
+    let original = json!([
+        [
+            { "role": "system", "content": "You answer the shop's customers." },
+            { "role": "user", "content": "Refund ann.lee@mail.example, card 4111 1111 1111 1111" },
+            { "role": "assistant", "content": null, "thinking": [
+                { "type": "thinking", "thinking": "Refund [email 1].", "signature": "EqQBCgIYAhIM1gbcDa9GJwZA2b3hGgxdkA" },
+            ], "tool_calls": [{ "id": "call_EqQBCgIYAhIM1gbcDa9GJwZA2b3hGgxdkA", "type": "function", "function": {
+                "name": "refund", "arguments": "{\"to\":\"ann.lee@mail.example\"}" } }] },
+            { "role": "tool", "tool_call_id": "call_EqQBCgIYAhIM1gbcDa9GJwZA2b3hGgxdkA", "content": "{\"ok\":true}" },
+        ],
+        "Refund ann.lee@mail.example",
+        [{ "id": "call_EqQBCgIYAhIM1gbcDa9GJwZA2b3hGgxdkA", "name": "refund", "arguments": "{\"to\":\"ann.lee@mail.example\"}" }],
+        { "calls": [{ "tool": "lookup", "result": { "bo.ray@mail.example": { "phone": "+44 20 7946 0958" } } }] },
+    ]);
+    let mut kept = original.clone();
+    let mut masker = Masker::new();
+    masker.mask_kept(&mut kept);
+    let text = kept.to_string();
+    for value in ["ann.lee@", "4111 1111", "bo.ray@", "7946"] {
+        assert!(!text.contains(value), "{value}: {text}");
+    }
+    // One value, one placeholder, wherever it is: in a text, in JSON written in a text, in a field's name.
+    assert_eq!(kept[1], "Refund [email 1]");
+    assert_eq!(kept[2][0]["arguments"], "{\"to\":\"[email 1]\"}");
+    assert!(kept[3]["calls"][0]["result"].get("[email 2]").is_some(), "{kept}");
+    // Who spoke, ids and names, and a model's thinking, are the conversation's own.
+    assert_eq!(kept[0][2]["thinking"], original[0][2]["thinking"]);
+    assert_eq!(kept[0][3]["tool_call_id"], original[0][3]["tool_call_id"]);
+    assert_eq!(kept[2][0]["name"], "refund");
+    // The values, kept apart, put it all back.
+    let values = masker.values();
+    assert_eq!(
+        values.get("[email 1]").map(String::as_str),
+        Some("ann.lee@mail.example")
+    );
+    Masker::with_values(values).restore_kept(&mut kept);
+    assert_eq!(kept, original);
+    // What was kept masked before is not numbered over: a new value gets a placeholder of its own.
+    let mut again = json!(["Earlier: [email 1]", "Now: cy.dee@mail.example"]);
+    Masker::new().mask_kept(&mut again);
+    assert_eq!(again, json!(["Earlier: [email 1]", "Now: [email 2]"]));
+}
+
+fn request_to(url: &str, body: Json) -> HttpRequest {
+    HttpRequest {
+        url: url.to_owned(),
+        body: Some(("application/json".to_owned(), body.to_string().into_bytes())),
+        ..request("")
+    }
+}
+
+fn sent_body(request: &HttpRequest) -> Json {
+    serde_json::from_slice(&request.body.as_ref().unwrap().1).unwrap()
+}
+
+#[test]
+fn a_masked_request_that_offers_tools_tells_the_model_what_its_placeholders_are() {
+    let model = Echo::default();
+    let tools = json!([{ "name": "find_customer", "input_schema": { "type": "object" } }]);
+    let mail = "Refund my kettle. ann@mail.example";
+    // The Messages API: in `system`, after the instructions - or as them, when there are none.
+    let (r, _) = super::masked(
+        &model,
+        request_to(
+            "https://api.anthropic.com/v1/messages",
+            json!({ "model": "m", "system": "You resolve refunds.", "tools": tools, "messages": [{ "role": "user", "content": mail }] }),
+        ),
+    );
+    let body = sent_body(&r);
+    let system = body["system"].as_str().unwrap();
+    assert!(
+        system.starts_with("You resolve refunds.\n\n") && system.ends_with(super::send::PLACEHOLDERS),
+        "{system}"
+    );
+    assert_eq!(body["messages"][0]["content"], "Refund my kettle. [email 1]");
+    let (r, _) = super::masked(
+        &model,
+        request_to(
+            "https://api.anthropic.com/v1/messages",
+            json!({ "tools": tools, "messages": [{ "role": "user", "content": mail }] }),
+        ),
+    );
+    assert_eq!(sent_body(&r)["system"], super::send::PLACEHOLDERS);
+    // Chat Completions: in the first system message, or as one put first.
+    let (r, _) = super::masked(
+        &model,
+        request_to(
+            "https://models.example/v1/chat/completions",
+            json!({ "tools": tools, "messages": [{ "role": "system", "content": "Be brief." }, { "role": "user", "content": mail }] }),
+        ),
+    );
+    let body = sent_body(&r);
+    assert!(
+        body["messages"][0]["content"]
+            .as_str()
+            .unwrap()
+            .ends_with(super::send::PLACEHOLDERS)
+    );
+    assert_eq!(body["messages"].as_array().unwrap().len(), 2);
+    let (r, _) = super::masked(
+        &model,
+        request_to(
+            "https://models.example/v1/chat/completions",
+            json!({ "tools": tools, "messages": [{ "role": "user", "content": mail }] }),
+        ),
+    );
+    let body = sent_body(&r);
+    assert_eq!(
+        body["messages"][0],
+        json!({ "role": "system", "content": super::send::PLACEHOLDERS })
+    );
+    assert_eq!(body["messages"][1]["content"], "Refund my kettle. [email 1]");
+    // The Responses API: in `instructions`.
+    let (r, _) = super::masked(
+        &model,
+        request_to(
+            "https://models.example/v1/responses",
+            json!({ "tools": tools, "instructions": "Be brief.", "input": mail }),
+        ),
+    );
+    assert!(
+        sent_body(&r)["instructions"]
+            .as_str()
+            .unwrap()
+            .ends_with(super::send::PLACEHOLDERS)
+    );
+}
+
+#[test]
+fn a_request_without_tools_or_without_anything_masked_is_not_told_of_placeholders() {
+    let model = Echo::default();
+    // An AI step's request: no tools, so nothing is added - what it asks is its own.
+    let (r, _) = super::masked(&model, request("Mail ann@mail.example"));
+    let body = sent_body(&r);
+    assert_eq!(body["messages"].as_array().unwrap().len(), 1);
+    assert!(!body.to_string().contains("placeholders"));
+    // Nothing masked: the request goes as it was, tools or not.
+    let plain = json!({ "tools": [{ "name": "t" }], "system": "Be brief.", "messages": [{ "role": "user", "content": "Order A-100" }] });
+    let (r, masker) = super::masked(
+        &model,
+        request_to("https://api.anthropic.com/v1/messages", plain.clone()),
+    );
+    assert!(masker.is_none());
+    assert_eq!(sent_body(&r), plain);
+}

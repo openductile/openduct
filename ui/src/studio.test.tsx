@@ -159,15 +159,15 @@ describe("the studio", () => {
     expect((made?.body as { definition: { name: string } }).definition.name).toBe("Big orders");
   });
 
-  it("shows each step on the canvas, its settings in a window, and tests on sample input", async () => {
+  it("shows each step on the canvas, its settings in a window, and previews on what the trigger gives", async () => {
     history.replaceState(null, "", "/workflows/big-orders");
     const sent = stand_in({
       "GET /api/status": { body: { setup: false } },
       "GET /api/session": { body: session },
       "GET /api/credentials": { body: { credentials: [] } },
       "GET /api/workflows/big-orders": { body: workflow },
-      "POST /api/workflows/big-orders/test": {
-        body: { run: { status: "done", error: null, ms: 3, steps: [{ name: "order", kind: "set", attempts: 1, ms: 0, result: { total: 150 }, error: null }] } },
+      "POST /api/workflows/big-orders/preview": {
+        body: { run: { status: "done", error: null, ms: 3, steps: [{ name: "order", kind: "set", attempts: 1, ms: 0, result: { total: 150 }, error: null }] }, input: { total: 150 } },
       },
       "PUT /api/workflows/big-orders": (body) => ({ body: { ...workflow, definition: (body as { definition: unknown }).definition } }),
     });
@@ -192,7 +192,7 @@ describe("the studio", () => {
     fireEvent.change(screen.getByLabelText("Step name"), { target: { value: "totals" } });
     fireEvent.click(screen.getByLabelText("Close"));
     expect(screen.getByText("totals")).toBeTruthy();
-    fireEvent.click(screen.getByText("Test"));
+    fireEvent.click(screen.getByText("Preview"));
     expect(await screen.findByText(/It ran through/)).toBeTruthy();
     fireEvent.click(screen.getByText("Save"));
     await waitFor(() => expect(sent.some((s) => s.route === "PUT /api/workflows/big-orders")).toBe(true));
@@ -259,7 +259,7 @@ describe("credentials, workspaces and AI", () => {
       "GET /api/workflows/big-orders": {
         body: { ...workflow, definition: { name: "Big orders", steps: [{ name: "count", python: code }] } },
       },
-      "POST /api/workflows/big-orders/test": {
+      "POST /api/workflows/big-orders/preview": {
         body: {
           run: {
             status: "done",
@@ -267,11 +267,12 @@ describe("credentials, workspaces and AI", () => {
             ms: 90,
             steps: [{ name: "count", kind: "python", attempts: 1, ms: 80, error: null, result: { n: 2 }, logs: ["counting 2 lines"] }],
           },
+          input: {},
         },
       },
     });
     render(<App />);
-    fireEvent.click(await screen.findByText("Test"));
+    fireEvent.click(await screen.findByText("Preview"));
     await screen.findByText(/It ran through/);
     fireEvent.click(screen.getByText("count"));
     expect(screen.getByDisplayValue(code).tagName).toBe("TEXTAREA");
@@ -320,7 +321,7 @@ describe("credentials, workspaces and AI", () => {
     fireEvent.click(await screen.findByText("sum"));
     expect(screen.getByRole("dialog", { name: "sum" }).textContent).toContain("Ask AI");
     // The credentials come from their own request, not the workflow's: wait for them.
-    expect(await screen.findByText("model (ai)")).toBeTruthy();
+    expect(await screen.findByText("model (AI model)")).toBeTruthy();
     // The model is chosen from what the credential's service offers.
     expect(await screen.findByText("Some model (some-model)")).toBeTruthy();
     expect(screen.getByText("other-model")).toBeTruthy();
@@ -329,7 +330,7 @@ describe("credentials, workspaces and AI", () => {
     expect(await screen.findByText("A short summary.", { selector: ".what" })).toBeTruthy();
     expect(screen.getByText("20 in / 6 out")).toBeTruthy();
     expect(screen.getByText("ignored: temperature")).toBeTruthy();
-    expect(sent.find((s) => s.route === "POST /api/workflows/big-orders/preview")?.body).toMatchObject({ input: expect.anything() });
+    expect(Object.keys(sent.find((s) => s.route === "POST /api/workflows/big-orders/preview")?.body as object)).toEqual(["definition"]);
   });
 });
 
@@ -387,25 +388,25 @@ describe("AI agents", () => {
       "GET /api/credentials": { body: { credentials: [{ name: "model", kind: "ai", fields: [], updated: 1 }] } },
       "GET /api/credentials/model/models": { body: { models: [] } },
       "GET /api/workflows/big-orders": { body: { ...workflow, definition: { name: "Big orders", steps: [agent] } } },
-      "POST /api/workflows/big-orders/test": { body: { run: ran } },
+      "POST /api/workflows/big-orders/preview": { body: { run: ran, input: {} } },
     });
     render(<App />);
     fireEvent.click(await screen.findByText("helper"));
     const dialog = screen.getByRole("dialog", { name: "helper" });
     expect(dialog.textContent).toContain("AI agent");
     expect(within(dialog).getByDisplayValue("order_status")).toBeTruthy();
-    expect(await within(dialog).findByText("model (ai)")).toBeTruthy();
+    expect(await within(dialog).findByText("model (AI model)")).toBeTruthy();
     // A tool it may not run yet: unticked, it is left out of what may run.
     fireEvent.click(within(dialog).getByLabelText("may run"));
     // Another tool, added from what a tool may run.
     fireEvent.change(within(dialog).getByLabelText("Add a tool"), { target: { value: "javascript" } });
     expect(within(dialog).getByDisplayValue("tool_1")).toBeTruthy();
-    fireEvent.click(within(dialog).getByText("Test"));
+    fireEvent.click(within(dialog).getByText("Preview"));
     expect(await screen.findByText("A-1 has shipped.", { selector: ".what" })).toBeTruthy();
     expect(screen.getByText("41 ms")).toBeTruthy();
     expect(screen.getByText("2 turns")).toBeTruthy();
     expect(screen.getByText("1 tool call")).toBeTruthy();
-    const tested = sent.find((s) => s.route === "POST /api/workflows/big-orders/test")?.body as {
+    const tested = sent.find((s) => s.route === "POST /api/workflows/big-orders/preview")?.body as {
       definition: { steps: { agent: { allow?: string[]; tools: { name: string }[] } }[] };
     };
     const sentAgent = tested.definition.steps[0]!.agent;
@@ -509,7 +510,7 @@ describe("dashboard and alerts", () => {
   });
 
   it("lets a workspace's admin choose where its alerts go: each messenger ready, turned on once set up", async () => {
-    history.replaceState(null, "", "/settings");
+    history.replaceState(null, "", "/settings#alerts");
     const sent = stand_in({
       "GET /api/status": { body: { setup: false, version: "0.1.0" } },
       "GET /api/session": { body: session },
@@ -560,7 +561,7 @@ describe("workspaces", () => {
     fireEvent.click(await screen.findByLabelText("New workspace"));
     const name = screen.getByLabelText("New workspace's name");
     fireEvent.change(name, { target: { value: "Taken" } });
-    fireEvent.click(screen.getByText("Add"));
+    fireEvent.click(screen.getByRole("button", { name: "Add" }));
     expect(await screen.findByText("a workspace by that name is there already")).toBeTruthy();
     fireEvent.change(name, { target: { value: "Acme Bakery" } });
     fireEvent.keyDown(name, { key: "Enter" });
@@ -619,7 +620,6 @@ describe("apps", () => {
     description: "Customers and orders",
     docs: null,
     default_action: null,
-    registered: false,
     sign_ins: [{ id: "shop_key", label: "An API key", connect: false }],
     actions: [
       { name: "orders", label: "List orders", description: "", write: false, list: true, inputs: [{ name: "status", label: "Status", required: false, description: "paid or open", kind: "text" }] },
@@ -650,7 +650,7 @@ describe("apps", () => {
     expect(within(window).queryByLabelText("Status (optional)")).toBeNull();
   });
 
-  it("connects an app signed in at its service, once the installation is registered with it", async () => {
+  it("connects an app through your own app at its service: its Client ID and secret, and the address it sends you back to", async () => {
     history.replaceState(null, "", "/credentials?connected=books");
     const sent = stand_in({
       "GET /api/status": { body: { setup: false } },
@@ -659,43 +659,66 @@ describe("apps", () => {
       "GET /api/credentials": { body: { credentials: [] } },
       "GET /api/credential-kinds": {
         body: {
+          callback: "https://flows.example.com/oauth/callback",
           kinds: [
-            { kind: "books", label: "Books: Sign in with Books", fields: [], app: "books", connect: true, registered: false },
-            { kind: "sheets", label: "Sheets: Sign in with Sheets", fields: [], app: "sheets", connect: true, registered: true },
+            {
+              kind: "books",
+              label: "Books: Sign in with Books",
+              fields: [
+                { name: "client_id", optional: false, secret: false },
+                { name: "client_secret", optional: false, secret: true },
+              ],
+              app: "books",
+              service: "Books",
+              connect: true,
+            },
           ],
         },
       },
-      "POST /api/oauth/start": { status: 409, body: { error: "not registered" } },
+      "POST /api/oauth/start": { status: 422, body: { error: "client_id: not one Books knows" } },
     });
     render(<App />);
     expect(await screen.findByText("Connected: books")).toBeTruthy();
     fireEvent.click(screen.getByText("Add a credential"));
     fireEvent.click(await screen.findByText(/Sign in with Books/));
     const window = screen.getByRole("dialog");
-    expect(within(window).getByText(/not registered with the service yet/)).toBeTruthy();
-    expect((within(window).getByRole("button", { name: "Connect" }) as HTMLButtonElement).disabled).toBe(true);
-    expect(sent.some((x) => x.route === "POST /api/oauth/start")).toBe(false);
+    // Your app at the service lists this address first.
+    expect(within(window).getByText("https://flows.example.com/oauth/callback")).toBeTruthy();
+    expect(within(window).getByText(/Enter the Client ID and Client secret of your app at Books/)).toBeTruthy();
+    expect(within(window).queryByText(/Settings/)).toBeNull();
+    fireEvent.change(within(window).getByLabelText(/^Name/), { target: { value: "books" } });
+    fireEvent.change(within(window).getByLabelText(/^Client ID/), { target: { value: "cid-1" } });
+    fireEvent.change(within(window).getByLabelText(/^Client secret/), { target: { value: "s3cret" } });
+    fireEvent.click(within(window).getByRole("button", { name: "Connect" }));
+    await waitFor(() => expect(within(window).getByText("client_id: not one Books knows")).toBeTruthy());
+    expect(sent.find((x) => x.route === "POST /api/oauth/start")?.body).toEqual({
+      sign_in: "books",
+      name: "books",
+      fields: { client_id: "cid-1", client_secret: "s3cret" },
+    });
   });
 
-  it("lets the installation's admin keep its registration with each service, and shows the address to give it", async () => {
-    history.replaceState(null, "", "/settings");
-    const sent = stand_in({
-      "GET /api/status": { body: { setup: false, version: "0.1.0" } },
+  it("cannot connect an app without the address its service sends you back to, and says why", async () => {
+    history.replaceState(null, "", "/credentials");
+    stand_in({
+      "GET /api/status": { body: { setup: false } },
       "GET /api/session": { body: session },
       "GET /api/overview": { body: { workspaces: [] } },
-      "GET /api/workflows": { body: { workflows: [] } },
       "GET /api/credentials": { body: { credentials: [] } },
-      "GET /api/files": { body: { files: [] } },
-      "GET /api/oauth/apps": { body: { callback: "https://flows.example.com/oauth/callback", apps: [{ app: "books", name: "Books", sign_in: "books", docs: null, registered: false, client_id: null }] } },
-      "PUT /api/oauth/apps/books": { body: { app: "books", registered: true } },
+      "GET /api/credential-kinds": {
+        body: {
+          callback: null,
+          callback_needs: "start OpenDuct with --studio-url",
+          kinds: [{ kind: "books", label: "Books: Sign in with Books", fields: [], app: "books", service: "Books", connect: true }],
+        },
+      },
     });
     render(<App />);
-    expect(await screen.findByText("https://flows.example.com/oauth/callback")).toBeTruthy();
-    fireEvent.change(screen.getByLabelText("Books client id"), { target: { value: "cid-1" } });
-    fireEvent.change(screen.getByLabelText("Books client secret"), { target: { value: "s3cret" } });
-    fireEvent.click(screen.getByText("Keep"));
-    await waitFor(() => expect(sent.some((x) => x.route === "PUT /api/oauth/apps/books")).toBe(true));
-    expect(sent.find((x) => x.route === "PUT /api/oauth/apps/books")?.body).toEqual({ client_id: "cid-1", client_secret: "s3cret" });
+    fireEvent.click(await screen.findByText("Add a credential"));
+    fireEvent.click(await screen.findByText(/Sign in with Books/));
+    const window = screen.getByRole("dialog");
+    expect(within(window).getByText("start OpenDuct with --studio-url")).toBeTruthy();
+    expect((within(window).getByRole("button", { name: "Connect" }) as HTMLButtonElement).disabled).toBe(true);
   });
 });
 
@@ -712,11 +735,26 @@ describe("settings", () => {
       "GET /api/logs": { body: { lines: [], kept: true, dir: "/data/logs" } },
     });
     render(<App />);
-    expect(await screen.findByText("2, 1 on")).toBeTruthy();
-    expect(screen.getByText("OpenDuct 0.1.0")).toBeTruthy();
-    expect(await screen.findByText("/data/logs")).toBeTruthy();
-    expect(screen.getByText("Find a page or a workflow")).toBeTruthy();
+    // A rail of the sections, in groups; the first, the account, open.
+    const rail = await screen.findByRole("navigation", { name: "Settings sections" });
+    for (const group of ["You", "Workspace", "Installation"]) expect(within(rail).getAllByText(group).length).toBeGreaterThan(0);
+    expect(screen.getByRole("region", { name: "Account" })).toBeTruthy();
+    const open = async (name: string) => {
+      fireEvent.click(within(rail).getByRole("button", { name }));
+      await waitFor(() => expect(within(rail).getByRole("button", { name }).getAttribute("aria-current")).toBe("page"));
+    };
+    await open("Appearance");
     expect(screen.getByRole("radiogroup", { name: "Theme" })).toBeTruthy();
+    expect(location.hash).toBe("#appearance");
+    await open("Keyboard");
+    expect(screen.getByText("Find a page or a workflow")).toBeTruthy();
+    await open("General");
+    expect(await screen.findByRole("button", { name: "2 workflows: open them" })).toBeTruthy();
+    expect(screen.getByText(/1 live/)).toBeTruthy();
+    await open("Installation");
+    expect(await screen.findByText("/data/logs")).toBeTruthy();
+    await open("About");
+    expect(screen.getByText("OpenDuct 0.1.0")).toBeTruthy();
   });
 });
 
@@ -810,6 +848,26 @@ describe("the canvas", () => {
       { name: "tell", kind: "http", attempts: 3, ms: 9, result: { error: "connection refused" }, error: "connection refused" },
     ],
   };
+
+  it("runs CatchErr's records again from the step each failed at, or from the start", async () => {
+    history.replaceState(null, "", "/workflows/big-orders");
+    const sent = stand_in({
+      "GET /api/status": { body: { setup: false } },
+      "GET /api/session": { body: session },
+      "GET /api/credentials": { body: { credentials: [] } },
+      "GET /api/workflows/big-orders": { body: workflow },
+      "GET /api/workflows/big-orders/failed": { body: { failed: [{ run: "0-3", error: "tell: refused", event: { qty: 2 } }] } },
+      "POST /api/workflows/big-orders/failed/run": (body) => ({ status: 202, body: { queued: 1, from: (body as { from: string }).from } }),
+    });
+    render(<App />);
+    fireEvent.click(await screen.findByRole("tab", { name: /CatchErr/ }));
+    fireEvent.click(await screen.findByText("Run all 1 again"));
+    expect(await screen.findByText("1 queued to run again from the step each failed at: see Runs.")).toBeTruthy();
+    fireEvent.click(screen.getByText("Run all 1 again from the start"));
+    expect(await screen.findByText("1 queued to run again from the start: see Runs.")).toBeTruthy();
+    const asked = sent.filter((s) => s.route === "POST /api/workflows/big-orders/failed/run").map((s) => s.body);
+    expect(asked).toEqual([{ from: "failed_step" }, { from: "start" }]);
+  });
 
   it("draws the workflow, and adds a step where it is asked for, found in the search window", async () => {
     history.replaceState(null, "", "/workflows/big-orders");
@@ -989,8 +1047,11 @@ describe("the canvas", () => {
       "GET /api/session": { body: session },
       "GET /api/credentials": { body: { credentials: [] } },
       "GET /api/workflows/down": { body: down },
-      "POST /api/workflows/down/test": {
-        body: { run: { status: "done", error: null, ms: 2, steps: [{ name: "check", kind: "set", attempts: 1, ms: 0, result: { total: 240 }, error: null }] } },
+      "POST /api/workflows/down/preview": {
+        body: {
+          run: { status: "done", error: null, ms: 2, steps: [{ name: "check", kind: "set", attempts: 1, ms: 0, result: { total: 240 }, error: null }] },
+          input: { id: "A-1", total: 120, email: "ada@example.com" },
+        },
       },
       "PUT /api/workflows/down": (body) => ({ body: { ...down, definition: (body as { definition: unknown }).definition } }),
     });
@@ -998,11 +1059,16 @@ describe("the canvas", () => {
     fireEvent.click(await screen.findByText("keep"));
     const dialog = screen.getByRole("dialog", { name: "keep" });
     const input = within(dialog).getByRole("region", { name: "Input" });
-    // The sample input's fields, the earlier step not yet tested, and how a webhook starts it.
-    for (const field of ["id", "total", "email", "method", "headers"]) expect(within(input).getByText(field)).toBeTruthy();
-    expect(input.textContent).toContain("Test to see what it gives");
-    // The key names a field the sample input does not have: said before a test runs it empty.
-    expect(within(input).getByRole("list", { name: "Not in the input" }).textContent).toContain("value.service is not in the sample input");
+    // Before a preview: no made-up record - only how a webhook starts it, and the earlier step not yet run.
+    expect(input.textContent).toContain("Preview to see what the trigger really gives");
+    for (const field of ["method", "headers"]) expect(within(input).getByText(field)).toBeTruthy();
+    expect(input.textContent).toContain("Preview to see what it gives");
+    // Previewed: what the trigger really gave, and what the earlier step gave.
+    fireEvent.click(within(dialog).getByText("Preview"));
+    expect(await within(input).findByText("240")).toBeTruthy();
+    for (const field of ["id", "total", "email"]) expect(within(input).getAllByText(field).length).toBeGreaterThan(0);
+    // The key names a field the trigger did not give: said before a run reads it empty.
+    expect(within(input).getByRole("list", { name: "Not in the input" }).textContent).toContain("value.service is not in what the trigger gave");
 
     // A field clicked goes into the box being written in, as a formula.
     const key = within(dialog).getByLabelText("Key") as HTMLInputElement;
@@ -1025,9 +1091,7 @@ describe("the canvas", () => {
     expect(withPath("", 0, 0, "value.ok", true).next).toBe("{{ value.ok }}");
     expect(withPath("{{ value.total >  }}", 17, 17, "value.limit", true).next).toBe("{{ value.total > value.limit }}");
 
-    // After a test, what the earlier step gave is there too; in a box that takes an expression it goes in bare.
-    fireEvent.click(within(dialog).getByText("Test"));
-    expect(await within(input).findByText("240")).toBeTruthy();
+    // What the earlier step gave is there too; in a box that takes an expression it goes in bare.
     fireEvent.click(within(dialog).getByLabelText("Close"));
     fireEvent.click(screen.getByText("only"));
     const only = screen.getByRole("dialog", { name: "only" });
@@ -1042,18 +1106,18 @@ describe("the canvas", () => {
     expect((saved.definition.steps[1]?.topic as { key: string }).key).toBe("{{ value.email }}");
   });
 
-  it("marks each step after a test and shows what each gave back", async () => {
+  it("marks each step after a preview and shows what each gave back", async () => {
     history.replaceState(null, "", "/workflows/big-orders");
     stand_in({
       "GET /api/status": { body: { setup: false } },
       "GET /api/session": { body: session },
       "GET /api/credentials": { body: { credentials: [] } },
       "GET /api/workflows/big-orders": { body: workflow },
-      "POST /api/workflows/big-orders/test": { body: { run: ran } },
+      "POST /api/workflows/big-orders/preview": { body: { run: ran, input: {} } },
     });
     const { container } = render(<App />);
     await screen.findByText("Starts when");
-    fireEvent.click(screen.getByText("Test"));
+    fireEvent.click(screen.getByText("Preview"));
     expect(await screen.findByText(/It failed at tell/)).toBeTruthy();
     // The flow's nodes are marked a render after the message: wait for them as for it.
     await waitFor(() => expect(container.querySelectorAll(".flow-node.status-done").length).toBe(2));
@@ -1061,13 +1125,21 @@ describe("the canvas", () => {
     expect(container.querySelectorAll(".flow-node.status-unreached").length).toBeGreaterThan(0);
 
     fireEvent.click(screen.getByText("order"));
-    expect(await screen.findByText(/"total": 150/)).toBeTruthy();
+    await waitFor(() => expect(container.querySelector(".popup-output pre.json")?.textContent).toMatch(/"total": 150/)); // marked part by part
     fireEvent.click(screen.getByText("tell"));
     expect(await screen.findByText("3 tries")).toBeTruthy();
     expect(screen.getAllByText("connection refused").length).toBeGreaterThan(0);
     fireEvent.click(screen.getByText("keep"));
-    // Said in its output; its input says the same of an earlier step that did not run.
-    expect((await screen.findAllByText(/did not run in the last test/)).some((e) => e.closest(".popup-output"))).toBe(true);
+    // Its output says why it did not run - the step that failed and ended the run, which it opens; its input says of
+    // an earlier step that did not run that it did not.
+    const why = await waitFor(() => {
+      const el = container.querySelector(".popup-output .not-run") as HTMLElement | null;
+      expect(el?.textContent).toContain("Not run: tell failed, and that ended the run.");
+      return el!;
+    });
+    expect((await screen.findAllByText(/did not run last time/)).some((e) => e.closest(".popup-input"))).toBe(true);
+    fireEvent.click(within(why).getByText("Open tell"));
+    expect(await screen.findByRole("dialog", { name: "tell" })).toBeTruthy();
   });
 });
 
@@ -1098,11 +1170,26 @@ describe("the side", () => {
       "GET /api/credential-kinds": { body: { kinds: [] } },
     });
     const { container } = render(<App />);
-    await screen.findByText("1 in this workspace, 1 on.");
-    fireEvent.click(screen.getByLabelText("Hide the side"));
+    await screen.findByText("1 in this workspace, 1 live.");
+    // It starts as a rail of icons, the workspaces in a column beside it, as the web console's side is.
     expect(container.querySelector("nav.side.folded")).toBeTruthy();
-    fireEvent.click(screen.getByLabelText("Show the side"));
+    expect(container.querySelector(".shell.with-pane")).toBeTruthy();
+    expect(screen.getByRole("navigation", { name: "Workspaces column" })).toBeTruthy();
+    // The column hides, the current workspace's mark in the rail showing it again - remembered in this browser.
+    fireEvent.click(screen.getByLabelText("Hide the workspaces"));
+    expect(screen.queryByRole("navigation", { name: "Workspaces column" })).toBeNull();
+    expect(container.querySelector(".shell.with-pane")).toBeNull();
+    expect(localStorage.getItem("openduct.side-pane")).toBe("hidden");
+    fireEvent.click(screen.getByLabelText("Show the workspaces"));
+    expect(screen.getByRole("navigation", { name: "Workspaces column" })).toBeTruthy();
+    // The side with every page's name holds the workspaces itself, and folds back to the rail and its column.
+    fireEvent.click(screen.getByLabelText("Show the side menu"));
     expect(container.querySelector("nav.side.folded")).toBeNull();
+    expect(screen.queryByRole("navigation", { name: "Workspaces column" })).toBeNull();
+    fireEvent.click(screen.getByLabelText("Hide the side menu"));
+    expect(container.querySelector("nav.side.folded")).toBeTruthy();
+    expect(screen.getByRole("navigation", { name: "Workspaces column" })).toBeTruthy();
+    fireEvent.click(screen.getByLabelText("Show the side menu"));
 
     fireEvent.keyDown(window, { key: "k", ctrlKey: true });
     const find = screen.getByLabelText("Find", { selector: "input" });

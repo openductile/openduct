@@ -14,10 +14,10 @@ reach it (`User-Agent: OpenDuct (https://github.com/openductile/openduct)`).
 - **A personal access token** (`harvest`): in Harvest ID's **Developers** section
   (<https://id.getharvest.com/developers>), create a personal access token; the page lists the token and your account
   ids. Give both. The token acts as you, in every account you have.
-- **Sign in with Harvest** (`harvest_oauth`), OAuth 2.0: the installation registers an OAuth2 application once, in
-  the same Developers section, with the callback address shown under **Settings → App sign-ins**
-  (`https://<your studio>/oauth/callback`) as its redirect URL and Harvest as its product; it gives a client id and
-  secret, entered there. On connecting, the first Harvest account the person allowed is kept for the credential.
+- **Sign in with Harvest** (`harvest_oauth`), OAuth 2.0: whoever adds the credential makes an OAuth2 application in
+  the same Developers section, with the callback address shown in the credential's form
+  (`https://<your studio>/oauth/callback`) as its redirect URL and Harvest as its product; its client id and secret go
+  into the credential. On connecting, the first Harvest account the person allowed is kept for the credential.
 
 ## Good to know
 

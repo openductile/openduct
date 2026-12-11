@@ -3,7 +3,8 @@
 
 //! Every template the studio offers works as it comes: it carries a sample event for its trigger, every field it names
 //! of that event is in it, and a test run on it - `openduct workflow test`, with lookup files at hand - goes through
-//! without a step failing. Credentials the workspace does not have yet stand in, as they do in the studio.
+//! without a step failing. Credentials the workspace does not have yet stand in, as they do in the studio; a template
+//! that runs another finds it in its own folder (`--workflows-dir`).
 //!
 //! There are hundreds of templates, and each test run is a program started: they run as many at once as the machine
 //! has processors, and CI splits them between jobs (`OPENDUCT_TEMPLATE_SHARD=i/N`, see [`share`]).
@@ -44,12 +45,16 @@ fn templates_of(folder: &str) -> Vec<PathBuf> {
         .collect()
 }
 
-/// Every text a template's steps hold.
+/// Every text a template's steps hold - but for a step's own `sample`, the answer a test run gives in its place:
+/// that is data (another workflow's definition, say), not something the template reads of its event.
 fn texts(value: &Value, into: &mut Vec<String>) {
     match value {
         Value::String(s) => into.push(s.clone()),
         Value::Array(list) => list.iter().for_each(|v| texts(v, into)),
-        Value::Object(map) => map.values().for_each(|v| texts(v, into)),
+        Value::Object(map) => map
+            .iter()
+            .filter(|(key, _)| key.as_str() != "sample")
+            .for_each(|(_, v)| texts(v, into)),
         _ => {}
     }
 }
@@ -171,6 +176,9 @@ fn problems_of(template: &Path, files: &Path) -> Vec<String> {
         .arg(template)
         .arg("--files-dir")
         .arg(files)
+        // A template that runs another (run_workflow) finds it among the templates beside it, by its name.
+        .arg("--workflows-dir")
+        .arg(template.parent().unwrap())
         .output()
         .unwrap();
     let stdout = String::from_utf8_lossy(&out.stdout);
@@ -284,6 +292,11 @@ fn the_paths_a_text_names_are_read_as_written() {
         vec![vec!["lines", "[0]", "sku"]]
     );
     assert!(named("steps.value.x and myvalue.y").is_empty());
+    // A step's sample answer is not read for the fields it names.
+    let steps = serde_json::json!([{ "http": { "url": "{{ value.url }}", "sample": { "formula": "{{ value.amount }}" } } }]);
+    let mut said = Vec::new();
+    texts(&steps, &mut said);
+    assert_eq!(said, ["{{ value.url }}"]);
 }
 
 /// One event a template is given, and the way its run must go: filtered out (`skipped`), refused (`failed`, saying

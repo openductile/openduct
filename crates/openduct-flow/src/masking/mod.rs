@@ -11,11 +11,18 @@
 //! addresses, national id numbers that pass their checks, keys, tokens, private keys, bearer and basic credentials,
 //! passwords in links) is replaced by a numbered placeholder - `[email 1]`, `[secret 2]` - the same value by the same
 //! placeholder wherever it is in the request. The model's answer has each placeholder it names put back, in its text
-//! and in the arguments of the tools it calls; a placeholder it made up is left as it wrote it.
+//! and in the arguments of the tools it calls - there also when the whole argument is one written another way
+//! (`email 1`). A placeholder it made up is left as it wrote it in its text, and a tool call given one does not run:
+//! it is refused back to the model ([`calls`]).
 //!
 //! **What is kept, and where.** The values and their placeholders are kept in memory for the one call, in a
 //! [`Masker`] dropped when the answer is back - never written, logged or put in a record. What a run's record says is
 //! how many of each kind its step's calls masked (`masked: {email: 2}`), never what.
+//!
+//! **What is kept of a conversation.** What OpenDuct keeps of a model's conversation - an agent's while its run waits
+//! for a person, an agent's memory - is masked the same way before it is written ([`Masker::mask_kept`]), so it holds
+//! no more than the model was shown. A waiting agent needs the values back to go on: they are kept beside it, sealed
+//! with the studio's key, and put back when it goes on ([`Masker::with_values`]).
 //!
 //! **On by default.** An installation turns it off with `openduct start --model-calls-unmasked`
 //! (`OPENDUCT_MODEL_CALLS_UNMASKED`): its workflows' models are then sent what the steps give them, as written.
@@ -26,6 +33,7 @@
 //! (a recording sent as a form), and the request's own names, ids, settings and schemas, where its shape puts them.
 //! What a tool was asked and what it answered is read whatever its fields are called.
 
+mod calls;
 mod send;
 
 use std::collections::{BTreeMap, HashMap};
@@ -37,6 +45,7 @@ use serde_json::Value as Json;
 
 use crate::guard::find::{self, Sensitive};
 
+pub(crate) use calls::REFUSED;
 pub(crate) use send::{Tally, counted, masked, restored, send};
 
 /// The longest placeholder: `[national id 999999]`.
@@ -71,11 +80,21 @@ const NOT_TEXT: &[&str] = &[
     "stream_options",
     "tool_choice",
     "thinking",
+    "signature",
     "reasoning",
     "reasoning_effort",
     "modalities",
     "service_tier",
 ];
+
+/// Whether a part of a model's answer is its thinking (a `messages` service's `thinking` or `redacted_thinking`
+/// block), which is given back to the service unchanged.
+fn is_thinking(fields: &serde_json::Map<String, Json>) -> bool {
+    matches!(
+        fields.get("type").and_then(Json::as_str),
+        Some("thinking" | "redacted_thinking")
+    )
+}
 
 /// A placeholder as a model may write it back: `[email 1]`, `[Email 1]`, `[NATIONAL ID 3]`.
 fn placeholder() -> Option<&'static Regex> {
@@ -215,6 +234,8 @@ impl Masker {
         match answer {
             Json::String(s) => *s = self.restore_in(s),
             Json::Array(items) => items.iter_mut().for_each(|i| self.restore_json(i)),
+            // A model's thinking block goes back to its service as it came: its signature holds it to its words.
+            Json::Object(fields) if is_thinking(fields) => {}
             Json::Object(fields) => fields.values_mut().for_each(|v| self.restore_json(v)),
             _ => {}
         }
@@ -277,6 +298,83 @@ impl Restoring<'_> {
     pub fn finish(&mut self) -> String {
         let rest = std::mem::take(&mut self.held);
         self.masker.restore_text(&rest)
+    }
+}
+
+/// Fields of a kept conversation that are its own and not anyone's text: who spoke, ids, names, a turn's end.
+const KEPT_OWN: &[&str] = &[
+    "role",
+    "type",
+    "id",
+    "tool_call_id",
+    "tool_use_id",
+    "call_id",
+    "name",
+    "tool",
+    "model",
+    "finish_reason",
+    "signature",
+    "media_type",
+    "mime_type",
+];
+
+impl Masker {
+    /// What OpenDuct keeps of a conversation - its messages, calls and record - masked as a request is: every text
+    /// and each field's name, but for the conversation's own fields ([`KEPT_OWN`]), files' bytes, and a model's
+    /// thinking, which goes back to its service as it came. Placeholders it holds already are kept out of the
+    /// numbering, so one is never taken for another.
+    pub fn mask_kept(&mut self, kept: &mut Json) {
+        each_kept(kept, &mut |s| self.reserve(s));
+        each_kept(kept, &mut |s| {
+            let masked = self.mask_text(s);
+            *s = masked;
+        });
+    }
+
+    /// What [`Self::mask_kept`] masked, put back: field names, texts, and JSON written in a text.
+    pub fn restore_kept(&self, kept: &mut Json) {
+        if self.values.is_empty() {
+            return;
+        }
+        each_kept(kept, &mut |s| {
+            let plain = self.restore_in(s);
+            *s = plain;
+        });
+    }
+
+    /// The values masked, by their placeholders: what a waiting run keeps, sealed, to go on with.
+    pub fn values(&self) -> BTreeMap<String, String> {
+        self.values.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
+    }
+
+    /// A masker that puts back `values` ([`Self::values`]).
+    pub fn with_values(values: BTreeMap<String, String>) -> Self {
+        Self {
+            values: values
+                .into_iter()
+                .map(|(k, v)| (k.to_ascii_lowercase(), v))
+                .collect(),
+            ..Self::default()
+        }
+    }
+}
+
+/// Each text of a kept conversation, and each field's name, given to `each` to read or to change.
+fn each_kept(value: &mut Json, each: &mut dyn FnMut(&mut String)) {
+    match value {
+        Json::String(s) if !bytes(s) => each(s),
+        Json::Array(items) => items.iter_mut().for_each(|i| each_kept(i, each)),
+        Json::Object(fields) if is_thinking(fields) => {}
+        Json::Object(fields) => {
+            for (mut name, mut v) in std::mem::take(fields) {
+                if !KEPT_OWN.contains(&name.as_str()) {
+                    each(&mut name);
+                    each_kept(&mut v, each);
+                }
+                fields.insert(name, v);
+            }
+        }
+        _ => {}
     }
 }
 

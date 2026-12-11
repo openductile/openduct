@@ -513,6 +513,14 @@ pub fn answer(
         .and_then(|e| e.evaluate(&env).ok())
         .map(|v| crate::template::as_text(&v))
         .filter(|t| !t.trim().is_empty());
+    // A refusal the action says means nothing matched: the empty list, and no page after it.
+    if action.none_found.as_ref().is_some_and(|n| n.is(status, &env)) {
+        return Ok(Answer {
+            result: Value::Null,
+            items: Vec::new(),
+            next: Value::Null,
+        });
+    }
     if status >= 400 {
         let reason = said.unwrap_or_else(|| {
             body.pointer("/error/message")

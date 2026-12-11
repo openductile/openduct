@@ -1,0 +1,68 @@
+format: 2
+name: Each new Google Drive file filed by its kind and listed in a sheet
+description: >-
+  Each file that arrives in a Google Drive inbox folder is moved into a folder named by its kind - Spreadsheets,
+  Images, PDFs, Text or Other - made the first time it is needed, and listed as a row of a Google Sheet: its name, its
+  kind, its link and when it was made. So a shared drop folder stays empty and every file can be found by kind, with
+  a list of what came in. Fixed rules, no model. Needs: a Google Drive credential called google_drive and a Google
+  Sheets credential called google_sheets; the inbox folder's id in the trigger, and in the first step the id of the
+  folder the kinds' folders go in and of the spreadsheet, whose tab Files takes the rows.
+category: Productivity
+trigger:
+  # Change this to your own: the inbox folder's id, the end of its address in Drive.
+  google_drive: { when: new_file, credential: google_drive, folder_id: 1InB0xF0lderIdFromItsAddress, every: 1m }
+# What a test runs on: a file as this trigger gives it.
+sample:
+  id: 1ScAnNeDfIlEiDaBcDeFgHiJkLmNoPq
+  name: Delivery note 2231.pdf
+  mimeType: application/pdf
+  createdTime: "2026-12-10T09:12:00Z"
+  modifiedTime: "2026-12-10T09:12:00Z"
+  webViewLink: https://drive.google.com/file/d/1ScAnNeDfIlEiDaBcDeFgHiJkLmNoPq/view
+  size: "182004"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the folder the kinds' folders go in, and the spreadsheet (the ids at the end of
+      # their addresses).
+      filed_folder_id: '{{ "1FiLeDF0lderIdFromItsAddress" }}'
+      spreadsheet_id: '{{ "1SpReAdShEeTIdFromItsAddress" }}'
+  - name: kind
+    set:
+      folder: >-
+        {{ If(Or(EndsWith(Lower(value.name), ".csv"), value.mimeType = "text/csv"), "Spreadsheets",
+              If(StartsWith(value.mimeType, "image/"), "Images",
+              If(value.mimeType = "application/pdf", "PDFs",
+              If(StartsWith(value.mimeType, "text/"), "Text", "Other")))) }}
+  - name: found
+    google_drive:
+      action: find_files
+      credential: google_drive
+      q: >-
+        '{{ steps.settings.filed_folder_id }}' in parents and name = '{{ steps.kind.folder }}'
+        and mimeType = 'application/vnd.google-apps.folder' and trashed = false
+    retry: { attempts: 3, wait: 10s }
+  - name: missing
+    if:
+      when: "{{ IsEmpty(steps.found) }}"
+      then:
+        - name: made
+          google_drive:
+            action: make_folder
+            credential: google_drive
+            name: "{{ steps.kind.folder }}"
+            parent_id: "{{ steps.settings.filed_folder_id }}"
+  - name: moved
+    google_drive:
+      action: move_file
+      credential: google_drive
+      file_id: "{{ value.id }}"
+      folder_id: "{{ If(IsEmpty(steps.found), steps.made.id, First(steps.found).id) }}"
+  - name: listed
+    google_sheets:
+      action: add_row
+      credential: google_sheets
+      spreadsheet_id: "{{ steps.settings.spreadsheet_id }}"
+      sheet: Files
+      values: ["{{ value.name }}", "{{ steps.kind.folder }}", "{{ value.webViewLink }}", "{{ value.createdTime }}"]
+    retry: { attempts: 3, wait: 10s }

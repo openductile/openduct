@@ -7,6 +7,7 @@
 import { useContext } from "react";
 import type { Step } from "./api";
 import { Area, CredentialsContext, Expr, ModelPicker, Pairs, Text } from "./Steps";
+import { kindLook } from "./credentialLook";
 
 type Fields = Record<string, unknown>;
 type Put = (name: string, value: unknown) => void;
@@ -47,7 +48,7 @@ function Picker(props: { label: string; kinds: string[]; value: string; onChange
         <option value="">{props.optional ? "the same" : credentials.length ? "choose one" : "none yet: add one"}</option>
         {credentials.map((c) => (
           <option key={c.name} value={c.name}>
-            {c.name} ({c.kind})
+            {c.name} ({kindLook(c.kind).name})
           </option>
         ))}
       </select>
@@ -150,7 +151,7 @@ function TableFields({ fields, set, setBody }: { fields: Fields; set: Put; setBo
   );
 }
 
-function EmbedFields({ fields, set, what }: { fields: Fields; set: Put; what: string }) {
+export function EmbedFields({ fields, set, what }: { fields: Fields; set: Put; what: string }) {
   return (
     <div className="row top">
       <Picker label={what} kinds={["ai"]} value={String(fields.embed_with ?? "")} onChange={(v) => set("embed_with", v || undefined)} />

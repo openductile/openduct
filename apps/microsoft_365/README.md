@@ -33,21 +33,21 @@ Three sign-ins, one for each kind of use:
 
 The directory actions need one of the last two; the mail, calendar, Excel, SharePoint and To Do actions need the first.
 
-## Registering this installation with Microsoft (once, by its admin)
+## Your app at Microsoft (made by whoever adds the credential)
 
 For **Sign in with Microsoft** and **Sign in as an admin of the organisation**:
 
 1. In the [Microsoft Entra admin center](https://entra.microsoft.com), **Applications → App registrations → New
    registration**: accounts in any organisation (and personal accounts, if wanted), with a **Web** redirect URI - the
-   one shown in OpenDuct under **Settings → App sign-ins** (`https://<your studio>/oauth/callback`).
+   one shown in the credential's form in OpenDuct (`https://<your studio>/oauth/callback`).
 2. **API permissions → Add → Microsoft Graph → Delegated**: `offline_access`, `Mail.Send`, `Mail.Read`,
    `Calendars.ReadWrite`, `Files.ReadWrite`, `Files.ReadWrite.All` (the files of SharePoint sites the person may
    reach, for the storage step and trigger) and `Sites.ReadWrite.All` (SharePoint lists and libraries). None needs
    an admin's consent; an organization may still ask for it. `Tasks.ReadWrite` for Microsoft To Do. For the admin sign-in also `User.ReadWrite.All`,
    `Group.ReadWrite.All`, `GroupMember.ReadWrite.All`, `User.Invite.All`, `User.RevokeSessions.All`,
    `LicenseAssignment.ReadWrite.All` (these need an admin's consent).
-3. **Certificates & secrets → New client secret**. Copy the **Application (client) ID** and the secret's **Value**
-   into **Settings → App sign-ins**, under each sign-in used.
+3. **Certificates & secrets → New client secret**. Copy the **Application (client) ID** and the secret's **Value**:
+   the credential's form asks for them as its **Client ID** and **Client secret**.
 
 For **An app of the organisation's own**, the organisation registers an app in its own directory (accounts in this
 organisational directory only), adds the same Microsoft Graph permissions as **Application** permissions, has an admin

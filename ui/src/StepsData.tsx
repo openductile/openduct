@@ -103,7 +103,7 @@ function JwtBody(props: { fields: Fields; set: Put; setBody: (v: unknown) => voi
       </div>
       {action === "sign" && (
         <>
-          <Pairs value={asPairs(fields.claims)} onChange={(v) => set("claims", v)} keyLabel="Claim" valueLabel="Value" expressions />
+          <Pairs value={asPairs(fields.claims)} onChange={(v) => set("claims", v)} keyLabel="Claim" valueLabel="Value" marked />
           <div className="row">
             <Text label="Lasts" value={String(fields.expires_in ?? "")} onChange={optional("expires_in")} placeholder="1h (sets exp)" />
             <Text label="Key id (kid)" value={String((fields.header as Fields | undefined)?.kid ?? "")} onChange={(v) => set("header", v ? { ...((fields.header as Fields) ?? {}), kid: v } : undefined)} />

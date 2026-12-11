@@ -576,6 +576,26 @@ fn a_setting_the_model_refuses_is_left_out_and_it_is_asked_again() {
         result(&record, "mood")["metrics"]["ignored_settings"],
         json!(["temperature"])
     );
+    // A service that refuses two things says so one answer at a time: it is asked again once for each.
+    let twice = Model::new(|body, n| match n {
+        0 => {
+            json!({ "status": 400, "body": { "error": { "message": "thinking: Extra inputs are not permitted" } } })
+        }
+        1 => {
+            assert_eq!(body["temperature"], 0.2);
+            json!({ "status": 400, "body": { "error": { "message": "`temperature` is deprecated for this model." } } })
+        }
+        _ => {
+            assert!(body.get("temperature").is_none());
+            json!(r#"{"label": "neutral", "score": 0.5}"#)
+        }
+    });
+    let record = go(w, json!({}), &twice);
+    assert_eq!(record.outcome, Outcome::Done, "{:?}", record.outcome);
+    assert_eq!(
+        result(&record, "mood")["metrics"]["ignored_settings"],
+        json!(["thinking", "temperature"])
+    );
     let refused = Model::new(|_, _| json!({ "status": 401, "body": { "error": { "message": "bad key" } } }));
     match go(w, json!({}), &refused).outcome {
         Outcome::Failed { error, .. } => assert_eq!(error, "ai answered 401: bad key"),

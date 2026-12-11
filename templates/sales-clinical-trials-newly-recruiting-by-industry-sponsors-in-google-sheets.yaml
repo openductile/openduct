@@ -1,0 +1,116 @@
+format: 2
+name: Clinical trials that just started recruiting, by industry sponsors, in Google Sheets
+description: >-
+  For anyone who sells to drug and device companies running trials - sites, labs, recruitment, software: a study that
+  has just opened to patients is a sponsor that is buying. Each morning ClinicalTrials.gov is asked for studies that
+  are recruiting, have a company as lead sponsor and started in the last weeks - of the phases, condition and place
+  chosen - and each study not seen before becomes one row of a sheet: start day, NCT number, title, sponsor, phases,
+  conditions, treatments, planned enrollment, countries and a link to the record. With find_contacts on, Hunter adds
+  a work e-mail address at the sponsor where it knows one; off, no Hunter key is needed. A study is written once.
+  The people named in a study's record are not read. Nothing is sent to a model and no e-mail is sent. Needs: a
+  Google Sheets sign-in called sheets with a sheet named Trials, and - with find_contacts on - a Hunter credential
+  called hunter. ClinicalTrials.gov needs no key.
+category: Sales
+trigger:
+  schedule: { every: day, at: "07:00", timezone: America/New_York }
+timeout: 20m
+# What a test runs on: an event as this trigger gives it.
+sample:
+  scheduled_at: "2026-12-05T12:00:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own. The spreadsheet's id is in its address.
+      spreadsheet: '{{ "your-spreadsheet-id" }}'
+      sheet: '{{ "Trials" }}'
+      # Phases, separated by commas (EARLY_PHASE1, PHASE1, PHASE2, PHASE3, PHASE4, NA), or "" for every phase.
+      phases: '{{ "PHASE2,PHASE3" }}'
+      # A condition or disease (such as diabetes), and a place (a country, a state, a city) - or "" for all.
+      condition: '{{ "" }}'
+      place: '{{ "" }}'
+      # Who leads the study: INDUSTRY for companies; NIH, FED, OTHER_GOV, NETWORK, OTHER for the rest.
+      sponsor_class: '{{ "INDUSTRY" }}'
+      # A study counts as just started when it started within this many days.
+      started_within_days: "{{ 45 }}"
+      # true to look up a work e-mail address at each sponsor with Hunter (it spends Hunter credits);
+      # at most this many sponsors a morning.
+      find_contacts: "{{ false }}"
+      most_lookups: "{{ 20 }}"
+  - name: since
+    set:
+      day: '{{ format_time(add_time(DateTimeValue(value.scheduled_at), 0 - steps.settings.started_within_days, "days"), "%Y-%m-%d") }}'
+  - name: found
+    clinicaltrials_gov:
+      action: search_studies
+      status: RECRUITING
+      phases: "{{ steps.settings.phases }}"
+      sponsor_class: "{{ steps.settings.sponsor_class }}"
+      condition: "{{ steps.settings.condition }}"
+      place: "{{ steps.settings.place }}"
+      started_since: "{{ steps.since.day }}"
+      sort: "StartDate:desc"
+    retry: { attempts: 3, wait: 20s }
+  - name: studies
+    javascript: |
+      // One plain record a study, the oldest start first; each country once.
+      const list = Array.isArray(steps.found) ? steps.found : [];
+      const text = (v) => (v === null || v === undefined ? "" : String(v).replace(/\s+/g, " ").trim());
+      const once = (l) => Array.from(new Set((l || []).map(text).filter((x) => x)));
+      const items = list.filter((s) => s && s.nct_id).map((s) => ({
+        key: text(s.nct_id),
+        started: text(s.start_date),
+        title: text(s.title),
+        sponsor: text(s.sponsor),
+        phases: once(s.phases).join(", "),
+        conditions: once(s.conditions).slice(0, 5).join("; "),
+        treatments: once(s.treatments).slice(0, 5).join("; "),
+        enrollment: s.enrollment === null || s.enrollment === undefined ? "" : s.enrollment,
+        countries: once(s.countries).slice(0, 12).join(", "),
+        link: text(s.link),
+      }));
+      items.sort((a, b) => (a.started < b.started ? -1 : a.started > b.started ? 1 : 0));
+      return { items: items };
+  # A study an earlier morning wrote is passed over.
+  - name: fresh
+    only_new:
+      items: "{{ steps.studies.items }}"
+      key: "{{ item.key }}"
+      remember: 5000
+  - where: "{{ CountRows(steps.fresh) > 0 }}"
+  - name: enrich
+    if:
+      when: "{{ steps.settings.find_contacts }}"
+      then:
+        - name: contacts
+          for_each:
+            items: "{{ FirstN(steps.fresh, steps.settings.most_lookups) }}"
+            steps:
+              - name: lookup
+                hunter:
+                  action: domain_search
+                  credential: hunter
+                  company: "{{ item.sponsor }}"
+                  type: personal
+                  limit: 1
+                retry: { attempts: 2, wait: 20s }
+                on_error: continue
+  - name: table
+    javascript: |
+      // One row a study; the address Hunter found, if any, in the last columns.
+      const looked = steps.contacts || [];
+      const rows = (steps.fresh || []).map((s, i) => {
+        const found = ((looked[i] || {}).lookup || {}).emails;
+        const e = (Array.isArray(found) && found[0]) || {};
+        const who = [e.first_name || "", e.last_name || ""].join(" ").trim();
+        return [s.started, s.key, s.title, s.sponsor, s.phases, s.conditions, s.treatments, s.enrollment, s.countries,
+                s.link, e.value || "", who, e.position || ""];
+      });
+      return { rows: rows, count: rows.length };
+  - name: write
+    google_sheets:
+      action: add_rows
+      credential: sheets
+      spreadsheet_id: "{{ steps.settings.spreadsheet }}"
+      sheet: "{{ steps.settings.sheet }}"
+      rows: "{{ steps.table.rows }}"
+    retry: { attempts: 3, wait: 30s }

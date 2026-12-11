@@ -23,6 +23,9 @@ why it cannot.
 
 Text inside an expression goes in single quotes: `status != 'test'`.
 
+An expression written as one `{{ ... }}` and nothing else is a formula, as in a workflow
+([formula guide](formula-guide.md)).
+
 A pipeline file is YAML, and YAML reads some characters itself. Put the whole expression in double quotes when it
 has a colon followed by a space (as `a ? b : c` does) or ` #`, or when it starts with a quote, `!`, `[`, `{`, `*`,
 `&`, `?`, `|`, `>`, `%` or `@`:
@@ -328,8 +331,10 @@ pipeline orders-clean: map.tax: the expression ends too soon, at character 8:
 
 So that no message and no expression can take over the broker:
 
-- An expression is at most 4,096 bytes long, with brackets nested at most 32 deep and at most 256 operators: a
-  longer calculation is clearer as several `let` names anyway.
+- An expression is at most 4,096 bytes long, with brackets nested at most 32 deep and at most 256 operators, dots
+  and brackets: a longer calculation is clearer as several `let` names anyway.
+- `regex.extractAll` gives at most 10,000 matches; a width in `format`, `padStart` or `padEnd` is at most 1,000
+  characters; `flatten` gives at most 100,000 items.
 - Lists are gone through at most three deep, one inside another, and at most 100,000 steps in all.
 - An expression has 100 milliseconds per message; its answer, and any text it makes, is at most 1 MiB.
 - A pattern compiles to at most 1 MiB, and always runs in time proportional to the text.
@@ -337,8 +342,8 @@ So that no message and no expression can take over the broker:
 
 ## Next to CEL elsewhere
 
-OpenDuct runs CEL's standard functions with its math, sets, encoders and bindings extensions, the text functions of
-its strings extension, and its regex extension. Its own rules, for business data, are where this page says them:
+OpenDuct runs CEL's standard functions with its math, sets, encoders and bindings extensions. The text functions
+(named as CEL's strings extension names them), `join`, `flatten` and `regex.*` are OpenDuct's own. Its own rules, for business data, are where this page says them:
 every number is a decimal (standard CEL keeps whole numbers apart, and `1 + 2.5` would be an error), an operation
 on null gives null (while `== null`, `!= null`, `has` and `type` answer for what is not there, at any depth),
 `regex.extract` gives null rather than an optional, a record is gone through in the order of its names, widths in

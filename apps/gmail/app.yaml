@@ -27,6 +27,7 @@ sign_in:
       extra: { access_type: offline, prompt: consent }
     headers:
       Authorization: "Bearer {{ credential.access_token }}"
+check: find_labels  # what Check, beside a credential, asks: its labels, no email read
 error: value.error.message
 actions:
   send_email:
@@ -109,12 +110,95 @@ actions:
     inputs:
       - { name: message_id, label: "The email's id (from Find emails)", required: true }
     query: { format: full }
+  search_emails:
+    label: Search emails
+    description: >-
+      The newest emails a Gmail search finds, as many as asked at most (10 unless said, up to 50): each one's id and
+      its conversation's, for Read an email's text. One page, so an agent's tool stays short: Find emails gives every
+      page.
+    method: GET
+    path: /users/me/messages
+    inputs:
+      - { name: q, label: "Which, as Gmail searches: such as from:shop@example.com newer_than:7d", required: true }
+      - { name: max, label: "How many at most (1 to 50; 10 unless said)", kind: number }
+    query: { q: "{{ input.q }}", maxResults: "{{ Min(50, Max(1, If(IsBlank(input.max), 10, input.max))) }}" }
+    max_pages: 1
+    items: "has(value.messages) ? value.messages.map(m, {'id': m.id, 'thread_id': m.threadId}) : []"
+    output: { id: text, thread_id: text }
+  read_email_text:
+    label: Read an email's text
+    description: >-
+      One email as a person reads it, for a model or a message: who it is from and to, its subject, date and labels,
+      and its text - the plain-text part, or the HTML part with its tags taken out when there is no plain one, or the
+      snippet when there is neither - up to 20,000 characters. Read an email gives the whole message as Gmail keeps it.
+    method: GET
+    path: "/users/me/messages/{{ input.message_id }}"
+    inputs:
+      - { name: message_id, label: "The email's id (from Find emails)", required: true }
+    query: { format: full }
+    # A message's text is in its own body, or in a part, or in a part of a part (an alternative inside a mixed one):
+    # each is looked at, the plain text first. Gmail's Base64 is the URL-safe one, without its padding. Each name is
+    # worked out in the value of the one after it, so the lists gone through stay within the three allowed.
+    result: >-
+      cel.bind(m,
+        cel.bind(b,
+          cel.bind(all,
+            [value.payload] + (has(value.payload.parts) ? value.payload.parts : [])
+              + (has(value.payload.parts) ? value.payload.parts.map(x, has(x.parts) ? x.parts : []).flatten() : []),
+            {'plain': all.filter(x, x.mimeType == 'text/plain' && has(x.body.data)),
+             'html': all.filter(x, x.mimeType == 'text/html' && has(x.body.data))}),
+          cel.bind(d, size(b.plain) > 0 ? b.plain[0].body.data : (size(b.html) > 0 ? b.html[0].body.data : ''),
+            {'html': size(b.plain) == 0 && size(b.html) > 0, 'h': has(value.payload.headers) ? value.payload.headers : [],
+             'raw': d == '' ? (has(value.snippet) ? value.snippet : '')
+               : string(base64.decode(d.replace('-', '+').replace('_', '/') + ['', '===', '==', '='][size(d) % 4]))})),
+        cel.bind(text,
+          regex.replace(regex.replace(
+            m.html
+              ? regex.replace(regex.replace(regex.replace(regex.replace(m.raw,
+                  '(?is)<(style|script|head)[^>]*>.*?</(style|script|head)>', ' '),
+                  '(?i)<br[^>]*>|</p>|</div>|</tr>|</li>|</h[1-6]>', '\n'), '<[^>]+>', ' '), '[ \t]+', ' ')
+                .replace('&nbsp;', ' ').replace('&amp;', '&').replace('&#39;', "'")
+              : m.raw.replace('\r', ''),
+            '[ \t]*\n[ \t]*', '\n'), '\n{3,}', '\n\n').trim(),
+          {'id': value.id, 'thread_id': value.threadId, 'labels': has(value.labelIds) ? value.labelIds : [],
+             'from': m.h.filter(x, x.name.lowerAscii() == 'from').map(x, x.value).join(', '),
+             'to': m.h.filter(x, x.name.lowerAscii() == 'to').map(x, x.value).join(', '),
+             'subject': m.h.filter(x, x.name.lowerAscii() == 'subject').map(x, x.value).join(' '),
+             'date': m.h.filter(x, x.name.lowerAscii() == 'date').map(x, x.value).join(' '),
+             'text': size(text) > 20000 ? text.substring(0, 20000) : text}))
+    output: { id: text, thread_id: text, from: text, to: text, subject: text, date: text, labels: list, text: text }
+  find_labels:
+    label: Find labels
+    description: >-
+      Every label of the mailbox, Gmail's own (INBOX, SPAM, STARRED...) and yours, each with its id, name and kind
+      (system or user): the ids Move or label an email takes, found by a label's name.
+    method: GET
+    path: /users/me/labels
+    items: "has(value.labels) ? value.labels.map(l, {'id': l.id, 'name': l.name, 'type': has(l.type) ? l.type : 'user'}) : []"
+    output: { id: text, name: text, type: text }
+  make_label:
+    label: Make a label
+    description: >-
+      A new label of your own, shown in Gmail's list of labels and on the emails that have it: its id and name, for
+      Move or label an email. A name already taken is refused. Needs the sign-in "to sort mail too".
+    write: true
+    method: POST
+    path: /users/me/labels
+    inputs:
+      - { name: name, label: "The label's name", required: true }
+    send:
+      name: "{{ input.name }}"
+      labelListVisibility: labelShow
+      messageListVisibility: show
+    result: "{'id': value.id, 'name': value.name}"
+    output: { id: text, name: text }
   change_labels:
     label: Move or label an email
     description: >-
       Labels put on an email and taken off it, by their ids: INBOX, SPAM, TRASH, UNREAD, STARRED and IMPORTANT, or a
       label of your own (Label_...). Taking INBOX off archives it; putting SPAM on moves it to Spam. Needs the sign-in
       "to sort mail too".
+    write: true
     method: POST
     path: "/users/me/messages/{{ input.message_id }}/modify"
     inputs:

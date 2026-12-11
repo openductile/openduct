@@ -12,6 +12,7 @@ import { AgentKits, hasServer, isKit } from "./StepsAgentKits"; // the think too
 import { catalogApp } from "./StepsApps";
 import { WorkflowPicker } from "./StepsMore";
 import { MemoryStoreFields } from "./memoryStores"; // vector stores
+import { EmbedFields } from "./StepsRetrieval"; // memory by meaning
 import { GuardFields } from "./StepsGuard"; // guards
 import type { StepRun } from "./api";
 
@@ -27,8 +28,9 @@ const TOOL_KINDS: { kind: string; label: string; body: () => unknown }[] = [
   { kind: "python", label: "Python", body: () => "result = args" },
   { kind: "agent", label: "Another agent", body: () => ({ credential: "", instructions: "" }) },
   { kind: "browse", label: "A browser", body: () => ({ start: "" }) }, // browser
+  { kind: "a2a_agent", label: "An agent elsewhere (A2A)", body: () => ({ url: "" }) },
 ];
-const NOT_KIND = ["name", "description", "parameters"];
+const NOT_KIND = ["name", "description", "parameters", "handoff"];
 
 /** A new agent step. */
 export function agentStep(name: string) {
@@ -76,16 +78,38 @@ export function AgentBody({ fields, set, setBody }: { fields: Fields; set: Put; 
   const tools = all.filter((t) => !isKit(t)) as Tool[];
   const kits = all.filter(isKit);
   const allow = Array.isArray(fields.allow) ? (fields.allow as string[]) : null;
+  // The tools each of whose calls a person approves first: a list, or the list as `tools` beside how long a run waits
+  // for the answer and the approval page's own words, kept as they are.
+  const approveSet = fields.approve && typeof fields.approve === "object" && !Array.isArray(fields.approve) ? (fields.approve as Fields) : null;
+  const approve = Array.isArray(fields.approve)
+    ? (fields.approve as string[])
+    : Array.isArray(approveSet?.tools)
+      ? (approveSet.tools as string[])
+      : [];
   const names = tools.map((t) => String(t.name ?? ""));
-  // The tools and which may run, in one change: every tool may run unless some may not. An MCP server's tools are
-  // known when the run starts: names in allow that are not a step's are kept for them.
-  const writeTools = (next: Tool[], nextAllow: string[] | null = allow, nextKits: unknown[] = kits) => {
+  // The tools, which may run and which ask a person first, in one change: every tool may run unless some may not.
+  // An MCP server's tools are known when the run starts: names in allow and approve that are not a step's are kept
+  // for them.
+  const writeTools = (next: Tool[], nextAllow: string[] | null = allow, nextKits: unknown[] = kits, nextApprove: string[] = approve) => {
     const served = hasServer(nextKits);
     const kept = nextAllow?.filter((n) => served || next.some((t) => t.name === n)) ?? null;
+    const asked = nextApprove.filter((n) => served || next.some((t) => t.name === n));
     const body: Fields = { ...fields, tools: [...next, ...nextKits] };
     if (kept && (served || kept.length < next.length)) body.allow = kept;
     else delete body.allow;
+    if (asked.length > 0) body.approve = approveSet ? { ...approveSet, tools: asked } : asked;
+    else delete body.approve;
     setBody(body);
+  };
+  const setAsksFirst = (name: string, on: boolean) =>
+    writeTools(tools, allow, kits, on ? [...new Set([...approve, name])] : approve.filter((n) => n !== name));
+  // How long a run waits for a person's answer: the default (7 days) leaves approve a list.
+  const approvalWait = typeof approveSet?.timeout === "string" ? approveSet.timeout : "";
+  const setApprovalWait = (wait: string) => {
+    const rest: Fields = { ...(approveSet ?? {}), tools: approve };
+    if (wait.trim()) rest.timeout = wait.trim();
+    else delete rest.timeout;
+    setBody({ ...fields, approve: Object.keys(rest).length > 1 ? rest : approve });
   };
   const guard = fields.guard && typeof fields.guard === "object" ? (fields.guard as Fields) : null; // guards
   const mayRun = (name: string) => allow === null || allow.includes(name);
@@ -96,6 +120,8 @@ export function AgentBody({ fields, set, setBody }: { fields: Fields; set: Put; 
   const memory = fields.memory && typeof fields.memory === "object" ? (fields.memory as Fields) : null;
   const schema = fields.output && typeof fields.output === "object" ? (fields.output as Fields).schema : undefined;
   const outputKind = schema !== undefined ? "schema" : fields.output === "json" ? "json" : "text";
+  // Whether the model may think first: off (left out), its service's own way (true), or a way its service takes.
+  const thinking = fields.thinking === true ? "true" : typeof fields.thinking === "string" && fields.thinking !== "false" ? fields.thinking : "";
   const number = (name: string) => (
     <label className="narrow" key={name}>
       {name.replace(/_/g, " ")}
@@ -112,6 +138,15 @@ export function AgentBody({ fields, set, setBody }: { fields: Fields; set: Put; 
       <div className="row top">
         <CredentialPicker kind="agent" value={String(fields.credential ?? "")} onChange={(v) => set("credential", v)} />
         <ModelPicker credential={String(fields.credential ?? "")} value={String(fields.model ?? "")} onChange={(v) => set("model", v || undefined)} />
+        <label className="narrow">
+          Thinking
+          <select value={thinking} onChange={(e) => set("thinking", e.target.value === "" ? undefined : e.target.value === "true" ? true : e.target.value)}>
+            <option value="">off</option>
+            <option value="true">as its service does</option>
+            <option value="adaptive">adaptive</option>
+            {!["", "true", "adaptive"].includes(thinking) && <option value={thinking}>{thinking}</option>}
+          </select>
+        </label>
       </div>
       <Area label="Instructions" hint="how the agent behaves and when to use which tool" value={String(fields.instructions ?? "")} onChange={(v) => set("instructions", v || undefined)} />
       <Area label="Input" hint="its goal in each run, text, with formulas in {{ }}" value={String(fields.input ?? "")} onChange={(v) => set("input", v)} />
@@ -125,17 +160,28 @@ export function AgentBody({ fields, set, setBody }: { fields: Fields; set: Put; 
             tool={tool}
             mayRun={mayRun(String(tool.name ?? ""))}
             onMayRun={(on) => setMayRun(String(tool.name ?? ""), on)}
+            asksFirst={approve.includes(String(tool.name ?? ""))}
+            onAsksFirst={(on) => setAsksFirst(String(tool.name ?? ""), on)}
             onChange={(next) => {
-              const renamed = next.name !== tool.name && allow ? allow.map((n) => (n === tool.name ? String(next.name) : n)) : allow;
+              const rename = (list: string[]) => list.map((n) => (n === tool.name ? String(next.name) : n));
+              const renamed = next.name !== tool.name && allow ? rename(allow) : allow;
               writeTools(
                 tools.map((t, j) => (j === i ? next : t)),
                 renamed,
+                kits,
+                next.name !== tool.name ? rename(approve) : approve,
               );
             }}
             onRemove={() => writeTools(tools.filter((_, j) => j !== i))}
           />
         ))}
       </ol>
+      {approve.length > 0 && (
+        <label className="narrow">
+          An approval waits up to
+          <input placeholder="7d" value={approvalWait} onChange={(e) => setApprovalWait(e.target.value)} />
+        </label>
+      )}
       <label className="narrow">
         Add a tool
         <select
@@ -162,6 +208,7 @@ export function AgentBody({ fields, set, setBody }: { fields: Fields; set: Put; 
         </select>
       </label>
       <AgentKits kits={kits} onChange={(next) => writeTools(tools, allow, next)} />
+      <PlanFirst plan={fields.plan} set={(p) => set("plan", p)} />
       <details className="more" open={memory !== null}>
         <summary>Memory</summary>
         <label className="check">
@@ -183,7 +230,15 @@ export function AgentBody({ fields, set, setBody }: { fields: Fields; set: Put; 
               <Text label="Forget after" value={String(memory.forget_after ?? "")} onChange={(v) => set("memory", { ...memory, forget_after: v || undefined })} placeholder="30d" />
             </div>
             <Expr label="Start afresh when" value={String(memory.clear ?? "")} onChange={(v) => set("memory", { ...memory, clear: v || undefined })} />
+            <label className="check">
+              <input type="checkbox" checked={memory.masked === false} onChange={(e) => set("memory", { ...memory, masked: e.target.checked ? false : undefined })} />
+              Keep it as said, personal data and secrets among it
+            </label>
+            <p className="hint">
+              Unticked, it is kept as the model was shown it: e-mail addresses, phone numbers, cards and keys as placeholders, which a later run's tools cannot be given.
+            </p>
             <MemoryStoreFields memory={memory} put={(m) => set("memory", m)} /> {/* vector stores */}
+            <MemoryByMeaning memory={memory} put={(m) => set("memory", m)} />
           </>
         )}
       </details>
@@ -197,6 +252,19 @@ export function AgentBody({ fields, set, setBody }: { fields: Fields; set: Put; 
           <>
             <GuardFields fields={guard} put={(g) => set("guard", g)} agent />
             <Text label="Answer when refused" value={String(guard.refusal ?? "")} onChange={(v) => set("guard", { ...guard, refusal: v || undefined })} placeholder="I can't help with that." />
+            <label className="check">
+              <input
+                type="checkbox"
+                checked={guard.tool_results !== undefined && guard.tool_results !== false}
+                onChange={(e) => set("guard", { ...guard, tool_results: e.target.checked ? true : undefined })}
+              />
+              Check each tool's result too, before the model reads it
+              {typeof guard.tool_results === "object" && guard.tool_results !== null ? " (with rules of its own, set in YAML)" : ""}
+            </label>
+            <p className="hint">
+              Masked as the guard masks, and withheld - the model told why - when its refuse rules match. Topics are not judged on a result. A result is always given to the model as data, never
+              instructions; this does not stop a model from following what it says: Allow and Approve are what limit an agent.
+            </p>
           </>
         )}
       </details>
@@ -223,17 +291,88 @@ export function AgentBody({ fields, set, setBody }: { fields: Fields; set: Put; 
         <div className="row">
           {["max_turns", "max_tool_calls", "max_tokens", "max_total_tokens"].map(number)}
           <Text label="Time" value={String(fields.timeout ?? "")} onChange={(v) => set("timeout", v || undefined)} placeholder="5m" />
+          <label className="narrow">
+            Most it may cost
+            <input
+              inputMode="decimal"
+              placeholder="no most"
+              value={String(fields.max_cost ?? "")}
+              onChange={(e) => set("max_cost", e.target.value.trim() === "" ? undefined : Number.isNaN(Number(e.target.value)) ? e.target.value : Number(e.target.value))}
+            />
+          </label>
         </div>
-        <p className="hint">By default 10 turns, 20 tool calls, 1,024 tokens an answer, 200,000 in all, and 5 minutes.</p>
+        <p className="hint">
+          Most it may cost (max_cost): in a run, in the currency of the installation&apos;s price list, checked before each turn. Its model needs a price in the list, or it is
+          not asked.
+        </p>
+        <p className="hint">
+          By default 10 turns, 20 tool calls, 1,024 tokens an answer (16,000 with thinking on, its thinking among them), 200,000 in all, and 5 minutes.
+        </p>
+        <label className="check">
+          <input type="checkbox" checked={fields.cache !== "off" && fields.cache !== false} onChange={(e) => set("cache", e.target.checked ? undefined : "off")} />
+          Mark where each turn's request begins the same, for the model's service to keep in its cache
+        </label>
+        <p className="hint">Where the service takes such marks: the instructions, and the conversation so far while the model may still call a tool. A service writes to its cache only what is long enough.</p>
       </details>
       <ModelFallback fields={fields} set={set} />
     </>
   );
 }
 
-function ToolCard(props: { tool: Tool; mayRun: boolean; onMayRun: (on: boolean) => void; onChange: (t: Tool) => void; onRemove: () => void }) {
+/** plan, then run it: the whole plan first - every call, in order - its calls made without the model. */
+function PlanFirst(props: { plan: unknown; set: (p: unknown) => void }) {
+  const on = props.plan === true || (typeof props.plan === "object" && props.plan !== null);
+  const plan = (typeof props.plan === "object" && props.plan !== null ? props.plan : {}) as Record<string, unknown>;
+  const put = (key: string, value: string) => {
+    const next: Record<string, unknown> = { ...plan };
+    if (value.trim() === "") delete next[key];
+    else next[key] = Number(value);
+    props.set(Object.keys(next).length ? next : true);
+  };
+  return (
+    <details className="more" open={on}>
+      <summary>Plan first</summary>
+      <label className="check">
+        <input type="checkbox" checked={on} onChange={(e) => props.set(e.target.checked ? true : undefined)} />
+        Make the whole plan first, then have its calls made in order
+      </label>
+      {on && (
+        <div className="row">
+          <label className="narrow">
+            Most calls in a plan
+            <input type="number" min={1} max={20} placeholder="8" value={String(plan.max_steps ?? "")} onChange={(e) => put("max_steps", e.target.value)} />
+          </label>
+          <label className="narrow">
+            New plans after a failure
+            <input type="number" min={0} max={3} placeholder="1" value={String(plan.replans ?? "")} onChange={(e) => put("replans", e.target.value)} />
+          </label>
+        </div>
+      )}
+      <p className="hint">
+        The model calls every tool its plan needs in one answer; the calls are made in that order without it, and it answers from what they gave, with no more calls. A call that fails stops the ones after
+        it, and the model may make a new plan for what is left. Allow and Approve hold for each call as ever.
+      </p>
+    </details>
+  );
+}
+
+function ToolCard(props: {
+  tool: Tool;
+  mayRun: boolean;
+  onMayRun: (on: boolean) => void;
+  asksFirst: boolean;
+  onAsksFirst: (on: boolean) => void;
+  onChange: (t: Tool) => void;
+  onRemove: () => void;
+}) {
   const { tool } = props;
   const kind = toolKind(tool);
+  // A command's or a server's calls are approved by a person already; a browser says what it approves itself.
+  const approves = !["command", "ssh", "browse"].includes(kind);
+  // An agent's tool may be handed the conversation; an A2A agent's arguments are its own (the message).
+  const handsOff = kind === "agent" || kind === "a2a_agent";
+  const ownArguments = kind === "browse" || kind === "a2a_agent";
+  const retry = (tool.retry && typeof tool.retry === "object" ? tool.retry : {}) as { attempts?: number; wait?: string };
   const body = tool[kind];
   const fields = (body && typeof body === "object" ? body : {}) as Fields;
   const setBody = (value: unknown) => props.onChange({ ...tool, [kind]: value });
@@ -258,6 +397,12 @@ function ToolCard(props: { tool: Tool; mayRun: boolean; onMayRun: (on: boolean) 
           <input type="checkbox" checked={props.mayRun} onChange={(e) => props.onMayRun(e.target.checked)} />
           may run
         </label>
+        {approves && (
+          <label className="check" title="Each call waits for a person to approve it: the run waits on an approval page, or - where it cannot wait - asks in the studio">
+            <input type="checkbox" checked={props.asksFirst} onChange={(e) => props.onAsksFirst(e.target.checked)} />
+            asks a person first
+          </label>
+        )}
         <button className="icon-button remove" title="Remove the tool" aria-label="Remove the tool" onClick={props.onRemove}>
           ✕
         </button>
@@ -285,8 +430,27 @@ function ToolCard(props: { tool: Tool; mayRun: boolean; onMayRun: (on: boolean) 
         <>
           <CredentialPicker kind="agent" value={String(fields.credential ?? "")} onChange={(v) => setField("credential", v)} />
           <Area label="Its instructions" value={String(fields.instructions ?? "")} onChange={(v) => setField("instructions", v || undefined)} />
-          <p className="hint">The model gives it its task as args.input.</p>
+          <p className="hint">
+            {tool.handoff === true
+              ? "It goes on with the conversation: the person's message and the turns remembered before it."
+              : "The model gives it its task as args.input."}
+          </p>
         </>
+      )}
+      {kind === "a2a_agent" && (
+        <>
+          <div className="row">
+            <Text label="Its A2A address" value={String(fields.url ?? "")} onChange={(v) => setField("url", v)} placeholder="https://agents.example.com/a2a or its /.well-known/agent-card.json" wide />
+            <CredentialPicker kind="a2a_agent" optional value={String(fields.credential ?? "")} onChange={(v) => setField("credential", v || undefined)} />
+          </div>
+          <p className="hint">The model writes it a message; its answer comes back as text. Spoken as A2A 1.0, over JSON-RPC.</p>
+        </>
+      )}
+      {handsOff && (
+        <label className="check">
+          <input type="checkbox" checked={tool.handoff === true} onChange={(e) => props.onChange({ ...tool, handoff: e.target.checked ? true : undefined })} />
+          Hand the conversation over: its answer is the step&apos;s
+        </label>
       )}
       {app && (
         <>
@@ -309,7 +473,7 @@ function ToolCard(props: { tool: Tool; mayRun: boolean; onMayRun: (on: boolean) 
           <p className="hint">The model fills the action's inputs this step does not give.</p>
         </>
       )}
-      <details>
+      <details hidden={ownArguments}>
         <summary>Arguments the model fills</summary>
         <JsonField
           label="JSON schema"
@@ -317,6 +481,28 @@ function ToolCard(props: { tool: Tool; mayRun: boolean; onMayRun: (on: boolean) 
           onChange={(v) => props.onChange({ ...tool, parameters: v })}
         />
       </details>
+      {!ownArguments && (
+        <details className="more">
+          <summary>When it fails</summary>
+          <p className="hint">Tried again after a wait before the model is told: a service busy for a moment.</p>
+          <div className="row">
+            <label className="narrow">
+              Tries
+              <input
+                type="number"
+                min={1}
+                max={10}
+                value={retry.attempts ?? 1}
+                onChange={(e) => props.onChange({ ...tool, retry: { ...retry, attempts: Number(e.target.value) } })}
+              />
+            </label>
+            <label className="narrow">
+              Wait between
+              <input value={retry.wait ?? "1s"} onChange={(e) => props.onChange({ ...tool, retry: { ...retry, wait: e.target.value } })} />
+            </label>
+          </div>
+        </details>
+      )}
     </li>
   );
 }
@@ -326,7 +512,7 @@ type Call = { turn: number; tool: string; arguments: unknown; result: unknown; m
 
 /** An agent's run: each tool call - what it was given, what came back, how long it took - and each turn's tokens. */
 export function AgentCalls({ step }: { step: StepRun }) {
-  const r = (step.result ?? {}) as { turns?: Turn[]; calls?: Call[]; memory?: { recalled?: number; kept?: number; cleared?: boolean; error?: string } };
+  const r = (step.result ?? {}) as { turns?: Turn[]; calls?: Call[]; memory?: { recalled?: number; kept?: number; cleared?: boolean; error?: string }; exchange?: Exchange; test?: string };
   const calls = r.calls ?? [];
   const turns = r.turns ?? [];
   return (
@@ -370,7 +556,68 @@ export function AgentCalls({ step }: { step: StepRun }) {
           </span>
         )}
         {r.memory?.error && <span className="warn">memory not kept: {r.memory.error}</span>}
+        {r.test && <span>{r.test}</span>}
       </p>
+      <WholeExchange exchange={r.exchange} />
     </div>
+  );
+}
+
+/** The whole exchange of an agent's run, kept where the installation keeps run data: every message, uncut. */
+type Exchange = { messages: { role: string; content?: unknown; tool_calls?: unknown }[]; masked: boolean; limit_bytes: number; left_out?: number };
+
+function WholeExchange({ exchange }: { exchange?: Exchange }) {
+  if (!exchange?.messages?.length) return null;
+  const text = (v: unknown) => (typeof v === "string" ? v : JSON.stringify(v, null, 2));
+  return (
+    <details className="agent-exchange">
+      <summary>
+        The whole exchange: {exchange.messages.length} messages
+        {exchange.masked ? ", masked as the requests to the model were" : ", as it was sent (masking of model calls is off)"}
+        {exchange.left_out ? `, ${exchange.left_out} left out to stay within ${Math.round(exchange.limit_bytes / 1024)} KiB` : ""}
+      </summary>
+      {exchange.messages.map((m, i) => (
+        <div key={i} className="agent-message">
+          <strong>{m.role}</strong>
+          {m.content != null && m.content !== "" && <pre>{text(m.content)}</pre>}
+          {m.tool_calls != null && <pre>{text(m.tool_calls)}</pre>}
+        </div>
+      ))}
+    </details>
+  );
+}
+
+/** A memory looked through by meaning: more turns kept, each with its message's vector, and the older ones nearest a
+ * run's message given back before the last ones. */
+function MemoryByMeaning(props: { memory: Record<string, unknown>; put: (m: Record<string, unknown>) => void }) {
+  const written = props.memory.by_meaning;
+  const by = written && typeof written === "object" ? (written as Record<string, unknown>) : null;
+  const put = (b: Record<string, unknown> | undefined) => props.put({ ...props.memory, by_meaning: b });
+  return (
+    <>
+      <label className="check">
+        <input type="checkbox" checked={by !== null} onChange={(e) => put(e.target.checked ? { embed_with: "", top_k: 3, keep: 100 } : undefined)} />
+        Also give back the older turns nearest each message, by meaning
+      </label>
+      {by && (
+        <>
+          <EmbedFields fields={by} set={(name, value) => put({ ...by, [name]: value })} what="Vectors from" />
+          <div className="row">
+            <label className="narrow">
+              Older turns given back
+              <input type="number" min={1} max={20} value={String(by.top_k ?? 3)} onChange={(e) => put({ ...by, top_k: Number(e.target.value) })} />
+            </label>
+            <label className="narrow">
+              Turns kept to look through
+              <input type="number" min={2} max={1000} value={String(by.keep ?? 100)} onChange={(e) => put({ ...by, keep: Number(e.target.value) })} />
+            </label>
+          </div>
+          <p className="hint">
+            Each run&apos;s message is made a vector by the credential&apos;s embedding model, masked as every request is, and kept with its turn: in the same place, under the same
+            key, forgotten with it. The model is never sent the vectors.
+          </p>
+        </>
+      )}
+    </>
   );
 }

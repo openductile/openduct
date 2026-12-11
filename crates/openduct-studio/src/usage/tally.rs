@@ -5,7 +5,9 @@
 //! workspace - by how it ended, with the AI calls and tokens and the bytes it used. Counts only.
 //!
 //! A run that waits (a form, an approval) is kept each time it stops and when it ends: it is counted as a run once,
-//! when it ends, and what each part used is added as it is kept - as the history shows one run for it.
+//! when it ends, and what each part used is added as it is kept - as the history shows one run for it. Each of its
+//! records holds what the whole run used so far (`usage`) and what the parts before had used (`usage_before`): the
+//! part's own is the one less the other.
 
 use std::collections::BTreeMap;
 
@@ -97,7 +99,14 @@ pub(crate) fn fold(days: &mut Days, workspace: &str, run: &Value, now_ms: i64) -
         _ => {}
     }
     if let Some(used) = run.get("usage") {
-        let n = |name: &str| used.get(name).and_then(Value::as_u64).unwrap_or(0);
+        // What the parts before used was added when they were kept.
+        let of = |from: Option<&Value>, name: &str| {
+            from.and_then(|u| u.get(name))
+                .and_then(Value::as_u64)
+                .unwrap_or(0)
+        };
+        let before = run.get("usage_before");
+        let n = |name: &str| of(Some(used), name).saturating_sub(of(before, name));
         add.ai_calls = n("ai_calls");
         add.ai_tokens_in = n("ai_tokens_in");
         add.ai_tokens_out = n("ai_tokens_out");
@@ -155,6 +164,20 @@ mod tests {
         fold(&mut days, "a", &part("done", 5), 0);
         let a = &days[&("2025-12-05".to_owned(), "a".to_owned())];
         assert_eq!((a.done, a.ai_calls, a.ai_tokens_in), (1, 3, 35));
+        // A later part's record holds the whole run's usage, and what the parts before used: only its own is added.
+        let mut days = Days::new();
+        let first = json!({ "ai_calls": 1, "ai_tokens_in": 10, "bytes_in": 100 });
+        let whole = json!({ "ai_calls": 3, "ai_tokens_in": 35, "bytes_in": 150 });
+        fold(
+            &mut days,
+            "a",
+            &json!({ "status": "waiting", "at": DEC_5, "usage": first }),
+            0,
+        );
+        let last = json!({ "status": "done", "at": DEC_5, "usage": whole, "usage_before": first });
+        fold(&mut days, "a", &last, 0);
+        let a = &days[&("2025-12-05".to_owned(), "a".to_owned())];
+        assert_eq!((a.done, a.ai_calls, a.ai_tokens_in, a.bytes_in), (1, 3, 35, 150));
         // A waiting part that used nothing changes nothing.
         assert!(fold(&mut days, "a", &json!({ "status": "waiting", "at": DEC_5 }), 0).is_none());
     }

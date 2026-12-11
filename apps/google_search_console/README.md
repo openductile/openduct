@@ -16,16 +16,15 @@ Labels and descriptions are our own words.
 **Sign in with Google (Search Console, read only)** (`google_search_console`), as a person who may see the site in
 Search Console. Scope: `https://www.googleapis.com/auth/webmasters.readonly` - it reads, and changes nothing.
 
-### Registering this installation with Google (once, by its admin)
+### Your OAuth client at Google (made by whoever adds the credential)
 
 1. In the [Google Cloud console](https://console.cloud.google.com), make (or pick) a project and turn on the
    **Google Search Console API**.
 2. **APIs & Services → OAuth consent screen**: set it up (Internal, for your own Google Workspace; External
    otherwise), with the scope above.
 3. **APIs & Services → Credentials → Create credentials → OAuth client ID**: a **Web application**, with the
-   authorised redirect URI shown in OpenDuct under **Settings → App sign-ins** (`https://<your studio>/oauth/callback`).
-4. Copy its **Client ID** and **Client secret** into **Settings → App sign-ins → Google Search Console**. One OAuth
-   client serves every Google app of this installation: give it each app's scope, and the same ID and secret to each.
+   authorised redirect URI shown in the credential's form in OpenDuct (`https://<your studio>/oauth/callback`).
+4. In OpenDuct, add a Google Search Console credential, type its **Client ID** and **Client secret**, and **Connect**.
 
 The Search Console scope is one Google checks before an External app may use it with anyone's account; for your own
 Workspace (Internal), it is used at once.

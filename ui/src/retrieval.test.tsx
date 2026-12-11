@@ -77,9 +77,9 @@ describe("retrieval steps", () => {
   it("vector store: each action keeps only its own settings, and each credential its own kind", () => {
     const seen = show("vector_store", { action: "add", credential: "", table: "doc_pieces", pieces: "steps.split.pieces", create: true });
     const database = within(select("Database")).getAllByRole("option").map((o) => o.textContent);
-    expect(database).toEqual(["choose one", "docs-db (postgres)"]);
+    expect(database).toEqual(["choose one", "docs-db (Postgres)"]);
     const vectors = within(select("Vectors from")).getAllByRole("option").map((o) => o.textContent);
-    expect(vectors).toEqual(["choose one", "model (ai)"]);
+    expect(vectors).toEqual(["choose one", "model (AI model)"]);
     fireEvent.change(select("Database"), { target: { value: "docs-db" } });
     fireEvent.change(select("Vectors from"), { target: { value: "model" } });
     fireEvent.change(select("Do"), { target: { value: "search" } });
@@ -110,7 +110,7 @@ describe("retrieval steps", () => {
     fireEvent.change(select("Kept in"), { target: { value: "qdrant" } });
     expect(seen.body).toEqual({ action: "search", store: "qdrant", credential: "", collection: "doc_pieces", query: "q", top_k: 5 });
     const stores = within(select("Store")).getAllByRole("option").map((o) => o.textContent);
-    expect(stores).toEqual(["choose one", "vectors (qdrant)"]);
+    expect(stores).toEqual(["choose one", "vectors (Qdrant)"]);
     fireEvent.change(select("Store"), { target: { value: "vectors" } });
     expect(seen.body.credential).toBe("vectors");
     fireEvent.change(select("Kept in"), { target: { value: "pinecone" } });

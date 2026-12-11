@@ -10,11 +10,11 @@ Creative Commons Attribution 4.0, last updated 2026-11-18, read 2026-11-28.
 
 ## Signing in
 
-- **Sign in with Google** (OAuth 2.0): the install registers once in the
+- **Sign in with Google** (OAuth 2.0): whoever adds the credential makes a client in the
   [Google Cloud console](https://console.cloud.google.com/apis/credentials) - an OAuth client of the kind *Web
-  application*, with the redirect address shown under **Settings → App sign-ins**
-  (`https://<your studio>/oauth/callback`) - and enters its client ID and secret there. Each workspace then connects
-  a Google account that may reach the Firebase project. The permissions asked for are the two the reference names:
+  application*, with the redirect address shown in the credential's form (`https://<your studio>/oauth/callback`) -
+  types its client ID and secret into the credential, and connects a Google account that may reach the Firebase
+  project. The permissions asked for are the two the reference names:
   `https://www.googleapis.com/auth/firebase.database` and `https://www.googleapis.com/auth/userinfo.email`. The token
   is sent as `Authorization: Bearer ...`.
 

@@ -112,7 +112,7 @@ export function ChatTrigger(props: { definition: Definition; record: WorkflowRec
               label="From a front end of your own"
               text={`curl -X POST ${address}/messages \\\n  -H 'content-type: application/json'${password ? " \\\n  -H 'authorization: Bearer <the password>'" : ""} \\\n  -d '{"message": "Hello", "session": "a-long-random-conversation-id"}'`}
             />
-            {!props.record.active && <Info>Turn the workflow on: until then its page says the chat is closed.</Info>}
+            {!props.record.active && <Info>Make the workflow live: until then its page says the chat is closed.</Info>}
           </>
         ) : (
           <Info>Save the workflow to get its chat's address.</Info>
@@ -188,6 +188,8 @@ export function ChatTrigger(props: { definition: Definition; record: WorkflowRec
           <span className="tg-hint">The page asks for it; a front end sends it as a bearer token.</span>
         </label>
       </div>
+
+      <A2aServed id={props.record.id} settings={settings} onChange={onChange} />
 
       <div className="tg-section chat-numbers">
         <label className="tg-field">
@@ -342,6 +344,57 @@ export function TryChat(props: { id: string; definition: Definition; welcome: st
             ))}
           </ul>
         </details>
+      )}
+    </div>
+  );
+}
+
+/** Whether other agents may talk to it over A2A, with a workspace API token: its card's description and examples. */
+function A2aServed(props: { id: string; settings: Settings; onChange: (s: Settings) => void }) {
+  const written = props.settings.a2a;
+  const on = written === true || (written !== null && typeof written === "object");
+  const served = (written && typeof written === "object" ? written : {}) as Record<string, unknown>;
+  const examples = Array.isArray(served.examples) ? (served.examples as string[]) : [];
+  const put = (next: Record<string, unknown>) => {
+    const kept = Object.fromEntries(Object.entries(next).filter(([, v]) => v !== undefined && v !== "" && !(Array.isArray(v) && v.length === 0)));
+    props.onChange(changed(props.settings, null, "a2a", Object.keys(kept).length ? kept : true));
+  };
+  return (
+    <div className="tg-section">
+      <label className="tg-check">
+        <input type="checkbox" checked={on} onChange={(e) => props.onChange(changed(props.settings, null, "a2a", e.target.checked ? true : undefined))} /> Other agents may talk to it, over
+        A2A
+      </label>
+      {on && (
+        <>
+          <label className="tg-field">
+            <span className="tg-name">
+              What it does, for other agents <span className="tg-optional">optional</span>
+            </span>
+            <input value={String(served.description ?? "")} placeholder="the workflow's description" onChange={(e) => put({ ...served, description: e.target.value })} />
+          </label>
+          <label className="tg-field">
+            <span className="tg-name">
+              Examples <span className="tg-optional">one a line</span>
+            </span>
+            <textarea
+              rows={2}
+              value={examples.join("\n")}
+              aria-label="Examples"
+              onChange={(e) =>
+                put({
+                  ...served,
+                  examples: e.target.value
+                    .split("\n")
+                    .map((x) => x.trim())
+                    .filter(Boolean),
+                })
+              }
+            />
+          </label>
+          <Snippet label="Its agent card (with a workspace API token)" text={`${location.origin}/api/workflows/${props.id}/a2a/.well-known/agent-card.json`} />
+          <span className="tg-hint">Reached with a workspace API token (Settings, API tokens): an editor&apos;s to send messages. Spoken as A2A 1.0, over JSON-RPC.</span>
+        </>
       )}
     </div>
   );

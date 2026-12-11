@@ -124,6 +124,7 @@ impl ClusterArgs {
 
     /// The secret the brokers share, when this broker is one of a cluster and has one: the studio's keys are kept
     /// in the cluster under it, so every node uses the same ones.
+    #[cfg(feature = "studio")] // used by `openduct start` only
     pub(crate) fn shared_secret(&self) -> Result<Option<String>, String> {
         if !self.replicated() {
             return Ok(None);

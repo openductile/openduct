@@ -12,9 +12,9 @@ Written by hand from Splitwise's API v3.0 reference and its OpenAPI description 
 
 Two ways:
 
-- **Sign in with Splitwise** (OAuth 2.0): register an app once at <https://secure.splitwise.com/apps> with the
-  callback address shown under **Settings → App sign-ins** (`https://<your studio>/oauth/callback`) and enter its
-  consumer key and secret there; each person then connects under **Credentials → Connect**.
+- **Sign in with Splitwise** (OAuth 2.0): register an app at <https://secure.splitwise.com/apps> with the callback
+  address shown in the credential's form (`https://<your studio>/oauth/callback`), type its consumer key and secret
+  into the credential, and press **Connect**.
 - **Your app's API key**: on the same app page, **Generate API key** gives a key for your own Splitwise account only.
 
 ## Actions

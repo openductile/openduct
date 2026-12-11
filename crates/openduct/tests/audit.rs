@@ -131,8 +131,14 @@ fn every_change_is_written_down_with_who_made_it_and_read_only_by_its_workspace_
         Some(&tried.to_string()),
     );
     assert_eq!(test.status, 200, "{}", test.body);
-    // Reading changes nothing.
+    // Reading changes nothing; nor does saying what a push would change (`openduct workflow diff`).
     assert_eq!(call(&studio, &one, "GET", "/api/workflows", None).status, 200);
+    let diff = json!({
+        "workflows": [{ "file": "orders.yaml", "definition": definition["definition"], "on": false }],
+        "dry_run": true
+    });
+    let shown = call(&studio, &one, "POST", "/api/cicd/push", Some(&diff.to_string()));
+    assert_eq!(shown.status, 200, "{}", shown.body);
 
     // A member added as an editor, and an API token made and used.
     let grace = json!({

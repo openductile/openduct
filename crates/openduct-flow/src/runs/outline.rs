@@ -6,7 +6,8 @@
 //! can quote a service's answer). It is what a history keeps of a run when its workflow keeps only steps, and what the
 //! studio shows of a run whose workflow hides its values. In an installation that keeps no record values (Keep
 //! nothing), it is all a history keeps of any run: without the data saved with it either, and with an error's kind
-//! and status code in place of its words.
+//! and status code in place of its words. A workflow's goal, measured, is kept in every outline: its numbers are
+//! counts of the run's records, as its usage is.
 
 use serde_json::{Map, Value as Json, json};
 
@@ -34,7 +35,17 @@ impl Why {
 /// The fields of a run's record an outline keeps as they are: none of them holds a value of the run's - but `data`,
 /// the values a step saved with the run on purpose, which Keep nothing leaves out too. `usage` is what the run used
 /// (its AI calls and tokens, its bytes in and out), counts only: the installation's usage is added up from it.
-const KEPT: &[&str] = &["run", "at", "status", "ms", "trace", "data", "saved_ms", "usage"];
+const KEPT: &[&str] = &[
+    "run",
+    "at",
+    "status",
+    "ms",
+    "trace",
+    "data",
+    "saved_ms",
+    "usage",
+    "usage_before",
+];
 
 /// `run` (a run as its history keeps it) without its values. With `answer`, a `respond` step keeps its result: the
 /// answer its caller was given already, which the caller's wait reads from the history.
@@ -44,6 +55,11 @@ pub fn outline(run: &Json, why: Why, answer: bool) -> Json {
         if let Some(v) = run.get(*name) {
             out.insert((*name).to_owned(), v.clone());
         }
+    }
+    // What the workflow is for, measured: the numbers and the sentence - counts, as the usage is - without the
+    // formula's own words where it could not be worked out.
+    if let Some(goal) = run.get("goal").filter(|g| g.is_object()) {
+        out.insert("goal".to_owned(), super::goal::in_outline(goal));
     }
     said_in_place(&mut out, run.get("error"), why);
     // What started it, by kind and time only.
@@ -85,15 +101,20 @@ pub fn kept_nothing(run: &Json) -> bool {
     run.get("kept").and_then(Json::as_str) == Some(NOTHING)
 }
 
-/// An error's words replaced by why they are not shown - and, in Keep nothing, by its kind and status code too.
+/// An error's words replaced by why they are not shown - in Keep nothing, by what happened in fixed words (its kind and
+/// status code), with its kind kept beside it too.
 fn said_in_place(out: &mut Map<String, Json>, error: Option<&Json>, why: Why) {
     match error.filter(|e| !e.is_null()) {
-        Some(e) => {
+        Some(e) if why == Why::NothingKept => {
+            // What happened, in fixed words - "answered 403", "timed out" - so a failure still says what to put
+            // right; never the words, which can quote what a service said.
+            let words = e.as_str().map_or_else(|| e.to_string(), str::to_owned);
+            let kind = crate::keep_values::error_kind(&words);
+            out.insert("error".to_owned(), json!(crate::keep_values::said_of(&kind)));
+            out.insert("error_kind".to_owned(), kind);
+        }
+        Some(_) => {
             out.insert("error".to_owned(), json!(why.said()));
-            if why == Why::NothingKept {
-                let words = e.as_str().map_or_else(|| e.to_string(), str::to_owned);
-                out.insert("error_kind".to_owned(), crate::keep_values::error_kind(&words));
-            }
         }
         None => {
             out.insert("error".to_owned(), Json::Null);
@@ -103,7 +124,8 @@ fn said_in_place(out: &mut Map<String, Json>, error: Option<&Json>, why: Why) {
 
 fn step(s: &Json, why: Why, answer: bool) -> Json {
     let mut out = Map::new();
-    for name in ["name", "kind", "attempts", "ms"] {
+    // Where it ran (a loop's item, a branch) and the step it undid: the workflow's own names, and numbers.
+    for name in ["name", "kind", "attempts", "ms", "place", "undo_of"] {
         if let Some(v) = s.get(name) {
             out.insert(name.to_owned(), v.clone());
         }
@@ -121,7 +143,15 @@ fn step(s: &Json, why: Why, answer: bool) -> Json {
             .filter(|(_, v)| v.is_number())
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
-        json!({ "usage": counts })
+        // With the model that used them, by its name: what a price list reads to say what the run cost.
+        match s
+            .pointer("/result/model")
+            .and_then(Json::as_str)
+            .filter(|m| crate::prices::model_name_ok(m))
+        {
+            Some(model) => json!({ "usage": counts, "model": model }),
+            None => json!({ "usage": counts }),
+        }
     } else {
         Json::Null
     };
@@ -206,7 +236,28 @@ mod tests {
             "a caller's answer is held in memory, not here"
         );
         assert_eq!(o["steps"][0]["result"]["usage"]["prompt_tokens"], 10);
-        assert!(o["error"].as_str().unwrap_or_default().starts_with("not kept"));
+        // In the words' place, what happened: the status code, never what the service said.
+        let said = "answered 500; its words are not kept: this installation keeps no record values";
+        assert_eq!(
+            (o["error"].as_str(), o["steps"][2]["error"].as_str()),
+            (Some(said), Some(said))
+        );
+        assert_eq!(
+            o["steps"][0]["error"],
+            Json::Null,
+            "a step that did not fail says nothing"
+        );
+        // The model that used the tokens is kept by its name, when it has the shape of one: never a text.
+        let mut named = run();
+        named["steps"][0]["result"]["model"] = json!("small-1-2026-10-01");
+        let o = outline(&named, Why::NothingKept, false);
+        assert_eq!(
+            o["steps"][0]["result"],
+            json!({ "usage": { "prompt_tokens": 10, "completion_tokens": 5 }, "model": "small-1-2026-10-01" })
+        );
+        named["steps"][0]["result"]["model"] = json!("Dear a@x.example, your order");
+        let o = outline(&named, Why::NothingKept, false);
+        assert!(o["steps"][0]["result"].get("model").is_none());
     }
 
     #[test]
@@ -215,8 +266,16 @@ mod tests {
         let used =
             json!({ "ai_calls": 1, "ai_tokens_in": 10, "ai_tokens_out": 5, "bytes_in": 64, "bytes_out": 32 });
         whole["usage"] = used.clone();
+        // A later part of a run that waited: what its parts before used is kept beside it.
+        let before = json!({ "ai_calls": 1, "ai_tokens_in": 4 });
+        whole["usage_before"] = before.clone();
         for why in [Why::NotKept, Why::Hidden, Why::NothingKept] {
-            assert_eq!(outline(&whole, why, false)["usage"], used, "{why:?}");
+            let kept = outline(&whole, why, false);
+            assert_eq!(
+                (&kept["usage"], &kept["usage_before"]),
+                (&used, &before),
+                "{why:?}"
+            );
         }
     }
 

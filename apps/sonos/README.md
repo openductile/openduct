@@ -10,9 +10,9 @@ OpenAPI description on each command's page and the Authorize page. Labels and de
 
 ## Signing in
 
-1. The install registers once: at <https://developer.sonos.com>, create a control integration, give it the callback
-   address shown under **Settings → App sign-ins** (`https://<your studio>/oauth/callback`), and enter its client key
-   and secret there.
+1. Whoever adds the credential makes an integration: at <https://developer.sonos.com>, create a control integration,
+   give it the callback address shown in the credential's form (`https://<your studio>/oauth/callback`), and type its
+   client key and secret into the credential.
 2. The person whose speakers they are connects under **Credentials → Connect**, signs in with their Sonos account and
    allows the integration to control them (scope `playback-control-all`).
 

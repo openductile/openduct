@@ -1,7 +1,7 @@
 // Copyright 2026 Ductile AI, Inc
 // SPDX-License-Identifier: Apache-2.0
 
-// An agent's tools beside its steps: a place to think (its reasoning kept in the record) and the tools of MCP
+// An agent's tools beside its steps: a place to think (a notepad, its notes kept in the record) and the tools of MCP
 // servers, each server's listed when the run starts - all of them, or only those included, or all but those excluded.
 
 import { CredentialPicker, Text } from "./Steps";
@@ -37,7 +37,7 @@ export function AgentKits({ kits, onChange }: { kits: unknown[]; onChange: (next
     <>
       <label className="check">
         <input type="checkbox" checked={thinks} onChange={(e) => write(e.target.checked, servers)} />
-        A place to think: the model writes its reasoning down before it acts, kept in the record
+        A place to think: a notepad the model writes notes in before it acts, kept in the record
       </label>
       <p className="field-label">MCP servers</p>
       <ol className="tools-list">

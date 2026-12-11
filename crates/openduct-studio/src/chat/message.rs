@@ -213,7 +213,7 @@ fn now_ms() -> i64 {
 }
 
 /// The message kept on the workflow's topic, keyed by its conversation: the id its run will have.
-async fn queue(
+pub(super) async fn queue(
     state: &State,
     id: &str,
     session: &str,

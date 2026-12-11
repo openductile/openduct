@@ -10,13 +10,28 @@ import { kindOf } from "../Steps";
 import type { ListPath, Part as Which, StepPath } from "./paths";
 import { keyOf } from "./paths";
 import { ROUTING, aiBranches } from "./aiBranches"; // more AI steps
+import { parallelBranches } from "./parallelBranches"; // steps that go at the same time
+
+/** The kinds of step whose branches stand side by side and join again. */
+const SPLITS = ["if", "switch", "parallel", ...ROUTING];
 
 export const NODE_W = 196;
 export const NODE_H = 46;
+/** An empty branch's place: only as wide as "+ add a step", so a step with many empty branches stays compact. */
+export const EMPTY_W = 112;
 const SMALL = 16;
-const GAP_Y = 32;
+/** The room between one row and the next: enough for a branch's name and its + to sit clear of the lines. */
+const GAP_Y = 44;
+/** More room under a step that branches: each branch's name and its + stand on its own line, over its first step. */
+const NAMED = 24;
 const GAP_X = 28;
 const PAD = 16;
+/** Room at a loop box's top for its first line's name ("each", "try") and +, inside the box: below the box's own name in its corner. */
+const LOOP_NAMED = 44;
+/** How far right of its box a loop's way back runs: its name ("next item") centred on it clears the box's edge. */
+const AROUND = 44;
+/** Half a way back's name, and a little air: a loop's column keeps room for both, so a branch beside it stays clear. */
+const BACK_NAME = 40;
 
 export type NodeKind = "trigger" | "step" | "join" | "empty" | "end" | "loop-box";
 
@@ -30,7 +45,7 @@ export type LaidNode = {
   /** The step's place, for a step (and the list an empty branch belongs to). */
   at?: StepPath;
   step?: Step;
-  /** For an empty branch: which one. */
+  /** For an empty branch: which one; for a loop's box, what kind of loop. */
   label?: string;
 };
 
@@ -42,6 +57,8 @@ export type LaidEdge = {
   insert?: StepPath;
   label?: string;
   back?: boolean;
+  /** A loop's way back: how far right of the loop's column it runs, past the right of its box. */
+  around?: number;
 };
 
 export type Laid = { nodes: LaidNode[]; edges: LaidEdge[]; width: number; height: number };
@@ -51,7 +68,7 @@ type Part = { width: number; height: number };
 type Branch = { part: Which; label: string; steps: Step[] };
 
 /** The branches a step splits into, left to right: an if's then and else; a switch's cases, then its default. */
-function branchesOf(step: Step): Branch[] {
+export function branchesOf(step: Step): Branch[] {
   const kind = kindOf(step);
   if (kind === "if") {
     const b = (step.if ?? {}) as { then?: Step[]; else?: Step[] };
@@ -68,15 +85,19 @@ function branchesOf(step: Step): Branch[] {
     ];
   }
   if (ROUTING.includes(kind)) return aiBranches(step); // more AI steps
+  if (kind === "parallel") return parallelBranches(step);
   return [];
 }
 
+/** Steps that hold a list of steps run again and again in a box: a loop's, for each item; a repeat's, until good. */
+const LOOPS = ["for_each", "repeat"];
+
 function loopOf(step: Step): Step[] {
-  return ((step.for_each ?? {}) as { steps?: Step[] }).steps ?? [];
+  return ((step.for_each ?? step.repeat ?? {}) as { steps?: Step[] }).steps ?? [];
 }
 
 function measureList(steps: Step[]): Part {
-  if (steps.length === 0) return { width: NODE_W, height: SMALL };
+  if (steps.length === 0) return { width: EMPTY_W, height: SMALL };
   let width = NODE_W;
   let height = 0;
   steps.forEach((s, i) => {
@@ -89,18 +110,19 @@ function measureList(steps: Step[]): Part {
 
 function measureStep(step: Step): Part {
   const kind = kindOf(step);
-  if (kind === "if" || kind === "switch" || ROUTING.includes(kind)) {
+  if (SPLITS.includes(kind)) {
     const parts = branchesOf(step).map((b) => measureList(b.steps));
     return {
       width: Math.max(NODE_W, parts.reduce((w, p) => w + p.width, 0) + GAP_X * (parts.length - 1)),
-      height: NODE_H + GAP_Y + Math.max(0, ...parts.map((p) => p.height)) + GAP_Y + SMALL,
+      height: NODE_H + GAP_Y + NAMED + Math.max(0, ...parts.map((p) => p.height)) + GAP_Y + SMALL,
     };
   }
-  if (kind === "for_each") {
+  if (LOOPS.includes(kind)) {
     const inner = measureList(loopOf(step));
     return {
-      width: Math.max(NODE_W, inner.width + PAD * 2),
-      height: NODE_H + GAP_Y / 2 + PAD + inner.height + GAP_Y / 2 + SMALL + PAD,
+      // The box, and on both sides (the column stays centred) the way back and its name.
+      width: Math.max(NODE_W, inner.width + PAD * 2) + 2 * (AROUND + BACK_NAME),
+      height: NODE_H + GAP_Y / 2 + PAD + LOOP_NAMED + inner.height + GAP_Y + SMALL + PAD,
     };
   }
   return { width: NODE_W, height: NODE_H };
@@ -115,8 +137,8 @@ class Builder {
     return n.id;
   }
 
-  edge(source: string, target: string, insert?: StepPath, label?: string, back?: boolean) {
-    this.edges.push({ id: `${source}->${target}${back ? "/back" : ""}`, source, target, insert, label, back });
+  edge(source: string, target: string, insert?: StepPath, label?: string, back?: boolean, around?: number) {
+    this.edges.push({ id: `${source}->${target}${back ? "/back" : ""}`, source, target, insert, label, back, ...(around ? { around } : {}) });
   }
 
   /**
@@ -128,9 +150,9 @@ class Builder {
       const id = this.node({
         id: `empty:${list.join("/")}`,
         kind: "empty",
-        x: cx - NODE_W / 2,
+        x: cx - EMPTY_W / 2,
         y,
-        width: NODE_W,
+        width: EMPTY_W,
         height: SMALL,
         at: { list, index: 0 },
         label: firstLabel,
@@ -156,11 +178,11 @@ class Builder {
     this.node({ id, kind: "step", x: cx - NODE_W / 2, y, width: NODE_W, height: NODE_H, at, step });
     this.edge(from, id, at, label);
     const base: ListPath = [...at.list, at.index];
-    if (kind === "if" || kind === "switch" || ROUTING.includes(kind)) {
+    if (SPLITS.includes(kind)) {
       const branches = branchesOf(step);
       const parts = branches.map((b) => measureList(b.steps));
       const total = parts.reduce((w, p) => w + p.width, 0) + GAP_X * (branches.length - 1);
-      const top = y + NODE_H + GAP_Y;
+      const top = y + NODE_H + GAP_Y + NAMED;
       let left = cx - total / 2;
       const ends = branches.map((b, i) => {
         const width = parts[i]?.width ?? NODE_W;
@@ -173,28 +195,44 @@ class Builder {
       branches.forEach((b, i) => this.edge(ends[i] ?? id, join, { list: [...base, b.part], index: b.steps.length }));
       return join;
     }
-    if (kind === "for_each") {
+    if (LOOPS.includes(kind)) {
       const steps = loopOf(step);
       const inner = measureList(steps);
       const width = Math.max(NODE_W, inner.width + PAD * 2);
       const boxTop = y + NODE_H + GAP_Y / 2;
-      const boxHeight = PAD + inner.height + GAP_Y / 2 + SMALL + PAD;
-      this.node({ id: `box:${keyOf(at)}`, kind: "loop-box", x: cx - width / 2, y: boxTop, width, height: boxHeight });
-      const end = this.list(steps, [...base, "steps"], cx, boxTop + PAD, id, "each");
+      const boxHeight = PAD + LOOP_NAMED + inner.height + GAP_Y + SMALL + PAD;
+      const repeats = kind === "repeat";
+      this.node({ id: `box:${keyOf(at)}`, kind: "loop-box", x: cx - width / 2, y: boxTop, width, height: boxHeight, label: repeats ? "repeat until good" : "for each" });
+      const end = this.list(steps, [...base, "steps"], cx, boxTop + PAD + LOOP_NAMED, id, repeats ? "try" : "each");
       const again = this.node({
         id: `join:${keyOf(at)}`,
         kind: "join",
         x: cx - SMALL / 2,
-        y: boxTop + PAD + inner.height + GAP_Y / 2,
+        y: boxTop + PAD + LOOP_NAMED + inner.height + GAP_Y,
         width: SMALL,
         height: SMALL,
       });
       this.edge(end, again, { list: [...base, "steps"], index: steps.length });
-      this.edge(again, id, undefined, "next item", true);
+      this.edge(again, id, undefined, repeats ? "until good" : "next item", true, width / 2 + AROUND);
       return again;
     }
     return id;
   }
+}
+
+/**
+ * Every step's place in the order a reader meets them on the canvas: top to bottom; a branch's steps after the step
+ * that branches, its left branch first, then the next; a loop's own steps after the loop; then what comes after.
+ */
+export function readingOrder(steps: Step[], list: ListPath = []): StepPath[] {
+  const out: StepPath[] = [];
+  steps.forEach((step, index) => {
+    out.push({ list, index });
+    const base: ListPath = [...list, index];
+    for (const b of branchesOf(step)) out.push(...readingOrder(b.steps, [...base, b.part]));
+    if (LOOPS.includes(kindOf(step))) out.push(...readingOrder(loopOf(step), [...base, "steps"]));
+  });
+  return out;
 }
 
 /** The diagram of `definition`. */

@@ -34,7 +34,9 @@ pub struct BrokerConfig {
     pub idle_timeout: Duration,
     /// The longest a Fetch may wait for data, whatever the client asks.
     pub max_fetch_wait: Duration,
-    /// Create a topic when a client writes to or asks for one that does not exist.
+    /// Create a topic when a client writes to or asks for one that does not exist (a fetch never does; nor does a
+    /// Metadata request that asks not to). Off in [`BrokerConfig::new`]; `openduct serve` and `openduct start` turn it
+    /// on unless told not to, and access rules turn it off.
     pub auto_create_topics: bool,
     /// Partitions of a topic created automatically or without a partition count.
     pub default_partitions: i32,

@@ -530,3 +530,61 @@ fn workflows_are_pulled_diffed_pushed_rolled_back_and_promoted_from_the_command_
             .contains("Prod deploy")
     });
 }
+
+#[test]
+fn a_credential_only_steps_switched_off_by_the_settings_use_is_a_warning_not_a_refusal() {
+    let data = tempfile::tempdir().unwrap();
+    let running = start(data.path());
+    let studio = running.studio.clone();
+    let signed = owner(&studio);
+    let ci = token(&studio, &signed, json!({ "name": "CI deploy", "role": "editor" }));
+    let dir = tempfile::tempdir().unwrap();
+    let file = |own_twilio: &str| {
+        format!(
+            "name: Texts\ntrigger: manual\nsteps:\n  - name: settings\n    set: {{ own_twilio: \"{{{{ {own_twilio} }}}}\" }}\n  \
+             - name: twilio_side\n    if:\n      when: \"{{{{ steps.settings.own_twilio }}}}\"\n      then:\n        \
+             - name: brands\n          http: {{ credential: twilio, url: \"https://t.example/brands\" }}\n"
+        )
+    };
+    std::fs::write(dir.path().join("texts.yaml"), file("false")).unwrap();
+    let folder = dir.path().to_str().unwrap();
+
+    // Switched off by its own settings: diff and push go ahead, and say what is missing and where.
+    let warned = "warning: Texts: the workspace has no credential twilio, which only steps its own settings switch \
+                  off use (brands)";
+    let (code, out, err) = cli(&studio, &ci, &["diff", folder]);
+    assert_eq!(code, 0, "{out}{err}");
+    assert!(
+        out.contains("+ Texts (texts.yaml): new, v1, off") && out.contains(warned),
+        "{out}"
+    );
+    let (code, out, err) = cli(&studio, &ci, &["push", folder]);
+    assert_eq!(code, 0, "{out}{err}");
+    assert!(out.contains("1 new, 0 changed") && out.contains(warned), "{out}");
+    assert_eq!(workflow_named(&studio, &signed, "Texts")["active"], false);
+    let (code, out, err) = cli(&studio, &ci, &["push", folder, "--json"]);
+    assert_eq!(code, 0, "{out}{err}");
+    let body: Value = serde_json::from_str(out.trim()).unwrap();
+    assert_eq!(
+        body["workflows"][0]["switched_off"],
+        json!([{ "kind": "credential", "name": "twilio", "steps": ["brands"] }])
+    );
+
+    // Switched on in the file: the step can run, and the workspace lacks what it uses - refused, as before.
+    std::fs::write(dir.path().join("texts.yaml"), file("true")).unwrap();
+    for command in ["diff", "push"] {
+        let (code, out, err) = cli(&studio, &ci, &[command, folder]);
+        assert_eq!(code, 2, "{command}: {out}{err}");
+        assert!(
+            err.contains("Texts (texts.yaml) needs credential twilio"),
+            "{command}: {err}"
+        );
+    }
+    credential(&studio, &signed, "twilio");
+    let (code, out, err) = cli(&studio, &ci, &["push", folder]);
+    assert_eq!(code, 0, "{out}{err}");
+    assert!(
+        out.contains("0 new, 1 changed") && !out.contains("warning:"),
+        "{out}"
+    );
+}

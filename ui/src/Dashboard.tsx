@@ -168,15 +168,22 @@ function Ring({ value }: { value: number | null }) {
   );
 }
 
+/**
+ * What a bar of the chart is called. The period ends now, so a day's bar is the 24 hours up to its right edge: it is
+ * named by the day it ends on, and today's runs are under today. An hour's bar is named by the hour it starts in.
+ */
+export function barLabel(board: Pick<Board, "from" | "bucket_ms" | "range">, i: number): string {
+  if (board.range === "1d") return `${new Date(board.from + i * board.bucket_ms).getHours()}:00`;
+  const ends = new Date(board.from + (i + 1) * board.bucket_ms - 1);
+  return ends.toLocaleDateString(undefined, { month: "short", day: "numeric" });
+}
+
 /** Runs over the period, a bar each hour (a day) or day, done / failed / stopped stacked. */
 function RunsChart({ board }: { board: Board }) {
   const buckets = board.runs.buckets;
   const most = Math.max(1, ...buckets.map((b) => b.done + b.failed + b.skipped));
   const w = 100 / Math.max(1, buckets.length);
-  const label = (i: number) => {
-    const at = new Date(board.from + i * board.bucket_ms);
-    return board.range === "1d" ? `${at.getHours()}:00` : at.toLocaleDateString(undefined, { month: "short", day: "numeric" });
-  };
+  const label = (i: number) => barLabel(board, i);
   const every = board.range === "1d" ? 6 : board.range === "7d" ? 1 : 5;
   return (
     <div className="chart">
@@ -254,7 +261,6 @@ function Alerts(props: { alerts: Alert[]; onGo: (path: string) => void }) {
               {!shared && <span className="hint">{a.detail}</span>}
             </span>
             <button className="quiet" onClick={() => props.onGo(a.action.path)}>
-              <Sym name="arrow" />
               {a.action.label}
             </button>
           </li>
@@ -281,7 +287,7 @@ function GettingStarted(props: { board: Board; canEdit: boolean; onGo: (path: st
   const steps = [
     { done: props.board.credentials > 0, label: "Connect an app", hint: "A model, a messenger, a database: its key, kept sealed", action: () => props.onGo("/credentials#add") },
     { done: props.board.workflows.total > 0, label: "Make a workflow", hint: "From a template, or from nothing", action: () => props.onGo("/templates") },
-    { done: props.board.workflows.on > 0, label: "Turn it on", hint: "Its trigger starts runs from then on", action: () => props.onGo("/workflows") },
+    { done: props.board.workflows.on > 0, label: "Make it live", hint: "Its trigger starts runs from then on", action: () => props.onGo("/workflows") },
     { done: ran, label: "See it run", hint: "Each run, step by step, in Runs", action: () => props.onGo("/runs") },
   ];
   const left = steps.filter((s) => !s.done).length;
@@ -295,13 +301,13 @@ function GettingStarted(props: { board: Board; canEdit: boolean; onGo: (path: st
         </span>
         <button
           className="quiet put-away"
+          title="Hides Getting started for this workspace in this browser; nothing is deleted"
           onClick={() => {
             keep(`openduct.started.${props.board.workspace.id}`, "hidden");
             setHidden(true);
           }}
         >
-          <Sym name="close" />
-          Put away
+          Hide the guide
         </button>
       </div>
       <div className="progress" aria-hidden="true">
@@ -317,7 +323,6 @@ function GettingStarted(props: { board: Board; canEdit: boolean; onGo: (path: st
             </span>
             {!s.done && (
               <button className="quiet" onClick={s.action}>
-                <Sym name="arrow" />
                 Start
               </button>
             )}
@@ -353,7 +358,7 @@ function Client(props: { range: Range; workspace: string; canEdit: boolean; onGo
     <div className="dash">
       <GettingStarted board={board} canEdit={props.canEdit} onGo={props.onGo} onNewWorkflow={props.onNewWorkflow} />
       <div className="tiles">
-        <Tile label="Workflows on" value={`${board.workflows.on} / ${board.workflows.total}`} note={board.workflows.never_ran ? `${board.workflows.never_ran} never ran` : "each has run"} />
+        <Tile label="Workflows live" value={`${board.workflows.on} / ${board.workflows.total}`} note={board.workflows.never_ran ? `${board.workflows.never_ran} never ran` : "each has run"} />
         <Tile label="Runs" value={board.runs.total} note={`${board.runs.done} done · ${board.runs.failed} failed · ${board.runs.skipped} stopped`} />
         <Tile label="Success" value={percent(board.success_percent)} tone={board.success_percent == null ? undefined : board.success_percent >= 95 ? "good" : board.success_percent >= 80 ? "warn" : "bad"} note="of runs that finished">
           <Ring value={board.success_percent} />
@@ -379,7 +384,7 @@ function Client(props: { range: Range; workspace: string; canEdit: boolean; onGo
             <div className="card-head">
               <span>Workflows</span>
               <button className="quiet link" onClick={() => props.onGo("/workflows")}>
-                All workflows ›
+                All workflows
               </button>
             </div>
             {busiest.length === 0 ? (
@@ -400,7 +405,7 @@ function Client(props: { range: Range; workspace: string; canEdit: boolean; onGo
                   {busiest.map((w) => (
                     <tr key={w.id} onClick={() => props.onGo(`/workflows/${w.id}`)}>
                       <td>
-                        <span className={`dot ${w.active ? "done" : ""}`} title={w.active ? "On" : "Off"} /> {w.name}
+                        <span className={`dot ${w.active ? "done" : ""}`} title={w.active ? "Live" : "Draft"} /> {w.name}
                       </td>
                       <td className="num">{w.runs}</td>
                       <td className={`num${w.failed ? " bad" : ""}`}>{w.failed}</td>
@@ -428,7 +433,7 @@ function Client(props: { range: Range; workspace: string; canEdit: boolean; onGo
             <div className="card-head">
               <span>Recent activity</span>
               <button className="quiet link" onClick={() => props.onGo("/runs")}>
-                All runs ›
+                All runs
               </button>
             </div>
             {board.recent.length === 0 ? (
@@ -500,7 +505,7 @@ function Clients(props: { range: Range; current: string; onOpen: (id: string) =>
             <tr>
               <th>Workspace</th>
               <th>Health</th>
-              <th className="num">Workflows on</th>
+              <th className="num">Workflows live</th>
               <th className="num">Runs</th>
               <th className="num">Failed</th>
               <th className="num">Success</th>
@@ -536,7 +541,6 @@ function Clients(props: { range: Range; current: string; onOpen: (id: string) =>
                 <td className="muted">{c.last_failure ? ago(c.last_failure) : "none"}</td>
                 <td className="num">
                   <button className="quiet" onClick={() => props.onOpen(c.id)}>
-                    <Sym name="arrow" />
                     Open
                   </button>
                 </td>

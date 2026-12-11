@@ -1,7 +1,8 @@
 # Deploying OpenDuct
 
-OpenDuct is one binary with no runtime dependencies: no ZooKeeper, no separate coordination service. It runs
-the same on a cloud server, an edge gateway, a robot's computer or a small device.
+OpenDuct is one program (with `openduct-python` beside it for Python steps) and needs no other service: no
+ZooKeeper, no separate coordination service. It runs the same on a cloud server, an edge gateway, a robot's computer
+or a small device.
 
 ## More, a page each
 
@@ -19,30 +20,55 @@ the same on a cloud server, an edge gateway, a robot's computer or a small devic
 
 ## A single node
 
+`openduct start` runs the broker and the studio together - what the container image and the OpenTofu modules run:
+
+```sh
+openduct start \
+  --data-dir /var/lib/openduct \
+  --studio-listen 0.0.0.0:5480 --studio-host flows.example.com \
+  --studio-tls-cert /etc/openduct/studio.pem --studio-tls-key /etc/openduct/studio.key
+```
+
+The broker then listens on `127.0.0.1:9092`, for this machine alone. `openduct serve` is the broker alone, for Kafka
+clients on other machines - with TLS, sign-in and access rules, which it refuses to listen beyond the loopback
+address without ([security](security.md)):
+
 ```sh
 openduct serve \
   --listen 0.0.0.0:9092 \
   --advertise 10.0.0.5:9092 \
-  --data-dir /var/lib/openduct
+  --data-dir /var/lib/openduct \
+  --tls-cert broker.pem --tls-key broker.key \
+  --credentials-file users.json --acl-file rules.json
 ```
 
 `--advertise` is the address clients are told to connect to (Kafka clients ask the broker where it is, then
 reconnect there). It defaults to the listen address, which is wrong when listening on `0.0.0.0`: set it to an
 address clients can reach.
 
+The studio's own settings: `--studio-listen` (`127.0.0.1:5480` unless set), `--studio-host` (the names it answers
+to), `--studio-url` (the address people reach it by), `--studio-tls-cert` and `--studio-tls-key`
+([the studio over HTTPS](security.md#the-studio-over-https)), `--trusted-proxy`, and what runs keep (`--keep-runs`,
+[runs](studio/runs.md)). `openduct start --help` lists them all.
+
 ### As a systemd service
 
 ```ini
 [Unit]
-Description=OpenDuct streaming broker
+Description=OpenDuct
 After=network-online.target
 Wants=network-online.target
 
 [Service]
 User=openduct
-ExecStart=/usr/local/bin/openduct serve --listen 0.0.0.0:9092 --advertise 10.0.0.5:9092 --data-dir /var/lib/openduct
+Environment=OPENDUCT_DATA_DIR=/var/lib/openduct
+Environment=OPENDUCT_STUDIO_LISTEN=0.0.0.0:5480
+Environment=OPENDUCT_STUDIO_HOSTS=flows.example.com
+Environment=OPENDUCT_STUDIO_TLS_CERT=/etc/openduct/studio.pem
+Environment=OPENDUCT_STUDIO_TLS_KEY=/etc/openduct/studio.key
+ExecStart=/usr/local/bin/openduct start
 Restart=on-failure
-# OpenDuct stops cleanly on SIGTERM: it stops accepting, lets requests in flight finish, and releases its data.
+# OpenDuct stops cleanly on SIGTERM: it hands its partitions over, lets requests in flight finish, releases its data.
 TimeoutStopSec=30
 LimitNOFILE=65536
 
@@ -52,6 +78,9 @@ WantedBy=multi-user.target
 
 ### Containers, Kubernetes and a cloud's machine
 
+- **One server with Docker**: `docker-compose.yml` at the top of the repository, the released image alone, closed
+  by default (the studio on the server itself, reached through an SSH tunnel). The README's "Deploy on Hostinger"
+  button starts it.
 - **Docker Compose**: `deploy/compose`, OpenDuct with an S3 store and PostgreSQL.
 - **Kubernetes**: `deploy/kubernetes/openduct.yaml`, a manifest of three nodes; or the Helm chart
   `deploy/helm/openduct`, one node or (`values-cluster.yaml`) a cluster, its secret as a file, probes as
@@ -85,9 +114,11 @@ WantedBy=multi-user.target
 OpenDuct reads no secret from the environment: an environment variable is seen by every process the server starts,
 in crash reports and in `docker inspect`. Each secret is a file instead - the cluster secret
 (`--cluster-secret-file`), tiered storage's keys (`--tier-s3-access-key-file`, `--tier-s3-secret-key-file`; or a
-role on AWS, which needs none), TLS keys, the users file, a client's `--password-file`. Docker and Kubernetes give
-secrets as files under `/run/secrets` (see `deploy/compose` and `deploy/kubernetes`). A pipeline's secrets are the
-studio's credentials, or on the command line a secrets file only its owner may read ([connectors](connectors.md)).
+role on AWS, which needs none), TLS keys, the users file, a client's `--password-file`, the studio's admin token
+and key (`--admin-token-file`, `--studio-key-file`: [unattended setup](studio/unattended-setup.md)). Docker and
+Kubernetes give secrets as files under `/run/secrets` (see `deploy/compose` and `deploy/kubernetes`). A pipeline's
+secrets are the studio's credentials, or on the command line a secrets file only its owner may read
+([connectors](connectors.md)).
 
 ## Small and embedded devices
 
@@ -98,9 +129,8 @@ studio's credentials, or on the command line a secrets file only its owner may r
 - **Build for the device.** OpenDuct builds on the board itself, or cross-compiles for its Rust target, for example
   `aarch64-unknown-linux-gnu` (64-bit ARM: Raspberry Pi 4 and 5, NVIDIA Jetson) or
   `armv7-unknown-linux-gnueabihf` (32-bit ARM). Cross-compiling needs a C cross-compiler for the board: it links
-  the binary, and with pipelines and connectors it also builds the part of ring (the cryptography for TLS and
-  signing) that is written in C. The broker alone (`--no-default-features`) has no C to build. On Debian or
-  Ubuntu, for 64-bit ARM:
+  the binary and builds the part of ring (the cryptography for TLS, sign-in and signing) that is written in C,
+  which every build uses. On Debian or Ubuntu, for 64-bit ARM:
 
   ```sh
   sudo apt install gcc-aarch64-linux-gnu
@@ -118,7 +148,8 @@ studio's credentials, or on the command line a secrets file only its owner may r
   `--max-request-mib 8 --max-request-memory-mib 32 --max-fetch-mib 8 --max-connections 256`.
 - **Flash storage.** `--fsync always` (the default) writes to the device on every acknowledged batch. On flash with
   limited write endurance, batch more records per Produce request on the producer side (`linger.ms`,
-  `batch.size`) rather than turning `fsync` off.
+  `batch.size`) rather than turning `fsync` off. In a cluster the replicated log is always flushed before a write is
+  acknowledged, whatever `--fsync` says.
 
 ## Sizing and limits
 
@@ -136,9 +167,8 @@ Raise the open-file limit (`LimitNOFILE`, `ulimit -n`) above `--max-connections`
 
 ## Networks
 
-OpenDuct speaks the Kafka protocol in plaintext and has no authentication yet. Run it on a trusted network, or
-behind something that adds encryption and authentication (a VPN, a service mesh, an authenticating TLS proxy).
-TLS and SASL are on the roadmap.
+The Kafka port takes TLS 1.3, sign-in (SCRAM, PLAIN, OAUTHBEARER, client certificates) and access rules, and refuses
+to listen beyond the loopback address without them unless told to run insecurely; see [security](security.md).
 
 ## Schema registry
 
@@ -204,7 +234,8 @@ without a leader, and the studio keeps answering on the other nodes.
 moved to the new release's feature level, that is until the last node is upgraded ([upgrades](upgrades.md#feature-levels)).
 After that, roll forward with a release that mends what was wrong. `helm rollback openduct` takes the chart's release
 before; on a machine of the OpenTofu modules the release before stays as `/usr/local/bin/openduct.previous`. A
-workflow is rolled back on its own, without touching the program: `openduct workflow rollback <name>` (below).
+workflow is rolled back on its own, without touching the program: `openduct workflow rollback <name>`
+([CI/CD](cicd.md)).
 
 ## Stopping a broker
 
