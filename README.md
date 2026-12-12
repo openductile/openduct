@@ -305,6 +305,11 @@ tar xzf openduct-$V-$T.tar.gz
 ./openduct-$V-$T/openduct serve --memory
 ```
 
+On macOS, a browser marks what it downloads as coming from the internet, and macOS refuses to open `openduct` and
+`openduct-python` while they carry that mark, as they are not notarized by Apple. Once the checksum matches, clear the
+mark in the unpacked folder: `xattr -d com.apple.quarantine openduct openduct-python`. A download made with `curl`,
+as above, carries no mark.
+
 Every release is built by this repository's CI and carries signed provenance and bills of materials:
 [checking a release](docs/security.md#checking-a-release) shows how to verify one.
 
